@@ -94,13 +94,15 @@ struct Kernel {
     port: Option<sys::Cap<sys::targets::Port>>,
     /// Children whose end the port was bound to report.
     watched: u32,
+    /// The port also reports the wake of a lazy row (`PORT_SRC_LAZY`).
+    lazy_bound: bool,
     /// Each row's private scratch, emptied before the row starts.
     scratch: scratch::List,
 }
 
 impl Kernel {
     const fn new() -> Self {
-        Self { held: [const { Child::NONE }; 2 * MAX_COMPONENTS], port: None, watched: 0, scratch: scratch::List::EMPTY }
+        Self { held: [const { Child::NONE }; 2 * MAX_COMPONENTS], port: None, watched: 0, lazy_bound: false, scratch: scratch::List::EMPTY }
     }
 
     /// Open the port the ends are reported on; without one the loop polls.
@@ -108,15 +110,24 @@ impl Kernel {
         self.port = sys::port::create().ok();
     }
 
-    /// Sleep until `until` (absolute, ns), or until a child's end is reported
-    /// when any is watched.
-    fn sleep_until(&mut self, until: u64) {
-        if let (Some(port), true) = (&self.port, self.watched != 0) {
-            if sys::port::wait(port.as_ref(), until).is_ok() {
-                return;
+    /// Have the kernel report the wake of a lazy row on the port.
+    fn bind_lazy(&mut self) {
+        self.lazy_bound = self
+            .port
+            .as_ref()
+            .is_some_and(|p| sys::port::bind(p.as_ref(), sys::port::Source::Lazy, 0).is_ok());
+    }
+
+    /// Sleep until `until` (absolute, ns), or until a child's end or the wake
+    /// of a lazy row is reported when any is watched. The lazy row that woke it.
+    fn sleep_until(&mut self, until: u64) -> Option<u32> {
+        if let (Some(port), true) = (&self.port, self.watched != 0 || self.lazy_bound) {
+            if let Ok(ev) = sys::port::wait(port.as_ref(), until) {
+                return ev.as_ref().and_then(sys::port::lazy_row);
             }
         }
         let _ = sys::time::sleep_until(until);
+        None
     }
 
     /// Remember the handle of the child `tid` of the component `image`; a
@@ -171,6 +182,9 @@ struct PlanRow {
     needs: Str,
     dir: Str,
     modules: Args,
+    /// The row's number in the topology: what a wake event names.
+    row: u32,
+    lazy: bool,
 }
 
 /// A row's arguments as the manager passes them: the `modules/<n>` strings of
@@ -218,6 +232,12 @@ struct Plan {
     rows: [Option<PlanRow>; MAX_COMPONENTS],
     n: usize,
     whole: bool,
+}
+
+impl Plan {
+    fn any_lazy(&self) -> bool {
+        self.rows[..self.n].iter().flatten().any(|r| r.lazy)
+    }
 }
 
 /// The startable components of the plan (`components/` of the view its row
@@ -273,7 +293,8 @@ fn read_plan(plan: &mut Plan, scratch: &mut scratch::List) -> Result<(), NoPlan>
                     let _ = sys::console_write(sys::STDOUT, l.bytes());
                     return Ok(None);
                 };
-                Ok(Some(PlanRow { image: s("image")?, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, modules }))
+                let lazy = u64_in(r, info.id, "lazy")? == Some(1);
+                Ok(Some(PlanRow { image: s("image")?, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, modules, row: u64_in(r, info.id, "row")?.unwrap_or(0) as u32, lazy }))
             })();
             match row {
                 Ok(Some(row)) if plan.n < MAX_COMPONENTS => {
@@ -362,6 +383,8 @@ impl Host for Kernel {
             EventKind::Blocked => b"blocked",
             EventKind::SpawnRefused => b"spawn-refused",
             EventKind::ViewRejected => b"view-rejected",
+            EventKind::Wake => b"wake",
+            EventKind::Dormant => b"dormant",
         };
         let mut line = Line::new();
         line.put(b"[compmgr] ");
@@ -481,7 +504,7 @@ fn main() -> ! {
         sys::exit(NO_VIEW_EXIT);
     }
     host.scratch.make_all();
-    let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", args: b"" }; MAX_COMPONENTS];
+    let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", args: b"", lazy: false }; MAX_COMPONENTS];
     for (r, p) in rows.iter_mut().zip(plan.rows.iter().flatten()) {
         *r = Row {
             image: p.image.as_bytes(),
@@ -490,21 +513,31 @@ fn main() -> ! {
             needs: p.needs.as_bytes(),
             dir: p.dir.as_bytes(),
             args: p.modules.as_bytes(),
+            lazy: p.lazy,
         };
     }
     // The one reference, for the life of the program.
     let tree = TREE.lock().leak();
+    if plan.any_lazy() {
+        host.bind_lazy();
+    }
     tree.load(&rows[..plan.n], plan.whole, host);
     tree.start_all(host);
+    let mut woke = None;
     loop {
         // Every child that finished.
         while let Ok((task, note)) = sys::domain::reap_any(0) {
             host.ended(task.raw());
             tree.on_exit(task.raw(), note.code(), host);
         }
+        if let Some(row) = woke.take() {
+            if let Some(p) = plan.rows[..plan.n].iter().flatten().find(|p| p.lazy && p.row == row) {
+                tree.wake(p.image.as_bytes(), host);
+            }
+        }
         tree.tick(host);
         let now = sys::vdso_now_ns();
         let until = tree.wake_at().map_or(now + POLL_NS, |t| t.clamp(now, now + POLL_NS));
-        host.sleep_until(until);
+        woke = host.sleep_until(until);
     }
 }

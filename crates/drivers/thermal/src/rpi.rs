@@ -1,30 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Raspberry Pi: temperature and ARM clock, both through the firmware.
+//! Raspberry Pi temperature and ARM clock, both through the VideoCore mailbox.
 //!
-//! The VideoCore owns the sensor and the ARM PLL, so one object (the
-//! mailbox) is both the sensor bank and the OPP actuator. Sensor 0 is the
-//! SoC temperature; domain 0 is the ARM cluster (every Pi's cores share one
-//! clock).
+//! The firmware owns the sensor and the ARM PLL, so one object is the sensor
+//! bank and the OPP actuator. Sensor 0 is the SoC temperature. Domain 0 is
+//! the ARM cluster: every Pi runs its cores from one clock.
 //!
-//! # The actuator
+//! The clock moves only after [`RpiFirmware::probe_clock`] has found a range
+//! that can move (rate, minimum, maximum). Firmware that does not implement
+//! the tags leaves no actuator. QEMU's `raspi` machines answer the property
+//! channel with constants, or not at all. `set_opp` then returns
+//! [`ActuateError::Unsupported`], as [`NoActuator`] does, and the runtime
+//! raises the degrade level instead of treating the clock as moved.
 //!
-//! The clock moves only after [`RpiFirmware::probe_clock`] has asked the
-//! firmware for the ARM clock's rate and its minimum and maximum and found a
-//! range that can move: a firmware that does not implement the tags (QEMU's
-//! `raspi` machines answer the property channel with constants or not at all)
-//! leaves the object without an actuator, and `set_opp` answers
-//! [`ActuateError::Unsupported`] like [`NoActuator`] does, so the runtime
-//! raises the degrade level instead of believing a clock moved. With a range:
-//!
-//! * a rate outside `[min, max]` is refused before it is posted;
-//! * the firmware answers a set with the rate it settled on (the PLL rounds).
-//!   A rate **below** the one asked is a clock under the floor the framework
-//!   admitted (`Thermal::limit` raised the request to the real-time and WCET
-//!   floors, never lower), so it is put back and refused; a rate above it is
-//!   accepted while it still is a step down from where the clock was, and
-//!   refused when a lowering request left the clock where it was (the heat
-//!   was not answered).
+//! With a range, a rate outside `[min, max]` is refused before it is posted.
+//! The firmware replies with the rate the PLL settled on. A rate below the
+//! request is under the floor `Thermal::limit` already raised to the
+//! real-time and WCET floors, so the clock is put back and the request is
+//! refused. A rate above the request is kept only when it is still a step
+//! down from where the clock was. A lowering request that leaves the clock
+//! unmoved is refused: the heat was not answered.
 
 use azos_energy::model::{EnergyModel, ModelFault, Opp, MAX_MODEL_CPUS};
 use azos_energy::opp::{ActuateError, NoActuator, OppActuator};
@@ -32,7 +27,7 @@ use azos_firmware::{Mailbox, MailboxError, MailboxPort};
 
 use crate::sensor::{SensorBank, SensorError};
 
-/// The ARM clock's range as the firmware reports it.
+/// ARM clock limits, as the firmware reports them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArmClock {
     /// Lowest rate the firmware accepts, Hz.
@@ -41,25 +36,24 @@ pub struct ArmClock {
     pub max_hz: u32,
 }
 
-/// Distance between the OPPs of the table built from the ARM clock's range,
-/// kHz. **Not probed**: the firmware documents a range and no list of rates
-/// (it takes any rate in it and rounds with its PLL), and finding the rates it
-/// would accept means moving the live clock under cores that are starting.
-/// 100 MHz is a choice, not a firmware fact: it gives the Pi 5's range
-/// (1.5 to 2.4 GHz) ten OPPs and is what the fake PLL of
-/// `tests/host/thermal-tests` models; no board has confirmed which rates the
-/// PLL lands on exactly. A rate the PLL rounds under the request is not lost on
-/// the way: `set_opp` puts the clock back and refuses it, and the runtime
-/// raises the degrade level.
+/// Spacing of the OPP table built from the ARM clock range, kHz.
+///
+/// The firmware documents a range, not a list of rates. It accepts any rate
+/// in range and the PLL rounds. Probing the rates it actually lands on would
+/// move the live clock while cores are still coming up. 100 MHz is our
+/// spacing. It splits the Pi 5's 1.5 to 2.4 GHz range into ten OPPs, and it
+/// is what `tests/host/thermal-tests` models. No board has shown which rates
+/// the PLL hits exactly. When the PLL rounds under the request, `set_opp`
+/// restores the clock and refuses, and the runtime raises the degrade level.
 pub const MODEL_STEP_KHZ: u32 = 100_000;
 
 impl ArmClock {
-    /// The energy model of a machine whose `num_cpus` CPUs share this clock
-    /// (every Pi's do): one domain, OPPs from [`ArmClock::min_hz`] to
-    /// [`ArmClock::max_hz`] every [`MODEL_STEP_KHZ`]
-    /// ([`EnergyModel::from_clock_range`]), with **placeholder power, not
-    /// measured**. Refuses a range that cannot make a table whatever the probe
-    /// let through.
+    /// One domain covering `num_cpus` CPUs, which is every Pi: they share this clock.
+    ///
+    /// OPPs run from [`ArmClock::min_hz`] to [`ArmClock::max_hz`] in steps of
+    /// [`MODEL_STEP_KHZ`] ([`EnergyModel::from_clock_range`]). The power
+    /// numbers are placeholders, not measurements. A range the probe let
+    /// through that still cannot make a table is refused.
     pub fn energy_model(&self, num_cpus: usize) -> Result<EnergyModel, ModelFault> {
         let n = num_cpus.min(MAX_MODEL_CPUS);
         let cpus = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
@@ -67,34 +61,35 @@ impl ArmClock {
     }
 }
 
-/// Why [`RpiFirmware::probe_clock`] left the object without an actuator.
+/// Why [`RpiFirmware::probe_clock`] left the object with no actuator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeError {
-    /// The firmware did not answer one of the three requests.
+    /// The firmware did not answer one of the three rate requests.
     Firmware(MailboxError),
-    /// It answered, but not with a range a clock can move in: the minimum is
-    /// zero or not below the maximum, or the current rate is outside it.
-    /// (What an emulated property channel answers.)
+    /// The reply is not a range a clock can move in. The minimum is zero or
+    /// not below the maximum, or the current rate sits outside it. An
+    /// emulated property channel answers this way.
     Degenerate,
 }
 
-/// The Pi's firmware as a board object.
+/// Pi firmware mailbox: SoC temperature and the ARM clock.
 pub struct RpiFirmware<P> {
-    /// The mailbox.
+    /// Property-channel mailbox.
     pub mbox: Mailbox<P>,
-    /// The ARM clock's range: `None` until a probe found one that can move.
+    /// Set once a probe finds a range the clock can move in.
     clock: Option<ArmClock>,
 }
 
 impl<P: MailboxPort> RpiFirmware<P> {
-    /// Wrap a mailbox. No actuator until [`RpiFirmware::probe_clock`].
+    /// Mailbox with no actuator yet. Call [`RpiFirmware::probe_clock`] before relying on `set_opp`.
     pub const fn new(mbox: Mailbox<P>) -> Self {
         Self { mbox, clock: None }
     }
 
-    /// Ask the firmware for the ARM clock's rate, minimum and maximum, and
-    /// keep them if they describe a clock that can move. On failure the
-    /// object stays (or becomes) an actuator that answers `Unsupported`.
+    /// Read the ARM clock rate and its limits, and keep them when the clock can move.
+    ///
+    /// On failure `set_opp` answers `Unsupported`. A later successful probe
+    /// can install a range. A failed one clears any range already stored.
     pub fn probe_clock(&mut self) -> Result<ArmClock, ProbeError> {
         self.clock = None;
         let cur_hz = self.mbox.arm_clock_rate().map_err(ProbeError::Firmware)?;
@@ -109,20 +104,18 @@ impl<P: MailboxPort> RpiFirmware<P> {
         Ok(clock)
     }
 
-    /// The ARM clock's range, if a probe found one.
+    /// Range from the last successful probe.
     pub fn clock(&self) -> Option<ArmClock> {
         self.clock
     }
 
-    /// The energy model the probed clock range makes ([`ArmClock::energy_model`]);
-    /// `None` when no probe found a range that can move (the firmware has no
-    /// OPPs to describe).
+    /// [`ArmClock::energy_model`] for the probed range. `None` when probe found nothing the clock can move in.
     pub fn energy_model(&self, num_cpus: usize) -> Option<Result<EnergyModel, ModelFault>> {
         self.clock.map(|c| c.energy_model(num_cpus))
     }
 
-    /// The ARM clock as the firmware left it, kHz: the OPP the runtime is
-    /// told the cluster boots at ([`crate::runtime::Runtime::from_dt`]).
+    /// ARM clock as the firmware left it, kHz. This is the boot OPP [`crate::runtime::Runtime::from_dt`] records.
+    ///
     /// `None` when the firmware did not answer.
     pub fn arm_khz(&mut self) -> Option<u32> {
         self.mbox.arm_clock_rate().ok().map(|hz| hz / 1000)
@@ -158,16 +151,14 @@ impl<P: MailboxPort> OppActuator for RpiFirmware<P> {
         if !cfg!(feature = "rpi-opp-canary") && !(range.min_hz..=range.max_hz).contains(&hz) {
             return Err(ActuateError::Refused);
         }
-        // Where the clock is now, not where it was last left: the firmware
-        // has its own limits and moves the clock under them.
+        // Read the live rate. The firmware applies its own limits and can move the clock under them.
         let was = self.mbox.arm_clock_rate().map_err(actuate_error)?;
         let settled = self.mbox.set_arm_clock_rate(hz).map_err(actuate_error)?;
         let under = settled < hz;
         let unanswered = hz < was && settled >= was;
         if !cfg!(feature = "rpi-opp-canary") && (under || unanswered) {
-            // Best effort: put the clock back where the bookkeeping says it
-            // is. A refused put-back leaves the rate the firmware settled
-            // on; the runtime asks again at its next tick.
+            // Put the clock back to the rate we just read. If the firmware refuses
+            // that too, the settled rate stays and the runtime asks again next tick.
             let _ = self.mbox.set_arm_clock_rate(was);
             return Err(ActuateError::Refused);
         }

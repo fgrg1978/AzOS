@@ -119,7 +119,7 @@ const _: () = assert!(PORT_MAX_SOURCES >= 2 && PORT_MAX_SOURCES <= 64);
 // Domain's change of memory pressure.
 pub use azos_abi::syscall_nr::{
     PORT_EVENT_CALLS, PORT_EVENT_CALL_NOTICE, PORT_EVENT_DOORBELL, PORT_EVENT_IRQ, PORT_EVENT_NO_SENDERS,
-    PORT_EVENT_PRESSURE, PORT_EVENT_RING, PORT_EVENT_SOURCE_GONE, PORT_EVENT_TIMER,
+    PORT_EVENT_LAZY, PORT_EVENT_PRESSURE, PORT_EVENT_RING, PORT_EVENT_SOURCE_GONE, PORT_EVENT_TIMER,
 };
 
 /// The code of a no-senders notice (`PortEvent::code`, a positive errno).

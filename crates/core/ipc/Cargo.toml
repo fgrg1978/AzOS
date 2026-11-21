@@ -9,6 +9,8 @@ publish = false
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 
 [features]
+# Host canary (tests/host/ipc-tests `lazy_wake`): a claim leaves the dormant period open.
+lazy-claim-keeps-posted-canary = []
 # Gate canary (host suite `ipc-tests`): a kernel-hosted endpoint is looked for and created under two holds of the pool. Never in a real build.
 endpoint-find-then-create-canary = []
 # Gate canary (ipc-tests): an io_ring opcode this kernel does not execute

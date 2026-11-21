@@ -24,6 +24,7 @@ pub mod kregion;
 pub mod ep_queue;
 pub mod fastcall;
 pub mod endpoint;
+pub mod lazy_wake;
 // `zerocopy.rs` deleted: 628 lines, a
 // 2 MiB `static mut BUF_POOL`, no caller anywhere in the tree
 // (`pipeline_acquire`/`_submit`/`_receive` matched only this module's own
