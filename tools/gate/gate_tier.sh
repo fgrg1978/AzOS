@@ -420,6 +420,19 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
+# No native crate (relobj, azmod, the kit, the kernel with every feature, the .az host) reaches a crate
+# of the Linux layer under crates/drivers/lx/ (tools/lint/native_lx_free_lint.py).
+if [ "$lints" = 1 ]; then
+    printf "  %-26s" "native lx-free lint..."
+    if out="$(python3 tools/lint/native_lx_free_lint.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/native_lx_free_lint.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,8p | sed 's/^/      /'
+    fi
+fi
+
 # Every tracked file has exactly one owning subsystem (tools/lint/maintainers_lint.py, table in MAINTAINERS.tsv).
 if [ "$lints" = 1 ]; then
     printf "  %-26s" "maintainers lint..."

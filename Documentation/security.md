@@ -531,7 +531,7 @@ Source: `crates/core/mm/src/wx.rs`, `crates/core/mm/src/vmm.rs`,
   Kconfig `ELF_REFUSE_EXEC_HEADERS` (default `y`) it refuses an executable
   segment that maps the ELF headers. The map calls refuse `PROT_EXEC`. The one
   path that makes anonymous memory executable is `DOMAIN_MODULE_MAP_X` (only
-  with the `lx-loader` feature, `crates/core/syscall/src/module_ops.rs`): it
+  with the `module-loader` feature, `crates/core/syscall/src/module_ops.rs`): it
   flips a Linux driver server's relocated module text from read-write to
   read-execute after `DOMAIN_MODULE_VERIFY` matched the module file's SHA-256
   against the table built into the kernel; the digest covers the file, not the

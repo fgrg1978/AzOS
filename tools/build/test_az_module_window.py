@@ -7,7 +7,8 @@ that its defaults are the format constants every signed binding holds:
   1. with the Linux personality off and AZ_MODULES on, the configuration
      carries AZ_MODULE_WINDOW_* at 0x04000000 / 0x02000000;
   2. `az_module.window_of` reads AZ_MODULE_WINDOW_* and ignores LX_*;
-  3. no native-host source reads an LX_MODULE_WINDOW_* name;
+  3. no native-host source (the .az host, azmod, relobj) reads an
+     LX_MODULE_WINDOW_* name;
   4. the lx name stays, following the az one by default.
 
     python3 tools/build/test_az_module_window.py      (exit 0 = all pass)
@@ -83,7 +84,10 @@ check(window(["CONFIG_AZ_MODULE_WINDOW_BASE=0x6000000"])[0] == 0x6000000, "az_mo
 check(window(["CONFIG_LX_MODULE_WINDOW_BASE=0x6000000", "CONFIG_LX_MODULE_WINDOW_SIZE=0x100000"]) == (BASE, SIZE, 4096),
       "az_module ignores LX_MODULE_WINDOW_*")
 
-for rel in ("tools/build/az_module.py", "userspace/drivers/ina_drv/src/az.rs"):
+native = ["tools/build/az_module.py", "userspace/drivers/ina_drv/src/az.rs"]
+native += [str(p.relative_to(ROOT)) for d in ("crates/core/relobj/src", "crates/core/azmod/src")
+           for p in sorted((ROOT / d).glob("*.rs"))]
+for rel in native:
     check("LX_MODULE_WINDOW" not in (ROOT / rel).read_text(), f"{rel} reads no LX_ window name")
 src = (ROOT / "crates/core/syscall/src/module_window.rs").read_text()
 live = [l for l in src.splitlines() if "azos_limits::LX_MODULE_WINDOW" in l]

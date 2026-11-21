@@ -6,9 +6,9 @@
 //! word (no instruction encoding to patch), so the whole job is the range
 //! check: a `PC32` whose target is beyond +-2 GiB, or an absolute `32`/`32S`
 //! whose address does not fit the field's zero/sign extension, is refused,
-//! never truncated. Linux's own `.ko` are built `-mcmodel=kernel`, whose
-//! absolute references are `32S`: they fit only a region in the top 2 GiB, so
-//! a ring-3 server's low region refuses them by this check.
+//! never truncated. An object built `-mcmodel=kernel` has `32S` absolute
+//! references, which fit only a region in the top 2 GiB, so a ring-3 host's
+//! low region refuses them by this check.
 
 use crate::{fits_signed, put_n, Error};
 

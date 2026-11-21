@@ -334,14 +334,16 @@ KCONFIG_FILES := Kconfig $(shell find config -name 'Kconfig*' -not -name '* [0-9
 # input of the programs that link it (KCONFIG_CONFIG is defined further down).
 UALLOC_SRC    := $(wildcard userspace/lib/ualloc/src/*.rs) userspace/lib/ualloc/Cargo.toml \
                  $(or $(KCONFIG_CONFIG),.config)
-# The Linux driver server skeleton. Links the module loader
-# (crates/core/lx-loader, no Linux code) and, of crates/drivers/lx/, only
-# lx_emul (the project's own Rust: the cooperative loop and its tasks).
+# The Linux driver server skeleton. Links, of crates/drivers/lx/, only the
+# project's own Rust: the module loader (lx/loader, over crates/core/relobj)
+# and lx_emul (the cooperative loop and its tasks).
 LXSRV_DIR     := userspace/services/lxsrv
 LXSRV_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/lxsrv
 LXSRV_ELF     := $(OUT_BUILD)/lxsrv.elf
 LXSRV_SRC     := $(wildcard $(LXSRV_DIR)/src/*.rs) $(LXSRV_DIR)/Cargo.toml \
-                 $(wildcard crates/core/lx-loader/src/*.rs) crates/core/lx-loader/Cargo.toml \
+                 $(wildcard crates/core/relobj/src/*.rs) crates/core/relobj/Cargo.toml \
+                 $(wildcard crates/drivers/lx/loader/src/*.rs crates/drivers/lx/loader/src/rewrite/*.rs) \
+                 crates/drivers/lx/loader/Cargo.toml \
                  $(wildcard crates/drivers/lx/emul/src/*.rs crates/drivers/lx/emul/src/switch/*.rs) \
                  crates/drivers/lx/emul/Cargo.toml \
                  $(wildcard crates/core/personality/src/*.rs) crates/core/personality/Cargo.toml \
