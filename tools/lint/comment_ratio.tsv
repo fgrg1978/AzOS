@@ -7,7 +7,7 @@
 arch/aarch64	17351	3281	1257	1253	334
 arch/api	6173	2117	391	191	437
 arch/facade	97	23	18	17	598
-arch/riscv	10914	1856	832	810	321
+arch/riscv	9625	1408	390	460	235
 arch/x86_64	20158	3224	1382	1000	278
 crates/core/abi	8924	3403	746	287	497
 crates/core/actuation	10716	2738	539	927	392
@@ -51,7 +51,7 @@ crates/core/limits/storage	8	0	0	2	250
 crates/core/limits/sys	8	0	0	2	250
 crates/core/linux-abi	2499	471	154	59	274
 crates/core/lx-loader	1966	298	102	66	237
-crates/core/mm	31660	6066	1355	1809	292
+crates/core/mm	29992	5074	1014	1480	252
 crates/core/ota	6154	1425	321	393	348
 crates/core/percpu	624	81	6	13	160
 crates/core/personality	395	82	27	4	286
@@ -121,7 +121,7 @@ crates/drivers/sensor	2097	348	56	188	282
 crates/drivers/soc	4479	471	506	112	243
 crates/drivers/thermal	3074	588	485	70	372
 crates/drivers/tpm	1863	157	83	36	148
-crates/drivers/usb	15054	1577	779	465	187
+crates/drivers/usb	13737	1079	186	290	113
 crates/drivers/usb-hid	1744	127	68	53	142
 crates/drivers/usb-msc	352	37	39	17	264
 crates/drivers/usb-net	196	22	42	4	347
