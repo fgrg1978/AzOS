@@ -248,7 +248,7 @@ mod tests {
     /// that is no multiple of 8 keeps its tail zero-padded.
     /// **Canary** `bytes-words-len-canary`: the length stored is the word count.
     #[test]
-    fn bytes_set_as_words_read_back_as_bytes_set_whole() {
+    fn bytes_from_words_read_back() {
         let v = words(1024);
         let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
         let (mut by_words, mut by_bytes) = (None, None);

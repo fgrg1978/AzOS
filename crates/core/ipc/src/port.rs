@@ -3561,7 +3561,7 @@ mod tests {
     /// **Canary** `port-global-lock-canary`: every port lock is taken behind
     /// one shared lock, and the producer waits for the holder.
     #[test]
-    fn a_producer_on_one_port_does_not_wait_for_the_lock_of_another() {
+    fn ports_share_no_lock() {
         let _g = setup();
         let a = port_create(1).unwrap();
         let b = port_create(1).unwrap();
@@ -3582,7 +3582,7 @@ mod tests {
     /// Producers on their own ports, with another thread creating and
     /// destroying ports around them, lose and cross nothing.
     #[test]
-    fn producers_on_their_own_ports_keep_their_events_while_ports_come_and_go() {
+    fn own_port_producers_lose_nothing() {
         let _g = setup();
         const PRODUCERS: u64 = 4;
         const ROUNDS: u64 = 2000;
@@ -3620,7 +3620,7 @@ mod tests {
     /// must name what the port holds: live, sources, doorbells, owner.
     /// **Canary** `port-hints-stale-canary`: nothing is published.
     #[test]
-    fn the_hints_a_scan_reads_name_what_the_port_holds() {
+    fn scan_hints_name_the_port() {
         let _g = setup();
         let hints = |p: u32| SLOTS[p as usize].hints.load(Ordering::Acquire);
         let r = port_create_ref(5).unwrap();
@@ -3640,7 +3640,7 @@ mod tests {
     /// ports do not bounce one.
     /// **Canary** `port-slot-unaligned-canary`: the slots are packed.
     #[test]
-    fn a_port_slot_owns_its_cache_lines() {
+    fn slots_own_their_cache_lines() {
         let size = core::mem::size_of::<PortSlot>();
         assert_eq!(size % 64, 0, "a slot is a whole number of lines");
         let at = |i: usize| &SLOTS[i] as *const PortSlot as usize;
