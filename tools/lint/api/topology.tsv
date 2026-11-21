@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 2
+# api_level 3
 apply::enum RowSched	enum RowSched<'a>
 apply::enum RowSched/Apply { class_name: MaybeStr<'a>, declared: u8, priority: u8}	
 apply::enum RowSched/NoRow	
@@ -58,7 +58,7 @@ builder::const AUTORUN_SERVER_PRIORITY	const AUTORUN_SERVER_PRIORITY: u8 = 15
 builder::const BEHAVIOR_ROW	const BEHAVIOR_ROW: bool = azos_limits::USERSPACE_BEHAVIOR
 builder::const BUILTIN_DEVICE_ROWS	#[cfg(feature = "qemu-devices")] const BUILTIN_DEVICE_ROWS: &[(&[u8], &[u8])] = &[(b"virtio-blk", b"...#f422e75fef
 builder::const BUILTIN_DEVICE_ROWS#2	#[cfg(not(feature = "qemu-devices"))] const BUILTIN_DEVICE_ROWS: &[(&[u8], &[u8])] = &[]
-builder::const BUSYBOX_ROW	const BUSYBOX_ROW: bool = (cfg!(feature = "linux-busybox-test") || azos_limits::BUSYBOX) && azos_limits::PERSONALITY_LINUX
+builder::const BUSYBOX_ROW	const BUSYBOX_ROW: bool = cfg!(feature = "personality-linux") && (cfg!(feature = "linux-busybox-test...#4ecf4af3dc
 builder::const BUZZDRV_ROW	const BUZZDRV_ROW: bool = azos_limits::USERSPACE_BUZZDRV
 builder::const BUZZER_START_HOST	const BUZZER_START_HOST: Host = if cfg!(feature = "buzzer-kernel") { Host::Kernel } else { Host::Ring3 }
 builder::const CLIENT_SERVICE_PRIORITY	const CLIENT_SERVICE_PRIORITY: u8 = 25
@@ -131,7 +131,7 @@ builder::const TASK_KIBI_IMAGE	const TASK_KIBI_IMAGE: &[u8] = b"KIBI.ELF"
 builder::const TASK_LOGD_IMAGE	const TASK_LOGD_IMAGE: &[u8] = b"LOGD.ELF"
 builder::const TASK_LOGIND_IMAGE	const TASK_LOGIND_IMAGE: &[u8] = b"LOGIND.ELF"
 builder::const TASK_LXHELLO_IMAGE	#[cfg(feature = "linux-abi-test")] const TASK_LXHELLO_IMAGE: &[u8] = b"LXHELLO.ELF"
-builder::const TASK_LXSRV_IMAGE	const TASK_LXSRV_IMAGE: &[u8] = b"LXSRV.ELF"
+builder::const TASK_LXSRV_IMAGE	#[cfg(feature = "lx-server")] const TASK_LXSRV_IMAGE: &[u8] = b"LXSRV.ELF"
 builder::const TASK_LXTHR_IMAGE	#[cfg(feature = "linux-threads-test")] const TASK_LXTHR_IMAGE: &[u8] = b"LXTHR.ELF"
 builder::const TASK_MCPD_IMAGE	const TASK_MCPD_IMAGE: &[u8] = b"MCPD.ELF"
 builder::const TASK_MEMPRESS_IMAGE	const TASK_MEMPRESS_IMAGE: &[u8] = b"MEMPRESS.ELF"
@@ -177,7 +177,7 @@ builder::fn sh_launch_kept	const fn sh_launch_kept(image: &[u8], carried: &[(&[u
 builder::fn sshd_caps	const fn sshd_caps(coreutil_exec: bool) -> &'static [CapSpec<'static>]
 builder::fn term_input_ring	const fn term_input_ring(virtio_input: bool, ps2: bool, usb_hid: bool) -> bool
 builder::fn vmmd_pages	fn vmmd_pages(guests: &[crate::types::GuestSpec<'_>]) -> u64
-crate::const API_LEVEL	const API_LEVEL: u16 = 2
+crate::const API_LEVEL	const API_LEVEL: u16 = 3
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	
@@ -446,6 +446,7 @@ parser::enum ParseError	enum ParseError
 parser::enum ParseError/Admission(AdmissionError)	
 parser::enum ParseError/BadValue	
 parser::enum ParseError/EffectLowered	
+parser::enum ParseError/ForeignDriversOff	
 parser::enum ParseError/FormatTooNew(FormatError)	
 parser::enum ParseError/LeaseKeysOff	
 parser::enum ParseError/MissingEquals	
@@ -493,6 +494,8 @@ paths::const CAPS_SIG_PATH	const CAPS_SIG_PATH: &[u8] = b"/fat/CAPS.SIG"
 paths::const CAPS_TOML_PATH	const CAPS_TOML_PATH: &[u8] = b"/fat/CAPS.TOM"
 paths::const SCHED_SIG_PATH	const SCHED_SIG_PATH: &[u8] = b"/fat/SCHED.SIG"
 paths::const SCHED_TOML_PATH	const SCHED_TOML_PATH: &[u8] = b"/fat/SCHED.TOM"
+placement::const BOUND	const BOUND: u8 = azos_decision::PLACEMENT_BOUND
+placement::const FOREIGN_HOST	const FOREIGN_HOST: u8 = 4
 placement::const WINDOW	const WINDOW: usize = 16
 placement::enum Cause	#[repr(u8)] enum Cause
 placement::enum Cause/Failed = 4	
@@ -529,6 +532,9 @@ placement::fn Elastic::spec	const fn spec(&self) -> PlaceSpec
 placement::fn Move::pack	const fn pack(self, cause: Option<Cause>) -> u64
 placement::fn Move::unpack	const fn unpack(w: u64) -> Option<(Move, Option<Cause>)>
 placement::fn Policy::from_limits	const fn from_limits() -> Policy
+placement::fn bound_host	const fn bound_host(w: u64) -> Option<u8>
+placement::fn bound_word	const fn bound_word(host: u8) -> u64
+placement::fn record_bound	fn record_bound(row: u32, device: u32, id: u64) -> u64
 placement::fn safety_read_device	fn safety_read_device(selector: &str) -> Option<&'static str>
 placement::struct Elastic	struct Elastic @opaque
 placement::struct Move	struct Move
@@ -612,7 +618,7 @@ types::const IMPORTS_TOTAL	const IMPORTS_TOTAL: usize = azos_limits::TOPOLOGY_IM
 types::const LEAP_ENTRIES	const LEAP_ENTRIES: usize = azos_limits::TOPOLOGY_LEAP_ENTRIES
 types::const LOGIN_KEYS	const LOGIN_KEYS: usize = azos_limits::TOPOLOGY_LOGIN_KEYS
 types::const LOGIN_NAME_MAX	const LOGIN_NAME_MAX: usize = 16
-types::const LX_SERVER_SENSOR_TYPES	const LX_SERVER_SENSOR_TYPES: u32 = 10
+types::const LX_SERVER_READS	#[cfg(feature = "foreign-drivers-lx")] const LX_SERVER_READS: &[&str] = &["entropy", "sensor", "clock", "time"]
 types::const MAX_CLASSES	const MAX_CLASSES: usize = azos_limits::TOPOLOGY_MAX_CLASSES
 types::const MAX_DEGRADE_ROWS	const MAX_DEGRADE_ROWS: usize = 3
 types::const MAX_DEVICE_ROWS	const MAX_DEVICE_ROWS: usize = azos_limits::TOPOLOGY_MAX_DEVICE_ROWS
@@ -1075,7 +1081,7 @@ types::fn Topology::set_last_task_imports	fn set_last_task_imports(&mut self, na
 types::fn Topology::set_last_task_instances	fn set_last_task_instances(&mut self, n: u16) -> bool
 types::fn Topology::set_last_task_isolated	fn set_last_task_isolated(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_kmem_kib	fn set_last_task_kmem_kib(&mut self, kib: u32) -> bool
-types::fn Topology::set_last_task_lx_class	fn set_last_task_lx_class(&mut self, class: MaybeStr<'a>) -> Result<bool, AdmissionError>
+types::fn Topology::set_last_task_lx_class	#[cfg(feature = "foreign-drivers-lx")] fn set_last_task_lx_class(&mut self, class: MaybeStr<'a>) -> Result<bool, AdmissionError>
 types::fn Topology::set_last_task_mem_huge_mib	fn set_last_task_mem_huge_mib(&mut self, mib: u16) -> bool
 types::fn Topology::set_last_task_mem_locked	fn set_last_task_mem_locked(&mut self, locked: bool) -> bool
 types::fn Topology::set_last_task_mem_pages	fn set_last_task_mem_pages(&mut self, pages: u32) -> bool
@@ -1119,7 +1125,7 @@ types::fn foreign_row_may_hold	const fn foreign_row_may_hold(kind: CapKind) -> b
 types::fn ifname_ok	fn ifname_ok(n: &[u8]) -> bool
 types::fn import_name_ok	fn import_name_ok(n: &[u8]) -> bool
 types::fn lease_fallback_ok	const fn lease_fallback_ok(axis: Axis, fallback: LeaseFallback) -> bool
-types::fn lx_server_reads	fn lx_server_reads(target: &str) -> bool
+types::fn lx_server_reads	#[cfg(feature = "foreign-drivers-lx")] fn lx_server_reads(target: &str) -> bool
 types::fn mount_path_ok	fn mount_path_ok(p: &[u8]) -> bool
 types::fn same_index_slot	fn same_index_slot(a: &[u8; 32], b: &[u8; 32]) -> bool
 types::impl impl Eq for MaybeStr<'_>	
