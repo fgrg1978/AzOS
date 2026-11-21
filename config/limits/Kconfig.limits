@@ -2017,6 +2017,76 @@ config EXEC_IMAGE_CACHE_KB
       image. A task that maps a kept image is charged every page of it, as
       if it had loaded it.
 
+config SHARED_SYSIMAGE
+    bool "Sealed shared system image: one read-only copy of the leaf crates"
+    depends on !MICRO
+    default n
+    help
+      tools/build/sysimage_link.py, tools/image/sysimage_pack.py,
+      crates/core/sched/src/sysimage.rs: the native system programs of one
+      build share one physical, read-only copy of the leaf crates they all
+      link (core, alloc, libsys, ualloc, crypto, inspect, srv), mapped into
+      each process at the window below its data; each process keeps its own
+      address space and holds only its own code and data. The copy is
+      SYSIMG.ELF on the volume (and in the OTA set); every client carries a
+      note with its SHA-256, the kernel hashes the file at boot against the
+      digest the build compiled in and maps exactly that image, or refuses
+      every client. Programs the Rust link does not drive (std SDK programs,
+      relibc, assembly) stay static.
+
+      Off: every program is a static, LTO-linked ELF, as before; the kernel
+      maps no window and refuses an image that names one.
+
+      Cost: the image's pages stay resident while the system runs, and the
+      clients are linked without LTO across the boundary (each call into the
+      image is a direct call; the allocator shims and the panic handler are
+      reached through one indirect jump). Off on the MCU profile: tasks there
+      are functions of one image already.
+
+config SYSIMAGE_WINDOW_KIB
+    int "System image window (KiB)"
+    depends on SHARED_SYSIMAGE
+    range 256 1024
+    default 1024
+    help
+      The VA window of the system image, ending where the program's first
+      2 MiB leaf span ends (image base + 2 MiB - window): no page-table page
+      is added, and a client's own text and read-only data must fit below it
+      (one that does not stays static). The build fails when the image
+      outgrows it.
+
+config SYSIMAGE_STATIC
+    string "Programs that stay static (comma-separated FAT names)"
+    depends on SHARED_SYSIMAGE
+    default ""
+    help
+      Programs of the selection that never depend on the system image, for
+      example COMPMGR.ELF: they are shipped static even with SHARED_SYSIMAGE
+      on (a recovery path that must run if SYSIMG.ELF is missing or
+      refused). Empty: every native program the Rust link drives is a client.
+
+config SYSIMAGE_CRYPTO
+    bool "Crypto crates in the system image"
+    depends on SHARED_SYSIMAGE
+    default y if !SECURITY_SEPARATION_STATIC && !SECURITY_CONFIDENTIAL
+    default n
+    help
+      azos_crypto and the crates it reaches go into the shared image. Off,
+      each program keeps its own copy: read-only pages shared across trust
+      domains let one process probe which image code another executes
+      (flush and reload), so the strict postures keep crypto out.
+
+config SYSIMAGE_LX_CORE
+    bool "The lx core (lx_emul, the lx loader) in the system image"
+    depends on SHARED_SYSIMAGE && FOREIGN_DRIVERS_LX
+    default y
+    help
+      The Linux driver emulation every lx server runs (crates/drivers/lx/emul
+      and the lx module loader) goes into the shared image, so every lx class
+      server maps one physical copy of it and holds only its .ko and its own
+      data. Off, each lxsrv carries its own copy (shared between spawns only
+      by the exec image cache).
+
 config EXEC_REMOVABLE_REHASH
     bool "Hash every image spawned from a removable volume (no digest or kept-frame cache)"
     default y if USB_STORAGE_VOLUME && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER)

@@ -60,9 +60,13 @@ def main(argv):
     # `make busybox` has built it, and is an empty table otherwise.
     const = "IMAGE_SHA256"
     skip_missing = False
+    sysimage = None
     while len(argv) > 1 and argv[1].startswith("--"):
         if argv[1] == "--const" and len(argv) > 2:
             const = argv[2]
+            argv = argv[:1] + argv[3:]
+        elif argv[1] == "--sysimage" and len(argv) > 2:
+            sysimage = argv[2]
             argv = argv[:1] + argv[3:]
         elif argv[1] == "--skip-missing":
             skip_missing = True
@@ -100,6 +104,17 @@ def main(argv):
         body = ", ".join(f"0x{b:02x}" for b in digest)
         lines.append(f'    ("{name}", [{body}]),')
     lines.append("];")
+    # The sealed system image (Kconfig SHARED_SYSIMAGE, `--sysimage`): its
+    # digest is never a program's, so it is a constant of its own, which the
+    # kernel compares SYSIMG.ELF with at boot. Every image table carries it.
+    if const == "IMAGE_SHA256":
+        lines.append("/// SHA-256 of SYSIMG.ELF, the sealed system image; `None` without one.")
+        if sysimage:
+            with open(sysimage, "rb") as f:
+                body = ", ".join(f"0x{b:02x}" for b in hashlib.sha256(f.read()).digest())
+            lines.append(f"pub const SYSIMAGE_SHA256: Option<[u8; 32]> = Some([{body}]);")
+        else:
+            lines.append("pub const SYSIMAGE_SHA256: Option<[u8; 32]> = None;")
     text = "\n".join(lines) + "\n"
 
     try:

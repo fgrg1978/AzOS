@@ -5,8 +5,8 @@
 SHARED_SYSIMAGE).
 
     sysimage_link.py --isa <isa> --records <dir> --work <dir> --out <SYSIMG.ELF>
-                     --base <addr> --window-kib <n> --page <bytes>
-                     [--crates a,b,...] [--static NAME,...] NAME=path ...
+                     --window-kib <n> --page <bytes> [--crates a,b,...]
+                     [--no-crypto] [--lx-core] [--static NAME,...] NAME=path ...
 
 Every ring-3 image of the build was linked once, statically and without LTO,
 through tools/build/sysimage_ld.py, which recorded the link. Then:
@@ -22,7 +22,8 @@ through tools/build/sysimage_ld.py, which recorded the link. Then:
    slot at the start of the image's data block; any other undefined symbol
    fails the build. Its GOT-relative relocations get slots of its own.
 3. Each client is linked again with `sysimage.o` and a generated layout: the
-   image's read-only data and text at the window (`--base`), its data block
+   image's read-only data and text at the window (image base + 2 MiB -
+   window, the top of the program's first 2 MiB leaf span), its data block
    right after, the client's own text, read-only data and data around them.
 4. tools/image/sysimage_pack.py compares the window across the clients,
    writes SYSIMG.ELF, and packs each client in place (the linked ELF stays
@@ -50,6 +51,11 @@ _spec.loader.exec_module(pk)
 # Default image crates (by crate name): the leaf crates every program links.
 CRATES = ("core,alloc,compiler_builtins,azos_abi,azos_libsys,azos_rings,azos_bytepipe,azos_idl,azos_devif,"
           "azos_ualloc,azos_crypto,azos_inspect,azos_srv")
+# Kept out under --no-crypto: a client that needs them keeps its own copy.
+CRYPTO = ("azos_crypto,sha2,curve25519_dalek,ed25519_dalek,ed25519,chacha20poly1305,chacha20,poly1305,aes,aead,"
+          "hkdf,hmac,digest,cipher,signature,subtle,zeroize,universal_hash,ctr,block_buffer,crypto_common,"
+          "generic_array,typenum,inout,opaque_debug")
+LX_CORE = "lx_emul,azos_lx_loader"
 UPCALL_SUFFIXES = ("___rust_alloc", "___rust_dealloc", "___rust_realloc", "___rust_alloc_zeroed",
                    "___rust_alloc_error_handler", "rust_begin_unwind")
 UPCALL_NAMES = ("_start",)
@@ -229,17 +235,20 @@ def main():
     ap.add_argument("--records", required=True)
     ap.add_argument("--work", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--base", required=True, type=lambda s: int(s, 0))
     ap.add_argument("--window-kib", required=True, type=int)
     ap.add_argument("--page", required=True, type=int)
     ap.add_argument("--crates", default=CRATES)
     ap.add_argument("--static", default="")
+    ap.add_argument("--no-crypto", action="store_true")
+    ap.add_argument("--lx-core", action="store_true")
     ap.add_argument("images", nargs="+")
     a = ap.parse_args()
     tools = Tools()
     os.makedirs(a.work, exist_ok=True)
     allow = set(c for c in a.crates.split(",") if c)
-    static = set(n for n in a.static.split(",") if n)
+    deny = set(CRYPTO.split(",")) if a.no_crypto else set()
+    allow = (allow | (set(LX_CORE.split(",")) if a.lx_core else set())) - deny
+    static = set(n.strip() for n in a.static.strip('"').split(",") if n.strip())
 
     # Each shipped ELF to its recorded link, by the digest the link wrote.
     recs = {}
@@ -252,12 +261,31 @@ def main():
                         recs[f.read().strip()] = d
                 except OSError:
                     pass
+    by_stem = {}
+    for d in set(recs.values()):
+        by_stem.setdefault(os.path.basename(d), []).append(d)
+
+    def loaded(data):
+        # The headers are in the first segment, and a strip rewrites the
+        # section-table fields and the offsets of unloaded segments; nothing
+        # else a strip touches is loaded.
+        e = pk.Elf(data)
+        head = e.e[5] + e.e[9] * e.e[10]
+        return [(p[3], data[max(p[2], head):p[2] + p[5]]) for p in e.ph if p[0] == pk.PT_LOAD]
+
     clients, report = {}, []
     for pair in a.images:
         name, path = pair.split("=", 1)
         with open(path, "rb") as f:
-            dig = pk.digest(f.read()).hex()
-        rec = recs.get(dig)
+            data = f.read()
+        rec = recs.get(pk.digest(data).hex())
+        if rec is None:
+            # A copy the build stripped after the link: the same loaded bytes.
+            stem = os.path.basename(path).rsplit(".", 1)[0]
+            for d in by_stem.get(stem, []):
+                with open(os.path.join(d, "static.elf"), "rb") as f:
+                    if loaded(f.read()) == loaded(data):
+                        rec = d
         if name in static or name.split(".")[0] in static:
             report.append(f"{name}: static (SYSIMAGE_STATIC)")
         elif rec is None:
@@ -265,7 +293,11 @@ def main():
         else:
             clients[name] = (path, rec, json.load(open(os.path.join(rec, "link.json"))))
 
-    # One build of each image crate: a client that links another stays static.
+    # Builds of one image crate with other features have other symbol names
+    # and live side by side in the image, unless they define a symbol of the
+    # same name (an entry point, a `#[no_mangle]` item, or two builds of the
+    # same features with other codegen): then one build (the one most clients
+    # link) goes in, and a client of another stays static.
     variants = {}
     for name, (_, _, args) in clients.items():
         for r in args:
@@ -274,9 +306,17 @@ def main():
                 variants.setdefault(c, {}).setdefault(r, []).append(name)
     chosen = {}
     for c, vs in variants.items():
-        chosen[c] = max(vs, key=lambda r: (len(vs[r]), r))
+        if len(vs) > 1:
+            plain = [{s for s in tools("llvm-nm", "--defined-only", "--extern-only", "--format=just-symbols", r).split()
+                      if not s.endswith(":")} for r in vs]
+            if not any(plain[i] & plain[j] for i in range(len(plain)) for j in range(i + 1, len(plain))):
+                for r in vs:
+                    chosen[(c, r)] = r
+                continue
+        keep = max(vs, key=lambda r: (len(vs[r]), r))
+        chosen[(c, keep)] = keep
         for r, users in vs.items():
-            if r != chosen[c]:
+            if r != keep:
                 for u in users:
                     if u in clients:
                         report.append(f"{u}: static (links another build of {c}: {os.path.basename(r)})")
@@ -327,6 +367,9 @@ def main():
         tools("rust-lld", "-flavor", "gnu", "-r", "--gc-sections", rootfile, *inputs, "-o", raw)
         undef = tools("llvm-nm", "-u", "--format=just-symbols", raw).split()
         more = sorted({defs[s] for s in undef if s in defs and defs[s] not in inputs and not is_upcall(s)})
+        denied = sorted({crate_of(r) for r in more} & deny)
+        if denied:
+            fail("image code reaches crates kept out of it (--no-crypto): " + ", ".join(denied))
         if not more:
             break
         inputs += more
@@ -353,9 +396,10 @@ def main():
     image_base = next((int(x.split("=", 1)[1], 0) for x in first_args if x.startswith("--image-base=")), None)
     if image_base is None:
         fail("the recorded link names no --image-base")
+    base = image_base + 0x20_0000 - a.window_kib * 1024
     lds = os.path.join(a.work, "layout.ld")
     with open(lds, "w") as f:
-        f.write(layout(a.isa, image_base, a.base, upcalls))
+        f.write(layout(a.isa, image_base, base, upcalls))
 
     linked = {}
     for name, (path, rec, args) in clients.items():
