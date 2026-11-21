@@ -240,16 +240,16 @@ config MAX_PORTS
       Named port table size.  Ports are used for capability-based
       rendezvous.  Current codebase value: 32 (crates/core/ipc/src/port.rs).
 
-      Cost: 856 B of RAM per port (SLOTS and CREATE, .data): the port (816 B,
+      Cost: 904 B of RAM per port (SLOTS and CREATE, .data): the port (816 B,
       of which 768 B are the two arrays sized by MAX_PORT_SOURCES, 48 B x 16 at
       its default), its own lock and the hints a scan of the table reads
-      without it (32 B), and its generation sources (8 B); plus a 16-byte
-      waiter slot per task slot that is counted under MAX_TASKS; the same on
-      riscv64 and aarch64 (a lockdep build adds the lock's class to each lock).
-      At the default: edge (32) 28,424 B = 27.8 KiB including the waiter slots
-      of 64 tasks; embedded (8) 7,368 B including the waiter slots of 32
-      tasks; fleet (512) 503,816 B = 492 KiB including the waiter slots of
-      4096 tasks.  The Cap<Port> handle packs the slot as
+      without it, padded to a whole number of 64-byte cache lines (80 B), and
+      its generation sources (8 B); plus a 16-byte waiter slot per task slot
+      that is counted under MAX_TASKS; the same on riscv64 and aarch64 (a
+      lockdep build adds the lock's class to each lock).  At the default: edge
+      (32) 29,960 B = 29.3 KiB including the waiter slots of 64 tasks;
+      embedded (8) 7,752 B including the waiter slots of 32 tasks; fleet (512)
+      528,392 B = 516 KiB including the waiter slots of 4096 tasks.  The Cap<Port> handle packs the slot as
       ceil(log2(MAX_PORTS)) index bits and the rest generation (objref.rs,
       asserted at build); 65,536 ports leave 16 generation bits.
 

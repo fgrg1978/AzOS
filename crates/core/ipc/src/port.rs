@@ -479,7 +479,9 @@ struct SlotGens {
 /// One slot of the port table: the port behind its own lock, and what a scan
 /// can read without taking it. The hints are published by [`Held::publish`],
 /// still under the lock, so a scan that skips a slot on them misses at most a
-/// port created after the scan began.
+/// port created after the scan began. Aligned to a cache line, so the lock
+/// word of one slot never shares a line with the tail of its neighbour's.
+#[cfg_attr(not(feature = "port-slot-unaligned-canary"), repr(align(64)))]
 struct PortSlot {
     port: SpinLock<Port>,
     hints: AtomicU32,
@@ -645,7 +647,8 @@ impl Detached {
 /// (`crates/core/sched/Cargo.toml`), and a doorbell is rung by the wakes'
 /// producers, never from `futex::wake_key`.
 ///
-/// Producers on different ports share no lock and no cache line of the table.
+/// Producers on different ports share no lock and no cache line of the table
+/// (the waiter registry apart, which a producer reads only when it wakes one).
 static SLOTS: [PortSlot; MAX_PORTS] = [const { PortSlot::new() }; MAX_PORTS];
 
 /// Serialises port creation (the per-task quota count, the free-slot choice)
@@ -3631,5 +3634,17 @@ mod tests {
         port_release_all(5);
         assert_eq!(hints(p), 0, "the owner's exit freed it");
         assert_eq!(SLOTS[p as usize].owner.load(Ordering::Relaxed), usize::MAX);
+    }
+
+    /// Two ports' slots never share a cache line, so producers on different
+    /// ports do not bounce one.
+    /// **Canary** `port-slot-unaligned-canary`: the slots are packed.
+    #[test]
+    fn a_port_slot_owns_its_cache_lines() {
+        let size = core::mem::size_of::<PortSlot>();
+        assert_eq!(size % 64, 0, "a slot is a whole number of lines");
+        let at = |i: usize| &SLOTS[i] as *const PortSlot as usize;
+        assert_eq!(at(0) % 64, 0, "and starts on one");
+        assert_eq!(at(1) - at(0), size);
     }
 }
