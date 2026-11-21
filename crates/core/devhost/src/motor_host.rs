@@ -742,9 +742,9 @@ impl azos_devif::Motor for MotorServer {
         let reply = if effect.toward_safe && !cfg!(feature = "spec-hold-stop-canary") { HoldReply::Straight } else { hold(&effect, motor_halted()) };
         match reply {
             HoldReply::Held(n) => Out::ok(n as u64),
-            HoldReply::Refused(id) => Out::new(outcome::REFUSED, id),
+            HoldReply::Refused(seq) => Out::new(outcome::REFUSED, crate::denial::receipt(self.0.tid, seq)),
             HoldReply::Halted => Out::err(outcome::REFUSED),
-            HoldReply::Full(id) => Out::new(outcome::NO_RESOURCE, id),
+            HoldReply::Full(seq) => Out::new(outcome::NO_RESOURCE, crate::denial::receipt(self.0.tid, seq)),
             HoldReply::NoDevice => Out::err(outcome::UNSUPPORTED),
             HoldReply::Straight => {
                 let out = azos_devif::Motor::drive(self, dir, pct);
@@ -766,7 +766,7 @@ impl azos_devif::Motor for MotorServer {
         let Some(end) = END_GATE.get() else { return Out::err(outcome::UNSUPPORTED) };
         let e = end(self.0.tid, commit, &allowed);
         let n = |v: u32| v.min(0xFFFF) as u64;
-        Out::ok([n(e.issued) << 48 | n(e.dropped) << 32 | n(e.step) << 16 | e.expired as u64, e.receipt])
+        Out::ok([n(e.issued) << 48 | n(e.dropped) << 32 | n(e.step) << 16 | e.expired as u64, crate::denial::receipt(self.0.tid, e.receipt)])
     }
 
     fn speed(&mut self, pct: u32) -> Out<()> {

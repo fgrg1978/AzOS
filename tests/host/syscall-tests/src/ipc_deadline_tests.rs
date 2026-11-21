@@ -208,6 +208,27 @@ fn admissions_for(tid: u32) -> Vec<azos_decision::Record> {
 /// every call is admitted and this test goes red at hop 2. The other canaries:
 /// compare `d < left` (a deadline that just fits, `exactly_fitting_*`, goes
 /// red); drop the record (the ring assertions go red).
+/// `tid` in a Domain of its own, as every task is.
+fn in_domain(tid: u32) -> azos_sched::domain::Key {
+    let dom = azos_sched::domain::create().expect("a free Domain");
+    azos_sched::shim_bind_domain(tid, dom);
+    dom
+}
+
+fn out_of_domain(tid: u32, dom: azos_sched::domain::Key) {
+    azos_sched::shim_unbind_domain(tid);
+    azos_sched::domain::leave(dom);
+}
+
+/// The record a refusal's receipt names: the receipt is the Domain's first,
+/// never the record's own id, and resolves for its task.
+fn receipt_record(tid: u32, receipt: u64) -> azos_decision::Record {
+    assert_eq!(receipt, 1, "the receipt is the Domain's own count");
+    let seq = azos_decision::owned::resolve(tid, receipt).expect("the receipt is kept for its task");
+    assert_ne!(seq, receipt, "not the record's id");
+    azos_decision::get(seq).expect("the receipt names a record in the ring")
+}
+
 #[test]
 fn a_two_hop_call_is_refused_at_the_hop_that_cannot_finish() {
     let _g = serial();
@@ -225,11 +246,12 @@ fn a_two_hop_call_is_refused_at_the_hop_that_cannot_finish() {
     // Hop 2: B -> C at t0 + 3 ms, B still on A's reservation (1 ms left).
     let t1 = t0 + 3 * MS;
     let lent_on_b = Lent { budget: MS, deadline: lent_by_a.deadline };
+    let dom = in_domain(b);
     let r = admit(t1, deadline, active_c, Some(lent_on_b), b, c);
     let Err(Refused { receipt, alt }) = r else { panic!("hop 2 admitted: {r:?}") };
     assert_eq!(alt, Alt::Deadline(t1 + 8 * MS), "the nearest deadline C admits");
-    assert_ne!(receipt, 0, "a refusal hands back a receipt");
-    let rec = azos_decision::get(receipt).expect("the receipt names a record in the ring");
+    let rec = receipt_record(b, receipt);
+    out_of_domain(b, dom);
     assert_eq!((rec.rule, rec.verdict, rec.subject), (Rule::CallAdmission as u8, Verdict::Refuse as u8, b));
     assert_eq!(rec.n, [deadline, t1 + 8 * MS, ALT_DEADLINE << 32 | c as u64]);
     assert_eq!(rec.rule_info().map(|i| i.name), Some("call-admission"));
@@ -316,10 +338,12 @@ fn a_nested_call_past_the_ceiling_is_refused() {
     let (s1, s2) = (0xD3_0001u32, 0xD3_0002u32);
     let (now, ceiling) = (100 * MS, 110 * MS);
     assert_eq!(effective(112 * MS, ceiling), Err(Alt::Ceiling(ceiling)));
+    let dom = in_domain(s1);
     let r = chain(now, 112 * MS, ceiling, s1, s2);
     let Err(Chain::Over(Refused { receipt, alt })) = r else { panic!("inflated deadline passed: {r:?}") };
     assert_eq!(alt, Alt::Ceiling(ceiling));
-    let rec = azos_decision::get(receipt).expect("the receipt names a record in the ring");
+    let rec = receipt_record(s1, receipt);
+    out_of_domain(s1, dom);
     assert_eq!((rec.rule, rec.verdict, rec.subject), (Rule::CallAdmission as u8, Verdict::Refuse as u8, s1));
     assert_eq!(rec.n, [112 * MS, ceiling, ALT_CEILING << 32 | s2 as u64]);
     assert_eq!(admissions_for(s1).len(), 1, "one record per refusal");

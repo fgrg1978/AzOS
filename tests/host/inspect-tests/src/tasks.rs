@@ -199,8 +199,8 @@ fn notes_of_one_slot_from_two_threads_leave_its_last_state() {
     }
 }
 
-/// The admin tree's whole shape (the task rows, the default wake ring and the
-/// decision records, as `install_inspect` builds it) fits Kconfig's default
+/// The admin tree's whole shape (the task rows, the default wake ring, the
+/// decision records and their receipts, as `install_inspect` builds it) fits Kconfig's default
 /// INSPECT_ADMIN_PAGES (16), for the default MAX_TASKS and the embedded
 /// profile's (32), with the configured DECISION_VIEW_ROWS and the top of its
 /// range (config/kernel/Kconfig.decisions).
@@ -228,6 +228,11 @@ fn the_admin_tree_fits_its_region_on_every_profile() {
                 let dir = b.dir(dec, "records")?;
                 for k in 0..decision_rows {
                     b.bytes(dir, &k.to_string(), azos_decision::PROVENANCE_SIZE, &[])?;
+                }
+                // The receipts handed to ring 3 (`azos_decision::OWNED_ROWS`).
+                let dir = b.dir(dec, "owned")?;
+                for k in 0..decision_rows / 2 {
+                    b.bytes(dir, &k.to_string(), azos_decision::OWNED_SIZE, &[])?;
                 }
                 Ok(())
             });

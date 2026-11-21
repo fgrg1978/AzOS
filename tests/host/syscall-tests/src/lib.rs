@@ -166,7 +166,7 @@ pub mod denial {
     pub fn untyped(kind: azos_abi::cap::CapType, resource: u32, need_write: bool) {
         crate::handlers::record_cap_denial(kind, resource, need_write)
     }
-    pub use crate::devhost_denial::durable_bucket;
+    pub use crate::devhost_denial::{durable_bucket, receipt};
 }
 #[path = "../../../../crates/core/syscall/src/entropy.rs"]
 pub mod entropy;

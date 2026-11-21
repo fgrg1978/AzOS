@@ -1497,21 +1497,42 @@ fn an_estop_between_hold_and_commit_refuses_the_commit_and_so_does_a_tightened_e
     GATE_REFUSES.store(true, SeqCst);
     clear_probes();
     REPLAYED.lock().unwrap().clear();
-    assert_eq!(w.spec_end(true), Out::ok([0 << 32 | 0 << 16, 6060]), "the gate's receipt comes back");
+    let dom = own_domain(&s);
+    assert_eq!(w.spec_end(true), Out::ok([0 << 32 | 0 << 16, 1]), "the caller's receipt comes back");
+    assert_eq!(azos_decision::owned::resolve(s.tid, 1), Some(6060), "and names the gate's record");
+    leave_domain(&s, dom);
     assert_eq!(REPLAYED.lock().unwrap().as_slice(), [Replayed::Refused(6060)]);
     assert!(pwm_calls().is_empty(), "a refused commit wrote the wheel");
 }
 
-/// **A refused hold keeps its receipt.** The hold gate's record id comes back
-/// as the value of `REFUSED`; a full chain's as that of `NO_RESOURCE`.
+/// The scene's task in a Domain of its own, as every task is.
+fn own_domain(s: &Scene) -> azos_sched::domain::Key {
+    let dom = azos_sched::domain::create().expect("a free Domain");
+    azos_sched::shim_bind_domain(s.tid, dom);
+    dom
+}
+
+fn leave_domain(s: &Scene, dom: azos_sched::domain::Key) {
+    azos_sched::shim_unbind_domain(s.tid);
+    azos_sched::domain::leave(dom);
+}
+
+/// **A refused hold answers the caller's receipt.** The value of `REFUSED`
+/// is the Domain's own count, which resolves to the hold gate's record; the
+/// record's id is not handed out.
 #[test]
-fn a_refused_hold_returns_the_receipts_record_id() {
+fn refused_hold_answers_a_receipt() {
     let _g = serial();
     let s = scene();
     let _spec = Spec::on(&s);
     let mut w = who(&s, 0, CapPerms::RW);
     GATE_REFUSES.store(true, SeqCst);
-    assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::new(outcome::REFUSED, 5150));
+    let dom = own_domain(&s);
+    assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::new(outcome::REFUSED, 1));
+    assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::new(outcome::REFUSED, 2));
+    assert_eq!(azos_decision::owned::resolve(s.tid, 2), Some(5150));
+    leave_domain(&s, dom);
+    assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::new(outcome::REFUSED, 0), "a task with no Domain gets none");
 }
 
 /// **The committer's authority decides, wheel by wheel.** A drive held on
