@@ -86,6 +86,32 @@ impl Cpu for X86_64 {
     fn set_percpu_base(&self, _base: usize) {
         on_x86!(cpu::set_percpu(_base), "x86_64: set_percpu_base: IA32_GS_BASE = &PerCpu[id]")
     }
+
+    #[inline(always)]
+    fn qos_max_partition(&self) -> u16 {
+        if !azos_arch_api::isa::x86_64::RDT.allowed() {
+            return 0;
+        }
+        crate::ext::qos::max_partition()
+    }
+
+    #[inline]
+    fn set_qos_tag(&self, partition: u16) -> bool {
+        crate::ext::qos::set_tag(self.percpu_base(), partition)
+    }
+
+    fn qos_controller(&self) -> azos_arch_api::qos::Controller {
+        crate::ext::qos::controller()
+    }
+
+    fn time_protect_caps(&self) -> u8 {
+        crate::ext::qos::caps()
+    }
+
+    #[inline]
+    fn time_protect(&self, mask: u8) -> u8 {
+        crate::ext::qos::flush(mask)
+    }
 }
 
 impl Interrupts for X86_64 {

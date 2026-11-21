@@ -27,6 +27,8 @@ mod boot_disk;
 pub(crate) use boot_disk::install_boot_disk;
 // kernel_main's Phase G2: CONFIG.INI, the OTA slots, the link and operator keys.
 mod persist;
+/// The cache controllers the partition plan programs (device tree).
+pub(crate) mod qos;
 pub(crate) use persist::recover_persistent_state;
 mod entropy;
 pub(crate) use entropy::*;
@@ -39,7 +41,8 @@ pub(crate) mod rtc;
 // Kconfig CAN_MCP2515: the MCP2515 found in the device tree.
 #[cfg(feature = "can-mcp2515")]
 pub(crate) mod can;
-#[cfg(any(feature = "usb-hc", feature = "can-mcp2515"))]
+// Also the partition plan's cache controllers (`qos`).
+#[cfg(any(feature = "usb-hc", feature = "can-mcp2515", feature = "soc"))]
 pub(crate) mod dt_tree;
 mod config_auth;
 pub(crate) use config_auth::*;
@@ -219,6 +222,9 @@ mod sched_ktests;
 mod blk_ktests;
 #[cfg(all(feature = "ktest", feature = "use-robot"))]
 mod ext_ktests;
+// Partition admission and time protection on the booted machine.
+#[cfg(feature = "ktest")]
+mod qos_ktests;
 #[cfg(all(feature = "ktest", not(feature = "use-robot")))]
 mod effect_ktests;
 mod board;

@@ -476,13 +476,14 @@ fn call_task_served(
                 break;
             }
             Collected::Done(code) => {
-                // Refused by a v1 accept: the server never saw the call, so
+                // Refused by a v1 accept, or by a live swap that found no
+                // donation for it: the server never saw the call, so
                 // every capability it carried comes back, on the path of a
                 // call withdrawn before it was taken (a caller that exits
                 // before this point has them revoked by its exit sweep).
                 // (`PeerDied` and `Revoked` keep their rule: every one
                 // the queued call moved is revoked.)
-                if code == i64::from(azos_ipc::ep_queue::V1_ACCEPT) {
+                if code == i64::from(azos_ipc::ep_queue::V1_ACCEPT) || code == i64::from(azos_ipc::ep_queue::DEADLOCK) {
                     give_back(server, caller_tid, &xs[..nx], got);
                 }
                 result = code;

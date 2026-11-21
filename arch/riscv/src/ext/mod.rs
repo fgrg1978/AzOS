@@ -17,6 +17,10 @@ pub mod napot;
 /// field widths (Kconfig `RV_SSQOSID`).
 pub mod ssqosid;
 
+/// Partition allocation (CBQRI capacity controllers, Kconfig `RV_CBQRI`) and
+/// time protection, behind `Cpu::qos_controller` and `Cpu::time_protect`.
+pub mod qos;
+
 /// `senvcfg`: what U-mode may do of the hart's environment (cache-block
 /// instructions, pointer masking), its trap-safe probe and the per-hart
 /// write (Kconfig `RV_SENVCFG`).

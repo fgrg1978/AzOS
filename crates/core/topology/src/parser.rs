@@ -101,7 +101,8 @@ pub enum ParseError {
     /// domain than `azos_energy`'s fixed pools hold.
     TooManyEnergyEntries,
     /// A key this format reserves (`telemetry`, `tripwire`, `ttl`,
-    /// `dtb_sha256`, `raise_effect`), well formed, that no kernel reads yet:
+    /// `dtb_sha256`, `raise_effect`, `thaws`, `wakes`), well formed, that no
+    /// kernel reads yet:
     /// refused, so a file never asks for something it would not get.
     Reserved,
     /// `raise_effect` names a class below the one the IDL declares for the
@@ -927,11 +928,17 @@ fn cap_spec_from_inline<'a>(
     let mut ops: Option<u64> = None;
     // Reserved keys, well formed: refused once the whole grant is known.
     let mut tripwire = false;
+    let mut thaws = false;
     let mut is_reserved = false;
     for (k, v) in fields {
         match k.as_str() {
             "tripwire" => match v {
                 InlineValue::Bool(b) => tripwire = *b,
+                _ => return Err(ParseError::TypeMismatch),
+            },
+            "thaws" => match v {
+                InlineValue::Str(row) if !row.is_empty() && row.len() <= crate::types::MAX_TASK_NAME_LEN => thaws = true,
+                InlineValue::Str(_) => return Err(ParseError::BadValue),
                 _ => return Err(ParseError::TypeMismatch),
             },
             "ttl" => match v {
@@ -994,6 +1001,21 @@ fn cap_spec_from_inline<'a>(
     }
     let perms = perms.unwrap_or(CapPerms::READ);
     let target = target.unwrap_or(MaybeStr::from_bytes(&[]));
+    // The row a wake source thaws out of a system suspend. A wake source is
+    // an interrupt the row is granted, or the kernel input drivers' stream,
+    // whose interrupts the kernel takes.
+    if thaws {
+        let t = target.as_bytes();
+        let source = match kind {
+            CapKind::Device => t.starts_with(b"irq.") || t.starts_with(b"msi."),
+            CapKind::MemObj => t == b"input.events",
+            _ => false,
+        };
+        if !source {
+            return Err(ParseError::BadValue);
+        }
+        is_reserved = true;
+    }
     // the drivetrain's endpoints (`motor.<wheel>`)
     // exist only in a build with the actuation profile. The seeder refuses
     // them too, but a refusal at parse time tells the OPERATOR that this
@@ -1115,6 +1137,7 @@ struct TaskExt<'a> {
     principal: Option<PrincipalKind>,
     security_boundary: bool,
     partition_id: u16,
+    time_protection: bool,
     mem_pages_max: u32,
     auditor: bool,
     receives: [MaybeStr<'a>; crate::types::MAX_IMPORTS],
@@ -1131,6 +1154,7 @@ impl Default for TaskExt<'_> {
             principal: None,
             security_boundary: false,
             partition_id: 0,
+            time_protection: false,
             mem_pages_max: 0,
             auditor: false,
             receives: [MaybeStr::from_bytes(&[]); crate::types::MAX_IMPORTS],
@@ -1154,7 +1178,9 @@ impl<'a> TaskExt<'a> {
         topology.set_last_task_auditor(self.auditor);
         // A partition id on a row that is no security boundary is refused
         // here, not when the key is read: the keys come in any order.
-        if !topology.set_last_task_boundary(self.security_boundary, self.partition_id) {
+        if !topology.set_last_task_boundary(self.security_boundary, self.partition_id)
+            || !topology.set_last_task_time_protection(self.time_protection)
+        {
             return Err(ParseError::Admission(AdmissionError::BadRow(crate::RowKind::Task)));
         }
         Ok(())
@@ -1940,9 +1966,11 @@ fn handle_task_kv<'a>(
         // (`TaskSpec::mem_pages_max`, a `u32`, refused rather than truncated;
         // 0 is no growth, said by leaving the key out). Admission checks it
         // against the base and the memory.
-        "security_boundary" | "partition_id" | "mem_pages_max" => {
+        // Time protection (`TaskSpec::time_protection`), only with the boundary.
+        "security_boundary" | "partition_id" | "mem_pages_max" | "time_protection" => {
             match key_str {
                 "security_boundary" => ext.security_boundary = bool_only(after)?,
+                "time_protection" => ext.time_protection = bool_only(after)?,
                 // Once per row: a second one would silently win.
                 "mem_pages_max" => {
                     if ext.mem_pages_max != 0 {
@@ -2726,15 +2754,17 @@ impl<'a> IslandStage<'a> {
 }
 
 /// An `[activity.NAME]` section: `task` and `trigger` (required),
-/// `period_ms`.
+/// `period_ms`, and `wakes` (reserved: a timer row that wakes its task out of
+/// a system suspend).
 struct ActivityStage<'a> {
     spec: ActivitySpec<'a>,
     seen: u16,
+    wakes: bool,
 }
 
 impl<'a> ActivityStage<'a> {
     fn new(name: MaybeStr<'a>) -> Self {
-        Self { spec: ActivitySpec { name, ..ActivitySpec::empty() }, seen: 0 }
+        Self { spec: ActivitySpec { name, ..ActivitySpec::empty() }, seen: 0, wakes: false }
     }
 
     fn kv(&mut self, line: &'a [u8]) -> Result<(), ParseError> {
@@ -2743,6 +2773,7 @@ impl<'a> ActivityStage<'a> {
             b"task" => 1,
             b"trigger" => 2,
             b"period_ms" => 4,
+            b"wakes" => 8,
             _ => return Err(ParseError::UnknownField),
         };
         claim(&mut self.seen, bit)?;
@@ -2752,7 +2783,8 @@ impl<'a> ActivityStage<'a> {
                 self.spec.trigger =
                     ActivityTrigger::from_bytes(quoted_only(after, 16)?).ok_or(ParseError::UnknownEnumValue)?
             }
-            _ => self.spec.period_ms = uint_only(after, u32::MAX as u64)? as u32,
+            4 => self.spec.period_ms = uint_only(after, u32::MAX as u64)? as u32,
+            _ => self.wakes = bool_only(after)?,
         }
         Ok(())
     }
@@ -2760,6 +2792,12 @@ impl<'a> ActivityStage<'a> {
     fn commit(self, topology: &mut Topology<'a>) -> Result<(), ParseError> {
         if self.seen & 3 != 3 {
             return Err(ParseError::MissingField);
+        }
+        if self.wakes {
+            if self.spec.trigger != ActivityTrigger::Timer {
+                return Err(ParseError::BadValue);
+            }
+            reserved()?;
         }
         topology.push_activity(self.spec).map_err(ParseError::Admission)
     }

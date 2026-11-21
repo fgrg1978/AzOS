@@ -1101,11 +1101,9 @@ impl Judge {
     }
 }
 
-// Bounded proofs (`cargo kani`, tests/host/estop-ingress-tests). HMAC-SHA256 is
-// replaced by a function the prover picks freely (`kani_stub` of that crate,
-// which keeps what it saw): each proof then holds for every tag function, and
-// what it checks about the stub's call (key, device, body) is what ties the
-// verdict to the frame's own bytes.
+// HMAC-SHA256 is stubbed (`kani_stub`): each proof holds for every tag
+// function, and the stub's arguments (key, device, body) tie the verdict to
+// the frame's bytes.
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;

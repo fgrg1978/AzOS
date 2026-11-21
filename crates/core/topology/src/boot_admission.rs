@@ -341,3 +341,46 @@ pub fn irq_inline(cpu: u32, lines: u64, cause: InlineCause, rt_rows: u64, refuse
     }
     refused
 }
+
+/// The partition ids `topo`'s rows declare, for `azos_arch_api::qos::Plan::publish`.
+pub fn partition_ids<'a>(topo: &'a Topology<'_>) -> impl Iterator<Item = u16> + 'a {
+    topo.tasks().iter().map(|t| t.partition_id).filter(|&p| p != 0)
+}
+
+/// The `partition` record of row `row` that declares `want`. `iso` is the
+/// hardware's answer (`azos_arch_api::qos::isolation`, its refusal as
+/// `Refusal::code`), `controller` the record's `kind << 16 | highest id`,
+/// `refuse` Kconfig `QOS_PARTITION_REFUSE`.
+pub fn partition_receipt(row: usize, want: u16, iso: Result<(), u8>, controller: u64, refuse: bool) -> Receipt {
+    let iso = if cfg!(feature = "partition-claims-isolation-canary") { Ok(()) } else { iso };
+    let verdict = match iso {
+        Ok(()) => Verdict::Admit,
+        Err(_) if refuse && !cfg!(feature = "partition-refuse-skipped-canary") => Verdict::Refuse,
+        Err(_) => Verdict::Place,
+    };
+    let why = iso.err().unwrap_or(0) as u64;
+    Receipt { rule: Rule::Partition, verdict, subject: row as u32 + 1, numbers: [want as u64, controller, why] }
+}
+
+/// The partition step of the boot admission, after the plan is published:
+/// one record per row that declares a partition ([`partition_receipt`],
+/// handed to `each` in row order; `isolation` answers for an id), and under
+/// `refuse` the first row that is not isolated with why, which refuses the
+/// topology.
+pub fn partition_step(
+    topo: &Topology<'_>,
+    isolation: impl Fn(u16) -> Result<(), u8>,
+    controller: u64,
+    refuse: bool,
+    mut each: impl FnMut(&Receipt),
+) -> Result<(), (usize, u8)> {
+    let mut first = None;
+    for (i, t) in topo.tasks().iter().enumerate().filter(|(_, t)| t.partition_id != 0) {
+        let r = partition_receipt(i, t.partition_id, isolation(t.partition_id), controller, refuse);
+        each(&r);
+        if r.verdict == Verdict::Refuse && first.is_none() {
+            first = Some((i, r.numbers[2] as u8));
+        }
+    }
+    first.map_or(Ok(()), Err)
+}

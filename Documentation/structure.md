@@ -218,9 +218,9 @@ The one module outside the shared set that sits outside `ext/` is aarch64's
 
 | ISA | `arch/<isa>/src/ext/` |
 |---|---|
-| riscv64 | `napot.rs` (Svnapot 64 KiB leaves), `pmp.rs` (physical memory protection), `ssqosid.rs` (the `srmcfg` resource-partition tag), `hv/` (H extension primitives) |
-| aarch64 | `mitigations.rs`, `sha2_ce.rs` (SHA-256 on the crypto extension), `tlbi_range.rs`, `wfxt.rs`, `hv/` (EL2 primitives) |
-| x86_64 | `ap_trampoline.S` (AP real-mode start), `hybrid.rs` (the core type each logical processor reports, for the energy model), `mitigations.rs`, `retpoline.rs`, `splitlock.rs`, `hv/` (SVM primitives, declared at the crate root) |
+| riscv64 | `napot.rs` (Svnapot 64 KiB leaves), `pmp.rs` (physical memory protection), `ssqosid.rs` (the `srmcfg` resource-partition tag), `qos.rs` (CBQRI cache controllers), `hv/` (H extension primitives) |
+| aarch64 | `mitigations.rs`, `qos.rs` (MPAM tag and MSCs, FEAT_SPECRES), `sha2_ce.rs` (SHA-256 on the crypto extension), `tlbi_range.rs`, `wfxt.rs`, `hv/` (EL2 primitives) |
+| x86_64 | `ap_trampoline.S` (AP real-mode start), `hybrid.rs` (the core type each logical processor reports, for the energy model), `mitigations.rs`, `qos.rs` (RDT CAT and MBA, IBPB, L1D flush), `retpoline.rs`, `splitlock.rs`, `hv/` (SVM primitives, declared at the crate root) |
 
 ### kernel/src/entry/<isa>
 

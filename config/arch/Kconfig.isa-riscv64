@@ -477,13 +477,15 @@ choice
       `asid::prepare_switch`), and only when the value differs from what the
       hart already holds: a kernel with no partitioned row writes it once per
       hart. RCID and MCID both carry the partition id. The same seam
-      (`Cpu::set_qos_tag`) is aarch64 MPAM PARTID and x86_64 RDT CLOS later.
+      (`Cpu::set_qos_tag`) is aarch64 MPAM PARTID (A64_MPAM) and x86_64 RDT
+      CLOS (X86_RDT). A tag alone isolates nothing: the CBQRI controllers
+      (RV_CBQRI) apportion by it.
       probe: used when cpu@0's device tree declares `ssqosid` AND a trap-safe
       read-and-write-back of `srmcfg` under a private stvec confirms S-mode
       reaches it (Smstateen or the firmware may withhold it); the implemented
       RCID and MCID widths are read back then, and a partition id wider than
-      either is refused (the task runs in partition 0, said once on the
-      console) instead of aliasing another partition. n: the CSR is never
+      RCID is refused (the task runs in partition 0, and the boot admission's
+      `partition` record says why) instead of aliasing another partition. n: the CSR is never
       touched, whatever the hart has. require: a hart without it is refused.
       Costs nothing when absent: one load and a branch per switch.
 
@@ -492,6 +494,30 @@ choice
     config RV_SSQOSID_PROBE
         bool "probe: use it when the boot finds it, fall back otherwise"
     config RV_SSQOSID_REQUIRE
+        bool "require: baseline; refuse to boot without it"
+endchoice
+
+choice
+    prompt "CBQRI capacity controllers (cache block masks per RCID)"
+    default RV_CBQRI_PROBE
+    help
+      The RISC-V Capacity and Bandwidth QoS Register Interface: the device
+      tree's `riscv,cbqri-capacity` nodes are cache controllers that
+      apportion capacity blocks by the RCID Ssqosid's `srmcfg` tags requests
+      with (RV_SSQOSID). Each RCID of the boot's partition plan
+      (arch/api/src/qos.rs) gets an equal, disjoint slice of the first 64
+      blocks in cc_block_mask (0x20), committed by cc_alloc_ctl (0x18)
+      CONFIG_LIMIT for each access type; cc_capabilities (0x00) gives
+      NCBLKS. Without Ssqosid the tag cannot be written and nothing is
+      programmed. Bandwidth controllers reserve rather than cap, so
+      QOS_BW_MAX_PCT does not apply to them. QEMU models no CBQRI device. n:
+      no node is read. require: a board without one is refused.
+
+    config RV_CBQRI_NEVER
+        bool "n: never use it"
+    config RV_CBQRI_PROBE
+        bool "probe: use it when the boot finds it, fall back otherwise"
+    config RV_CBQRI_REQUIRE
         bool "require: baseline; refuse to boot without it"
 endchoice
 

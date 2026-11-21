@@ -490,6 +490,9 @@ pub enum Rule {
     WaitDepth,
     /// A refused BOOTMETA was rewritten from the signed recovery image, or refused (`azos_ota::ota_repair_boot_meta`).
     BootMetaRepair,
+    /// A row's cache partition was admitted isolated, run not isolated, or
+    /// refused (`azos_topology::boot_admission::partition_step`).
+    Partition,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -914,7 +917,7 @@ pub const RULES: &[RuleInfo] = &[
         subject: "domain",
         fields: ["state", "blockers", "reason"],
         rejected_if_yes: "keep running: nothing asked for the suspend",
-        rejected_if_no: "refuse the suspend: a task holds a wake lock or an effect is still in flight",
+        rejected_if_no: "refuse the suspend: it is disabled or unsupported, a task holds a wake lock, another CPU is online, or the caller has no wake source",
     },
     RuleInfo {
         name: "battery-degrade",
@@ -1153,9 +1156,8 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "run it now anyway: waiting would miss its deadline",
     },
     RuleInfo {
-        // The subject is the Domain switched to. `from` is the Domain switched from, `to` the one switched to,
-        // `mechanism` 1 flush, 2 colour partition, 3 flush and pad to a fixed time, 0 none available on this
-        // CPU.
+        // Subject: the Domain switched to, once per mechanism set (`azos_sched::timeprot`).
+        // `mechanism`: the `azos_arch_api::qos::mech` bits that ran; Deny with 0 when none could.
         name: "time-protection",
         subject: "domain",
         fields: ["from", "to", "mechanism"],
@@ -1728,6 +1730,15 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["fw_floor", "epoch_floor", "key_seq"],
         rejected_if_yes: "-",
         rejected_if_no: "keep BOOTMETA refused: a record written from another slot, or below a floor the boot can still read, would lower the device's rollback floors",
+    },
+    RuleInfo {
+        // Subject: row index + 1. `controller`: `qos::Kind` << 16 | highest id;
+        // `why`: 0 isolated, else `qos::Refusal`. Place: run not isolated.
+        name: "partition",
+        subject: "row",
+        fields: ["partition", "controller", "why"],
+        rejected_if_yes: "run it in the default partition: the controller gives it a cache share no other partition holds",
+        rejected_if_no: "claim the partition isolated: the hardware cannot keep another Domain out of its cache share",
     },
 ];
 
