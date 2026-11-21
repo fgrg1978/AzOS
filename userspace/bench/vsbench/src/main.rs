@@ -1449,14 +1449,9 @@ fn pipe_pingpong_lane(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
     pipe_pingpong_with(abi, floor_ns, b"pipe-pingpong", || Ok(()));
 }
 
-/// `tp-pingpong`: [`pipe_pingpong_lane`] between two time-protected
-/// processes, so every round trip pays two protected switches; compare it with
-/// `pipe-pingpong` of the same run. AzOS: a kernel built with
-/// `TIME_PROTECTION` and the `tp-bench` built-in topology (the autorun row
-/// opts in; the forked child is a protected Domain of its own). Linux: the
-/// parent asks for IBPB and the L1D flush before the fork, the child inherits
-/// them, and the parent drops them after; a kernel that refuses the request
-/// gets no number.
+/// `tp-pingpong`: [`pipe_pingpong_lane`] between two time-protected processes
+/// (AzOS: `TIME_PROTECTION` and the `tp-bench` topology; Linux: IBPB and the
+/// L1D flush asked for before the fork, so the child inherits them).
 fn tp_pingpong_lane(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
     if let Err(e) = abi.time_protect_self(true) {
         fail_line(abi, b"tp-pingpong: time protection refused", e);

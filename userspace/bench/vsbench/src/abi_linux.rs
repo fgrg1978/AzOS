@@ -617,9 +617,8 @@ pub const SYS_WAIT4: usize = nr(260, 61);
 
 impl Proc for LinuxAbi {
     fn time_protect_self(&self, on: bool) -> Result<(), i64> {
-        // Speculation through indirect branches disabled = IBPB on this
-        // task's switches; the L1D flush enabled = a flush when it is
-        // switched out (needs `l1d_flush=on` on the kernel command line).
+        // Indirect-branch speculation disabled is IBPB on the task's switches;
+        // the L1D flush needs `l1d_flush=on`.
         let (ib, l1d) = if on { (PR_SPEC_DISABLE, PR_SPEC_ENABLE) } else { (PR_SPEC_ENABLE, PR_SPEC_DISABLE) };
         for (which, how) in [(PR_SPEC_INDIRECT_BRANCH, ib), (PR_SPEC_L1D_FLUSH, l1d)] {
             let rc = unsafe { syscall5(SYS_PRCTL, PR_SET_SPECULATION_CTRL, which, how, 0, 0) };
