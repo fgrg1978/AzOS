@@ -663,6 +663,18 @@ fn an_advertisement_that_could_not_come_from_this_link_changes_nothing() {
 }
 
 #[test]
+fn a_full_mtu_echo_request_is_answered() {
+    let _g = begin();
+    let me = ipv6::ipv6_link_local();
+    let mut echo = vec![128u8, 0, 0, 0, 0x12, 0x34, 0, 1];
+    echo.resize(super::ethernet::ETH_FRAME_MAX - 14 - 40, 0xa5);
+    let out = inject(frame6(OUR_MAC, FE80_PEER, me, 58, 64, echo.clone(), 2));
+    assert_eq!(out.len(), 1, "a request that fills the MTU gets its reply");
+    assert_eq!(out[0].payload.len(), echo.len());
+    assert_eq!(out[0].payload[0], 129);
+}
+
+#[test]
 fn the_global_address_answers_ping_and_neighbour_solicitation_from_itself() {
     let _g = v4_begin();
     inbound::reset();
