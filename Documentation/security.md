@@ -192,8 +192,10 @@ the table in the kernel image; a topology file cannot add one. A refusal is
 shutdown, `ota rollback` and `config set` to `WRITE` on the `power`, `ota` or
 `config` endpoint. Ring-3 tools are checked per op against the calling image's
 own capability. The recovery console is seeded with `WRITE` on the `power`,
-`config` and `ota` endpoints; its `reboot`, `shutdown`, `ota rollback` and
-`config set watchdog_ms` are all checked against that on every build. Under
+`config` and `ota` endpoints; its `reboot`, `shutdown`, `config set` (any key),
+`ota rollback`, `ota recv` and `ota keys apply` are all checked against that on
+every build. The console's `crash clear`, `swap` and `dhcp` have no endpoint to
+be checked against yet. Under
 Kconfig `CONSOLE_LOCKDOWN` (default `y` outside the development profile) the
 recovery console is left out entirely.
 
