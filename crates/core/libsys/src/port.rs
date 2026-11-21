@@ -12,7 +12,7 @@ use azos_abi::cap::{Cap, CapRef};
 use azos_abi::invoke::{DOMAIN_CREATE_PORT, DOMAIN_SELF, PORT_BIND, PORT_DESTROY, PORT_POLL};
 use azos_abi::syscall_nr::{
     port_event_decode, PortEventInfo, PORT_BIND_F_REMOVE, PORT_EVENT_PRESSURE, PORT_SRC_CALLS, PORT_SRC_DOMAIN,
-    PORT_SRC_DOORBELL, PORT_SRC_PRESSURE, PORT_SRC_RING, PORT_SRC_TIMER, SYS_PORT_WAIT,
+    PORT_EVENT_LAZY, PORT_SRC_DOORBELL, PORT_SRC_LAZY, PORT_SRC_PRESSURE, PORT_SRC_RING, PORT_SRC_TIMER, SYS_PORT_WAIT,
 };
 
 use super::{invoke, syscall3};
@@ -44,6 +44,9 @@ pub enum Source<'a> {
     /// changes level ([`pressure_level`]). One port per Domain: a second
     /// binding replaces the first.
     Pressure,
+    /// A `PORT_EVENT_LAZY` event when a call or a lend reaches a dormant lazy
+    /// row's endpoint; only the component manager may bind it.
+    Lazy,
 }
 
 /// The source types [`unbind`] removes by key.
@@ -78,6 +81,7 @@ pub fn bind(port: CapRef<'_, Port>, source: Source<'_>, key: u64) -> Result<(), 
         Source::Doorbell { region, offset } => [PORT_SRC_DOORBELL, region.raw() as u64, key, offset as u64],
         Source::Domain(d) => [PORT_SRC_DOMAIN, d.raw() as u64, key, 0],
         Source::Pressure => [PORT_SRC_PRESSURE, DOMAIN_SELF.as_raw() as u64, key, 0],
+        Source::Lazy => [PORT_SRC_LAZY, 0, key, 0],
     };
     done(invoke(port.raw(), PORT_BIND, w).0)
 }
@@ -129,6 +133,12 @@ pub fn destroy(port: CapRef<'_, Port>) -> Result<(), PortError> {
 #[inline(always)]
 pub fn pressure_level(ev: &Event) -> Option<u8> {
     (ev.source_type == PORT_EVENT_PRESSURE).then_some(ev.source_id as u8)
+}
+
+/// The topology row a `PORT_EVENT_LAZY` event names; `None` for any other event.
+#[inline(always)]
+pub fn lazy_row(ev: &Event) -> Option<u32> {
+    (ev.source_type == PORT_EVENT_LAZY).then_some(ev.source_id)
 }
 
 #[inline(always)]
