@@ -541,6 +541,36 @@ fn udp_is_masqueraded_and_the_answer_is_translated_back() {
     assert_eq!(&back[0].pkt.l4()[8..], b"answer");
 }
 
+/// A port the stack itself holds (a UDP socket, a TCP listener) is never
+/// handed out as a translated source port.
+#[test]
+fn nat_avoids_local_ports() {
+    use crate::socket::{self, SockAddr};
+    let _g = begin();
+    let flow = || out_via_wan(&udp(HOST, REMOTE, 5000, 53, b"q")).pkt.sport();
+    nat::pin_seed_for_test(0x1234_5678);
+    let first = flow();
+    for family in 0..2 {
+        nat::reset_for_test(true);
+        nat::pin_seed_for_test(0x1234_5678);
+        let held = if family == 0 {
+            let fd = socket::socket_create(azos_abi::net::SocketKind::UDP4);
+            let sa = SockAddr::v4([0; 4], first);
+            assert_eq!(socket::socket_bind(fd, &sa), 0);
+            fd
+        } else {
+            assert!(crate::tcp::listen(first) >= 0);
+            -1
+        };
+        let second = flow();
+        assert_ne!(second, first, "family {family}: handed out a port the stack holds");
+        assert!((PORT_MIN..=PORT_MAX).contains(&second));
+        if held >= 0 {
+            socket::socket_close(held);
+        }
+    }
+}
+
 /// **Discriminates.** A UDP datagram with no checksum keeps having none.
 #[test]
 fn a_udp_datagram_without_checksum_stays_without() {

@@ -120,7 +120,7 @@ fn the_installed_source_supplies_the_dns_id_and_source_port() {
     let h = SEED_A as u32;
     // The same folds `new_tx_id` and `new_source_port` apply to 32 bits.
     let want_id = ((h >> 16) ^ h) as u16;
-    let want_port = 1024 + ((h as u64 * (65536 - 1024)) >> 32) as u16;
+    let want_port = dns::source_port_at((h as u64 * dns::DNS_SOURCE_PORT_SPAN) >> 32);
     {
         let _s = install(seeded_source, SEED_A);
         assert_eq!(unanswered_query(), (want_id, want_port),

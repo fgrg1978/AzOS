@@ -56,14 +56,22 @@ const NTP_ERA0_BIT: u32 = 0x8000_0000;
 /// LI=0 (no leap), VN=4 (NTPv4), Mode=3 (client): byte 0 = 0b00_100_011.
 const NTP_FLAGS_CLIENT: u8 = 0b00_100_011;
 
-/// Timeout for a single NTP response poll (2 seconds in CLINT ticks at 10 MHz).
-const NTP_TIMEOUT_TICKS: u64 = 20_000_000;
+/// Timeout for the first NTP response poll, in seconds.
+const NTP_TIMEOUT_SECS: u64 = 2;
 
 /// Maximum retry attempts before giving up.
 const NTP_MAX_RETRIES: u32 = 3;
 
 /// Backoff multiplier between retries (ticks added per retry).
-const NTP_RETRY_BACKOFF_TICKS: u64 = azos_time::TIMER_FREQ; // +1 second per retry
+const NTP_RETRY_BACKOFF_SECS: u64 = 1;
+
+/// Poll timeout of attempt `attempt` at a tick rate of `freq`.
+pub(crate) fn poll_timeout_ticks(freq: u64, attempt: u32) -> u64 {
+    if cfg!(feature = "ntp-fixed-timeout-canary") {
+        return 20_000_000 + attempt as u64 * NTP_RETRY_BACKOFF_SECS * freq;
+    }
+    (NTP_TIMEOUT_SECS + attempt as u64 * NTP_RETRY_BACKOFF_SECS) * freq
+}
 
 struct NtpState {
     /// The server the configuration names (`set_ntp_server`).
@@ -340,7 +348,7 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
                       NTP_CLIENT_PORT, NTP_PORT, &pkt);
 
         // Poll for response with timeout
-        let timeout = NTP_TIMEOUT_TICKS + attempt as u64 * NTP_RETRY_BACKOFF_TICKS;
+        let timeout = poll_timeout_ticks(azos_time::TIMER_FREQ, attempt);
         let deadline = t1_ticks + timeout;
 
         loop {

@@ -6577,10 +6577,14 @@ mod dns_resolver {
     /// The NTP client port `udp::dispatch` intercepts; no query may use it.
     const NTP_CLIENT_PORT: u16 = 1123;
 
+    /// The TTL the far end puts on the address it answers with.
+    static ANSWER_TTL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
+
     fn begin() -> std::sync::MutexGuard<'static, ()> {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         inbound::reset();
         raw::reset();
+        ANSWER_TTL.store(60, std::sync::atomic::Ordering::Relaxed);
         azos_drv_irqchip::clint::set_test_time(200_000);
         arp::insert(SERVER_IP, SERVER_MAC);
         arp::insert(ATTACKER_IP, SERVER_MAC);
@@ -6630,7 +6634,7 @@ mod dns_resolver {
         d.extend_from_slice(&[0xC0, 0x0C]);
         d.extend_from_slice(&1u16.to_be_bytes());   // TYPE A
         d.extend_from_slice(&1u16.to_be_bytes());   // CLASS IN
-        d.extend_from_slice(&60u32.to_be_bytes());  // TTL
+        d.extend_from_slice(&ANSWER_TTL.load(std::sync::atomic::Ordering::Relaxed).to_be_bytes());
         d.extend_from_slice(&4u16.to_be_bytes());   // RDLENGTH
         d.extend_from_slice(&answer_ip);
 
@@ -6759,6 +6763,84 @@ mod dns_resolver {
             dns::resolve_with_yield("host.test", core::hint::spin_loop), Some([93, 184, 216, 34]),
             "a well-formed answer from the server we queried must resolve",
         );
+    }
+
+    /// A name is up to 253 characters in labels of up to 63: the whole-name
+    /// limit is not the label limit.
+    #[test]
+    fn long_name_resolves() {
+        let _g = begin();
+        let label = "a".repeat(60);
+        let name = format!("{label}.{label}.{label}.{}.test", "b".repeat(50));
+        assert!(name.len() > 63 && name.len() <= 253);
+        plan(&[base_plan()]);
+        assert_eq!(dns::resolve_with_yield(&name, core::hint::spin_loop), Some([93, 184, 216, 34]));
+    }
+
+    #[test]
+    fn name_limits_label_and_total() {
+        let _g = begin();
+        let too_long_label = format!("{}.test", "a".repeat(64));
+        let too_long_name = format!("{0}.{0}.{0}.{0}.tt", "a".repeat(62));
+        assert!(too_long_name.len() > 253);
+        for name in [too_long_label, too_long_name] {
+            assert_eq!(dns::resolve_with_yield(&name, core::hint::spin_loop), None);
+            assert!(sent_query().is_none(), "a name no server accepts is not asked");
+        }
+    }
+
+    /// An answer is served from the cache for its TTL, and a TTL of 0 is not
+    /// cached at all: the second lookup asks again.
+    #[test]
+    fn answers_cached_for_ttl() {
+        let hz = azos_time::TIMER_FREQ;
+        let t0 = 5_000_000;
+        let _g = begin();
+        ANSWER_TTL.store(10, std::sync::atomic::Ordering::Relaxed);
+        plan(&[base_plan()]);
+        azos_drv_irqchip::clint::set_test_time(t0);
+        assert_eq!(dns::resolve_with_yield("ttl10.test", core::hint::spin_loop), Some([93, 184, 216, 34]));
+
+        raw::reset();
+        azos_drv_irqchip::clint::set_test_time(t0 + 5 * hz);
+        assert_eq!(dns::resolve_with_yield("ttl10.test", core::hint::spin_loop), Some([93, 184, 216, 34]), "inside its TTL");
+        assert!(sent_query().is_none(), "served from the cache");
+
+        azos_drv_irqchip::clint::set_test_time(t0 + 11 * hz);
+        assert_eq!(dns::resolve_with_yield("ttl10.test", core::hint::spin_loop), None, "nobody answers the new query");
+        assert!(sent_query().is_some(), "past its TTL the server is asked again");
+    }
+
+    #[test]
+    fn zero_ttl_not_cached() {
+        let _g = begin();
+        ANSWER_TTL.store(0, std::sync::atomic::Ordering::Relaxed);
+        plan(&[base_plan()]);
+        assert_eq!(dns::resolve_with_yield("ttl0.test", core::hint::spin_loop), Some([93, 184, 216, 34]));
+        raw::reset();
+        assert_eq!(dns::resolve_with_yield("ttl0.test", core::hint::spin_loop), None);
+        assert!(sent_query().is_some(), "TTL 0 means ask again");
+    }
+
+    /// A reply to a query from a NAT-translated port would match a LAN mapping
+    /// and be forwarded: with masquerade on, no source port falls in that
+    /// range; with it off, the resolver keeps the whole range.
+    #[test]
+    fn ports_avoid_the_nat_range() {
+        let (lo, hi) = (azos_limits::NAT_PORT_MIN as u32, azos_limits::NAT_PORT_MAX as u32);
+        for nat in [true, false] {
+            let held = dns::nat_held(nat, lo, hi);
+            let span = dns::source_port_span(held);
+            assert_eq!(span, if nat { 64_512 - (hi - lo + 1) as u64 } else { 64_512 }, "nat {nat}");
+            let mut prev = 0u32;
+            for off in 0..span {
+                let p = dns::port_at(off, held) as u32;
+                assert!(p >= 1024 && p > prev, "nat {nat}: port {p}");
+                assert!(!nat || !(lo..=hi).contains(&p), "port {p} is in the NAT range");
+                prev = p;
+            }
+            assert_eq!(prev, 65535, "nat {nat}: the rest of the range is reachable");
+        }
     }
 
     /// **A forged datagram must not consume the query slot.**
@@ -7732,6 +7814,14 @@ mod ntp_client {
     /// 2020-01-01 in the NTP epoch, comfortably above the plausibility floor.
     const PLAUSIBLE_NTP_SEC: u32 = 3_786_825_600;
 
+    #[test]
+    fn ntp_timeout_follows_tick_rate() {
+        for freq in [4_000_000u64, 10_000_000, 54_000_000, 1_000_000_000] {
+            assert_eq!(ntp::poll_timeout_ticks(freq, 0), 2 * freq, "first poll lasts 2 s at {freq} Hz");
+            assert_eq!(ntp::poll_timeout_ticks(freq, 2), 4 * freq, "each retry adds 1 s at {freq} Hz");
+        }
+    }
+
     fn begin() -> std::sync::MutexGuard<'static, ()> {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         inbound::reset();
@@ -8443,6 +8533,20 @@ mod arp_tx_queue {
         arp::handle(&arp_request_from(PEER_MAC, dst), &OUR_MAC, &OUR_IP);
         assert_eq!(ipv4_frames_to(PEER_MAC).len(), 1,
                    "an incoming request carries the address too");
+    }
+
+    /// A request nobody asked for plants a binding, but a datagram to that peer
+    /// must wait for an answer to our own question, not leave for the planted MAC.
+    #[test]
+    fn planted_binding_carries_nothing() {
+        let _g = begin(3_100_000);
+        let dst = [10, 0, 0, 46];
+        arp::handle(&arp_request_from(PEER_MAC, dst), &OUR_MAC, &OUR_IP);
+        assert_eq!(arp::lookup(&dst), Some(PEER_MAC), "precondition: the request planted a binding");
+        raw::reset();
+        assert_eq!(ip::send(&OUR_MAC, &OUR_IP, &dst, ip::IP_PROTO_UDP, b"x"), 0);
+        assert!(ipv4_frames_to(PEER_MAC).is_empty(), "nothing may leave for an unasked binding");
+        assert_eq!(arp_frames(), 1, "the peer is asked for its own address");
     }
 
     /// **The deadline is checked AT DRAIN TIME too, and this is the only path
