@@ -1449,6 +1449,23 @@ fn pipe_pingpong_lane(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
     pipe_pingpong_with(abi, floor_ns, b"pipe-pingpong", || Ok(()));
 }
 
+/// `tp-pingpong`: [`pipe_pingpong_lane`] between two time-protected
+/// processes, so every round trip pays two protected switches; compare it with
+/// `pipe-pingpong` of the same run. AzOS: a kernel built with
+/// `TIME_PROTECTION` and the `tp-bench` built-in topology (the autorun row
+/// opts in; the forked child is a protected Domain of its own). Linux: the
+/// parent asks for IBPB and the L1D flush before the fork, the child inherits
+/// them, and the parent drops them after; a kernel that refuses the request
+/// gets no number.
+fn tp_pingpong_lane(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
+    if let Err(e) = abi.time_protect_self(true) {
+        fail_line(abi, b"tp-pingpong: time protection refused", e);
+        return;
+    }
+    pipe_pingpong_with(abi, floor_ns, b"tp-pingpong", || Ok(()));
+    let _ = abi.time_protect_self(false);
+}
+
 /// [`pipe_pingpong_lane`] under `label`, with `prep` run in the parent once the
 /// child exists (a scheduling policy cannot be set before the fork: a
 /// `SCHED_DEADLINE` task cannot fork). A `prep` that fails prints its reason
@@ -3692,6 +3709,11 @@ fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Threads + Uacc
     // 4f. RT7: periodic timer wake jitter, both sides. Appended
     //     before the closing floor, so no lane above moves.
     if lanes.on(b"timer") { timer_periodic_lane(abi); }
+
+    // 4g. Time protection, both sides: the pipe ping-pong between two
+    //     protected processes. Only when named (it needs its own kernel on
+    //     AzOS, and `l1d_flush=on` on Linux). Before the closing floor.
+    if !lanes.is_all() && lanes.on(b"tp") { tp_pingpong_lane(abi, floor_ns); }
 
     // 5. The floor again, at the end. Not redundant: its spread against the
     //    first measurement is this run's noise floor, and any conclusion

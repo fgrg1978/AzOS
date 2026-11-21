@@ -340,7 +340,8 @@ pub trait Abi {
 /// yield-switch), `disk` (file-write, file-wr+fsync), `uaccess`
 /// (the kernel's user-memory accesses, [`Uaccess`]), `scale` (futex calls
 /// on several harts at once, [`Scale`]; run only when named, never by an
-/// empty filter).
+/// empty filter), `tp` (tp-pingpong, [`Proc::time_protect_self`]; only when
+/// named).
 /// AzOS reads it from `/fat/VSBLANES.TXT`, Linux from its environment;
 /// `tools/bench/vsbench_compare.sh` puts it in both.
 pub struct Lanes {
@@ -709,6 +710,13 @@ pub trait Proc {
     /// pages on shrink would answer the second `brk` for free and the lane
     /// would be timing bookkeeping instead of allocation.
     fn brk_grow(&self, delta: u64) -> Result<u64, i64>;
+
+    /// Time-protect this process's context switches (`on`), or stop, for
+    /// `tp-pingpong`. Linux: `PR_SET_SPECULATION_CTRL` asks for the L1D flush
+    /// and the indirect-branch barrier (IBPB), both inherited by a fork.
+    /// AzOS: `Ok` and nothing: the protection is the image's topology row
+    /// (`time_protection`, the kernel's `tp-bench` row), not a call.
+    fn time_protect_self(&self, on: bool) -> Result<(), i64>;
 
     /// Fork a peer. `Some(true)` in the child, `Some(false)` in the parent,
     /// `None` if the fork failed. Unlike [`Ipc::spawn_peer`], the child

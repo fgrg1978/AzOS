@@ -601,6 +601,12 @@ impl Mem for LinuxAbi {
 
 // Generic ABI again: `brk` is 214 and `wait4` is 260. There is no `waitpid`.
 pub const SYS_BRK: usize = nr(214, 12);
+pub const SYS_PRCTL: usize = nr(167, 157);
+const PR_SET_SPECULATION_CTRL: usize = 53;
+const PR_SPEC_INDIRECT_BRANCH: usize = 1;
+const PR_SPEC_L1D_FLUSH: usize = 2;
+const PR_SPEC_ENABLE: usize = 1 << 1;
+const PR_SPEC_DISABLE: usize = 1 << 2;
 // `SYS_WAIT4`, used by `fork_exit_wait`. The note
 // below is kept because it records why the number was reserved before it
 // had a caller:
@@ -610,6 +616,20 @@ pub const SYS_BRK: usize = nr(214, 12);
 pub const SYS_WAIT4: usize = nr(260, 61);
 
 impl Proc for LinuxAbi {
+    fn time_protect_self(&self, on: bool) -> Result<(), i64> {
+        // Speculation through indirect branches disabled = IBPB on this
+        // task's switches; the L1D flush enabled = a flush when it is
+        // switched out (needs `l1d_flush=on` on the kernel command line).
+        let (ib, l1d) = if on { (PR_SPEC_DISABLE, PR_SPEC_ENABLE) } else { (PR_SPEC_ENABLE, PR_SPEC_DISABLE) };
+        for (which, how) in [(PR_SPEC_INDIRECT_BRANCH, ib), (PR_SPEC_L1D_FLUSH, l1d)] {
+            let rc = unsafe { syscall5(SYS_PRCTL, PR_SET_SPECULATION_CTRL, which, how, 0, 0) };
+            if rc < 0 {
+                return Err(rc as i64);
+            }
+        }
+        Ok(())
+    }
+
     fn brk_grow(&self, delta: u64) -> Result<u64, i64> {
         // Linux returns the CURRENT break when the argument is 0 or invalid,
         // which is the same query convention the Azos side uses.
