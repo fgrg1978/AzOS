@@ -9,7 +9,7 @@ description = "The Linux driver server skeleton: starts from its topology row, r
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_limits = { path = "../../../crates/core/limits" }
-azos_lx_loader = { path = "../../../crates/core/lx-loader" }
+azos_lx_loader = { path = "../../../crates/drivers/lx/loader" }
 # Its row of the foreign driver environments (window, list length).
 azos_personality = { path = "../../../crates/core/personality", features = ["foreign-drivers-lx"] }
 azos_ualloc = { path = "../../lib/ualloc" }

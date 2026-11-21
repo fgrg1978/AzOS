@@ -71,12 +71,12 @@ Source: the directories above; `Cargo.toml`, `Makefile`, `Kconfig`.
 | `libsys` | `azos_libsys` | The ring-3 syscall wrapper library. |
 | `libsys-macros` | `azos_libsys_macros` | `#[main]` and `#[test]` for ring-3 programs. |
 | `linux-abi` | `azos_linux_abi` | The pure half of the Linux personality: Linux syscall numbers, translation, and state. |
-| `lx-loader` | `azos_lx_loader` | Loader for relocatable (`ET_REL`) Linux driver modules. |
 | `mm` | `azos_mm` | Physical frames and the buddy allocator, slab / kernel heap, page tables and mappings, COW, demand paging, page cache backing, swap and compressed pool, W^X rules, the vDSO page. |
 | `ota` | `azos_ota` | A/B slot management, update image format, secure-boot checks. |
 | `percpu` | `azos_percpu` | Per-CPU areas, CPU masks and `nr_cpu_ids`. |
 | `pkg` | `azos_pkg` | Signed application packages: container, metadata, verification, admission, receipts. |
 | `recovery` | `azos_recovery` | The recovery console, a small kernel-task console on the UART. |
+| `relobj` | `azos_relobj` | Loader for relocatable (`ET_REL`) objects: layout, window placement and relocation, with a section policy and a text pass as hooks. The native module host links it; the Linux layer builds its loader on it. |
 | `sched` | `azos_sched` | Tasks and processes, EEVDF fair class, EDF/CBS real-time band, scheduling contexts, futex, seccomp profiles, timer heap, ASIDs, supervisor decisions. |
 | `stdrt` | `azos_stdrt` | The runtime under Rust `std` on `*-unknown-azos`. |
 | `sync` | `azos_sync` | Spinlocks, queued spinlocks, sleeping locks, wait queues, priority-inheritance futexes, QSBR RCU, lockdep, wait graph. |
@@ -130,7 +130,7 @@ Source: `crates/core/*/Cargo.toml` and the `//!` header of each `lib.rs`.
 | `kit` | What a driver reaches the machine through: the `Mmio`, `PortIo` and `Ticks` traits a driver is written over. |
 | `pcspk` | The PC speaker as the buzzer chip logic's PWM channel (8254 PIT channel 2). |
 | `virtio-rng` | The virtio entropy device on the virtio-mmio transport. |
-| `lx` | The Linux driver compatibility layer (not one crate): `emul/` (the Rust base), `glue/` (the C module built against a pinned Linux tree), and the lists it is checked against: `HOST_ABI` (every symbol the Linux driver server exports to modules), `DEVICE_SOURCES` (the Linux leaf drivers whose ids the hardware bus matches), `FS_EXT4_UNRESOLVED` (the imports of the ext4 module set). |
+| `lx` | The Linux driver compatibility layer (not one crate): `emul/` (the Rust base), `loader/` (the `.ko` loader over `azos_relobj`: Kbuild sections, `.modinfo` admission, the ring-3 rewrite, `__ksymtab` exports), `glue/` (the C module built against a pinned Linux tree), and the lists it is checked against: `HOST_ABI` (every symbol the Linux driver server exports to modules), `DEVICE_SOURCES` (the Linux leaf drivers whose ids the hardware bus matches), `FS_EXT4_UNRESOLVED` (the imports of the ext4 module set). |
 | `chip_source.rs` | Not a crate: a file `include!`d by the build scripts of `buzzer` and `ina219` to fingerprint their source. |
 
 Source: `crates/drivers/*/Cargo.toml` and each `lib.rs` header.

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Where a server puts each module: its text and data regions, one after the
-//! other, inside the module window (Kconfig `LX_MODULE_WINDOW_BASE` and
-//! `LX_MODULE_WINDOW_SIZE`).
+//! Where a host puts each module: its text and data regions, one after the
+//! other, inside its module window (the native hosts': Kconfig
+//! `AZ_MODULE_WINDOW_BASE` and `AZ_MODULE_WINDOW_SIZE`; a foreign
+//! environment's row gives its own).
 //!
 //! The kernel maps a region only at an exact address inside the window
 //! (`SYS_MO_MAP` with `MAP_FIXED_NOREPLACE`) and makes text executable only
 //! there (`DOMAIN_MODULE_MAP_X`); the build checks that the window lies
-//! within every relocation's reach of the server image on all three ISAs
+//! within every relocation's reach of the host image on all three ISAs
 //! (`crates/core/sched/src/process.rs`). This planner decides the addresses:
 //!
 //! * text first, at the next page (or the text's alignment, if larger);
@@ -17,14 +18,14 @@
 //! * one unmapped guard page after the data, so a module's overrun faults
 //!   instead of reaching the next module's text.
 //!
-//! Addresses are never reused: a server loads its modules once, at start.
+//! Addresses are never reused: a host loads its modules once, at start.
 //!
 //! The build can fix the addresses ahead: [`Window::place`] run once over a
-//! whole module set gives each module a **slot**, and a server then places
+//! whole module set gives each module a **slot**, and a host then places
 //! the modules it loads with [`Window::place_in`], each at its own slot
 //! whatever subset it loads. A module's relocated text then depends only on its
 //! own slot and its dependencies' (themselves slotted), so the digest the
-//! build computed for it holds for any subset (Kconfig `LX_MODULE_MAP_PER_ID`).
+//! build computed for it holds for any subset.
 
 use crate::Layout;
 
