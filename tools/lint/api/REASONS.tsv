@@ -23,3 +23,5 @@ idl	1	IDL #[unstable] ops (OpInfo::unstable, SERVE_UNSTABLE): additions only (+2
 idl	1	IDL: Unsupported status for an unserved unstable op, UNSTABLE_OP_BASE, OpInfo::served, unstable_layout: additions only (+4 -0 ~0)
 devif	2	CAN Frame: len, ts_ns, frame-kind flags, check_send (ABI v1 reservation) (+12 -2 ~1)
 topology	1	IRQ thread booking at boot admission (+14 -0 ~0)
+azmod	2	Isa re-exported from azos_relobj (the loader split from the Linux layer); relobj snapshot added (+1 -1 ~1)
+relobj	1	Isa re-exported from azos_relobj (the loader split from the Linux layer); relobj snapshot added (+112 -0 ~0)
