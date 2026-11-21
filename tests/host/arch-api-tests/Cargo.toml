@@ -24,6 +24,8 @@ azos_crypto = { path = "../../../crates/core/crypto" }
 # so this crate's `unexpected_cfgs` lint recognizes it (the pulled file
 # never turns the feature on; nothing here sets it).
 [features]
+# `azos_arch_api::qos::tag` masks instead of refusing: `unfit_tag_is_refused` fails.
+qos-tag-masked-canary = ["azos_arch_api/qos-tag-masked-canary"]
 its-skip-mapti = []
 # Same for `sysregs.rs` (pulled for `cpu.rs`): the gate's IRQ-order canary.
 irq-nomem-canary = []

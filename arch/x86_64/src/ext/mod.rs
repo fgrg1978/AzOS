@@ -9,6 +9,10 @@ pub mod hybrid;
 /// Speculation mitigations (Kconfig `X86_MIT_*`): the pure decision, then the
 /// MSR half, which is x86_64 only.
 pub mod mitigations;
+/// Partition allocation (RDT CAT and MBA, Kconfig `X86_RDT`) and time
+/// protection (IBPB, the L1D flush), behind `Cpu::qos_controller` and
+/// `Cpu::time_protect`.
+pub mod qos;
 /// The indirect-branch thunk of `X86_MIT_SPECTRE_V2` = probe.
 #[cfg(target_arch = "x86_64")]
 pub mod retpoline;

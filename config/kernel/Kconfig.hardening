@@ -407,3 +407,87 @@ config SYSCALL_VDSO_ONLY
       (third-party code runs in ring 3 there); n on General.
 
       AzOS-micro (no MMU) has no vDSO, so the option does not exist there.
+
+# ---------------------------------------------------------------------------
+# Resource partitions and time protection
+# ---------------------------------------------------------------------------
+
+config QOS_PARTITIONS_MAX
+    int "Partition ids one topology may use (the cache-partition plan)"
+    range 1 63
+    default 8
+    help
+      The boot admission makes a plan of the partition ids the topology's
+      rows declare (`partition_id`): each gets an equal, disjoint,
+      contiguous slice of the cache controller's capacity bitmask, and the
+      default partition 0 (every other Domain, the kernel) the first one
+      (arch/api/src/qos.rs). A row whose id is past this many, or past what
+      the bitmask has bits for, is not isolated (QOS_PARTITION_REFUSE).
+      Costs two bytes a slot.
+
+config QOS_CONTROLLERS_MAX
+    int "Memory-mapped cache controllers the boot programs"
+    range 1 32
+    default 8
+    help
+      How many device-tree cache controllers (riscv64 CBQRI capacity
+      controllers, aarch64 MPAM MSCs) the boot records and programs with the
+      partition plan. A controller past this many is said on the console and
+      left unprogrammed, so no partition counts as isolated by it: the
+      controllers' smallest width and id range is what admission sees, and
+      a missing one would make that a lie. Costs 16 bytes a slot.
+
+config QOS_BW_MAX_PCT
+    int "Memory-bandwidth cap of each non-default partition, percent (0: leave it)"
+    range 0 100
+    default 0
+    help
+      Where the controller caps bandwidth (x86_64 MBA, an MPAM MSC with
+      MBW_PART), each partition of the plan is held to this share of it.
+      0 writes nothing: bandwidth is not partitioned, only capacity.
+
+config QOS_PARTITION_REFUSE
+    bool "Refuse a partitioned row the hardware cannot isolate"
+    default y if SECURITY_HARDENED || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    help
+      A topology row that declares `partition_id` asks for a cache share no
+      other Domain holds. When the machine cannot give it one (no tag, a
+      tag with no allocation controller behind it, an id past the hardware
+      or the plan), the boot admission refuses the topology and a later
+      spawn of such a row is refused, each with a `partition` decision
+      record that says why. n: the row runs in the default partition and
+      the record says "not isolated". On by default in the postures that
+      defend against third-party code (Hardened and above), where a
+      declared isolation that silently is not would mislead the topology's
+      author.
+
+config TIME_PROTECTION
+    bool "Time protection between opted-in Domains"
+    default n
+    help
+      A topology row with `time_protection = true` puts its Domain (and the
+      Domains created beneath it) in a protected group. When a hart
+      switches into a protected Domain and the last protected Domain whose
+      state it still holds is of another group (whatever ran in between),
+      the switch flushes what the CPU allows: the L1 data cache (x86_64
+      X86_L1D_FLUSH), the branch predictors (x86_64 X86_IBPB, aarch64
+      A64_SPECRES; riscv64 has no architected way), and counts the cache
+      partitions of step QOS_PARTITION when the two Domains hold distinct
+      isolated ones. With TIME_PROTECTION_PAD_NS the switch is padded to a
+      fixed time. Each Domain gets a `time-protection` decision record the
+      first time each set of mechanisms runs for it, naming the set, or
+      "none" (a Deny) when nothing could run. Costs one load and a branch
+      per switch while no row opts in; a protected switch costs its
+      flushes (vsbench `tp_switch`). n: the key is read and nothing runs.
+
+config TIME_PROTECTION_PAD_NS
+    int "Pad a protected switch to this many nanoseconds (0: no pad)"
+    range 0 1000000
+    default 0
+    help
+      With TIME_PROTECTION, a protected switch spins with interrupts masked
+      until this long after it began, so its duration does not depend on
+      how much state the flushes found. A switch whose flushes took longer
+      is not padded: the record leaves the pad bit out and the overrun is
+      counted. Every nanosecond here is taken from the incoming task on
+      every protected switch.
