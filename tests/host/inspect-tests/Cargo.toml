@@ -18,6 +18,9 @@ azos_decision = { path = "../../../crates/core/decision" }
 # TID of the task woken in a public wake row, and `a_public_reader_never_sees_a_task_id`
 # must fail.
 wake-public-tid-canary = []
+# `kernel/src/boot/inspect_metrics.rs`: the canary build puts every Domain's
+# decision counts in the public tree, and `public_tree_has_no_decisions` must fail.
+decision-metrics-public-canary = []
 # `kernel/src/boot/inspect_tasks.rs` (included by path): the canary build writes a
 # task slot's change at the next refresh, not where it happens, and
 # `a_change_is_listed_before_the_note_returns` must fail.

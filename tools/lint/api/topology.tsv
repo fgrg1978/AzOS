@@ -412,7 +412,7 @@ memory::fn units_for	const fn units_for(frames: u64, page_size: u64) -> u64
 memory::struct MemReport	struct MemReport
 memory::struct RowMem	struct RowMem<'a>
 neverallow::const Env::BUILD	const BUILD: Self = Self { desktop: azos_limits::USE_DESKTOP }
-neverallow::const RULES	const RULES: [Rule; 12] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#25dc10ef94
+neverallow::const RULES	const RULES: [Rule; 13] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#055d272daf
 neverallow::enum Holder	enum Holder
 neverallow::enum Holder/Role(Role)	
 neverallow::enum Holder/Row(&'static str)	
@@ -875,6 +875,7 @@ types::field TaskSpec.auditor	bool
 types::field TaskSpec.caps_count	u32
 types::field TaskSpec.caps_start	u32
 types::field TaskSpec.class_name	MaybeStr<'a>
+types::field TaskSpec.export_decisions	bool
 types::field TaskSpec.exports_count	u32
 types::field TaskSpec.exports_start	u32
 types::field TaskSpec.imports_count	u32
@@ -1113,6 +1114,7 @@ types::fn Topology::set_last_task_abi	fn set_last_task_abi(&mut self, abi: Perso
 types::fn Topology::set_last_task_auditor	fn set_last_task_auditor(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_boundary	fn set_last_task_boundary(&mut self, security_boundary: bool, partition_id: u16) -> bool
 types::fn Topology::set_last_task_closure	fn set_last_task_closure(&mut self, rows: &[MaybeStr<'a>]) -> Result<(), AdmissionError>
+types::fn Topology::set_last_task_export_decisions	fn set_last_task_export_decisions(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_exports	fn set_last_task_exports(&mut self, entries: &[ExportSpec<'a>]) -> Result<(), AdmissionError>
 types::fn Topology::set_last_task_imports	fn set_last_task_imports(&mut self, names: &[MaybeStr<'a>]) -> Result<(), AdmissionError>
 types::fn Topology::set_last_task_instances	fn set_last_task_instances(&mut self, n: u16) -> bool

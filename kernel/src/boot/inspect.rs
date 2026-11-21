@@ -43,7 +43,6 @@
 //!        balance/{...}}
 //! memory/{page_size, pages_total, pages_free, pages_used, peak_user_pages,
 //!         quota_refusals, budget_growths, domains}
-//! decisions/{recorded, deny_dropped}
 //! system/, fs/, drivers/, chaos/                                            (inspect_views.rs)
 //! devices/<handle>/{name, identity, state, driver, base, size, irq}          (hwbus.rs)
 //! metrics/{trace, sched, energy, net, memory, decisions, syscalls, storage}   (inspect_metrics.rs)
@@ -52,7 +51,8 @@
 //! Admin tree: `sched/tasks/<row>/{tid, name, state, priority, parent}`
 //! (`inspect_tasks`), `wake/{now_us, rN}` (WAKE_RING_ENTRIES: the wake log
 //! with the task IDs the public region does not carry,
-//! `inspect_metrics::build_admin_wake`) and `decisions/records/<n>`
+//! `inspect_metrics::build_admin_wake`), `metrics/decisions/*` (every Domain's
+//! decision counts, never in the public region) and `decisions/records/<n>`
 //! (`inspect_views::build_admin`). Its shape is built once, as the public
 //! one's is; it is never rebuilt.
 //!
@@ -119,8 +119,6 @@ struct Ids {
     quota_refusals: NodeId,
     budget_growths: NodeId,
     domains: NodeId,
-    recorded: NodeId,
-    deny_dropped: NodeId,
 }
 
 struct State {
@@ -279,7 +277,7 @@ pub(crate) fn install_inspect(num_cpus: usize) {
     // The admin tree's shape, once: the task rows, the wake log, the records.
     let mut shape = inspect_tasks::Shape::EMPTY;
     #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
-    let mut records = [NodeId::ROOT; super::inspect_views::DECISION_ROWS];
+    let mut records = super::inspect_views::AdminDecisions::EMPTY;
     let admin = admin.map(|(w, at)| {
         let mut wake = AdminWake::NONE;
         let r = w.rebuild(|b| {
@@ -441,9 +439,6 @@ fn build_public(b: &mut Builder<'_, 'static>, cpus: usize) -> Result<Ids, Error>
     let budget_growths = b.u64(mem, "budget_growths", 0)?;
     let domains = b.u64(mem, "domains", 0)?;
 
-    let dec = b.dir(root, "decisions")?;
-    let recorded = b.u64(dec, "recorded", 0)?;
-    let deny_dropped = b.u64(dec, "deny_dropped", 0)?;
 
     // The system's identity and counters; the topology's wiring is in the
     // view regions (`inspect_views::install_views`).
@@ -489,7 +484,7 @@ fn build_public(b: &mut Builder<'_, 'static>, cpus: usize) -> Result<Ids, Error>
 
     Ok(Ids {
         refreshes, ready, blocked, running, runq, blocked_on, rt, balance, moved, rt_load, pages_total, pages_free,
-        pages_used, peak_user_pages, quota_refusals, budget_growths, domains, recorded, deny_dropped,
+        pages_used, peak_user_pages, quota_refusals, budget_growths, domains,
     })
 }
 
@@ -546,8 +541,6 @@ impl State {
         put(ids.quota_refusals, azos_sched::mm_quota_refusals() as u64);
         put(ids.budget_growths, azos_sched::mm_budget_growths() as u64);
         put(ids.domains, azos_sched::domain::count() as u64);
-        put(ids.recorded, azos_decision::total());
-        put(ids.deny_dropped, azos_decision::deny_dropped_total());
         bad += inspect_metrics::refresh(w);
         bad += super::inspect_views::refresh(w);
         bad += super::hwbus::inspect_refresh(w);

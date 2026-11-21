@@ -1147,6 +1147,10 @@ actuation-smoke = ["qemu", "use-robot", "azos_devhost/actuation-smoke", "azos_sa
 # public wake row. Declared for the lint and the compiler's cfg check; only
 # `tests/host/inspect-tests` enables it (its own feature of the same name).
 wake-public-tid-canary = []
+# `kernel/src/boot/inspect_metrics.rs`: the canary build puts every Domain's
+# decision counts in the public region. Declared for the lint and the
+# compiler's cfg check; only `tests/host/inspect-tests` enables it.
+decision-metrics-public-canary = []
 # `deadline-refusal-canary`: the default topology declares two 60% `hard_rt`
 # tasks on one CPU, so boot must stop at "Topology install FAILED: Deadline(..)".
 # Its own feature, not part of `qemu`: `qemu` must still boot.

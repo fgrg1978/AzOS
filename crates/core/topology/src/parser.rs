@@ -1137,6 +1137,8 @@ struct TaskExt<'a> {
     time_protection: bool,
     mem_pages_max: u32,
     auditor: bool,
+    /// `export_decisions`, once per row.
+    export_decisions: Option<bool>,
     lazy: bool,
     receives: [MaybeStr<'a>; crate::types::MAX_IMPORTS],
     receives_len: usize,
@@ -1163,6 +1165,7 @@ impl Default for TaskExt<'_> {
             time_protection: false,
             mem_pages_max: 0,
             auditor: false,
+            export_decisions: None,
             lazy: false,
             receives: [MaybeStr::from_bytes(&[]); crate::types::MAX_IMPORTS],
             receives_len: 0,
@@ -1187,6 +1190,7 @@ impl<'a> TaskExt<'a> {
         topology.set_last_task_principal(self.principal);
         topology.set_last_task_mem_pages_max(self.mem_pages_max);
         topology.set_last_task_auditor(self.auditor);
+        topology.set_last_task_export_decisions(self.export_decisions == Some(true));
         if self.lazy {
             topology.set_last_task_lazy().map_err(ParseError::Admission)?;
         }
@@ -2033,6 +2037,16 @@ fn handle_task_kv<'a>(
                 return Err(ParseError::Unsupported);
             }
             ext.auditor = bool_only(after)?;
+            Ok(())
+        }
+        // The row's Domain lets its decision records leave the machine
+        // (`TaskSpec::export_decisions`). Once per row: a second one would
+        // silently win, and the answer decides what a peer reads.
+        "export_decisions" => {
+            if ext.export_decisions.is_some() {
+                return Err(ParseError::BadValue);
+            }
+            ext.export_decisions = Some(bool_only(after)?);
             Ok(())
         }
         // The endpoint names the row may be handed a call

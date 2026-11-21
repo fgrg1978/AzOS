@@ -11,6 +11,7 @@ description = "Host-side tests for the Decisions object: the interface and its c
 [dependencies]
 azos_idl = { path = "../../../crates/core/idl" }
 azos_decisions = { path = "../../../userspace/lib/decisions" }
+azos_abi = { path = "../../../crates/core/abi" }
 # `durable`: the refusals under test go down the durable path, as in every preset;
 # `security`: the security copy, which every kernel build has.
 azos_decision = { path = "../../../crates/core/decision", features = ["durable", "security"] }
@@ -58,6 +59,12 @@ canary-decision-exact-version = ["azos_decision/canary-decision-exact-version"]
 canary-decision-any-major = ["azos_decision/canary-decision-any-major"]
 canary-decision-critical-skipped = ["azos_decision/canary-decision-critical-skipped"]
 canary-decision-exact-length = ["azos_decision/canary-decision-exact-length"]
+# The decision server resolves a receipt whatever task asks (`owned` tests).
+canary-resolve-any-task = []
+# The decision server answers a gateway's export-only call from every Domain's records (`owned::export_`).
+canary-export-unfiltered = []
+# A record of any subject is taken for a Domain's (`owned::export_`).
+canary-export-any-subject = ["azos_decision/canary-export-any-subject"]
 
 [profile.release]
 overflow-checks = true

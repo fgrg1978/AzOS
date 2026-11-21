@@ -270,6 +270,10 @@ pub const SHM_KLOG_SEC: u32 = 0x5354_0011;
 /// no region answers it yet.
 pub const SHM_KLOG_TEL: u32 = 0x5354_0013;
 
+/// The sticky badge of a gateway's export-only right on `endpoint.decisions`:
+/// answered from the records of Domains whose rows export them, and no other.
+pub const DECISIONS_EXPORT_BADGE: u32 = 1 << 30;
+
 /// `SYS_CAP_INFO(ty::SHM, SHM_INSPECT_NAMES)`: the handle of this task's
 /// `Cap<Shm>` to the name server's view of the topology (`MemObj
 /// inspect.names`), an introspection tree only a row that declares it holds.

@@ -236,5 +236,7 @@ page-16k = ["azos_mm/page-16k"]
 cap-close-no-gen-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 confirm-evaluated-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap.rs.
+sticky-badge-dropped-canary = []
 
 [dev-dependencies]

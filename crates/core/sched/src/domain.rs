@@ -359,6 +359,8 @@ struct Domain {
     pledge: AtomicU32,
     /// The mask bits that have refused a call and left their durable receipt.
     refused: AtomicU32,
+    /// Receipts handed back to the Domain's tasks ([`hand_out`]): the last one's id.
+    receipts: AtomicU64,
     /// The Port told when the frame budget changes level (a lock, not atomics:
     /// the three words go together, set by a member and read by the reclaim
     /// task; a leaf lock, taken alone and never around another).
@@ -411,6 +413,7 @@ impl Domain {
             written: AtomicU64::new(0),
             pledge: AtomicU32::new(PLEDGE_ALL),
             refused: AtomicU32::new(0),
+            receipts: AtomicU64::new(0),
             pressure_port: SpinLock::new(None),
             login_grant: SpinLock::new(None),
             partition: AtomicU16::new(0),
@@ -483,6 +486,9 @@ const FLAG_ISOLATED: u32 = 4;
 /// [`Domain::flags`]: the Domain is time-protected from every other
 /// time-protected Domain ([`set_time_protection`]).
 const FLAG_TIME_PROTECT: u32 = 8;
+/// [`Domain::flags`]: the row lets the Domain's decision records leave the
+/// machine through a gateway (`TaskSpec::export_decisions`, [`exports_decisions`]).
+const FLAG_EXPORT_DECISIONS: u32 = 16;
 
 /// Table index of `key` (what the capability store indexes its tables by).
 #[inline(always)]
@@ -576,6 +582,7 @@ pub fn create_child(parent: Key) -> Option<Key> {
         WAKES_ENDED.fetch_add(WAKES[i].swap(0, Ordering::Relaxed), Ordering::Relaxed);
         d.pledge.store(get(parent).map_or(PLEDGE_ALL, |p| p.pledge.load(Ordering::Acquire)), Ordering::Relaxed);
         d.refused.store(0, Ordering::Relaxed);
+        d.receipts.store(0, Ordering::Relaxed);
         // A child runs where its creator does until its own row says
         // otherwise, isolated as much as its creator, and time-protected if
         // its creator is.
@@ -1326,7 +1333,53 @@ fn refuse(d: &Domain, key: Key, mask: u32, tid: u32, door: Door, nr: u64, bit: u
     // The durable bucket is the Domain's, as `handlers::durable_bucket`: N threads
     // of one program share one burst. Canary `pledge-per-tid-canary`: the task's.
     let bucket = if cfg!(feature = "pledge-per-tid-canary") { tid } else { key };
-    azos_decision::record_keyed(Rule::Pledge, verdict, tid, bucket, [u64::from(mask), door.refused(), nr]);
+    let seq = azos_decision::record_keyed(Rule::Pledge, verdict, tid, bucket, [u64::from(mask), door.refused(), nr]);
+    hand_out(key, tid, seq);
+}
+
+/// The receipt of record `seq`, a refusal of task `tid` of the Domain `key`, as
+/// ring 3 gets it: the Domain's next id (from 1), kept with the record for a
+/// reader of the records (`azos_decision::owned`) and published in `tid`'s
+/// per-task vDSO page ([`RECEIPT_PAGE_HOOK`]). 0 when the record was stored
+/// nowhere, `key` names no live Domain, or Kconfig `DECISION_OWN_IDS` is off.
+/// The record's own id counts every Domain's decisions and is never the
+/// answer (canary `receipt-global-id-canary`: it is).
+pub fn hand_out(key: Key, tid: u32, seq: u64) -> u64 {
+    if cfg!(feature = "receipt-global-id-canary") || GLOBAL_ID_CANARY.load(Ordering::Relaxed) {
+        return seq;
+    }
+    if !azos_decision::OWN_IDS || seq == 0 {
+        return 0;
+    }
+    let Some(d) = get(key) else { return 0 };
+    let id = d.receipts.fetch_add(1, Ordering::Relaxed) + 1;
+    azos_decision::owned::own(azos_decision::Owned { seq, tid, domain: key, id });
+    if let Some(f) = RECEIPT_PAGE_HOOK.get() {
+        f(tid, id);
+    }
+    id
+}
+
+/// Runtime canary `canary=receipt-global-id`: [`hand_out`] answers the
+/// record's id.
+static GLOBAL_ID_CANARY: AtomicBool = AtomicBool::new(false);
+
+/// Arm `canary=receipt-global-id` (boot only).
+pub fn canary_receipt_global_id() {
+    GLOBAL_ID_CANARY.store(true, Ordering::Relaxed);
+}
+
+azos_common::ro_hook! {
+    /// Write a receipt [`hand_out`] gave task `tid` into its per-task vDSO
+    /// page (`azos_mm::vdso::task_page_set_last_decision`, reached through the
+    /// task's slot, which this module does not know). Set once at boot;
+    /// unset, the page keeps 0.
+    pub static RECEIPT_PAGE_HOOK: fn(u32, u64);
+}
+
+/// Register the [`RECEIPT_PAGE_HOOK`]. Call once, during boot.
+pub fn set_receipt_page_hook(f: fn(u32, u64)) {
+    RECEIPT_PAGE_HOOK.set(f);
 }
 
 /// Why [`pledge_narrow`] changed nothing.
@@ -1627,6 +1680,25 @@ pub fn set_security_boundary(key: Key, on: bool) {
             d.flags.fetch_and(!FLAG_SECURITY_BOUNDARY, Ordering::Relaxed);
         }
     }
+}
+
+/// Let the decision records of the Domain `key` names leave the machine (or
+/// not), from its row.
+pub fn set_export_decisions(key: Key, on: bool) {
+    if let Some(d) = get(key) {
+        if on {
+            d.flags.fetch_or(FLAG_EXPORT_DECISIONS, Ordering::Relaxed);
+        } else {
+            d.flags.fetch_and(!FLAG_EXPORT_DECISIONS, Ordering::Relaxed);
+        }
+    }
+}
+
+/// May the decision records of the Domain `key` names leave the machine? One
+/// load, no lock (the record view asks it where a record is written). `false`
+/// for a key that names no live Domain.
+pub fn exports_decisions(key: Key) -> bool {
+    get(key).is_some_and(|d| d.flags.load(Ordering::Relaxed) & FLAG_EXPORT_DECISIONS != 0)
 }
 
 /// Take the one handle a relationship may mint for the Domain `key` names:

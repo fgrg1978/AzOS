@@ -456,7 +456,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // `SYS_SPAWN_EX` checks: a process tree needs it, and no other native image
     // but the shell and `vsbench` lists the call; and, on x86_64, the POST port
     // its `ioport` mode opens (`DEVICE_IOPORT_ENABLE`) and, in `revoked`,
-    // closes again (`SYS_CAP_CLOSE`).
+    // closes again (`SYS_CAP_CLOSE`); its `receipt` mode maps its vDSO task
+    // page, pledges and is refused `DOMAIN_UPTIME`.
     ImageProfile {
         image: "ABICHILD.ELF",
         syscalls: sys_nrs![
@@ -466,7 +467,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_FOREIGN_ENTRY, SYS_FOREIGN_RESUME,
         ],
         audit: false,
-        ops: inv_ops![MEMOBJ_ACQUIRE, NODE_OPENAT, NODE_READ, DOMAIN_SUBREAPER, DOMAIN_SOCKET, NODE_RECVFROM, NODE_SENDTO, DOMAIN_WAIT, DEVICE_IOPORT_ENABLE],
+        ops: inv_ops![MEMOBJ_ACQUIRE, NODE_OPENAT, NODE_READ, DOMAIN_SUBREAPER, DOMAIN_SOCKET, NODE_RECVFROM, NODE_SENDTO, DOMAIN_WAIT, DEVICE_IOPORT_ENABLE, DOMAIN_VDSO_MAP, DOMAIN_PLEDGE, DOMAIN_UPTIME],
         ifaces: NO_IFACES,
     },
     // The benchmark's server, `endpoint.bench`.

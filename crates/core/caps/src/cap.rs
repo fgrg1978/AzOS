@@ -478,13 +478,20 @@ pub struct CapExt {
     /// when the capability was granted: a call through it is refused once the
     /// device's generation has moved on. 0: none.
     pub gen: u16,
-    /// Reserved: eight more permission bits.
+    /// Bit [`CapExt::STICKY`]: the badge is the kernel's and every copy keeps
+    /// it; the other bits are reserved (eight more permission bits).
     pub rights_hi: u8,
 }
 
 impl CapExt {
     /// No badge, nothing reserved in use.
     pub const NONE: Self = CapExt { badge: 0, gen: 0, rights_hi: 0 };
+    /// `rights_hi` bit: the badge is sticky. A holder with `DUP` may derive a
+    /// copy of the badged capability, and the copy's badge is the one it asks
+    /// for with the source's bits added, sticky too: no copy is less marked
+    /// than the kernel's grant (`endpoint.decisions`' export-only right,
+    /// `azos_devif::decisions`).
+    pub const STICKY: u8 = 1;
 
     /// The word as stored.
     #[inline(always)]
@@ -3734,9 +3741,16 @@ impl CapTable {
             return Err(CapError::Revoked);
         }
         let src = self.ext_of(handle).ok_or(CapError::Stale)?;
-        if !SLOT_EXT || badge == 0 || src.badge != 0 || !perms.contains(CapPerms::DUP) {
+        let sticky = src.rights_hi & CapExt::STICKY != 0;
+        if !SLOT_EXT || badge == 0 || (src.badge != 0 && !sticky) || !perms.contains(CapPerms::DUP) {
             return Err(CapError::MissingPerms);
         }
+        let ext = if sticky {
+            let kept = if cfg!(feature = "sticky-badge-dropped-canary") { 0 } else { src.badge };
+            CapExt { badge: badge | kept, rights_hi: CapExt::STICKY, ..CapExt::NONE }
+        } else {
+            CapExt { badge, ..CapExt::NONE }
+        };
         let sw = self.warrant_of(handle).ok_or(CapError::Stale)?;
         let src_ref = azos_decision::warrant_ref(owner_key, handle.slot(), handle.generation());
         let spec = DeriveSpec { rights: Some(rights), expiry_ns, caveats: *caveats, ..DeriveSpec::SAME };
@@ -3747,7 +3761,7 @@ impl CapTable {
         // A quota is shared out, not copied: the copy takes the source's count.
         let (caveats, taken) = self.split_quota_for_copy(handle, w.caveats)?;
         w.caveats = caveats;
-        let Some(h) = self.grant_warranted(kind, granted, resource, CapExt { badge, ..CapExt::NONE }, w) else {
+        let Some(h) = self.grant_warranted(kind, granted, resource, ext, w) else {
             self.refund_quota_copy(handle, &taken);
             return Err(CapError::NoSpace);
         };

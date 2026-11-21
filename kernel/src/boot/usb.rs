@@ -1225,14 +1225,14 @@ mod host {
         if refused > seen && seen < REFUSED_LOGGED_MAX {
             match st.usb.last_refusal() {
                 Some(r) => kprintln!(
-                    "[USB] admission refused an interface: {:04x}:{:04x} class {:02x}:{:02x}:{:02x} on root port {}: no [usb.*] row admits it (decision record usb-authorize, receipt #{})",
+                    "[USB] admission refused an interface: {:04x}:{:04x} class {:02x}:{:02x}:{:02x} on root port {}: no [usb.*] row admits it (decision record usb-authorize{})",
                     r.vid_pid >> 16,
                     r.vid_pid & 0xffff,
                     r.triple >> 16,
                     (r.triple >> 8) & 0xff,
                     r.triple & 0xff,
                     r.root_port,
-                    r.receipt
+                    if r.receipt == 0 { ", not stored" } else { "" }
                 ),
                 None => kprintln!("[USB] admission refused an interface: no [usb.*] row admits it (decision record usb-authorize)"),
             }

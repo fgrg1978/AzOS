@@ -1045,6 +1045,17 @@ pub fn grant_badged<T: CapTarget>(
     grant_in(tid, T::TYPE, perms, resource, CapExt { badge, ..CapExt::NONE }, warrant).map(Cap::from_raw)
 }
 
+/// [`grant_badged`] with a sticky badge ([`CapExt::STICKY`]): every copy
+/// derived from it keeps `badge`.
+pub fn grant_badged_sticky<T: CapTarget>(tid: u32, perms: CapPerms, resource: u32, badge: u32) -> Option<Cap<T>> {
+    if !crate::cap::SLOT_EXT || badge == 0 {
+        return None;
+    }
+    let warrant = Warrant { flags: Warrant::STAMPED, ..Warrant::ROOT };
+    grant_in(tid, T::TYPE, perms, resource, CapExt { badge, rights_hi: CapExt::STICKY, ..CapExt::NONE }, warrant)
+        .map(Cap::from_raw)
+}
+
 /// [`grant_badged`] (a badge of 0 is no badge) for a capability whose
 /// warrant carries an `OP_MASK` caveat of `ops`: the ops of the interface the
 /// holder may call (`cap::caveat::OP_MASK`, on an endpoint the kernel hosts).

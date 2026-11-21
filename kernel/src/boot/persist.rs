@@ -266,14 +266,14 @@ pub(crate) fn recover_persistent_state() {
                 if azos_crypto::secure_channel::link_provisioning_enforced() {
                     azos_records::kerr!("[SECCHAN] FATAL: companion link has no key — {} — \
                                link-provisioning-enforced is compiled in, refusing to boot \
-                               (decision {})",
-                        link_key_reason, receipt);
+                               ({})",
+                        link_key_reason, recorded(receipt));
                     loop { azos_arch::Cpu::wait_for_interrupt(&azos_arch::ARCH); }
                 }
                 azos_records::kwarn!("[SECCHAN] WARNING: companion link has no key — {} \
                            (link-provisioning-enforced not compiled in — booting anyway, \
-                           the link stays down; decision {})",
-                    link_key_reason, receipt);
+                           the link stays down; {})",
+                    link_key_reason, recorded(receipt));
             }
         }
 
@@ -340,4 +340,11 @@ pub(crate) fn recover_persistent_state() {
     }
     azos_fs::inode_leak_probe();
     kprintln!();
+}
+
+/// The console's word for a refusal's record: its id counts every Domain's
+/// decisions and stays off the console, which ring 3 reads.
+#[cfg(feature = "use-robot")]
+fn recorded(receipt: u64) -> &'static str {
+    if receipt == 0 { "decision not stored" } else { "decision recorded" }
 }
