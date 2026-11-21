@@ -488,6 +488,8 @@ pub enum Rule {
     /// futex or an IPC call; a kernel mutex cannot fail, so its wait goes on
     /// (Admit) and inheritance stops at the bound.
     WaitDepth,
+    /// A refused BOOTMETA was rewritten from the signed recovery image, or refused (`azos_ota::ota_repair_boot_meta`).
+    BootMetaRepair,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -907,7 +909,7 @@ pub const RULES: &[RuleInfo] = &[
         subject: "domain",
         fields: ["state", "blockers", "reason"],
         rejected_if_yes: "keep running: nothing asked for the suspend",
-        rejected_if_no: "refuse the suspend: a task holds a wake lock or an effect is still in flight",
+        rejected_if_no: "refuse the suspend: it is disabled or unsupported, a task holds a wake lock, another CPU is online, or the caller has no wake source",
     },
     RuleInfo {
         name: "battery-degrade",
@@ -1713,6 +1715,14 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["kind", "owner", "links"],
         rejected_if_yes: "refuse the wait: a kernel mutex cannot fail, so its caller would have no answer to act on",
         rejected_if_no: "let the task sleep behind the chain: its priority would stop at the bound, an inversion nobody is told of",
+    },
+    RuleInfo {
+        // Subject: `azos_ota::RepairRefusal`'s code, 0 when written.
+        name: "boot-meta-repair",
+        subject: "refusal",
+        fields: ["fw_floor", "epoch_floor", "key_seq"],
+        rejected_if_yes: "-",
+        rejected_if_no: "keep BOOTMETA refused: a record written from another slot, or below a floor the boot can still read, would lower the device's rollback floors",
     },
 ];
 

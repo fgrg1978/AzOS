@@ -1,144 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-domain capability tables, indexed by **domain slot**.
+//! Per-domain capability tables, indexed by domain slot, not TID.
 //!
-//! Each domain (`azos_sched::domain`: a process and its threads) owns one
-//! [`crate::cap::CapTable`]; the kernel reaches it through this module's
-//! accessors, which resolve a TID to its task's domain. The table is
-//! **dense**: one table per task slot at most, made from a retained cache
-//! when the slot is first claimed and kept for the lifetime of the kernel.
+//! TIDs are monotone and wrap only at 2^32, while `MAX_TASKS` is small. A
+//! TID-indexed table would run out at the `MAX_TASKS`-th creation and every
+//! typed call would answer `Invalid`. Threads of a process share one table.
+//! Exec changes TIDs, not the domain, so the table does not move. Domain
+//! slots are recycled: [`OWNER`] records the domain key, and every accessor
+//! wipes on mismatch, so a new domain cannot inherit the previous caps even
+//! if task creation never calls [`reset`]. A thread's exit leaves the table;
+//! the last member's wipes it.
 //!
-//! Memory cost: a pointer per slot (`MAX_TASKS × 8 B`) in BSS, plus one
-//! table for each slot a domain has used; with `MM_PRELOAD_CACHES` the cache
-//! is filled to `MAX_TASKS` tables at boot.
+//! Delete is not revoke. A close or an exit frees that slot only; copies
+//! stay, re-hung under the freed slot's parent (a root's copies become
+//! roots). A move takes the copies with it. Only [`revoke`] frees the
+//! subtree. A slot knows only its parent, so a delete that leaves copies
+//! records a re-parent row; a full row table revokes the copies instead.
 //!
-//! # Why slot-indexed and not TID-indexed
+//! A weak warrant, and everything derived from it, resolves as `READ|MAP`.
+//! Nothing clears the bit. A weak slot has neither `DUP` nor `TRANSFER`.
+//! [`mark_weak`] makes every later grant into that table weak.
 //!
-//! TIDs are **monotone**: `scheduler.rs` does
-//! `NEXT_TID = NEXT_TID.wrapping_add(1)` and never reissues a low value until
-//! it has wrapped 2^32, while `MAX_TASKS` is small. A table indexed by TID
-//! would run out of index space at the `MAX_TASKS`-th task creation, which any
-//! long-running system reaches through ordinary task churn, and every typed-cap
-//! call would answer `Invalid` from then on (fail-closed, but the capability
-//! path would be dead).
+//! Caveats only accumulate: a dup, move, or mint copies the source list, and
+//! a transfer may only append. A receiver with no free caveat block is
+//! refused before the sender loses anything.
 //!
-//! The domain slot index (`0..MAX_TASKS`) is the quantity that is actually
-//! bounded by `MAX_TASKS`, so that is what indexes the array. The cost is a
-//! `azos_sched::idx_for_tid` lookup — an O(64) unsynchronised scan of
-//! `TASK_VALID`/`TASKS` — and one load of the task's domain key on every
-//! capability operation, with no lock and no interrupt toggling.
-//!
-//! # Threads, exec and slot reuse
-//!
-//! Every thread of a process is in its domain, so they resolve to one table
-//! with no leader indirection; an exec by a thread that takes its process
-//! over changes TIDs and task slots, not the domain, so the table does not
-//! move. Domain slots, unlike TIDs, *are* recycled. [`OWNER`] records which
-//! domain key (slot and generation) a table currently belongs to and every
-//! accessor lazily wipes the table when it finds a mismatch — so a new
-//! domain can never inherit the previous one's caps, even on a path that
-//! skips [`reset`]. This is deliberate belt-and-braces:
-//! `crates/core/sched`'s task-creation path cannot be modified from here, so
-//! correctness must not depend on it calling us.
-//!
-//! # Lifecycle
-//!
-//! - Every domain slot has an always-present, initially-empty `CapTable`
-//!   from boot.
-//! - `task_exit` calls `azos_ipc::task_release_all`, which calls [`reset`]
-//!   — see that function's doc for the ordering constraint that makes it
-//!   land on the right table. A thread's exit leaves the table alone; the
-//!   last member's wipes it.
-//! - Any accessor that observes a table whose recorded owner differs from
-//!   the domain being looked up wipes it first (see above).
-//!
-//! # The warrant tree
-//!
-//! Every slot records the slot it was derived from (`cap::Warrant`): a dup
-//! transfer ([`move_caps`]) and a badged mint ([`mint_badged`]) derive, with
-//! rights, deadline and quota only narrowing; a move keeps the warrant it
-//! carries. **Delete is not revoke (seL4's rule).** A
-//! capability that a task closes, or that goes with the task's exit, frees its
-//! own slot and nothing else: what was derived from it, in any domain, stays
-//! alive and keeps what it maps, hung under the freed slot's own parent (a
-//! root's copies become roots), with the rights, deadline, quota and caveats
-//! of its own warrant. Only an explicit revoke ([`revoke`], `SYS_CAP_REVOKE`
-//! through [`revoke_derived`]) frees the subtree below a slot, across domains:
-//! the slots that were derived from it are found by [`sweep`], and each holder
-//! is told (the table's pending notice, delivered as the `Revoked` answer to
-//! the next refused use of a dead handle).
-//!
-//! | how a slot is freed | its copies |
-//! |---|---|
-//! | `SYS_CAP_CLOSE` (`CapTable::delete`), an exec's `delete_where`, the exit wipe ([`reset`], a table claimed over its previous owner), [`delete_moved`] | stay, under the slot's parent |
-//! | a MOVE out of the slot ([`move_cap`], [`move_caps`]) | stay, under the capability's new slot |
-//! | [`revoke`], [`revoke_derived`], the generation-wrap sweep ([`revoke_index_in_every_table`]) | go |
-//! | the sweep's own free of a slot below a revoked one | go |
-//!
-//! A slot only knows its parent, so a delete that leaves copies behind records
-//! a re-parent row (`cap::forward_push`): the freed slot's reference and the
-//! reference its copies now hang under. The row lets the chain walk and the
-//! sweep treat the deleted slot as the link it was until the sweep has
-//! re-parented every copy and retires it ([`sweep`]). The row table is
-//! bounded; a delete that finds it full revokes its copies instead (fails
-//! closed). A copy installed while a row stands names the live ancestor, not
-//! the deleted link (`warrant_settle`).
-//!
-//! **Weak warrants.** A warrant with `Warrant::WEAK`
-//! and everything derived from it resolves with its rights masked to `READ`
-//! and `MAP` (`slot_word::perms`); a derive or move keeps the bit and nothing
-//! clears it. A weak slot has neither `DUP` nor `TRANSFER` to give, so it
-//! cannot be delegated away. A shadow
-//! task's table is marked ([`mark_weak`]) so that every slot granted into it,
-//! by any minter, is weak.
-//!
-//! **Caveats (macaroon-style attenuation).** A warrant also carries up to four
-//! conditions on a use (`cap::Caveats`: expiry, quota, op mask, a receipt the
-//! device must have left, and the kinds reserved for node identity and
-//! declassification). A dup, a move and a badged mint (with caveats of its own:
-//! [`mint_badged_caveated`], the derive a verified remote token becomes a
-//! local capability through) copy the source's list whole and a transfer
-//! ([`CapXfer::caveats`]) may only append to it, so a copy is never less
-//! restricted than its source; a transfer whose receiver has no free caveat
-//! block is refused before the sender loses anything.
-//!
-//! **Use is checked, the sweep cleans up.** A capability derived from a
-//! revoked one is refused on its next use even before the sweep has freed it:
-//! `cap::revocation_in_flight` (two relaxed loads) says whether some revocation
-//! is not yet confirmed swept, and only then does a resolve walk the parent
-//! chain of the slot it is trusting ([`warrant_step`], at most
-//! `WARRANT_DEPTH_MAX` links, each a lock-free read of the ancestor's owner,
-//! slot word and parent). While one is in flight the resolve cache
-//! (`CapTable::word_grants`) grants nothing, so the full resolve decides. With
-//! none in flight a resolve is what it was plus the two loads. The sweep is
-//! what frees the slots, tells their holders, and confirms the window shut.
-//!
-//! The sweep is iterative and bounded. A slot only knows its parent, so the
-//! descendants are found by scanning; one pass over the tables, one lock at a
-//! time, frees every slot whose parent is dead (the parent's domain no longer
-//! owns its table, or the slot no longer holds the referenced generation) and
-//! hangs every slot whose parent was deleted under the deleted slot's own
-//! parent. Passes repeat until one changes nothing, which confirms the
-//! revocations it started from and retires the re-parent rows it covered. A
-//! chain is at most `WARRANT_DEPTH_MAX` links, so that is at most
-//! `WARRANT_DEPTH_MAX + 1` passes of `MAX_TASKS x MAX_CAPS_PER_TASK` slot
-//! loads, and a table with no derived slot costs one load. It is correct
-//! against a concurrent derive because a derive holds both tables' locks and
-//! checks its source alive. A delete of a slot with copies (a close, an exec's
-//! `delete_where`, the exit wipe) owes the sweep through the same flag, without
-//! opening the revocation window: nothing is refused for it.
-//!
-//! A move out of a slot something was derived from takes the copies along (the
-//! capability, with its place in the tree, is the receiver's now): they hang
-//! under its new slot, and the moved capability keeps its own parent, so
-//! revoking an ancestor, or the capability itself where it is now, still
-//! reaches them.
-//!
-//! # Concurrency
-//!
-//! One spinlock per table. Different domains acquiring different tables
-//! never contend. The same task's syscall path is single-threaded
-//! per CPU, so contention on a single table is rare.
+//! A use walks the parent chain while a revocation is in flight
+//! (`WARRANT_DEPTH_MAX` links), and the resolve cache grants nothing then.
+//! The sweep is what frees the slots. It is correct against a concurrent
+//! derive because a derive holds both tables' locks and checks its source
+//! alive. One spinlock per table.
 
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
@@ -152,12 +43,10 @@ use crate::cap::{
     Caveats, Fate, Warrant, MAX_CAPS_PER_TASK, WARRANT_DEPTH_MAX,
 };
 
-/// A domain slot's capability table and the lock its writers take.
+/// A domain slot's table and the lock its writers take.
 ///
-/// The lock sits beside the table rather than around it: the table's slots
-/// are atomic words (`CapTable`'s docs), so a reader holding no lock
-/// ([`read_table`], Kconfig RCU_QSBR) and a writer holding this one never
-/// alias a `&mut`. Writers still exclude each other, as before.
+/// The lock sits beside the table: slots are atomic words, so a lock-free
+/// reader ([`read_table`], RCU_QSBR) and a writer never alias a `&mut`.
 pub struct TableCell {
     lock: SpinLock<()>,
     table: CapTable,
@@ -185,10 +74,8 @@ impl TableCell {
     }
 }
 
-/// Per-slot capability tables, each made when its slot is first claimed. They
-/// are a security cache: a table is never freed or moved, so a stale reference
-/// to one can only meet another table (and `Locked`'s `'static` borrow holds).
-/// All-zero is the empty state of a `CapTable` (host test `empty_table_is_all_zero`).
+/// Tables made when a slot is first claimed. Never freed or moved, so a
+/// stale reference can only meet another table. All-zero is empty.
 struct CapTables {
     p: [AtomicPtr<TableCell>; MAX_TASKS],
 }
@@ -211,8 +98,7 @@ fn cell_source() -> *mut TableCell { CELL_CACHE.alloc_zeroed() }
 #[cfg(all(target_os = "none", feature = "cap-table-cross-type-canary"))]
 fn cell_source() -> *mut TableCell { UNTYPED_CELLS.alloc_zeroed().cast() }
 
-/// Host: a pool as large as the static array was, plus room for the cells
-/// that lose a race to install.
+/// Host pool, plus room for the cells that lose a race to install.
 #[cfg(not(target_os = "none"))]
 fn cell_source() -> *mut TableCell {
     use core::cell::UnsafeCell;
@@ -270,8 +156,7 @@ impl CapTables {
     }
 }
 
-/// A slot reached through its owner has its table (the claim that set the
-/// owner made it first); any other index is a kernel bug, as out of range was.
+/// A slot reached through its owner has a table. Any other index is a bug.
 impl core::ops::Index<usize> for CapTables {
     type Output = TableCell;
     #[inline(always)]
@@ -295,25 +180,15 @@ pub fn table_addr(tid: u32) -> Option<usize> {
     slot_for(tid).map(|i| &CAP_TABLES[i] as *const TableCell as usize)
 }
 
-/// Domain key currently owning each table. `NO_OWNER` = never used or
-/// released.
-///
-/// Key 0 names no domain (`azos_sched::domain::NONE`), so it is safe as the
-/// vacant marker.
+/// Domain key owning each table. `0` names no domain, so it is the vacant marker.
 const NO_OWNER: u32 = 0;
 const FRESH_OWNER: AtomicU32 = AtomicU32::new(NO_OWNER);
 static OWNER: [AtomicU32; MAX_TASKS] = [FRESH_OWNER; MAX_TASKS];
 
-// ── Kernel memory charged to the Domain (KMEM-CHARGE) ──────────────────────
-//
-// The kernel keeps memory for a Domain: this table, the endpoints it creates,
-// the MemObjs it holds. Each is charged to the Domain's ledger
-// (`azos_sched::domain::kmem_charge`), against the `kmem_kib` of its row. The
-// ledger lives in `azos_sched`, which the host suites that pull this file
-// replace with stand-ins; so the store, the endpoints and the MemObjs reach it
-// through two hooks registered at boot (the pattern of [`MoveHook`]), and a
-// harness without them charges nothing. A class is a byte, equal to
-// `azos_mm::budget::KmemClass` (the kernel asserts it where it registers).
+// Kernel memory charged to the Domain, against the row's `kmem_kib`. The
+// ledger lives in `azos_sched`, so this file reaches it through hooks a
+// harness may leave unset (then nothing is charged). A class byte equals
+// `azos_mm::budget::KmemClass`.
 
 /// [`kmem_charge`] class: the Domain's capability table.
 pub const KMEM_CAP_TABLE: u8 = 0;
@@ -328,9 +203,8 @@ pub const KMEM_PORT: u8 = 5;
 /// [`kmem_charge`] class: a block call's bounce buffer.
 pub const KMEM_BOUNCE: u8 = 6;
 
-/// Charge `bytes` of `class` to the Domain `key` names, all or nothing:
-/// `false` when its kernel-memory limit would be passed. A key that names no
-/// Domain is not billed.
+/// Charge `bytes` of `class` to Domain `key`, all or nothing. A key that
+/// names no Domain is not billed.
 pub type KmemChargeHook = fn(key: u32, class: u8, bytes: u64) -> bool;
 /// Give `bytes` of `class` back to the Domain `key` names.
 pub type KmemDischargeHook = fn(key: u32, class: u8, bytes: u64);
@@ -346,9 +220,8 @@ azos_common::ro_hook! {
     static KMEM_CHARGE_ATOMIC_HOOK: KmemChargeHook;
 }
 
-/// Register the charge for contexts that may hold a spinlock or run with
-/// interrupts off or on a real-time path: it records a refusal in the lock-free
-/// ring only (`azos_sched::domain::kmem_charge_atomic`). Boot, once.
+/// Charge for a context that may hold a spinlock or run with interrupts off.
+/// A refusal is recorded in the lock-free ring only. Boot, once.
 pub fn set_kmem_atomic_hook(charge: KmemChargeHook) {
     KMEM_CHARGE_ATOMIC_HOOK.set(charge);
 }
@@ -369,10 +242,9 @@ pub fn set_kmem_hooks(charge: KmemChargeHook, discharge: KmemDischargeHook) {
     KMEM_CHARGE_HOOK.set(charge);
 }
 
-/// Charge `bytes` of `class` to the Domain `key` names. The ledger itself is
-/// lock-free, but a refusal writes a decision record that may flush to the
-/// medium: call this BEFORE taking a spinlock, never under one
-/// (`azos_sched::domain` documents the order). `true` with no hook registered.
+/// Charge `bytes` of `class` to Domain `key`. A refusal may flush a decision
+/// record: call this before taking a spinlock, never under one. `true` with
+/// no hook registered.
 #[inline]
 pub fn kmem_charge(key: u32, class: u8, bytes: u64) -> bool {
     match KMEM_CHARGE_HOOK.get() {
@@ -381,24 +253,21 @@ pub fn kmem_charge(key: u32, class: u8, bytes: u64) -> bool {
     }
 }
 
-/// Give `bytes` of `class` back to the Domain `key` names. Atomic
-/// subtractions only: safe under any lock.
+/// Give `bytes` of `class` back. Atomic subtractions only: safe under any lock.
 pub fn kmem_discharge(key: u32, class: u8, bytes: u64) {
     if let Some(f) = KMEM_DISCHARGE_HOOK.get() {
         f(key, class, bytes);
     }
 }
 
-/// The key of the Domain task `tid` runs in; `0` (no Domain, nothing billed)
-/// for a TID with no live task, the kernel's own owners among them.
+/// Domain key of `tid`. `0` (nothing billed) when no live task.
 #[inline]
 pub fn domain_key_of(tid: u32) -> u32 {
     azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain)
 }
 
-/// A kernel-memory ledger for the host suites that pull this file: per
-/// `(key, class)` bytes, a limit per key, the hooks installed once. A suite
-/// that never calls [`install`](kmem_fake::install) charges nothing.
+/// Host ledger: bytes per `(key, class)`, a limit per key. Nothing is
+/// charged until [`install`](kmem_fake::install).
 #[cfg(test)]
 pub mod kmem_fake {
     use std::sync::Mutex;
@@ -465,9 +334,8 @@ pub mod kmem_fake {
 /// Bytes a Domain is charged for owning a capability table.
 const KMEM_TABLE_BYTES: u64 = core::mem::size_of::<TableCell>() as u64;
 
-/// What happened to a capability, as the [`CapEventHook`] is told.
-/// `slot` is a table's index (its domain's slot), the identity a holder
-/// has here; `resource` is the slot's packed resource as stored.
+/// What happened to a capability. `slot` is the domain's table index;
+/// `resource` is the packed resource as stored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CapEvent {
     /// The capability left `slot`'s table without moving anywhere: a
@@ -481,22 +349,13 @@ pub enum CapEvent {
     Wiped { slot: usize },
 }
 
-/// Told about every [`CapEvent`], with the affected table lock(s) still held,
-/// so no later operation on the same capability can run between the change
-/// and the hook. It may take a pool lock (table → pool is the established
-/// nesting, `port_destroy_cap`'s), must not take a cap-table lock, and must
-/// not block. The kernel registers `port::port_cap_event`: a port binding
-/// made through a capability dies when that capability is revoked and
-/// follows it when it moves.
+/// Told of every [`CapEvent`] with the table lock(s) still held. May take a
+/// pool lock (table then pool), must not take a cap-table lock, must not block.
 pub type CapEventHook = fn(CapEvent);
 
-/// The object half of a MOVE: called once for every MOVE entry of a
-/// transfer that landed (not for a DUP entry, and not for a self-move), after
-/// both tables are unlocked, with the kind and resource of the capability that
-/// moved and the TIDs of the tables it went between. A MemObj hands its
-/// references, charge and ownership to the receiver and drops the sender's
-/// mapping (`memobj::memobj_moved`). Registered once at boot; a harness that
-/// does not register one moves capabilities only.
+/// Called once per landed MOVE (not a DUP, not a self-move), after both
+/// tables are unlocked. A MemObj hands its references to the receiver.
+/// Unregistered, capabilities move and objects do not.
 pub type MoveHook = fn(kind: crate::cap::CapType, resource: u32, from_tid: u32, to_tid: u32);
 
 azos_common::ro_hook! {
@@ -701,47 +560,21 @@ pub fn table_slot(tid: u32) -> Option<usize> {
     slot_for(tid)
 }
 
-/// Resolve `tid` to the index of its domain's table, wiping the table first
-/// if it still belongs to a previous domain.
+/// Index of `tid`'s domain table, wiping it first if a previous domain still
+/// owns it. `None` for a TID with no live task, including 0.
 ///
-/// Returns `None` for a TID with no live task — including TID 0 (idle /
-/// "no current task"). That is fail-closed and correct: nothing in
-/// `kernel/src` grants typed caps before the first task exists.
-///
-/// **On the unsynchronised scan.** `idx_for_tid` reads `TASK_VALID`/`TASKS`
-/// without `PoolGuard`, by the same convention the APS dispatch path and
-/// the TID-directed wakes already use — this change puts that read on every
-/// typed-cap syscall, so the reasoning deserves to be written down.
-/// `alloc_slot` sets `TASK_VALID[i] = true` *before* `task.tid` is assigned,
-/// so a concurrent scan can see a claimed slot still carrying its previous
-/// occupant's TID. That is harmless here only because TIDs are **monotone**:
-/// a slot is freed by `do_schedule` after the exiting task is left for good,
-/// so a stale slot value is always a dead TID, and `slot_for` is only ever
-/// called with a live one (`current_task_tid()`, or the exiting TID at hook
-/// time while its slot is still valid). Correctness rests on that
-/// monotonicity, not on the read being atomic — so the 2^32 TID wrap that
-/// `scheduler.rs` already documents as accepted is the one case where a scan
-/// could match the wrong slot.
-///
-/// Was split into a side-effect-free lookup half (`resolve_only`) plus this
-/// claiming half so that the former `delegate` path could cross-check a
-/// caller-chosen target TID before either of its two resolutions was allowed
-/// to wipe a table. `delegate` and `SYS_CAP_GRANT` were removed
-/// (boot-only caps); every remaining caller here always names a
-/// live TID it already trusts (`current_task_tid()`, or the exiting TID at
-/// hook time), so the split's reason is gone and the two halves are merged
-/// back.
+/// `idx_for_tid` reads `TASK_VALID`/`TASKS` without `PoolGuard`. `alloc_slot`
+/// sets the valid bit before `task.tid`, so a scan can see the previous TID.
+/// Harmless only because TIDs are monotone and this is called with a live
+/// one: a stale value is a dead TID. The 2^32 wrap is the one case a scan
+/// can match the wrong slot.
 fn slot_for(tid: u32) -> Option<usize> {
     slot_owner(tid).map(|(table, _)| table)
 }
 
-/// [`slot_for`], with the key of the domain that owns the table it resolved
-/// to. For the calls that write into another task's table and re-check it
-/// under the lock ([`still_owned`]).
-///
-/// Lazy reset on reuse: `swap` makes the claim atomic against another hart
-/// resolving the same table concurrently, so exactly one caller observes the
-/// stale owner and performs the wipe.
+/// [`slot_for`] plus the owning domain key. Callers that write another
+/// task's table re-check with [`still_owned`]. The claim is one `swap`, so
+/// exactly one caller wipes a stale owner.
 #[inline]
 fn slot_owner(tid: u32) -> Option<(usize, u32)> {
     if tid == NO_OWNER {
@@ -756,14 +589,10 @@ fn slot_owner(tid: u32) -> Option<(usize, u32)> {
     claim_table(table, key).then_some((table, key))
 }
 
-/// Make `key` the owner of table `table`, wiping what the previous owner left.
-/// KMEM-CHARGE: the table is kernel memory kept for the Domain, charged ONCE,
-/// by the claim that wins, before the table's lock is taken; `false`, nothing
-/// claimed and the table untouched, when the Domain's ledger refuses it
-/// (the caller then fails like it does for a task with no Domain). A claim
-/// that loses the race to another thread of the same Domain gives its charge
-/// back and finds the table claimed. The table's charge is not given back
-/// at the Domain's end: its ledger dies with it.
+/// Make `key` the owner, wiping what the previous owner left. Charged once,
+/// by the claim that wins, before the table lock. `false` (nothing claimed)
+/// when the ledger refuses. A lost race gives the charge back. The charge
+/// is not returned at the Domain's end: the ledger dies with it.
 #[inline]
 fn claim_table(table: usize, key: u32) -> bool {
     let mut prev = OWNER[table].load(Ordering::Acquire);
@@ -788,11 +617,7 @@ fn claim_table(table: usize, key: u32) -> bool {
     true
 }
 
-/// After locking table `table`, resolved for the domain `owner`: is it still
-/// `owner`'s? `false` when the domain's last member exited in between
-/// ([`reset`]) or another domain took the table: the caller must not write
-/// into it, and resolves again. For the calls that write into another task's
-/// table ([`grant`], [`move_cap`], [`revoke`]).
+/// After locking, is `table` still `owner`'s? `false` means do not write.
 #[inline]
 fn still_owned(table: usize, owner: u32) -> bool {
     OWNER[table].load(Ordering::Acquire) == owner
@@ -812,9 +637,7 @@ fn wipe_claimed(table: usize, key: u32, prev: u32) {
     notices();
 }
 
-/// Post the endpoint notices the last change left pending
-/// (`cap::senders`) and run the subtree sweep it owes ([`sweep`]), with no
-/// table lock held. One load each when none is.
+/// Deliver pending notices and run an owed [`sweep`], with no table lock held.
 #[inline(always)]
 fn notices() {
     crate::cap::senders::flush();
@@ -829,14 +652,9 @@ fn wref(key: u32, h: CapHandle) -> u64 {
     warrant_ref(key, h.slot(), h.generation())
 }
 
-/// One link of a warrant chain ([`CapTable::chain_alive`]): the parent
-/// reference `r` names, resolved. `Some(next)` when the slot is still the one
-/// it named (its domain owns its table, the slot holds the referenced
-/// generation), `next` being that slot's own parent (0 at a root); `None` when
-/// it is not. A reference with no domain has nothing to outlive. A slot that
-/// was DELETED, not revoked, is still a link of the chain for as long as its
-/// children are not hung under its own parent yet (a re-parent row): the link
-/// is then the slot they will hang under. Lock-free reads, and the row table's
+/// One link of a warrant chain. `Some(next)` when the slot is still the one
+/// named (`next` is its parent, 0 at a root). A deleted slot stays a link
+/// while a re-parent row holds its children. Lock-free, plus the row table's
 /// leaf lock for a dead reference.
 pub(crate) fn warrant_step(r: u64) -> Option<u64> {
     match step_slot(r) {
@@ -859,9 +677,7 @@ fn step_slot(r: u64) -> Option<u64> {
     }
 }
 
-/// The warrant depth of the live slot the reference `r` names (0 for no
-/// domain: a root), `None` when it names none. What a slot re-parented under
-/// it is one link below.
+/// Depth of the live slot `r` names (0 for a root). `None` when it names none.
 pub(crate) fn ref_depth(r: u64) -> Option<u8> {
     let key = (r >> 32) as u32;
     if key == NO_OWNER {
@@ -1071,27 +887,13 @@ fn call_quota(tid: u32, handle: CapHandle, give_back: bool) -> Result<(), CapErr
     .unwrap_or(Err(CapError::Stale))
 }
 
-/// Run `f` on `tid`'s table **for reading**, without its lock when Kconfig
-/// RCU_QSBR is on.
+/// Run `f` on `tid`'s table for reading, without its lock when RCU_QSBR is on.
 ///
-/// What makes it safe without the lock: each slot is one atomic word
-/// (`CapTable`), so `f` sees every slot it reads whole, as of some instant
-/// between a writer's stores; the tables are static, never freed; and what
-/// a slot names is an id, or an index plus a generation the object's pool
-/// re-checks, so an answer read just before a concurrent revoke is the
-/// answer the lock would have given a moment earlier.
-///
-/// **No read section.** Nothing a table holds is reclaimed, so there is
-/// nothing for a grace period to protect, and the read costs no preemption
-/// guard (measured: about 30 instructions on riscv64, on every typed
-/// syscall). A closure that goes on to dereference memory freed through
-/// `call_rcu` opens its own `azos_sync::qsbr::read()` (the endpoint objects
-/// of N5 are the first such memory).
-///
-/// For a task's own table (`current_task_tid()`), or any other: a table
-/// whose recorded owner is not the task's domain (a reused table not yet
-/// claimed) takes the locked path ([`with_table`]), which claims it.
-/// With RCU_QSBR off it is [`with_table`].
+/// Each slot is one atomic word and tables are never freed, so `f` sees a
+/// slot whole. What a slot names is re-checked by the object's pool. Nothing
+/// a table holds is reclaimed, so there is no grace period and no preemption
+/// guard; a closure that then touches `call_rcu` memory opens its own read
+/// section. A table not yet claimed by this domain takes the locked path.
 #[inline]
 pub fn read_table<R>(tid: u32, f: impl FnOnce(&CapTable) -> R) -> Option<R> {
     if azos_limits::RCU_QSBR {
@@ -1115,13 +917,8 @@ pub fn read_own_table<R>(f: impl FnOnce(&CapTable) -> R) -> Option<R> {
     read_locked(tid, f)
 }
 
-/// [`with_table`] as the read paths' fallback, out of line: the lock-free
-/// path keeps a small frame (measured: the inlined fallback's registers
-/// were saved on every SYS_CAP_INFO). With RCU_QSBR on it is the cold
-/// path, and each caller's copy holds only its closure: the claim, lock,
-/// unlock and notices are one shared copy. With it off it is the only path,
-/// kept whole (measured: the two shared calls cost the cap-lookup lane 18
-/// instructions).
+/// [`with_table`] as the read paths' fallback, out of line so the lock-free
+/// path keeps a small frame. With RCU_QSBR off this is the only path.
 #[inline(never)]
 fn read_locked<R>(tid: u32, f: impl FnOnce(&CapTable) -> R) -> Option<R> {
     if !azos_limits::RCU_QSBR {
@@ -1156,8 +953,7 @@ fn read_slot(tid: u32) -> Option<usize> {
     if tid == NO_OWNER {
         return None;
     }
-    // The caller's own TID (the common case: `current_task_tid()`) names
-    // the slot the scheduler already knows.
+    // The caller's own TID names the slot the scheduler already knows.
     let idx = match azos_sched::current_task_slot() {
         Some((i, t)) if t == tid => i,
         _ => azos_sched::idx_for_tid(tid)?,
@@ -1324,13 +1120,9 @@ pub fn grant_like_between(from: u32, handle: CapHandle, to: u32, resource: u32, 
     Some(copy)
 }
 
-/// Make `tid`'s table a shadow task's (a topology row with `shadow = true`):
-/// every capability in it, held now or granted later by any minter, is weak
-/// (`Warrant::WEAK`) and resolves read-only; each use the mask refuses is
-/// recorded as `Rule::ShadowRefusal`. Called before the row is seeded; the
-/// mark lasts until the table is wiped for its next owner (the exit
-/// [`reset`], or the lazy wipe of a reused slot). `false` for a TID with no
-/// live task.
+/// Mark `tid`'s table weak (`shadow = true`): every capability in it, held
+/// now or granted later, resolves as `READ|MAP`. Lasts until the table is
+/// wiped. `false` for a TID with no live task.
 pub fn mark_weak(tid: u32) -> bool {
     loop {
         let Some((idx, owner)) = slot_owner(tid) else { return false };
@@ -1341,9 +1133,8 @@ pub fn mark_weak(tid: u32) -> bool {
     }
 }
 
-/// Revoke a warrant: the capability `cap` names in `tid`'s table, and with it
-/// every capability derived from it, in any domain (the module doc's
-/// sweep). A handle that names nothing live is a no-op.
+/// Revoke `cap` and every capability derived from it, in any domain.
+/// A handle that names nothing live is a no-op.
 pub fn revoke<T: CapTarget>(tid: u32, cap: Cap<T>) {
     let (idx, owner, table) = loop {
         let Some((idx, owner)) = slot_owner(tid) else { return };
@@ -1363,18 +1154,11 @@ pub fn revoke<T: CapTarget>(tid: u32, cap: Cap<T>) {
     notices();
 }
 
-/// Wipe the whole table for a task — called from task exit via
-/// `azos_ipc::task_release_all`.
-///
-/// **Ordering constraint (W3-F7):** this resolves `tid` through
-/// `idx_for_tid`, which only succeeds while the task's pool slot is still
-/// `TASK_VALID`. `scheduler::task_exit` fires the exit hook *before* marking
-/// the task `Zombie`, and `do_schedule` is what actually frees the slot —
-/// so the lookup succeeds and the wipe lands on the right slot. If the hook
-/// is ever moved after the slot is freed, this becomes a silent no-op and
-/// typed caps stop being revoked on exit. The [`OWNER`] lazy-reset above is
-/// the backstop for exactly that failure, but do not rely on it: a slot that
-/// is never reused would keep a dead task's caps live indefinitely.
+/// Wipe the whole table. Called from task exit while the pool slot is still
+/// `TASK_VALID`: the exit hook runs before the task is `Zombie`, and
+/// `do_schedule` frees the slot. Moved after that, this is a silent no-op
+/// and a slot that is never reused keeps a dead task's caps. A thread's
+/// exit does not wipe a shared domain table.
 pub fn reset(tid: u32) {
     // A domain's table is wiped when its last member exits, never by a
     // thread's exit.
@@ -1389,21 +1173,15 @@ pub fn reset(tid: u32) {
     table.clear_all();
     MSI_BOUND[idx].store(false, Ordering::Release);
     cap_event(CapEvent::Wiped { slot: idx });
-    // Release the claim so the next domain re-registers cleanly.
+    // Release the claim so the next domain registers cleanly.
     OWNER[idx].store(NO_OWNER, Ordering::Release);
     drop(table);
-    // The task's send capabilities went with the table: an endpoint left
-    // with none tells its server.
+    // Send capabilities went with the table: an endpoint left with none tells its server.
     notices();
 }
 
-/// Borrow the cap-table for the given task and run a closure on it.
-///
-/// Used by syscall handlers that need direct access (e.g. to compute
-/// multiple cap_table.get() calls atomically without re-locking).
-///
-/// A closure that writes the table (the fork copy, an exec's revoke) may
-/// leave an endpoint notice pending; it is posted after the lock is released.
+/// Run `f` on `tid`'s table under its lock. A write may leave a notice;
+/// it is posted after the lock is released.
 pub fn with_table<R>(tid: u32, f: impl FnOnce(&CapTable) -> R) -> Option<R> {
     let idx = slot_for(tid)?;
     let table = CAP_TABLES[idx].lock();
@@ -1413,69 +1191,22 @@ pub fn with_table<R>(tid: u32, f: impl FnOnce(&CapTable) -> R) -> Option<R> {
     Some(r)
 }
 
-/// Move one capability from `from_tid`'s table into `to_tid`'s.
+/// Move one capability from `from_tid` into `to_tid`. The sender's entry is
+/// removed in the same step the receiver's is installed.
 ///
-/// This is a
-/// **move, as `zx_handle_replace` is** — the sender's entry is removed in the
-/// same step that installs the receiver's. Nothing here duplicates a
-/// capability.
+/// `TRANSFER` is required to move to a different task, refused before either
+/// table is touched. A fork-minted `Cap<Endpoint>` is `WRITE` only, so the
+/// child can reach its parent and nobody further. `DUP` is not asked: a move
+/// copies nothing. A self-move (one table slot) is not a transfer.
 ///
-/// # `TRANSFER` gates the move (split from `DUP`)
+/// `rights`: `None` keeps the sender's; `Some(p)` must be a subset, refused
+/// rather than masked. `None` exists so the syscall path need not peek first.
+/// The returned handle is a fresh generation in the receiver's table.
 ///
-/// A capability whose slot permissions do not include `CapPerms::TRANSFER`
-/// cannot be moved to a DIFFERENT task at all — refused with `MissingPerms`
-/// before either table is touched. This is what makes a fork-minted
-/// `Cap<Endpoint>` (`endpoint_inherit_at_fork`, `WRITE` only, deliberately
-/// never `TRANSFER`) non-transferable: "the child may reach its parent" stays
-/// exactly that, never "and so may anyone the child can reach", so
-/// `CAPS.TOML` remains the whole authority graph. `DUP` is not asked: a move
-/// copies nothing (the sender loses the capability in the same step), and
-/// `DUP` is the right to copy ([`move_caps`]' DUP entries, `SYS_CAP_DERIVE`).
-/// A task moving a capability to itself (`from_tid == to_tid`, resolving to
-/// the same table slot — the "serves its own endpoint" case) is not a
-/// transfer to anyone new and is exempt.
-///
-/// `rights` is what the receiver gets: `None` keeps the sender's, and
-/// `Some(p)` lowers to exactly `p`. They may be **kept or lowered, never
-/// raised** — a `Some(p)` carrying a bit the sender does not hold is refused
-/// outright rather than silently masked, because a caller asking for authority
-/// it cannot give is a bug in that caller and masking it would hide the bug
-/// behind a working call.
-///
-/// `None` is a distinct intent from `Some(the sender's own perms)` only to the
-/// caller: the syscall path has not read the sender's slot and cannot name
-/// them, and making it peek first would cost a second table round trip on the
-/// path this project measures.
-///
-/// Returns the handle the capability took **in the receiver's table** — a
-/// fresh generation, so the sender's old handle is detectably stale from the
-/// instant this returns.
-///
-/// # The lock order, which is NEW in this file
-///
-/// Every other accessor here takes exactly one table lock; the file's own
-/// rule is "one table lock at a time, never nested". This is the first code
-/// that holds two, so it carries the whole burden of keeping the lock graph
-/// acyclic:
-///
-/// 1. **Ordered acquire.** The two tables are locked by SLOT INDEX, lowest
-///    first, never in caller order. Two harts moving capabilities in opposite
-///    directions therefore cannot cycle.
-/// 2. **No pool lock while both are held.** The established nesting elsewhere
-///    is table → pool (`with_table(tid, |t| port_destroy_cap(t, cap))`).
-///    table → table → pool stays acyclic with it; taking a pool lock in here
-///    would break that, and nothing in this function does.
-/// 3. **The same-slot case is branched before the acquire.** A task moving a
-///    capability to an endpoint it serves itself resolves both TIDs to one
-///    slot, and "lock both" would then take one non-reentrant spinlock twice.
-///    That is not a failed syscall — it is a hung hart, and on this board a
-///    hung hart is a robot that stopped answering.
-///
-/// # Why the receiver is checked first
-///
-/// `has_free_slot` is asked on the receiver **before** the sender's entry is
-/// touched. Decision 38 leaves no half-moved state to roll back from, so the
-/// only way to keep that promise is to refuse before removing anything.
+/// Two table locks, by slot index, lowest first. No pool lock while both are
+/// held (the nesting elsewhere is table then pool). The same-slot case is
+/// branched before the acquire: one non-reentrant spinlock taken twice hangs
+/// the hart. The receiver's free slot is checked before the sender is touched.
 pub fn move_cap(
     from_tid: u32,
     to_tid: u32,
@@ -1687,18 +1418,9 @@ fn take_out(
     taken
 }
 
-/// Delete a capability by kind-erased handle.
-///
-/// The mover has no `T` to be generic over, for the
-/// same reason [`move_cap`] does not: the capability carries whatever kind the
-/// sender held.
-///
-/// Returns whether a slot was actually cleared. Used when a moved capability
-/// must be destroyed rather than returned — the message it travelled with will
-/// never be delivered and its sender is gone, so there is nobody to move it
-/// back to. Destroying is the fail-closed half of that pair. A delete: a copy
-/// made from it, if any, stays (module doc), but a capability that never
-/// reached its receiver has none.
+/// Delete by kind-erased handle. Returns whether a slot was cleared.
+/// Used when a moved capability will never be delivered and its sender is
+/// gone. A copy made from it stays; one that never reached a receiver has none.
 pub fn delete_moved(tid: u32, handle: CapHandle) -> bool {
     let (idx, owner) = match slot_owner(tid) {
         Some(i) => i,
@@ -1730,19 +1452,10 @@ pub struct Closed {
     pub last_read: bool,
 }
 
-/// `SYS_CAP_CLOSE` of a slot that releases nothing but itself: the capability
-/// `handle` names in `tid`'s table, which must be of `kind`, is deleted (a copy
-/// made from it stays: a delete is not a revoke). When it was the table's last
-/// `READ` capability to its object, the deletion is told as a revocation
-/// ([`CapEvent::Revoked`]), so what was bound through the table's `READ` on the
-/// object (a port's source) goes with it. `None`, nothing changed, for a slot
-/// that is not live or not of `kind`.
-///
-/// A close compares the handle's generation (`peek_stored`, `delete_raw`), so a
-/// late close of a handle whose slot was freed and granted again is refused and
-/// the new capability stays.
-///
-/// Canary `cap-close-no-event-canary`: no event, the bindings stay.
+/// Delete `handle` if it is live and of `kind`. A copy stays. The last `READ`
+/// on the object is told as [`CapEvent::Revoked`], so a binding through it
+/// goes with it. The generation is compared, so a late close of a reused slot
+/// is refused. Canary `cap-close-no-event-canary`: no event, the bindings stay.
 /// Canary `cap-close-no-gen-canary`: the close names the slot, whoever holds it now.
 pub fn close(tid: u32, handle: CapHandle, kind: crate::cap::CapType) -> Option<Closed> {
     let (idx, table) = loop {
@@ -1768,23 +1481,10 @@ pub fn close(tid: u32, handle: CapHandle, kind: crate::cap::CapType) -> Option<C
     Some(Closed { perms, resource, last_read })
 }
 
-/// Revoke every capability of `kind` whose packed resource names index `idx`,
-/// walking every per-task table by index. Returns how many were revoked.
-///
-/// **WHY a walk by index.** A per-slot generation
-/// wrap (`objref::sweep_index`) must reach a stale capability at this index
-/// wherever it sits, whichever path minted it. Every other accessor here
-/// resolves a live TID through [`slot_for`], and resolving any TID but the
-/// slot's own occupant wipes that table, so a sweep cannot go through them.
-/// This touches no [`OWNER`] claim: a table of a slot no live task holds may
-/// still carry a previous occupant's capabilities until its next claim wipes
-/// it, and revoking those is harmless.
-///
-/// **Lock order.** One table lock at a time, never nested, and no pool lock
-/// may be held by the caller (`port_destroy_cap` and its siblings take a
-/// table lock and then a pool lock). O(`MAX_TASKS` × `MAX_CAPS_PER_TASK`),
-/// once per generation wrap of one pool slot — not once per generation wrap
-/// of the whole kind, the cost the deleted pool-wide sweep paid.
+/// Revoke every capability of `kind` naming index `idx`, by table index.
+/// Returns how many. A TID lookup would wipe a table it does not own, so
+/// this touches no [`OWNER`] claim. One table lock at a time; the caller
+/// holds no pool lock. Once per generation wrap of one pool slot.
 pub fn revoke_index_in_every_table(kind: crate::cap::CapType, idx: u32) -> usize {
     let mut revoked = 0;
     for (_, table) in CAP_TABLES.made() {
@@ -1878,19 +1578,11 @@ pub fn mint_subtree(tid: u32, handle: CapHandle, resource: u32, rights: CapPerms
     }
 }
 
-/// Revoke everything derived from `handle` (a badged copy, a copy lent or
-/// moved to another task, theirs in turn) and keep the capability itself.
-///
-/// The slot is cleared and the same capability granted again with the same
-/// rights, extension word and warrant: the grant takes the next generation, so
-/// every warrant that names the old `(slot, generation)` as its parent is
-/// dangling and the sweep (`notices`) revokes it wherever it sits. The old
-/// handle is stale; the caller's replacement is the returned one.
-///
-/// Refused: a stale handle (`Stale`); a capability past its deadline
-/// (`Revoked`); no slot to grant into (`NoSpace`, which cannot happen on a
-/// table that just freed one, except when the freed slot is parked; nothing
-/// is revoked then, and the capability is kept).
+/// Revoke everything derived from `handle` and keep the capability. The slot
+/// is cleared and granted again at the next generation, so warrants naming
+/// the old one dangle and the sweep revokes them. `NoSpace` when the freed
+/// slot is parked and no other is free: nothing is revoked, the capability
+/// stays. Canary `revoke-parks-loses-cap-canary`: that check is skipped.
 pub fn revoke_derived(tid: u32, handle: CapHandle) -> Result<CapHandle, CapError> {
     loop {
         let Some((idx, owner)) = slot_owner(tid) else { return Err(CapError::Stale) };
@@ -1905,9 +1597,8 @@ pub fn revoke_derived(tid: u32, handle: CapHandle) -> Result<CapHandle, CapError
             }
             let ext = table.ext_of(handle).ok_or(CapError::Stale)?;
             let warrant = table.warrant_of(handle).ok_or(CapError::Stale)?;
-            // A slot freed at the last generation is parked, so with no other
-            // free slot the grant below would find none and the caller, who
-            // asked to revoke its children only, would lose the capability.
+            // Parked at the last generation, and no other free slot: the grant
+            // below would fail and the caller would lose the capability.
             // Canary `revoke-parks-loses-cap-canary`: not asked.
             if handle.generation() == CapHandle::MAX_GENERATION
                 && table.free_slots() == 0
@@ -1933,27 +1624,12 @@ pub fn occupied(tid: u32) -> usize {
     }
 }
 
-/// Number of occupied slots at a raw table index, bypassing TID validity.
-///
-/// **Diagnostics only — no production caller should want this.** Every
-/// other accessor in this file resolves a TID through [`slot_for`]
-/// deliberately, so a dead task's leftover table is never read as if it
-/// were live: `scheduler::do_schedule` frees `TASK_VALID` for a Zombie's
-/// slot on the very same context switch that leaves its stack (see that
-/// function's own K-C6 comment) — essentially immediately after
-/// `task_exit`, not after some later reaping pass — so `occupied(tid)`
-/// reads `0` within a few instructions of exit REGARDLESS of whether
-/// `reset()` ever actually ran. That makes `occupied(tid)` useless for
-/// proving the exit hook revoked anything: both "revoked" and "hook never
-/// registered" converge on the same `0`. A caller that captured the table
-/// index while the task was still alive ([`table_slot`]) can use this
-/// instead to read the table's true content, independent of whether the TID
-/// that used to own it still resolves.
+/// Occupied slots at a raw table index, bypassing TID validity. Diagnostics
+/// only. `occupied(tid)` reads 0 as soon as the slot is freed, whether or
+/// not [`reset`] ran, so it cannot prove the exit hook revoked anything.
 pub fn occupied_at_slot(idx: usize) -> usize {
     CAP_TABLES.get(idx).map_or(0, |c| c.lock().occupied())
 }
-
-// ── The capabilities of one message, all or nothing ────────────
 
 /// Kconfig `IPC_MSG_MAX_CAPS`: capabilities one message may carry.
 pub const MSG_MAX_CAPS: usize = azos_limits::IPC_MSG_MAX_CAPS as usize;
@@ -1968,15 +1644,13 @@ const _: () = assert!(
 pub struct CapXfer {
     /// The sender's handle.
     pub handle: CapHandle,
-    /// `false`: MOVE (the sender's handle goes stale). `true`: DUP, a copy
-    /// the sender keeps holding too.
+    /// `false`: MOVE (the sender's handle goes stale). `true`: DUP.
     pub dup: bool,
     /// What the receiver gets: `None` the sender's rights, `Some(r)` a
     /// subset of them (never more).
     pub rights: Option<CapPerms>,
-    /// A deadline for the receiver's copy (monotonic nanoseconds; 0 keeps the
-    /// sender's, if any); never later than the sender's. The v2 descriptor's
-    /// `CapDesc::expiry_ns` fills it.
+    /// Deadline for the receiver's copy, monotonic ns. `0` keeps the sender's.
+    /// Never later than the sender's.
     pub expiry_ns: u64,
     /// Caveats added to the receiver's copy, after the sender's, which it
     /// keeps whole. Passed as `NONE` by the syscall path.
@@ -1991,26 +1665,20 @@ impl CapXfer {
     }
 }
 
-/// Transfer every capability `xs` names from `from_tid`'s table to
-/// `to_tid`'s, or none of them (the message descriptor's rule).
-/// The receiver's handles go to `out[..xs.len()]`, in order.
+/// Transfer every capability `xs` names from `from_tid` to `to_tid`, or none.
+/// Handles land in `out[..xs.len()]`, in order.
 ///
-/// Everything is checked, under both tables' locks, before the sender loses
-/// anything: each handle live, each carrying `TRANSFER` (any transfer to
-/// another task needs it) and, for a DUP entry, `DUP`, the rights asked a subset of those held, no slot named
-/// twice, and as many free slots in the receiver as entries. Then every
-/// entry lands. The badge travels with each capability (its extension word);
+/// Checked under both locks before the sender loses anything: each handle
+/// live, `TRANSFER` on every entry and `DUP` on a DUP entry, rights a subset,
+/// no slot named twice, a free receiver slot per entry. The badge travels;
 /// the parent link does not (it is table-local).
 ///
-/// On a refusal nothing is installed in the receiver. A refusal the receiver
-/// causes (its table or caveat blocks full, a transfer beside an MSI slot)
-/// never touches the sender's table. Any other refusal, without `keep`,
-/// consumes the MOVE entries that were live (revoked from the sender), so a
-/// failed send cannot leave the sender holding authority it meant to give
-/// away; with `keep` the sender's table is untouched. A consumed `Cap<Shm>`
-/// reaches the [`SweptHook`], which takes its mapping and reference with it. A sender and receiver
-/// that are the same task, or more than [`MSG_MAX_CAPS`] entries, are refused
-/// (`MissingPerms`) with nothing consumed.
+/// A receiver-caused refusal (table or caveat blocks full, a transfer beside
+/// an MSI slot) never touches the sender. Any other refusal, without `keep`,
+/// consumes the live MOVE entries, so a failed send cannot leave the sender
+/// holding authority it meant to give away; with `keep` the sender is
+/// untouched. A consumed `Cap<Shm>` reaches [`SweptHook`]. The same task, or
+/// more than [`MSG_MAX_CAPS`] entries, is `MissingPerms` with nothing consumed.
 pub fn move_caps(
     from_tid: u32,
     to_tid: u32,
@@ -2156,8 +1824,8 @@ fn move_caps_locked(
     moved: &mut MovedSet,
     receiver_fault: &mut bool,
 ) -> Result<usize, CapError> {
-    // Phase 1: check every entry; nothing changes. `receiver_fault` is set
-    // when the refusal is the receiver's doing, not the sender's.
+    // Check every entry first; nothing changes. `receiver_fault` is set when
+    // the refusal is the receiver's doing, not the sender's.
     let mut blocks = 0;
     for (i, x) in xs.iter().enumerate() {
         let plan = xfer_plan(sender, from_key, x, need_transfer)?;
@@ -2198,9 +1866,9 @@ fn move_caps_locked(
         }
     }
     *receiver_fault = false;
-    // Phase 2: every entry lands. Each step below was checked above under
-    // the locks still held, so none can fail; a failure would mean the
-    // locking changed, and is reported rather than assumed away.
+    // Every entry lands. Each step was checked above under the locks still
+    // held, so none can fail; a failure means the locking changed, and is
+    // reported rather than assumed away.
     for (k, (x, o)) in xs.iter().zip(out.iter_mut()).enumerate() {
         let refuse = |e: CapError| {
             claims.release_from(k, from_tid, to_tid);
@@ -2244,20 +1912,15 @@ fn move_caps_locked(
     Ok(xs.len())
 }
 
-/// Undo a [`move_caps`] from `sender` to `holder` whose message went nowhere
-/// (a call refused or withdrawn before a server took it, a reply its caller
-/// never collects): `xs` are the entries the sender asked for and `got[k]`
-/// the handle `xs[k]` took in `holder`'s table.
+/// Undo a [`move_caps`] whose message went nowhere. `xs` are what the sender
+/// asked; `got[k]` is the handle `xs[k]` took in `holder`.
 ///
-/// A DUP entry's copy is destroyed: the sender kept its own handle, so
-/// giving the copy back would leave it holding two. A MOVE entry goes back
-/// to the sender (a fresh handle, the rights the holder's copy carries),
-/// without the `TRANSFER` check a task's transfer needs: the copy may have been
-/// attenuated below `TRANSFER`, and putting it back is the kernel's, not a
-/// transfer. When the MOVE entries cannot go back (the sender gone, or its
-/// table full) they are destroyed too, so that no capability stays in a
-/// table whose task never accepted it. Returns how many of those were lost
-/// to the sender (0 when every MOVE entry went back).
+/// A DUP copy is destroyed: the sender kept its own, so giving it back would
+/// leave two. A MOVE goes back without the `TRANSFER` check (the copy may
+/// sit below `TRANSFER`; putting it back is the kernel's). If those cannot
+/// return (sender gone, or its table full) they are destroyed, so nothing
+/// stays in a table whose task never accepted it. Returns how many of those
+/// were lost (0 when every MOVE went back).
 pub fn undo_move_caps(sender: u32, holder: u32, xs: &[CapXfer], got: &[CapHandle]) -> usize {
     let n = xs.len().min(got.len()).min(MSG_MAX_CAPS);
     let mut back = [CapXfer::new(CapHandle(0), false); MSG_MAX_CAPS];
@@ -2289,15 +1952,12 @@ fn move_back(from_tid: u32, to_tid: u32, xs: &[CapXfer]) -> bool {
     move_kernel(from_tid, to_tid, xs, &mut out[..xs.len()]).is_ok()
 }
 
-/// A move the KERNEL makes between two tasks' tables, not one a task asked
-/// for: no `TRANSFER` is needed on the entries, and the sender is not
-/// consumed when it is refused. The spawn hand-off lends a directory this
-/// way (`Role::Dir`: its handle is the spawner's by `NODE_SUBDIR` and was
-/// never sendable, so it has no `TRANSFER`; the lend is authorised by the
-/// move list, which `spawn_handoff::plan` checked). Every other rule of
-/// [`move_caps`] holds: rights kept or lowered, the warrant place kept, one
-/// entry per slot, a free slot in the receiver. `out[k]` is the handle
-/// `xs[k]` took in `to_tid`'s table.
+/// A kernel move between two tasks' tables: no `TRANSFER` is needed, and a
+/// refusal does not consume the sender. Spawn lends a directory this way
+/// (`Role::Dir`: the handle is the spawner's by `NODE_SUBDIR` and was never
+/// sendable; the move list, checked by `spawn_handoff::plan`, authorises it).
+/// Every other rule of [`move_caps`] holds. `out[k]` is the handle `xs[k]`
+/// took in `to_tid`.
 pub fn move_kernel(from_tid: u32, to_tid: u32, xs: &[CapXfer], out: &mut [CapHandle]) -> Result<usize, CapError> {
     if xs.len() > MSG_MAX_CAPS || out.len() < xs.len() {
         return Err(CapError::MissingPerms);

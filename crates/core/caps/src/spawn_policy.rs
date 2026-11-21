@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The decisions `SYS_SPAWN_EX` makes before any task exists, free of
-//! the scheduler so the host tests can include this file directly.
+//! Decisions `SYS_SPAWN_EX` makes before any task exists, free of the
+//! scheduler so host tests can include this file directly.
 //!
-//! Every decision here is a function of the image's SHA-256 alone. The path
-//! the caller named and the caller's own filter are not inputs: the profile
-//! and the capabilities belong to the image, as they do for autorun and exec.
-//! `tests/host/seccomp-tests` includes this file with
-//! the real `seccomp.rs` and its generated digest table.
+//! Every decision is a function of the image's SHA-256 alone. The path the
+//! caller named and the caller's own filter are not inputs.
 
 use crate::filter::SyscallFilter;
 use crate::seccomp::{image_filter, image_for_digest, ImageProfile};

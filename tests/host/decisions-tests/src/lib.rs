@@ -792,6 +792,7 @@ mod tests {
             (Rule::MsiDrop, 103, "msi-drop"),
             (Rule::IrqInline, 104, "irq-inline"),
             (Rule::WaitDepth, 105, "wait-depth"),
+            (Rule::BootMetaRepair, 106, "boot-meta-repair"),
         ];
         assert!(azos_decision::RULES.len() >= all.len(), "a pinned rule lost its entry");
         for &(rule, num, name) in all {
@@ -1158,6 +1159,7 @@ mod login_lines {
             (Rule::EnvelopeOta, C::Update),
             (Rule::PackageInstall, C::Update),
             (Rule::KeyRotation, C::Update),
+            (Rule::BootMetaRepair, C::Update),
             (Rule::Login, C::Login),
             (Rule::UsbAuthorize, C::Usb),
             (Rule::HardeningFallback, C::Hardening),

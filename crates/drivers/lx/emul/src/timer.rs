@@ -1,23 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! Jiffies clock and the timer list.
+//! Jiffies from the caller's monotonic nanoseconds, and a timer list.
 //!
-//! The clock is not a tick counter: lxsrv supplies the AzOS monotonic
-//! nanosecond time each loop iteration ([`Clock::set_now_ns`]) and jiffies
-//! are derived from it. That keeps the server tickless: it sleeps until the
-//! earliest timer deadline instead of waking HZ times a second. A server
-//! can also give the clock a time source ([`Clock::set_source`]): a task
-//! that starts a timed sleep in the middle of a long pass then measures its
-//! timeout from the instant it went to sleep, not from the start of the
-//! pass, so `msleep(10)` after a register write waits 10 ms after the write.
-//!
-//! Timers are slots in a fixed array addressed by generation-checked
-//! handles, so a stale handle (timer freed and its slot reused) is an error,
-//! not a silent hit on someone else's timer. Callbacks are plain
-//! `fn(&mut C, TimerHandle)` over a caller context `C`; the list hands the
-//! callback out and drops its borrow *before* the call, so a callback may
-//! re-arm itself or touch any other part of `C`.
+//! The server stays tickless and sleeps until the earliest deadline.
+//! [`Clock::set_source`] lets a timed sleep inside a long pass measure from
+//! the instant of the call. Handles carry a generation, so a freed slot
+//! cannot be hit by a stale handle. The callback is handed out before it
+//! runs, so it may re-arm itself.
 
 use core::fmt;
 
@@ -31,17 +21,13 @@ pub const MSEC_PER_JIFFY: u64 = 1000 / HZ;
 /// `unsigned long jiffies` on the 64-bit targets.
 pub type Jiffies = u64;
 
-/// Largest relative timeout, as Linux's `MAX_JIFFY_OFFSET`: half the signed
-/// range, so `time_after` stays meaningful for any armed timeout.
+/// Largest relative timeout (`MAX_JIFFY_OFFSET`): half the signed range, so `time_after` stays meaningful.
 pub const MAX_JIFFY_OFFSET: Jiffies = ((i64::MAX as u64) >> 1) - 1;
 
-/// Jiffies value at clock zero. Like Linux, start 5 minutes before the
-/// 32-bit wrap so code that truncates jiffies to 32 bits breaks early and
-/// visibly instead of after 198 days in the field.
+/// Jiffies at clock zero. Like Linux, 5 minutes before the 32-bit wrap, so a truncation to 32 bits breaks early.
 pub const INITIAL_JIFFIES: Jiffies = (-(300 * HZ as i64)) as u32 as u64;
 
-/// `time_after(a, b)`: true if `a` is later than `b`, correct across wrap
-/// as long as the two are within half the counter range.
+/// `time_after(a, b)`, correct across wrap within half the counter range.
 pub const fn time_after(a: Jiffies, b: Jiffies) -> bool {
     (b.wrapping_sub(a) as i64) < 0
 }
@@ -66,8 +52,7 @@ pub const fn time_in_range(a: Jiffies, b: Jiffies, c: Jiffies) -> bool {
     time_after_eq(a, b) && time_before_eq(a, c)
 }
 
-/// `msecs_to_jiffies`: rounds up (a 1 ms sleep must not become 0 jiffies),
-/// clamped to [`MAX_JIFFY_OFFSET`].
+/// `msecs_to_jiffies`: rounds up, clamped to [`MAX_JIFFY_OFFSET`].
 pub const fn msecs_to_jiffies(ms: u64) -> Jiffies {
     let j = ms.div_ceil(MSEC_PER_JIFFY);
     if j > MAX_JIFFY_OFFSET {
@@ -116,14 +101,12 @@ impl Clock {
         Self::with_initial_jiffies(INITIAL_JIFFIES)
     }
 
-    /// Clock whose jiffies start at `initial` (tests use this to sit next to
-    /// the 64-bit wrap).
+    /// Clock whose jiffies start at `initial` (tests sit next to the 64-bit wrap).
     pub const fn with_initial_jiffies(initial: Jiffies) -> Self {
         Clock { now_ns: 0, initial, backwards: 0, source: None }
     }
 
-    /// Read the time from `source` at every [`Clock::refresh`], as well as
-    /// from what the loop feeds in.
+    /// Read `source` at every [`Clock::refresh`], as well as what the loop feeds in.
     pub fn set_source(&mut self, source: TimeSource) {
         self.source = Some(source);
     }
@@ -135,8 +118,7 @@ impl Clock {
         }
     }
 
-    /// Feed the current monotonic time. A value lower than the last one is
-    /// ignored and counted: jiffies must never go backwards.
+    /// Feed the monotonic time. A value in the past is ignored and counted.
     pub fn set_now_ns(&mut self, ns: u64) {
         if ns < self.now_ns {
             self.backwards += 1;
@@ -160,8 +142,7 @@ impl Clock {
         self.initial.wrapping_add(self.now_ns / NSEC_PER_JIFFY)
     }
 
-    /// Monotonic time at which `jiffies` reaches `expires` (now, if it
-    /// already has). This is what the loop sleeps until.
+    /// Monotonic time at which `jiffies` reaches `expires` (already, if it has): what the loop sleeps until.
     pub fn deadline_ns(&self, expires: Jiffies) -> u64 {
         let d = expires.wrapping_sub(self.jiffies()) as i64;
         if d <= 0 {
@@ -171,8 +152,7 @@ impl Clock {
     }
 }
 
-/// Handle to a timer slot. Carries a generation so a handle that outlived
-/// [`TimerList::free`] cannot reach the slot's next owner.
+/// Timer slot. The generation dies at [`TimerList::free`], so a stale handle cannot reach the next owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimerHandle {
     idx: u16,
@@ -263,8 +243,7 @@ impl<C, const N: usize> TimerList<C, N> {
         }
     }
 
-    /// `timer_setup`: allocate a timer running `func`, with an opaque `data`
-    /// word the callback can read back through [`TimerList::data`].
+    /// `timer_setup`: a timer running `func`, with a `data` word.
     pub fn setup(&mut self, func: TimerFn<C>, data: usize) -> Result<TimerHandle, TimerError> {
         for (i, s) in self.slots.iter_mut().enumerate() {
             if s.func.is_none() {
@@ -278,8 +257,7 @@ impl<C, const N: usize> TimerList<C, N> {
         Err(TimerError::Full)
     }
 
-    /// Deactivate and release the slot (`timer_shutdown` + free). Returns
-    /// whether it was pending. The handle is dead afterwards.
+    /// `timer_shutdown` and free. Returns whether it was pending. The handle is dead.
     pub fn free(&mut self, h: TimerHandle) -> Result<bool, TimerError> {
         let s = self.slot(h)?;
         let was = s.pending;
@@ -289,9 +267,7 @@ impl<C, const N: usize> TimerList<C, N> {
         Ok(was)
     }
 
-    /// `mod_timer`: (re)arm to fire at `expires`. Returns whether it was
-    /// pending. Re-arming moves the timer behind every timer armed before
-    /// it with the same expiry.
+    /// `mod_timer`: (re)arm at `expires`. Returns whether it was pending. Same expiry: the timer just armed runs last.
     pub fn mod_timer(&mut self, h: TimerHandle, expires: Jiffies) -> Result<bool, TimerError> {
         let seq = self.next_seq;
         let s = self.slot(h)?;
@@ -339,8 +315,7 @@ impl<C, const N: usize> TimerList<C, N> {
         self.bad_handles
     }
 
-    /// Earliest armed expiry, compared relative to `now` so the answer is
-    /// right across the jiffies wrap.
+    /// Earliest armed expiry, compared relative to `now` so wrap is correct.
     pub fn next_expiry(&self, now: Jiffies) -> Option<Jiffies> {
         self.slots
             .iter()
@@ -349,16 +324,12 @@ impl<C, const N: usize> TimerList<C, N> {
             .map(|s| s.expires)
     }
 
-    /// Arm sequence mark. A pass fires only timers armed before its mark, so
-    /// a callback that re-arms itself for "now" runs on the next pass
-    /// instead of spinning the loop.
+    /// Arm sequence. A pass fires only timers armed before this mark, so a callback that re-arms for this instant runs next pass.
     pub fn seq_mark(&self) -> u64 {
         self.next_seq
     }
 
-    /// Take the next timer due at `now` and armed before `mark`: earliest
-    /// expiry first, equal expiries in arming order. The timer is no longer
-    /// pending when returned (a callback may re-arm it).
+    /// Next timer due at `now` and armed before `mark`: earliest expiry, then arming order. No longer pending when returned.
     pub fn pop_expired(&mut self, now: Jiffies, mark: u64) -> Option<(TimerHandle, TimerFn<C>)> {
         let mut best: Option<(usize, i64, u64)> = None;
         for (i, s) in self.slots.iter().enumerate() {
@@ -377,9 +348,7 @@ impl<C, const N: usize> TimerList<C, N> {
     }
 }
 
-/// Fire every timer due at `now` that was armed before this call, in
-/// expiry order. `get` locates the list inside the context. Returns the
-/// number of callbacks run.
+/// Fire every timer due at `now` that was armed before this call. Returns how many ran.
 pub fn run_expired<C, const N: usize>(
     ctx: &mut C,
     get: fn(&mut C) -> &mut TimerList<C, N>,

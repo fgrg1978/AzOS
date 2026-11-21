@@ -618,8 +618,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_IPC_CALL,
             // `check_threads` and the FP-state checks (THREADS).
             SYS_THREAD_CREATE, SYS_IPC_REPLY_DELEGATE, SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
-            // `check_mmap_prot` (security).
-            SYS_MO_MAP,
+            // `check_mmap_prot` (security), `check_vdso_call_site`.
+            SYS_MO_MAP, SYS_MO_UNMAP,
             // `check_tcp_accept_via_ring`: a connect and an accept on a ring.
             SYS_RING_SETUP, SYS_RING_ENTER,
         ],
@@ -849,9 +849,9 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // hands a give-up to the kernel (`DOMAIN_SUP_GIVE_UP`, which releases the
     // row's held endpoints and records it), and sleeps on a port the children's
     // Domain handles report their ends to (`DOMAIN_CREATE_PORT`, `PORT_BIND`,
-    // `SYS_PORT_WAIT`) so an exit is seen when it happens. No
-    // device, network, file write or console-input call: it holds no
-    // capability of its own; what a child may do is its own row.
+    // `SYS_PORT_WAIT`) so an exit is seen when it happens, and makes and
+    // empties each row's scratch (the `NODE_*` ops). No device, network or
+    // console-input call; what a child may do is its own row.
     ImageProfile {
         image: "COMPMGR.ELF",
         syscalls: sys_nrs![
@@ -861,7 +861,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         audit: false,
         ops: inv_ops![
             MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE, DOMAIN_UPTIME, DOMAIN_WAIT, DOMAIN_SUP_GIVE_UP, DOMAIN_CREATE_PORT,
-            PORT_BIND
+            PORT_BIND, NODE_READDIR, NODE_UNLINKAT, NODE_MKDIRAT
         ],
         ifaces: NO_IFACES,
     },

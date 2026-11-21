@@ -685,6 +685,9 @@ pub fn secure_boot_steer_to_recovery(active_slot: u8) -> RecoverySteer {
     }
 
     let mut meta = crate::ota_read_boot_meta();
+    if meta.refused {
+        return if crate::ota_steer_refused_to_recovery() { RecoverySteer::Steered } else { RecoverySteer::SteerDidNotPersist };
+    }
     meta.active_slot = crate::SLOT_R;
     crate::ota_write_boot_meta(&meta);
 
@@ -700,6 +703,15 @@ pub fn secure_boot_steer_to_recovery(active_slot: u8) -> RecoverySteer {
 
     crate::ota_apply_meta(&meta);
     RecoverySteer::Steered
+}
+
+/// The signed `fw_version` of the recovery image, when it verifies: the image's own floor, which a
+/// repair of BOOTMETA keeps.
+#[cfg(feature = "boot-slots")]
+#[must_use]
+pub fn secure_boot_recovery_fw_version() -> Option<u32> {
+    let (trust, _, fw) = secure_boot_verify_image_detailed_ex(SECURE_BOOT_BIN_PATH_R, SECURE_BOOT_SIG_PATH_R);
+    (trust == BootTrust::Verified).then_some(fw)
 }
 
 /// Best-effort verification that adds the trust string to a text buffer.

@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The hash chain and the sealer's state: pure, so the kernel's pass and the
-//! host tests run the same code.
+//! The hash chain and the sealer's state, pure so the kernel's pass and the
+//! host tests share it.
 
 use crate::{canon, kind, Backend, Envelope, Hash, Seal, CANON_MAX, CLASSES, FLAG_DIVERGED, FLAG_HARDWARE};
 use azos_crypto::sha256::Sha256;
 
-/// The chain's domain: the format's major.
 const TAG: &[u8] = b"azos/seclog/v1";
 const _: () = assert!(TAG[TAG.len() - 1] == b'0' + crate::VERSION && crate::VERSION < 10);
 
@@ -14,8 +13,7 @@ const TAG_FOLD: u8 = 1;
 const TAG_SEAL: u8 = 2;
 const TAG_DECLARATION: u8 = 3;
 
-/// The head before the first record of the boot whose anchor is
-/// `boot_anchor` and whose nonce is `nonce`.
+/// The head before the first record of the boot `boot_anchor` and `nonce` name.
 pub fn genesis(boot_anchor: &Hash, nonce: u64) -> Hash {
     let mut h = Sha256::new();
     h.update(TAG);
@@ -24,7 +22,6 @@ pub fn genesis(boot_anchor: &Hash, nonce: u64) -> Hash {
     h.finalize()
 }
 
-/// The head after `head` and the record `canon` (its canonical bytes).
 pub fn fold_canon(head: &Hash, canon: &[u8]) -> Hash {
     let mut h = Sha256::new();
     h.update(&[TAG_FOLD]);
@@ -33,7 +30,6 @@ pub fn fold_canon(head: &Hash, canon: &[u8]) -> Hash {
     h.finalize()
 }
 
-/// The head after `head` and the record `env`, `payload`.
 pub fn fold(head: &Hash, env: &Envelope, payload: &[u8]) -> Hash {
     let mut c = [0u8; CANON_MAX];
     let n = canon(env, payload, &mut c);
@@ -51,9 +47,7 @@ pub struct SealNumbers {
     pub sink_digest: Hash,
 }
 
-/// The running digest of a boot's sink-loss declarations after `prev` and the
-/// one of `count` records from `first`, by class `by_class`, declared with the
-/// sink running or not.
+/// The running digest of sink-loss declarations after `prev` and one more (`count` from `first`, `by_class`, sink running or not).
 pub fn declaration(prev: &Hash, first: u64, count: u64, by_class: &[u32; CLASSES], sink_alive: bool) -> Hash {
     let mut h = Sha256::new();
     h.update(&[TAG_DECLARATION]);
@@ -67,9 +61,7 @@ pub fn declaration(prev: &Hash, first: u64, count: u64, by_class: &[u32; CLASSES
     h.finalize()
 }
 
-/// What a seal commits to the backend: the boot, the seal's number, the
-/// backend's counter, the first sequence number it does not cover, what the
-/// sink lost and where it started, and the head.
+/// The digest a seal commits to the backend.
 pub fn seal_data(boot_anchor: &Hash, nonce: u64, n: &SealNumbers, head: &Hash) -> Hash {
     let mut h = Sha256::new();
     h.update(&[TAG_SEAL]);
@@ -85,7 +77,7 @@ pub fn seal_data(boot_anchor: &Hash, nonce: u64, n: &SealNumbers, head: &Hash) -
     h.finalize()
 }
 
-/// What a seal committed.
+/// The digest `s` committed.
 pub fn data_of(s: &Seal) -> Hash {
     let n = SealNumbers {
         count: s.count,
@@ -98,8 +90,7 @@ pub fn data_of(s: &Seal) -> Hash {
     seal_data(&s.boot_anchor, s.nonce, &n, &s.head)
 }
 
-/// The backend's value after `anchor` took `data` (TPM2_NV_Extend of a
-/// SHA-256 index).
+/// The backend's value after `anchor` took `data` (TPM2_NV_Extend of a SHA-256 index).
 pub fn extend(anchor: &Hash, data: &Hash) -> Hash {
     let mut h = Sha256::new();
     h.update(anchor);
@@ -107,8 +98,7 @@ pub fn extend(anchor: &Hash, data: &Hash) -> Hash {
     h.finalize()
 }
 
-/// The sealer: the chain's head through the records it folded, and the
-/// backend's value.
+/// The chain's head through the records folded so far, and the backend's value.
 #[derive(Clone, Copy, Debug)]
 pub struct Sealer {
     head: Hash,
@@ -125,8 +115,7 @@ pub struct Sealer {
 }
 
 impl Sealer {
-    /// A boot's sealer: the backend it seals to, the value that held at boot
-    /// and the boot's nonce. It expects the ring's first record, sequence 0.
+    /// A boot's sealer: the backend, the value it held at boot, and the nonce. It expects sequence 0.
     pub fn new(backend: Backend, boot_anchor: Hash, nonce: u64) -> Sealer {
         Sealer {
             head: genesis(&boot_anchor, nonce),
@@ -156,12 +145,11 @@ impl Sealer {
         self.backend
     }
 
-    /// The backend's value now (the last seal's anchor, or the boot anchor).
+    /// The backend's value now: the last seal's anchor, or the boot anchor.
     pub fn anchor(&self) -> Hash {
         self.anchor
     }
 
-    /// The boot's nonce.
     pub fn nonce(&self) -> u64 {
         self.nonce
     }
@@ -176,17 +164,14 @@ impl Sealer {
         self.unsealed
     }
 
-    /// The records from [`next`](Self::next) up to `seq` were never folded:
-    /// `(first, count)` of the loss to declare, `None` when there is none.
-    /// The sealer goes on at `seq`.
+    /// Records from [`next`](Self::next) up to `seq` were never folded: `(first, count)` to declare, or `None`. The sealer goes on at `seq`.
     pub fn skip_to(&mut self, seq: u64) -> Option<(u64, u64)> {
         let loss = (seq > self.next).then(|| (self.next, seq - self.next));
         self.next = self.next.max(seq);
         loss
     }
 
-    /// Fold the record `env`, `payload`, which is the next one (a record
-    /// before [`next`](Self::next) is not folded twice).
+    /// Fold `env`, `payload` when it is the next record. One before [`next`](Self::next) is not folded twice.
     pub fn fold(&mut self, env: &Envelope, payload: &[u8]) -> bool {
         if env.seq < self.next {
             return false;
@@ -199,9 +184,7 @@ impl Sealer {
         true
     }
 
-    /// The kernel declared that the sink lost `count` records from `first`:
-    /// the next seals say so. A loss from where the sink's start left off
-    /// moves the start.
+    /// The sink lost `count` records from `first`; the next seals say so. A loss that continues the sink's start moves that start.
     pub fn sink_lost(&mut self, first: u64, count: u64, by_class: &[u32; CLASSES], sink_alive: bool) {
         self.sink_lost += count;
         self.sink_digest = declaration(&self.sink_digest, first, count, by_class, sink_alive);
@@ -221,8 +204,7 @@ impl Sealer {
         }
     }
 
-    /// What the next seal commits, under the backend's counter after its
-    /// increment (0 without one).
+    /// What the next seal commits, under the counter after its increment (0 without one).
     pub fn data(&self, counter: u64) -> Hash {
         seal_data(&self.boot_anchor, self.nonce, &self.numbers(counter), &self.head)
     }
@@ -232,13 +214,8 @@ impl Sealer {
         extend(&self.anchor, &self.data(counter))
     }
 
-    /// The seal of the head now. `hardware`: the backend took the commit;
-    /// `counter`: the backend's counter it was taken under; `held`: the value
-    /// the backend was read to hold after it (`None`: not read). The anchor
-    /// advances whether or not the hardware took it: the record says which.
-    /// A value read back that is not the one the extend gives becomes the
-    /// seal's anchor, flagged [`FLAG_DIVERGED`], so the next seal extends what
-    /// the backend holds.
+    /// The seal of the head now (`hardware` taken, `counter` it was under, `held` the read-back or `None`).
+    /// The anchor advances either way. A different read-back is the anchor, flagged [`FLAG_DIVERGED`].
     pub fn seal(&mut self, hardware: bool, counter: u64, held: Option<Hash>, extra_flags: u8) -> Seal {
         let data = self.data(counter);
         let prev = self.anchor;

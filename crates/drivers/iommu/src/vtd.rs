@@ -1,21 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Intel VT-d (spec rev 4.x, legacy mode; QEMU `-device intel-iommu`).
+//! A root entry per bus points at a context entry per devfn, which names the
+//! second-level table or marks pass-through. Invalidates and faults are
+//! polled registers; the fault-event interrupt stays masked.
 //!
-//! A root table of 256 entries (one per PCI bus) points at context tables of
-//! 256 entries (one per devfn); a context entry names the second-level page
-//! table, or marks the device pass-through. Invalidations use the register
-//! interface (context-command and IOTLB-invalidate registers), faults come
-//! out of the fault-recording registers; both are polled, interrupts stay
-//! masked.
+//! Caching mode (`CAP.CM`, QEMU `caching-mode=on`) may cache not-present
+//! entries, so every new mapping is invalidated, not only a replaced one.
 //!
-//! A unit in caching mode (`CAP.CM`, QEMU `caching-mode=on`, a virtualised
-//! VT-d) may cache not-present entries, so `IoDomain` asks for an IOTLB
-//! invalidation on every new mapping, not only on a replaced one.
-//!
-//! Root entry (128 bits): `P` bit 0, `CTP` 63:12 (low qword). Context entry
-//! (128 bits): low `P` 0, `FPD` 1, `TT` 3:2 (0 translate, 2 pass-through),
-//! `SLPTPTR` 63:12; high `AW` 2:0 (1 = 39-bit, 2 = 48-bit), `DID` 23:8.
+//! Root: `P` bit 0, `CTP` 63:12. Context low: `P` 0, `FPD` 1, `TT` 3:2
+//! (0 translate, 2 pass-through), `SLPTPTR` 63:12. High: `AW` 2:0
+//! (1 = 39-bit, 2 = 48-bit), `DID` 23:8.
 
 use core::sync::atomic::{fence, Ordering};
 
@@ -25,7 +20,6 @@ use crate::{
 };
 use azos_drvkit::Mmio;
 
-// ---- registers ----
 pub const REG_CAP: usize = 0x08;
 pub const REG_ECAP: usize = 0x10;
 pub const REG_GCMD: usize = 0x18;
@@ -54,8 +48,7 @@ pub const IOTLB_DRAIN_W: u64 = 1 << 48;
 pub const ECAP_PT: u64 = 1 << 6;
 pub const CAP_RWBF: u64 = 1 << 4;
 
-/// `ECAP.IRO * 16` is the offset of the IOTLB-invalidate register block; the
-/// register itself is 8 bytes into it.
+/// `ECAP.IRO * 16` is the IOTLB-invalidate block; the register is 8 bytes into it.
 pub const fn iotlb_reg(ecap: u64) -> usize {
     (((ecap >> 8) & 0x3ff) as usize) * 16 + 8
 }
@@ -70,8 +63,7 @@ pub const fn frcd_count(cap: u64) -> usize {
     (((cap >> 40) & 0xff) as usize) + 1
 }
 
-/// Bytes of register window a unit with these capabilities uses: the invalidate
-/// and fault-recording blocks sit wherever it says, past the first 4 KiB on some.
+/// Register bytes these capabilities need. Invalidate and fault blocks can sit past the first 4 KiB.
 pub const fn register_span(cap: u64, ecap: u64) -> usize {
     let iotlb = iotlb_reg(ecap) + 8;
     let faults = frcd_base(cap) + frcd_count(cap) * 16;
@@ -89,7 +81,6 @@ pub const fn ndoms(cap: u64) -> u32 {
     1u32 << (4 + 2 * (cap & 7) as u32)
 }
 
-// ---- tables ----
 const ROOT_P: u64 = 1 << 0;
 const CTX_P: u64 = 1 << 0;
 const CTX_TT_SHIFT: u32 = 2;
@@ -99,13 +90,11 @@ const CTX_AW_MASK: u64 = 7;
 const CTX_DID_SHIFT: u32 = 8;
 const ADDR_MASK: u64 = !0xfff;
 
-/// The root entry pointing at the context table `ctx_pa`.
 pub const fn root_entry(ctx_pa: u64) -> [u64; 2] {
     [(ctx_pa & ADDR_MASK) | ROOT_P, 0]
 }
 
-/// The context entry for `mode`. `aw` is the address-width code (1 or 2),
-/// `did` the domain id. `Block` is a not-present entry.
+/// Context entry for `mode`. `aw` is 1 (39-bit) or 2 (48-bit). `Block` is not present.
 pub const fn context_entry(mode: DomainMode, aw: u8, did: u16) -> [u64; 2] {
     let hi = (aw as u64 & CTX_AW_MASK) | ((did as u64) << CTX_DID_SHIFT);
     match mode {
@@ -115,9 +104,7 @@ pub const fn context_entry(mode: DomainMode, aw: u8, did: u16) -> [u64; 2] {
     }
 }
 
-// ---- fault recording ----
-
-/// Fault reasons this crate names (VT-d spec table "Fault Reasons").
+/// Fault reasons this crate names (VT-d spec, "Fault Reasons").
 pub mod reason {
     pub const ROOT_ENTRY_NOT_PRESENT: u8 = 0x01;
     pub const CONTEXT_ENTRY_NOT_PRESENT: u8 = 0x02;
@@ -132,9 +119,7 @@ pub mod reason {
     pub const TT_BLOCKED: u8 = 0x0d;
 }
 
-/// A fault-recording register (128 bits), reduced to what the DMA-fault
-/// row needs: low qword `FI` 63:12 (the page address), high qword `SID`
-/// 15:0, `FR` 39:32, `F` 63.
+/// Fault register: low `FI` 63:12, high `SID` 15:0, `FR` 39:32, `F` 63.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FaultRecord {
     pub reason: u8,
@@ -153,7 +138,7 @@ impl FaultRecord {
         Some(FaultRecord { reason: ((hi >> 32) & 0xff) as u8, source_id: (hi & 0xffff) as u16, page_addr: lo & ADDR_MASK })
     }
 
-    /// The two qwords as a unit would hold them (for tests of `decode`).
+    /// The two qwords as a unit would hold them (tests of `decode`).
     pub fn encode(&self) -> (u64, u64) {
         (self.page_addr & ADDR_MASK, FRCD_F | ((self.reason as u64) << 32) | self.source_id as u64)
     }
@@ -175,15 +160,11 @@ pub fn classify(r: &FaultRecord) -> DmaFault {
     DmaFault { device_id: r.source_id as u32, fault_addr: r.page_addr, kind }
 }
 
-// ---- the unit ----
-
-/// Domain id of every pass-through device (the IOTLB is not used for them).
+/// Domain id of every pass-through device. The IOTLB is not used for them.
 const DID_BYPASS: u16 = 1;
-/// The first domain id of a translating device (0 is reserved in caching
-/// mode, 1 is `DID_BYPASS`).
+/// First domain id of a translating device. 0 is reserved in caching mode; 1 is [`DID_BYPASS`].
 const DID_FIRST: u16 = 2;
 
-/// One VT-d remapping unit in legacy mode.
 pub struct Vtd<M: Mmio> {
     mmio: M,
     mem: &'static dyn TableMem,
@@ -193,15 +174,11 @@ pub struct Vtd<M: Mmio> {
     aw: u8,
     root: u64,
     gcmd: u32,
-    /// The domain id of each translating device.
     tags: Tags,
 }
 
 impl<M: Mmio> Vtd<M> {
-    /// Bring the unit up with an empty root table (every device refused until
-    /// `attach`ed) and translation on.
-    /// `window`: the bytes of its registers `mmio` reaches ([`register_span`]
-    /// says how many it needs).
+    /// Empty root table, translation on. `window` is the register bytes `mmio` reaches.
     pub fn new(mmio: M, mem: &'static dyn TableMem, window: usize) -> Result<Self, IommuError> {
         let cap = mmio.read64(REG_CAP);
         let ecap = mmio.read64(REG_ECAP);
@@ -223,7 +200,7 @@ impl<M: Mmio> Vtd<M> {
         // Keep the fault-event interrupt masked: faults are polled.
         mmio.write32(REG_FECTL, FECTL_IM);
 
-        // `CAP.ND` domain ids, less the two this crate keeps for itself.
+        // `CAP.ND` domain ids, minus 0 and the pass-through id.
         let slots = ndoms(cap) as usize - DID_FIRST as usize;
         let mut unit = Vtd {
             mmio,
@@ -246,8 +223,7 @@ impl<M: Mmio> Vtd<M> {
         Ok(unit)
     }
 
-    /// Write `GCMD` (our enabled bits plus the one-shot `extra`) and wait for
-    /// `GSTS` to show `status`.
+    /// Write `GCMD` (enabled bits plus one-shot `extra`) and wait until `GSTS` shows `status`.
     fn command(&mut self, extra: u32, status: u32) -> Result<(), IommuError> {
         self.mmio.write32(REG_GCMD, self.gcmd | extra);
         if !wait_for(POLL, || self.mmio.read32(REG_GSTS) & status != 0) {
@@ -268,7 +244,6 @@ impl<M: Mmio> Vtd<M> {
         Ok(())
     }
 
-    /// Global context-cache and IOTLB invalidation through the registers.
     fn invalidate_all(&mut self) -> Result<(), IommuError> {
         self.mmio.write64(REG_CCMD, CCMD_ICC | CCMD_GLOBAL);
         if !wait_for(POLL, || self.mmio.read64(REG_CCMD) & CCMD_ICC == 0) {
@@ -329,8 +304,7 @@ impl<M: Mmio + Send> IommuUnit for Vtd<M> {
         wr64(self.mem, slot, 0, e[0]);
         self.mem.clean(slot, 16);
         self.write_buffer_flush()?;
-        // The global invalidation also drops the IOTLB entries of the id the
-        // device gives up, so the id is free for another device.
+        // The global invalidation drops IOTLB entries of the id this device gives up, so the id can be reused.
         self.invalidate_all()?;
         if !matches!(mode, DomainMode::Translate { .. }) {
             self.tags.release(dev);

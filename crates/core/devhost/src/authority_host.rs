@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Authority` interface the kernel hosts (`azos_devif::authority`): a
-//! ring-3 engine's protocol frame, answered by the handler of the extension
-//! that owns the protocol ([`set_handler`]). The base names no protocol.
+//! The `Authority` interface the kernel hosts: a ring-3 engine's protocol
+//! frame, answered by the extension that owns it ([`set_handler`]). The base
+//! names no protocol.
 
 use azos_abi::cap::CapPerms;
 use azos_devif::authority::{put_bytes, FRAME_BYTES, PUT_BYTES, PUT_WORDS};
@@ -53,8 +53,8 @@ pub fn release(tid: u32) {
 pub struct Server(pub Caller);
 
 impl Server {
-    /// `WRITE`, without the containment step: an e-stop, a degrade and the
-    /// operator's release are exactly what a contained system must still take.
+    /// `WRITE`, without containment: an e-stop, a degrade and the operator's
+    /// release are what a contained system must still take.
     fn writer(&self) -> Result<(), Out<()>> {
         if self.0.holds(CapPerms::WRITE) {
             Ok(())

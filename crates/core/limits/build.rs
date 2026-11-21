@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! build.rs for `azos_limits`
+//! Resolve the configuration (`tools/build/limits_split.py`), emit
+//! `generated.rs`, and reject combinations that violate an invariant.
+//! Group crates build one group each; this crate also fails when the
+//! per-group files beside the configuration are stale.
 //!
-//! Resolves the whole configuration (tools/build/limits_split.py), emits
-//! `generated.rs` into OUT_DIR with every constant, and runs a set of
-//! compile-time validation invariants that reject nonsense configuration
-//! combinations before any code is compiled. The group crates under this
-//! directory build from one group each; this crate also fails the build when
-//! the per-group files the build wrote beside the configuration are stale.
-//!
-//! **Validation failures are hard errors** — the build aborts with a clear
-//! message naming the option pair that violated the invariant.
-//!
-//! To change a value: `make menuconfig` or `make defconfig-<profile>`.
+//! A failure aborts the build and names the option pair. Change a value with
+//! `make menuconfig` or `make defconfig-<profile>`.
 
 use azos_config::ConfigMap;
 use sha2::{Digest, Sha256};
@@ -24,15 +18,14 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR")
         .expect("cargo sets CARGO_MANIFEST_DIR for a build script"));
     let workspace_root = manifest_dir
-        .parent()  // crates/core/
-        .and_then(|p| p.parent())  // crates/
-        .and_then(|p| p.parent())  // workspace root
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
         .expect("could not determine workspace root from CARGO_MANIFEST_DIR");
 
     let config_path = azos_config::limits::config_path(workspace_root);
 
-    // A missing configuration does not block `cargo check`; the Makefile
-    // rule `$(KCONFIG_CONFIG):` creates it.
+    // A missing configuration does not block `cargo check`; the Makefile creates it.
     if !config_path.exists() {
         println!("cargo:rerun-if-changed={}", config_path.display());
         eprintln!(
@@ -51,7 +44,6 @@ fn main() {
         return;
     }
 
-    // SHA-256 of .config for the header comment.
     let config_bytes = fs::read(&config_path)
         .unwrap_or_else(|e| panic!("could not read {}: {e}", config_path.display()));
     let digest = Sha256::digest(&config_bytes);
@@ -60,7 +52,6 @@ fn main() {
 
     let cfg = azos_config::limits::resolve(workspace_root, &config_path);
 
-    // Run validation invariants BEFORE emitting Rust source.
     run_validations(&cfg);
     check_target_features(workspace_root, &config_path);
     azos_config::limits::check_split(workspace_root, &config_path);
@@ -75,15 +66,11 @@ fn main() {
     fs::write(&dest, &out)
         .unwrap_or_else(|e| panic!("could not write {}: {e}", dest.display()));
 
-    // (informational — only shown with `cargo build -vv`)
+    // Shown only with `cargo build -vv`.
     let const_count = out.lines().filter(|l| l.starts_with("pub const ")).count();
     eprintln!("azos_limits: emitted {const_count} consts from .config [{sha12}]");
 }
 
-// ---------------------------------------------------------------------------
-// Helper: read a u64 value from ConfigMap (decimal or hex string).
-// Panics if the key is absent or the value cannot be parsed.
-// ---------------------------------------------------------------------------
 fn get_u64(cfg: &ConfigMap, key: &str) -> Option<u64> {
     let val = cfg.get(key)?;
     if val == "y" || val == "n" {
@@ -104,14 +91,9 @@ fn get_bool(cfg: &ConfigMap, key: &str) -> bool {
     cfg.get(key).map(|v| v == "y").unwrap_or(false)
 }
 
-// ---------------------------------------------------------------------------
-// Validation invariants.
-// Every check panics with a descriptive message on failure.
-// ---------------------------------------------------------------------------
-/// The ISA baseline level and the extension choices it contains
-/// (config/arch/Kconfig.isa, "Hardware support model"): an extension that is
-/// part of the level is in the compiled code, so `n` or `probe` for it
-/// would be a promise the binary cannot keep.
+/// An extension that belongs to the ISA level is already in the compiled
+/// code, so `n` or `probe` would promise something the binary cannot keep
+/// (config/arch/Kconfig.isa).
 fn validate_isa_levels(cfg: &ConfigMap) {
     let on = |k: &str| get_bool(cfg, k);
     let mut bad: Vec<String> = Vec::new();
@@ -129,8 +111,7 @@ fn validate_isa_levels(cfg: &ConfigMap) {
         }
     }
     if on("ARCH_X86_64") {
-        // config/arch/Kconfig.isa hides these choices' contradicting members;
-        // a hand-edited .config is refused here.
+        // Kconfig hides the contradicting members; a hand-edited .config is refused here.
         let level = [("X86_64_LEVEL_V4", 4), ("X86_64_LEVEL_V3", 3), ("X86_64_LEVEL_V1", 1)]
             .iter().find(|(k, _)| on(k)).map(|&(_, l)| l).unwrap_or(2);
         for (ext, from) in [("X86_SSE4_2", 2), ("X86_POPCNT", 2), ("X86_XSAVE", 3), ("X86_AVX", 3),
@@ -163,20 +144,16 @@ fn validate_isa_levels(cfg: &ConfigMap) {
     }
 }
 
-/// The kernel's target features against the Kconfig's (bare-metal builds
-/// only): every feature the level and the `require` extensions put in the
-/// baseline must be enabled, and a codegen-changing feature the Kconfig
-/// does not ask for must not be (a K1 flag in a VF2 build, `+lse` in an
-/// Armv8.0 one: a binary for another board). The lists come from the one
-/// emitter, tools/build/kconfig_to_cargo.py `--target-features`; the flags reach
-/// cargo through `--rustflags` (every Makefile kernel rule).
+/// Bare-metal kernel target features against Kconfig: every feature the
+/// level and the `require` extensions put in the baseline must be on, and a
+/// codegen-changing feature Kconfig does not ask for must not be (a K1 flag
+/// in a VF2 build, `+lse` on Armv8.0). Lists come from
+/// `tools/build/kconfig_to_cargo.py --target-features`.
 fn check_target_features(workspace_root: &std::path::Path, config_path: &std::path::Path) {
-    // Kernel builds only. A user image links this crate too (mlsrv), for
-    // the target triple of the user images: hard-float `aarch64-unknown-none`
-    // (the kernel is `-softfloat`), and on riscv64 the kernel's own triple
-    // but with the userspace build's `--cfg azos_stable_metadata_*` marker
-    // (Makefile USPACE_BUILD). Its flags come from `--user-rustflags`. A
-    // build for another ISA than the config's is not checked either.
+    // Kernel builds only. A user image links this crate too (mlsrv): hard-float
+    // `aarch64-unknown-none` (the kernel is `-softfloat`), and on riscv64 the
+    // kernel triple plus `--cfg azos_stable_metadata_*`. Another ISA than the
+    // config's is not checked.
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let cfg_arch = std::fs::read_to_string(config_path).unwrap_or_default();
     let cfg_is = |a: &str| cfg_arch.lines().any(|l| l == format!("CONFIG_ARCH_{a}=y"));
@@ -228,9 +205,6 @@ fn check_target_features(workspace_root: &std::path::Path, config_path: &std::pa
 }
 
 fn run_validations(cfg: &ConfigMap) {
-    // A split image or a confidential posture without a resident monitor
-    // would run as hosted while claiming otherwise. Kconfig refuses the
-    // request, and a .config written by hand that still carries it stops here.
     if (get_bool(cfg, "VIRT_SPLIT") || get_bool(cfg, "SECURITY_CONFIDENTIAL"))
         && !get_bool(cfg, "ARCH_HAS_HYP_MONITOR")
     {
@@ -238,9 +212,6 @@ fn run_validations(cfg: &ConfigMap) {
                 this ISA has no resident monitor, so the image would run its guests hosted and \
                 call it split. Fix: choose VIRT_HOSTED (or another SECURITY posture).");
     }
-    // The console login starts the native shell after a login: with another
-    // console program (or none) the login row would exist and nothing would
-    // ask for a credential.
     if get_bool(cfg, "CONSOLE_LOGIN") && !get_bool(cfg, "CONSOLE_PROGRAM_SH") {
         let path = cfg.get("CONSOLE_PATH").map(String::as_str).unwrap_or("");
         panic!("validation FAIL: CONSOLE_LOGIN=y needs the native shell as the console program \
@@ -248,13 +219,6 @@ fn run_validations(cfg: &ConfigMap) {
                 login. Fix: choose the native shell in `make config` (Userspace programs), or \
                 turn CONSOLE_LOGIN off.");
     }
-    // -----------------------------------------------------------------------
-    // L0/L0b landed the module loader and the empty server only.
-    // `FOREIGN_DRIVERS_LX` alone would be a menu with nothing behind it, so it
-    // builds only together with the dev option that says what it builds: the
-    // server skeleton (`LX_SERVER_SKELETON`, no Linux object). A driver class
-    // adds its own option in the change that lands it.
-    // -----------------------------------------------------------------------
     if get_bool(cfg, "FOREIGN_DRIVERS_LX") && !get_bool(cfg, "LX_SERVER_SKELETON") {
         panic!(
             "validation FAIL: CONFIG_FOREIGN_DRIVERS_LX=y without CONFIG_LX_SERVER_SKELETON=y: only \
@@ -264,10 +228,7 @@ fn run_validations(cfg: &ConfigMap) {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Ring-3 port I/O: one bitmap bit per port, and only x86_64 has ports.
-    // Absent (an old .config): skipped, the Rust side fails on the const.
-    // -----------------------------------------------------------------------
+    // Absent in an old .config: skipped; the Rust side fails on the const.
     if let Some(ports) = get_u64(cfg, "X86_IOPORT_BITMAP_PORTS") {
         if ports % 8 != 0 || ports > 65536 {
             panic!(
@@ -284,15 +245,7 @@ fn run_validations(cfg: &ConfigMap) {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Network socket capacity
-    //
-    // The original design note said +16; config/limits/Kconfig.limits help text says +4.
-    // We use +4 to match the Kconfig documentation and to allow the only
-    // existing defconfig (edge: MAX_SOCKETS=16, TCP_MAX_CONNS=8) to pass.
-    // (Kconfig says "+4 reserved UDP slots" and is the normative per-file
-    //  specification.)
-    // -----------------------------------------------------------------------
+    // Kconfig reserves 4 UDP slots; that is the floor.
     const MIN_UDP_RESERVE: u64 = 4;
     let max_sockets     = get_u64_required(cfg, "MAX_SOCKETS");
     let tcp_max_conns   = get_u64_required(cfg, "TCP_MAX_CONNS");
@@ -304,10 +257,6 @@ fn run_validations(cfg: &ConfigMap) {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Capability pool capacity
-    // MAX_CAPS_TOTAL >= MAX_TASKS * 8
-    // -----------------------------------------------------------------------
     let max_tasks       = get_u64_required(cfg, "MAX_TASKS");
     let max_caps_total  = get_u64_required(cfg, "MAX_CAPS_TOTAL");
     let caps_required   = max_tasks * 8;
@@ -318,22 +267,9 @@ fn run_validations(cfg: &ConfigMap) {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Kernel heap size
-    // Must cover the static-table footprints.  Note that kernel stacks live
-    // in a DEDICATED arena (sized via KERNEL_STACK_SIZE_KB × MAX_TASKS but
-    // allocated from the linker's `.bss`, not the runtime heap), so we do
-    // NOT include them in the heap floor.
-    //
-    // Formula (bytes), sized from the largest few in-heap structures:
-    //   MAX_TASKS    * 384   — TCB metadata (state, ptr, accounting)
-    //   MAX_CAPS_TOTAL * 64  — capability table entries
-    //   + 64 KiB             — slop / IPC / FS overhead
-    //
-    // The previous formula included a 1 MiB hard floor that rejected the
-    // embedded profile (512 KiB heap), and double-counted kernel stacks
-    // that don't actually live on the heap.
-    // -----------------------------------------------------------------------
+    // Floor is the static tables only. Kernel stacks live in a dedicated
+    // arena (`.bss`, not this heap): MAX_TASKS * 384 (TCB), MAX_CAPS_TOTAL * 64
+    // (capability entries), plus 64 KiB of slop.
     let heap_size_kib = get_u64_required(cfg, "KERNEL_HEAP_SIZE");
     let heap_size_bytes = heap_size_kib * 1024;
 
@@ -354,14 +290,8 @@ fn run_validations(cfg: &ConfigMap) {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Kernel heap ceiling against RAM_SIZE
-    //
-    // KERNEL_HEAP_SIZE is a ceiling on the pages the heap takes from the page
-    // allocator on demand (crates/core/mm/src/kheap.rs), not a reservation.
-    // RAM_SIZE is the RAM the board is expected to have. A ceiling above it
-    // bounds nothing, so it is refused as a misconfiguration.
-    // -----------------------------------------------------------------------
+    // KERNEL_HEAP_SIZE caps pages taken from the page allocator on demand.
+    // A ceiling above RAM_SIZE bounds nothing.
     if let Some(ram_mib) = get_u64(cfg, "RAM_SIZE") {
         let ram_bytes = ram_mib * 1024 * 1024;
         if heap_size_bytes > ram_bytes {
@@ -373,14 +303,6 @@ fn run_validations(cfg: &ConfigMap) {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // The per-task kernel stacks against RAM_SIZE
-    //
-    // Each task's stack is mapped from page frames when the task is made, so
-    // MAX_TASKS live tasks need MAX_TASKS x KERNEL_STACK_SIZE_KB of RAM before
-    // anything else: a configuration whose stacks alone reach RAM_SIZE cannot
-    // reach its own task limit, and the message says which limits to lower.
-    // -----------------------------------------------------------------------
     if let (Some(ram_mib), Some(stack_kib)) = (get_u64(cfg, "RAM_SIZE"), get_u64(cfg, "KERNEL_STACK_SIZE_KB")) {
         let stacks_mib = (max_tasks * stack_kib).div_ceil(1024);
         if stacks_mib >= ram_mib {
@@ -392,9 +314,6 @@ fn run_validations(cfg: &ConfigMap) {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Board → arch consistency
-    // -----------------------------------------------------------------------
     let board_vf2      = get_bool(cfg, "BOARD_VF2");
     let board_k1       = get_bool(cfg, "BOARD_K1");
     let arch_riscv64   = get_bool(cfg, "ARCH_RISCV64");
@@ -413,10 +332,6 @@ fn run_validations(cfg: &ConfigMap) {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // FP extension consistency
-    // FP_NEON requires ARCH_AARCH64; FP_RVV requires HAS_RVV
-    // -----------------------------------------------------------------------
     let fp_neon = get_bool(cfg, "FP_NEON");
     let fp_rvv  = get_bool(cfg, "FP_RVV");
     let has_rvv = get_bool(cfg, "HAS_RVV");
@@ -436,9 +351,6 @@ fn run_validations(cfg: &ConfigMap) {
 
     validate_isa_levels(cfg);
 
-    // -----------------------------------------------------------------------
-    // Secure boot → OTA signature mandatory
-    // -----------------------------------------------------------------------
     let secure_boot = get_bool(cfg, "SECURE_BOOT_ENFORCED");
     let ota_sig_man = get_bool(cfg, "OTA_SIG_MANDATORY");
     if secure_boot && !ota_sig_man {
@@ -449,10 +361,6 @@ fn run_validations(cfg: &ConfigMap) {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // PMP regions reserved ≤ 12
-    // (hardware cap is 16; we need at least 4 slots for user-process isolation)
-    // -----------------------------------------------------------------------
     const PMP_MAX_RESERVED: u64 = 12;
     let pmp_reserved = get_u64_required(cfg, "PMP_REGIONS_RESERVED");
     if pmp_reserved > PMP_MAX_RESERVED {
@@ -464,11 +372,6 @@ fn run_validations(cfg: &ConfigMap) {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Per-task capability ceiling vs global pool
-    // MAX_CAPS_PER_TASK <= MAX_CAPS_TOTAL — a single task cannot be allowed
-    // to request more capability slots than the entire pool holds.
-    // -----------------------------------------------------------------------
     let max_caps_per_task = get_u64_required(cfg, "MAX_CAPS_PER_TASK");
     if max_caps_per_task > max_caps_total {
         panic!(
@@ -478,18 +381,7 @@ fn run_validations(cfg: &ConfigMap) {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // WCET measurement point capacity
-    // WCET_MAX_POINTS must accommodate the 9 hardcoded fixed kernel points
-    // (IDs 0-8: pid_loop, sensor_read, ctx_switch, timer_isr, actuator_write,
-    // net_send, cnn_infer, lidar_scan, path_plan) before any
-    // `#[wcet(...)]`-generated point is added.  Setting it below 9 would
-    // index out of the static WCET table on the first timer ISR.
-    //
-    // This is a structural invariant — independent of Kconfig range, which
-    // already enforces >= 16, but the panic message documents the constraint
-    // for anyone editing config/limits/Kconfig.limits later.
-    // -----------------------------------------------------------------------
+    // Below the 9 fixed points (IDs 0-8) the first timer ISR indexes off the table.
     const WCET_FIXED_POINTS: u64 = 9;
     let wcet_max_points = get_u64_required(cfg, "WCET_MAX_POINTS");
     if wcet_max_points < WCET_FIXED_POINTS {
@@ -501,13 +393,9 @@ fn run_validations(cfg: &ConfigMap) {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // PAGE_SHIFT (config/arch/Kconfig.isa): the base page. riscv64 has exactly
-    // one (Sv39, 4 KiB); aarch64 takes 12, 14 or 16 from the AARCH64_PAGE_*
-    // choice. The kernel additionally asserts that azos_arch_api's
-    // feature-selected PAGE_SIZE equals 1 << this, so `.config` and the
-    // cargo features cannot silently disagree.
-    // -----------------------------------------------------------------------
+    // riscv64's only base page is Sv39 4 KiB; aarch64 takes 12, 14 or 16.
+    // The kernel asserts azos_arch_api's PAGE_SIZE equals 1 << this, so
+    // `.config` and the cargo features cannot disagree.
     let page_shift = get_u64_required(cfg, "PAGE_SHIFT");
     if get_bool(cfg, "ARCH_RISCV64") && page_shift != 12 {
         panic!(
@@ -524,12 +412,8 @@ fn run_validations(cfg: &ConfigMap) {
     }
     let page_bytes: u64 = 1 << page_shift;
 
-    // -----------------------------------------------------------------------
-    // KERNEL_STACK_SIZE_KB must be more than one page (the deepest chain is
-    // well above it) and a whole number of pages: each stack is mapped page
-    // by page in the stack window (crates/core/mm/src/kstack.rs), below a
-    // guard of its own outside its size.
-    // -----------------------------------------------------------------------
+    // More than one page, and a whole number of pages: each stack is mapped
+    // page by page, under a guard that sits outside its size.
     let stack_guard_page_bytes: u64 = page_bytes;
     let kernel_stack_kb = get_u64_required(cfg, "KERNEL_STACK_SIZE_KB");
     let kernel_stack_bytes = kernel_stack_kb * 1024;
@@ -576,12 +460,7 @@ fn run_validations(cfg: &ConfigMap) {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // TCP_BUF_SIZE is used as a ring-buffer bitmask (TCP_BUF_SIZE - 1) in
-    // crates/net/stack/src/tcp.rs — it must be a power of two or the mask silently
-    // produces wrong wrap-around behavior. The Kconfig `range 4096 1048576`
-    // doesn't enforce this on its own.
-    // -----------------------------------------------------------------------
+    // Ring-buffer mask. The Kconfig `range` does not force a power of two.
     let tcp_buf_size = get_u64_required(cfg, "TCP_BUF_SIZE");
     if tcp_buf_size == 0 || (tcp_buf_size & (tcp_buf_size - 1)) != 0 {
         panic!(
@@ -593,13 +472,10 @@ fn run_validations(cfg: &ConfigMap) {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // virtio-net rings: split-ring sizes are powers of two
-    // (virtio 1.x 2.7: Queue Size), and a TX batch must fit in the frames
-    // the TX ring holds (2 descriptors per frame), or a batch fills the ring
-    // before its doorbell announces any of it. Absent keys (an old .config)
-    // are skipped: the Rust side then fails to compile on the missing const.
-    // -----------------------------------------------------------------------
+    // Split virtqueue sizes are powers of two (virtio 1.x §2.7 Queue Size).
+    // A TX batch must fit the frames the ring holds (2 descriptors per frame)
+    // or it fills the ring before the doorbell. Absent keys (an old .config)
+    // are skipped; the Rust side then fails on the missing const.
     for key in ["NET_VIRTIO_RXQ_SIZE", "NET_VIRTIO_TXQ_SIZE"] {
         if let Some(q) = get_u64(cfg, key) {
             if q < 2 || q > 256 || (q & (q - 1)) != 0 {
@@ -611,11 +487,10 @@ fn run_validations(cfg: &ConfigMap) {
             }
         }
     }
-    // A batch is announced when the ring fills, so a bound past the smallest
-    // TX ring among the NICs this build has only wastes the batch: frames in
-    // flight are half the virtio-net queue, one fewer than the descriptors of
-    // the Intel and DesignWare rings. A USB function is not counted: NCM packs
-    // a batch into one buffer and ECM announces a full pool on its own.
+    // Announced when the ring fills, so the bound is the smallest TX ring:
+    // half the virtio-net queue, one fewer than the Intel and DesignWare
+    // descriptors. A USB function is not counted: NCM packs a batch into one
+    // buffer and ECM announces a full pool on its own.
     if let Some(batch) = get_u64(cfg, "NET_TX_BATCH_MAX") {
         let mut smallest: Option<(u64, &str)> = None;
         let mut consider = |frames: Option<u64>, who: &'static str| {
@@ -661,16 +536,11 @@ fn run_validations(cfg: &ConfigMap) {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // TCP_BUF_SIZE lower bound: the send ring (the same size) must hold
-    // DUP_ACK_THRESHOLD + 1 full-size segments, or no loss can be repaired by
-    // fast retransmit or SACK recovery and every one waits for the
-    // retransmission timer. crates/net/stack/src/tcp.rs asserts the same at compile
-    // time from its own constants; TCP_MSS (1460) and DUP_ACK_THRESHOLD (3)
-    // are hard-coded there and not read from .config, so they are restated
-    // here. The Kconfig `range` enforces this only through kconfiglib, not
-    // on a hand-edited .config.
-    // -----------------------------------------------------------------------
+    // The send ring must hold DUP_ACK_THRESHOLD + 1 full segments, or every
+    // loss waits for the retransmission timer. TCP_MSS (1460) and
+    // DUP_ACK_THRESHOLD (3) are hard-coded in crates/net/stack/src/tcp.rs
+    // (which asserts the same) and restated here: a hand-edited .config
+    // bypasses the Kconfig `range`.
     const TCP_MSS_BYTES: u64 = 1460;
     const DUP_ACK_THRESHOLD: u64 = 3;
     let tcp_buf_min = (DUP_ACK_THRESHOLD + 1) * TCP_MSS_BYTES;
@@ -684,40 +554,8 @@ fn run_validations(cfg: &ConfigMap) {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // SCHED_HZ_FLOOR must not exceed SCHED_HZ .
-    // SCHED_HZ_FLOOR is the floor CONFIG.INI is allowed to
-    // request at boot (crates/core/config's `resolve_sched_hz`); SCHED_HZ is the
-    // compile-time ceiling for this board/profile. Kconfig cannot express
-    // "SCHED_HZ_FLOOR <= SCHED_HZ" as a `range` (a symbol's range can only
-    // reference literals), so SCHED_HZ_FLOOR is a second literal (10) that
-    // has to independently track SCHED_HZ's own `range 10 1000` lower
-    // bound. This is that check, made a hard build error instead of a
-    // comment someone has to remember to re-read.
-    //
-    // SCHED_HZ_FLOOR is a brand-new key (added the same day as this check):
-    // an existing `.config` on disk was generated before config/kernel/Kconfig.sched knew
-    // about it and will not contain it until the next `make
-    // defconfig-<profile>` / `olddefconfig` regenerates it. Unlike the
-    // required keys above (which have always been in every `.config` this
-    // crate has ever read), this one uses the optional accessor and no-ops
-    // when absent, so a plain `cargo build` against a not-yet-regenerated
-    // `.config` still succeeds — the check activates automatically the next
-    // time the `.config` is regenerated, same as every other new option.
-    // -----------------------------------------------------------------------
-    // -----------------------------------------------------------------------
-    // Tunables whose constraint a Kconfig `range` cannot state, or
-    // that a hand-edited .config could break (kconfiglib enforces `range`
-    // only when it writes the file).
-    //   UDP_RX_SLOTS: the receive ring index is a mask (crates/net/stack/src/
-    //     udp.rs asserts the same at compile time).
-    //   SUP_RESTART_BURST: crates/core/sched/src/supervisor.rs keeps at most
-    //     SUP_BURST_MAX = 16 restart times and clamps a larger burst silently.
-    //   CONSOLE_TX_RING_BYTES: console_defer.rs defers every kernel line that
-    //     finds less than LINE_RESERVE (256) bytes of room.
-    //   MAX_IO_RINGS: a Cap<IoRing> packs the ring index in 8 bits.
-    // Absent keys (an older .config) are not checked.
-    // -----------------------------------------------------------------------
+    // A Kconfig `range` cannot state these, and a hand-edited .config
+    // bypasses kconfiglib. Absent keys are not checked.
     if let Some(slots) = get_u64(cfg, "UDP_RX_SLOTS") {
         if !slots.is_power_of_two() {
             panic!("validation FAIL: UDP_RX_SLOTS ({slots}) is not a power of two. \
@@ -736,17 +574,15 @@ fn run_validations(cfg: &ConfigMap) {
                     console line would be deferred (LINE_RESERVE is 256).");
         }
     }
-    //   ROBOT_TYPE_ID: safety.rs narrows it to u8 before its own assert.
+    // safety.rs narrows ROBOT_TYPE_ID to u8 before its own assert.
     if let Some(id) = get_u64(cfg, "ROBOT_TYPE_ID") {
         if id > 3 {
             panic!("validation FAIL: ROBOT_TYPE_ID ({id}) names no robot type \
                     (0 wheeled, 1 drone, 2 humanoid, 3 ackermann).");
         }
     }
-    // A switch that shares a
-    // channel with a stick, or the kill switch on the mode switch, turns an
-    // ordinary stick movement into a stop or a hand-over. Refused, not
-    // guessed at. Channel 0 is "none".
+    // A switch sharing a stick channel, or kill on the mode switch, turns a
+    // stick movement into a stop or a hand-over. Channel 0 is "none".
     if get_bool(cfg, "RC_INPUT") {
         let ch = |k: &str| get_u64(cfg, k).unwrap_or(0);
         let (mode, kill) = (ch("RC_MODE_CHANNEL"), ch("RC_KILL_CHANNEL"));
@@ -778,10 +614,7 @@ fn run_validations(cfg: &ConfigMap) {
         }
     }
 
-    // The RPC link over QUIC (config/subsys/Kconfig.rpc): three UDP sockets share the
-    // stack's address (the server's, the relay's local one, the QUIC endpoint), and
-    // the stack gives a port to one socket; and the relay has a peer to carry
-    // frames to.
+    // Three UDP sockets share the stack's address; the relay needs a peer.
     if get_bool(cfg, "RPC_QUIC") {
         let (udp, relay, quic) = (get_u64_required(cfg, "RPC_UDP_PORT"), get_u64_required(cfg, "RPC_QUIC_RELAY_PORT"), get_u64_required(cfg, "RPC_QUIC_PORT"));
         if udp == relay || udp == quic || relay == quic {
@@ -793,14 +626,8 @@ fn run_validations(cfg: &ConfigMap) {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // LOG_LEVEL (config/kernel/Kconfig.trace): the kernel's log macros
-    // (crates/drivers/console/src/uart.rs) compare it against Linux's numbers,
-    // so any other value would silently compile a level in or out. It must
-    // also be the one the LOG_LEVEL_* choice selected: a hand-edited
-    // CONFIG_LOG_LEVEL that disagrees with the choice is refused rather
-    // than letting the number win.
-    // -----------------------------------------------------------------------
+    // Macros compare this with Linux's level numbers, so any other value
+    // silently compiles a level in or out. It must match the LOG_LEVEL_* choice.
     let log_level = get_u64_required(cfg, "LOG_LEVEL");
     let chosen: Vec<(&str, u64)> = [("LOG_LEVEL_ERR", 3), ("LOG_LEVEL_WARN", 4),
                                     ("LOG_LEVEL_INFO", 6), ("LOG_LEVEL_DEBUG", 7)]
@@ -818,6 +645,9 @@ fn run_validations(cfg: &ConfigMap) {
                 `python3 -m olddefconfig`.");
     }
 
+    // SCHED_HZ_FLOOR is the floor CONFIG.INI may request; SCHED_HZ is this
+    // board's compile-time ceiling. Kconfig cannot express the comparison as
+    // a `range`. The key may be absent in an old .config.
     if let (Some(sched_hz), Some(sched_hz_floor)) =
         (get_u64(cfg, "SCHED_HZ"), get_u64(cfg, "SCHED_HZ_FLOOR"))
     {
@@ -831,12 +661,8 @@ fn run_validations(cfg: &ConfigMap) {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // FAT32 block cache geometry: 512 B lines in sets of 8, the set
-    // count a power of two. A size that is not 0 or a power of two from 4 KiB
-    // would leave lines past the last whole power-of-two set count unused, so
-    // it is refused rather than silently rounded down.
-    // -----------------------------------------------------------------------
+    // 512 B lines in 8-way sets. Anything but 0 or a power of two from 4 KiB
+    // leaves a partial set unused, so it is refused rather than rounded down.
     for key in ["FS_BLOCK_CACHE_KB", "USB_VOLUME_CACHE_KB"] {
         if let Some(kb) = get_u64(cfg, key) {
             if kb != 0 && (kb < 4 || !kb.is_power_of_two()) {

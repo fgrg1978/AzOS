@@ -103,6 +103,21 @@ pub enum InForce<const N: usize> {
     Busy,
     /// What the chain led to, or the last record applied since.
     Set(KeySet<N>),
+    /// An enforced boot found the chain cut: nothing verifies, since the shorter chain's set may hold a
+    /// key a lost record revoked or retired.
+    Cut,
+}
+
+/// The set in force after the boot's replay. A cut chain under enforcement leaves none: the embedded
+/// keys or a prefix of the chain would bring back what the cut-off records retired. Unenforced, the
+/// replay's set stands, the volume's floor applied. **Canary:** `trust-canary-cut-keeps-set` keeps
+/// the replay's set when enforced.
+pub fn in_force_after_load<const N: usize>(m: &Mirrors<N>, enforced: bool) -> InForce<N> {
+    if m.cut && enforced && !cfg!(feature = "trust-canary-cut-keeps-set") {
+        InForce::Cut
+    } else {
+        InForce::Set(m.replay.set)
+    }
 }
 
 impl<const N: usize> InForce<N> {
@@ -110,7 +125,7 @@ impl<const N: usize> InForce<N> {
     pub fn keys(&self, anchor: impl FnOnce() -> KeySet<N>) -> KeySet<N> {
         match self {
             InForce::Unloaded => anchor(),
-            InForce::Busy => KeySet::empty(),
+            InForce::Busy | InForce::Cut => KeySet::empty(),
             InForce::Set(s) => *s,
         }
     }
@@ -126,6 +141,7 @@ pub fn refused_before_apply<const N: usize>(held: &InForce<N>, m: &Mirrors<N>) -
     };
     match held {
         InForce::Busy => Some(Refusal::Busy),
+        InForce::Cut => Some(Refusal::Cut),
         _ if m.cut => Some(Refusal::Cut),
         InForce::Set(h) if h.seq() != m.replay.set.seq() => Some(Refusal::Storage),
         _ => None,

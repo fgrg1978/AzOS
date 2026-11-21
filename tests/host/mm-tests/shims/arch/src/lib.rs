@@ -70,6 +70,10 @@ impl azos_arch_api::ArchPlatform for Arch {
     fn icache_needs_dcache_clean(&self) -> bool { false }
     unsafe fn dcache_clean(&self, _va: usize, _len: usize) {}
     fn icache_sync_all(&self) {}
+    /// riscv64's entry: the host suites run the riscv64 kernel's logic.
+    fn vdso_syscall_entry(&self) -> azos_arch_api::VdsoSyscallEntry {
+        azos_arch_api::VdsoSyscallEntry { code: [0x73, 0, 0, 0, 0x67, 0x80, 0, 0], fill: 0, trap_pc: 0 }
+    }
     fn flush_tlb_page_all(&self, _va: usize) {}
     unsafe fn zero_memory(&self, va: usize, len: usize) {
         unsafe { core::ptr::write_bytes(va as *mut u8, 0, len) };

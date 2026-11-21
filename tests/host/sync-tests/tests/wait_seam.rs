@@ -50,7 +50,7 @@ impl WaitSeam for Fake {
     }
 }
 
-fn begin() -> MutexGuard<'static, ()> {
+fn begin() -> (azos_sync_tests::watchdog::Armed, MutexGuard<'static, ()>) {
     let g = ONE.lock().unwrap_or_else(|e| e.into_inner());
     wait_seam::clear_for_tests();
     for a in [&NOW as &AtomicU64] {
@@ -62,7 +62,7 @@ fn begin() -> MutexGuard<'static, ()> {
         a.store(0, Ordering::SeqCst);
     }
     *STAMPS.lock().unwrap() = None;
-    g
+    (azos_sync_tests::watchdog::arm(), g)
 }
 
 /// Before the scheduler installs anything, a sleeper is told it cannot block

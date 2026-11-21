@@ -1,38 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kernel heap guard (Kconfig `KHEAP_GUARD_*`, development builds): every
-//! allocation of the global allocator is wrapped in red zones, and a freed
-//! block sits poisoned in a quarantine before the allocator sees it again.
+//! Kernel heap guard (`KHEAP_GUARD_*`): red zones around every global-allocator
+//! body, then a poisoned FIFO quarantine before the block is reused.
 //!
 //! ```text
 //! base            body-RZ          body                  body+size        +RZ
 //! | padding       | front red zone | the caller's bytes  | rear red zone  |
 //! ```
 //!
-//! * **Overflow / underflow**: a write past either end of the body changes a
-//!   red-zone byte; the free checks both zones byte by byte and names the
-//!   first changed offset.
-//! * **Use after free**: a freed block is filled with [`FREED`] and held in a
-//!   FIFO quarantine (`KHEAP_GUARD_QUARANTINE_KB` bytes and
-//!   `KHEAP_GUARD_QUARANTINE_SLOTS` blocks); leaving it, the block must still
-//!   be all [`FREED`], or something wrote to it while it was free. A second
-//!   free of a block still in quarantine finds its front zone poisoned.
-//! * With `KHEAP_LEAKS` a record of the allocation sits at the start of the
-//!   block and survives the free, so a finding names the allocation.
-//! * A new body is filled with [`FRESH`], so a read of a byte nobody wrote
-//!   does not see a freed object's old contents.
+//! Free checks both zones. A block leaving quarantine must still be all
+//! [`FREED`]; a second free while it is held finds the front zone poisoned.
+//! With `KHEAP_LEAKS` the allocation record sits at the start of the block.
+//! A new body is [`FRESH`], so an unread byte is not a previous object's.
 //!
-//! **Not caught**: a read through a stale or out-of-bounds pointer (nothing
-//! sees loads); a write that lands beyond the red zone, or in another live
-//! object; a write that stores the poison byte itself; a use after the block
-//! has left quarantine; memory that does not come from the global allocator
-//! (frames, stacks, statics, DMA pools); a write to a size-class slab's own
-//! bookkeeping. The check runs where the block is freed or leaves quarantine,
-//! not where the bad access happened: the report names the block, the offset
-//! and the byte.
-//!
-//! A finding panics, the panic message being the report. A test that commits
-//! a bug on purpose runs it inside [`expect`], which counts the findings.
+//! Not caught: loads; a write past the zone, into another object, or of the
+//! poison byte; use after quarantine; memory that is not from this allocator;
+//! a slab's own bookkeeping. The report names the block, offset, and byte.
+//! A finding panics; [`expect`] counts them.
 
 use core::alloc::Layout;
 use core::ptr::null_mut;
@@ -113,8 +97,8 @@ static Q: SpinLock<Quarantine> = SpinLock::new(Quarantine {
     bytes: 0,
 });
 
-/// Pushes that found the ring full. The room check and the push share a
-/// critical section, so none does.
+/// Pushes that found the ring full. Room check and push share one critical
+/// section, so this stays zero.
 static OVERFULL: AtomicUsize = AtomicUsize::new(0);
 
 /// Pushes that found the quarantine ring full; 0 unless the room check and the

@@ -55,7 +55,7 @@ static IPC: [PiWaiters; 2 * LINKS] = [const { PiWaiters::new(EdgeKind::IpcCall) 
 static MUTEX: [PiWaiters; LINKS] = [const { PiWaiters::new(EdgeKind::Mutex) }; LINKS];
 static NEXT_TASK: AtomicU32 = AtomicU32::new(1);
 
-fn setup() -> std::sync::MutexGuard<'static, ()> {
+fn setup() -> (azos_sync_tests::watchdog::Armed, std::sync::MutexGuard<'static, ()>) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     ONCE.call_once(|| {
@@ -63,7 +63,7 @@ fn setup() -> std::sync::MutexGuard<'static, ()> {
         *S.cur.lock().unwrap() = vec![FAIR; N];
         G.register_sched(&S);
     });
-    g
+    (azos_sync_tests::watchdog::arm(), g)
 }
 
 /// `objs.len()` owners, each blocked on the previous one's object, built from

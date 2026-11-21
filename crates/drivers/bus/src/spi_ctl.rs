@@ -1,58 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What the SPI master drivers share (`spi_pl022`, `spi_dw`): the chip
-//! selects, the refusals, the bound of every wait, the `cs-gpios` decoding
-//! and the bus rules of the `Spi` contract ([`Bus`]).
+//! What the SPI masters share: chip selects, refusals, wait bounds, `cs-gpios`,
+//! and the [`Bus`] rules.
 //!
-//! A transfer is one assertion of its chip select: the device sees every
-//! byte of it as one instruction. A controller's own chip-select output
-//! ([`Cs::Native`]) follows the controller's FIFO, so a driver frames only
-//! what fits the FIFO with it and refuses the rest ([`SpiError::TooLong`]); a
-//! GPIO the driver drives ([`Cs::Gpio`], the node's `cs-gpios`) frames any
-//! length and is the only line that can stay asserted between transfers
-//! (`hold_cs`). While one chip select is held, the bus is its own: another
-//! chip select is refused ([`SpiError::Held`]) until it is given back.
+//! One transfer is one chip-select assertion. [`Cs::Native`] follows the FIFO,
+//! so only one FIFO is framed ([`SpiError::TooLong`]). [`Cs::Gpio`] frames any
+//! length and is the only line that can stay asserted (`hold_cs`). Another
+//! select is [`SpiError::Held`] until that one is released.
 //!
-//! # Bounded holds
-//!
-//! The controller is polled, and a spinlock (preemption off) guards it. A
-//! transfer is therefore a sequence of bounded steps ([`Master::step`]): a
-//! step moves what the FIFOs can move now, stops once `hold_us` of the
-//! timebase have passed in it ([`Policy`]), and the caller takes the lock
-//! again for the next ([`transfer_stepped`]). Between steps the lock is free
-//! and the caller sleeps or polls with preemption on, so the time preemption
-//! is off no longer depends on the SCLK. A transfer in flight owns the bus
-//! (a session): every other call is refused [`SpiError::Busy`], never held
-//! up, unless the build waits for the bus ([`Policy::wait_us`], below). A
-//! stall (no byte moved for the wire time of one byte) times out the
-//! transfer, whoever was descheduled meanwhile.
-//!
-//! # Waiting for a bus
-//!
-//! With a wait bound ([`Policy::wait_us`], Kconfig `SPI_BUS_WAIT_US`) a caller
-//! that finds the bus owned sleeps until the session ends or its own bound
-//! passes ([`owned`]); the session's owner runs at the waiter's priority
-//! meanwhile (`azos_sync::pi_owner::PiOwner`, the wait graph's claim donation:
-//! no priority inversion behind a slow transfer). Past the bound the caller is
-//! answered [`SpiError::WaitTimeout`], never dropped. A caller that cannot
-//! sleep (atomic context) or passes a zero bound is answered
-//! [`SpiError::Busy`] as without the option, and a chip select held between
-//! transfers ([`SpiError::Held`]) stays a refusal: its owner is not a session.
-//! The ownership is taken before the bus is touched and given back after, so
-//! the bus's own session check never fires for a caller that waited.
-//!
-//! With a floor ([`Policy::floor_hz`]) a setup whose rate is below it is
-//! refused ([`SpiError::BelowFloor`]): the floor bounds how long one transfer
-//! keeps the bus (a session) from other chip selects, not the preemption-off
-//! time.
-//!
-//! ISA-neutral and free of MMIO: `tests/host/drivers-tests` runs it.
+//! The controller sits under a spinlock, so a transfer is bounded steps
+//! ([`Master::step`], [`transfer_stepped`]): preemption-off time does not follow
+//! SCLK. A transfer in flight owns the bus ([`SpiError::Busy`]) unless
+//! [`Policy::wait_us`] is set. A stall of one byte's wire time times the
+//! transfer out. With a wait bound the caller sleeps and the owner runs at the
+//! waiter's priority (`PiOwner`); past the bound the answer is
+//! [`SpiError::WaitTimeout`]. A caller that cannot sleep, or a zero bound, gets
+//! [`SpiError::Busy`]. [`SpiError::Held`] is not a session. Ownership is taken
+//! before the bus is touched. [`Policy::floor_hz`] bounds how long one session
+//! keeps the bus from other selects, not the preemption-off time.
 
 /// Chip selects one controller serves.
 pub const MAX_CS: usize = 8;
 
-/// Microseconds every bounded wait gets on top of twice the wire time: the
-/// register reads around the bytes and a slow APB.
+/// Microseconds added to twice the wire time, for the register reads and a slow APB.
 pub const WAIT_SLACK_US: u64 = 50;
 
 /// One chip select of a controller.
@@ -64,8 +34,7 @@ pub enum Cs {
     Gpio(u32),
 }
 
-/// Drive a GPIO chip select: `high` true releases it. False when the pin
-/// could not be driven.
+/// Drive a GPIO chip select. `high` releases it. False when the pin could not be driven.
 pub type CsDrive = fn(pin: u32, high: bool) -> bool;
 
 /// Why a controller did not do what was asked.
@@ -77,7 +46,7 @@ pub enum SpiError {
     Mode,
     /// No divider of the input clock reaches the rate or below it.
     Clock,
-    /// More bytes than a native chip select can frame (the FIFO depth).
+    /// More bytes than a native chip select's FIFO can frame.
     TooLong,
     /// A native chip select cannot stay asserted between transfers.
     CannotHold,
@@ -85,7 +54,7 @@ pub enum SpiError {
     Held,
     /// A wait ran past its bound.
     Timeout,
-    /// The controller lost data (a FIFO overflow or underflow).
+    /// FIFO overflow or underflow.
     Overrun,
     /// The GPIO chip select could not be driven.
     CsFault,
@@ -93,42 +62,39 @@ pub enum SpiError {
     Length,
     /// The rate the controller would clock is below [`Policy::floor_hz`].
     BelowFloor,
-    /// A transfer in flight owns the bus, and the caller does not wait for it.
+    /// A transfer owns the bus, and the caller does not wait.
     Busy,
-    /// A transfer in flight owned the bus past the caller's wait bound.
+    /// A transfer owned the bus past the caller's wait bound.
     WaitTimeout,
 }
 
-/// What bounds a transfer's hold of the bus; `0` switches a bound off.
+/// Bounds on a transfer's hold of the bus. `0` switches a bound off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
-    /// The slowest rate a setup may clock, Hz.
+    /// Slowest rate a setup may clock, Hz.
     pub floor_hz: u32,
-    /// The longest one step holds the controller's lock, microseconds.
+    /// Longest one step holds the controller lock, microseconds.
     pub hold_us: u64,
-    /// The longest a caller waits for a bus another's session owns,
-    /// microseconds; 0 answers [`SpiError::Busy`] at once.
+    /// Longest wait for a bus another session owns, microseconds.
+    /// 0 answers [`SpiError::Busy`] at once.
     pub wait_us: u64,
 }
 
 impl Policy {
-    /// No floor, and a transfer is one hold of the lock.
+    /// No floor. A transfer is one hold of the lock.
     pub const OFF: Policy = Policy { floor_hz: 0, hold_us: 0, wait_us: 0 };
 
     pub const fn new(floor_hz: u32, hold_us: u64) -> Policy {
         Policy { floor_hz, hold_us, wait_us: 0 }
     }
 
-    /// The same with a wait bound for a bus another's session owns.
+    /// `self` plus a wait bound for a bus another session owns.
     pub const fn with_wait(self, wait_us: u64) -> Policy {
         Policy { wait_us, ..self }
     }
 
-    /// What the build asks: with Kconfig `SPI_CLOCK_FLOOR` (cargo feature
-    /// `spi-clock-floor`) the floor `SPI_MIN_SCLK_HZ` and the hold bound
-    /// `SPI_MAX_HOLD_US`, else [`Policy::OFF`]; with `SPI_BUS_WAIT` (feature
-    /// `spi-bus-wait`, which needs the steps) also the wait bound
-    /// `SPI_BUS_WAIT_US`.
+    /// The build's floor (`SPI_MIN_SCLK_HZ`), hold (`SPI_MAX_HOLD_US`) and, with
+    /// `SPI_BUS_WAIT`, wait (`SPI_BUS_WAIT_US`). Otherwise [`Policy::OFF`].
     pub const CONFIGURED: Policy = if cfg!(feature = "spi-clock-floor") && !cfg!(feature = "spi-floor-policy-canary") {
         let p = Policy::new(azos_limits::SPI_MIN_SCLK_HZ as u32, azos_limits::SPI_MAX_HOLD_US as u64);
         if cfg!(feature = "spi-bus-wait") && !cfg!(feature = "spi-wait-policy-canary") {
@@ -140,8 +106,7 @@ impl Policy {
         Policy::OFF
     };
 
-    /// The bound of one caller's wait: the build's, or the caller's own when
-    /// that is shorter (`caller_us`: how long it is willing to wait).
+    /// Wait bound: the build's, or `caller_us` when that is shorter.
     pub fn wait_bound_us(&self, caller_us: u64) -> u64 {
         if cfg!(feature = "spi-wait-caller-bound-canary") { self.wait_us } else { self.wait_us.min(caller_us) }
     }
@@ -152,9 +117,9 @@ impl Policy {
 pub struct Cursor {
     pub sent: usize,
     pub got: usize,
-    /// Timebase count of the last byte moved (or of the start).
+    /// Timebase of the last byte moved, or of the start.
     pub mark: u64,
-    /// Ticks without a byte moved that fail the transfer.
+    /// Ticks without a byte that fail the transfer.
     pub stall: u64,
 }
 
@@ -170,13 +135,12 @@ impl Cursor {
     }
 }
 
-/// The wire time of `bytes` at `hz`, microseconds, rounded up.
+/// Wire time of `bytes` at `hz`, microseconds, rounded up.
 pub const fn wire_us(bytes: usize, hz: u32) -> u64 {
     (bytes as u64 * 8 * 1_000_000).div_ceil(if hz == 0 { 1 } else { hz as u64 })
 }
 
-/// The wait for a bus covers the longest session in flight: a register byte
-/// and the longest `Spi` request at the floor (Kconfig `SPI_BUS_WAIT_US`).
+/// `SPI_BUS_WAIT_US` covers one register byte plus the longest `Spi` request at the floor.
 const _: () = {
     let p = Policy::CONFIGURED;
     assert!(
@@ -185,14 +149,13 @@ const _: () = {
     );
 };
 
-/// The bound of a wait for `bytes` on the wire at `hz`: twice the wire time
-/// plus [`WAIT_SLACK_US`].
+/// Wait for `bytes` at `hz`: twice the wire time plus [`WAIT_SLACK_US`].
 pub fn wire_budget_us(bytes: usize, hz: u32) -> u64 {
     let bits = bytes as u64 * 8;
     (bits * 1_000_000).div_ceil(u64::from(hz.max(1))) * 2 + WAIT_SLACK_US
 }
 
-/// How a chip select is clocked: mode (`CPOL << 1 | CPHA`) and rate, Hz.
+/// Mode (`CPOL << 1 | CPHA`) and rate, Hz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Setup {
     pub mode: u8,
@@ -208,7 +171,7 @@ impl Setup {
     }
 }
 
-/// The chip selects of a controller, by index (the child node's `reg`).
+/// Chip selects by index (the child node's `reg`).
 #[derive(Clone, Copy, Debug)]
 pub struct Lines {
     pub line: [Option<Cs>; MAX_CS],
@@ -216,7 +179,7 @@ pub struct Lines {
 }
 
 impl Lines {
-    /// `native` lines of the controller's own, none driven by GPIO.
+    /// `native` lines of the controller's own. No GPIO.
     pub fn native(native: usize) -> Lines {
         let mut line = [None; MAX_CS];
         for (i, l) in line.iter_mut().enumerate().take(native.min(MAX_CS)) {
@@ -225,8 +188,7 @@ impl Lines {
         Lines { line, drive: None }
     }
 
-    /// The lines of a node: `native` of the controller's own, then what
-    /// its `cs-gpios` says index by index ([`CsGpios`]).
+    /// `native` lines, then what `cs-gpios` says at each index.
     pub fn build(native: usize, g: &CsGpios) -> Lines {
         let mut l = Lines::native(native);
         for (i, e) in g.entries.iter().enumerate() {
@@ -244,13 +206,12 @@ impl Lines {
         self.line.get(cs as usize).copied().flatten()
     }
 
-    /// Release every GPIO line; false when one could not be driven.
+    /// Release every GPIO line. False when one could not be driven.
     pub fn release_all(&self) -> bool {
         self.line.iter().flatten().all(|&c| self.set(c, false))
     }
 
-    /// Assert (`on`) or release a line. A native line is the controller's to
-    /// drive: nothing to do here.
+    /// Assert (`on`) or release. A native line is the controller's; nothing to do.
     pub fn set(&self, cs: Cs, on: bool) -> bool {
         let on = on != cfg!(feature = "spi-cs-polarity-canary");
         match (cs, self.drive) {
@@ -261,29 +222,26 @@ impl Lines {
     }
 }
 
-/// One index of a node's `cs-gpios`.
+/// One `cs-gpios` index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CsEntry {
-    /// No GPIO: the controller's own line of that index.
+    /// No GPIO: the controller's own line at this index.
     Native,
-    /// A pin of the board's GPIO controller.
+    /// A pin of the board GPIO controller.
     Gpio(u32),
-    /// A GPIO the kernel cannot drive (another controller, a bad
-    /// specifier): the chip select does not exist, rather than fall back to
-    /// a native line the tree did not wire.
+    /// A GPIO the kernel cannot drive. The select does not exist: do not fall
+    /// back to a native line the tree did not wire.
     Unusable,
 }
 
-/// What a node's `cs-gpios` says, resolved to pins (`None` past its end), and
-/// how the pins are driven.
+/// A node's `cs-gpios`, resolved to pins (`None` past the end), and how they are driven.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CsGpios {
     pub entries: [Option<CsEntry>; MAX_CS],
     pub drive: Option<CsDrive>,
 }
 
-/// One `cs-gpios` entry: the GPIO controller's phandle and its cells; 0 as
-/// the phandle is "no GPIO for this index".
+/// One `cs-gpios` entry: phandle and cells. Phandle 0 is no GPIO at this index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CsGpioSpec {
     pub parent: u32,
@@ -291,11 +249,9 @@ pub struct CsGpioSpec {
     pub n: usize,
 }
 
-/// The entries of a `cs-gpios` value and how many there are, each as long as
-/// its controller's `#gpio-cells` (`gpio_cells`, by phandle) says; `None` in
-/// the list is a 0 phandle (no GPIO for that index). `None` for a value that
-/// does not parse: an unknown controller, more than three cells, a short
-/// entry, more than [`MAX_CS`] entries.
+/// Parsed `cs-gpios` entries and how many. Each is `#gpio-cells` long
+/// (`gpio_cells` by phandle); a 0 phandle is no GPIO. `None` if it does not
+/// parse: unknown controller, more than three cells, a short entry, or past [`MAX_CS`].
 pub fn decode_cs_gpios(
     v: &[u8], gpio_cells: impl Fn(u32) -> Option<usize>,
 ) -> Option<([Option<CsGpioSpec>; MAX_CS], usize)> {

@@ -1,35 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's record substrate: where the kernel log, the decision records,
-//! the actuation telemetry and the security records are written, one ring per
-//! source behind one
-//! envelope (the layout, the protocol and the reader are
-//! `azos_rings::region::record`).
+//! Kernel record rings (log, decisions, telemetry, security), one per source.
 //!
-//! # Two regions, one handover
+//! Until [`attach`] they live in `.bss` (no page allocator yet). `attach`
+//! copies them into a kernel-owned object ring 3 maps read-only, keeping each
+//! sequence number. With `KLOG` off that early region is the sink.
 //!
-//! The first records are written before the page allocator exists, so until
-//! [`attach`] they go to a small region in `.bss` (the kernel log's ring of
-//! Kconfig `KLOG_EARLY_ENTRIES`, the decisions' and the security records'
-//! rings at their full depth).
-//! `attach` is called once from `kernel_main` with a kernel-owned memory
-//! object that ring 3 maps read-only (`MemObj klog.ring`, `logd`'s row): it
-//! formats it, copies every record of the early region into it under its own
-//! sequence number (a decision's id names the same record before and after),
-//! and switches the producers over. Without the kernel log (Kconfig `KLOG`
-//! off) there is no sink to read a shared region and the early region is
-//! where the records stay.
-//!
-//! The ring set is Kconfig's: a source the build does not keep has no ring.
-//!
-//! # The security ring's segment
-//!
-//! With Kconfig `DECISD_SEAL_MARK` or `AUDIT` the security ring, the last
-//! of the shared region, is a segment of its own ([`SECURITY_SEGMENT`]):
-//! page-aligned, behind a header of its own, so the kernel can grant it alone
-//! (`MemObj klog.sec`, to the decision server and to the auditors) while
-//! `klog.ring` still holds every ring. The producers write the same ring at
-//! the same place either way.
+//! With `DECISD_SEAL_MARK` or `AUDIT` the security ring is its own page-aligned
+//! segment ([`SECURITY_SEGMENT`]) and can be granted alone.
 
 #![no_std]
 
@@ -43,8 +21,7 @@ pub use azos_rings::region::record::{
     self as record, Head, FLAG_CLOCK_UNCALIBRATED, Payload, CLOCK_TIMEBASE, SOURCE_DECISION, SOURCE_KLOG, SOURCE_SECURITY, SOURCE_TELEMETRY,
 };
 
-/// The kernel log keeps records (Kconfig `KLOG`); its sink, `logd`, reads
-/// the shared region, which exists exactly then.
+/// Kernel log records exist (Kconfig `KLOG`); the shared region exists then.
 pub const KLOG: bool = azos_limits::KLOG;
 /// The decision records keep a ring (Kconfig `DECISION_RECORDS_DEV`).
 pub const DECISIONS: bool = azos_limits::DECISION_RECORDS_DEV;
@@ -55,8 +32,7 @@ pub const SECURITY: bool = azos_limits::SEC_LOG && KLOG;
 pub const KLOG_PAYLOAD: usize = 288;
 /// Payload bytes of a decision record (`azos_decision`'s layout).
 pub const DECISION_PAYLOAD: usize = 32;
-/// Payload bytes of a telemetry record (`azos_actuation::logger`'s 20-byte
-/// event, padded to a slot's 8).
+/// Payload bytes of a telemetry record (20-byte event, padded to 8).
 pub const TELEMETRY_PAYLOAD: usize = 24;
 /// The telemetry ring's depth (Kconfig `TELEMETRY_RING_ENTRIES`).
 pub const TELEMETRY_ENTRIES: usize = azos_limits::TELEMETRY_RING_ENTRIES as usize;
@@ -65,8 +41,7 @@ pub const SECURITY_PAYLOAD: usize = azos_seclog::PAYLOAD;
 /// The security ring's depth (Kconfig `SEC_LOG_ENTRIES`).
 pub const SECURITY_ENTRIES: usize = azos_limits::SEC_LOG_ENTRIES as usize;
 
-/// The decision ring's depth: Kconfig `DECISION_RECORDS_ENTRIES` rounded up
-/// to a power of two (the slot is index & (entries - 1)).
+/// Decision-ring depth: `DECISION_RECORDS_ENTRIES` rounded up to a power of two.
 pub const DECISION_ENTRIES: usize = (azos_limits::DECISION_RECORDS_ENTRIES as usize).next_power_of_two();
 
 const fn ring(source: u8, payload: usize, entries: usize) -> RingSpec {
@@ -106,15 +81,12 @@ pub const EARLY_RINGS: &[RingSpec] = EARLY_L.0.split_at(EARLY_L.1).0;
 /// The rings of the shared region, in order.
 pub const RINGS: &[RingSpec] = FULL_L.0.split_at(FULL_L.1).0;
 
-/// Bytes of a page: the grain a segment of the region can be granted in.
+/// Page size: the grain a segment of the region is granted in.
 pub const PAGE_BYTES: usize = 1 << azos_limits::PAGE_SHIFT;
 
-/// The security ring is a segment of the shared region of its own (Kconfig
-/// `DECISD_SEAL_MARK`, whose server is granted it alone, or `AUDIT`, whose
-/// rows are).
+/// The security ring is its own segment (`DECISD_SEAL_MARK` or `AUDIT`).
 pub const SECURITY_SEGMENT: bool = SECURITY && (azos_limits::DECISD_SEAL_MARK || azos_limits::AUDIT);
 
-/// Where the shared region's rings lie.
 pub const LAYOUT: Layout<'static> =
     Layout { rings: RINGS, tail: if SECURITY_SEGMENT { RINGS.len() - 1 } else { RINGS.len() }, align: PAGE_BYTES };
 
@@ -123,8 +95,7 @@ const _: () = assert!(
     "the security ring is the shared region's last"
 );
 
-/// The security segment's byte offset in the shared region (a page multiple)
-/// and its pages: the region's last ones. 0 pages without the segment.
+/// Byte offset of the security segment (a page multiple). 0 without the segment.
 pub const SECURITY_SEGMENT_AT: usize = if SECURITY_SEGMENT { LAYOUT.tail_offset() } else { 0 };
 pub const SECURITY_SEGMENT_PAGES: usize =
     if SECURITY_SEGMENT { (LAYOUT.bytes() - SECURITY_SEGMENT_AT).div_ceil(PAGE_BYTES) } else { 0 };
@@ -142,7 +113,6 @@ const _: () = {
     }
 };
 
-/// Bytes of the shared region.
 pub const REGION_BYTES: usize = LAYOUT.bytes();
 const EARLY_BYTES: usize = if RINGS.is_empty() { 0 } else { rec::region_bytes(EARLY_RINGS) };
 
@@ -192,15 +162,11 @@ const fn spec_of(rings: &[RingSpec], source: u8) -> Option<RingSpec> {
     }
 }
 
-/// Each source's ring, in the early region until [`attach`] points it at
-/// the shared region's. The geometry stays a compile-time constant where the
-/// two regions agree on it (the decision ring), so a record costs one load
-/// here and no select.
+/// Each source's ring: the early region until [`attach`]. Shared geometry is
+/// a compile-time constant (one load, no select).
 ///
-/// Relaxed: written only by `attach`, on the boot hart with interrupts
-/// masked before any other hart starts; every reader on another hart starts
-/// after the hart-start handshake (SBI HSM, PSCI CPU_ON, the INIT-SIPI with
-/// its barriers), which orders the boot hart's stores before its first load.
+/// Relaxed: written by `attach` on the boot hart before any other hart starts.
+/// Hart start (SBI HSM, PSCI CPU_ON, INIT-SIPI) orders those stores.
 static BASES: [AtomicPtr<u8>; SOURCES] = {
     let mut b = [const { AtomicPtr::new(core::ptr::null_mut()) }; SOURCES];
     let mut i = 0;
@@ -222,7 +188,7 @@ const _: () = {
     }
 };
 
-/// Where ring `S` is and its geometry, the geometry chosen at compile time.
+/// Where ring `S` is. The geometry is chosen at compile time when the regions agree.
 #[inline(always)]
 fn place_of<const S: u8>() -> Option<(*mut u8, RingSpec)> {
     let early = const { spec_of(EARLY_RINGS, S) };
@@ -269,8 +235,7 @@ pub fn attached() -> bool {
     !CURRENT.load(Ordering::Relaxed).is_null()
 }
 
-/// What [`attach`] could not carry over: per source, the records the early
-/// region had already overwritten (or the shared ring is too small to keep).
+/// Records [`attach`] could not keep: the early ring had overwritten them, or the shared ring is smaller.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Handover {
     pub klog_lost: u64,
@@ -278,16 +243,13 @@ pub struct Handover {
     pub security_lost: u64,
 }
 
-/// Hand the records over to the region at `base` (`bytes` long, zeroed,
-/// page-aligned, kernel-owned and never freed): format it, copy every early
-/// record into it under its own sequence number, and switch the producers.
-/// `None` without the kernel log, when the region is too small, or the
-/// second time.
+/// Copy early records into `base` (zeroed, page-aligned, kernel-owned, never
+/// freed) under their sequence numbers, then switch producers. `None` without
+/// the kernel log, if `bytes` is short, or on the second call.
 ///
 /// # Safety
-/// Boot, once, on the boot hart with interrupts masked and no other hart
-/// started: no producer is mid-store in either region while the pointer
-/// changes. `base` is used by nothing else.
+/// Boot, once, interrupts masked, no other hart started, so no producer is
+/// mid-store. `base` is unused.
 pub unsafe fn attach(base: *mut u8, bytes: usize, ts_hz: u64) -> Option<Handover> {
     if !KLOG || bytes < REGION_BYTES || !CURRENT.load(Ordering::Relaxed).is_null() {
         return None;

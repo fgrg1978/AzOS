@@ -7,6 +7,9 @@
 //! The model bundles are found by their extension (`bundles.rs`), not by a
 //! path. The two data files here are the start-up self-test's.
 
+/// The row's own directory: the files below are opened beneath it.
+pub const OWN: &[u8] = b"/fat";
+
 /// The GGUF policy the start-up self-test classifies with, NUL-terminated for
 /// the open syscall.
 ///

@@ -197,9 +197,13 @@ impl Drop for Mapped {
 /// authorised by the write trees its row grants. The installer names an open
 /// file by the handle's word; the word is the `Cap<File>` the open minted,
 /// given back and closed at `close`.
+/// The volume's tree, the row's own directory.
+const OWN: &[u8] = b"/fat";
+
 #[derive(Clone, Copy)]
 struct SysFiles {
-    /// The task's root directory, which every open is beneath.
+    /// The row's own directory ([`OWN`]), read-only; the staging tree in it
+    /// is the write authority.
     root: sys::CapRef<'static, sys::targets::Dir>,
 }
 
@@ -209,26 +213,29 @@ fn file(h: u32) -> Result<sys::CapRef<'static, sys::targets::File>, ()> {
 }
 
 impl SysFiles {
-    /// The files of the task's root directory; `None` when its row grants none.
+    /// The files of the row's own directory; `None` when its row grants none.
     fn new() -> Option<SysFiles> {
-        Some(SysFiles { root: sys::fs::root().ok()? })
+        Some(SysFiles { root: sys::fs::own_dir().ok()? })
     }
 
-    /// `path` with the NUL the kernel scans for.
+    /// `path`'s name beneath [`OWN`], with the NUL the kernel scans for.
     fn cstr(path: &[u8]) -> Option<([u8; PATH_MAX], usize)> {
         if path.len() >= PATH_MAX {
             return None;
         }
+        let mut abs = [0u8; PATH_MAX];
+        abs[..path.len()].copy_from_slice(path);
+        let name = sys::name_beneath(OWN, &abs[..path.len() + 1])?;
         let mut out = [0u8; PATH_MAX];
-        out[..path.len()].copy_from_slice(path);
-        Some((out, path.len() + 1))
+        out[..name.len()].copy_from_slice(name);
+        Some((out, name.len()))
     }
 }
 
 impl Files for SysFiles {
     fn open(&mut self, path: &[u8], flags: stage::OpenFlags) -> Option<u32> {
         let (p, n) = Self::cstr(path)?;
-        sys::fs::open_at(self.root, sys::below_root(&p[..n]), flags).ok().map(sys::Cap::into_raw)
+        sys::fs::open_at(self.root, &p[..n], flags).ok().map(sys::Cap::into_raw)
     }
 
     fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, ()> {
@@ -252,7 +259,7 @@ impl Files for SysFiles {
 
     fn unlink(&mut self, path: &[u8]) -> Unlinked {
         let Some((p, n)) = Self::cstr(path) else { return Unlinked::Failed };
-        if sys::fs::beneath_root(&p[..n]).and_then(|(d, name)| sys::fs::unlink_at(d, name)).is_ok() {
+        if sys::fs::unlink_at(self.root, &p[..n]).is_ok() {
             return Unlinked::Done;
         }
         // Say "missing" only when the file is not there.
@@ -261,19 +268,18 @@ impl Files for SysFiles {
 
     fn exists(&mut self, path: &[u8]) -> bool {
         let Some((p, n)) = Self::cstr(path) else { return false };
-        sys::fs::beneath_root(&p[..n]).and_then(|(d, name)| sys::fs::stat_at(d, name)).is_ok()
+        sys::fs::stat_at(self.root, &p[..n]).is_ok()
     }
 
     fn mkdir(&mut self, path: &[u8]) -> bool {
         let Some((p, n)) = Self::cstr(path) else { return false };
-        sys::fs::beneath_root(&p[..n]).and_then(|(d, name)| sys::fs::mkdir_at(d, name)).is_ok()
+        sys::fs::mkdir_at(self.root, &p[..n]).is_ok()
     }
 
     fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Option<usize> {
         const _: () = assert!(NAME_BUF == sys::READDIR_NAME_BYTES);
         let (p, n) = Self::cstr(dir)?;
-        let (d, dir) = sys::fs::beneath_root(&p[..n]).ok()?;
-        sys::fs::readdir_at(d, dir, u32::try_from(index).ok()?, name).ok()??;
+        sys::fs::readdir_at(self.root, &p[..n], u32::try_from(index).ok()?, name).ok()??;
         Some(name.iter().position(|&b| b == 0).unwrap_or(name.len()))
     }
 }

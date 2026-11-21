@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 
-//! AzOS network stack — port of kernel/net/
-//! Ethernet → ARP / IPv4 → ICMP / UDP / TCP → BSD socket API.
-//! Polling-based (call net_poll() from timer tick or shell).
+//! Ethernet, ARP, IPv4, ICMP, UDP, TCP, and a BSD-style socket API.
+//!
+//! Polled: call `net_poll` from a timer tick or the shell.
 
 pub mod ethernet;
 pub mod arp;
@@ -63,21 +63,14 @@ pub fn net_random_fill(buf: &mut [u8]) -> bool {
     }
 }
 
-// DEV01.2 — boot-time TFTP fetch (RFC 1350) wired over UDP.
-// `tftp_client` moved to `crates/net/tftp/src/client.rs`: it was
-// boot-time netboot convenience, and it was the only edge from this core crate
-// to a scaffolding one.
-
-
 pub use socket::{
     socket_tcp_conn,
     socket_create, socket_bind, socket_connect,
     socket_listen, socket_listen_bound, socket_accept,
     socket_send, socket_recv, socket_close,
     SockAddr, socket_open,
-    // Per-task socket ownership. `socket_create_owned` / `socket_accept_owned`
-    // stamp the owning TID; `socket_owner` is what the syscall layer's gate
-    // reads; `socket_release_all` is the task-exit hook. See `socket.rs`.
+    // Per-task ownership: the syscall gate reads `socket_owner`; exit calls
+    // `socket_release_all`.
     socket_create_owned, socket_accept_owned, socket_owner, socket_move_owner, socket_give_back, OwnerMove,
     socket_release_all, SOCK_OWNER_KERNEL, MAX_SOCKETS,
     // Raw layer-2 sockets (kernel-owned): the EtherType wanted (`ETH_P_ALL`
@@ -96,23 +89,15 @@ pub use ipv6::{
     ETH_TYPE_IPV6, IPV6_HDR_SIZE,
 };
 
-// ── Network configuration ─────────────────────────────────────────────────────
-
-/// Default QEMU virt network (10.0.2.x/24 NAT).
+/// Default QEMU user-net (10.0.2.0/24).
 pub const DEFAULT_IP:      [u8; 4] = [10, 0, 2, 15];
 pub const DEFAULT_GATEWAY: [u8; 4] = [10, 0, 2, 2];
 pub const DEFAULT_MASK:    [u8; 4] = [255, 255, 255, 0];
 
-// ── Transport abstraction ─────────────────────────────────────────────────────
-//
-// Every NIC is a queue pair (`azos_drv_net::net_queue`), numbered ONCE in
-// `net_init` below (`net_queue::select`); the hot path reads that cached
-// number, never re-probes a device per frame.
+// Every NIC is a queue pair numbered once in `net_init`. The hot path reads
+// that number; it does not probe a device per frame.
 
-/// The interface a frame leaves by: the one that owns its source MAC, which
-/// every frame builder in the stack writes. A frame whose source is no
-/// interface's (nothing builds one) leaves by the primary interface, as every
-/// frame did when there was only one.
+/// The interface that owns the frame's source MAC, else the primary.
 fn tx_link(frame: &[u8]) -> Option<(IfIndex, Iface)> {
     let mac = frame.get(6..12).and_then(|m| <&[u8; 6]>::try_from(m).ok());
     let ifindex = mac.and_then(ip::iface_by_mac).unwrap_or(PRIMARY_IF);
@@ -224,7 +209,6 @@ pub fn net_init() {
 fn primary_up() {
     let Some(cfg) = ip::iface_get(PRIMARY_IF).filter(|i| i.attached()) else { return };
     tcp::init(cfg.mac, cfg.ip);
-    // F22: IPv6 — compute link-local address from MAC (EUI-64).
     ipv6::ipv6_init(&cfg.mac);
     let ll = ipv6::ipv6_link_local();
     azos_records::kprintln!(
@@ -369,8 +353,7 @@ fn net_poll_pass() -> bool {
         };
         let mut taken = 0usize;
         if azos_limits::CANARY_RUNTIME && RX_COPY.load(core::sync::atomic::Ordering::Relaxed) {
-            // Canary `net-rx-copy`: the path before N2 step 2, a lock and a
-            // copy into a zeroed stack buffer per frame.
+            // `net-rx-copy` canary: one copy into a stack buffer per frame.
             let mut buf = [0u8; ethernet::ETH_FRAME_MAX];
             while taken < MAX_DRAIN_PER_CALL {
                 let mut n = 0;
@@ -383,8 +366,7 @@ fn net_poll_pass() -> bool {
                 handle(&buf[..n]);
             }
         } else {
-            // IO-QUEUES N2 step 2: frames come in batches, by reference into
-            // the NIC's own buffers (`NetQueue::reap_rx`).
+            // Frames come in batches, by reference into the NIC's buffers.
             while taken < MAX_DRAIN_PER_CALL {
                 let n = net_queue::reap_rx(nic, MAX_DRAIN_PER_CALL - taken, &mut handle);
                 if n == 0 { break; }
@@ -453,12 +435,10 @@ pub fn net_ping(dst_ip: [u8; 4]) -> i32 {
 /// Print network interface information: every interface, then the static
 /// routes.
 pub fn net_info() {
-    // Copy out, then print. `kprintln!` reaches the UART, whose write loop is
-    // `while !can_write() {}` -- an MMIO poll on real hardware. Since K-C29
-    // step 2 a `SpinLock` section is non-preemptible, so printing under a
-    // lock made an unbounded hardware wait non-preemptible, and this function
-    // is reachable from ring 3 at any time through `SYS_NET_INFO`.
-    // `iface_get` and `routes` hand out copies, so no lock is held below.
+    // Copy out, then print. `kprintln!` polls the UART, and a `SpinLock`
+    // section is non-preemptible, so printing under the lock would make that
+    // wait non-preemptible. Reachable from ring 3 through `SYS_NET_INFO`.
+    // `iface_get` and `routes` hand out copies.
     let mut any = false;
     for ifindex in 1..=MAX_IFS as IfIndex {
         let Some(cfg) = ip::iface_get(ifindex) else { continue };
@@ -506,7 +486,6 @@ pub fn net_info() {
     if pd != 0 || pdrop != 0 {
         azos_records::kconsoleln!("[NET]       packet sockets: {} frames delivered, {} dropped", pd, pdrop);
     }
-    // IO-QUEUES N1/N2: frames per doorbell is tx_frames / tx_doorbells.
     if let Some(q) = net_queue::virtio_queue_stats() {
         azos_records::kconsoleln!(
             "[NET]       queues: tx {} frames {} doorbells {} skipped {} dropped, \
@@ -531,25 +510,15 @@ pub fn net_info() {
 /// changed, for a mask with a hole in it.
 pub fn net_set_ip(ip: [u8; 4], mask: [u8; 4], gw: [u8; 4]) {
     if !ip::iface_configure(PRIMARY_IF, ip, mask, gw) { return; }
-    // TCP caches its own copy for the checksum pseudo-header, and used to be
-    // written only by `tcp::init`. Anything that changed the address later —
-    // DHCP above all — left TCP checksumming against the old one, which drops
-    // every segment silently.
+    // TCP keeps its own copy for the checksum pseudo-header. A later address
+    // change (DHCP) has to update it, or every segment is checksummed against
+    // the old address and dropped.
     tcp::set_our_ip(ip);
 
-    // pre-resolve the gateway through the SAME solicited path
-    // `ip::send`'s cache miss uses (`arp::send_request` + `ARP_PENDING`),
-    // instead of leaving its first binding to whichever frame arrives
-    // first. `arp.rs`'s own comment says "the gateway, which was inserted
-    // at boot" — nothing in the tree ever called `arp::insert` for it, so
-    // the first dial's `ip::send` ARPed cold, and one unsolicited "who has
-    // <gateway>" from an attacker's `sha`, sent before that first dial,
-    // planted the binding `learn_unsolicited` accepts — nobody had asked a
-    // question yet to check it against. This does not close that window by
-    // itself (the reply here can still race a forged one) — it moves the
-    // question to configuration time, before any application traffic
-    // exists to redirect, and gives the genuine gateway a head start over
-    // an attacker who has to guess when configuration happens.
+    // Ask for the gateway now, on the same solicited path `ip::send` uses,
+    // before any application traffic. An unsolicited "who has <gateway>"
+    // would otherwise plant the binding `learn_unsolicited` accepts, because
+    // nobody had asked yet. The reply here can still race a forged one.
     if gw != [0, 0, 0, 0] {
         if let Some(link) = ip::iface_get(PRIMARY_IF).filter(|i| i.attached()) {
             arp::send_request(&link.mac, &ip, &gw);
