@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 949. Domains: 11.
+Options and choices: 951. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 912 | 250 | 37 | 0 |
-| robot | 945 | 287 | 4 | 32 |
-| industrial | 913 | 273 | 36 | 0 |
-| automotive | 912 | 275 | 37 | 0 |
-| firmware | 866 | 197 | 83 | 0 |
-| iot-hmi | 912 | 273 | 37 | 0 |
-| wearable | 866 | 209 | 83 | 0 |
-| gateway | 912 | 268 | 37 | 0 |
-| desktop | 912 | 284 | 37 | 0 |
-| server | 912 | 280 | 37 | 0 |
-| microvm | 912 | 233 | 37 | 0 |
+| generic | 914 | 250 | 37 | 0 |
+| robot | 947 | 287 | 4 | 32 |
+| industrial | 915 | 273 | 36 | 0 |
+| automotive | 914 | 275 | 37 | 0 |
+| firmware | 868 | 197 | 83 | 0 |
+| iot-hmi | 914 | 275 | 37 | 0 |
+| wearable | 868 | 211 | 83 | 0 |
+| gateway | 914 | 268 | 37 | 0 |
+| desktop | 914 | 286 | 37 | 0 |
+| server | 914 | 280 | 37 | 0 |
+| microvm | 914 | 233 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -610,6 +610,8 @@ On by default in exactly one domain, available in others:
 | `SOC_K1` | SpacemiT K1 providers: CPU cluster clocks with their PLL tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `SOC_SPACEMIT` | SpacemiT SoC drivers (K1) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SOC_STARFIVE` | StarFive SoC drivers (JH7110) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SUSPEND_FREEZER` | System suspend: the freezer | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
+| `SUSPEND_TO_IDLE` | System suspend: suspend to idle | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
 | `SYSTEM_SUSPEND` | System suspend to RAM | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
 | choice | Target board | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU |
 
