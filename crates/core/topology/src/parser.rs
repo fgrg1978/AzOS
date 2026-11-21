@@ -1227,6 +1227,7 @@ pub fn parse_caps<'a>(
     input: &'a [u8],
     topology: &mut Topology<'a>,
 ) -> Result<(), ParseError> {
+    topology.parsed = true;
     let mut current_section: Option<Section<'_>> = None;
     let mut current_task_caps: [CapSpec<'a>; MAX_CAPS_PER_TASK_BUF] =
         [CapSpec::empty(); MAX_CAPS_PER_TASK_BUF];

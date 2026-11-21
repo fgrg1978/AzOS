@@ -71,7 +71,7 @@ ROLES = {
         "busybox_cc.sh", "defconfig_menu.py", "export_kernel_consts.py", "fetch.py", "gen_config_index.py", "gen_feature_matrix.py",
         "gen_userspace_kconfig.py", "hyp_mon.sh", "kconfig_dropped.py", "kconfig_to_cargo.py", "limits_split.py", "lx_device_table.py", "lx_kbuild/", "lx_module_map.py", "gen_domain_matrix.py", "az_module.py",
         "make_help.txt", "micro_topology.py", "module_hashes.py", "prune_build.py", "relibc_build.sh",
-        "relibc_cc.sh", "sdk_build.py", "sdk_cargo.py", "sdk_std.py", "syscall_defs.py", "test_gen_userspace_kconfig.py", "wcet_points.py",
+        "relibc_cc.sh", "sdk_build.py", "sdk_cargo.py", "sdk_std.py", "syscall_defs.py", "test_gen_userspace_kconfig.py", "test_kernel_canary_refusal.py", "wcet_points.py",
         "test_kconfig_to_cargo.py", "test_az_module_window.py", "test_sdk_build.py", "test_preset_prompt.py", "test_user_isa.py", "third_party_fetch.sh", "user_link_args.py",
         "sysimage_ld.py", "sysimage_link.py", "test_sysimage_static.py",
     ],

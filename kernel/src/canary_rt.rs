@@ -676,6 +676,10 @@ pub(crate) const NAMES: &[&str] = &[
     // image stays executable): ktests `mm_wx_image`, `mm_nx_outside_image`.
     "wx-skip",
     "nx-skip",
+    // boot/early.rs `mm_readback_failed`: a failed page-table read-back does
+    // not stop the boot (gate row `mm: failed read-back halts`; the ktest
+    // canary rows set it so their tests can read the broken mapping).
+    "mm-fail-continue",
     // kernel_main: the boot never seals the hooks and leaves
     // `.data.ro_after_init` writable (ktest `mm_ro_after_init_sealed`).
     "ro-seal-skip",

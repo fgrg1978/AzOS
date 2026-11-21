@@ -263,7 +263,7 @@ MCPD_DIR      := userspace/services/mcpd
 MCPD_BUILT    := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/mcpd
 MCPD_ELF      := $(OUT_BUILD)/mcpd.elf
 MCPD_SRC      := $(wildcard $(MCPD_DIR)/src/*.rs) $(MCPD_DIR)/Cargo.toml $(MCP_LIB_SRC) $(RPC_LIB_SRC) $(DECISIONS_LIB_SRC) $(UALLOC_SRC)
-# The SSH server (Kconfig SSHD, default y; n on MICRO and a certifiable build). It pulls in the terminal
+# The SSH server (Kconfig SSHD, default n). It pulls in the terminal
 # server's line discipline and the shell's path and spawn-request modules with
 # #[path], so their files are among its sources.
 SSHD_DIR      := userspace/services/sshd

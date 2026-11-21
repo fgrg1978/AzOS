@@ -187,6 +187,8 @@ confirm-evaluated-canary = []
 sticky-badge-dropped-canary = []
 # Pulled in by #[path] from crates/core/ipc/src/endpoint.rs.
 endpoint-find-then-create-canary = []
+# Pulled in by #[path] from crates/core/caps/src/authority_policy.rs.
+console-authority-canary = []
 
 [dependencies]
 azos_common = { path = "../../../../../crates/core/common" }
