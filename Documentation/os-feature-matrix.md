@@ -95,7 +95,7 @@ Options and choices: 994. Defconfigs: 27.
 | `USERSPACE_FLIGHT` | FLIGHT.ELF (userspace/services/famtools) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | y | y | y | y | y | y | y | y |
 | `USERSPACE_INPUTD` | INPUTD.ELF (userspace/services/inputd) | n | n | n | y | n | n | y | n | n | y | n | n | n | n | n | n | n | y | n | n | n | y | n | y | n | n | n |
 | `USERSPACE_LOGD` | LOGD.ELF (userspace/services/logd) | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
-| `USERSPACE_LOGIND` | LOGIND.ELF (userspace/services/logind) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `USERSPACE_LOGIND` | LOGIND.ELF (userspace/services/logind) | n | n | n | n | n | n | n | n | n | n | n | y | y | y | y | n | y | n | n | y | y | n | n | n | n | n | y |
 | `USERSPACE_LXSRV` | LXSRV.ELF (userspace/services/lxsrv) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `USERSPACE_MCPD` | MCPD.ELF (userspace/services/mcpd) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `USERSPACE_MLSRV` | MLSRV.ELF (userspace/services/infsrv) | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | n | y | y | y | y | y | y | y | y | y | y | y |
@@ -109,7 +109,7 @@ Options and choices: 994. Defconfigs: 27.
 | `USERSPACE_RPCQUIC` | RPCQUIC.ELF (userspace/services/rpcquic) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `USERSPACE_RPCSRV` | RPCSRV.ELF (userspace/services/rpcsrv) | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | n | y | y | y | y | y | y | y | y | y | y | y |
 | `USERSPACE_SH` | SH.ELF (userspace/services/sh) | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | n | y | y | y | y | y | y | y | y | y | y | y |
-| `USERSPACE_SSHD` | SSHD.ELF (userspace/services/sshd) | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | n | y | y | y | y | y | y | y | y | y | y | y |
+| `USERSPACE_SSHD` | SSHD.ELF (userspace/services/sshd) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `USERSPACE_TERMD` | TERMD.ELF (userspace/services/termd) | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | n | y | y | y | y | y | y | y | y | y | y | y |
 | `USERSPACE_TOOLBOX` | TOOLBOX.ELF (userspace/services/toolbox) | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | n | y | y | y | y | y | y | y | y | y | y | y |
 | `USERSPACE_TRACECTL` | TRACECTL.ELF (userspace/services/tracectl) | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | n | y | y | y | y | y | y | y | y | y | y | y |
@@ -736,7 +736,8 @@ Options and choices: 994. Defconfigs: 27.
 | `A64_MIT_SSB_NEVER` | n: do not look at it, do nothing | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `A64_MIT_SSB_PROBE` | probe: mitigate when the core is affected, say so when the tree cannot | n | n | y | y | y | n | n | n | n | n | n | n | y | n | n | n | y | y | y | n | n | n | n | n | n | n | n |
 | `A64_MIT_SSB_REQUIRE` | require: refuse to boot on an affected core the tree cannot mitigate | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
-| `CONSOLE_LOCKDOWN` | Production console lockdown: no kernel console, unprivileged user shell | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `CONSOLE_LOCKDOWN` | Production console lockdown: no kernel console, unprivileged user shell | n | n | n | n | n | n | n | n | n | n | n | y | y | y | y | n | y | n | n | y | y | n | n | n | n | n | y |
+| `DEV_RELAXED_ACCESS` | Development access: no console lockdown, no console login, the MCP operator warrant on the console | n | y | y | y | y | y | y | y | y | y | y | n | n | n | n | n | n | y | y | n | n | y | y | y | y | y | n |
 | `ELF_REFUSE_EXEC_HEADERS` | ELF loader: refuse an executable segment that maps the ELF headers | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
 | `INFER_MODEL_SIG_REQUIRED` | Require an Ed25519 signature on the inference service's model data files | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
 | `MITIGATION_SPECTRE_V1_INDEX` | Spectre v1: mask table indices that come from ring 3 | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
@@ -1120,10 +1121,10 @@ Options and choices: 994. Defconfigs: 27.
 
 | Symbol | Prompt | generic-embedded-riscv64+board-generic | generic-embedded-riscv64-dev+board-generic+micro | generic-sbc-aarch64-dev+qemu+hv-guest | generic-sbc-aarch64-dev+qemu+linux+gui | generic-sbc-aarch64-dev+qemu+reclaim | generic-sbc-riscv64-dev+qemu+hv-guest | generic-sbc-riscv64-dev+qemu+linux+gui | generic-sbc-riscv64-dev+qemu+reclaim | generic-sbc-riscv64-dev | generic-sbc-x86_64-dev+qemu+linux+gui | generic-sbc-x86_64-dev+qemu+reclaim | generic-server-riscv64+board-generic | microvm-sbc-aarch64-dev+qemu | microvm-sbc-riscv64-dev+qemu | microvm-sbc-x86_64-dev+qemu | robot-embedded-riscv64+board-generic | robot-sbc-aarch64+rpi5 | robot-sbc-aarch64-dev+qemu+linux+gui | robot-sbc-aarch64-dev+qemu+linux+hv-host+hv-example-guest | robot-sbc-riscv64+k1 | robot-sbc-riscv64+vf2 | robot-sbc-riscv64-dev+qemu+linux+gui | robot-sbc-riscv64-dev+qemu+linux+hv-host+hv-example-guest | robot-sbc-x86_64-dev+qemu+linux+gui | robot-sbc-x86_64-dev+qemu+linux+limine | robot-sbc-x86_64-dev+qemu+linux+pci | robot-server-riscv64+board-generic |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `CONSOLE_LOGIN` | Console login: the native shell starts only after a secure-attention login | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `CONSOLE_LOGIN` | Console login: the native shell starts only after a secure-attention login | n | n | n | n | n | n | n | n | n | n | n | y | y | y | y | n | y | n | n | y | y | n | n | n | n | n | y |
 | `DRIVER_SWAP` | Live update of a supervised server: the recovery console's swap command | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `KERNEL_CMDLINE_INIT` | Honour init=/fat/NAME.ELF on the kernel command line (development, secure boot off) | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
-| `RECOVERY_CONSOLE` | Recovery console: a kernel console task for when ring 3 cannot start | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
+| `RECOVERY_CONSOLE` | Recovery console: a kernel console task for when ring 3 cannot start | y | y | y | y | y | y | y | y | y | y | y | n | n | n | n | y | n | y | y | n | n | y | y | y | y | y | n |
 
 ## config/subsys/Kconfig.display
 
@@ -1319,14 +1320,15 @@ Options and choices: 994. Defconfigs: 27.
 | Symbol | Prompt | generic-embedded-riscv64+board-generic | generic-embedded-riscv64-dev+board-generic+micro | generic-sbc-aarch64-dev+qemu+hv-guest | generic-sbc-aarch64-dev+qemu+linux+gui | generic-sbc-aarch64-dev+qemu+reclaim | generic-sbc-riscv64-dev+qemu+hv-guest | generic-sbc-riscv64-dev+qemu+linux+gui | generic-sbc-riscv64-dev+qemu+reclaim | generic-sbc-riscv64-dev | generic-sbc-x86_64-dev+qemu+linux+gui | generic-sbc-x86_64-dev+qemu+reclaim | generic-server-riscv64+board-generic | microvm-sbc-aarch64-dev+qemu | microvm-sbc-riscv64-dev+qemu | microvm-sbc-x86_64-dev+qemu | robot-embedded-riscv64+board-generic | robot-sbc-aarch64+rpi5 | robot-sbc-aarch64-dev+qemu+linux+gui | robot-sbc-aarch64-dev+qemu+linux+hv-host+hv-example-guest | robot-sbc-riscv64+k1 | robot-sbc-riscv64+vf2 | robot-sbc-riscv64-dev+qemu+linux+gui | robot-sbc-riscv64-dev+qemu+linux+hv-host+hv-example-guest | robot-sbc-x86_64-dev+qemu+linux+gui | robot-sbc-x86_64-dev+qemu+linux+limine | robot-sbc-x86_64-dev+qemu+linux+pci | robot-server-riscv64+board-generic |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `MCP_BRIDGE` | MCP bridge (MCPD.ELF): the endpoints a row can call as Model Context Protocol tools | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `MCP_OPERATOR_WARRANT_CONSOLE` | MCP bridge: print the operator's warrant on the console at boot | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `NTP_CLIENT` | SNTP client task: keep the wall clock steered from a time server | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
 | `PTPD` | PTP daemon (PTPD.ELF): IEEE 1588 slave over UDP or Ethernet steering the wall clock | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
-| `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | n | y | y | y | y | y | y | y | y | y | y | y |
+| `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `SSHD_COREUTIL_EXEC` | SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
-| `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | n | y | y | y | y | y | y | y | y | y | y | y |
-| `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | n | y | y | y | y | y | y | y | y | y | y | y |
-| `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | n | y | y | y | y | y | y | y | y | y | y | y |
-| `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | n | y | y | y | y | y | y | y | y | y | y | y |
+| `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `ZENOH_GW` | Zenoh gateway (ZENOHD.ELF): the decision records as topics, the Decisions ops as queryables | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 
 ## config/subsys/Kconfig.ota

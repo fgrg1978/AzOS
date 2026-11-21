@@ -101,8 +101,8 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions` (export-only), R `entropy`; `export_decisions = true` |
 | `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions` (export-only), R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.mcp`; `export_decisions = true` |
 | `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock`, R+M `MemObj inspect.clock` |
-| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default y but on `MICRO`, certifiable and embedded-profile builds) | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), RW `/fat` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
-| `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default n) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
+| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default n in every profile); admitted only in a topology with a `[login.NAME]` row | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), RW `/fat` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
+| `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default y outside the development profile, where the native shell is the console program) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
 | `AUDIOD.ELF` | `userspace/services/audiod` | Kconfig `AUDIOD` | `endpoint.audio` (`Sound`) | `sound.0` | R `endpoint.audio`, RW `sound.0`, W `time` (the mixer thread's own deadline reservation, Kconfig `AUDIOD_PUMP_*`); the row itself is best effort, its calls served on `azos_srv` |
 | `VMMD.ELF` | `userspace/services/vmmd` | wherever the hypervisor core is built (Kconfig `HV`) | `endpoint.vmctl` (`VmCtl`) | `Vm`, `Vcpu` | RX `vm.0`, RWX `vcpu.0.k`, R `endpoint.vmctl`, RW `/fat/VM` (its own directory: the disk, the guest kernels, the command line) |
 | `LXSRV.ELF` | `userspace/services/lxsrv` | `lx-server` builds | nothing | | R `entropy`, R `/fat` (its own directory: the modules it loads) |
@@ -261,7 +261,7 @@ Source: `userspace/services/logind/src/main.rs`, `userspace/services/logind/src/
 `userspace/lib/login/src/lib.rs`, `userspace/services/termd/src/secure.rs`; the check is
 `Keys::login` in `crates/core/syscall/src/keys.rs`. Host tests `tests/host/logind-tests`.
 
-The console's way in (Kconfig `CONSOLE_LOGIN`, default n; the row needs the image too,
+The console's way in (Kconfig `CONSOLE_LOGIN`, default y outside the development profile; the row needs the image too,
 `USERSPACE_LOGIND`). The accounts are the signed topology's `[login.NAME]` rows; with none
 the console is the system's, the service asks the kernel once with no name (an `Admit`
 record) and the component manager starts the shell as before. With users enrolled the
@@ -866,7 +866,7 @@ bridge refuses to run.
 | `<interface>.<op>` | an agent holding a warrant naming the op |
 | `azos.confirm` | a human, with the one-shot confirmation warrant |
 | `azos.commit` | the agent, to run a confirmed proposal |
-| `azos.grant_agent`, `azos.grant_confirm` | the operator, whose warrant is printed on the console at boot |
+| `azos.grant_agent`, `azos.grant_confirm` | the operator, whose warrant is printed on the console at boot only in the development profile (`MCP_OPERATOR_WARRANT_CONSOLE`); no other build prints or mints one |
 
 Its view region (`MemObj inspect.mcp`) lists the endpoints its row holds with the call
 and the lend right; the bridge keeps those its own table holds so.
@@ -876,8 +876,11 @@ and the lend right; the bridge keeps those its own table holds so.
 Source: `userspace/services/sshd/src/main.rs`, `server.rs`, `auth.rs`, `kex.rs`,
 `session.rs`; host tests `tests/host/sshd-tests`.
 
-The SSH-2 server (Kconfig `SSHD`, on but for `MICRO`, certifiable and embedded-profile
-builds), listening on TCP `SSHD_PORT` (22). Its row is its whole authority (see the table);
+The SSH-2 server (Kconfig `SSHD`, off in every profile), listening on TCP `SSHD_PORT` (22) only
+when the signed topology has a `[login.NAME]` row: a topology that starts its row with no login
+is refused at admission (`ssh-row-needs-login`; the built-in topology enrols nobody, so a build
+with `SSHD` boots a signed topology that enrols a user), and the server exits without binding
+when it finds none. Its row is its whole authority (see the table);
 the socket is its seccomp profile's. The row's principal is `user`, inherited by the images
 it starts, so a login is held to a human session's envelope.
 
@@ -888,7 +891,7 @@ it starts, so a login is held to a human session's envelope.
   request by a key a `[login.NAME]` row of the signed topology lists for that user name
   (read from `MemObj inspect.logins` at every connection). There is no password or
   keyboard-interactive method and no key file on the volume. With no `[login.NAME]` row
-  nobody can log in. Six failed attempts or 24 requests end the connection.
+  the port is not opened. Six failed attempts or 24 requests end the connection.
 * **The host key** is the keystore's `sshd.host`, derived by the kernel from the board seed
   for this image, so it is stable across boots of the same image; the task gets its public
   part and has the kernel sign each exchange hash (`keys` masked to `generate`, `public`,

@@ -3,7 +3,7 @@
 //! The daemon's two non-I/O decisions: the rate of the records of refused
 //! connections, and whether the Domain is short of memory.
 
-use crate::policy::{Pressure, Refusals, Trail, Volume};
+use crate::policy::{may_listen, Pressure, Refusals, Trail, Volume};
 
 #[test]
 fn a_flood_of_refusals_is_one_record_per_window() {
@@ -169,4 +169,13 @@ fn one_refusal_per_connection_costs_one_record_a_window() {
     let due = r.flush_due(12_000).expect("due");
     assert_eq!(counted + due, 100);
     assert_eq!(r.flush_due(12_001), None);
+}
+
+/// The server opens its port only with a login row to authenticate against.
+///
+/// **Canary.** `sshd-listen-canary`: it listens with none.
+#[test]
+fn port_opens_only_with_login() {
+    assert!(!may_listen(0), "a port with nobody to log in");
+    assert!(may_listen(1));
 }

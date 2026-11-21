@@ -16,6 +16,8 @@ default = []
 stamped-move-canary = []
 # Gate canary (cap-tests `sticky_badge`): a copy of a sticky-badged capability drops the source's badge.
 sticky-badge-dropped-canary = []
+# Host canary (tests/host/shell-tests): `ota rollback` and `config set watchdog_ms` are checked only under the lockdown.
+console-authority-canary = []
 # Host canary (tests/host/cap-tests): the resolve evaluates a `CONFIRM` caveat it has no evaluator for.
 confirm-evaluated-canary = []
 # Host canary (tests/host/syscall-tests): a tree wider than the installer's subtree covers it

@@ -8,9 +8,8 @@
 //! endpoint predicates. Which row is enforced lives in `authority_policy.rs`;
 //! only the lookup is here.
 //!
-//! `reboot` and `shutdown` are checked on every build. `ota rollback` and
-//! `config set watchdog_ms` are checked under `CONSOLE_LOCKDOWN`, where this
-//! console is absent; the rows stay for a build that gives it a signed one.
+//! `reboot`, `shutdown`, `config set`, `ota rollback`, `ota recv` and
+//! `ota keys apply` are checked on every build.
 //! Ring-3 `power`, `ota` and `config` are checked on the caller's capability.
 //!
 //! [`seed_console_authority`] mints `authority_policy::console_seed_ifaces`

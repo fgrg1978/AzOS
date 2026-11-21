@@ -883,6 +883,8 @@ pub struct Topology<'a> {
     /// `[login.NAME]` rows of `CAPS.TOML`.
     logins: [LoginSpec<'a>; MAX_LOGINS],
     logins_len: u8,
+    /// Read from a `CAPS.TOM` (a signed file), not built in.
+    pub(crate) parsed: bool,
     /// `[volume.NAME]` rows of `CAPS.TOML`.
     volumes: [VolumeSpec<'a>; MAX_VOLUMES],
     volumes_len: u8,
@@ -3582,6 +3584,7 @@ impl<'a> Topology<'a> {
             swaps_len: 0,
             logins: [LoginSpec::empty(); MAX_LOGINS],
             logins_len: 0,
+            parsed: false,
             volumes: [VolumeSpec::empty(); MAX_VOLUMES],
             volumes_len: 0,
             guests: [GuestSpec::empty(); MAX_GUESTS],
@@ -3639,6 +3642,7 @@ impl<'a> Topology<'a> {
         self.clock.leaps_len = 0;
         self.swaps_len = 0;
         self.logins_len = 0;
+        self.parsed = false;
         self.volumes_len = 0;
         self.guests_len = 0;
         self.routes_len = 0;
@@ -4017,6 +4021,11 @@ impl<'a> Topology<'a> {
     /// Borrow the declared `[login.NAME]` rows, in file order.
     pub fn logins(&self) -> &[LoginSpec<'a>] {
         &self.logins[..self.logins_len as usize]
+    }
+
+    /// Was this topology read from a `CAPS.TOM` (a signed file), as against built in?
+    pub fn parsed(&self) -> bool {
+        self.parsed
     }
 
     /// Append a `[login.NAME]` row. `Err(BadRow(Login))` and nothing recorded

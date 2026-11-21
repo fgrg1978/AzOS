@@ -11,7 +11,7 @@ use azos_devif::key;
 
 /// Which endpoint (`azos_devif::key`) a consequential command needs `WRITE`
 /// on, and whether that check runs on every build or only under
-/// `CONFIG_CONSOLE_LOCKDOWN`.
+/// `CONFIG_CONSOLE_LOCKDOWN`. Every row of the table is checked on every build.
 pub struct AuthorityRow {
     pub cmd: &'static str,
     /// The host key of the endpoint the command acts through.
@@ -21,18 +21,23 @@ pub struct AuthorityRow {
     pub always: bool,
 }
 
-/// Lockdown-only row beside [`CMD_REBOOT`]. Ring 3 checks every `config set`
-/// key; the console checks only `watchdog_ms`.
-pub const CMD_CONFIG_SET_WATCHDOG: &str = "config set (watchdog_ms)";
-/// See [`CMD_CONFIG_SET_WATCHDOG`].
+/// Row beside [`CMD_REBOOT`]: `config set`, whatever the key, as ring 3 checks it.
+pub const CMD_CONFIG_SET: &str = "config set";
+/// See [`CMD_CONFIG_SET`].
 pub const CMD_OTA_ROLLBACK: &str = "ota rollback";
+/// Receiving an update image over the network.
+pub const CMD_OTA_RECV: &str = "ota recv";
+/// Applying a record to the update key set.
+pub const CMD_OTA_KEYS_APPLY: &str = "ota keys apply";
 /// The rewrite of a refused BOOTMETA from the recovery image: checked on every build.
 pub const CMD_OTA_BOOTMETA_REPAIR: &str = "ota bootmeta repair";
 
 /// Every consequential shell command, with the endpoint its action maps to.
 pub const AUTHORITY_TABLE: &[AuthorityRow] = &[
-    AuthorityRow { cmd: CMD_CONFIG_SET_WATCHDOG, iface: key::CONFIG, need_write: true, always: false },
-    AuthorityRow { cmd: CMD_OTA_ROLLBACK, iface: key::OTA, need_write: true, always: false },
+    AuthorityRow { cmd: CMD_CONFIG_SET, iface: key::CONFIG, need_write: true, always: !cfg!(feature = "console-authority-canary") },
+    AuthorityRow { cmd: CMD_OTA_ROLLBACK, iface: key::OTA, need_write: true, always: !cfg!(feature = "console-authority-canary") },
+    AuthorityRow { cmd: CMD_OTA_RECV, iface: key::OTA, need_write: true, always: !cfg!(feature = "console-authority-canary") },
+    AuthorityRow { cmd: CMD_OTA_KEYS_APPLY, iface: key::OTA, need_write: true, always: !cfg!(feature = "console-authority-canary") },
     AuthorityRow { cmd: CMD_OTA_BOOTMETA_REPAIR, iface: key::OTA, need_write: true, always: true },
     AuthorityRow { cmd: CMD_REBOOT, iface: key::POWER, need_write: true, always: true },
     AuthorityRow { cmd: CMD_SHUTDOWN, iface: key::POWER, need_write: true, always: true },
