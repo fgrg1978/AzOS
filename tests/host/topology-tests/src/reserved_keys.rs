@@ -10,7 +10,7 @@ use crate::topo_rows::{parse_with, SCHED};
 use azos_topology::parser::{check_effect_raise, effect_class_word, EFFECT_RAISE_KEY};
 #[cfg(feature = "foreign-drivers-lx")]
 use azos_topology::AdmissionError;
-use azos_topology::{parse_binding, ParseError, MAX_TASK_NAME_LEN};
+use azos_topology::{parse_binding, ParseError};
 
 fn caps(body: &str) -> Result<(), ParseError> {
     let src: &'static str = Box::leak(format!("format = 1\n{body}").into_boxed_str());
