@@ -9,7 +9,7 @@
 //! must have the same text in every slot (the kernel loads it elsewhere).
 
 use azos_azmod::binding::{Binding, Slot, SLOTS};
-use azos_lx_loader::Isa;
+use azos_relobj::Isa;
 
 fn num(s: &str) -> u64 {
     let t = s.trim_start_matches("0x");

@@ -60,7 +60,7 @@ azos_linux_abi = { workspace = true, optional = true }
 # the kernel over the in-kernel native calls for the calls moved to it
 # (`src/linux_native.rs`).
 azos_linux_rt = { path = "../../../userspace/lib/linux_rt", optional = true }
-# SHA-256 of a module for `DOMAIN_MODULE_VERIFY` (stage L0b, `lx-loader`) and the
+# SHA-256 of a module for `DOMAIN_MODULE_VERIFY` (`module-loader`) and the
 # node identity `LinkKey::node_key` derives (DICE-ID, `azos_crypto::dice`).
 azos_crypto = { workspace = true }
 # The signed `.az` verdict (Kconfig AZ_MODULES).
@@ -373,17 +373,21 @@ foreign-fork-template-noseal-canary = ["foreign-fork-template-tamper-canary"]
 # the digest check compiled out (the image then runs: the gate row fails).
 stream-hash-flip-canary = []
 stream-hash-nocheck-canary = ["stream-hash-flip-canary"]
-# L0b: `DOMAIN_MODULE_VERIFY` and `DOMAIN_MODULE_MAP_X`, and
-# the module digest table `$AZOS_OUT/build/module_hashes*.rs`. Off by default: without
-# it both numbers are unassigned and the default kernel cannot make ring-3
-# memory executable at all. On with Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON
-# (kernel feature `lx-server`).
-lx-loader = ["azos_personality/foreign-drivers-lx"]
+# `DOMAIN_MODULE_VERIFY` and `DOMAIN_MODULE_MAP_X`, the module tokens and the
+# module window's placement rule, shared by every module host. Never named on
+# its own: `az-modules` and `lx-loader` turn it on. Off: both numbers are
+# unassigned and the kernel cannot make ring-3 memory executable at all.
+module-loader = []
+# The Linux part of the module loader (L0b): the module digest table
+# `$AZOS_OUT/build/module_hashes*.rs` the two calls check a `.ko` against. On
+# with Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON (kernel feature
+# `lx-server`).
+lx-loader = ["module-loader", "azos_personality/foreign-drivers-lx"]
 # Kconfig AZ_MODULES: the same two calls admit a native driver module (`.az`)
 # by its signature (`azos_azmod::kernel_verdict`, a module key), not by a
 # row of the digest table, so a module changes without a kernel rebuild. No
 # Linux code and no generated table: on its own the digest table is empty.
-az-modules = ["dep:azos_azmod"]
+az-modules = ["module-loader", "dep:azos_azmod"]
 # Gate canary only (kernel `lx-verify-canary`): skip the digest compare, so a
 # tampered module under a listed name is granted. Never in a real build.
 lx-verify-canary = ["lx-loader"]

@@ -830,7 +830,7 @@ impl Rq for Queues {
             let dst = if let Some(p) = t.pinned() { p.min(ncpu() - 1) } else { dst };
             t.context.tp = dst as CtxReg;
             hist_reaccount(idx);
-            t.ready_site.store(crate::task::ready_site::REBALANCE | ((dst as u8) << 4), Relaxed);
+            t.ready_site.store(crate::task::ready_site::at(crate::task::ready_site::REBALANCE, dst), Relaxed);
             let queued = if dst == self.me { cpu_enqueue_locked(dst, idx) } else { enqueue_remote_aware(dst, idx) };
             if !queued {
                 SCHED_ENQ_REFUSED.fetch_add(1, Relaxed);
@@ -1038,7 +1038,7 @@ pub(super) unsafe fn misfit_send(cpu: usize, idx: usize, to: usize) {
     unsafe { sleep(cpu, idx) };
     t.context.tp = to as CtxReg;
     unsafe { hist_reaccount(idx) };
-    t.ready_site.store(crate::task::ready_site::REBALANCE | ((to as u8) << 4), Relaxed);
+    t.ready_site.store(crate::task::ready_site::at(crate::task::ready_site::REBALANCE, to), Relaxed);
     if !unsafe { enqueue_remote_aware(to, idx) } {
         SCHED_ENQ_REFUSED.fetch_add(1, Relaxed);
     }

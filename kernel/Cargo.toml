@@ -61,6 +61,7 @@ robust-list-canary = ["azos_sched/robust-list-canary", "linux-abi-test"]
 elf-mixed-page-canary = ["azos_sched/elf-mixed-page-canary"]
 rodata-exec-canary = ["azos_sched/rodata-exec-canary"]
 exec-sig-handover-canary = ["azos_sched/exec-sig-handover-canary"]
+signal-sender-per-slot-canary = ["azos_sched/signal-sender-per-slot-canary"]
 threads-late-start-canary = ["azos_sched/threads-late-start-canary"]
 # Gate canary: a Linux writev makes one write per iovec again,
 # so another writer lands between two segments (the LXTHR writev check FAILs).
@@ -356,9 +357,16 @@ gate-skip-smoke = ["qemu", "use-robot", "azos_safety_core?/gate-skip-smoke"]
 # The vsbench SQPOLL lane: the autorun row may start an io_ring SQ poller.
 # Never part of a board or default build; see crates/core/topology/Cargo.toml.
 sqpoll-bench = ["azos_topology/sqpoll-bench"]
+# The vsbench time-protection lane: the autorun row is time-protected
+# (Kconfig TIME_PROTECTION must be on for anything to run). Never in a board build.
+tp-bench = ["azos_topology/tp-bench"]
 ipc-census = ["azos_syscall/ipc-census", "azos_sched/ipc-census"]
 # Gate canary for the page-table free check: see crates/core/sched/Cargo.toml.
 exit-satp-canary = ["azos_sched/exit-satp-canary"]
+# Gate canaries of the ktests in boot/qos_ktests.rs (rows `ktest canaries`):
+# a protected switch writes no record; a partitioned row is recorded isolated.
+tp-no-record-canary = ["azos_sched/tp-no-record-canary"]
+partition-claims-isolation-canary = ["azos_topology/partition-claims-isolation-canary"]
 # Minimal boot for the comparative benchmark (vsbench). Never in production.
 bench-minimal = ["azos_sched/bench-minimal"]
 # Gate canary: the vDSO hwcap word loses the bit lxbase.ko picks

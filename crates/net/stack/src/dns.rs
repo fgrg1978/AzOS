@@ -29,8 +29,12 @@ pub const DNS_MAX_CNAME_HOPS: usize = 8;
 /// DNS query class IN (Internet).
 const DNS_CLASS_IN: u16 = 1;
 
-/// Maximum hostname length.
-const DNS_MAX_NAME_LEN: usize = 63;
+/// Longest hostname in presentation form: the 255 octets a name takes on the
+/// wire, less the first length octet and the root (RFC 1035 §2.3.4).
+const DNS_MAX_NAME_LEN: usize = 253;
+
+/// Longest label (RFC 1035 §2.3.4).
+const DNS_MAX_LABEL_LEN: usize = 63;
 
 /// DNS header size in bytes.
 const DNS_HDR_SIZE: usize = 12;
@@ -39,16 +43,19 @@ const DNS_HDR_SIZE: usize = 12;
 const DNS_CACHE_SIZE: usize = azos_limits::DNS_CACHE_SIZE;
 
 /// Maximum size of the encoded question section we keep for echo matching:
-/// a `DNS_MAX_NAME_LEN`-byte name encodes to at most `len + 2` bytes of
-/// labels, plus 4 bytes of QTYPE/QCLASS.  80 leaves headroom.
-const DNS_QUESTION_MAX: usize = 80;
+/// a `DNS_MAX_NAME_LEN`-byte name encodes to `len + 2` bytes of labels, plus
+/// 4 bytes of QTYPE/QCLASS.
+const DNS_QUESTION_MAX: usize = DNS_MAX_NAME_LEN + 2 + 4;
+
+/// The largest query datagram: the header and the question.
+const DNS_QUERY_MAX: usize = DNS_HDR_SIZE + DNS_QUESTION_MAX;
 
 /// FNV-1a constants for the transaction-ID mixer (see `new_tx_id`).
 const FNV_OFFSET_BASIS: u32 = 0x811C_9DC5;
 const FNV_PRIME:        u32 = 0x0100_0193;
 
-/// DNS cache entry TTL in CLINT ticks (5 minutes).
-const DNS_CACHE_TTL_TICKS: u64 = 5 * 60 * azos_time::TIMER_FREQ;
+/// The most an answer is cached, in seconds. Kconfig `DNS_CACHE_MAX_TTL`.
+const DNS_CACHE_MAX_TTL_SECS: u64 = azos_limits::DNS_CACHE_MAX_TTL as u64;
 
 /// QR: this message is a response.
 const DNS_FLAG_QR: u16 = 1 << 15;
@@ -72,7 +79,8 @@ struct DnsCacheEntry {
     /// The address: an A record's four bytes in the first four, or the 16
     /// of an AAAA record.
     ip: [u8; 16],
-    timestamp: u64,
+    /// The tick the answer stops being served: when it was learned plus its TTL.
+    expires: u64,
     valid: bool,
 }
 
@@ -83,7 +91,7 @@ impl DnsCacheEntry {
             name_len: 0,
             qtype: 0,
             ip: [0; 16],
-            timestamp: 0,
+            expires: 0,
             valid: false,
         }
     }
@@ -168,8 +176,37 @@ pub fn active_port() -> u16 {
 /// range "as large as possible and practicable". 53 is left out: it is the
 /// server port, and a query leaving from it looks like a server's answer.
 const DNS_SOURCE_PORT_MIN: u16 = 1024;
-/// How many ports `DNS_SOURCE_PORT_MIN..=65535` holds.
-const DNS_SOURCE_PORT_SPAN: u64 = 65536 - DNS_SOURCE_PORT_MIN as u64;
+/// The ports a NAT-translated reply could arrive on, as `(first, count)`
+/// inside `DNS_SOURCE_PORT_MIN..`: a reply to a query from one of them would
+/// match a mapping and be forwarded to the LAN host. None without masquerade
+/// (Kconfig `NET_NAT`), which then costs the resolver no port.
+pub(crate) const fn nat_held(nat: bool, nat_min: u32, nat_max: u32) -> (u32, u32) {
+    let first = if nat_min > DNS_SOURCE_PORT_MIN as u32 { nat_min } else { DNS_SOURCE_PORT_MIN as u32 };
+    if nat && nat_max >= first { (first, nat_max - first + 1) } else { (0, 0) }
+}
+const NAT_HELD: (u32, u32) =
+    nat_held(azos_limits::NET_NAT, azos_limits::NAT_PORT_MIN as u32, azos_limits::NAT_PORT_MAX as u32);
+/// How many ports `DNS_SOURCE_PORT_MIN..=65535` holds outside `held`.
+pub(crate) const fn source_port_span(held: (u32, u32)) -> u64 {
+    65536 - DNS_SOURCE_PORT_MIN as u64 - held.1 as u64
+}
+pub(crate) const DNS_SOURCE_PORT_SPAN: u64 = source_port_span(NAT_HELD);
+const _: () = assert!(
+    DNS_SOURCE_PORT_SPAN >= 1024,
+    "NAT_PORT_MIN..NAT_PORT_MAX leaves the resolver fewer than 1024 source ports"
+);
+
+/// The `off`th source port outside `held`, counting from `DNS_SOURCE_PORT_MIN`.
+pub(crate) const fn port_at(off: u64, held: (u32, u32)) -> u16 {
+    let port = DNS_SOURCE_PORT_MIN as u32 + off as u32;
+    (if held.1 > 0 && port >= held.0 && !cfg!(feature = "dns-port-in-nat-canary") { port + held.1 } else { port }) as u16
+}
+
+/// The `off`th source port this build's resolver may use.
+pub(crate) fn source_port_at(off: u64) -> u16 {
+    port_at(off, NAT_HELD)
+}
+
 /// mDNS (RFC 6762). A query never leaves from this port.
 const MDNS_PORT: u16 = 5353;
 /// Draws before `new_source_port` gives up. At most `UDP_MAX_SOCKETS` + 2 of
@@ -194,7 +231,7 @@ fn new_tx_id() -> u16 {
 
 /// Pick the source port for one query (RFC 5452 §9.2).
 ///
-/// A fresh port per query from `1024..=65535`, never 5353 (mDNS), never the
+/// A fresh port per query from `1024..=65535` outside the NAT range, never 5353 (mDNS), never the
 /// NTP client port that `udp::dispatch` intercepts, and never a port a socket
 /// is bound to. `None` only if every draw hit one of those.
 ///
@@ -207,9 +244,9 @@ fn new_tx_id() -> u16 {
 fn new_source_port() -> Option<u16> {
     for _ in 0..DNS_SOURCE_PORT_DRAWS {
         // Multiply-shift onto the span rather than `%`, which would favour
-        // the low ports. `< DNS_SOURCE_PORT_SPAN`, so the sum stays <= 65535.
+        // the low ports.
         let off = (runtime_entropy() as u64 * DNS_SOURCE_PORT_SPAN) >> 32;
-        let port = DNS_SOURCE_PORT_MIN + off as u16;
+        let port = source_port_at(off);
         if port != MDNS_PORT && port != udp::NTP_CLIENT_PORT && !udp::port_bound(port) {
             return Some(port);
         }
@@ -292,7 +329,7 @@ fn cached(hostname: &str, qtype: u16, now: u64) -> Option<[u8; 16]> {
             && e.name_len as usize == hostname.len()
             && &e.name[..e.name_len as usize] == hostname.as_bytes()
             && e.qtype == qtype
-            && now.saturating_sub(e.timestamp) < DNS_CACHE_TTL_TICKS
+            && now < e.expires
     }).map(|e| e.ip)
 }
 
@@ -322,7 +359,8 @@ impl Drop for DnsGate {
 /// One query of `qtype` (A or AAAA) and its answer; the address is 4 bytes in
 /// the first four of the result for A, 16 for AAAA.
 fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> {
-    if hostname.is_empty() || hostname.len() > DNS_MAX_NAME_LEN {
+    let name_cap = if cfg!(feature = "dns-name-cap-63-canary") { DNS_MAX_LABEL_LEN } else { DNS_MAX_NAME_LEN };
+    if hostname.is_empty() || hostname.len() > name_cap {
         return None;
     }
 
@@ -352,7 +390,7 @@ fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> 
     // Build the query.  The encoded question lives at `query_buf[12..]`; we
     // keep a copy so the response's echoed question can be matched exactly.
     let tx_id = new_tx_id();
-    let mut query_buf = [0u8; 128];
+    let mut query_buf = [0u8; DNS_QUERY_MAX];
     let query_len = build_query(&mut query_buf, tx_id, hostname, qtype)?;
     let question_len = query_len - DNS_HDR_SIZE;
     if question_len > DNS_QUESTION_MAX { return None; }
@@ -398,7 +436,7 @@ fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> 
     // therefore in its own scope.
     let deadline = now + timeout_ticks;
     let mut answered = false;
-    let mut result: Option<[u8; 16]> = None;
+    let mut result: Option<([u8; 16], u32)> = None;
     // `handle_response` wakes this task (see `crate::wait`).
     let armed = crate::wait::DNS_WAITERS.arm();
     while azos_time::now() < deadline {
@@ -414,7 +452,7 @@ fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> 
                 // `handle_response` already matched the ID, source and
                 // question; the ID is re-checked inside `parse_response` so
                 // that parsing stays correct on its own terms.
-                result = parse_answer(&q.response[..q.response_len], tx_id, qtype);
+                result = parse_answer_ttl(&q.response[..q.response_len], tx_id, qtype);
             }
         }
         if answered { break; }
@@ -427,8 +465,8 @@ fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> 
     DNS_ACTIVE_PORT.store(0, Ordering::Release);
     { DNS_QUERY.lock().active = false; }
 
-    let ip = result?; // no answer, or an answer we could not parse
-    cache_result(hostname, qtype, ip, now);
+    let (ip, ttl) = result?; // no answer, or an answer we could not parse
+    cache_result(hostname, qtype, ip, now, ttl);
     Some(ip)
 }
 
@@ -488,7 +526,7 @@ pub fn handle_response(src_ip: &[u8; 4], src_port: u16, dst_port: u16, data: &[u
 }
 
 /// Build a DNS A-record query. Returns query length or None.
-fn build_query(buf: &mut [u8; 128], tx_id: u16, hostname: &str, qtype: u16) -> Option<usize> {
+fn build_query(buf: &mut [u8; DNS_QUERY_MAX], tx_id: u16, hostname: &str, qtype: u16) -> Option<usize> {
     // Header: ID, flags(RD=1), QDCOUNT=1, ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
     buf[0..2].copy_from_slice(&tx_id.to_be_bytes());
     buf[2..4].copy_from_slice(&DNS_FLAG_RD.to_be_bytes());
@@ -499,7 +537,7 @@ fn build_query(buf: &mut [u8; 128], tx_id: u16, hostname: &str, qtype: u16) -> O
     let mut pos = DNS_HDR_SIZE;
     for label in hostname.split('.') {
         // Room for this label, the root byte and QTYPE + QCLASS.
-        if label.is_empty() || label.len() > 63 || pos + 1 + label.len() + 1 + 4 > 128 {
+        if label.is_empty() || label.len() > DNS_MAX_LABEL_LEN || pos + 1 + label.len() + 1 + 4 > DNS_QUERY_MAX {
             return None;
         }
         buf[pos] = label.len() as u8;
@@ -554,6 +592,12 @@ pub fn parse_response_aaaa(data: &[u8], expected_tx_id: u16) -> Option<[u8; 16]>
 /// (or a forger who got the transaction ID and the port right) that adds
 /// `evil.example A 6.6.6.6` to an answer for `host.example` gets nothing.
 fn parse_answer(data: &[u8], expected_tx_id: u16, qtype: u16) -> Option<[u8; 16]> {
+    parse_answer_ttl(data, expected_tx_id, qtype).map(|(ip, _)| ip)
+}
+
+/// [`parse_answer`] with the TTL the answer may be kept for: the least of the
+/// records on the way to the address, the aliases included (RFC 2181 §5.2).
+pub(crate) fn parse_answer_ttl(data: &[u8], expected_tx_id: u16, qtype: u16) -> Option<([u8; 16], u32)> {
     if data.len() < DNS_HDR_SIZE { return None; }
 
     let tx_id = u16::from_be_bytes([data[0], data[1]]);
@@ -581,12 +625,14 @@ fn parse_answer(data: &[u8], expected_tx_id: u16, qtype: u16) -> Option<[u8; 16]
     // name, each further pass for the target of the alias the last one found.
     // Records of a chain need not come in order.
     let mut hops = 0;
+    let mut least_ttl = u32::MAX;
     loop {
         match scan_answers(data, pos, ancount, &want, qtype)? {
-            Found::Address(ip) => return Some(ip),
-            Found::Alias(target) => {
+            Found::Address(ip, ttl) => return Some((ip, least_ttl.min(ttl))),
+            Found::Alias(target, ttl) => {
                 hops += 1;
                 if hops > DNS_MAX_CNAME_HOPS { return None; }
+                least_ttl = least_ttl.min(ttl);
                 want = target;
             }
             Found::Nothing => return None,
@@ -596,10 +642,10 @@ fn parse_answer(data: &[u8], expected_tx_id: u16, qtype: u16) -> Option<[u8; 16]
 
 /// What one pass over the answer section found for a name.
 enum Found {
-    /// An address record of the asked type owned by the name.
-    Address([u8; 16]),
-    /// A CNAME owned by the name, and the name it points to.
-    Alias(Name),
+    /// An address record of the asked type owned by the name, and its TTL.
+    Address([u8; 16], u32),
+    /// A CNAME owned by the name, the name it points to and its TTL.
+    Alias(Name, u32),
     /// Neither.
     Nothing,
 }
@@ -611,7 +657,7 @@ enum Found {
 /// message is long.
 fn scan_answers(data: &[u8], mut pos: usize, ancount: u16, want: &Name, qtype: u16) -> Option<Found> {
     let want_len = if qtype == DNS_TYPE_AAAA { 16 } else { 4 };
-    let mut alias: Option<Name> = None;
+    let mut alias: Option<(Name, u32)> = None;
     let mut owner = Name::new();
     for _ in 0..ancount {
         pos = read_name(data, pos, &mut owner)?;
@@ -619,6 +665,7 @@ fn scan_answers(data: &[u8], mut pos: usize, ancount: u16, want: &Name, qtype: u
         if pos + 10 > data.len() { return None; }
         let rtype = u16::from_be_bytes([data[pos], data[pos + 1]]);
         let rclass = u16::from_be_bytes([data[pos + 2], data[pos + 3]]);
+        let ttl = u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
         let rdlength = u16::from_be_bytes([data[pos + 8], data[pos + 9]]) as usize;
         pos += 10;
         // The rdata must lie inside the message whatever its type: a length
@@ -631,18 +678,18 @@ fn scan_answers(data: &[u8], mut pos: usize, ancount: u16, want: &Name, qtype: u
                 // An answer naming no host, a group or this host is not an
                 // address to connect to; it is skipped like a record of
                 // another type, and a later good one still counts.
-                if address_is_usable(&ip[..want_len]) { return Some(Found::Address(ip)); }
+                if address_is_usable(&ip[..want_len]) { return Some(Found::Address(ip, ttl)); }
             } else if rtype == DNS_TYPE_CNAME && alias.is_none() {
                 // The target is a name inside the rdata; it must end there.
                 let mut target = Name::new();
                 if read_name(data, pos, &mut target)? <= pos + rdlength {
-                    alias = Some(target);
+                    alias = Some((target, ttl));
                 }
             }
         }
         pos += rdlength;
     }
-    Some(alias.map_or(Found::Nothing, Found::Alias))
+    Some(alias.map_or(Found::Nothing, |(target, ttl)| Found::Alias(target, ttl)))
 }
 
 /// A domain name in a flat form that compares: the labels as on the wire
@@ -725,8 +772,19 @@ fn address_is_usable(a: &[u8]) -> bool {
     }
 }
 
-/// Cache a DNS result.
-fn cache_result(hostname: &str, qtype: u16, ip: [u8; 16], now: u64) {
+/// How long an answer with TTL `ttl` seconds is kept, in ticks: the TTL up to
+/// `DNS_CACHE_MAX_TTL`; zero for TTL 0, and for one with the top bit set,
+/// which RFC 2181 §8 reads as 0.
+pub(crate) fn cache_ticks(ttl: u32) -> u64 {
+    if cfg!(feature = "dns-ttl-ignored-canary") { return DNS_CACHE_MAX_TTL_SECS * azos_time::TIMER_FREQ; }
+    if ttl > i32::MAX as u32 { return 0; }
+    (ttl as u64).min(DNS_CACHE_MAX_TTL_SECS) * azos_time::TIMER_FREQ
+}
+
+/// Cache a DNS result for its TTL; TTL 0 is not cached.
+fn cache_result(hostname: &str, qtype: u16, ip: [u8; 16], now: u64, ttl: u32) {
+    let keep = cache_ticks(ttl);
+    if keep == 0 { return; }
     let mut cache = DNS_CACHE.lock();
     // Find oldest or free slot
     let mut oldest_idx = 0;
@@ -736,8 +794,8 @@ fn cache_result(hostname: &str, qtype: u16, ip: [u8; 16], now: u64) {
             oldest_idx = i;
             break;
         }
-        if cache[i].timestamp < oldest_ts {
-            oldest_ts = cache[i].timestamp;
+        if cache[i].expires < oldest_ts {
+            oldest_ts = cache[i].expires;
             oldest_idx = i;
         }
     }
@@ -747,6 +805,6 @@ fn cache_result(hostname: &str, qtype: u16, ip: [u8; 16], now: u64) {
     entry.name_len = name_len as u8;
     entry.qtype = qtype;
     entry.ip = ip;
-    entry.timestamp = now;
+    entry.expires = now + keep;
     entry.valid = true;
 }

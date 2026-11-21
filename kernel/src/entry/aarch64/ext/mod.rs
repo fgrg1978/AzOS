@@ -20,3 +20,6 @@ pub(crate) mod selftests;
 mod txn_align;
 #[cfg(feature = "ktest")]
 mod clock_ktest;
+// Time protection's branch flush on the booted CPU (ktest).
+#[cfg(feature = "ktest")]
+mod specres_ktest;

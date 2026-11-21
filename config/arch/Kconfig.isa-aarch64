@@ -479,6 +479,55 @@ choice
 endchoice
 
 choice
+    prompt "MPAM partition id (MPAM0_EL1/MPAM1_EL1 PARTID) and MSC cache portions"
+    default A64_MPAM_PROBE
+    help
+      Memory System Resource Partitioning and Monitoring: the PARTID_D and
+      PARTID_I fields of MPAM0_EL1 (EL0 requests) and MPAM1_EL1 (EL1
+      requests) are the partition tag the scheduler writes on a context
+      switch from the incoming task's Domain `partition_id`
+      (`Cpu::set_qos_tag`); PMG stays 0. ID_AA64PFR0_EL1.MPAM [43:40] != 0,
+      then MPAMIDR_EL1.PARTID_MAX [15:0] under a private exception vector (an
+      EL2 that traps the registers answers UNDEF, which the probe takes as
+      absent; firmware at EL3 must not trap them). The cache controllers are
+      the device tree's `arm,mpam-msc` nodes: each one with cache-portion
+      partitioning (MPAMF_IDR.HAS_CPOR_PART) gets the boot's plan
+      (arch/api/src/qos.rs) in MPAMCFG_CPBM through MPAMCFG_PART_SEL, and
+      MPAMCFG_MBW_MAX from QOS_BW_MAX_PCT where it has MBW_PART. Without an
+      MSC the tag isolates nothing and admission says so. QEMU TCG models
+      none of it. n: nothing is read or written. require: a CPU without MPAM
+      is refused.
+
+    config A64_MPAM_NEVER
+        bool "n: never use it"
+    config A64_MPAM_PROBE
+        bool "probe: use it when the boot finds it, fall back otherwise"
+    config A64_MPAM_REQUIRE
+        bool "require: baseline; refuse to boot without it"
+endchoice
+
+choice
+    prompt "FEAT_SPECRES prediction restriction (CFP/DVP/CPP RCTX) for time protection"
+    default A64_SPECRES_PROBE
+    help
+      On a switch between two time-protected Domains (TIME_PROTECTION):
+      CFP, DVP and CPP RCTX (and COSP with FEAT_SPECRES2) for every ASID at
+      EL0 and at EL1, then DSB and ISB, so control-flow, data-value and cache
+      prefetch predictions trained before the switch do not steer execution
+      after it. ID_AA64ISAR1_EL1.SPECRES [43:40] >= 1. FEAT_SB alone is a
+      barrier, not an invalidation, and does not count. QEMU TCG `-cpu max`
+      implements the instructions. n: never executed, the record says no
+      branch flush. require: a CPU without it is refused.
+
+    config A64_SPECRES_NEVER
+        bool "n: never use it"
+    config A64_SPECRES_PROBE
+        bool "probe: use it when the boot finds it, fall back otherwise"
+    config A64_SPECRES_REQUIRE
+        bool "require: baseline; refuse to boot without it"
+endchoice
+
+choice
     prompt "Hardware Access flag update (FEAT_HAFDBS)"
     default A64_HAFDBS_PROBE
     help

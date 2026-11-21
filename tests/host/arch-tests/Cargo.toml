@@ -9,6 +9,13 @@ description = "Host-side tests for the pure parts of arch/riscv and arch/aarch64
 # Run with:  cd tests/host/arch-tests && cargo test --release
 
 [features]
+# Partition canaries of the pulled-in `arch/*/src/ext/qos.rs` (`qos_*` tests):
+# x86 tags a CLOS past the highest (`rdt_tag_refuses_past_max`), riscv takes a
+# failed CBQRI request as done (`cbqri_failed_request_refuses`), aarch64 reads
+# a trapped MPAM probe as every PARTID (`mpam_trapped_probe_is_absent`).
+rdt-clos-unchecked-canary = []
+cbqri-status-ignored-canary = []
+mpam-probe-trap-ignored-canary = []
 # `arch/aarch64/src/ext/callee_saved.rs`: the switch context grows the dead
 # `d8..d15` words back; `the_switch_context_keeps_no_fp_words` must fail.
 switch-fp-words-canary = []

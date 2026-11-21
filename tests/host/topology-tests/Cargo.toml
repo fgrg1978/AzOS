@@ -20,6 +20,11 @@ description = "Host-side tests for the W2 topology parser and the P1 topology->c
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 
 [features]
+# `azos_topology::boot_admission::partition_step`: a row is recorded isolated
+# whatever the hardware (`partition_without_hardware_not_isolated` fails); the
+# QOS_PARTITION_REFUSE refusal is skipped (the same test fails).
+partition-claims-isolation-canary = ["azos_topology/partition-claims-isolation-canary"]
+partition-refuse-skipped-canary = ["azos_topology/partition-refuse-skipped-canary"]
 # Host canary (tests/host/topology-tests): `receives_dir` never reaches the row.
 receives-dir-skipped-canary = ["azos_topology/receives-dir-skipped-canary"]
 # Host canary: every row with scratch shares /tmp (`scratch_is_private_per_row`).
@@ -225,6 +230,8 @@ safety-read-neverallow-canary = ["azos_topology/safety-read-neverallow-canary"]
 cap-close-no-gen-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 confirm-evaluated-canary = []
+# Pulled in by #[path] from crates/core/ipc/src/endpoint.rs.
+endpoint-find-then-create-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
