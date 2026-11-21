@@ -967,3 +967,15 @@ fn effect_class_decides_proposal() {
     assert!(catalog::exposed(&wipe));
     assert!(!catalog::exposed(&later));
 }
+
+/// The operator's warrant reaches the console only where the build lets it
+/// (the development profile); otherwise nothing is printed.
+///
+/// **Canary.** `mcpd-console-canary`: it is printed whatever Kconfig says.
+#[test]
+fn warrant_stays_off_console() {
+    let k = keys();
+    assert_eq!(warrant::console_enrolment(false, &k, EPOCH, 1, T10), None, "printed with the console off");
+    let hex = warrant::console_enrolment(true, &k, EPOCH, 1, T10).expect("the development profile prints it");
+    assert_eq!(hex, warrant::token_hex(&warrant::mint_admin(&k, EPOCH, 1, T10)));
+}
