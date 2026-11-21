@@ -483,7 +483,7 @@ fn icmpv6_echo_reply(local: &[u8; 16], dst: &[u8; 16], request: &[u8]) {
     let payload_len = request.len();
     let frame_len   = 14 + IPV6_HDR_SIZE + payload_len;
 
-    let mut frame = [0u8; super::ethernet::ETH_FRAME_MAX];
+    let mut frame = [0u8; if cfg!(feature = "ipv6-echo-short-buffer-canary") { 1500 } else { super::ethernet::ETH_FRAME_MAX }];
     if frame_len > frame.len() { return; }
 
     let src = *local;

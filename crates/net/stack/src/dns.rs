@@ -199,7 +199,7 @@ const _: () = assert!(
 /// The `off`th source port outside `held`, counting from `DNS_SOURCE_PORT_MIN`.
 pub(crate) const fn port_at(off: u64, held: (u32, u32)) -> u16 {
     let port = DNS_SOURCE_PORT_MIN as u32 + off as u32;
-    (if held.1 > 0 && port >= held.0 { port + held.1 } else { port }) as u16
+    (if held.1 > 0 && port >= held.0 && !cfg!(feature = "dns-port-in-nat-canary") { port + held.1 } else { port }) as u16
 }
 
 /// The `off`th source port this build's resolver may use.
@@ -369,7 +369,8 @@ impl Drop for DnsGate {
 /// One query of `qtype` (A or AAAA) and its answer; the address is 4 bytes in
 /// the first four of the result for A, 16 for AAAA.
 fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> {
-    if hostname.is_empty() || hostname.len() > DNS_MAX_NAME_LEN {
+    let name_cap = if cfg!(feature = "dns-name-cap-63-canary") { DNS_MAX_LABEL_LEN } else { DNS_MAX_NAME_LEN };
+    if hostname.is_empty() || hostname.len() > name_cap {
         return None;
     }
 
@@ -785,6 +786,7 @@ fn address_is_usable(a: &[u8]) -> bool {
 /// `DNS_CACHE_MAX_TTL`; zero for TTL 0, and for one with the top bit set,
 /// which RFC 2181 §8 reads as 0.
 pub(crate) fn cache_ticks(ttl: u32) -> u64 {
+    if cfg!(feature = "dns-ttl-ignored-canary") { return DNS_CACHE_MAX_TTL_SECS * azos_time::TIMER_FREQ; }
     if ttl > i32::MAX as u32 { return 0; }
     (ttl as u64).min(DNS_CACHE_MAX_TTL_SECS) * azos_time::TIMER_FREQ
 }

@@ -35,3 +35,13 @@ egress-gate-unset-global-canary = []
 estop-ingress-udp = []
 # `tcp.rs` gates its ARP timing prints on this. Declared, not silenced.
 arp-timing = []
+# Pulled in by #[path] from crates/net/stack/src/dns.rs.
+dns-name-cap-63-canary = []
+dns-port-in-nat-canary = []
+dns-ttl-ignored-canary = []
+# Pulled in by #[path] from crates/net/stack/src/ip.rs.
+arp-emit-unsolicited-canary = []
+# Pulled in by #[path] from crates/net/stack/src/ipv6.rs.
+ipv6-echo-short-buffer-canary = []
+# Pulled in by #[path] from crates/net/stack/src/ntp.rs.
+ntp-fixed-timeout-canary = []

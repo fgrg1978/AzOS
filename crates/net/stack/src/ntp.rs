@@ -67,6 +67,9 @@ const NTP_RETRY_BACKOFF_SECS: u64 = 1;
 
 /// Poll timeout of attempt `attempt` at a tick rate of `freq`.
 pub(crate) fn poll_timeout_ticks(freq: u64, attempt: u32) -> u64 {
+    if cfg!(feature = "ntp-fixed-timeout-canary") {
+        return 20_000_000 + attempt as u64 * NTP_RETRY_BACKOFF_SECS * freq;
+    }
     (NTP_TIMEOUT_SECS + attempt as u64 * NTP_RETRY_BACKOFF_SECS) * freq
 }
 
