@@ -2867,21 +2867,16 @@ pub(crate) mod host_machine {
                 b.add(hwbus::Device::dt("misc@6002000", b"vendor,unlisted\0", 0x600_2000, 0x1000, 0), &mut q).unwrap();
                 b.add(hwbus::Device::dt("sharer@5000000", b"vendor,sharer\0", 0x500_0000, 0x1000, 10), &mut q).unwrap();
                 // What the kernel drives is bound to its driver.
-                let rules = hwbus::Rules {
-                    native: &[
-                        hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("ns16550a"), driver: "uart", boot: true },
-                        hwbus::NativeEntry { pattern: hwbus::Pattern::Virtio(2), driver: "virtio-blk", boot: false },
-                        hwbus::NativeEntry {
-                            pattern: hwbus::Pattern::Pci { vendor: 0x8086, device: 0x100e, class: 0, class_mask: 0 },
-                            driver: "nic",
-                            boot: true,
-                        },
-                    ],
-                    linux: &[],
-                    rows: &[],
-                    policy: hwbus::Policy::Auto,
-                    linux_per_device: false,
-                };
+                const NATIVE: &[hwbus::NativeEntry] = &[
+                    hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("ns16550a"), driver: "uart", boot: true },
+                    hwbus::NativeEntry { pattern: hwbus::Pattern::Virtio(2), driver: "virtio-blk", boot: false },
+                    hwbus::NativeEntry {
+                        pattern: hwbus::Pattern::Pci { vendor: 0x8086, device: 0x100e, class: 0, class_mask: 0 },
+                        driver: "nic",
+                        boot: true,
+                    },
+                ];
+                let rules = hwbus::Rules::new(NATIVE, &[], hwbus::Policy::Auto);
                 b.bind_all(&rules, &mut Accepting, &mut q);
             });
         });
@@ -5398,6 +5393,7 @@ mod launch_cap_tests {
     /// (`crates/drivers/lx/FIXTURE_IDS`), so it starts when the soft test
     /// nodes are admitted and waits for them otherwise. A class the file and
     /// the row disagree on would leave the server waiting for ever.
+    #[cfg(feature = "foreign-drivers-lx")]
     #[test]
     fn the_linux_server_row_serves_the_class_of_the_fixture_ids() {
         let ids = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/drivers/lx/FIXTURE_IDS")).unwrap();
@@ -6563,17 +6559,18 @@ mod device_rows_tests {
         assert_eq!(first_difference(&t, &changed), Some("device row"));
     }
 
-    /// The read-only interfaces an `lx_class` row may hold, restated in the
-    /// topology crate (`types::lx_server_reads`), are the registry's: every
-    /// interface name, with resource spellings on both sides of the sensor
-    /// limit, names a read-only interface there exactly when it does here.
-    /// Discriminates: a sensor type added to `azos_devif::sensor::TYPES`, or an
-    /// interface renamed, turns it red.
+    /// The read-only interfaces an `lx_class` row may hold
+    /// (`types::lx_server_reads`) are read off the registry: every interface
+    /// name, with resource spellings on both sides of the sensor limit, is
+    /// admitted exactly when the registry spells one of the four read-only
+    /// interfaces, and each of the four is one of the registry's.
+    #[cfg(feature = "foreign-drivers-lx")]
     #[test]
     fn lx_server_reads_is_the_registry() {
-        use azos_topology::types::{lx_server_reads, LX_SERVER_SENSOR_TYPES};
-        assert_eq!(LX_SERVER_SENSOR_TYPES, azos_devif::sensor::TYPES);
+        use azos_topology::types::{lx_server_reads, LX_SERVER_READS};
         let read = ["entropy", "sensor", "clock", "time"];
+        assert_eq!(LX_SERVER_READS, read);
+        assert!(read.iter().all(|n| azos_devif::by_name(n).is_some()), "a read-only interface left the registry");
         let last = format!("{}", azos_devif::sensor::TYPES - 1);
         let past = format!("{}", azos_devif::sensor::TYPES);
         let rests = ["", "0", "1", last.as_str(), past.as_str(), "0x1", "0xa", "0x", "x", "-1", "+1", "1.0", ".", "4294967296"];
@@ -6595,6 +6592,7 @@ mod device_rows_tests {
     ///
     /// **Canary** (`lx-row-caps-canary`): the walk of the row's capabilities
     /// is skipped and every refusal below parses.
+    #[cfg(feature = "foreign-drivers-lx")]
     #[test]
     fn an_lx_class_row_holds_no_effect_capability() {
         let row = |cap: &str| format!("format = 1\n[task.LXFS.ELF]\nlx_class = \"fs\"\ncaps = [ {cap} ]\n[task.N.ELF]\n");
@@ -6668,6 +6666,7 @@ mod device_rows_tests {
 
     /// `lx_class` marks a row as the server of a Linux driver class:
     /// a lower-case word, once.
+    #[cfg(feature = "foreign-drivers-lx")]
     #[test]
     fn a_row_may_name_the_linux_class_it_serves() {
         let ok = "format = 1\n[task.LXUSB.ELF]\nstart = true\nlx_class = \"usb\"\ncaps = []\n\

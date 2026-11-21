@@ -19,6 +19,10 @@ azos_decision = { workspace = true }
 azos_hwbus_match = { workspace = true }
 azos_rings = { workspace = true }
 azos_energy = { workspace = true, optional = true }
+# The interface registry an `lx_class` row's read-only grants are checked
+# against (`types::lx_server_reads`); only with the lx environment, so a
+# build without it (AzOS-micro) never links the registry's 64-bit atomics.
+azos_devif = { workspace = true, optional = true }
 
 [build-dependencies]
 # limits::lookup: the build type from the configuration's group files.
@@ -36,7 +40,7 @@ topo-minor-unmarked-canary = []
 topo-opt-nonscalar-canary = []
 topo-reserved-canary = []
 topo-effect-lower-canary = []
-lx-usb-region-canary = []
+lx-usb-region-canary = ["foreign-drivers-lx"]
 # Host canaries (tests/host/topology-tests `boot_admission_tests`): a refused IRQ thread never
 # refuses the boot beside real-time rows; its fallback outside them leaves no record.
 irq-inline-runs-rt-canary = []
@@ -75,13 +79,20 @@ update-canary-release-key = []
 # Gate canary, never in a real build: boot admission ignores `RT_DL_CAP_PCT`
 # and admits a CPU to full density (`boot_admission_stops_at_the_dl_cap`).
 rt-dl-cap-canary = []
+# The lx driver environment's rows (Kconfig FOREIGN_DRIVERS_LX, through the
+# syscall crate's `lx-loader`): the `lx_class` key, the field and the allowlist
+# of what such a row may hold. Off, the key is refused (`ForeignDriversOff`).
+foreign-drivers-lx = ["dep:azos_devif"]
 # L0: the `LXSRV.ELF` row (start = true, READ on the entropy pool only). Off by
 # default: the default topology names no Linux server.
-lx-server = []
+lx-server = ["foreign-drivers-lx"]
+# Gate canary, never in a real build: without `foreign-drivers-lx` an
+# `lx_class` key is ignored, not refused (`lx_class_refused_when_off` must go red).
+lx-off-ignored-canary = []
 # Gate canary, never in a real build: `set_last_task_lx_class` skips the walk
 # of the row's capabilities. `an_lx_class_row_holds_no_effect_capability` must
 # go red.
-lx-row-caps-canary = []
+lx-row-caps-canary = ["foreign-drivers-lx"]
 default = []
 # Kconfig EFFECT_LEASES: a `[device.*]` row may declare `lease_period_us`,
 # `fallback` and `axis` (effect leases, Documentation/design/effect-leases.md).
@@ -314,11 +325,15 @@ sh-optin-launch-canary = []
 # instead of the autorun row's, so `flight arm` from the user shell can
 # succeed (one writer per motor). Implies the actuation profile.
 flight-tool-drivetrain = ["profile-actuation"]
+# Kconfig PERSONALITY_LINUX (kernel feature `personality-linux`): the built-in
+# topology's Linux rows (BusyBox, the gate's Linux test rows) and the runtime
+# pages a Linux row's budget carries. Off, no Linux row is built in.
+personality-linux = []
 # The Linux personality's test row, `LXHELLO.ELF`
 # (abi = "linux", no capabilities), and the shell's right to start it. Gate
 # only. `linux-abi-caps-canary` grants the row `/fat` read-write so the
 # image's create under `/fat` is no longer refused.
-linux-abi-test = []
+linux-abi-test = ["personality-linux"]
 linux-abi-caps-canary = ["linux-abi-test"]
 # Gate only: `abichild`'s row holds `/fat` read-write, so a ring-3 child's fault leaves its core file
 # (Kconfig CRASHDUMP_CORE_*) on the volume the gate reads back (rows `core file: a fault`).

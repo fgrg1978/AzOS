@@ -73,7 +73,7 @@
 
 use azos_drv_bus::hwbus::{
     self, Access, Binding, Choice, Device, Event, Pattern, Policy, Records, Row, Rules, Sink, State,
-    Verdict, LINUX, NATIVE,
+    Verdict, NATIVE,
 };
 use core::fmt::Write as _;
 
@@ -880,7 +880,8 @@ impl Sink for Console {
             Event::Bound { dev, choice, .. } => match choice {
                 Choice::Native(n) => kprintln!(
                     "[HWBUS] {} {} base={:#x} irq={} bound {}", dev.name.as_str(), Ident(dev), dev.base, dev.irq, n),
-                Choice::Linux { class, module } => kprintln!(
+                #[cfg(feature = "lx-server")]
+                Choice::Foreign { class, module } => kprintln!(
                     "[HWBUS] {} {} base={:#x} irq={} bound linux/{} ({})",
                     dev.name.as_str(), Ident(dev), dev.base, dev.irq, class, module),
             },
@@ -889,7 +890,8 @@ impl Sink for Console {
             Event::NotAdmitted { h, dev, natural, why } => {
                 let (what, who) = match natural {
                     Some(Choice::Native(n)) => ("native", *n),
-                    Some(Choice::Linux { class, .. }) => ("linux", *class),
+                    #[cfg(feature = "lx-server")]
+                    Some(Choice::Foreign { class, .. }) => ("linux", *class),
                     None => ("-", "-"),
                 };
                 kprintln!(
@@ -927,7 +929,8 @@ impl core::fmt::Display for BindingName<'_> {
         match self.0 {
             Binding::None => f.write_str("-"),
             Binding::Native(n) => f.write_str(n.as_str()),
-            Binding::Linux { class, module } => write!(f, "linux/{}/{}", class.as_str(), module.as_str()),
+            #[cfg(feature = "lx-server")]
+            Binding::Foreign { class, module } => write!(f, "linux/{}/{}", class.as_str(), module.as_str()),
         }
     }
 }
@@ -969,10 +972,12 @@ fn current_rows() -> ([Row<'static>; MAX_ROWS], usize) {
 /// Run `f` with the rules in force.
 fn with_rules<R>(f: impl FnOnce(&Rules<'_>) -> R) -> R {
     let (rows, n) = current_rows();
-    // The Linux table is consulted only on an image that carries Linux
-    // drivers at all (Kconfig FOREIGN_DRIVERS_LX: never on a small board).
-    let linux: &[hwbus::LinuxEntry] = if azos_limits::FOREIGN_DRIVERS_LX { LINUX } else { &[] };
-    f(&Rules { native: NATIVE, linux, rows: &rows[..n], policy: Policy::BUILD, linux_per_device: cfg!(feature = "lx-server-per-device") })
+    let rules = Rules::new(NATIVE, &rows[..n], Policy::BUILD);
+    // The Linux table exists only in an image that carries Linux drivers at
+    // all (Kconfig FOREIGN_DRIVERS_LX: never on a small board).
+    #[cfg(feature = "lx-server")]
+    let rules = rules.with_foreign(azos_lx_ids::LINUX, cfg!(feature = "lx-server-per-device"));
+    f(&rules)
 }
 
 // ── Enumeration ─────────────────────────────────────────────────────────
@@ -1321,18 +1326,18 @@ pub(crate) fn settle(later: &[&str]) {
         if refused != 0 { " (the table was full: some devices are not listed)" } else { "" });
 }
 
-/// The topology is installed: run the decision again under its rows. A
-/// signed topology that admits fewer devices than the built-in one asked for
-/// takes effect on the drivers that can let go; a disk with a mounted volume
-/// stays bound and says so.
 /// The kernel refused the module list of the Linux class `class` whole
 /// (`azos_syscall::module_ops::class_list`): its devices are taken back from
 /// the class and each refusal is said and recorded (`DeviceAdmission` why 5).
 #[cfg(feature = "lx-server")]
 pub(crate) fn refuse_linux_class(class: &str) {
-    with_rules(|rules| hwbus::Locked.refuse_linux_class(class, rules, &mut Console));
+    with_rules(|rules| hwbus::Locked.refuse_foreign_class(class, rules, &mut Console));
 }
 
+/// The topology is installed: run the decision again under its rows. A
+/// signed topology that admits fewer devices than the built-in one asked for
+/// takes effect on the drivers that can let go; a disk with a mounted volume
+/// stays bound and says so.
 pub(crate) fn reconcile() {
     let mut env = KernelEnv::plain();
     let mut kd = Records { records: &RECORDS, env: &mut env };

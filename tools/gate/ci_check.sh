@@ -13499,6 +13499,24 @@ lease_off_row() { # <label>
     fi
 }
 host_job lease_off_row "effect lease: build with it off"
+# Kconfig FOREIGN_DRIVERS_LX off: topology-tests builds without `foreign-drivers-lx`
+# (no `lx_class` field, key or allowlist), and a row naming a Linux class is refused.
+lx_off_row() { # <label>
+    local label="$1" out
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/lx-off-topology" \
+        host_cargo out "${REPO_ROOT}/tests/host/topology-tests" test --release --no-default-features --features dev-key \
+        lx_class_refused_when_off
+    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
+    else
+        bad; echo "      the topology without the lx environment does not refuse lx_class"
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+host_job lx_off_row "topology: lx off refuses lx_class"
+host_job host_canary_row "topology: lx off key ignored canary" topology-tests dev-key,lx-off-ignored-canary \
+    lx_class_refused_when_off --no-default-features
 host_job host_canary_row "effect gate: stop fence canary" actuation-tests effect-wmb-canary a_safe_op_runs_after_the_gate_fenced_its_record
 host_job host_canary_row "esc: halt rule canary" behavior-tests esc-halt-canary a_halted_throttle_is_zero_and_the_envelope_caps_the_rest
 host_job host_canary_row "esc: arm follows flight canary" behavior-tests esc-arm-unconditional-canary arm_under_latch_is_refused

@@ -306,6 +306,7 @@ exclude = [
     # can link it into the kernel or a dual-licensed image.
     "crates/drivers/lx/emul",
     "crates/drivers/lx/loader",
+    "crates/drivers/lx/ids",
     "tests/host/dma-tests",
     "tests/host/iommu-tests",
     "tests/host/tpm-tests",

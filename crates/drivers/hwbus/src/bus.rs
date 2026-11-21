@@ -27,9 +27,13 @@
 
 use crate::device::{BusKind, Device, Name};
 use crate::pattern::Pattern;
-use crate::policy::{decide, natural, Choice, Policy, Refusal, Row, Verdict};
+#[cfg(feature = "foreign")]
+use crate::policy::natural;
+use crate::policy::{decide, Choice, Policy, Refusal, Row, Verdict};
 use crate::record::Held;
-use crate::tables::{LinuxEntry, NativeEntry};
+#[cfg(feature = "foreign")]
+use crate::tables::ForeignEntry;
+use crate::tables::NativeEntry;
 
 /// Slots of the bus (Kconfig `HWBUS_MAX_DEVICES`).
 pub const MAX_DEVICES: usize = azos_limits::HWBUS_MAX_DEVICES;
@@ -59,7 +63,7 @@ pub enum State {
     /// released); no other bind starts on the device and ring 3 gets no
     /// window of it.
     Probing,
-    /// A driver (native) or class server (Linux) owns it.
+    /// A driver (native) or class server (foreign) owns it.
     Bound,
     /// The native driver's probe refused it.
     ProbeFailed,
@@ -77,8 +81,28 @@ pub enum Binding {
     None,
     Native(Name),
     /// `module` is the leaf the matched id came from: the set a class
-    /// server may load is the leaves of its bound devices ([`Bus::linux_modules_wanted`]).
-    Linux { class: Name, module: Name },
+    /// server may load is the leaves of its bound devices ([`Bus::foreign_modules_wanted`]).
+    #[cfg(feature = "foreign")]
+    Foreign { class: Name, module: Name },
+}
+
+impl Binding {
+    /// A foreign class server's: the server is ring 3, so the registers are not the kernel's.
+    pub const fn foreign(&self) -> bool {
+        match self {
+            #[cfg(feature = "foreign")]
+            Binding::Foreign { .. } => true,
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "foreign")]
+    fn foreign_class(&self) -> Option<&Name> {
+        match self {
+            Binding::Foreign { class, .. } => Some(class),
+            _ => None,
+        }
+    }
 }
 
 /// One slot.
@@ -114,7 +138,7 @@ impl Slot {
     /// `size`: [`Bus::user_window`].)
     pub fn user_settled(&self) -> bool {
         match self.state {
-            State::Bound => matches!(self.binding, Binding::Linux { .. }),
+            State::Bound => self.binding.foreign(),
             State::Unbound | State::NotAdmitted | State::Unmatched => true,
             State::Free | State::Detected | State::Probing | State::ProbeFailed => false,
         }
@@ -206,14 +230,35 @@ pub trait Sink {
 #[derive(Clone, Copy)]
 pub struct Rules<'a> {
     pub native: &'a [NativeEntry],
-    pub linux: &'a [LinuxEntry],
     pub rows: &'a [Row<'a>],
     pub policy: Policy,
-    /// Kconfig `LX_SERVER_PER_DEVICE`: a Linux class has one server, and that
-    /// server serves one device, so a second device of the class is refused
-    /// ([`Refusal::ClassServed`]) rather than bound to a server that will
-    /// never drive it.
-    pub linux_per_device: bool,
+    #[cfg(feature = "foreign")]
+    pub foreign: &'a [ForeignEntry],
+    /// A foreign class has one server, and that server serves one device, so
+    /// a second device of the class is refused ([`Refusal::ClassServed`])
+    /// rather than bound to a server that will never drive it.
+    #[cfg(feature = "foreign")]
+    pub foreign_per_device: bool,
+}
+
+impl<'a> Rules<'a> {
+    pub const fn new(native: &'a [NativeEntry], rows: &'a [Row<'a>], policy: Policy) -> Self {
+        Rules {
+            native,
+            rows,
+            policy,
+            #[cfg(feature = "foreign")]
+            foreign: &[],
+            #[cfg(feature = "foreign")]
+            foreign_per_device: false,
+        }
+    }
+
+    /// The foreign environment's table, which that environment generates.
+    #[cfg(feature = "foreign")]
+    pub const fn with_foreign(self, foreign: &'a [ForeignEntry], per_device: bool) -> Self {
+        Rules { foreign, foreign_per_device: per_device, ..self }
+    }
 }
 
 /// Why [`Bus::unbind`] did not release a device.
@@ -439,24 +484,26 @@ impl Bus {
         (s.state != State::Free).then_some(s)
     }
 
-    /// Is a Linux class server wanted: some device a Linux entry of `class`
-    /// matched was admitted. The launcher of that class's server asks this;
-    /// a class none of whose ids matched starts nothing.
-    pub fn linux_class_wanted(&self, class: &str) -> bool {
-        self.iter().any(|(_, s)| {
-            s.state == State::Bound && matches!(s.binding, Binding::Linux { class: c, .. } if c.as_str() == class)
-        })
+    /// The first admitted device a foreign entry of `class` matched: its
+    /// class server is wanted. The launcher of that class's server asks
+    /// this; a class none of whose ids matched starts nothing.
+    #[cfg(feature = "foreign")]
+    pub fn foreign_class_bound(&self, class: &str) -> Option<Handle> {
+        self.iter()
+            .find(|(_, s)| s.state == State::Bound && s.binding.foreign_class().is_some_and(|c| c.as_str() == class))
+            .map(|(h, _)| h)
     }
 
     /// The leaf modules of `class` that an admitted device justifies, each
     /// once, in bind order, written to `out`; how many were written. A device
     /// that matched but was not admitted adds none, and a full `out` drops the
     /// rest (a module left out is a module refused, never one admitted).
-    pub fn linux_modules_wanted(&self, class: &str, out: &mut [Name]) -> usize {
+    #[cfg(feature = "foreign")]
+    pub fn foreign_modules_wanted(&self, class: &str, out: &mut [Name]) -> usize {
         let mut n = 0;
         for (_, s) in self.iter() {
-            let Binding::Linux { class: c, module } = s.binding else { continue };
-            // Gate canary: the set is every bound Linux module of the bus, not
+            let Binding::Foreign { class: c, module } = s.binding else { continue };
+            // Gate canary: the set is every bound foreign module of the bus, not
             // the class's own.
             let class_ok = cfg!(feature = "module-set-canary") || c.as_str() == class;
             if s.state != State::Bound || !class_ok || out[..n].contains(&module) {
@@ -472,13 +519,15 @@ impl Bus {
     }
 
     /// The decision for the device in slot `h` under `rules`: [`decide`], then
-    /// the one-device-per-Linux-class rule (`Rules::linux_per_device`), which
-    /// needs the rest of the bus. The device that holds its class keeps it.
+    /// the one-device-per-foreign-class rule (`Rules::foreign_per_device`),
+    /// which needs the rest of the bus. The device that holds its class keeps it.
     fn decide_slot<'t>(&self, h: Handle, dev: &Device, rules: &Rules<'t>) -> Verdict<'t> {
-        match decide(dev, rules.native, rules.linux, rules.rows, rules.policy) {
+        let _ = h;
+        match decide(dev, rules) {
             // Gate canary, never in a real build: every device of the class is bound.
-            Verdict::Bind(c @ Choice::Linux { class, .. })
-                if rules.linux_per_device && !cfg!(feature = "linux-class-served-canary") && self.linux_class_held_by_other(h, class) =>
+            #[cfg(feature = "foreign")]
+            Verdict::Bind(c @ Choice::Foreign { class, .. })
+                if rules.foreign_per_device && !cfg!(feature = "linux-class-served-canary") && self.foreign_class_held_by_other(h, class) =>
             {
                 Verdict::NotAdmitted { natural: Some(c), why: Refusal::ClassServed }
             }
@@ -486,9 +535,10 @@ impl Bus {
         }
     }
 
-    fn linux_class_held_by_other(&self, h: Handle, class: &str) -> bool {
+    #[cfg(feature = "foreign")]
+    fn foreign_class_held_by_other(&self, h: Handle, class: &str) -> bool {
         self.iter().any(|(o, s)| {
-            o != h && s.state == State::Bound && matches!(s.binding, Binding::Linux { class: c, .. } if c.as_str() == class)
+            o != h && s.state == State::Bound && s.binding.foreign_class().is_some_and(|c| c.as_str() == class)
         })
     }
 
@@ -572,11 +622,12 @@ impl Bus {
                 self.settle(h, State::Probing);
                 Plan::Probe { dev, name }
             }
-            Choice::Linux { class, module } => {
+            #[cfg(feature = "foreign")]
+            Choice::Foreign { class, module } => {
                 let seq = self.take_seq();
                 if let Some(s) = self.slot_mut(h) {
                     s.state = State::Bound;
-                    s.binding = Binding::Linux { class: Name::new(class), module: Name::new(module) };
+                    s.binding = Binding::Foreign { class: Name::new(class), module: Name::new(module) };
                     s.seq = seq;
                 }
                 Plan::Done(Outcome::Bound { dev, choice })
@@ -769,7 +820,8 @@ pub trait Access {
                 let verdict = b.decide_slot(h, &s.dev, rules);
                 let same = match (verdict, s.state, s.binding) {
                     (Verdict::Bind(Choice::Native(n)), State::Bound, Binding::Native(b)) => b.as_str() == n,
-                    (Verdict::Bind(Choice::Linux { class, module }), State::Bound, Binding::Linux { class: b, module: m }) => {
+                    #[cfg(feature = "foreign")]
+                    (Verdict::Bind(Choice::Foreign { class, module }), State::Bound, Binding::Foreign { class: b, module: m }) => {
                         b.as_str() == class && m.as_str() == module
                     }
                     (Verdict::NotAdmitted { .. }, State::NotAdmitted, _) => true,
@@ -803,26 +855,27 @@ pub trait Access {
         }
     }
 
-    /// Take back every device bound to the Linux class `class`, as "detected,
+    /// Take back every device bound to the foreign class `class`, as "detected,
     /// not admitted" for [`Refusal::ModuleList`]: the kernel refused the
     /// class's module list whole, so its server drives none of them, and the
     /// bus must not show them bound. Each is reported (the kernel records the
     /// refusal) and the next decision (`reconcile`) takes them up again.
     /// How many were taken back.
-    fn refuse_linux_class(&mut self, class: &str, rules: &Rules<'_>, sink: &mut dyn Sink) -> usize {
+    #[cfg(feature = "foreign")]
+    fn refuse_foreign_class(&mut self, class: &str, rules: &Rules<'_>, sink: &mut dyn Sink) -> usize {
         let mut n = 0;
         for i in 0..MAX_DEVICES {
             let h = Handle::new(i);
             let out = self.with(|b| {
                 let s = b.get(h)?;
                 // Gate canary, never in a real build: the devices stay shown bound.
-                let ours = matches!(s.binding, Binding::Linux { class: c, .. } if c.as_str() == class);
+                let ours = s.binding.foreign_class().is_some_and(|c| c.as_str() == class);
                 if cfg!(feature = "module-list-refusal-canary") || s.state != State::Bound || !ours {
                     return None;
                 }
                 let dev = s.dev;
                 b.settle(h, State::NotAdmitted);
-                Some(Outcome::NotAdmitted { dev, natural: natural(&dev, rules.native, rules.linux), why: Refusal::ModuleList })
+                Some(Outcome::NotAdmitted { dev, natural: natural(&dev, rules), why: Refusal::ModuleList })
             });
             if let Some(o) = out {
                 o.emit(h, sink);
@@ -865,7 +918,8 @@ pub trait Access {
             }
             // The class server is the launcher's: dropping the binding is
             // what tells it the device is gone.
-            Binding::Linux { .. } => {}
+            #[cfg(feature = "foreign")]
+            Binding::Foreign { .. } => {}
         }
         self.with(|b| b.settle(h, State::Unbound));
         sink.event(&Event::Unbound { h, dev: &dev, was: binding });
@@ -889,7 +943,7 @@ pub trait Access {
     /// Take every device bound to a native driver down for a system suspend,
     /// newest bind first (a device is down before what it was bound after).
     /// All or nothing: the first refusal brings the ones already down back
-    /// up, oldest first, and answers `Err(1)`. A device bound to a Linux
+    /// up, oldest first, and answers `Err(1)`. A device bound to a foreign
     /// class server is the ring-3 host's to take down (the power service,
     /// over `DevicePower`).
     fn quiesce(&mut self, drivers: &mut dyn Drivers, sink: &mut dyn Sink) -> Result<(), u32> {
