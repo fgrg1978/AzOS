@@ -633,7 +633,7 @@ tests/host/syscall-tests/src/mmap_guards.rs	28
 tests/host/syscall-tests/src/mmap_hint.rs	7
 tests/host/syscall-tests/src/mmio_map.rs	23
 tests/host/syscall-tests/src/module_window_tests.rs	9
-tests/host/syscall-tests/src/motor_guards.rs	49
+tests/host/syscall-tests/src/motor_guards.rs	48
 tests/host/syscall-tests/src/mprotect_reclaim.rs	3
 tests/host/syscall-tests/src/named_cap_tests.rs	3
 tests/host/syscall-tests/src/net_guards.rs	4

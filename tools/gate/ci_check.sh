@@ -16507,6 +16507,20 @@ host_job host_canary_row "topology: decisd seal mark grant canary" topology-test
 # too (canary record-objects-any-row-canary: a package row's klog.ring is admitted).
 host_job host_canary_row "topology: record objects rows canary" topology-tests record-objects-any-row-canary \
     the_record_objects_go_to_their_designated_rows_only
+# Only the decision server, the named readers and the auditor role may hold a
+# right on endpoint.decisions or its proxy, admission applies it with the option
+# off too (canary decision-readers-any-row-canary: a package row's call right is
+# admitted).
+host_job host_canary_row "topology: decision readers canary" topology-tests decision-readers-any-row-canary \
+    only_readers_call_the_decisions
+# A receipt resolves to its record for the task it was handed to alone
+# (canary-resolve-any-task: the server answers it for any task).
+host_job host_canary_row "decisions: resolve per task canary" decisions-tests canary-resolve-any-task \
+    why_own_resolves_per_task
+# A refusal's receipt is its Domain's own count, never the record's id, which
+# counts every Domain (receipt-global-id-canary: the record's id is handed out).
+host_job host_canary_row "sched: receipts per Domain canary" sched-wake-tests receipt-global-id-canary \
+    receipts_count_one_domain_only
 # The universal receipt's full form is version 2: a decoder that accepts any
 # version byte takes a layout it cannot read (provenance-version-skip-canary).
 host_job host_canary_row "decisions: provenance version canary" decisions-tests provenance-version-skip-canary \
@@ -17929,6 +17943,39 @@ if [ -z "$sg_bad" ]; then
     ok
 else
     bad; echo "      $sg_bad"; { echo "$sg_d"; echo "$sg_p"; } | grep -m5 -E "^error|panicked at|FAILED|^test result" | sed 's/^/      /'
+fi
+fi; ci_row_end
+
+# Receipts handed to ring 3 (Kconfig DECISION_OWN_IDS), on and off: on, a
+# refusal's receipt is its Domain's own count and the kernel keeps it with its
+# record (sched-wake-tests `domain_receipts::`, decisions-tests `owned::`); off,
+# no receipt is handed out and the server still decodes what it is given.
+if ci_row_begin "decisions(own-ids)"; then
+printf "  %-26s" "decisions(own-ids)..."
+oi_bad=""; mkdir -p "$CI_LOG_DIR"
+for oi_mode in on off; do
+    oi_cfg="$CI_LOG_DIR/own-ids-$oi_mode.config"
+    cp "${KCONFIG_CONFIG:-$REPO_ROOT/.config}" "$oi_cfg" 2>/dev/null
+    printf 'CONFIG_DECISION_REFUSALS_DURABLE=y\n' >>"$oi_cfg"
+    case "$oi_mode" in
+        on) printf 'CONFIG_DECISION_OWN_IDS=y\n' >>"$oi_cfg" ;;
+        off) printf '# CONFIG_DECISION_OWN_IDS is not set\n' >>"$oi_cfg" ;;
+    esac
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$oi_cfg" python3 -m olddefconfig >/dev/null 2>&1)
+    oi_want=0; [ "$oi_mode" = on ] && oi_want=1
+    if [ "$(grep -c '^CONFIG_DECISION_OWN_IDS=y$' "$oi_cfg")" != "$oi_want" ]; then
+        oi_bad="$oi_bad $oi_mode:DECISION_OWN_IDS is not as the mode says"; continue
+    fi
+    oi_t="$AZOS_OUT/target/host-canary/own-ids-$oi_mode"
+    oi_s=$(cd "${REPO_ROOT}/tests/host/sched-wake-tests" && KCONFIG_CONFIG="$oi_cfg" CARGO_TARGET_DIR="$oi_t-sched" "$CARGO" test --release -- domain_receipts:: 2>&1)
+    echo "$oi_s" | qgrep -qE "^test result: ok\. 1 passed" || oi_bad="$oi_bad $oi_mode:sched"
+    oi_d=$(cd "${REPO_ROOT}/tests/host/decisions-tests" && KCONFIG_CONFIG="$oi_cfg" CARGO_TARGET_DIR="$oi_t-dec" "$CARGO" test --release -- owned:: 2>&1)
+    echo "$oi_d" | qgrep -qE "^test result: ok\. 4 passed" || oi_bad="$oi_bad $oi_mode:decisions"
+done
+if [ -z "$oi_bad" ]; then
+    ok
+else
+    bad; echo "      $oi_bad"; { echo "$oi_s"; echo "$oi_d"; } | grep -m5 -E "^error|panicked at|FAILED|^test result" | sed 's/^/      /'
 fi
 fi; ci_row_end
 

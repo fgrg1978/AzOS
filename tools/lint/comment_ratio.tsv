@@ -9,7 +9,7 @@ arch/api	6191	2125	391	191	437
 arch/facade	97	23	18	17	598
 arch/riscv	9632	1410	390	460	235
 arch/x86_64	20165	3226	1382	1000	278
-crates/core/abi	9054	3451	746	302	497
+crates/core/abi	9063	3459	746	302	497
 crates/core/actuation	10733	2746	539	927	392
 crates/core/azmod	1159	195	65	30	250
 crates/core/azos-config	689	81	22	39	206
@@ -20,10 +20,10 @@ crates/core/chaos	327	56	16	4	232
 crates/core/common	1514	325	162	54	357
 crates/core/config	1022	235	108	78	412
 crates/core/crypto	5039	827	463	233	302
-crates/core/decision	4879	791	218	429	295
-crates/core/devhost	5906	936	464	209	272
+crates/core/decision	4991	801	227	431	292
+crates/core/devhost	5912	937	464	209	272
 crates/core/devhost-api	354	67	45	13	353
-crates/core/devif	7274	1907	1058	94	421
+crates/core/devif	7275	1908	1058	94	421
 crates/core/energy	3687	569	40	45	177
 crates/core/ext-api	149	67	13	2	550
 crates/core/hv	3337	420	104	70	178
@@ -37,7 +37,7 @@ crates/core/inspect	959	115	46	19	188
 crates/core/ipc	23697	5340	592	1402	309
 crates/core/irq	2011	386	144	56	291
 crates/core/ktest	305	49	51	11	364
-crates/core/libsys	6956	1452	242	409	302
+crates/core/libsys	6969	1456	242	409	302
 crates/core/libsys-macros	272	3	32	7	154
 crates/core/limits	732	8	40	58	145
 crates/core/limits/core	99	6	10	12	283
@@ -51,7 +51,7 @@ crates/core/limits/storage	8	0	0	2	250
 crates/core/limits/sys	8	0	0	2	250
 crates/core/linux-abi	2499	471	154	59	274
 crates/core/lx-loader	1966	298	102	66	237
-crates/core/mm	29364	4768	704	1454	236
+crates/core/mm	29383	4774	704	1454	236
 crates/core/ota	6547	1510	325	393	340
 crates/core/percpu	624	81	6	13	160
 crates/core/personality	395	82	27	4	286
@@ -60,14 +60,14 @@ crates/core/records	424	55	15	20	212
 crates/core/recovery	2369	183	96	112	165
 crates/core/rings	3233	558	316	171	323
 crates/core/safety-list	237	39	7	4	211
-crates/core/sched	40757	9506	1678	3892	370
+crates/core/sched	40798	9519	1678	3892	370
 crates/core/sched-core	1162	233	17	20	232
 crates/core/seclog	2964	387	155	55	201
 crates/core/stdrt	2729	350	201	120	246
 crates/core/sync	10173	2259	813	517	353
-crates/core/syscall	27020	4692	1453	2138	307
+crates/core/syscall	27021	4693	1453	2138	307
 crates/core/time	1023	218	38	28	278
-crates/core/topology	18859	3892	501	1441	309
+crates/core/topology	18925	3895	502	1443	309
 crates/core/trace	2446	327	89	64	196
 crates/core/wcet	526	51	2	12	124
 crates/core/wcet-macro	239	9	41	42	385
@@ -136,7 +136,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	16172	3134	216	1505	300
 crates/net/tftp	687	139	11	53	295
-kernel	78820	8266	4197	8524	266
+kernel	78893	8274	4199	8528	266
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8560	1452	90	812	275
 userspace/bench/vssrv	45	3	16	2	467
@@ -150,7 +150,7 @@ userspace/lib/audit	228	46	40	4	395
 userspace/lib/compose	1044	100	95	21	207
 userspace/lib/compositor	313	71	39	7	374
 userspace/lib/coreutils	3228	108	41	39	58
-userspace/lib/decisions	327	53	44	7	318
+userspace/lib/decisions	352	56	48	7	315
 userspace/lib/ext4	1242	138	40	33	170
 userspace/lib/inspect	246	31	12	6	199
 userspace/lib/linux_rt	2563	363	87	90	211
@@ -176,7 +176,7 @@ userspace/services/companion_client	3019	425	121	197	246
 userspace/services/compmgr	1417	181	144	64	275
 userspace/services/compositor	1461	153	108	71	227
 userspace/services/coreutil	298	5	14	16	117
-userspace/services/decisd	197	16	35	13	325
+userspace/services/decisd	249	20	37	13	281
 userspace/services/ext4d	824	70	45	26	171
 userspace/services/famtools	383	10	38	10	151
 userspace/services/infsrv	2353	323	258	109	293
@@ -200,7 +200,7 @@ userspace/services/termd	3112	312	240	100	210
 userspace/services/toolbox	3004	226	226	78	176
 userspace/services/tracectl	1273	61	79	36	138
 userspace/services/vmmd	5140	625	394	198	237
-userspace/services/why	801	72	87	23	227
+userspace/services/why	815	74	87	23	226
 userspace/services/zenohd	1128	101	89	26	191
 userspace/tests/abichild	982	129	46	51	230
 userspace/tests/abitest	4140	634	42	451	272
