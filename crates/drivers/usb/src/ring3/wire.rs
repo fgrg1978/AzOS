@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The slot formats of the region's rings.
-//!
-//! Every slot is a few words that the other side wrote, so nothing here reads
-//! a Rust enum out of shared memory: the words are integers and each `decode`
-//! checks every field against what it may be. A slot that does not decode is
-//! `None` and the caller counts a strike.
+//! Slot formats of the region's rings. Slots are integers the other side wrote;
+//! each `decode` checks the fields and returns `None` (a strike) when they are not.
 
 use crate::class::Claim;
 use crate::usbcore::pipe::{Completion, Dir, Status, Transfer};
@@ -40,8 +36,7 @@ impl Op {
     }
 }
 
-/// A request: `op` on `claim` with one argument (the `what` of `info`, the
-/// index of `endpoint`, the endpoint of `pipe_open`, the pipe of `pipe_close`).
+/// One op on `claim`: `info`'s `what`, `endpoint`'s index, `pipe_open`'s endpoint, or `pipe_close`'s pipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub seq: u32,
@@ -78,7 +73,7 @@ impl Reply {
     }
 }
 
-/// What the kernel tells the driver: a claim it offers, a claim that is gone.
+/// A claim the kernel offers, or one that is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Attach { claim: Claim, vid_pid: u32, triple: u32, speed_port: u32 },
@@ -102,15 +97,13 @@ impl Event {
     }
 }
 
-/// A transfer on the wire: the pipe it goes to and the [`Transfer`] with `buf`
-/// the offset of the buffer inside the window.
+/// A transfer on the wire: its pipe, and [`Transfer`] with `buf` a window offset.
 pub fn encode_sub(pipe: u8, t: &Transfer) -> [u64; SUB_W] {
     let dir = matches!(t.dir, Dir::In) as u64;
     [pipe as u64 | dir << 8 | (t.len as u64) << 32, t.tag as u64, u64::from_le_bytes(t.setup), t.buf]
 }
 
-/// The inverse of [`encode_sub`]; `None` for a pipe outside the table or a
-/// direction that is neither.
+/// Inverse of [`encode_sub`]. `None` for a pipe outside the table or a direction that is neither.
 pub fn decode_sub(w: [u64; SUB_W]) -> Option<(u8, Transfer)> {
     let pipe = w[0] as u8;
     let dir = match (w[0] >> 8) as u8 {

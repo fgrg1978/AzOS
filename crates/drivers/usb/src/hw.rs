@@ -1,40 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What the driver needs from the machine, as three traits.
-//!
-//! The crate never touches hardware itself. [`Regs`] reaches the controller's
-//! register window (every `azos_drvkit::Mmio` is one: the kernel's
-//! `azos_drvkit::Window`), [`Memory`] hands out the DMA memory the controller reads
-//! and writes (already mapped through the device's DMA domain, under its
-//! addressing limit), and [`Clock`] measures and waits. The kernel
-//! implements them over the mapped BAR, the page allocator with
-//! `azos_dma::alloc_below` and the `DmaDomain`, and the arch timer
-//! (kernel/src/boot/usb.rs); the host tests implement them over a register
-//! array, a leaked host allocation and a virtual clock, and put a fake
-//! controller behind the registers (tests/host/usb-tests).
+//! What the driver needs from the machine: [`Regs`] (the controller window),
+//! [`Memory`] (DMA already mapped under the device's mask) and [`Clock`].
+//! The kernel implements them in `kernel/src/boot/usb.rs`.
 
 use azos_drvkit::Mmio;
 use core::ptr;
 
-/// The controller's register window: any kit window. Offsets are bytes from
-/// the start of the capability registers; the driver adds the operational,
-/// runtime and doorbell bases itself. A 64-bit register is written as two
-/// 32-bit accesses, low first ([`Mmio::write64_lo_hi`]): the xHCI
-/// specification allows it for every 64-bit register, and a window that
-/// cannot do a 64-bit access (several SoC buses) then needs no special case.
+/// Register window. Offsets are bytes from the capability registers. A 64-bit
+/// register is two 32-bit writes, low first ([`Mmio::write64_lo_hi`]): xHCI
+/// allows it, so a bus that cannot store 64 bits needs no special case.
 pub trait Regs: Mmio {}
 
 impl<M: Mmio + ?Sized> Regs for M {}
 
-/// Time. The driver waits in small steps, so a virtual clock that advances in
-/// [`Clock::delay_us`] is a complete implementation for a test.
+/// Time. The driver waits in small steps, so a clock that advances only in [`Clock::delay_us`] is enough for a test.
 pub trait Clock {
     fn now_us(&self) -> u64;
     fn delay_us(&self, us: u32);
 }
 
-/// A block of DMA memory: where the CPU reads it, where the device does, how
-/// long it is. Copyable; whoever allocated it frees it.
+/// DMA memory: CPU address, bus address, length. Copyable; whoever allocated it frees it.
 #[derive(Clone, Copy, Debug)]
 pub struct DmaBuf {
     cpu: *mut u8,
@@ -124,59 +110,41 @@ impl DmaBuf {
 
 /// DMA memory for the controller.
 pub trait Memory {
-    /// A zeroed, physically contiguous block of `len` bytes (a multiple of
-    /// 4 KiB), aligned to `align`, every byte of it reachable at a bus
-    /// address no higher than `mask`, and mapped for the device. Zero as the
-    /// device sees it too: a controller that does not snoop the CPU's caches
-    /// gets the block written back and dropped first. `None`: none to be had.
+    /// Zeroed, contiguous `len` bytes (a multiple of 4 KiB), aligned to `align`,
+    /// mapped, and entirely under `mask`. Cleaned so a non-snooping device sees
+    /// the zeroes. `None` when none is free.
     fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf>;
     /// Give a block back (unmapped first).
     fn free_region(&self, b: DmaBuf);
-    /// The controller this memory serves went dead without proof that it
-    /// stopped: from now on `free_region` leaks and counts instead of freeing,
-    /// whoever calls it. For good: a dead controller stays dead until reboot.
+    /// The controller died without proof it stopped: `free_region` leaks until reboot.
     fn quarantine(&self);
-    /// Every region the controller will ever be given is mapped: start
-    /// enforcing the DMA domain (a translating one now refuses the device any
-    /// page that is not mapped). Called once, before the controller runs.
-    /// `false`: the domain would not start.
+    /// Start enforcing the DMA domain, once, before the controller runs. `false`: it would not start.
     fn enable(&self) -> bool;
-    /// The CPU wrote `[cpu, cpu + len)` and the device is about to read it:
-    /// clean the cache lines. A coherent device makes this a no-op.
+    /// Clean `[cpu, cpu + len)` before the device reads it. A no-op when the device is coherent.
     fn to_device(&self, cpu: *const u8, len: usize);
-    /// The device wrote `[cpu, cpu + len)` and the CPU is about to read it:
-    /// drop the stale cache lines. A coherent device makes this a no-op.
+    /// Drop stale lines on `[cpu, cpu + len)` after the device wrote it. A no-op when coherent.
     fn from_device(&self, cpu: *const u8, len: usize);
-    /// Where the CPU reaches the `len` bytes at bus address `bus` of a buffer
-    /// the device was handed (a class driver's), if the platform can say:
-    /// what a controller that bounces part of a transfer copies through
-    /// (`crate::dwc2`). `None`: it cannot, and such a transfer is refused.
+    /// CPU address of `len` bytes at bus `bus`, for a bounce copy (`crate::dwc2`). `None`: refuse the transfer.
     fn cpu_of(&self, _bus: u64, _len: usize) -> Option<*mut u8> {
         None
     }
 }
 
-/// Bytes of one arena page: the xHCI minimum page size, and what every
-/// context, ring and table below fits in.
+/// One arena page: the xHCI minimum, and what every context, ring and table below fits in.
 pub const PAGE: usize = 4096;
 
-/// Pages the arena holds: the controller's fixed tables (the device context
-/// base array, the command ring, the event ring and its segment table, the
-/// shared input context), then per device its device context and endpoint-0
-/// ring, and per pipe one transfer ring.
+/// Arena pages: fixed controller tables, then a device context and endpoint-0 ring per device, and one transfer ring per pipe.
 pub const ARENA_PAGES: usize = 8 + 2 * crate::MAX_DEVICES + crate::MAX_PIPES;
 const ARENA_WORDS: usize = ARENA_PAGES.div_ceil(64);
 
-/// Page-granular allocation inside the one region the controller owns. One
-/// region is one DMA mapping, whatever the hot-plug traffic.
+/// Page allocator inside the one DMA region the controller owns.
 pub struct Arena {
     base: DmaBuf,
     used: [u64; ARENA_WORDS],
 }
 
 impl Arena {
-    /// The arena over `region` (at least [`ARENA_PAGES`] pages are used; a
-    /// longer region wastes the rest).
+    /// Arena over `region`. At least [`ARENA_PAGES`] pages are used; the rest is wasted.
     pub fn new(region: DmaBuf) -> Option<Arena> {
         if region.len() < ARENA_PAGES * PAGE {
             return None;
@@ -184,11 +152,7 @@ impl Arena {
         Some(Arena { base: region, used: [0; ARENA_WORDS] })
     }
 
-    /// One zeroed page, zero for the controller too: on a machine whose
-    /// controller does not snoop the CPU's caches the zeroes are cleaned out,
-    /// or it would read what the page held before (a stale TRB with a valid
-    /// cycle bit) and a dirty line evicted later would overwrite what it
-    /// wrote. `None` when all are in use.
+    /// One zeroed page, cleaned so a non-snooping controller cannot see a stale TRB cycle bit. `None` when all are in use.
     pub fn page<M: Memory>(&mut self, m: &M) -> Option<DmaBuf> {
         for p in 0..ARENA_PAGES {
             let (w, b) = (p / 64, p % 64);
@@ -206,8 +170,7 @@ impl Arena {
         None
     }
 
-    /// Give a page back. A page that is not in use is ignored (a double free
-    /// must not free someone else's).
+    /// Give a page back. A page that is not in use is ignored, so a double free cannot free someone else's.
     pub fn release(&mut self, page: DmaBuf) {
         let off = page.bus().wrapping_sub(self.base.bus()) as usize;
         if off % PAGE != 0 || off / PAGE >= ARENA_PAGES {
