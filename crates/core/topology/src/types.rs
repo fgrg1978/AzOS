@@ -597,11 +597,12 @@ pub fn lx_server_reads(target: &str) -> bool {
 
 /// May a Linux driver server's row hold `c`? An allowlist: a directory tree
 /// (a node whose target starts with `/`, which is how the parser tells a file
-/// grant from a launch grant), and a read-only grant of an interface
-/// [`lx_server_reads`] names. Everything else is an effect or an authority the
-/// server, which hosts third-party module code, must not hold: any other
-/// interface or task endpoint, a launch grant, a device register or line, a
-/// queue, port or memory object.
+/// grant from a launch grant), a read-only grant of an interface
+/// [`lx_server_reads`] names, and the shared region of one USB class
+/// (`memobj`, `usb.<class>`), the data path of a USB class driver. Everything
+/// else is an effect or an authority the server, which hosts third-party
+/// module code, must not hold: any other interface or task endpoint, a launch
+/// grant, a device register or line, a queue, a port or any other memory object.
 fn lx_server_may_hold(c: &CapSpec<'_>) -> bool {
     match c.kind {
         CapKind::Node => c.target.as_bytes().starts_with(b"/"),
@@ -609,8 +610,21 @@ fn lx_server_may_hold(c: &CapSpec<'_>) -> bool {
             !c.perms.contains(CapPerms::WRITE)
                 && lx_server_reads(c.target.as_str())
         }
+        #[cfg(not(feature = "lx-usb-region-canary"))]
+        CapKind::MemObj => lx_server_usb_region(c.target.as_str()),
         _ => false,
     }
+}
+
+/// Is `target` the shared region of one USB class, `usb.<class>` (`usb.serial`,
+/// `usb.hid`), spelled as `azos_ipc::kregion::TARGET_USB_HID` spells the
+/// first? The class is a driver-class word, as `lx_class` takes.
+fn lx_server_usb_region(target: &str) -> bool {
+    target.strip_prefix("usb.").is_some_and(|class| {
+        !class.is_empty()
+            && class.len() <= DEVICE_DRIVER_MAX
+            && class.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
 }
 
 /// What the supervisor does when a supervised task of a row ends (systemd's
@@ -4523,8 +4537,8 @@ impl<'a> Topology<'a> {
     /// `class` ([`TaskSpec::lx_class`]). `Err(BadDevice)` for an empty or
     /// over-long class name, or one outside `[a-z0-9-]`;
     /// `Err(LinuxServerRowHoldsEffect)` when the row holds anything but
-    /// directory trees and read-only entropy, sensor and clock endpoints
-    /// ([`lx_server_may_hold`]): the server hosts third-party module code and
+    /// directory trees, read-only entropy, sensor and clock endpoints and
+    /// `usb.<class>` regions ([`lx_server_may_hold`]): the server hosts third-party module code and
     /// holds no effect. The row is complete when this runs (the parser calls it
     /// at the row's close, the builder after `push_task`), whatever order the
     /// row's keys were written in. `Ok(false)` when no task has been pushed.
@@ -4921,7 +4935,18 @@ impl<'a> Topology<'a> {
         ncpus: usize,
         order: crate::deadline::LevelOrder,
     ) -> Result<crate::deadline::Report, AdmissionError> {
-        use crate::deadline::{admit, DeadlineRefusal, Item, SchedProfile, MAX_PROFILED, PPM};
+        self.deadline_admission_booked(ncpus, order, None)
+    }
+
+    /// [`deadline_admission`](Self::deadline_admission) with the kernel's own
+    /// reservation `booking` placed first.
+    pub fn deadline_admission_booked(
+        &self,
+        ncpus: usize,
+        order: crate::deadline::LevelOrder,
+        booking: Option<crate::deadline::Booking>,
+    ) -> Result<crate::deadline::Report, AdmissionError> {
+        use crate::deadline::{admit_booked, DeadlineRefusal, Item, SchedProfile, MAX_PROFILED, PPM};
         let iso = self.sched_config.isolcpus;
         let all = if ncpus >= 64 { u64::MAX } else { (1u64 << ncpus) - 1 };
         // `isolcpus` must leave the machine a CPU for everything else.
@@ -4957,7 +4982,7 @@ impl<'a> Topology<'a> {
             items[n] = Item { task: ti as u16, class: ci as u8, level: self.row_level(ti), profile };
             n += 1;
         }
-        admit(&items[..n], ncpus, &budget, order).map_err(AdmissionError::Deadline)
+        admit_booked(&items[..n], ncpus, &budget, order, booking).map_err(AdmissionError::Deadline)
     }
 }
 

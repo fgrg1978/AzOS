@@ -1758,6 +1758,7 @@ def test_defconfig_features_match_the_golden_file() -> None:
 def _run_all_tests() -> int:
     """Run all test_* functions and report results."""
     tests = [
+        test_a_module_has_every_kernel_defence,
         test_kernel_features_parseable,
         test_no_phantom_features,
         test_all_emitted_features_are_valid,
@@ -1822,6 +1823,25 @@ def _run_all_tests() -> int:
 
     print(f"\n{passed + failed} tests: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1
+
+
+def test_a_module_has_every_kernel_defence() -> None:
+    """A `.az` is built with every defence a kernel of its ISA may be built
+    with (tools/build/az_module.py), or a ring-0 host of that kernel refuses
+    it (kernel/src/az_ring0.rs HARDENING): the kernel's flags with every
+    choice at probe, read by the module tool's own reading of flags."""
+    sys.path.insert(0, str(REPO_ROOT / "tools/build"))
+    import az_module
+    import kconfig_to_cargo as k2c
+    for isa, arch in (("riscv64", "RISCV64"), ("aarch64", "AARCH64"), ("x86_64", "X86_64")):
+        cfg = {f"CONFIG_ARCH_{arch}": "y", "CONFIG_X86_MIT_SPECTRE_V2_PROBE": "y"}
+        kernel = az_module.hardening_of(k2c.cfi_rustflags(cfg) + k2c.x86_mitigation_rustflags(cfg))
+        flags, bits = az_module.BUILD[isa]
+        assert bits == az_module.hardening_of(flags), isa
+        assert kernel & ~bits == 0, f"{isa}: the kernel may have {kernel:#x}, a module is built with {bits:#x}"
+        want = {"riscv64": 0, "aarch64": az_module.LANDING_PADS | az_module.RETURN_SIGNED,
+                "x86_64": az_module.LANDING_PADS | az_module.INDIRECT_THUNK}[isa]
+        assert kernel == want, f"{isa}: kernel defences {kernel:#x}, az_ring0.rs HARDENING reads {want:#x}"
 
 
 if __name__ == "__main__":

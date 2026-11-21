@@ -1,46 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Physical Memory Manager (PMM): a buddy allocator over per-frame
-//! descriptors, with per-hart caches of single frames.
+//! Buddy allocator over per-frame descriptors, with per-hart caches of single frames.
 //!
-//! * `frame.rs`: [`Pfn`], the 32-byte [`FrameDesc`] and the table that maps a
-//!   frame number to it. One descriptor per frame of ALL the RAM `init` is
-//!   given, however large; the array is placed in RAM just above the kernel
-//!   image and reserves itself.
-//! * `buddy.rs`: free blocks of `2^k` frames, `k = 0..=PMM_MAX_ORDER`,
-//!   split on allocation and merged on free; and the per-hart cache logic.
-//! * This file: the statics (the one lock, the descriptor table, the
-//!   caches), the interrupt masking that makes a cache safe, and the kernel's
-//!   page API on top.
+//! [`alloc`] and [`free`] move `2^order` frames, contents unspecified. `colour_mask` and `node` are ignored. The page API is physical addresses over that.
 //!
-//! # The two layers of the API
-//!
-//! [`alloc`]`(order, colour_mask, node)` and [`free`]`(pfn, order)` are the
-//! allocator: blocks of `2^order` frames, by frame number, contents
-//! unspecified. `colour_mask` and `node` are accepted and ignored for now
-//! (both derive from the frame number, `Pfn::colour`, and the topology's node
-//! ranges; there is no field to consult). Everything else
-//! ([`alloc_page`], [`alloc_contiguous`], [`free_page`], ...) is a caller's
-//! convenience over them: physical addresses, zeroing, page-at-a-time frees.
-//!
-//! # The fast path
-//!
-//! Once [`enable_cpu_caches`] has run (late boot, after the heap), a
-//! single-frame allocation or free touches only the calling hart's cache with
-//! interrupts masked for a handful of instructions: no lock, no shared cache
-//! line. A hart takes `PMM_PCP_BATCH` frames from the buddy lists when its
-//! cache is empty and gives that many back when it holds `PMM_PCP_HIGH`; that
-//! is the only time the lock is taken, and then with interrupts as the caller
-//! had them: the walk over the lists happens unmasked into a chain of frames,
-//! and the chain is spliced onto (or cut from) the cache masked, in a few
-//! instructions (the kernel heap's magazines do the same around their depot
-//! and slab calls). [`free_pages`] counts cached frames as free. A frame in
-//! another hart's cache cannot be had by this one, so an exhausted allocator
-//! can refuse with up to `NR_CPUS * PMM_PCP_HIGH` frames "free".
-//!
-//! Before [`enable_cpu_caches`] there is one hart and no cache: boot-time
-//! callers see the exact lists, which is what `reserve_range`,
-//! `range_is_free` and `next_free_addr` rely on.
+//! After [`enable_cpu_caches`], a single-frame alloc or free touches only this hart's cache and takes the lock only to refill or to flush. [`free_pages`] counts cached frames as free, so an exhausted allocator can still refuse with frames sitting in other harts' caches.
 
 use azos_arch::ArchPlatform as _;
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicUsize, Ordering};
@@ -157,32 +121,10 @@ pub fn set_frame_modifier(phys: usize, bit: u32, on: bool) -> bool {
     }
 }
 
-/// Initialize the PMM.
-///
-/// `mem_start`: physical start of RAM (e.g., 0x8000_0000).
-/// `mem_size`: total RAM size in bytes: ALL of it, whatever the board's
-/// Kconfig says; the descriptor array is sized to it.
-/// `kernel_end`: physical address after the last byte of the kernel image.
-///
-/// The descriptor array is placed at `kernel_end` (rounded up to a frame) and
-/// reaches through RAM as far as `mem_size / PAGE_SIZE` descriptors need. Every
-/// frame from `mem_start` to the end of the array is `F_RESERVED`; the rest is
-/// handed to the buddy lists as maximal aligned blocks. A second call starts
-/// over (host tests do this per test with a fresh arena).
-///
-/// Returns `false`, refusing to initialize the allocator, if `mem_start >
-/// kernel_end`, if the range holds no frame, or if the array does not fit in
-/// it. The first ordering is impossible on real hardware — the kernel image
-/// is loaded INTO the RAM range `mem_start` describes — and can only come
-/// from a corrupt or hostile `/memory` node (DTB audit): the
-/// subtraction `kernel_end - mem_start` used to underflow and, under this
-/// kernel's release profile (`overflow-checks = true`, `panic = "abort"`),
-/// reset the board with no diagnostic. Refusing beats clamping to a range
-/// this function cannot verify against the hardware. On refusal the state is
-/// the all-zero one the statics start in: `total_pages() == 0`, so every
-/// allocation answers `OutOfMemory`, and every caller already halts loudly on
-/// `free_pages() == 0` right after this call (the "[MM] FAILED" markers in
-/// `kernel/src/boot/early.rs`).
+/// Place the descriptor array at `kernel_end` and give the buddy lists
+/// everything past it. `false` if the range holds no frame or the array does
+/// not fit: refusing leaves the all-zero statics (`overflow-checks` would abort
+/// the subtraction). A second call starts over.
 pub fn init(mem_start: usize, mem_size: usize, kernel_end: usize) -> bool {
     // Forget the previous state first, so a refusal leaves the all-zero one.
     PCP_ON.store(false, Ordering::Relaxed);
@@ -249,17 +191,10 @@ pub enum RamRefusal {
     ImageOnWindow,
 }
 
-/// Cut the firmware's claimed RAM `[base, base + size)` down to what the
-/// boot may describe with frame descriptors, before [`init`] sizes the
-/// descriptor array from it.
-///
-/// `ceiling` (bytes, 0 = no ceiling) cuts the claim from its top. `windows`
-/// are device windows `(base, size)` from the firmware's own device nodes;
-/// with `check_windows`, RAM is not allowed to overlap them, so the part of
-/// the claim on the far side from the kernel image is dropped, and the image
-/// `[start, end)` must stay inside what remains: a claim without it, or a
-/// window over it, is refused. Without `check_windows` only the ceiling acts
-/// and the claim is otherwise returned as it came.
+/// Cut the firmware's RAM claim to what [`init`] may describe. `ceiling`
+/// (bytes, 0 = none) cuts from the top. With `check_windows`, device windows
+/// drop the side of the claim away from the kernel image, and a claim that
+/// does not hold the image, or a window over it, is refused.
 pub fn vet_range(base: usize, size: usize, ceiling: u64, image: (usize, usize),
                  check_windows: bool, windows: &[(u64, u64)]) -> Result<VettedRam, RamRefusal> {
     let page = PAGE_SIZE as u64;
@@ -406,21 +341,14 @@ fn cache_free(idx: usize) -> bool {
 #[inline(always)]
 fn cache_free(_idx: usize) -> bool { false }
 
-/// Kconfig `ALLOC_RANDOM`: rotate every free list once by a random number of
-/// blocks drawn from `seed`, so their starts are not the order boot seeded
-/// them in. Boot only: it walks up to `ROTATE_MAX` blocks per order under the
-/// lock, which an allocation never does. Later calls only fold the seed in.
+/// Rotate every free list once from `seed`, so the starts are not boot order.
+/// Boot only: later calls only fold the seed in.
 pub fn shuffle(seed: u64) {
     BUDDY.lock_irqsave().reseed(&table(), seed);
 }
 
-/// Allocate a block of `2^order` frames: the frame number of its first frame,
-/// or `None` when no block that size can be made. The block is naturally
-/// aligned (its first frame number is a multiple of `2^order`). Contents are
-/// unspecified: [`alloc_page`] and friends zero.
-///
-/// `colour_mask` (bit `c` set: colour `c` acceptable) and `node` are the
-/// placement hooks of the plan; both are ignored for now.
+/// Allocate `2^order` naturally-aligned frames, or `None`. Contents are
+/// unspecified: [`alloc_page`] zeroes. `colour_mask` and `node` are ignored.
 pub fn alloc(order: usize, _colour_mask: u32, _node: u32) -> Option<Pfn> {
     if order == 0 {
         if let Some(p) = cache_alloc() { return Some(p); }
@@ -459,14 +387,10 @@ fn claim(pfn: Pfn, order: usize) -> KResult<()> {
     Ok(())
 }
 
-/// Give back the block [`alloc`] returned: `free(pfn, order)` with the order
-/// it was allocated with. A frame may also be given back alone, in any
-/// number of calls, whatever order it was allocated with (the block is then
-/// released a frame at a time and merges back as its frames arrive).
-///
-/// `NotAligned` when `pfn` is not a multiple of `2^order`; `InvalidArg` for a
-/// frame that is not managed, pinned, or neither allocated nor reserved;
-/// `DoubleFree` for one already free.
+/// Give back the block [`alloc`] returned, or one frame at a time (it merges
+/// as the frames arrive). `NotAligned` when `pfn` is not a multiple of
+/// `2^order`; `InvalidArg` when not managed, pinned, or neither allocated nor
+/// reserved; `DoubleFree` when already free.
 pub fn free(pfn: Pfn, order: usize) -> KResult<()> {
     #[cfg(feature = "pt-pool")]
     if crate::ptpool::overlaps(pfn.0 * PAGE_SIZE, PAGE_SIZE << order) {
@@ -509,19 +433,10 @@ fn zone_free(t: &FrameTable, idx: usize) -> bool {
     true
 }
 
-/// Allocate a zeroed 4 KiB frame of the type zone `z`.
-///
-/// The zone's own free list first (a frame this zone owned before, tagged and
-/// never given to another type), else a fresh frame tagged on the way out.
-/// `free_page` needs no zone: the tag is on the frame, and a tagged frame goes
-/// back to its zone. `OutOfMemory` when the zone is at Kconfig
-/// `PMM_ZONE_MAX_PAGES` with no free frame (other zones and general
-/// allocation are unaffected), or the buddy lists are dry. With
-/// `PMM_TYPE_ZONES` off this is [`alloc_page`].
-///
-/// A zone's free frames are counted by [`free_pages`] (they are not leaked)
-/// and by [`zone_pages`], which says how many of the free ones only the zone
-/// can take.
+/// A zeroed 4 KiB frame of zone `z`: its free list first, else a fresh frame
+/// tagged on the way out. `free_page` needs no zone; the tag sends it back.
+/// `OutOfMemory` at `PMM_ZONE_MAX_PAGES` with nothing free (other zones are
+/// unaffected). With zones off, this is [`alloc_page`].
 pub fn alloc_page_zone(z: Zone) -> KResult<PhysAddr> {
     if !zones_on() { return alloc_page(); }
     let t = table();
@@ -572,60 +487,33 @@ fn flush_local_cache() {
     });
 }
 
-/// Allocate a single 4 KiB physical page.
-/// Returns the physical address of the page, or `OutOfMemory`.
+/// One 4 KiB frame, or `OutOfMemory`.
 pub fn alloc_page() -> KResult<PhysAddr> {
     let addr = alloc_page_raw()?;
     zero_new_page(addr);
     Ok(addr)
 }
 
-/// Allocate a single 4 KiB physical page WITHOUT zeroing it.
-///
-/// For a caller that is about to overwrite every byte anyway —
-/// `mm::cow::handle_cow_fault`'s break, which `copy_nonoverlapping`s the
-/// whole page immediately after allocating it. `alloc_page`'s
-/// zero is there for the callers that DON'T immediately overwrite the
-/// whole page (a demand-paged anonymous page, which must not hand a task
-/// a stale sibling's bytes); a COW break already has real data to put
-/// there, so `alloc_page`'s ~1500-instruction `write_bytes` was pure waste
-/// on that path — 8 KiB written to produce 4 KiB of live data. Marked
-/// `unsafe`: the caller must overwrite the page before anything reads it,
-/// same contract `MaybeUninit` documents for the same reason.
+/// A single 4 KiB page, not zeroed, for a caller that overwrites every byte.
 ///
 /// # Safety
-/// The caller must fully initialise the returned page (e.g. via
-/// `copy_nonoverlapping`) before any code — including a fault handler
-/// re-entering with the same physical address after a `free_page` — can
-/// read from it. Handing this page to userspace, or reading it back,
-/// before that write happens leaks whatever physical RAM previously held.
+/// The caller must initialise the page before any read, including a fault
+/// handler that sees the frame again after `free_page`. An early read leaks
+/// whatever RAM held.
 pub unsafe fn alloc_page_uninit() -> KResult<PhysAddr> {
     alloc_page_raw()
 }
 
-/// Allocate `n` physically contiguous, zeroed 4 KiB pages; returns the
-/// physical address of the first.
-///
-/// For a device that is told one base address and then reads or writes the
-/// whole block (the legacy virtio-mmio queue: one PFN for descriptor table,
-/// avail ring and used ring). Consecutive `alloc_page` calls do NOT give that.
-///
-/// A buddy block of the order that holds `n` pages is taken and the pages
-/// past `n` go straight back, so the run is aligned to a power of two and
-/// at most `2^PMM_MAX_ORDER` pages. The pages are zeroed after the lock is
-/// dropped (see `zero_new_page`). Each page is released with `free_page`,
-/// one call per page, and merges back as they arrive. `n == 0` is
-/// `InvalidArg`; no such block is `OutOfMemory`, with nothing claimed.
+/// `n` physically contiguous, zeroed 4 KiB pages. A buddy block is taken and
+/// the spare pages returned, so the run is power-of-two aligned. `n == 0` is
+/// `InvalidArg`. Zeroing happens after the lock (see `zero_new_page`).
 pub fn alloc_contiguous(n: usize) -> KResult<PhysAddr> {
     alloc_run(n, 0)
 }
 
-/// [`alloc_contiguous`] whose run starts at a physical address that is a
-/// multiple of `align` (a power of two, at least `PAGE_SIZE`). For the
-/// boot-time 2 MiB-leaf regions (Kconfig `LOCKED_HUGE_LEAVES`): a level-1
-/// leaf needs its physical base aligned to the leaf size, and a buddy block
-/// of that order is aligned to it by construction (frame numbers are
-/// absolute). `OutOfMemory` with nothing claimed when no such block exists.
+/// [`alloc_contiguous`] aligned to `align` (a power of two, at least a page).
+/// A level-1 leaf needs its physical base aligned to the leaf, and a buddy
+/// block of that order is. `OutOfMemory` claims nothing.
 pub fn alloc_contiguous_aligned(n: usize, align: usize) -> KResult<PhysAddr> {
     if n == 0 || !align.is_power_of_two() || align < PAGE_SIZE {
         return Err(KernelError::InvalidArg);
@@ -633,15 +521,12 @@ pub fn alloc_contiguous_aligned(n: usize, align: usize) -> KResult<PhysAddr> {
     alloc_run(n, order_for(align / PAGE_SIZE))
 }
 
-/// [`alloc_contiguous_aligned`] WITHOUT zeroing: for a superpage reservation
-/// (`crate::resv`), which hands the run's frames out one at a time and zeroes
-/// each with [`zero_frame`] when it does, so the first fault of a 2 MiB block
-/// does not pay for zeroing all of it. Each frame is `F_ALLOCATED` and is
-/// returned with `free_page`, one call per frame, as after the zeroing form.
+/// [`alloc_contiguous_aligned`] without zeroing. A superpage reservation
+/// zeroes each frame as it hands it out, so the first fault does not zero the
+/// whole run. Each frame is `F_ALLOCATED` and returns via `free_page`.
 ///
 /// # Safety
-/// No frame of the run may reach a reader (ring 3 above all) before it has
-/// been zeroed or fully overwritten: its bytes are whatever RAM held.
+/// No frame may reach a reader before it is zeroed or fully overwritten.
 pub unsafe fn alloc_contiguous_aligned_uninit(n: usize, align: usize) -> KResult<PhysAddr> {
     if n == 0 || !align.is_power_of_two() || align < PAGE_SIZE {
         return Err(KernelError::InvalidArg);
@@ -683,23 +568,12 @@ fn alloc_page_raw() -> KResult<PhysAddr> {
     alloc(0, ANY_COLOUR, ANY_NODE).map(|p| PhysAddr::new(p.phys())).ok_or(KernelError::OutOfMemory)
 }
 
-/// Zero a freshly allocated page, with no list or lock held (the frame is
-/// `F_ALLOCATED` already, so no second caller on this hart or another can be
-/// handed it while it is being zeroed). Zeroing used to run under the
-/// allocator's lock until it was moved out: a 4 KiB `write_bytes` is
-/// roughly 1500 RV64 instructions, and every other hart's fork/exec/fault
-/// allocation was serialized behind it.
-///
-/// Dispatches to `cbo.zero` when a boot-time probe
-/// confirmed it (see `azos_arch::cache`), and to plain `write_bytes`
-/// otherwise.
+/// Zero `addr` with no lock held: the frame is already `F_ALLOCATED`, and a
+/// 4 KiB store must not serialise every other hart's allocation. The CPU
+/// reaches it through `phys_to_virt` (identity on riscv64, the upper half on
+/// aarch64); the raw physical number is not a kernel VA once a user table is installed.
 fn zero_new_page(addr: PhysAddr) {
     unsafe {
-        // `addr` is PHYSICAL. The CPU reaches it through the kernel's own
-        // mapping, which is identity on riscv64 and the upper half on
-        // aarch64 — zeroing through the raw physical number worked only
-        // while a task's TTBR0 happened to still identity-map RAM, and
-        // stopped the moment a user page table was installed.
         azos_arch::ARCH.zero_memory(crate::addr::phys_to_virt(addr.as_usize()), PAGE_SIZE);
     }
 }
@@ -759,8 +633,7 @@ pub fn free_page(addr: PhysAddr) -> KResult<()> {
     free(Pfn::from_phys(phys), 0)
 }
 
-/// Get the total number of managed pages: every frame of the RAM `init` was
-/// given, reserved ones included.
+/// Every frame `init` was given, reserved ones included.
 pub fn total_pages() -> usize {
     FRAME_COUNT.load(Ordering::Relaxed)
 }
@@ -806,13 +679,9 @@ pub fn free_blocks(order: usize) -> usize {
     BUDDY.lock_irqsave().blocks(order)
 }
 
-/// Reserve a range of physical memory in the PMM (take what is free in it
-/// out of the lists and mark it `F_RESERVED`; frames in use stay as they are).
-///
-/// Used after `kheap::init()` to prevent PMM from handing out heap pages
-/// to later callers (e.g. VirtIO DMA buffers). Boot-time: it first returns
-/// this hart's cached frames to the lists, and frames in another hart's cache
-/// are not touched.
+/// Take free frames in `[start, start + size)` out of the lists and mark them
+/// `F_RESERVED`. Frames in use stay. Boot-time: this hart's cache is flushed
+/// first; another hart's cache is not touched.
 pub fn reserve_range(start: usize, size: usize) {
     flush_local_cache();
     let lo = Pfn::from_phys(start);
@@ -820,13 +689,9 @@ pub fn reserve_range(start: usize, size: usize) {
     BUDDY.lock_irqsave().carve(&table(), lo, hi);
 }
 
-/// Is every page of `[start, start + size)` managed by the PMM and free?
-///
-/// For a caller that takes a whole range as one block, the kernel heap above
-/// all: `reserve_range` skips pages already in use and stops at the end of
-/// RAM without a word, so a range it "reserved" can still hold another
-/// owner's page (the boot stack once sat inside the heap) or none at all.
-/// A frame in a hart's cache is not free here.
+/// Is every page of `[start, start + size)` managed and free? `reserve_range`
+/// skips pages in use and stops at the end of RAM without a word, so a range
+/// it reserved can still hold another owner's page. A cached frame is not free.
 pub fn range_is_free(start: usize, size: usize) -> bool {
     flush_local_cache();
     let t = table();
@@ -837,25 +702,18 @@ pub fn range_is_free(start: usize, size: usize) -> bool {
     (off..off + pages).all(|i| t.at(i).state() == F_FREE)
 }
 
-/// Return the physical address of the first free page.
-///
-/// Used to determine where the kernel heap should start after vmm::init()
-/// has allocated all page table pages from the PMM.
+/// Physical address of the first free page, or the end of the managed range.
 pub fn next_free_addr() -> usize {
     flush_local_cache();
     let t = table();
     match (0..t.len()).find(|&i| t.at(i).state() == F_FREE) {
         Some(i) => t.pfn(i).phys(),
-        // No free pages — return end of managed range
         None => t.end().phys(),
     }
 }
 
-/// The lowest page-aligned physical address from which `bytes` of
-/// consecutive frames are all free, or `None`. The kernel heap is one block
-/// ([`kheap`](crate::kheap)), and where the image is not at the start of RAM
-/// (x86_64 under Limine) the first free frame may sit in a gap too small for
-/// it; where the image is at the start the answer is [`next_free_addr`].
+/// Lowest page-aligned run of `bytes` free frames, or `None`. The first free
+/// frame can sit in a gap too small for the kernel heap.
 pub fn first_free_run(bytes: usize) -> Option<usize> {
     flush_local_cache();
     let t = table();
@@ -877,20 +735,12 @@ pub fn first_free_run(bytes: usize) -> Option<usize> {
     None
 }
 
-// ── The boot-reserved DMA pool ─────────────────────────────────────────────
-
 static DMA_POOL_BASE: AtomicUsize = AtomicUsize::new(0);
 static DMA_POOL_PAGES: AtomicUsize = AtomicUsize::new(0);
 
-/// Reserve the DMA pool: `pages` physically contiguous frames taken out of the
-/// allocator once, at boot, before anything can fragment it
-/// (`alloc_contiguous`, the mechanism). Returns its physical base.
-///
-/// Reserve only: nothing allocates from the pool yet. It is one number
-/// memory admission can count, where growing on demand could fail at run
-/// time from fragmentation. A second call is refused (`InvalidArg`), so the pool cannot be replaced by
-/// one of another size after admission counted it. `pages == 0` reserves
-/// nothing and succeeds.
+/// Take `pages` contiguous frames out of the allocator once, at boot, before
+/// anything can fragment them. Nothing allocates from the pool yet: admission
+/// counts one number. A second call is `InvalidArg`. `pages == 0` succeeds.
 pub fn reserve_dma_pool(pages: usize) -> KResult<PhysAddr> {
     if DMA_POOL_PAGES.load(Ordering::Acquire) != 0 {
         return Err(KernelError::InvalidArg);
@@ -909,10 +759,7 @@ pub fn reserve_dma_pool(pages: usize) -> KResult<PhysAddr> {
     Ok(base)
 }
 
-/// Undo [`reserve_dma_pool`]: every frame goes back to the allocator and the
-/// pool is unset. For boot admission only, when the topology the pool was
-/// reserved for is refused before it is installed; nothing has been given a
-/// frame of the pool yet.
+/// Give the DMA pool back. Boot admission only, before anything is handed a frame of it.
 pub fn release_dma_pool() {
     let pages = DMA_POOL_PAGES.swap(0, Ordering::AcqRel);
     let base = DMA_POOL_BASE.swap(0, Ordering::AcqRel);

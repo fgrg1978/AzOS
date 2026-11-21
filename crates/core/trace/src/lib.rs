@@ -734,13 +734,13 @@ pub mod raw {
     /// A fast-IPC call.
     #[inline(always)]
     pub fn ipc_call(caller: u32, server: u32, label: u32) {
-        record(TRACE_EV_IPC_CALL, caller, server, label, 0);
+        record(TRACE_EV_IPC_CALL, caller, server, label, TRACE_IPC_FLOW_NONE);
     }
 
     /// A fast-IPC reply.
     #[inline(always)]
     pub fn ipc_reply(server: u32, caller: u32, status: u32) {
-        record(TRACE_EV_IPC_REPLY, server, caller, status, 0);
+        record(TRACE_EV_IPC_REPLY, server, caller, status, TRACE_IPC_FLOW_NONE);
     }
 
     /// A page fault.

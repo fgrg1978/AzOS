@@ -1024,6 +1024,7 @@ pub(crate) fn install_ring3_seams() {
                 F::Busy => Status::Busy,
                 F::ReadOnly => Status::ReadOnly,
                 F::Denied => Status::Denied,
+                F::Stale => Status::CapStale,
             }
             .to_syscall_ret()
         }

@@ -755,8 +755,11 @@ pub const SHM_MAP_PROT_WRITE: u64 = 1;
 /// call was given up without an answer, or a transfer was refused; the
 /// completion codes of `error::Status` `PeerDied` (the serving task died with
 /// the call queued or in service) and `Revoked` (the endpoint was destroyed
-/// while the call was queued or in service). A proxy endpoint (a service on
-/// another node) reports a lost link in the reply,
+/// while the call was queued or in service); `Deadlock` when the call lends
+/// the caller to its server and that wait would close a cycle of owners or
+/// put the caller behind more than Kconfig `PI_MAX_DEPTH` of them: refused
+/// before it is queued, one `wait-cycle` or `wait-depth` record. A proxy
+/// endpoint (a service on another node) reports a lost link in the reply,
 /// `azos_idl::IdlError::NoConnection`, not as a code here.
 ///
 /// Foundational case 2 (block/wake: the caller sleeps until the server
@@ -851,7 +854,8 @@ pub const SYS_IPC_REPLY_DELEGATE: u64 = 24;
 /// `a0 = out_ptr` (8 bytes, `u64 LE`): ring 3 receives the user address
 /// of the ring page, mapped user RW and never executable, as a physical
 /// range of the task's address space, and unmapped by [`SYS_CAP_CLOSE`]; a kernel
-/// caller receives the physical address.
+/// caller receives the physical address. `a1` and `a2` are zero, or the call
+/// answers `Invalid` and allocates nothing.
 ///
 /// Returns the raw `CapHandle` as `i64` (positive) on success, or
 /// `-Status` (`NoMemory`, also when the page cannot be mapped; `TableFull`,
@@ -864,7 +868,8 @@ pub const SYS_RING_SETUP: u64 = 25;
 /// `SYS_RING_ENTER` — process SQEs on the ring referenced
 /// by `a0 = cap_handle`. Returns the number of SQEs processed
 /// (`u32`, sign-extended into `i64` ≥ 0) or `-Status`. Requires
-/// `WRITE` on the cap.
+/// `WRITE` on the cap. `a1` and `a2` are zero, or the call answers `Invalid`
+/// and runs nothing.
 ///
 /// Each entry is checked against the submitter's seccomp profile (the call
 /// the entry stands for), the owner's capability and, for a write,

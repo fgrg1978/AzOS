@@ -1,61 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Adapter — implements the cross-ISA [`azos_arch_api`]
-//! traits in terms of the existing RISC-V modules in this crate.
-//!
-//! Pure additive: the legacy `cpu::*`, `mmu::*`, `firmware::*`
-//! free-function APIs stay in place for in-crate callers (the
-//! kernel still calls `cpu::read_satp()` directly today). This
-//! adapter is the entry point for cross-ISA code that needs to
-//! call arch through the trait surface — and for the upcoming
-//! aarch64 / x86_64 ports, which will implement the same traits
-//! over their own backends.
-//!
-//! See B0.2 commit message for the rationale.
+//! [`azos_arch_api`] for this ISA. In-crate callers still use the free functions.
 
 use azos_arch_api::{
     Boot, Cpu, HartStartError, InterruptState, Interrupts, Mmu, MmuError,
     MemType, PagePerms, ArchId, Vector,
 };
 
-// ──────────────────────────────────────────────────────────────────────────
-// Singleton marker type
-// ──────────────────────────────────────────────────────────────────────────
-
-/// ZST marker satisfying every arch-api trait family for RISC-V 64.
-/// Held as a static so callers can pass `&RISCV64` wherever a
-/// `&dyn Cpu` / `&dyn Mmu` / etc. is expected.
+/// ZST for every arch-api trait. Pass `&RISCV64`.
 pub struct Riscv64;
 
-/// Singleton instance. Use `&arch_impl::RISCV64` to drive the
-/// cross-ISA API from in-tree code while the kernel continues to
-/// call the legacy free-function modules directly.
+/// The singleton.
 pub static RISCV64: Riscv64 = Riscv64;
 
-/// Architectural identifier surfaced through arch-api.
+/// This ISA's [`ArchId`].
 pub const ARCH_ID: ArchId = ArchId::Riscv64;
-
-// ──────────────────────────────────────────────────────────────────────────
-// Deep idle
-// ──────────────────────────────────────────────────────────────────────────
 
 use crate::firmware::{IdleLadder, SuspendState};
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// Per hart (indexed by the per-CPU base, the kernel's CPU id): the idle
-/// states `cpu_idle(depth)` can enter. Empty until `install_idle_states`.
+/// Per logical CPU. Empty until `install_idle_states`.
 static IDLE_LADDERS: [IdleLadder; azos_limits::NR_CPUS] = [const { IdleLadder::EMPTY }; azos_limits::NR_CPUS];
 
-/// Whether the firmware has `hart_suspend`: 0 not asked, 1 no, 2 yes.
+/// 0 not asked, 1 no `hart_suspend`, 2 yes.
 static HART_SUSPEND: AtomicU8 = AtomicU8::new(0);
 
 impl Riscv64 {
-    /// Tell `cpu_idle` what the device tree's `cpu-idle-states` of CPU `cpu`
-    /// are (depth 1 is `states[0]`). Returns the mask of depths that will be
-    /// entered as themselves, bit `d - 1` for depth `d`; a depth outside it
-    /// is entered as the deepest retentive state below it, or `wfi`. 0 when
-    /// the firmware has no `hart_suspend` or `cpu` has no slot. Boot time,
-    /// before the idle governor runs.
+    /// Install CPU `cpu`'s `cpu-idle-states` (depth 1 is `states[0]`).
+    /// Returns depths entered as themselves (bit `d - 1`). 0 if the firmware
+    /// has no `hart_suspend` or `cpu` has no slot.
     pub fn install_idle_states(&self, cpu: usize, states: &[SuspendState]) -> u8 {
         let Some(ladder) = IDLE_LADDERS.get(cpu) else { return 0 };
         if HART_SUSPEND.load(Ordering::Relaxed) == 0 {
@@ -68,17 +41,11 @@ impl Riscv64 {
         ladder.install(states)
     }
 
-    /// The depths of CPU `cpu` that lose the hart's context (a non-retentive
-    /// `hart_suspend`), bit `d - 1` for depth `d`; 0 until
-    /// `install_idle_states`. The boot hands it to the energy model.
+    /// Depths that lose context (bit `d - 1`). 0 until installed.
     pub fn idle_powerdown_depths(&self, cpu: usize) -> u8 {
         IDLE_LADDERS.get(cpu).map_or(0, IdleLadder::powerdown_mask)
     }
 }
-
-// ──────────────────────────────────────────────────────────────────────────
-// Cpu
-// ──────────────────────────────────────────────────────────────────────────
 
 impl Cpu for Riscv64 {
     #[inline]
@@ -93,8 +60,7 @@ impl Cpu for Riscv64 {
 
     #[inline]
     fn cpu_idle(&self, depth: u8) -> u64 {
-        // Depth 0, a depth with no enterable state, and a `hart_suspend` that
-        // returns without sleeping are all `wfi`.
+        // No enterable state, or a suspend that did not sleep: `wfi`.
         let t0 = self.now_ticks();
         let slept = depth != 0
             && IDLE_LADDERS
@@ -115,12 +81,7 @@ impl Cpu for Riscv64 {
 
     #[inline]
     fn now_ticks(&self) -> u64 {
-        // `rdtime`, the unprivileged read of the `time` CSR. Same instruction
-        // `azos_time::now` issues; it does not touch the CLINT's MMIO for this.
-        //
-        // Deliberately NOT a call into `azos_drv_*`: `arch` sits below
-        // the driver crates, and an `arch -> drivers` edge to reach one
-        // instruction would invert the dependency for nothing.
+        // `rdtime`, not the CLINT MMIO and not a driver crate: arch is below them.
         let t: u64;
         unsafe { core::arch::asm!("rdtime {}", out(reg) t, options(nomem, nostack)) };
         t
@@ -140,7 +101,7 @@ impl Cpu for Riscv64 {
 
     #[inline(always)]
     fn qos_max_partition(&self) -> u16 {
-        // Kconfig RV_SSQOSID = n: a constant 0, so the switch hook is not compiled.
+        // `n` is a constant 0, so the switch hook is not compiled.
         if !azos_arch_api::isa::riscv64::SSQOSID.allowed() {
             return 0;
         }
@@ -152,10 +113,6 @@ impl Cpu for Riscv64 {
         crate::ext::ssqosid::set_tag(partition)
     }
 }
-
-// ──────────────────────────────────────────────────────────────────────────
-// Interrupts
-// ──────────────────────────────────────────────────────────────────────────
 
 impl Interrupts for Riscv64 {
     #[inline]
@@ -170,25 +127,8 @@ impl Interrupts for Riscv64 {
         InterruptState(prev as u64)
     }
 
-    /// Read-modify-write of `SIE` alone.
-    ///
-    /// **This used to write the whole saved `sstatus` back.** On
-    /// aarch64 that shape is right — `DAIF` is a pure mask register. On
-    /// RISC-V `sstatus` is shared: `SPIE`, `SPP`, `FS`, `SUM`, `MXR` and
-    /// `SD` live in the same word, so a blanket write-back reverts anything
-    /// that legitimately changed while interrupts were off.
-    ///
-    /// Unobservable in this tree today, and said plainly rather than
-    /// dressed up as a fix with a rate: `arch/riscv/src/cpu.rs`
-    /// declares only `SSTATUS_SIE`, `SSTATUS_SPIE` and `SSTATUS_SPP`, and
-    /// nothing writes the latter two inside a critical section. What makes
-    /// it worth correcting now is that this function had **no production
-    /// caller at all** until the `csr` call sites migrated onto it — so the
-    /// over-broad version was about to acquire ~55 of them.
-    ///
-    /// The hand-written idiom in `sched::scheduler` and
-    /// `sync::IrqSaveGuard::drop` was already the careful one; this brings
-    /// the trait in line with the code it replaces, not the other way round.
+    /// Writes `SIE` only. `sstatus` also holds `SPIE`, `SPP`, `FS`, `SUM`,
+    /// `MXR`, and `SD`, so storing the saved word back would revert them.
     #[inline]
     #[cfg_attr(feature = "lat-trace", track_caller)]
     fn restore(&self, prev: InterruptState) {
@@ -208,9 +148,8 @@ impl Interrupts for Riscv64 {
         if crate::cpu::read_sstatus() & crate::cpu::SSTATUS_SIE == 0 {
             crate::lat_hook::irq_on(core::panic::Location::caller());
         }
-        // One `csrsi` instead of `csrr`/`or`/`csrw`: the same bit set, and
-        // atomic, so no other `sstatus` bit is written back (SYSFLOOR: this
-        // runs on every syscall).
+        // One `csrsi`: sets the bit and writes no other `sstatus` field.
+        // This runs on every syscall.
         unsafe {
             core::arch::asm!("csrsi sstatus, {0}", const crate::cpu::SSTATUS_SIE, options(nostack));
         }
@@ -223,30 +162,19 @@ impl Interrupts for Riscv64 {
 
     #[inline]
     fn set_timer_deadline(&self, deadline_ticks: u64) {
-        // The `stimecmp` CSR when the boot selected Sstc, else SBI `set_timer`
-        // (`irq::clint::timer_select`); the hart argument is unused, both are per hart.
+        // Sstc `stimecmp` or SBI `set_timer`. Both are per hart; the id is unused.
         crate::irq::clint::set_timer(0, deadline_ticks);
     }
 
     #[inline]
     fn send_ipi(&self, target_hart: usize) {
-        // `target_hart` is a logical CPU id; the SBI IPI takes the hart's
-        // hardware id, which `firmware::send_ipi` looks up.
+        // Logical id. `send_ipi` maps it to `mhartid`.
         let _ = crate::firmware::send_ipi(target_hart);
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Mmu
-// ──────────────────────────────────────────────────────────────────────────
-
-// RISC-V allows an ISA impl to ignore `level` for leaf/table
-// classification (Sv39: R|W|X on the word decides leaf-ness at any
-// level), so most methods below take it only to satisfy the trait
-// shape aarch64 genuinely needs it for. `#[inline]` on every one: this
-// workspace builds with `lto = false` (see `arch/facade/src/lib.rs`),
-// so an un-inlined trait call here would be a real cross-crate call on
-// every page-table write.
+// Sv39 leaf-ness is R|W|X on the word, at any level, so `level` is only
+// the trait's. `#[inline]`: LTO is off, and these run on every PTE write.
 impl Mmu for Riscv64 {
     const PAGE_SIZE: usize = crate::mmu::PAGE_SIZE;
 
@@ -265,20 +193,17 @@ impl Mmu for Riscv64 {
         }
     }
 
-    /// No break-before-make: RISC-V defines no TLB conflict abort, and a
-    /// table-to-block change of the same map is allowed with an
-    /// `sfence.vma` after it (the shootdown `promote_finish` does).
+    /// No break-before-make: no TLB conflict abort. `sfence.vma` after the store is enough.
     #[inline]
     fn block_change_needs_bbm(&self) -> bool { false }
 
-    /// Svnapot's 64 KiB run, when the probe found the extension and the
-    /// Kconfig policy allows it (`ext::napot::select`).
+    /// Svnapot's 64 KiB run, or 0 when it is off.
     #[inline]
     fn contig_run_pages(&self) -> usize {
         if crate::ext::napot::on() { crate::ext::napot::NAPOT_PAGES } else { 0 }
     }
 
-    /// Every member of a NAPOT run is the same word (`index` is unused).
+    /// Every member is the same word. `index` is unused.
     #[inline]
     fn pte_make_contig_leaf(&self, run_pa: usize, _index: usize, perms: PagePerms) -> Result<u64, MmuError> {
         if !crate::ext::napot::on() {
@@ -296,7 +221,7 @@ impl Mmu for Riscv64 {
     #[inline]
     fn pte_contig_member(&self, word: u64, index: usize) -> u64 { crate::ext::napot::member(word, index) }
 
-    /// A NAPOT word's PPN names the run, so the offset is taken modulo 64 KiB.
+    /// A NAPOT PPN names the run. The page offset is modulo 64 KiB.
     #[inline]
     fn pte_leaf0_span(&self, word: u64) -> usize {
         if crate::ext::napot::is_napot(word) { crate::ext::napot::NAPOT_SIZE } else { crate::mmu::PAGE_SIZE }
@@ -383,16 +308,12 @@ impl Mmu for Riscv64 {
 
     #[inline]
     fn switch_pt(&self, root_phys: usize, asid: u16) {
-        // `write_satp` already emits `sfence.vma zero, zero` (see
-        // `cpu::write_satp`) — no second fence here. That used to be a
-        // second full TLB flush on every address-space switch.
+        // `write_satp` already does `sfence.vma`.
         let satp = crate::mmu::make_satp(root_phys, asid);
         crate::cpu::write_satp(satp);
     }
 
-    /// riscv64 has ONE translation register: the kernel's table and a task's
-    /// table are both `satp`, so this is `switch_pt` with ASID 0. Kept as a
-    /// distinct method only so `crates/core/mm` can say which of the two it means.
+    /// Same `satp` as a task root: `switch_pt` with ASID 0.
     #[inline]
     fn switch_kernel_pt(&self, root_phys: usize) {
         self.switch_pt(root_phys, 0);
@@ -400,29 +321,26 @@ impl Mmu for Riscv64 {
 
     #[inline]
     fn flush_tlb_all(&self) {
-        // The flush and the hart left out of the stale marks are one window:
-        // marking every hart but the one that did NOT flush would leave a
-        // stale hart unmarked.
+        // The flush and the hart left unmarked are one window. A tick between
+        // them would name a hart that has not flushed.
         let irq = self.disable_all();
         crate::cpu::sfence_vma();
-        // Local only: harts that ran an address space earlier keep its
-        // entries under retained ASIDs (Kconfig `TLB_RETAIN`).
+        // Local only. Retained ASIDs flush at the next user switch.
         azos_arch_api::tlb_gen::mark_all_stale(crate::cpu::hart_id());
         self.restore(irq);
     }
 
-    /// The privileged spec's ASIDLEN probe: satp.ASID (bits 59:44) is WARL,
-    /// so all-ones written reads back as the bits the hart implements. The
-    /// root and mode are kept, the old word is restored, and the TLB is
-    /// flushed (`satp` is not republished: the root never changes here).
+    /// `satp.ASID` (bits 59:44) is WARL: all-ones reads back as the implemented
+    /// bits. Root and mode stay; the old word is restored and the TLB flushed.
+    /// The root does not change, so it is not republished.
     fn asid_bits(&self) -> u32 {
         let old = crate::cpu::read_satp();
         if old >> 60 == 0 {
-            return 0; // Bare: no translation, nothing to probe
+            return 0; // bare: no ASID field
         }
         let back: usize;
-        // SAFETY: same root and mode as the live word; only the ASID tag
-        // changes, and the full flush drops any entry tagged with the probe.
+        // SAFETY: same root and mode; only the ASID tag changes. The flush
+        // drops entries tagged with the probe value.
         unsafe {
             core::arch::asm!(
                 "csrw satp, {probe}",
@@ -447,9 +365,7 @@ impl Mmu for Riscv64 {
         // One window, as `flush_tlb_all`.
         let irq = self.disable_all();
         crate::cpu::sfence_vma_addr(va);
-        // `sfence.vma va, zero` covers every ASID, but only here: a hart
-        // that ran this address space and left keeps the entry under its
-        // retained ASID, so it flushes at its next switch (`TLB_RETAIN`).
+        // Every ASID on this hart. A hart that left keeps the entry (`TLB_RETAIN`).
         azos_arch_api::tlb_gen::mark_all_stale(crate::cpu::hart_id());
         self.restore(irq);
     }
@@ -471,8 +387,7 @@ impl Mmu for Riscv64 {
     fn accessed_in_hardware(&self) -> bool { crate::mmu::svadu_on() }
 }
 
-/// The memory type a leaf's Svpbmt field names. `WC` and `NC` share one
-/// encoding, so a leaf mapped `WC` reads back `NC`.
+/// Svpbmt field. `WC` and `NC` share an encoding, so `WC` reads back as `NC`.
 #[inline]
 fn mem_of(f: crate::mmu::PteFlags) -> MemType {
     if f.contains(crate::mmu::PteFlags::PBMT_IO) { MemType::Device }
@@ -480,9 +395,7 @@ fn mem_of(f: crate::mmu::PteFlags) -> MemType {
     else { MemType::WB }
 }
 
-/// The flag bits of [`Riscv64::pte_make_leaf`] but `VALID`. The memory type
-/// becomes the Svpbmt field when the extension is on; Sv39 has no other
-/// cacheability bit (PMAs govern it).
+/// Leaf flags without `VALID`. Memory type is the Svpbmt field; PMAs do the rest.
 #[inline]
 fn riscv_leaf_flags_no_valid(perms: PagePerms) -> u64 {
     let mut flags = crate::mmu::PteFlags::empty();
@@ -505,10 +418,6 @@ fn riscv_leaf_flags(perms: PagePerms) -> crate::mmu::PteFlags {
         | crate::mmu::PteFlags::from_bits_truncate(riscv_leaf_flags_no_valid(perms))
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Boot
-// ──────────────────────────────────────────────────────────────────────────
-
 impl Boot for Riscv64 {
     #[inline]
     fn shutdown(&self) -> ! {
@@ -527,12 +436,8 @@ impl Boot for Riscv64 {
         start_pc: usize,
         opaque: usize,
     ) -> Result<(), HartStartError> {
-        // `hart_id` is the logical CPU id (`firmware::hart_start` maps it to the
-        // hardware hart). SBI HSM hart_start returns 0 on success; negative on
-        // error. RISC-V SBI doesn't surface a clean
-        // AlreadyOn/InvalidHartId split, so we collapse all errors
-        // into `Other(rc as i32)` so the caller can log the raw
-        // SBI return code.
+        // Logical id. SBI has no AlreadyOn/InvalidHartId split, so every
+        // error is `Other` with the raw code.
         let rc = crate::firmware::hart_start(hart_id, start_pc, opaque);
         if rc == 0 {
             Ok(())
@@ -542,22 +447,8 @@ impl Boot for Riscv64 {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Vector (B0.3)
-// ──────────────────────────────────────────────────────────────────────────
-//
-// The Vector trait is a **build-time** dispatch on RISC-V: the
-// `rvv` Cargo feature is set per platform (k1 enables it via the
-// SpacemiT K1's RVV 1.0; QEMU rv64,v=true enables it via `rvv`).
-// When the feature is off (QEMU default / VF2), we delegate to
-// the scalar fallback that already exists in `crate::fp`.
-//
-// A *runtime* probe (read `misa` CSR, check bit 'V') would let
-// one binary run on both V-capable and V-less harts; that's a
-// follow-up. The build-time form is correct today because every
-// `--features qemu/vf2/k1/no-ml` config is for a single
-// known target hart family.
-
+// `rvv` is per platform. Off: the scalar kernels. `usable()` is the
+// boot's runtime verdict inside an `rvv` build.
 impl Vector for Riscv64 {
     #[inline]
     fn dot_f32(&self, a: &[f32], b: &[f32]) -> f32 {
@@ -568,9 +459,5 @@ impl Vector for Riscv64 {
         crate::fp::dot_f32_scalar(a, b)
     }
 }
-// ── Ring-3 port I/O ─────────────────────────────────────────────────────────
-//
-// No port space: devices are memory-mapped, and ring 3 reaches them through
-// `DOMAIN_MMIO_MAP`. The defaults load nothing, and the op that opens ports
-// answers NoDevice before it looks at a handle (`azos_arch_api::ioport`).
+// No port space. Devices are MMIO; the defaults load nothing.
 impl azos_arch_api::IoPorts for Riscv64 {}

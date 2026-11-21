@@ -120,10 +120,22 @@ pub mod place {
     pub const RING3: u8 = 1 << 2;
 }
 
+/// The build defences the object was compiled with (the note's `hardening`,
+/// set by tools/build/az_module.py); a ring-0 host requires its kernel's.
+pub mod hardening {
+    /// aarch64 `bti c`, x86_64 `endbr64` at every indirect-branch target.
+    pub const LANDING_PADS: u8 = 1 << 0;
+    /// aarch64 `pac-ret`.
+    pub const RETURN_SIGNED: u8 = 1 << 1;
+    /// x86_64: every indirect branch through the object's own retpoline.
+    pub const INDIRECT_THUNK: u8 = 1 << 2;
+    pub const ALL: u8 = LANDING_PADS | RETURN_SIGNED | INDIRECT_THUNK;
+}
+
 /// Longest module name in the note.
 pub const NAME_MAX: usize = 16;
 /// Bytes of the note's descriptor (little-endian): kit major and minor
-/// (u16 each), caps (u32), class (u8), placements (u8), two zero bytes, the
+/// (u16 each), caps (u32), class (u8), placements (u8), hardening (u8), a zero byte, the
 /// latency budget in microseconds, the interrupt rate in Hz and the ops per
 /// budget period (u32 each), and the name, zero-padded.
 pub const NOTE_DESC_LEN: usize = 24 + NAME_MAX;
@@ -136,6 +148,7 @@ pub struct Note {
     pub caps: u32,
     pub class: u8,
     pub placements: u8,
+    pub hardening: u8,
     pub latency_budget_us: u32,
     pub irq_rate_hz: u32,
     pub ops_per_period: u32,
@@ -148,7 +161,7 @@ fn le32(d: &[u8], at: usize) -> u32 {
 
 impl Note {
     /// The descriptor's fields, or `None` for one of the wrong length, an
-    /// unknown class or placement bit, non-zero padding, or a name that is
+    /// unknown class, placement or hardening bit, non-zero padding, or a name that is
     /// empty, not printable ASCII or not zero-padded.
     pub fn decode(desc: &[u8]) -> Option<Note> {
         if desc.len() != NOTE_DESC_LEN {
@@ -162,7 +175,8 @@ impl Note {
             return None;
         }
         let all = place::STATIC | place::KERNEL | place::RING3;
-        if desc[8] > class::SAFETY_READ || desc[9] & !all != 0 || desc[10] != 0 || desc[11] != 0 {
+        let known = if cfg!(feature = "hardening-bits-unchecked-canary") { u8::MAX } else { hardening::ALL };
+        if desc[8] > class::SAFETY_READ || desc[9] & !all != 0 || desc[10] & !known != 0 || desc[11] != 0 {
             return None;
         }
         Some(Note {
@@ -171,6 +185,7 @@ impl Note {
             caps: le32(desc, 4),
             class: desc[8],
             placements: desc[9],
+            hardening: desc[10],
             latency_budget_us: le32(desc, 12),
             irq_rate_hz: le32(desc, 16),
             ops_per_period: le32(desc, 20),

@@ -77,6 +77,8 @@ pkg-unrecorded-canary = ["azos_packages/pkg-unrecorded-canary"]
 pkg-topology-context-canary = ["azos_packages/pkg-topology-context-canary"]
 # The drivetrain exists: a motor grant parses and the rules refuse it.
 profile-actuation = ["azos_topology/profile-actuation"]
+# Pulled in by #[path] from crates/fs/src/azvol/group.rs.
+azvol-abort-igen-canary = []
 
 [dependencies]
 azos_pkg = { path = "../../../crates/core/pkg" }

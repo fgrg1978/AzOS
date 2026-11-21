@@ -22,7 +22,7 @@ use azos_lx_loader::Isa;
 use std::path::PathBuf;
 
 /// The window `make az` binds a module to: Kconfig's defaults of
-/// LX_MODULE_WINDOW_BASE and LX_MODULE_WINDOW_SIZE, 4 KiB pages.
+/// AZ_MODULE_WINDOW_BASE and AZ_MODULE_WINDOW_SIZE, 4 KiB pages.
 const WINDOW: (u64, u64, u64) = (0x0400_0000, 0x0200_0000, 4096);
 const KIT_BASE: u64 = 0x3fff_0000;
 const EXPORTS: [&[u8]; 4] = azos_devif::powermon::module::EXPORTS;
@@ -90,6 +90,16 @@ fn sign_with(seed: &[u8; 32], public: &[u8; 32], payload: &[u8], kind: RsigKind,
 
 fn find(hay: &[u8], needle: &[u8]) -> usize {
     hay.windows(needle.len()).position(|w| w == needle).expect("pattern in the object")
+}
+
+/// What `make az` builds each ISA's object with (tools/build/az_module.py).
+fn built_hardening(isa: Isa) -> u8 {
+    use az::hardening::{INDIRECT_THUNK, LANDING_PADS, RETURN_SIGNED};
+    match isa {
+        Isa::Riscv64 => 0,
+        Isa::Aarch64 => LANDING_PADS | RETURN_SIGNED,
+        Isa::X86_64 => LANDING_PADS | INDIRECT_THUNK,
+    }
 }
 
 /// The note's descriptor offset in `obj`.
@@ -236,7 +246,7 @@ fn kit_calls_reach_the_kit() {
         let file = module(name);
         let p = payload(&file);
         let adm = azos_azmod::admit(azos_azmod::bound(&p).unwrap().1, isa, az::place::RING3, grant::I2C).unwrap();
-        let at = adm.stub_offset(i) as usize;
+        let at = adm.stub_offset(i).unwrap() as usize;
         let w = stub_word(isa, text, at, r.text.0 + at as u64);
         assert!(w >= r.data.0 && w < r.data.0 + r.data.1, "{name}: the stub's word is in the module's data");
         let held = u64::from_le_bytes(data[(w - r.data.0) as usize..][..8].try_into().unwrap());
@@ -364,6 +374,102 @@ fn newer_kit_minor_is_refused() {
         h.load(&sign(&p, RsigKind::Module, 0), b"INA219.AZ", &EXPORTS).err(),
         Some(Refusal::KitMinor(az::ABI_MINOR + 1, az::ABI_MINOR))
     );
+}
+
+/// A module of this kit minor, loaded by a host whose table has grown a
+/// symbol since (`kit-grown-fixture`), has stubs for its own minor's symbols
+/// only: the text it was bound and signed with. **Canary**
+/// `kit-stubs-all-canary`.
+#[test]
+fn older_minor_keeps_its_text() {
+    let own = az::SYMBOLS;
+    for (name, isa) in ISAS {
+        let file = module(name);
+        let p = payload(&file);
+        let adm = azos_azmod::admit(azos_azmod::bound(&p).unwrap().1, isa, az::place::RING3, grant::I2C).unwrap();
+        assert_eq!((adm.note.kit_minor, adm.stubs()), (az::ABI_MINOR, own), "{name}");
+        assert_eq!(adm.stub_offset(own.len()), None, "{name}: no stub past its minor's");
+        let mut h = host(isa);
+        h.load(&file, b"INA219.AZ", &EXPORTS).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    }
+}
+
+/// The kit table's published order: a stub's index is part of every signed
+/// module's text, so an entry never moves and a new one only ever follows.
+#[test]
+fn kit_table_is_frozen() {
+    const PUBLISHED: [(&str, u16); 9] = [
+        ("azk_i2c_write", 1),
+        ("azk_i2c_read", 1),
+        ("azk_now_us", 1),
+        ("azk_log", 1),
+        ("azk_abort", 1),
+        ("memcpy", 1),
+        ("memmove", 1),
+        ("memset", 1),
+        ("memcmp", 1),
+    ];
+    let table: Vec<(&str, u16)> = az::SYMBOLS.iter().map(|s| (s.name, s.since)).collect();
+    assert_eq!(&table[..PUBLISHED.len()], &PUBLISHED[..]);
+}
+
+/// A note of kit minor 0 has no kit symbol to import: every import is
+/// refused before any stub exists. **Canary** `import-since-ignored-canary`.
+#[test]
+fn minor_zero_imports_refused() {
+    for (name, isa) in ISAS {
+        let mut p = payload(&module(name));
+        let d = note_desc(&p);
+        p[d + 2..d + 4].copy_from_slice(&0u16.to_le_bytes());
+        let obj = azos_azmod::bound(&p).unwrap().1;
+        assert_eq!(azos_azmod::admit(obj, isa, az::place::RING3, grant::I2C).err(), Some(Refusal::UnknownImport), "{name}");
+        let mut h = host(isa);
+        assert_eq!(h.load(&sign(&p, RsigKind::Module, 0), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::UnknownImport), "{name}");
+        assert!(h.platform.maps.is_empty(), "{name}");
+    }
+}
+
+/// The note declares what `make az` built the object with.
+#[test]
+fn module_declares_its_build() {
+    for (name, isa) in ISAS {
+        let p = payload(&module(name));
+        let d = note_desc(&p);
+        let note = az::Note::decode(&p[d..d + az::NOTE_DESC_LEN]).unwrap();
+        assert_eq!(note.hardening, built_hardening(isa), "{name}");
+    }
+}
+
+/// Byte 10 of the note is the hardening bits, byte 11 stays zero, and a bit
+/// this kit does not know refuses the note.
+#[test]
+fn hardening_byte_round_trips() {
+    let p = payload(&module("aarch64"));
+    let d = note_desc(&p);
+    let mut desc = p[d..d + az::NOTE_DESC_LEN].to_vec();
+    for bits in 0..=az::hardening::ALL {
+        desc[10] = bits;
+        assert_eq!(az::Note::decode(&desc).map(|n| n.hardening), Some(bits), "{bits:#x}");
+    }
+    desc[10] = az::hardening::ALL + 1;
+    assert_eq!(az::Note::decode(&desc), None, "unknown bit");
+    desc[10] = 0;
+    desc[11] = 1;
+    assert_eq!(az::Note::decode(&desc), None, "byte 11");
+}
+
+/// A signed note that claims a defence this kit does not know is refused.
+/// **Canary** `hardening-bits-unchecked-canary`.
+#[test]
+fn unknown_hardening_bit_is_refused() {
+    for (name, isa) in ISAS {
+        let mut p = payload(&module(name));
+        let d = note_desc(&p);
+        p[d + 10] |= 1 << 7;
+        let mut h = host(isa);
+        assert_eq!(h.load(&sign(&p, RsigKind::Module, 0), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Note), "{name}");
+        assert!(h.platform.maps.is_empty(), "{name}");
+    }
 }
 
 #[test]

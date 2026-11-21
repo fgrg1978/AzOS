@@ -3,12 +3,14 @@
 //! The header walk the loader and the fuzz target share
 //! (`elf_bounds::{parse_header, SegWalk, page_copy}`), run for the machine types
 //! of all three ISAs. Canaries: `elf-machine-canary`, `elf-entry-align-canary`,
-//! `elf-page-copy-canary` (gate rows).
+//! `elf-page-copy-canary`, and for the relocation contract
+//! `elf-etype-canary`, `elf-reloc-type-canary` (gate rows).
 
 use azos_abi::version::Version;
 use super::elf_bounds::{
-    AbiRefusal, entry_align, fill_runs, page_copy, parse_header, ImageParams, PageCopy, SegLimits, SegReject, SegWalk, WalkReject,
-    EM_AARCH64, EM_RISCV, EM_X86_64, PT_GNU_STACK, PT_LOAD, PT_NOTE,
+    AbiRefusal, check_native_layout, check_relocs, entry_align, fill_runs, page_copy, parse_header, read_loaded, relative_type,
+    ImageParams, PageCopy, RelocReject, SegLimits, SegReject, SegWalk, WalkReject, EM_AARCH64, EM_RISCV, EM_X86_64, ET_DYN,
+    ET_EXEC,    PT_DYNAMIC, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_NOTE,
 };
 
 const MACHINES: [u16; 3] = [EM_RISCV, EM_AARCH64, EM_X86_64];
@@ -264,4 +266,192 @@ fn fill_runs_split_at_pages_and_start_where_the_segment_does() {
         true
     }));
     assert_eq!(runs, vec![(0x20_0000, 0x800, 0x1000, 0x800), (0x20_1000, 0, 0x1800, 0x800)]);
+}
+
+// ── The relocation contract ──────────────────────────────────────────────────
+
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_RELAENT: u64 = 9;
+/// The rela table (R, 0x20_0000), the text (RX, 0x20_1000), the data with the
+/// dynamic table at its start and the relocated words after it (RW, 0x20_2000).
+const RELA_VA: u64 = 0x20_0000;
+const TEXT_VA: u64 = 0x20_1000;
+const DATA_VA: u64 = 0x20_2000;
+const WORD_VA: u64 = 0x20_2100;
+
+/// A native static PIE of `machine` with `relocs` (`(r_offset, type)`) and the
+/// extra dynamic `tags`, `e_type` `et`, a `PT_INTERP` when `interp`.
+fn pie(m: u16, et: u16, relocs: &[(u64, u32)], tags: &[(u64, u64)], interp: bool) -> Vec<u8> {
+    let mut phs = vec![
+        (PT_LOAD, R, 0x1000, RELA_VA, 0x400, 0x400),
+        (PT_LOAD, RX, 0x2000, TEXT_VA, 0x100, 0x100),
+        (PT_LOAD, RW, 0x3000, DATA_VA, 0x200, 0x200),
+        (PT_DYNAMIC, RW, 0x3000, DATA_VA, 0x100, 0x100),
+        (PT_NOTE, R, 0x3800, 0, 24, 24),
+    ];
+    if interp {
+        phs.push((PT_INTERP, R, 0x3900, 0, 8, 8));
+    }
+    let mut img = image(m, TEXT_VA, &phs, 0x4000);
+    img[16..18].copy_from_slice(&et.to_le_bytes());
+    for (i, &(off, ty)) in relocs.iter().enumerate() {
+        let at = 0x1000 + i * 24;
+        img[at..at + 8].copy_from_slice(&off.to_le_bytes());
+        img[at + 8..at + 16].copy_from_slice(&u64::from(ty).to_le_bytes());
+        img[at + 16..at + 24].copy_from_slice(&0x20_1010u64.to_le_bytes());
+    }
+    let rela = [(DT_RELA, RELA_VA), (DT_RELASZ, 24 * relocs.len() as u64), (DT_RELAENT, 24)];
+    for (i, &(tag, val)) in rela.iter().chain(tags).enumerate() {
+        let at = 0x3000 + i * 16;
+        img[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+        img[at + 8..at + 16].copy_from_slice(&val.to_le_bytes());
+    }
+    let at = 0x3800;
+    img[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+    img[at + 4..at + 8].copy_from_slice(&4u32.to_le_bytes());
+    img[at + 8..at + 12].copy_from_slice(&ABI_TYPE.to_le_bytes());
+    img[at + 12..at + 17].copy_from_slice(b"AZOS\0");
+    img[at + 20..at + 24].copy_from_slice(&ABI.to_word().to_le_bytes());
+    img
+}
+
+/// Both halves of the contract over the whole image, as the loader runs them.
+fn relocatable(img: &[u8], m: u16) -> Result<usize, RelocReject> {
+    let (segs, end) = walk(img, m, true);
+    assert!(segs.iter().all(|s| s.is_ok()), "the walk accepts the fixture");
+    let hdr = parse_header(img, m).unwrap();
+    check_native_layout(img, hdr, end.native)?;
+    check_relocs(img, hdr, m, end.native, &mut |va, out| read_loaded(img, hdr, va, out))
+}
+
+/// The absolute 64-bit relocation of each machine (`R_RISCV_64`,
+/// `R_AARCH64_ABS64`, `R_X86_64_64`).
+fn absolute(m: u16) -> u32 {
+    match m {
+        EM_RISCV => 2,
+        EM_AARCH64 => 257,
+        _ => 1,
+    }
+}
+
+#[test]
+fn relative_only_images_load() {
+    for m in MACHINES {
+        let rel = relative_type(m);
+        let img = pie(m, ET_DYN, &[(WORD_VA, rel), (WORD_VA + 8, rel)], &[], false);
+        assert!(walk(&img, m, true).1.native);
+        assert_eq!(relocatable(&img, m), Ok(2), "machine {m:#x}");
+        assert_eq!(relocatable(&pie(m, ET_DYN, &[], &[], false), m), Ok(0));
+    }
+}
+
+/// **Canary.** `elf-reloc-type-canary`: any type passes.
+#[test]
+fn absolute_relocation_is_refused() {
+    for m in MACHINES {
+        let rel = relative_type(m);
+        let img = pie(m, ET_DYN, &[(WORD_VA, rel), (WORD_VA + 8, absolute(m))], &[], false);
+        assert_eq!(relocatable(&img, m), Err(RelocReject::Type(absolute(m))), "machine {m:#x}");
+        // Another machine's relative type is not this one's.
+        for other in MACHINES.into_iter().filter(|&o| o != m) {
+            let img = pie(m, ET_DYN, &[(WORD_VA, relative_type(other))], &[], false);
+            assert_eq!(relocatable(&img, m), Err(RelocReject::Type(relative_type(other))));
+        }
+    }
+}
+
+#[test]
+fn relocation_into_text_is_refused() {
+    for m in MACHINES {
+        let rel = relative_type(m);
+        for at in [TEXT_VA + 0x10, RELA_VA, DATA_VA + 0x1fc, 0x30_0000] {
+            let img = pie(m, ET_DYN, &[(at, rel)], &[], false);
+            assert_eq!(relocatable(&img, m), Err(RelocReject::Target(at)), "{at:#x}");
+        }
+    }
+}
+
+#[test]
+fn other_relocation_forms_are_refused() {
+    let m = EM_RISCV;
+    // DT_NEEDED, DT_PLTRELSZ, DT_REL, DT_RELSZ, DT_TEXTREL, DT_JMPREL, DT_RELRSZ, DT_RELR.
+    for tag in [1u64, 2, 17, 18, 22, 23, 35, 36] {
+        let img = pie(m, ET_DYN, &[], &[(tag, 0x20_0000)], false);
+        assert_eq!(relocatable(&img, m), Err(RelocReject::Form(tag)), "tag {tag}");
+    }
+    // DT_FLAGS with DF_TEXTREL, and without it.
+    assert_eq!(relocatable(&pie(m, ET_DYN, &[], &[(30, 4)], false), m), Err(RelocReject::Form(30)));
+    assert_eq!(relocatable(&pie(m, ET_DYN, &[], &[(30, 8)], false), m), Ok(0));
+    // An entry size that is not Elf64_Rela's.
+    let img = pie(m, ET_DYN, &[(WORD_VA, relative_type(m))], &[(DT_RELAENT, 16)], false);
+    assert_eq!(relocatable(&img, m), Err(RelocReject::Table));
+}
+
+#[test]
+fn unreadable_reloc_table_is_refused() {
+    for m in MACHINES {
+        // The table runs past the file-backed part of its segment.
+        let img = pie(m, ET_DYN, &[(WORD_VA, relative_type(m))], &[(DT_RELA, RELA_VA + 0x3f0)], false);
+        assert_eq!(relocatable(&img, m), Err(RelocReject::Table));
+        let img = pie(m, ET_DYN, &[(WORD_VA, relative_type(m))], &[(DT_RELA, 0x40_0000)], false);
+        assert_eq!(relocatable(&img, m), Err(RelocReject::Table));
+        // An address the headers do not place in the image never reaches the reader.
+        let hdr = parse_header(&img, m).unwrap();
+        let mut reads = Vec::new();
+        let mut read = |va: usize, out: &mut [u8]| {
+            reads.push(va);
+            read_loaded(&img, hdr, va, out)
+        };
+        assert_eq!(check_relocs(&img, hdr, m, true, &mut read), Err(RelocReject::Table));
+        assert!(reads.iter().all(|&va| (DATA_VA as usize..DATA_VA as usize + 0x100).contains(&va)), "{reads:x?}");
+        let mut outside = img.clone();
+        outside[64 + 3 * 56 + 16..64 + 3 * 56 + 24].copy_from_slice(&0x30_0000u64.to_le_bytes());
+        let hdr = parse_header(&outside, m).unwrap();
+        assert_eq!(check_relocs(&outside, hdr, m, true, &mut |_, _| panic!("read outside the image")), Err(RelocReject::Table));
+    }
+}
+
+/// **Canary.** `elf-etype-canary`: any `e_type` passes.
+#[test]
+fn other_elf_types_are_refused() {
+    for m in MACHINES {
+        for et in [0u16, 1, 4] {
+            let img = pie(m, et, &[], &[], false);
+            assert_eq!(relocatable(&img, m), Err(RelocReject::ElfType(et)), "e_type {et}");
+            let hdr = parse_header(&img, m).unwrap();
+            assert_eq!(check_native_layout(&img, hdr, false), Ok(()), "a foreign image is not held to it");
+        }
+        for et in [ET_DYN, ET_EXEC] {
+            assert_eq!(relocatable(&pie(m, et, &[], &[], true), m), Err(RelocReject::Interp), "e_type {et}");
+        }
+    }
+}
+
+/// A fixed-address image is loaded where it is linked and never relocated:
+/// its relocations are not read, and its segments are held to the user range.
+#[test]
+fn fixed_image_loads_where_linked() {
+    for m in MACHINES {
+        let img = pie(m, ET_EXEC, &[(TEXT_VA, absolute(m))], &[(23, 0)], false);
+        assert_eq!(relocatable(&img, m), Ok(0));
+        let hdr = parse_header(&img, m).unwrap();
+        assert_eq!(check_relocs(&img, hdr, m, true, &mut |_, _| panic!("a fixed image is read")), Ok(0));
+        for (va, why) in [(0x1000u64, SegReject::NullGuard), (0x0200_0000, SegReject::StartAboveLowMax)] {
+            let low = image(m, va, &[(PT_LOAD, RX, 0x1000, va, 0x100, 0x100)], 0x2000);
+            assert_eq!(walk(&low, m, true).0, vec![Err(WalkReject::Segment(why))], "{va:#x}");
+        }
+    }
+}
+
+#[test]
+fn foreign_relocs_are_unread() {
+    for m in MACHINES {
+        let img = pie(m, ET_DYN, &[(TEXT_VA, absolute(m))], &[(23, 0)], false);
+        let hdr = parse_header(&img, m).unwrap();
+        let mut reads = 0;
+        assert_eq!(check_relocs(&img, hdr, m, false, &mut |_, _| { reads += 1; false }), Ok(0));
+        assert_eq!(reads, 0);
+        assert!(relocatable(&img, m).is_err());
+    }
 }

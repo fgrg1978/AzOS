@@ -1,42 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The virtual PLIC of a RISC-V guest (`sifive,plic-1.0.0`, the controller the
-//! guest device tree names): source priorities, the pending and enable bitmaps,
-//! per-context threshold and the claim / complete register.
+//! Virtual PLIC (`sifive,plic-1.0.0`). Context `n` is vCPU `n` (S-level only;
+//! the DTB lists `<&cpuN_intc 9>` and no M-level entry). Priorities are 3
+//! bits, sources `1..=63`, at most [`CONTEXTS`] contexts.
 //!
-//! Like [`crate::vioapic`] it is a pure model. A device model that reports its
-//! line's level calls [`Vplic::set_irq`]; one that reports only that the line
-//! rose (vmmd's, through `Vcpu::inject`) calls [`Vplic::pulse`]. The exit
-//! handler passes an `Exit::Mmio` to [`Vplic::serve`], which answers it from
-//! [`Vplic::mmio_read`] / [`Vplic::mmio_write`] when it falls inside the PLIC
-//! window (the loop's `RunHost::intc_mmio`). Every operation
-//! returns the [`Change`] it made to the contexts' external-interrupt lines:
-//! the monitor turns a raised line into `hvip.VSEIP` on the target vCPU and a
-//! lowered one into its removal (`azos_arch_riscv64` `ext::hv::inject`,
-//! `hvip_level`), and kicks the vCPUs of the raised contexts.
-//!
-//! # Contract with the guest device tree
-//!
-//! A guest hart has one interrupt context, the S-level one (a guest has no
-//! M-mode): **context `n` is vCPU `n`**, so the DTB's `interrupts-extended`
-//! lists `<&cpuN_intc 9>` per CPU and no M-level entry. Priorities are 3 bits
-//! (7 levels, like QEMU's `virt`), sources are `1..=63` (`riscv,ndev = 63`),
-//! contexts are at most [`CONTEXTS`].
-//!
-//! # Semantics (RISC-V PLIC spec 1.0.0; where it is silent, QEMU `sifive_plic`)
-//!
-//! * A source is **level triggered**: the line asserted pends it, the line
-//!   dropped before a claim un-pends it. That is what a virtio-mmio backend
-//!   does (its interrupt status register is a level) and what a UART's
-//!   interrupt-identification is.
-//! * A **claim** returns the highest-priority source that is pending, enabled
-//!   for the context and above its threshold (ties go to the lowest id), or 0;
-//!   it clears the pending bit and closes the source's gateway: the source
-//!   cannot pend again until it is **completed**. A completion of a source the
-//!   context has not enabled, or that was not claimed, is ignored; one that
-//!   lands while the line is still asserted pends the source again.
-//! * The context's **external line** is high while some source is pending,
-//!   enabled and strictly above the threshold; priority 0 never interrupts.
+//! Level-triggered (PLIC spec 1.0.0; where it is silent, QEMU `sifive_plic`):
+//! an asserted line pends the source until the line drops or it is claimed.
+//! Claim returns the highest priority above the threshold, lowest id on a tie,
+//! then closes the gateway until complete. A completion the context has not
+//! enabled, or that was not claimed, is ignored; one while the line is still
+//! asserted pends the source again. The external line ([`EXTERNAL_LINE`],
+//! `hvip.VSEIP`) is high while any enabled source is pending and strictly
+//! above the threshold. Priority 0 never interrupts.
 
 use crate::vlapic::Fault;
 
@@ -50,9 +25,7 @@ pub const SOURCES: usize = 63;
 pub const PRIO_MAX: u8 = 7;
 /// Contexts a PLIC can have: one per vCPU of the pool.
 pub const CONTEXTS: usize = crate::vm::MAX_VCPUS;
-/// The virtual interrupt line (`hvip` bit) a context's external line drives:
-/// `VSEIP`. The kernel presents it with the vCPU's other lines on every entry
-/// ([`Vplic::line`]); a host test holds the number against the CSR file.
+/// `hvip` bit a context's external line drives: `VSEIP`.
 pub const EXTERNAL_LINE: u32 = 10;
 
 const PENDING: u64 = 0x00_1000;
@@ -95,16 +68,16 @@ pub struct Vplic {
     claimed: u64,
     enable: [u64; CONTEXTS],
     threshold: [u8; CONTEXTS],
-    /// Sources whose line is an edge, not a level: [`Vplic::pulse`] set them
-    /// and the claim (or a completion that pends them again) consumes it.
+    /// Sources [`Vplic::pulse`] marked edge. Claim, or a completion that pends
+    /// them again, consumes the edge.
     pulse: u64,
     /// The external line of each context, as last reported.
     eip: u64,
 }
 
 impl Vplic {
-    /// A PLIC at `base` for a guest of `contexts` vCPUs (at most
-    /// [`CONTEXTS`]), everything disabled and at priority 0 (the reset state).
+    /// A PLIC at `base` for `contexts` vCPUs (at most [`CONTEXTS`]), disabled,
+    /// priority 0.
     pub fn new(base: u64, contexts: usize) -> Vplic {
         Vplic {
             base,
@@ -134,8 +107,8 @@ impl Vplic {
         self.eip
     }
 
-    /// The source `ctx` would claim now: pending, enabled, above its
-    /// threshold; the highest priority, the lowest id among equals.
+    /// Source `ctx` would claim: pending, enabled, above its threshold. Highest
+    /// priority, lowest id on a tie.
     fn best(&self, ctx: usize) -> Option<usize> {
         let mut ready = self.pending & self.enable[ctx] & VALID;
         let mut best: Option<(u8, usize)> = None;
@@ -162,9 +135,8 @@ impl Vplic {
         Change { raised: now & !was, lowered: was & !now }
     }
 
-    /// The device model drives source `src` to `level`. An asserted line pends
-    /// the source unless its gateway is closed (claimed, not completed); a
-    /// dropped one un-pends it. Ids outside `1..=63` change nothing.
+    /// Drive source `src` to `level`. Asserted pends it unless the gateway is
+    /// closed; dropped un-pends it. Ids outside `1..=63` do nothing.
     pub fn set_irq(&mut self, src: usize, level: bool) -> Change {
         if !(1..=SOURCES).contains(&src) {
             return Change::NONE;
@@ -183,13 +155,9 @@ impl Vplic {
         self.settle()
     }
 
-    /// The device model reports an **edge** on source `src`: its line went up
-    /// and the model will not report it going down (vmmd tells the monitor
-    /// only that a device's interrupt is now asserted; the guest's
-    /// acknowledgement stays in the device). The edge pends the source once;
-    /// the claim consumes it. One that comes while the source is claimed and
-    /// not completed is kept and pends it at the completion, so an interrupt
-    /// is not lost, and two such collapse into one (a gateway holds one).
+    /// An edge on source `src`: the model will not report it going down. The
+    /// claim consumes it. One that arrives while claimed is kept and pends at
+    /// completion, and two such are one (a gateway holds one).
     pub fn pulse(&mut self, src: usize) -> Change {
         if !(1..=SOURCES).contains(&src) {
             return Change::NONE;
@@ -255,11 +223,9 @@ impl Vplic {
         (ctx < self.nctx && word < 2).then_some((ctx, word))
     }
 
-    /// The decoded access `a` (`value`: what a store writes) if it falls in
-    /// this controller's window: the value a load reads (a store: 0) and the
-    /// lines it changed. `None`: not the window. An access the controller
-    /// refuses (not one aligned 32-bit word) is a bus that answers 0 and
-    /// drops the store, like any hole.
+    /// Access `a` if it falls in this window: the load value (a store: 0) and
+    /// the lines that changed. `None`: not the window. A refused access (not
+    /// one aligned 32-bit word) reads 0 and drops the store.
     pub fn serve(&mut self, a: &azos_arch_api::MmioAccess, value: u64) -> Option<(u64, Change)> {
         if a.gpa < self.base || a.gpa - self.base >= PLIC_WINDOW {
             return None;
@@ -271,9 +237,8 @@ impl Vplic {
         })
     }
 
-    /// An `Exit::Mmio` read inside the window (32-bit accesses only). Reading
-    /// a context's claim register is a claim, so it can lower a line: the
-    /// [`Change`] comes back with the value.
+    /// An `Exit::Mmio` read inside the window (32-bit only). Reading claim
+    /// claims, so the [`Change`] comes back with the value.
     pub fn mmio_read(&mut self, gpa: u64, size: u8) -> Result<(u32, Change), Fault> {
         let off = self.offset(gpa, size)?;
         let none = |v: u32| Ok((v, Change::NONE));
@@ -292,9 +257,8 @@ impl Vplic {
         }
     }
 
-    /// An `Exit::Mmio` write inside the window. Priorities, enables and
-    /// thresholds can raise or lower a line; a write of the claim register is
-    /// a completion.
+    /// An `Exit::Mmio` write inside the window. Priority, enable, and threshold
+    /// can move a line; writing claim completes.
     pub fn mmio_write(&mut self, gpa: u64, size: u8, val: u32) -> Result<Change, Fault> {
         let off = self.offset(gpa, size)?;
         Ok(match off {

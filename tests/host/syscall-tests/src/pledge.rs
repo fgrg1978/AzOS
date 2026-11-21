@@ -182,7 +182,7 @@ mod ring {
     /// An entry of `opcode` with a length of 8 where the opcode reads one.
     fn sqe(opcode: u16) -> SqEntry {
         let param2 = if azos_abi::io_ring::sqe_fields(opcode, false) & azos_abi::io_ring::SQE_P2 != 0 { 8 } else { 0 };
-        SqEntry { opcode, flags: 0, param0: 0, param1: 0, param2, addr: 0, reg: 0, user_data: 0x91ed }
+        SqEntry { opcode, flags: 0, param0: 0, param1: 0, param2, addr: 0, reg: 0, param3: 0, user_data: 0x91ed }
     }
 
     /// A ring of `owner` (a kernel-style one: no user page table), and its page.
@@ -376,6 +376,25 @@ fn a_retired_op_is_unsupported() {
             }
             .to_syscall_ret(),
             "retired op {o:#06x}"
+        );
+    }
+}
+
+/// Every op of the reserved debug class answers `Unsupported` on the caller's
+/// own domain, the numbers past the six named ones included.
+///
+/// **Canary.** `debug-class-live-canary` serves the class: the call answers 0.
+#[test]
+fn debug_ops_are_refused() {
+    let _g = serial();
+    let named = azos_abi::invoke::reserved_op::DEBUG_OPS;
+    let all = named.iter().copied().chain((7..=255u8).map(|n| op(CapKind::Domain, azos_abi::invoke::reserved_op::CLASS_DEBUG, n)));
+    for o in all {
+        let mut out = SyscallOut::new();
+        assert_eq!(
+            sys_invoke(SELF, INVOKE_REGS | o as u64, 0, 0, 0, 0, &mut out),
+            Status::Unsupported.to_syscall_ret(),
+            "debug op {o:#06x}"
         );
     }
 }

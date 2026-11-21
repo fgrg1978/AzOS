@@ -18,6 +18,10 @@ stamp = []
 canary-stamp-no-seq-check = ["stamp"]
 # The producer stamps an item it dropped as if it had published it (rings-tests).
 canary-stamp-dropped = ["stamp"]
+# The trace region header check takes another major (libsys-tests `trace_ring`).
+trace-major-ignored-canary = []
+# The trace region header check takes only its own minor (libsys-tests `trace_ring`).
+trace-minor-exact-canary = []
 # Canaries for tests/host/rings-tests: each breaks one check on purpose so the
 # test that guards it must go red. Never enabled in a kernel build.
 canary-no-recheck = []

@@ -791,7 +791,8 @@ mod tests {
             (Rule::KeyRotation, 102, "key-rotation"),
             (Rule::MsiDrop, 103, "msi-drop"),
             (Rule::IrqInline, 104, "irq-inline"),
-            (Rule::BootMetaRepair, 105, "boot-meta-repair"),
+            (Rule::WaitDepth, 105, "wait-depth"),
+            (Rule::BootMetaRepair, 106, "boot-meta-repair"),
         ];
         assert!(azos_decision::RULES.len() >= all.len(), "a pinned rule lost its entry");
         for &(rule, num, name) in all {

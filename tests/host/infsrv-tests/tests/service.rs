@@ -386,19 +386,27 @@ fn what_cannot_be_served_is_refused_and_gives_its_capabilities_back() {
     assert_eq!(svc.borrow().broker.journal.total(), 0, "nothing was admitted or refused");
 }
 
-/// The accelerator form of the interface is not driven by this service: `attach`
-/// says `UNSUPPORTED` and gives the three objects back; `detach`, with nothing
-/// attached, has nothing to stop.
+/// The accelerator form of the interface is unstable and not driven by this
+/// service: unserved, `attach` and `detach` answer `Unsupported` and the three
+/// objects are given back. Built to serve unstable ops, `attach` says
+/// `UNSUPPORTED` and gives them back itself, and `detach` has nothing to stop.
+///
+/// **Canary.** `refused-caps-kept-canary`: the refused objects are kept, red.
 #[test]
 fn the_queue_form_is_unsupported_and_gives_its_objects_back() {
     let mut r = rig();
     let b = three();
     let svc = RefCell::new(service(&mut r.arena, &r.host, limits(), &[b], None));
     let mut c = InferClient::new(Loopback { svc: &svc, badge: Some(BADGE), clock: 0 });
-    let out = c.attach(Cap::<CmdQueue>::from_raw(30), Cap::<DoneQueue>::from_raw(31), Cap::<Arena>::from_raw(32)).unwrap();
-    assert_eq!(out.code, outcome::UNSUPPORTED);
+    let out = c.attach(Cap::<CmdQueue>::from_raw(30), Cap::<DoneQueue>::from_raw(31), Cap::<Arena>::from_raw(32));
     assert_eq!(*r.host.released.borrow(), [30, 31, 32]);
-    assert!(c.detach().unwrap().is_ok());
+    if azos_idl::SERVE_UNSTABLE {
+        assert_eq!(out.unwrap().code, outcome::UNSUPPORTED);
+        assert!(c.detach().unwrap().is_ok());
+    } else {
+        assert_eq!(out, Err(IdlError::Unsupported));
+        assert_eq!(c.detach(), Err(IdlError::Unsupported));
+    }
 }
 
 /// A request for an interface the endpoint does not serve, or for an op that

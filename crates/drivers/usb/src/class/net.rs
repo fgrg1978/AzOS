@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What a USB network function is to the NIC adapter of the kernel
-//! (`crates/drivers/usb-net/src/usb_net.rs`): one trait, so a CDC-ECM/NCM
-//! function ([`super::cdc::CdcNet`]) and a vendor one ([`super::smsc95xx`])
-//! become a NIC through the same adapter, the same lock and the same turn of
-//! the `usb` task.
+//! What a USB network function is to the kernel NIC adapter
+//! (`crates/drivers/usb-net`): CDC-ECM/NCM and SMSC LAN95xx share one trait,
+//! one lock and one turn of the `usb` task.
 
 use super::cdc::SendError;
 use super::{Claim, Match, UsbClass, UsbDevice};
@@ -27,9 +25,7 @@ pub trait NetFunction: UsbClass {
     fn rx_pending(&self) -> bool;
     /// A transfer went into a pipe since the last call.
     fn take_submitted(&mut self) -> bool;
-    /// The claim whose port is owed a strike because the driver gave up on
-    /// its device: the adapter charges it with that claim's session
-    /// ([`UsbDevice::misbehaved`]), once.
+    /// Claim whose port is owed one strike ([`UsbDevice::misbehaved`]), if the driver gave up.
     fn strike_owed(&mut self) -> Option<Claim>;
     /// The function's MAC address; all-zero while it is not ready.
     fn mac(&self) -> [u8; 6];
@@ -37,9 +33,6 @@ pub trait NetFunction: UsbClass {
     fn send(&mut self, frame: &[u8]) -> Result<(), SendError>;
     /// The next received frame into `out`; its length, 0 when none waits.
     fn recv(&mut self, out: &mut [u8]) -> usize;
-    /// Hand the device what [`NetFunction::send`] queued: a function that
-    /// packs frames into blocks closes the open one and submits it (so
-    /// frames sent between two rings share a block); the others sent each
-    /// frame at once.
+    /// Submit what [`NetFunction::send`] queued. A function that packs frames closes the open block here.
     fn ring(&mut self);
 }

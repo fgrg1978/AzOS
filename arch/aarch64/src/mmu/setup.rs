@@ -2,10 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Identity-map MMU enable for early aarch64 boot.
 //!
-//! In the arch crate so the kernel and any other bare-metal binary
-//! linking against `arch-aarch64` share the same VMSAv8-64 setup
-//! instead of reimplementing it.
-//!
 //! The layout is an L1 → L2 → L3 split (4 KiB granule shown):
 //!
 //! ```text
@@ -26,11 +22,8 @@
 //! root-level block is not used there: VMSAv8-64 has none at L1 for those
 //! granules without 52-bit addressing.
 //!
-//! Two `Option<u64>` knobs in [`IdentityMapConfig`] let the caller
-//! flag the *physical* addresses of one user-code page and one
-//! user-stack page (typically one symbol from a `.user_text`
-//! section and one from `.user_bss`). Those L3 entries get
-//! AP=01; everything else stays kernel-only.
+//! [`IdentityMapConfig`] names one user-code page and one user-stack page
+//! by physical address. Those L3 entries get AP=01; the rest stay kernel-only.
 
 #[cfg(target_arch = "aarch64")]
 use crate::sysregs;
@@ -56,7 +49,7 @@ impl PageTable {
 const _: () = assert!(core::mem::size_of::<PageTable>() == PAGE_SIZE as usize);
 const _: () = assert!(core::mem::align_of::<PageTable>() == PAGE_SIZE as usize);
 
-// ── Bit-encoding constants (Arm ARM §D8.3) ───────────────────────
+// Descriptor bits: Arm ARM §D8.3.
 
 /// Common low bits for L1/L2 block descriptors: valid + block + AF.
 const BLOCK_BASE: u64 = 1 | (1 << 10);
@@ -78,9 +71,7 @@ const UXN: u64 = 1 << 54;
 /// `PXN` (bit 53) — Privileged eXecute-Never.
 const PXN: u64 = 1 << 53;
 
-/// The granule this build boots with, and the sizes the tables below derive
-/// from it. At 4 KiB these are the literals this file used to carry: 12, 512
-/// entries, 2 MiB L2 blocks, 1 GiB root slots.
+/// The granule this build boots with, and the table sizes derived from it.
 const G: crate::mmu::Granule = crate::mmu::GRANULE;
 const PAGE_SHIFT: u64 = G.page_shift as u64;
 const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
@@ -93,29 +84,16 @@ const WINDOW: u64 = crate::mmu::BOOT_WINDOW;
 const WINDOW_BLOCKS: usize = (WINDOW / L2_BLOCK_SIZE) as usize;
 const _: () = assert!(WINDOW_BLOCKS >= 1 && WINDOW % L2_BLOCK_SIZE == 0);
 
-/// `MAIR_EL1` and the indices into it come from `crate::mmu`, the single
-/// source — see `mmu::MAIR_VALUE`. They used to be written out here as well,
-/// and `mmu/mod.rs` held its own opposite view of the indices.
+/// `MAIR_EL1` and its indices come from `crate::mmu` (`MAIR_VALUE`).
 // Gated like `sysregs` above: this crate is also compiled inside the riscv64
 // workspace, where the identity-map code below is cfg'd out and an ungated
 // import is an unused-import warning — which the gate counts as a failure.
 #[cfg(target_arch = "aarch64")]
 use crate::mmu::{MAIR_IDX_DEVICE, MAIR_IDX_NORMAL, MAIR_VALUE};
 
-/// `TCR_EL1.AS` (bit 36) — 0 selects an 8-bit ASID, 1 selects 16-bit.
-///
-/// every `switch_pt`/`write_ttbr0_el1`
-/// call in this crate already carries a full `u16` ASID
-/// (`api_impl::Mmu::switch_pt`, `sysregs::write_ttbr0_el1`) — the Rust
-/// side has always been able to express 256..65535, hardware was just
-/// told (`AS = 0`) to ignore the top 8 bits of whatever it was handed.
-/// With `AS = 0`, a task assigned ASID 257 tags its TLB entries as ASID 1
-/// — a cross-task translation aliasing hazard the moment `crates/core/mm`'s
-/// allocator hands out an ASID past 255 (unit 09/L1's own scope, not
-/// re-verified here). Safe to set unconditionally: on an implementation
-/// that only supports 8-bit ASIDs (`ID_AA64MMFR0_EL1.ASIDBits == 0`) this
-/// bit is defined RES0 — writing 1 has no effect, never a fault, so no
-/// feature probe is needed the way `IPS` (below) requires one.
+/// `TCR_EL1.AS` (bit 36): 1 selects a 16-bit ASID. With `AS = 0`, ASID 257
+/// tags TLB entries as ASID 1. `ID_AA64MMFR0_EL1.ASIDBits == 0` makes the bit
+/// RES0, so writing 1 never faults and needs no probe (unlike `IPS`).
 const TCR_AS: u64 = 1 << 36;
 
 /// `TCR_EL1` for a 39-bit input range over TTBR0 only. Does NOT include
@@ -132,54 +110,27 @@ const TCR_VALUE: u64 = G.tsz()             // T0SZ → walk starts at L1 (25 at 
     | (1 << 23)                            // EPD1   disable TTBR1 walks
     | TCR_AS;                              // AS     16-bit ASID
 
-/// `ID_AA64MMFR0_EL1.PARange` (bits `[3:0]`) — the encoded field value IS
-/// the `TCR_EL1.IPS` value to program (ARM ARM: same encoding, 0..=7, NOT
-/// a bit count needing translation). without this, `IPS` stayed `0`
-/// (32-bit physical addresses only) on every CPU regardless of what it
-/// actually supports — RAM at or above 4 GiB is architecturally
-/// unmappable under stage-1 translation until this is set, independent of
-/// how much RAM the platform has (QEMU virt's default is well under 4
-/// GiB, so this was never observed to fail on the boards this kernel
-/// targets — it is a correctness gap real hardware with more RAM would
-/// hit, not a QEMU-observable one).
+/// `ID_AA64MMFR0_EL1.PARange` (bits `[3:0]`), the same encoding as
+/// `TCR_EL1.IPS` (0..=7, not a bit count). `IPS = 0` is 32-bit physical
+/// addresses only, so RAM at or above 4 GiB cannot be mapped.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 fn ips_field() -> u64 {
-    // Clamp to 5 (48-bit PAs, IPS=0b101) even if `PARange` reports more.
-    // QEMU `-cpu max` reports PARange=6 (52-bit) here, but a 52-bit `IPS`
-    // under a 4 KiB granule is only valid with FEAT_LPA2 engaged
-    // (`TCR_EL1.DS` — a bit this crate never sets; `mmu::setup`'s 3-level
-    // 4 KiB-granule walk was never built for LPA2's 5-level scheme), so
-    // writing `IPS=6` here would be programming a mode this crate's own
-    // page tables do not implement. QEMU tolerates it (it clamps
-    // internally); nothing this kernel targets has more than 48 bits of
-    // real physical address space, so 5 loses nothing.
+    // Clamp to 5 (48-bit). PARange 6 is 52-bit and legal at 4 KiB only with
+    // FEAT_LPA2 (`TCR_EL1.DS`), which these 3-level tables do not set.
+    // QEMU `-cpu max` reports 6 and clamps; writing 6 would ask for a walk
+    // this crate does not build.
     core::cmp::min(sysregs::read_id_aa64mmfr0_el1() & 0xF, 5)
 }
 
-/// [`TCR_VALUE`] plus this CPU's own `IPS`, read fresh each call rather
-/// than cached: called once per PE that programs `TCR_EL1` (the primary
-/// via [`enable_identity_map`], each secondary via [`enable_kernel_map`]),
-/// and nothing in this crate assumes every PE reports the same `PARange`
-/// (true on every SoC this kernel targets, but this function does not
-/// have to assume it to stay correct on one that does not).
-///
-/// Gated the same as [`ips_field`] (`target_os = "none"`, not just
-/// `target_arch`) rather than this file's usual `target_arch`-only gate —
-/// this is the one function here that reads a real EL1-only register, so
-/// it needs the stricter guard `features::detect` documents; every OTHER
-/// function in this file is asm the riscv64/host builds never reach
-/// anyway (they just don't get compiled for those targets), so the looser
-/// gate elsewhere has never been exercised on the aarch64 HOST target the
-/// way this one would be if it shared that gate.
+/// [`TCR_VALUE`] plus this PE's `IPS`. Read each call: PEs need not report
+/// the same `PARange`. `target_os = "none"`, not `target_arch` alone: the
+/// host is aarch64 at EL0, where `ID_AA64MMFR0_EL1` is illegal.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 fn tcr_value_for_this_cpu() -> u64 {
     TCR_VALUE | (ips_field() << 32)
 }
 
-/// Stub for every target that is not bare-metal aarch64 (the riscv64
-/// workspace target, and the aarch64 HOST target — `target_os` is not
-/// `"none"` there, see [`ips_field`]'s doc for why that distinction
-/// matters for an EL1-only register).
+/// Host stub: no EL1 ID read.
 #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 fn tcr_value_for_this_cpu() -> u64 { TCR_VALUE }
 
@@ -430,34 +381,18 @@ pub unsafe fn enable_identity_map(_cfg: IdentityMapConfig) {
     unreachable!("enable_identity_map() is aarch64-only")
 }
 
-/// Turn this PE's MMU on against an ALREADY-BUILT page table — the
-/// secondary-core counterpart of [`enable_identity_map`], which instead
-/// builds fresh L1/L2/L3 tables. SMP bring-up (Phase 4) needs this because a
-/// secondary PE cannot build the kernel's real page table itself: that table
-/// is `crates/core/mm::vmm`'s PMM-backed, W^X-enforced one, and getting its root
-/// physical address the normal way (`vmm::kernel_pagetable()`) takes a
-/// `Mutex` — a compare-exchange, which is CONSTRAINED UNPREDICTABLE against
-/// Device memory with THIS PE's own MMU still off. The physical address must
-/// instead reach this PE by a route that is safe to read pre-MMU: a plain
-/// (non-exclusive) load of a value the primary published after enabling
-/// paging itself — see `kernel::entry::aarch64::SECONDARY_TTBR0_PA` and its
-/// call site.
+/// Turn this PE's MMU on against a page table the primary already built.
+/// Reading `vmm::kernel_pagetable()` takes a `Mutex`, and a compare-exchange
+/// is CONSTRAINED UNPREDICTABLE against Device memory while this PE's MMU
+/// is off, so the PA arrives as a plain load (`SECONDARY_TTBR0_PA`).
 ///
-/// Same `MAIR_EL1`/`TCR_EL1` encoding as [`enable_identity_map`] (the single
-/// source, `crate::mmu::MAIR_VALUE` + this file's own `TCR_VALUE`) — every PE
-/// must agree on how attribute indices decode, or a page one PE reads as
-/// Normal cacheable another reads as Device. Only `TTBR0_EL1` differs per
-/// caller.
+/// Same `MAIR_EL1` / `TCR_EL1` as [`enable_identity_map`]: every PE must
+/// decode attribute indices the same way. Only `TTBR0_EL1` differs.
 ///
 /// # Safety
-/// Caller must be at EL1, VBAR_EL1 must already be installed (a fault before
-/// this returns is implementation-defined with the MMU still off), and
-/// `ttbr0_pa` must be the physical address of a page table already valid for
-/// EVERY PE that will ever dereference it through this mapping — i.e. built
-/// and fully published (arch-aarch64 has no cache-maintenance step here
-/// because QEMU needs none; real silicon's caller must `dc cvac`/`dsb` the
-/// table before handing this PA to a second PE — see this function's owning
-/// task's report).
+/// Caller is at EL1 with `VBAR_EL1` installed. `ttbr0_pa` is a table already
+/// valid for every PE that will walk it. Real silicon must `dc cvac` / `dsb`
+/// the table before a second PE is handed the PA; QEMU needs none.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 pub unsafe fn enable_kernel_map(ttbr0_pa: usize) {
@@ -474,18 +409,11 @@ pub unsafe fn enable_kernel_map(ttbr0_pa: usize) {
         );
 
         sysregs::write_mair_el1(MAIR_VALUE);
-        // **Preserve this PE's upper half if it is live.** `TCR_VALUE`
-        // describes TTBR0 only and sets `EPD1`, which DISABLES TTBR1 walks.
-        // Writing it verbatim on a PE whose PC is already a high VA pulls the
-        // ground out from under the next instruction, and the fault cannot be
-        // reported either — the vector base is high too. That is exactly how
-        // a secondary died here: it printed its way to this call
-        // and never returned.
-        // this PE's own IPS (`tcr_value_for_this_cpu`, not the bare
-        // `TCR_VALUE` constant) — PARange can in principle differ per PE
-        // (asymmetric SoC), and even where it does not, `IPS = 0` on every
-        // secondary the same way it used to be on the primary is the same
-        // "32-bit PAs only" gap this fix closes there.
+        // `TCR_VALUE` sets `EPD1`, which disables TTBR1. Writing that on a
+        // PE whose PC and vector base are already high VAs faults the next
+        // instruction with nowhere to report it. Keep the live upper-half
+        // fields. IPS comes from this PE: PARange can differ, and 0 is
+        // 32-bit PAs only.
         let base = tcr_value_for_this_cpu();
         let prev = sysregs::read_tcr_el1();
         let tcr = if prev & crate::mmu::TCR_EPD1 == 0 {
@@ -513,11 +441,7 @@ pub unsafe fn enable_kernel_map(_ttbr0_pa: usize) {
     unreachable!("enable_kernel_map() is aarch64-only")
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// TTBR1_EL1 alias — aarch64 parity program, "move the kernel into TTBR1".
-// See `crate::mmu`'s own module doc on `KERNEL_VA_OFFSET`/`TCR_TTBR1_BITS`
-// for the field encoding this function programs.
-// ─────────────────────────────────────────────────────────────────────────
+// TTBR1 alias. Field encoding: `KERNEL_VA_OFFSET` / `TCR_TTBR1_BITS`.
 
 /// `TTBR1_EL1` right after [`enable_ttbr1_alias`] installs it — read by
 /// `kernel_main`'s `[AARCH64-TTBR1]` boot marker and, cross-crate, by
@@ -565,38 +489,15 @@ pub struct ImageAlias {
 /// TTBR1 walks (`TCR_EL1.EPD1 = 0`, `T1SZ`/`TG1`/`IRGN1`/`ORGN1`/`SH1`
 /// programmed per `crate::mmu::TCR_TTBR1_BITS`).
 ///
-/// ## What this is: the bootstrap alias the kernel jumps THROUGH
+/// A standalone early-boot table, not `KERNEL_PT`. `boot.S` adds
+/// `KERNEL_VA_OFFSET` to PC, `VBAR_EL1` and `SP` and branches high through
+/// it. `enable_paging` then installs the real kernel table in `TTBR1_EL1`.
 ///
-/// This is a **standalone early-boot table** — its own L1/L2/L3, built
-/// once, separate from the kernel's real page table (`crates/core/mm::vmm`'s
-/// `KERNEL_PT`). It covers 1 GiB above `base_pa` and exists for exactly
-/// one purpose: to give `boot.S` a valid upper-half mapping to land in
-/// when it adds `KERNEL_VA_OFFSET` to the PC, `VBAR_EL1` and `SP` and
-/// branches high. Nothing dereferences memory through it after that.
-///
-/// **Its life ends inside `kernel_main`.** Once `crates/core/mm::vmm::init`
-/// has built the real kernel table keyed on HIGH virtual addresses,
-/// `enable_paging` installs it with `ARCH.switch_kernel_pt()` — which on
-/// this ISA writes `TTBR1_EL1` — and this alias is never consulted again.
-/// `install_device_only_ttbr0()` then reduces `TTBR0_EL1` to the recorded
-/// MMIO windows alone. From that point the kernel cannot reach RAM by
-/// physical address at all, which is the property the migration was for.
-///
-/// **Why the entries here are not `PXN`.** They used to be. The kernel
-/// FETCHES through this mapping the instant `boot.S` branches high, so a
-/// privileged-execute-never alias faults on the first instruction after
-/// the jump. `UXN` stays: EL0 has no business here.
-///
-/// **Why a separate table rather than repointing the real one.** Keeping
-/// them separate is what let the two halves land in the same step without
-/// a window where they disagreed. Repointing `KERNEL_PT`'s leaves to high
-/// VAs while the PC was still low would have left every low-VA lookup
-/// silently missing — and worse, `enforce_wx` would have kept reporting
-/// W^X enforced on a table the hardware no longer consulted for the
-/// kernel's own fetches. An earlier attempt did exactly that: the W^X row
-/// stayed green because it inspects table entries, and only the guard
-/// probe — which provokes a real fault — caught that the protections had
-/// been nullified. See [`crate::mmu::KERNEL_VA_OFFSET`].
+/// The entries are not `PXN`: the kernel fetches through this mapping the
+/// instant the branch lands. `UXN` stays set. A separate table, not a
+/// repoint of `KERNEL_PT`: rewriting those leaves while the PC is still low
+/// would make low-VA lookups miss, and `enforce_wx` would still report the
+/// table the hardware no longer fetches through.
 ///
 /// # Safety
 /// Caller must be at EL1, after [`enable_identity_map`] has already

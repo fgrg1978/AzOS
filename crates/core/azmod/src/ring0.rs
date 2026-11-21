@@ -54,6 +54,8 @@ pub trait Kernel {
     fn revoke(&mut self, caps: u32);
     /// Call the entry at `addr` with `grants`.
     fn enter(&mut self, addr: u64, grants: &[Grant]) -> i32;
+    /// The build defences the kernel has, which its modules must have too.
+    fn hardening(&self) -> u8;
 }
 
 /// The ring-0 platform over `K`.
@@ -160,5 +162,9 @@ impl<K: Kernel> Platform for Ring0<K> {
 
     fn direct(&self) -> bool {
         true
+    }
+
+    fn hardening(&self) -> u8 {
+        self.kernel.hardening()
     }
 }

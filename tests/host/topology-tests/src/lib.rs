@@ -7221,6 +7221,10 @@ mod topo_rows_c;
 #[cfg(test)]
 mod format_version;
 
+// The reserved CAPS.TOML keys, the effect-raise rule and the lx USB region.
+#[cfg(test)]
+mod reserved_keys;
+
 // SUBTREE-POLICY: the shell's `[policy.shjobs]` row in the built-in topology.
 #[cfg(test)]
 mod subtree_policy;
@@ -8145,7 +8149,7 @@ mod auditor_tests {
 // The contract levels this suite was reviewed against (tools/lint/api_surface.py).
 const _: () = assert!(azos_arch_api::API_LEVEL == 1);
 const _: () = assert!(azos_drv_api::API_LEVEL == 1);
-const _: () = assert!(azos_devif::API_LEVEL == 1);
+const _: () = assert!(azos_devif::API_LEVEL == 2);
 const _: () = assert!(azos_hwbus::API_LEVEL == 1);
 const _: () = assert!(azos_idl::API_LEVEL == 1);
 const _: () = assert!(azos_topology::API_LEVEL == 1);

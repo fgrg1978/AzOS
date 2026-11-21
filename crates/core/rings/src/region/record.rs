@@ -94,7 +94,9 @@ pub const VERSION_OF: Version = Version::new(1, 0);
 pub const VERSION: u32 = VERSION_OF.major as u32 | (VERSION_OF.minor as u32) << 16;
 /// The surface a [`FormatError`] of the region names.
 pub const SURFACE: &str = "records";
-/// Rings a region can describe.
+/// Rings a region can describe. Eight is the whole budget: a ring a later
+/// source adds beyond the sources below is a region of its own, not a ninth
+/// ring of this one.
 pub const MAX_RINGS: usize = 8;
 /// Bytes of the region header, the ring table included.
 pub const HDR_BYTES: usize = 192;
@@ -133,6 +135,25 @@ pub const SOURCE_DECISION: u8 = 2;
 pub const SOURCE_TELEMETRY: u8 = 3;
 /// The security records, hash-chained and sealed (`azos_seclog`).
 pub const SOURCE_SECURITY: u8 = 4;
+/// The number reserved for the security telemetry ring (`MemObj klog.tel`):
+/// no producer and no ring in this layout. Not [`SOURCE_TELEMETRY`], which is
+/// the actuation telemetry.
+pub const SOURCE_SECTEL: u8 = 5;
+
+const _: () = {
+    let s = [SOURCE_KLOG, SOURCE_DECISION, SOURCE_TELEMETRY, SOURCE_SECURITY, SOURCE_SECTEL];
+    let mut i = 0;
+    while i < s.len() {
+        let mut j = i + 1;
+        while j < s.len() {
+            assert!(s[i] != s[j], "two record sources share a number");
+            j += 1;
+        }
+        assert!(s[i] != 0 && (s[i] as usize) <= MAX_RINGS);
+        i += 1;
+    }
+    assert!(SOURCE_SECTEL == 5);
+};
 
 /// What every record carries, whatever its source.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

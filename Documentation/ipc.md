@@ -435,7 +435,7 @@ flag, fences and re-reads the index; a waker stores the index, fences and reads
 the flag), and in the kernel because the futex compares the index word with the
 value the sleeper last saw under the same lock the wake takes.
 
-**Trace region.** A header (`HDR_MAGIC` "KTR1", version, record size 32,
+**Trace region.** A header (`HDR_MAGIC` "KTR1", version `major.minor` (a reader takes any minor of its major, refuses another major), record size 32,
 rings, entries, policy, timestamp source and rate, compiled classes, runtime
 mask) followed by one ring per CPU (at most `TRACE_MAX_CPUS` = 64). Each ring
 has a tail word the consumer writes, a drops word the producer writes, and
@@ -444,6 +444,7 @@ A record is published by its own `seq`; there is no shared head or doorbell,
 and the reader polls. Policy `POLICY_DROP` refuses the newest record when full;
 `POLICY_OVERWRITE` never refuses and the reader counts records overwritten under
 it as lost. The producer treats everything the reader can write as untrusted.
+The fourth argument of the IPC call and reply events is the flow id of the request chain (0: none; written 0 until a minter exists).
 
 `azos_channel::Channel<T>` (`crates/core/channel`) is a `Log` of one slot plus a
 timestamp, with a publisher that masks preemption around a store.

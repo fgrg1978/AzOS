@@ -1,28 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `lsusb`-style listing: the first class driver, and the proof that the
-//! class-driver interface carries a real one.
-//!
-//! [`Lister`] is a watcher ([`Scope::Device`], matches every device). The core
-//! offers it each device that finishes enumeration through
-//! [`UsbClass::attach`] and tells it when the device goes through
-//! [`UsbClass::detach`]; it keeps one [`Row`] per device slot. It claims no
-//! interface and opens no pipe, so it holds exactly what a device-scope claim
-//! grants: the identity the core passed. The rows are not a file: the kernel
-//! publishes them through the introspection tree
-//! (`usb/dev0 .. devN`, behind the crate feature `inspect`), and a reader
-//! walks the tree with loads.
-//!
-//! ```text
-//! usb/devices                      devices present
-//! usb/changes                      attach and detach events seen
-//! usb/devN/{present, vendor, product, class, speed, root_port}   N = slot - 1
-//! ```
-//!
-//! The tree has a fixed shape (one `devN` per slot of the device table), so a
-//! plug or an unplug rewrites values and never rebuilds the tree. Each slot
-//! costs 7 nodes (`INSPECT_PUBLIC_PAGES` holds about 32 per page); `class` is
-//! the device descriptor's class, 9 for a hub.
+//! Watcher ([`crate::class::Scope::Device`]): one [`Row`] per slot, no pipe.
+//! The kernel publishes a fixed `usb/devN` tree (`inspect`); plug and unplug
+//! rewrite values. `class` is the device descriptor's (9 for a hub). `devN`
+//! is slot − 1.
 
 use azos_devif::outcome::OK;
 use azos_devif::Out;
@@ -40,16 +21,14 @@ pub struct Row {
     pub class: u8,
     pub subclass: u8,
     pub protocol: u8,
-    /// The slot context's speed number (1 full, 2 low, 3 high, 4 super, 5
-    /// super plus).
+    /// Slot-context speed (1 full, 2 low, 3 high, 4 super, 5 super plus).
     pub speed: u8,
     pub root_port: u8,
 }
 
 pub struct Lister {
     rows: [Row; MAX_DEVICES],
-    /// Attach and detach events seen, for a reader to tell that something
-    /// changed.
+    /// Attach and detach events seen.
     changes: u64,
 }
 
@@ -189,8 +168,7 @@ mod tree {
         Ok(Ids { devices, changes, dev })
     }
 
-    /// Write every value from the lister's rows; the number of values that
-    /// could not be written.
+    /// Write every value from the lister's rows. Returns how many could not be written.
     pub fn refresh(w: &Writer<'_>, ids: &Ids, l: &Lister) -> u32 {
         let mut bad = 0;
         let mut put = |id: NodeId, v: u64| {

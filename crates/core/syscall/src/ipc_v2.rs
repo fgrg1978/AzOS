@@ -428,13 +428,18 @@ fn call_task_served(
     // server, on the caller's reservation (`azos_sched::rt` proxy execution).
     // One without a deadline lends nothing, as before.
     let lend = eff != 0;
-    let Some(handle) =
-        fastcall::call_v2_msg(caller_idx, caller_tid, dest, first_words(&p), moved_cap, lend, badge, &p, fits_regs)
-    else {
-        azos_ipc::endpoint::refund_dest(caller_tid, &dest);
-        give_back(server, caller_tid, &xs[..nx], got);
-        return REFUSED;
-    };
+    let handle =
+        match fastcall::call_v2_msg(caller_idx, caller_tid, dest, first_words(&p), moved_cap, lend, badge, &p, fits_regs) {
+            Ok(h) => h,
+            Err(e) => {
+                azos_ipc::endpoint::refund_dest(caller_tid, &dest);
+                give_back(server, caller_tid, &xs[..nx], got);
+                return match e {
+                    fastcall::NoCall::Deadlock => Status::Deadlock.to_syscall_ret(),
+                    fastcall::NoCall::Refused => REFUSED,
+                };
+            }
+        };
 
     // The wait: the v1 arm's, without its census (same bound, same rule for
     // spurious wakes; a forced kill spends the turns without blocking).

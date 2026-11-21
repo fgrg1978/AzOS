@@ -1,28 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! How many times a physical port may fail to bring a device up before it is
-//! left alone for a while. Enumeration runs inside the host's service turn, so
-//! a device or hub that never answers (or one that toggles its connection to
-//! start the next attempt) must cost a bounded number of attempts, not every
-//! turn.
-//!
-//! A port is named by its root port and the route string of the device below
-//! it, which is the same whatever slot the device is given. Each failure
-//! delays the next attempt ([`BACKOFF_US`], doubled per failure); the
-//! [`BUDGET`]th failure in a row ignores the port for [`BAN_US`], after which
-//! it gets a new budget. A device that comes up clears its port's failures.
-//!
-//! A device that comes up and then breaks its class driver's contract (a
-//! keyboard that babbles until the driver gives up) is a strike against its
-//! port ([`PortBudget::strike`]). Strikes survive the device coming up again:
-//! the [`BUDGET`]th within [`STRIKE_MEMORY_US`] ignores the port for
-//! [`BAN_US`], so unplugging and plugging back does not start over.
+//! Per-port failure budget. A port is `(root port, route)`, independent of slot.
+//! Each failure backs off ([`BACKOFF_US`], doubled); the [`BUDGET`]th in a row
+//! ignores the port for [`BAN_US`]. Coming up clears failures. A class-driver
+//! give-up is a strike ([`PortBudget::strike`]) that survives replug: the
+//! [`STRIKES`]th within [`STRIKE_MEMORY_US`] bans the same way.
 
 pub const BUDGET: u8 = 3;
 /// The wait after the first failure; each further failure doubles it.
 pub const BACKOFF_US: u64 = 1_000_000;
-/// How long a port that used its budget or its strikes is ignored (Kconfig
-/// `USB_FAULT_BAN_S`).
+/// How long a port that used its budget or its strikes is ignored (`USB_FAULT_BAN_S`).
 pub const BAN_US: u64 = if cfg!(feature = "canary-limits-fixed") { 30_000_000 } else { azos_limits::USB_FAULT_BAN_S as u64 * 1_000_000 };
 /// How long a strike is remembered (Kconfig `USB_FAULT_WINDOW_S`).
 pub const STRIKE_MEMORY_US: u64 =
@@ -108,9 +95,7 @@ impl PortBudget {
         }
     }
 
-    /// The entry to replace when the table is full: the one whose delay ends
-    /// first, so a port that is being ignored is never forgotten for a newer
-    /// one. (Canary: round robin.)
+    /// Victim when the table is full: soonest delay, so a ban is not forgotten. (Canary: round robin.)
     fn victim(&mut self) -> usize {
         if cfg!(feature = "canary-budget-round-robin") {
             let i = self.next;
@@ -120,8 +105,7 @@ impl PortBudget {
         (0..ENTRIES).min_by_key(|&i| self.entries[i].until_us).unwrap_or(0)
     }
 
-    /// The hub on root port `root_port` with route `hub_route`, `tier` hubs
-    /// below the root, is gone: so are the failure records of the ports below it.
+    /// Drop failure records of ports below the hub at `root_port` / `hub_route`, `tier` hubs down.
     pub fn clear_below(&mut self, root_port: u8, hub_route: u32, tier: u8) {
         if cfg!(feature = "canary-budget-keeps-children") {
             return;
@@ -135,8 +119,7 @@ impl PortBudget {
         }
     }
 
-    /// The device on the port came up and then broke its class driver's
-    /// contract.
+    /// The device came up, then broke its class driver's contract.
     pub fn strike(&mut self, key: u64, now_us: u64) -> Failed {
         if cfg!(feature = "canary-no-strike") {
             return Failed::Retry;

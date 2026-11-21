@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The region's layout, which the kernel and the driver both compile.
-//!
-//! One page of header, then the rings (request, reply, events, and a pair per
-//! core pipe), then the class's own rings (`upper`), then the DMA window. Every
-//! ring is a [`SpscSlots`]: indices are free-running and masked, so whatever the
-//! other side writes there can reorder or lose items but never move an access
-//! outside the ring.
+//! The region's layout, compiled by both sides. One header page, then request,
+//! reply, event and per-pipe rings, then the class's rings (`upper`), then the
+//! DMA window. Each ring is a [`SpscSlots`]: free-running masked indices, so a
+//! bad write can reorder or drop but cannot land outside the ring.
 
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
@@ -27,10 +24,7 @@ pub const EVT_CAP: u32 = 16;
 /// The largest window a region carries (the header is not trusted with more).
 pub const MAX_WINDOW: usize = 1 << 28;
 const PAGE: usize = 4096;
-/// The window and the class's rings start on this boundary, and the window is a
-/// whole number of them: the largest page the kernel's allocator and an IOMMU
-/// map in (aarch64's 64 KiB granule), so the window is one mapping whatever the
-/// build's page size.
+/// Window and class-ring alignment: the largest IOMMU page (aarch64's 64 KiB granule), so the window is one mapping.
 pub const ALIGN: usize = 65536;
 const HEADER_WORDS: usize = 8;
 /// produced bumps, and a flag the side that sleeps sets.
@@ -215,6 +209,7 @@ impl View {
         self.door(ACK).load(Ordering::Acquire)
     }
 
+    /// Write a fresh header and empty rings at `base`.
     ///
     /// # Safety
     /// `base` must be the start of `layout.total` writable bytes that nobody
@@ -245,10 +240,8 @@ impl View {
         v
     }
 
-    /// is what this build of the contract writes and the class's own rings are
-    /// the size this build expects. The kernel wrote the header, but the check
-    /// is still the driver's: a stale region of an older layout must not be
-    /// walked with this one's offsets.
+    /// Header magic, version and sizes match this build, including the class rings.
+    /// The kernel wrote the header; the driver still checks, so a stale region is not walked with these offsets.
     ///
     /// # Safety
     /// `base` must be a readable mapping of at least `mapped` bytes.

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! [`ArchPlatform`] for aarch64: thin `#[inline]` wrappers over this crate's
-//! own modules, so a shared crate calls `ARCH.<method>` instead of naming
-//! `cache`/`sysregs` (which a new ISA would not have).
+//! [`ArchPlatform`] for aarch64: inline wrappers so a shared crate calls
+//! `ARCH.<method>` instead of this crate's module names.
 
 use crate::api_impl::Aarch64;
 use azos_arch_api::{ArchPlatform, Mmu, ThreadPointer};
@@ -172,9 +171,8 @@ impl ArchPlatform for Aarch64 {
         crate::seed::fill(out)
     }
 
-    /// `TTBR0_EL1`: ASID in bits 63:48 (`TCR_EL1.A1` = 0 takes it from
-    /// TTBR0), the table PA below. User leaves carry nG, so their TLB
-    /// entries are tagged with it (N12, Kconfig `TLB_RETAIN`).
+    /// `TTBR0_EL1`: ASID in bits 63:48 (`TCR_EL1.A1` = 0), table PA below.
+    /// User leaves are nG, so TLB entries carry the ASID (`TLB_RETAIN`).
     #[inline]
     fn user_root_word(&self, root_phys: usize, asid: u16) -> usize {
         ((asid as usize) << 48) | (root_phys & 0x0000_ffff_ffff_fffe)

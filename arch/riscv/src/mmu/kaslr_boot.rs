@@ -1,28 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The boot half of riscv64 virtual KASLR (Kconfig `KASLR`): gather the seed,
-//! choose the base, apply the relocations, build the boot root.
+//! Boot half of virtual KASLR: seed, base, relocations, boot root.
 //!
-//! **When it runs.** Once, on the boot hart, from `boot.S` (`_start`), after
-//! the BSS is cleared and before anything else reaches a pointer: `satp` is 0
-//! (bare), the PC is the image's physical address (the link address is the
-//! physical one, as it always was on riscv64), and every pointer-bearing word
-//! of the image still holds its link-time value: the relocations are what this
-//! applies. So everything reachable from [`riscv64_early_kaslr`] must not read
-//! such a word. That constrains the code, not the data:
+//! Once, on the boot hart, from `boot.S` after the BSS clear and before any
+//! other pointer is followed. `satp` is 0. The PC is the load address, which
+//! is also the link address, and every pointer-bearing word still holds its
+//! link-time value. Anything [`riscv64_early_kaslr`] reaches must not load
+//! such a word: addresses come from `boot.S` (`lla`) or `&raw` of a `static`
+//! here, never from a vtable or a function pointer in memory. No `panic!`,
+//! no fallible index, no formatting: the panic path loads a `Location` the
+//! relocations have not fixed. `azos_arch_api::kaslr` has the same rule.
 //!
-//!  * addresses reach these functions as arguments from `boot.S` (`lla`,
-//!    PC-relative, so they are the physical addresses the PC runs at), or as
-//!    the address of a `static` taken here with `&raw` (also PC-relative),
-//!    never through a vtable or a function pointer loaded from memory;
-//!  * no `panic!`, no indexing with a variable that could be out of range, no
-//!    formatting: the panic path loads a `Location` through a pointer the
-//!    relocations have not fixed yet. The shared arithmetic in
-//!    `azos_arch_api::kaslr` has the same rule.
-//!
-//! The code is PC-relative (`auipc`), so it runs at the low address it was
-//! linked for. A slide is then taken on the boot root: `boot.S` writes `satp`
-//! and jumps to the slid address (the bias this records).
+//! The code is PC-relative (`auipc`). `boot.S` writes `satp` and jumps to
+//! the slid address this records.
 
 use azos_arch_api::kaslr::{self as shared, Failure, SEED_DT, SEED_HW};
 

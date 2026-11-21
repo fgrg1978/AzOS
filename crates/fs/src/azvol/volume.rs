@@ -123,6 +123,9 @@ pub struct Volume<D: BlockDev> {
     pub(super) snaptab: Inode,
     pub(super) deadf: Inode,
     pub(super) group: Option<GroupSaved>,
+    /// Per slot, the highest generation a discarded group handed out: the
+    /// next create of that slot goes past it.
+    pub(super) reissued: BTreeMap<u64, u32>,
     pub(super) poisoned: bool,
     /// Asked before a snapshot is dropped; `None`: every drop goes ahead.
     pub(super) delete_gate: Option<super::DeleteGate>,
@@ -317,6 +320,7 @@ impl<D: BlockDev> Volume<D> {
             snaptab,
             deadf,
             group: None,
+            reissued: BTreeMap::new(),
             poisoned: false,
             delete_gate: None,
             report: MountReport { generation: sb.generation, slot, other_valid: found[1 - slot as usize].is_some(), bitmap_rebuilt: false },
@@ -620,7 +624,15 @@ impl<D: BlockDev> Volume<D> {
         } else {
             (self.sb.inode_slots, 0, 1, false)
         };
+        let igen = match self.reissued.get(&ino) {
+            Some(&past) if past >= igen => past.wrapping_add(1),
+            _ => igen,
+        };
         self.dir_add(dir, name, ino, kind as u8)?;
+        self.reissued.remove(&ino);
+        if let Some(g) = self.group.as_mut() {
+            g.created.push((ino, igen));
+        }
         if from_free {
             self.sb.free_head = next_free;
         } else {
@@ -663,6 +675,70 @@ impl<D: BlockDev> Volume<D> {
         })();
         self.core.privileged = false;
         r
+    }
+
+    /// The generation of in-use inode `ino`: it changes whenever the slot
+    /// is handed to a new file, so `(ino, igen)` names one file for the life
+    /// of the mount.
+    pub fn igen(&mut self, ino: u64) -> Result<u32, Error> {
+        self.begin()?;
+        self.live(ino, None)?;
+        Ok(self.inodes[&ino].igen)
+    }
+
+    /// Move the entry `name` of `dir` to `to_name` of `to_dir`: the same
+    /// inode under the new name, so whoever holds it by `(ino, igen)` follows
+    /// it. An entry already at the target is unlinked first (a file by a
+    /// file, a directory by an empty directory). A directory cannot move
+    /// beneath itself.
+    pub fn rename(&mut self, dir: u64, name: &[u8], to_dir: u64, to_name: &[u8]) -> Result<(), Error> {
+        self.begin()?;
+        if !dir::name_ok(to_name) {
+            return Err(Error::NameInvalid);
+        }
+        let src = self.lookup(dir, name)?;
+        self.live(to_dir, Some(Kind::Dir))?;
+        if src.kind == Kind::Dir {
+            let mut at = to_dir;
+            for _ in 0..self.sb.inode_slots {
+                if at == src.ino {
+                    return Err(Error::NameInvalid);
+                }
+                if at == ROOT_INO {
+                    break;
+                }
+                self.live(at, Some(Kind::Dir))?;
+                at = self.inodes[&at].link;
+            }
+        }
+        match self.lookup(to_dir, to_name) {
+            Ok(t) if t.ino == src.ino => return Ok(()),
+            Ok(t) => match (src.kind, t.kind) {
+                (Kind::File, Kind::File) | (Kind::Dir, Kind::Dir) => self.unlink(to_dir, to_name)?,
+                (Kind::File, _) => return Err(Error::IsDir),
+                _ => return Err(Error::NotDir),
+            },
+            Err(Error::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        // Loaded again: the lookups and the unlink may have dropped them from
+        // the cache.
+        self.live(to_dir, Some(Kind::Dir))?;
+        self.dir_add(to_dir, to_name, src.ino, src.kind as u8)?;
+        self.live(dir, Some(Kind::Dir))?;
+        // Found again: the add may have rewritten the block that holds it.
+        let (fb, rec, mut blk) = self.dir_find(dir, name)?.ok_or(Error::NotFound)?;
+        dir::remove(&mut blk, &rec);
+        self.dir_write_block(dir, fb, &blk)?;
+        if src.kind == Kind::Dir {
+            self.live(src.ino, Some(Kind::Dir))?;
+            let Volume { core, inodes, .. } = self;
+            let d = inodes.get_mut(&src.ino).ok_or(Error::NotFound)?;
+            d.link = to_dir;
+            d.gen = core.txn_gen();
+            d.dirty = true;
+        }
+        Ok(())
     }
 
     pub fn read(&mut self, ino: u64, off: u64, buf: &mut [u8]) -> Result<usize, Error> {

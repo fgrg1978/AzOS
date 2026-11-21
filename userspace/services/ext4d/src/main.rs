@@ -69,6 +69,9 @@ impl Dev {
     /// Read whole sectors at `sector` into `buf` (at most the ring's data window).
     fn sectors(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), IoError> {
         let sector = u32::try_from(sector).map_err(|_| IoError)?;
+        if buf.len() > self.ring.data_len() {
+            return Err(IoError);
+        }
         self.tag += 1;
         if !self.ring.block(false, self.badge, 0, buf.len() as u32, sector, self.tag) {
             return Err(IoError);
@@ -95,8 +98,8 @@ impl Dev {
                 }
             }
         }
-        // SAFETY: the ring's data window is `DATA_SIZE` bytes and `buf` is at
-        // most that (the callers split by it); the kernel finished writing it.
+        // SAFETY: the ring's data buffer is `data_len` bytes and `buf` is at
+        // most that (checked above); the kernel finished writing it.
         unsafe { core::ptr::copy_nonoverlapping(self.ring.data(), buf.as_mut_ptr(), buf.len()) };
         Ok(())
     }
@@ -107,13 +110,17 @@ impl Dev {
         if end > self.bytes {
             return Err(IoError);
         }
-        let mut bounce = [0u8; sys::ring::DATA_SIZE];
+        let mut bounce = [0u8; azos_abi::io_ring::DATA_SIZE];
+        let room = bounce.len().min(self.ring.data_len()) / SECTOR as usize * SECTOR as usize;
+        if room == 0 {
+            return Err(IoError);
+        }
         let mut at = off;
         while at < end {
             let first = at / SECTOR;
             let skip = (at % SECTOR) as usize;
             let want = ((end - at) as usize + skip).div_ceil(SECTOR as usize) * SECTOR as usize;
-            let chunk = want.min(bounce.len());
+            let chunk = want.min(room);
             self.sectors(first, &mut bounce[..chunk])?;
             let n = (chunk - skip).min((end - at) as usize);
             let o = (at - off) as usize;

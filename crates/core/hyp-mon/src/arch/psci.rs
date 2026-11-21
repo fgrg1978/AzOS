@@ -1,25 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! PSCI and SMC through the monitor (F3).
+//! PSCI and SMC filter.
 //!
-//! With `HCR_EL2.TSC` set, every SMC from EL1 traps here; an HVC on a PSCI
-//! function id lands here too (QEMU virt's conduit is HVC). The monitor runs
-//! an allow list, substitutes the entry point of `CPU_ON`/`CPU_SUSPEND`/
-//! `SYSTEM_SUSPEND` with its own so a powered-on or resumed PE re-enters the
-//! monitor before EL1, and refuses a spin-table board and a no-conduit SMP
-//! image. Anything off the list is refused and recorded.
-//!
-//! The forwarding conduit below the monitor is `smc #0`. On a machine with no
-//! EL3 firmware (QEMU virt without `secure=on`) the provider of PSCI below EL2
-//! is the open question flagged in the design; it is where the rows, when they
-//! run, prove or disprove the path.
+//! `HCR_EL2.TSC` traps every SMC from EL1. An HVC on a PSCI id is handled here
+//! too (QEMU virt's conduit is HVC). The allow list is enforced; anything else
+//! is refused and recorded. `CPU_ON`, `CPU_SUSPEND`, and `SYSTEM_SUSPEND`
+//! entry points are replaced with the monitor's, so a powered-on or resumed PE
+//! re-enters EL2 before EL1. Forwarding below the monitor is `smc #0`.
 
 use crate::state::HYP;
 use azos_hyp_api::{Kind, DENIED, NOT_SUPPORTED};
 use super::mmu::pe_slots;
 use super::ptcheck::affinity;
 
-// PSCI / SMCCC function ids (the 32- and 64-bit forms the kernel issues).
+// PSCI / SMCCC ids, 32- and 64-bit forms.
 const PSCI_VERSION: u64 = 0x8400_0000;
 const PSCI_CPU_OFF: u64 = 0x8400_0002;
 /// `power_state.StateType` (bit 16) of `CPU_SUSPEND`: a power-down state.
@@ -75,18 +69,16 @@ fn allowed(id: u64) -> bool {
 }
 
 /// A trapped SMC (EC 0x17). `HCR_EL2.TSC` makes this the only SMC path; the
-/// `hyp-tsc-off-canary` clears TSC in F3's init, so no SMC traps and R3 goes
-/// red. The handler advances ELR past the `smc` after it services it.
+/// `hyp-tsc-off-canary` clears TSC, so no SMC traps. Advances ELR past the `smc`.
 pub fn smc(regs: *mut u64, _esr: u64) {
     dispatch(regs, true);
-    // Skip the trapped `smc #0` so EL1 resumes after it.
+    // EL1 resumes after the trapped `smc`.
     let elr: u64;
     unsafe { core::arch::asm!("mrs {}, ELR_EL2", out(reg) elr) };
     unsafe { core::arch::asm!("msr ELR_EL2, {}", in(reg) elr + 4) };
 }
 
-/// A PSCI call arriving as an HVC (the non-monitor HVC from `sync::hvc`): the
-/// ELR already points past the `hvc`, so no adjustment.
+/// A PSCI call that arrived as an HVC. ELR already points past it.
 pub fn hvc_call(regs: *mut u64) {
     dispatch(regs, false);
 }
@@ -110,11 +102,9 @@ fn dispatch(regs: *mut u64, _trapped_smc: bool) {
     }
 }
 
-/// `CPU_ON(target, entry, context)`: substitute the entry with the monitor's
-/// secondary entry and keep the kernel's context for the target's slot (keyed
-/// by its full affinity), so the PE comes up at EL2 and the monitor resumes it
-/// at the one legal EL1 entry (F4 locks that entry; before the lock the first
-/// requested entry is taken as legal).
+/// `CPU_ON`: power the target on at the monitor's secondary entry, and keep
+/// the kernel's context in the slot keyed by its full affinity. Resume is the
+/// one legal EL1 entry. Before the lock, the first requested entry is legal.
 fn cpu_on(regs: *mut u64) {
     let target = reg(regs, 1);
     let entry = reg(regs, 2);
@@ -130,8 +120,7 @@ fn cpu_on(regs: *mut u64) {
         set(regs, 0, DENIED as u64);
         return;
     };
-    // Substitute: the PE powers on at the monitor's secondary entry with its
-    // slot as the context, and the monitor resumes it at the legal entry.
+    // Firmware sees the monitor entry and the slot; the monitor resumes at the legal entry.
     set(regs, 2, secondary_entry_pa());
     set(regs, 3, slot as u64);
     forward(regs);
@@ -141,11 +130,10 @@ fn cpu_on(regs: *mut u64) {
     }
 }
 
-/// `CPU_SUSPEND(state, entry, ctx)` / `SYSTEM_SUSPEND(entry, ctx)`: a
-/// power-down comes back through the monitor, so the entry is substituted and
-/// the kernel's context is kept under this PE's own slot (the slot, not the
-/// kernel's context, is what firmware hands back in x0). The two calls carry
-/// the entry one register apart.
+/// `CPU_SUSPEND` / `SYSTEM_SUSPEND`. A power-down returns through the monitor,
+/// so the entry is substituted and the kernel's context is kept in this PE's
+/// slot: firmware hands the slot back in x0, not the kernel's context. The
+/// entry sits one register apart in the two calls.
 fn suspend(regs: *mut u64, system: bool) {
     let (ei, ci) = if system { (1, 2) } else { (2, 3) };
     let entry = reg(regs, ei);
@@ -163,8 +151,8 @@ fn suspend(regs: *mut u64, system: bool) {
         set(regs, ei, secondary_entry_pa());
         set(regs, ci, slot as u64);
     }
-    // A power-down loses the core's state and brings it back through the entry: it pins
-    // again. Only a call that goes on to firmware drops the pin.
+    // A power-down loses core state and comes back through the entry, so it pins
+    // again. The pin drops only when the call is forwarded.
     if system || reg(regs, 1) & POWER_DOWN != 0 {
         super::pin::unpin_this_pe();
     }
@@ -190,8 +178,7 @@ fn forward(regs: *mut u64) {
 }
 
 fn secondary_entry_pa() -> u64 {
-    // PC-relative, like VBAR_EL2: the image is flat and PIC, so a function
-    // pointer taken through the GOT would be the link address, not the PA.
+    // PIC image: a GOT function pointer would be the link address, not the PA.
     let pa: u64;
     unsafe {
         core::arch::asm!(
@@ -204,12 +191,11 @@ fn secondary_entry_pa() -> u64 {
     pa
 }
 
-/// The kernel entry a PE that entered through the substituted `CPU_ON` or
-/// resume path continues at: always the one legal entry, whatever was asked.
-/// Called from `_hyp_secondary_entry`.
+/// EL1 entry for a PE that came through the substituted `CPU_ON` or resume
+/// path: the one legal entry. Called from `_hyp_secondary_entry`.
 #[no_mangle]
 pub extern "C" fn hyp_secondary_resume(_slot: u64) -> u64 {
-    // Before the core runs the kernel: the locked kernel-half registers, writes to them trapped.
+    // Locked kernel-half registers, with writes to them trapped, before EL1 runs.
     super::pin::unpin_this_pe();
     super::pt::enter_pe();
     HYP.legal_entry()

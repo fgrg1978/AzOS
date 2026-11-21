@@ -905,7 +905,7 @@ fn every_typed_call_records_one_denial_under_its_own_kind() {
         ("shm_acquire", ty::SHM, || sys_shm_acquire_typed(0, S)),
         ("memobj_release", ty::SHM, || sys_shm_release_typed(0)),
         ("shm_map", ty::SHM, || sys_shm_map_typed(0, 0)),
-        ("ioring_submit", ty::IORING, || sys_ioring_submit_typed(0)),
+        ("ioring_submit", ty::IORING, || sys_ioring_submit_typed(0, 0, 0)),
         ("ioring_destroy", ty::IORING, || sys_ioring_destroy_typed(0)),
         ("file_read", ty::FILE, || sys_file_read_typed(0, S, 4)),
         ("file_write", ty::FILE, || sys_file_write_typed(0, S, 4)),
@@ -1101,7 +1101,7 @@ fn port_and_ioring_destroy_are_live_while_contained_and_still_need_write() {
 
     azos_caps::cap::degraded_set(true);
     assert_eq!(
-        sys_ioring_submit_typed(ring),
+        sys_ioring_submit_typed(ring, 0, 0),
         Status::CapStale.to_syscall_ret(),
         "the submit resolves uncontained; its write entries are contained one by one"
     );

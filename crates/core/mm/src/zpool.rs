@@ -1,138 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The compressed-page pool (Kconfig `MM_RECLAIM_COMPRESS`): the middle of the
-//! plan's reclaim order, between "drop what is clean" and "write to a block
-//! device". The model is macOS/XNU's compressor (compressed pages packed into
-//! segments, a compactor defragmenting them), reimplemented from the published
-//! algorithms; no XNU code is used.
+//! The compressed-page pool (`MM_RECLAIM_COMPRESS`), between dropping clean
+//! pages and writing a block device. Segments and a compactor, XNU's shape.
 //!
-//! # What a stored page is
+//! A page is `(obj, page)`: a MemObj, or an address-space key and a virtual page
+//! until anonymous regions have one. A same-filled word is one index entry (no
+//! bytes, no charge); [`Codec::pack`] tests that word before the coder. Anything
+//! that will not fit under `max_pct` is [`Packed::Skip`] and stays resident; the
+//! reclaimer marks it and does not offer it again until it is touched.
 //!
-//! A page is named by `(obj, page)`: the container it belongs to and its page
-//! number there. The container is a MemObj once anonymous regions have one;
-//! until then the pager names it by the address space (its object's address,
-//! `aspace::SpaceRef::key`) and the page by its virtual page number. Three things can be stored for it:
+//! Blobs append to `SEG`-byte segments (at most `SEGS`). One empty segment is
+//! kept so a store/restore does not bounce frames. An 8-byte header precedes
+//! each blob, so a segment needs no side table. [`Pool::compact`] slides over
+//! holes, then empties the sparsest. No room: grow, compact, grow, then
+//! [`Error::Full`]. Ciphertext only moves: the nonce belongs to the blob.
 //!
-//! * **same-filled**: the page is one 64-bit word repeated (zero is the
-//!   common case). One index entry, no bytes, no compression, no charge;
-//! * **blob**: the page's WKdm stream (`azos_crypto::wkdm`), encrypted, packed
-//!   into a segment;
-//! * nothing: a page that does not compress below `max_pct` of its size is
-//!   *skipped* ([`Packed::Skip`]) and stays resident for the reclaimer to drop
-//!   or, in a later stage, swap. Compressing it would save little and the
-//!   restore would still pay a decryption and a decompression. The reclaimer
-//!   flags such a page (`aging::AgeTable::mark_incompressible`) and does not
-//!   offer it again until it is touched, so the coder runs on it once, not on
-//!   every storm.
+//! AES-128-CTR under a per-boot key the caller supplies. The nonce is a counter
+//! drawn once per blob and never reused, so keystreams do not overlap. CTR is
+//! not authenticated (frames that are reused or dumped). The swap stage
+//! authenticates the segment, written to a medium the kernel does not control.
 //!
-//! The order inside [`Codec::pack`] is the dedupe rule: the one-word test
-//! (`same_filled`, a read of the page) comes before the coder, so a zero or
-//! same-filled page never pays a compression, an encryption or a byte of
-//! quota.
+//! Footprint (blob plus header) charges to the Domain that owned the page (`mm`
+//! cannot call `sched`; the caller passes the slot). [`Error::Quota`] leaves the
+//! page resident; the charge returns with the entry. The ledger sums to the live
+//! bytes. [`Pool::dup_obj`] shares a blob by reference count, charged to the
+//! parent's Domain; the blob goes with its last entry.
 //!
-//! # Segments and compaction
+//! One lock covers the index and the copies. Compression and cryptography run
+//! outside it. [`Pool::fetch`] copies ciphertext out and leaves the entry, so
+//! two faults may both restore; the first install calls [`Pool::remove`].
 //!
-//! Blobs are appended to *segments*: `SEG` bytes of contiguous frames from the
-//! [`Backing`], taken as the pool grows (never past `SEGS`) and returned when
-//! the last live blob of a segment is freed (one empty segment is kept, so a
-//! store/restore cycle does not bounce frames off the page allocator). Each
-//! blob is preceded in its segment by an 8-byte header (blob record, length),
-//! so a segment can be walked front to back without a side table. Freeing a
-//! blob leaves a hole; [`Pool::compact`] closes them: every segment is slid
-//! down over its holes, then the sparsest segment is emptied into the tails of
-//! the others and released, repeatedly. A store that finds no room tries to
-//! grow, then compacts, then grows again, then refuses ([`Error::Full`]).
-//! Compaction moves ciphertext as it is (the nonce belongs to the blob, not to
-//! its place), so nothing is decrypted or re-keyed by it.
+//! One [`run_storm`] per Domain over its high watermark: oldest anonymous pages
+//! first, skipping known-incompressible, until `low`. One `Rule::Compress`
+//! record. Not on a locked row or a real-time hart; it stops at the first
+//! refusal other than "does not compress".
 //!
-//! # Encryption
-//!
-//! Every blob is AES-128-CTR under a key made once per boot (the caller
-//! supplies it; the kernel draws it from the entropy pool on the first store
-//! and keeps it in RAM only). The nonce is a 64-bit counter drawn once per
-//! blob and never reused under a key, so the keystream of two blobs never
-//! overlaps, which is the whole requirement of CTR. A segment therefore holds
-//! only ciphertext and headers. CTR is not authenticated: a flipped bit in the
-//! pool flips the same bit of the page. The pool lives in kernel RAM, which is
-//! what an attacker would have to write to, so this is confidentiality for
-//! frames that are reused or dumped, not integrity; the AEAD of the plan is
-//! the swap stage's (the segment is the unit written out), where the medium is
-//! outside the kernel's control.
-//!
-//! # Quota (H5)
-//!
-//! Compressed bytes are charged to the Domain that owned the page, not to a
-//! global compressor. The pool keeps a ledger indexed by the Domain slot
-//! (`azos_sched::domain::index`; `mm` cannot call `sched`, so the caller
-//! passes the index): a store that would take the Domain past its quota is
-//! refused ([`Error::Quota`]) and the page stays resident. An entry remembers
-//! whom it was charged to and gives the bytes back when it goes, wherever and
-//! by whomever it is removed. What is charged is the footprint (blob plus its
-//! 8-byte header), so the ledger sums to the bytes the segments hold live.
-//!
-//! # Sharing
-//!
-//! A fork gives the child the parent's compressed pages without decompressing
-//! them: [`Pool::dup_obj`] adds an index entry per page that points at the same
-//! blob (a reference count; the blob is immutable) and charges the child's
-//! entry to the same Domain as the parent's. The blob goes when its last entry
-//! does.
-//!
-//! # Concurrency
-//!
-//! `Pool` is plain data: the kernel keeps it behind one lock, taken for index
-//! operations and the copies in and out of a segment only. The expensive work
-//! (compressing, encrypting, decrypting, decompressing) is [`Codec`]'s and runs
-//! outside the lock on the caller's buffers: a restore copies the ciphertext
-//! out under the lock, and [`Pool::fetch`] leaves the entry in place, so two
-//! threads that fault the same page both restore it and the one that installs
-//! first removes the entry ([`Pool::remove`]). The entry is never gone while a
-//! thread that may still install it is working.
-//!
-//! # Reclaim storms
-//!
-//! What fills the pool. A Domain whose frame budget crosses its `high`
-//! watermark (declared with the limit by `PageBudget::set_limit_marked`, from
-//! Kconfig `MM_RECLAIM_HIGH_PCT` / `MM_RECLAIM_LOW_PCT`) gets one *storm*:
-//! [`run_storm`] takes victims in the order the source offers them (the
-//! oldest generation first, `aging.rs`, over the Domain's anonymous pages;
-//! pages the coder already gave up on are not offered again until they are
-//! touched), unmaps each from its address space, stores it
-//! ([`Reclaimee::store`]), frees the frame and gives the charge back, until the charge is at `low` or the source has nothing
-//! left. The storm is one `Rule::Compress` record however many pages it took
-//! ([`budget::StormRecord`]), written by the caller. It never starts for a
-//! Domain on a locked memory row or on a real-time hart
-//! ([`budget::PageBudget::storm_begin`]), and it stops at the first refusal
-//! that is not "this page does not compress" (the pool is full or the Domain
-//! is at its quota: every later page would pay an unmap for the same answer).
-//! The loop is generic over the victim source because the object table and
-//! the page allocator are not this file's: `Reclaimee` is the seam a host row
-//! runs the real loop through.
-//!
-//! # Swapped segments
-//!
-//! With Kconfig `MM_SWAP_BACKEND` a *full* segment can leave memory whole
-//! (`swap.rs` drives it; this file only keeps the books). It is *parked*: its
-//! frames are freed, and its record moves from `segs` to `parked`, where it
-//! keeps the length it was written at and the number of live bytes; the slot
-//! number of the swap area is the parked record's index. The blobs of a parked
-//! segment keep their offsets, and their `seg` becomes `SEGS + slot`, so
-//! nothing else about an entry changes. A restore finds such a page with
-//! [`Pool::swapped`] (and [`Pool::fetch`] answers `None` for it), brings the
-//! segment back ([`Pool::swap_in_begin`], [`Pool::swap_in_commit`]) and then
-//! fetches as usual.
-//!
-//! A segment leaves in three steps, none of which does I/O under the pool's
-//! lock: [`Pool::swap_pick`] chooses a full one, slides its holes out and marks
-//! it *leaving* (appends, compaction and release skip it); [`Pool::swap_stage`]
-//! copies its bytes out; [`Pool::swap_commit`] frees the frames once the copy
-//! is on the medium. The Domain's bytes move from the pool ledger to the swap
-//! ledger (`SWQ`, per Domain, like the pool's quota) at the commit. A segment
-//! holding a page of a Domain the caller calls pinned is never picked.
-//!
-//! This file depends on `azos_crypto` and `azos_arch_api`'s constants, and on
-//! the frame budget (`budget.rs`, which depends on `core` alone), so
-//! `tests/host/mm-tests` compiles it unchanged.
+//! With `MM_SWAP_BACKEND` a full segment can be parked: frames freed, the record
+//! moved to `parked` (the swap slot is the index), `seg` becoming `SEGS + slot`.
+//! [`Pool::fetch`] answers `None`. Leave is [`Pool::swap_pick`], [`Pool::swap_stage`],
+//! [`Pool::swap_commit`] — no I/O under the pool lock. Bytes move to the
+//! per-Domain swap ledger at commit. A segment holding a pinned Domain's page
+//! is never picked.
 
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -223,10 +131,8 @@ pub enum Error {
     /// The segment or slot is no longer what the caller saw (the pages left
     /// while it was out of the lock).
     Gone,
-    /// Another swap step of the same kind is in flight (a segment is leaving,
-    /// or one is coming back): nothing was touched, ask again when it ends.
-    /// Distinct from `Full`, which means "make room", and from `NoSegment`,
-    /// which means "nothing to do".
+    /// Another swap step of the same kind is in flight: nothing was touched.
+    /// Distinct from `Full` (make room) and `NoSegment` (nothing to do).
     Busy,
 }
 
@@ -240,8 +146,6 @@ pub trait Backing {
     /// Give back what [`alloc`](Backing::alloc) returned for `bytes`.
     fn free(&self, p: NonNull<u8>, bytes: usize);
 }
-
-// ── Codec: compress+encrypt, decrypt+decompress ──────────────────────────────
 
 /// Nonces: one per blob, from one counter for the whole system, so no two
 /// blobs of any key share one (CTR forbids it).
@@ -336,8 +240,6 @@ fn nonce12(n: u64) -> [u8; 12] {
     r[..8].copy_from_slice(&n.to_le_bytes());
     r
 }
-
-// ── The pool ──────────────────────────────────────────────────────────────────
 
 const EMPTY: u16 = 0;
 const FILL: u16 = 1;
@@ -494,19 +396,9 @@ pub struct Stats {
     pub resident_bytes: usize,
 }
 
-/// The pool. `E` entries, `SLOTS` index slots (a power of two, at least `2 * E`),
-/// `SEGS` segments of `SEG` bytes (a multiple of the page size, below 4 GiB),
-/// `OWNERS` Domain slots in the quota ledger, each with `QUOTA` bytes unless
-/// told otherwise (0: no bound).
-///
-/// Everything is a const parameter, and the empty pool is all zero bytes, so a
-/// `static` one lives in `.bss` and costs no image space.
-///
-/// Swap is three more, which default to none: `SW` swap slots (parked
-/// segments), `SWOWNERS` Domain slots in the swap ledger and `SWQ` bytes of
-/// swap quota each unless told otherwise. A pool without them has no swap
-/// tables (the arrays are zero-sized; a few scalar fields remain), and its
-/// entries, blobs and segments are the same size as before.
+/// The pool. Counts are const; an empty pool is all zeroes, so a `static` one
+/// lives in `.bss`. `QUOTA` 0 is no bound. Swap defaults to none (`SW`, `SWOWNERS`,
+/// `SWQ`); without them the swap arrays are zero-sized.
 pub struct Pool<
     B: Backing,
     const E: usize,
@@ -624,8 +516,6 @@ impl<
         }
     }
 
-    // ── index ────────────────────────────────────────────────────────────────
-
     #[inline]
     fn home(obj: u64, page: u64) -> usize {
         let mut h = obj.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ page.wrapping_add(obj.rotate_left(32)).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
@@ -697,8 +587,6 @@ impl<
         self.erase(i);
         self.n_entries -= 1;
     }
-
-    // ── quota ────────────────────────────────────────────────────────────────
 
     fn charge(&mut self, owner: usize, bytes: u32) -> Result<(), Error> {
         let a = self.acct.get_mut(owner).ok_or(Error::BadOwner)?;
@@ -776,8 +664,6 @@ impl<
     pub fn charged(&self, owner: usize) -> u32 {
         self.acct.get(owner).map_or(0, |a| a.used)
     }
-
-    // ── segments ─────────────────────────────────────────────────────────────
 
     /// A copy of the 8 bytes at `off` in segment `s`.
     fn header(&self, s: usize, off: usize) -> (u32, u32) {
@@ -982,8 +868,6 @@ impl<
         }
     }
 
-    // ── store ────────────────────────────────────────────────────────────────
-
     /// Free slot for a new page, after dropping what was stored under the key.
     fn prepare(&mut self, owner: usize, obj: u64, page: u64) -> Result<(), Error> {
         if owner >= OWNERS {
@@ -1057,13 +941,10 @@ impl<
         Ok(())
     }
 
-    // ── fetch / remove ───────────────────────────────────────────────────────
-
-    /// Read the page's entry without removing it, with the generation that
-    /// names it (for [`remove_if`](Self::remove_if)). A blob's ciphertext is
-    /// copied into `out[..len]`; `None` when nothing is stored, `out` is
-    /// too small for the blob, **or the blob's segment is swapped out** (ask
-    /// [`swapped`](Self::swapped) first: `gen_of` answers for such a page).
+    /// Read the page's entry without removing it, with the generation that names
+    /// it ([`remove_if`](Self::remove_if)). Ciphertext is copied into `out[..len]`.
+    /// `None`: nothing stored, `out` too small, or the segment is swapped out
+    /// (ask [`swapped`](Self::swapped); `gen_of` still answers).
     pub fn fetch(&self, obj: u64, page: u64, out: &mut [u8]) -> Option<(Fetched, u32)> {
         let e = self.entries[self.find(obj, page)?];
         let what = match e.state {
@@ -1096,11 +977,9 @@ impl<
         }
     }
 
-    /// Remove the page's entry if it is still the one `fetch` returned `gen`
-    /// for. `false`: it was gone or has been replaced by a later store, which
-    /// stays. This is what a fault that restored the page drops its copy with:
-    /// the reclaimer may have stored the freshly installed frame again before
-    /// the fault got here, and that newer copy is the only one of the page.
+    /// Remove the entry if it is still the one `fetch` returned `gen` for.
+    /// `false`: gone, or replaced by a later store, which stays. A fault drops
+    /// its copy with this: the reclaimer may have stored the new frame again.
     pub fn remove_if(&mut self, obj: u64, page: u64, gen: u32) -> bool {
         match self.find(obj, page) {
             Some(i) if self.entries[i].gen == gen => {
@@ -1135,9 +1014,8 @@ impl<
     }
 
     /// Give `to` the pages of `from` (a fork's child gets the parent's), each
-    /// charged to the Domain that holds the source. Blobs are shared, not
-    /// copied, and each new entry has the generation of its source. Nothing is
-    /// changed on `Err`.
+    /// charged to the source's Domain. Blobs are shared; each new entry keeps
+    /// its source's generation. Nothing changes on `Err`.
     pub fn dup_obj(&mut self, from: u64, to: u64) -> Result<usize, Error> {
         if from == to {
             return Ok(0);
@@ -1179,12 +1057,8 @@ impl<
         Ok(())
     }
 
-    // ── swap ─────────────────────────────────────────────────────────────────
-    //
-    // The books of `swap.rs`. None of these does I/O or takes a lock; the
-    // caller holds the pool's lock for each call, never across the device.
-    // Two steps of a kind do not overlap (`leaving`, `inbound`): the second
-    // asker is answered `Busy`.
+    // Books only. The caller holds the pool lock per call, never across the device.
+    // Two steps of a kind do not overlap (`leaving`, `inbound`): the second is `Busy`.
 
     /// Declare the swap area: it holds `slots` segments (clamped to `SW`).
     /// Call before the first pick. `false`: no slot, or a segment is out.
@@ -1205,11 +1079,10 @@ impl<
         SwapSlots { cap, free: cap - used, top }
     }
 
-    /// Change the area to `cap` slots (clamped to `SW`; never to none). A
-    /// grow always happens. A shrink only when no segment is leaving and the
-    /// slots it drops hold no parked segment (`swap_free_slot` fills from the
-    /// bottom, so the tail is what empties): the answer is `false` otherwise
-    /// and nothing changed. The caller has the medium follow the new size.
+    /// Change the area to `cap` slots (clamped to `SW`; never to none). A grow
+    /// always happens. A shrink only when nothing is leaving and the dropped
+    /// tail holds no parked segment (`false`, unchanged, otherwise). The caller
+    /// has the medium follow the new size.
     pub fn swap_set_cap(&mut self, cap: usize) -> bool {
         let cap = cap.min(SW);
         if cap == 0 || self.swap_cap == 0 {
@@ -1259,16 +1132,13 @@ impl<
         }
     }
 
-    /// Choose a segment to write out, slide the holes out of it and mark it
-    /// leaving. It is *full*: its live blobs fill at least `MM_SWAP_FULL_PCT`
-    /// percent of the segment. The first after the last pick, going round,
-    /// wins. A segment holding a page of a Domain `pinned` calls pinned is
-    /// never chosen, nor one whose Domains would pass their swap quota.
-    /// `pinned` runs under the pool's lock: it takes none.
+    /// Choose a full segment (live blobs ≥ `MM_SWAP_FULL_PCT`), slide its holes
+    /// and mark it leaving. The first after the last pick, going round, wins.
+    /// Never one holding a page of a Domain `pinned` calls pinned, nor one whose
+    /// Domains would pass their swap quota. `pinned` runs under this lock.
     ///
-    /// `Err`: `NoSwap` (no area), `Busy` (another segment is leaving), `Full`
-    /// (no free slot), `NoSegment` (none is full), `Pinned` or `Quota` (the
-    /// full ones are refused for that reason).
+    /// `Err`: `NoSwap`, `Busy` (another is leaving), `Full` (no slot),
+    /// `NoSegment`, `Pinned` or `Quota`.
     pub fn swap_pick(&mut self, pinned: &dyn Fn(usize) -> bool) -> Result<SwapPick, Error> {
         if self.swap_cap == 0 || SEGS == 0 {
             return Err(Error::NoSwap);
@@ -1330,11 +1200,10 @@ impl<
         Ok(())
     }
 
-    /// The staged image is on the medium: free the segment's frames, move its
-    /// pages' bytes to the swap ledger and park it in the slot. `Err(Gone)`:
-    /// every page left meanwhile (nothing is parked; the caller forgets the
-    /// slot), `Err(Quota)`: a Domain passed its swap quota meanwhile. Either
-    /// way the segment is no longer leaving.
+    /// The staged image is on the medium: free the frames, move the bytes to the
+    /// swap ledger and park the slot. `Err(Gone)`: every page left (nothing is
+    /// parked). `Err(Quota)`: a Domain passed its swap quota. Either way it is
+    /// no longer leaving.
     pub fn swap_commit(&mut self, pick: &SwapPick) -> Result<(), Error> {
         let s = pick.seg;
         if self.leaving != s + 1 {
@@ -1396,19 +1265,16 @@ impl<
         Some(self.entries[self.find(obj, page)?].gen)
     }
 
-    /// [`fetch`](Self::fetch) of the page a page marker names: `gen` is the
-    /// generation the marker carries. An entry of another generation is a
-    /// different store of the page (the marker is stale, or the pool is
-    /// wrong): [`Lookup::Wrong`], never restored, so the task that touches it
-    /// fails and does not read the wrong bytes.
+    /// [`fetch`](Self::fetch) of the page a marker names. Another generation is
+    /// a different store ([`Lookup::Wrong`], never restored): the task fails
+    /// rather than reading the wrong bytes.
     pub fn fetch_named(&self, obj: u64, page: u64, gen: u32, out: &mut [u8]) -> Lookup {
         self.fetch_checked(obj, page, Some(gen), out)
     }
 
-    /// [`fetch_named`](Self::fetch_named) for a page whose mover is alone by
-    /// construction (a shared object's page is restored by one fault at a time,
-    /// and no store of it runs meanwhile): whatever generation the entry has is
-    /// the page's.
+    /// [`fetch_named`](Self::fetch_named) when the mover is alone (one fault
+    /// restores a shared page, and no store runs meanwhile): the entry's
+    /// generation is the page's.
     pub fn fetch_current(&self, obj: u64, page: u64, out: &mut [u8]) -> Lookup {
         self.fetch_checked(obj, page, None, out)
     }
@@ -1429,11 +1295,9 @@ impl<
         }
     }
 
-    /// The stored pages whose segment is on the swap area, from entry `from`
-    /// of the index on, into `out`: how many, and where to go on (`None`: the
-    /// index is done). For the caller that turns their markers into
-    /// [`Swapped`](PageMarker::Swapped) ones a few at a time, without holding
-    /// the pool's lock across a slot write.
+    /// Stored pages whose segment is on swap, from index entry `from`, into `out`:
+    /// how many, and where to go on (`None`: done). So markers can become
+    /// [`Swapped`](PageMarker::Swapped) a few at a time, lock not held across a write.
     pub fn parked_from(&self, from: usize, out: &mut [Stored]) -> (usize, Option<usize>) {
         let mut n = 0;
         let mut i = from;
@@ -1451,10 +1315,9 @@ impl<
         (n, None)
     }
 
-    /// A restore at the ceiling is about to write a segment out to come back to
-    /// its slot: until it has begun (or given up), the slot that frees is not
-    /// for stores. A storm on another hart that took it would leave the restore
-    /// no way on but to fail the task that faulted; the storm can always swap.
+    /// A restore at the ceiling is about to write a segment out to free its slot.
+    /// Until it begins or gives up, that slot is not for stores: a storm that
+    /// took it would fail the faulting task, and the storm can always swap.
     pub fn swap_hold_room(&mut self, held: bool) {
         self.room_held = held;
     }
@@ -1465,13 +1328,11 @@ impl<
         self.n_segs + (self.inbound as usize) < SEGS
     }
 
-    /// Start bringing slot `sw.slot` back: hold a resident slot and take its
-    /// `SEG` bytes from the backing. The caller fills them from the medium
-    /// (outside the lock) and hands them to [`swap_in_commit`](Self::swap_in_commit)
-    /// or [`swap_in_abort`](Self::swap_in_abort). `Err(Gone)`: the slot is no
-    /// longer `sw`; `Err(Busy)`: another segment is coming back (ask again when
-    /// that step ends); `Err(Full)`: no resident slot or no memory (make room
-    /// by writing another segment out, and ask again).
+    /// Start bringing slot `sw.slot` back: hold a resident slot and take `SEG`
+    /// bytes. The caller fills them outside the lock and hands them to
+    /// [`swap_in_commit`](Self::swap_in_commit) or [`swap_in_abort`](Self::swap_in_abort).
+    /// `Err(Gone)`: no longer `sw`. `Err(Busy)`: another is coming back.
+    /// `Err(Full)`: no resident slot or no memory.
     pub fn swap_in_begin(&mut self, sw: &Swapped) -> Result<NonNull<u8>, Error> {
         match self.parked.get(sw.slot) {
             Some(p) if p.live != 0 && p.gen == sw.gen => {}
@@ -1488,20 +1349,17 @@ impl<
         Ok(buf)
     }
 
-    /// Is slot `sw.slot` still the incarnation `sw` named: parked, with live
-    /// pages, under the same generation? A reader whose block failed its tag
-    /// asks this to tell a changed medium (yes: still `sw`, so nothing else
-    /// could have written the slot) from a slot that was freed and sealed
-    /// again while it read (no: not tamper, the segment it wanted is gone).
+    /// Is slot `sw.slot` still the incarnation `sw` named? A failed tag asks this
+    /// to tell a changed medium (yes: still `sw`) from a slot freed and sealed
+    /// again while it read (no: the segment it wanted is gone).
     #[must_use]
     pub fn swap_in_current(&self, sw: &Swapped) -> bool {
         self.parked.get(sw.slot).is_some_and(|p| p.live != 0 && p.gen == sw.gen)
     }
 
-    /// The segment of `sw` is in `buf` (verified and decrypted): make it
-    /// resident again and give its slot back. The bytes go back from the swap
-    /// ledger to the pool's, unconditionally: a fault is never refused for
-    /// quota. `Err(Gone)`: its pages all left meanwhile; `buf` is freed.
+    /// `buf` holds `sw`'s segment (verified and decrypted): make it resident and
+    /// give the slot back. Bytes return to the pool ledger unconditionally: a
+    /// fault is never refused for quota. `Err(Gone)`: its pages left; `buf` is freed.
     pub fn swap_in_commit(&mut self, sw: &Swapped, buf: NonNull<u8>) -> Result<(), Error> {
         self.inbound = false;
         let p = self.parked.get(sw.slot).copied();
@@ -1538,8 +1396,6 @@ impl<
         self.backing.free(buf, SEG);
     }
 
-    // ── reports ──────────────────────────────────────────────────────────────
-
     /// Pages held.
     pub fn len(&self) -> usize {
         self.n_entries
@@ -1561,21 +1417,14 @@ impl<
     }
 }
 
-// ── Reclaim storms ───────────────────────────────────────────────────────────
-
-/// Where a storm's victims come from and what is done to each: the object
-/// table, the page tables and the page allocator, behind one seam. A victim is
-/// whatever names a page to the source (a copyable key). The calls for one
-/// victim come in this order: `next`, `unmap`, then `store` and either `free`
-/// or `keep`.
+/// Where a storm's victims come from and what is done to each. One victim is
+/// `next`, then `unmap`, then `store` and either `free` or `keep`.
 pub trait Reclaimee {
     type Victim: Copy;
 
-    /// The next candidate: a swappable anonymous page of the Domain that is
-    /// resident, not shared copy-on-write, and not locked. `None` when the
-    /// source has no more to offer this storm. Oldest first (the coldest
-    /// generation, `aging.rs`), and never a page already known not to compress
-    /// that has not been touched since.
+    /// The next candidate: a resident swappable anonymous page, not shared
+    /// copy-on-write and not locked. Oldest first, never one already known not
+    /// to compress. `None` when this storm has no more.
     fn next(&mut self) -> Option<Self::Victim>;
 
     /// Remove the page from every mapping, shot down on every hart, so nothing
@@ -1596,15 +1445,9 @@ pub trait Reclaimee {
     fn keep(&mut self, v: Self::Victim);
 }
 
-/// Run one reclaim storm of the Domain whose frame budget is `b`. `Err` when
-/// the storm may not start (see [`NoStorm`]). Otherwise the storm ran until the
-/// charge reached `low`, `max_steps` candidates were tried (the bound on how
-/// long a storm holds its hart), the source had no more, or the pool refused
-/// for want of room; the answer is its one record, whatever it did, and the
-/// caller writes the `Rule::Compress` decision from it
-/// ([`StormRecord::outcome`]). `locked` and `rt_hart` are the caller's facts about the
-/// Domain's memory row and the hart it runs on; `page_bytes` the page size.
-/// With reclaim off no Domain has a watermark, so no storm starts.
+/// One reclaim storm of the Domain whose frame budget is `b`. `Err` when it
+/// may not start ([`NoStorm`]). Otherwise it ran until `low`, `max_steps`, the
+/// source ran out, or the pool was full. `locked` and `rt_hart` are the caller's.
 pub fn run_storm<R: Reclaimee>(
     b: &PageBudget,
     r: &mut R,
@@ -1645,27 +1488,11 @@ pub fn run_storm<R: Reclaimee>(
     Ok(rec)
 }
 
-// ── Page markers ─────────────────────────────────────────────────────────────
-//
-// What makes the pool restorable by a fault. A page the reclaimer takes out of
-// an address space leaves a *marker* ([`PageMarker`]) in its object's slot
-// (`crate::slot`), and the fault path decides from the word it reads, not
-// from a look at the pool (`slot::resolve`):
-//
-// * empty: a page nobody touched, or one `munmap` took: a zero page;
-// * [`InTransit`](PageMarker::InTransit): the reclaimer has the page out of
-//   the table and has not stored it yet. The fault waits and retries. Without
-//   it the fault would read the pool (nothing yet), zero-fill, and the
-//   reclaimer's copy would be orphaned;
-// * [`Compressed`](PageMarker::Compressed) / [`Swapped`](PageMarker::Swapped):
-//   restore from the pool, and replace the marker with the page.
-//
-// A marker is only ever written over a slot that names a frame, by
-// compare-and-swap from the exact word read, so whatever got there first wins
-// and the reclaimer leaves the page alone.
-//
-// This file does not know the slot format; `slot::PageWords` is the part of it the
-// protocol needs.
+// A reclaimed page leaves a [`PageMarker`] in its slot. The fault reads that
+// word, not the pool: empty is a zero page, [`InTransit`](PageMarker::InTransit)
+// is waited on (a zero-fill would orphan the reclaimer's copy), and
+// [`Compressed`](PageMarker::Compressed) / [`Swapped`](PageMarker::Swapped)
+// restore. The marker is CAS'd over the word just read, so the first writer wins.
 
 /// Why [`take_out`] left the slot as it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1677,13 +1504,9 @@ pub enum Refusal {
     Changed,
 }
 
-/// Start storing the page whose slot is `slot`: swap the leaf it holds for an
-/// [`InTransit`](PageMarker::InTransit) marker carrying `ticket`, and give the
-/// leaf back. The caller then shoots the translation down on every hart
-/// before it reads the frame (until then another hart may still write
-/// through a stale entry), and ends with exactly one of [`publish`] and
-/// [`put_back`]. `ticket` names this store: the marker it finishes is its
-/// own even if the page went and came back meanwhile.
+/// Swap the leaf at `slot` for an [`InTransit`](PageMarker::InTransit) marker
+/// carrying `ticket`, and return the leaf. Shoot down before reading the frame,
+/// then end with exactly one of [`publish`] and [`put_back`].
 pub fn take_out<W: PageWords>(w: &W, slot: &AtomicU64, ticket: u32) -> Result<u64, Refusal> {
     let cur = slot.load(Ordering::Acquire);
     if !w.is_victim_leaf(cur) {
@@ -1723,8 +1546,6 @@ pub fn clear<W: PageWords>(w: &W, slot: &AtomicU64) -> Option<(PageMarker, u32)>
     }
 }
 
-// ── The reclaim pass ─────────────────────────────────────────────────────────
-
 /// What one round of the compression stage did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Round {
@@ -1734,9 +1555,7 @@ pub struct Round {
     pub full: bool,
 }
 
-/// The stages of a reclaim pass, as the kernel runs them
-/// (`kernel/src/tasks/reclaim.rs`). Each is the cheapest way to get frames
-/// that the stages after it are not.
+/// The stages of a reclaim pass, cheapest frames first.
 pub trait Stages {
     /// Stage 0: volatile memory objects give their frames up. Nothing is read,
     /// written or compressed: the owner rebuilds what it dropped, so this is
@@ -1755,11 +1574,9 @@ pub trait Stages {
     fn still_low(&mut self) -> bool;
 }
 
-/// Run a reclaim pass: volatile objects first, then the page cache, then
-/// compression, and swap only when the pool says it is full, asking
-/// compression again after each segment that went out. At most `max_rounds`
-/// rounds of stage 2 (a pass holds its CPU for a bounded time). The rounds it
-/// ran.
+/// Volatile objects, then the page cache, then compression. Swap only when the
+/// pool is full, and compress again after each segment that went out. At most
+/// `max_rounds` of stage 2. The rounds it ran.
 pub fn reclaim_pass<S: Stages>(s: &mut S, max_rounds: u32) -> u32 {
     s.purge();
     s.page_cache();

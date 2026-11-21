@@ -310,8 +310,8 @@ static SWAPFILE: SpinLock<Option<SwapPin>> = SpinLock::new(None);
 static SWAPFILE_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Does `key` on `fs` name the pinned file, or (`tree`) a directory above it?
-/// A backend whose rename of a directory copies the tree, azvol, would free
-/// the blocks the swap layer writes, so a rename and an rmdir ask for the tree.
+/// The pin is a path: a rename or an rmdir of a directory above the file
+/// takes its name away, so both ask for the tree.
 fn swapfile_covers(fs: &'static dyn FileSystem, key: &InodeKey, tree: bool) -> bool {
     if !SWAPFILE_ON.load(core::sync::atomic::Ordering::Acquire) {
         return false;

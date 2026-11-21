@@ -301,3 +301,34 @@ fn concurrent_overwrite_never_hands_out_a_torn_record() {
     assert_eq!(got + lost, N as u64, "read {got} + lost {lost}");
     assert!(got > 0);
 }
+
+fn put_version(base: usize, word: u32) {
+    unsafe { core::ptr::write_volatile((base + HDR_VERSION) as *mut u32, word) };
+}
+
+#[test]
+fn trace_header_takes_newer_minor() {
+    let r = Region::new(2, 8, POLICY_DROP);
+    let (base, bytes) = (r.base(), region_bytes(2, 8));
+    assert_eq!(TRACE_VERSION, 1, "v1.0 is the word 1");
+    put_version(base, TRACE_VERSION | 1 << 16);
+    assert!(TraceGeometry::from_header(base, bytes).is_some(), "a newer minor was refused");
+}
+
+#[test]
+fn trace_header_refuses_other_major() {
+    let r = Region::new(2, 8, POLICY_DROP);
+    let (base, bytes) = (r.base(), region_bytes(2, 8));
+    put_version(base, 2);
+    assert!(TraceGeometry::from_header(base, bytes).is_none(), "a newer major was taken");
+    put_version(base, 0);
+    assert!(TraceGeometry::from_header(base, bytes).is_none(), "an older major was taken");
+}
+
+#[test]
+fn ipc_flow_is_zero() {
+    assert_eq!(azos_abi::trace::TRACE_IPC_FLOW_NONE, 0);
+    let src = include_str!("../../../../crates/core/trace/src/lib.rs");
+    assert!(src.contains("label, TRACE_IPC_FLOW_NONE)"), "ipc_call writes something else");
+    assert!(src.contains("status, TRACE_IPC_FLOW_NONE)"), "ipc_reply writes something else");
+}

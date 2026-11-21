@@ -278,8 +278,9 @@ fn a_forged_handle_is_stale_on_every_call_and_recorded() {
 
 /// **OVSwrap review F2: a moved or stale `Cap<Socket>` closes only the
 /// holder's handle, never someone else's socket.** A `Cap<Socket>` holds a
-/// bare socket index; a move copies it into the receiver's table without
-/// re-stamping the socket's owner. B holds such a handle on A's socket:
+/// bare socket index, so a handle can name a socket its holder does not own
+/// (granted here directly, as a stale or foreign handle). B holds such a
+/// handle on A's socket:
 ///
 /// 1. while A is alive, B's `close_typed` releases B's handle (0) and A's
 ///    socket stays open and A's;

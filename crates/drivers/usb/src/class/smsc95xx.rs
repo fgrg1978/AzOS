@@ -1,63 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The SMSC LAN95xx USB Ethernet function (LAN9500/9500A/9505/9512/9514/
-//! 9530/9730: the Raspberry Pi 3 B's on-board Ethernet, behind the LAN9514's
-//! own hub) as a NIC (Kconfig `USB_SMSC95XX`).
+//! SMSC LAN95xx (the Pi 3 B's Ethernet, behind the LAN9514) as a NIC (`USB_SMSC95XX`).
+//! One vendor interface, [`NetFunction`]. Register layout follows the LAN9512/9514 datasheet.
 //!
-//! A class driver like the CDC ones ([`super::cdc`]): it serves [`UsbClass`],
-//! claims the one vendor-class interface of the function, and moves data only
-//! through the pipes the core opened for that claim. The protocol, no lock,
-//! no hardware; the kernel half is the same NIC adapter the CDC function has
-//! (`crates/drivers/usb-net/src/usb_net.rs`, through [`NetFunction`]). The
-//! register layout and the bring-up order follow the LAN9512/9514 datasheet
-//! as Linux `drivers/net/usb/smsc95xx.c` drives it; the code is our own.
+//! Vendor requests `0xA0`/`0xA1` read and write one little-endian register (`wIndex` is the offset).
+//! The claim holds the only interface, so a device-recipient vendor request is allowed. PHY is MII address 1.
 //!
-//! # Registers
+//! [`SCRIPT`] is one control request at a time (`CTL_TIMEOUT_US`): id, lite reset, PHY reset, MAC into
+//! `ADDRL`/`ADDRH`, bulk-in burst, LEDs, flow off, all multicast and broadcast, autonegotiation, then TX and RX.
+//! The MAC comes from the kernel (device-tree `local-mac-address`, or a local random). These chips have no EEPROM.
 //!
-//! The chip is reached through two vendor requests to the device: `0xA1`
-//! reads and `0xA0` writes one little-endian 32-bit register (`wIndex` its
-//! offset). The function has one interface, so a device-recipient vendor
-//! request concerns nothing but the claimed function: the core lets the
-//! holder of the claim on a device's only interface send it
-//! ([`crate::usbcore::Usb::control_allowed`]). The internal PHY (MII address
-//! 1) is reached through `MII_ADDR` / `MII_DATA`.
-//!
-//! # Setup
-//!
-//! A script of register accesses ([`SCRIPT`]), one control request at a
-//! time, each with `CTL_TIMEOUT_US`: read the chip id, lite reset (`HW_CFG.LRST`)
-//! and PHY reset (`PM_CTRL.PHY_RST`), each waited for; the MAC address into
-//! `ADDRL`/`ADDRH`; bulk-in: NAK when empty, several frames per transfer, a
-//! burst cap of one receive buffer; the LEDs, flow control off, all
-//! multicast and broadcast passed (the stack filters), no checksum offload;
-//! the PHY reset, 10/100 with pause advertised, autonegotiation restarted;
-//! then the transmitter and the receiver on. The MAC address is the one the
-//! kernel hands in (the device tree's `local-mac-address` of the
-//! `usb424,ec00` node, which the Pi firmware fills in from the board's OTP;
-//! a locally administered random one when the tree has none): the chips on
-//! the Pis have no EEPROM, and an EEPROM is not read.
-//!
-//! # Data path
-//!
-//! Receive: `USB_CDC_BUFS` buffers of [`RX_BYTES`] posted to bulk IN at all
-//! times. A completed one holds frames back to back, each a status word
-//! (frame length in bits 29:16, error summary in bit 15), the frame with its
-//! four-byte FCS, and padding to the next 32-bit boundary; a buffer is held
-//! until the stack has taken its frames, then posted again, as the CDC driver
-//! does. A frame the chip flags, or one under an Ethernet header, is counted
-//! and skipped; a status word that runs past the transfer ends the buffer.
-//! Transmit: one frame per transfer, after the two command words (`TX_CMD_A`:
-//! first and last segment, buffer size; `TX_CMD_B`: frame length). The core
-//! queues no zero-length packet, so a transfer that would end on a packet
-//! boundary carries one byte of Ethernet padding more, stated in both command
-//! words.
-//!
-//! # Not here
-//!
-//! Link state (the function is up while it is present, as a CDC one; frames
-//! sent before autonegotiation finishes are dropped by the chip), the
-//! interrupt endpoint, checksum offload, multicast hash filtering, EEPROM,
-//! suspend and wake-on-LAN.
+//! A receive buffer is back-to-back frames: status (length in bits 29:16, error in bit 15), the frame with its
+//! FCS, pad to 32 bits. A flagged or short frame is skipped; a status past the transfer ends the buffer.
+//! Transmit is one frame after `TX_CMD_A`/`TX_CMD_B`. No ZLP, so a transfer that would end on a packet boundary
+//! grows by one pad byte, stated in both command words. No link state, interrupt endpoint, offload or WoL.
 
 use azos_devif::outcome::{BAD_ARGUMENT, BUSY, OK, UNSUPPORTED};
 use azos_devif::Out;
@@ -77,8 +33,6 @@ pub const PIDS: [u16; 8] = [0x9500, 0x9505, 0x9e00, 0x9e01, 0xec00, 0x9530, 0x97
 /// Vendor requests (bmRequestType vendor, recipient device).
 pub const REQ_WRITE_REGISTER: u8 = 0xa0;
 pub const REQ_READ_REGISTER: u8 = 0xa1;
-
-// ---- Registers ----
 
 pub const ID_REV: u16 = 0x00;
 pub const INT_STS: u16 = 0x08;
@@ -151,27 +105,22 @@ pub const FCS_LEN: usize = 4;
 /// The two transmit command words.
 pub const TX_OVERHEAD: usize = 8;
 
-/// Bytes of one receive buffer (also the burst cap): several frames, and a
-/// multiple of every bulk packet size (64, 512).
+/// One receive buffer, also the burst cap: several frames, a multiple of every bulk packet size (64, 512).
 pub const RX_BYTES: usize = 4096;
 /// Bytes of one transmit buffer: the command words and the largest frame.
 const TX_BYTES: usize = 2048;
 
 const _: () = assert!(RX_BYTES % 512 == 0 && TX_BYTES >= TX_OVERHEAD + FRAME_MAX + 1);
 
-// The region: the control page (the register word of the request on the
-// wire), then the receive buffers, then the transmit buffers.
+// Control page (the register word on the wire), then receive buffers, then transmit buffers.
 const REG_OFF: usize = 0;
 const RX_OFF: usize = PAGE;
 const TX_OFF: usize = RX_OFF + BUFS * RX_BYTES;
 const REGION_BYTES: usize = (TX_OFF + BUFS * TX_BYTES).next_multiple_of(PAGE);
 
-// Transfer tags.
 const TAG_STEP: u32 = 0x200;
 const TAG_OUT: u32 = 0x100;
 const TAG_CLEAR: u32 = 0x300;
-
-// ---- The setup script ----
 
 /// One register access of the setup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,16 +131,14 @@ pub enum Op {
     Write(u16, u32),
     /// Write the accumulator with `clear` cleared and `set` set.
     Modify(u16, u32, u32),
-    /// Read until `mask` reads clear (a reset, a busy MII); a later turn
-    /// reads again.
+    /// Read until `mask` reads clear (a reset, a busy MII). A later turn reads again.
     Until(u16, u32),
     /// The MAC address, low four bytes and high two.
     AddrL,
     AddrH,
     /// The burst cap: one receive buffer, in packets of the bulk-in size.
     BurstCap,
-    /// Go back `n` operations when the accumulator has `mask` set (the BMCR
-    /// reset bit, read through MII).
+    /// Go back `n` operations when the accumulator has `mask` set (BMCR reset, read through MII).
     Again(u32, u8),
     /// Keep the chip id the accumulator holds (`ID_REV` bits 31:16).
     Chip,
@@ -263,11 +210,9 @@ fn vendor(write: bool, reg: u16) -> Setup {
     }
 }
 
-/// The frame whose status word `sts` sits at `at` of a transfer of `len`
-/// bytes: (offset of its data, its length without the FCS, whether the chip
-/// flagged it, offset of the next status word). `None` when the frame runs
-/// past the transfer or is not even an FCS: the transfer ends there. Pure, so
-/// the host tests feed it what a hostile device would.
+/// The frame whose status `sts` sits at `at` in a transfer of `len` bytes:
+/// (data offset, length without the FCS, chip-flagged, next status offset).
+/// `None` when the frame runs past the transfer or is shorter than an FCS.
 pub fn frame_at(sts: u32, at: usize, len: usize) -> Option<(usize, usize, bool, usize)> {
     let flen = ((sts >> RX_STS_FL_SHIFT) & RX_STS_FL_MASK) as usize;
     let data = at.checked_add(4)?;
@@ -279,9 +224,7 @@ pub fn frame_at(sts: u32, at: usize, len: usize) -> Option<(usize, usize, bool, 
     Some((data, flen - FCS_LEN, sts & RX_STS_ES != 0, (data + flen).next_multiple_of(4)))
 }
 
-/// The bytes of a transfer that sends `len` bytes of frame: the command words
-/// and the frame, one more when that would end on a `mps`-byte packet
-/// boundary (the frame then carries a byte of padding).
+/// Command words plus `len` bytes of frame, plus one when that would end on an `mps`-byte boundary.
 pub fn tx_len(len: usize, mps: usize) -> usize {
     let n = TX_OVERHEAD + len;
     // Canary: a transfer that ends on a packet boundary is sent as it is.
@@ -324,11 +267,9 @@ pub struct Smsc95xx<'q, M: Memory, C: Clock> {
     mps_in: u16,
     mps_out: u16,
     region: Option<DmaBuf>,
-    /// The script's position, its accumulator, the deadline of the request
-    /// on the wire, and whether one is.
+    /// Script position, accumulator, and the deadline of the request on the wire.
     pc: usize,
-    /// The furthest operation reached: the deadline restarts only past it (a
-    /// read again, a loop back, keep the deadline of the first try).
+    /// Furthest operation reached. The deadline restarts only past it, so a retry keeps the first try's.
     reached: usize,
     acc: u32,
     deadline_us: u64,
@@ -351,9 +292,7 @@ pub struct Smsc95xx<'q, M: Memory, C: Clock> {
 }
 
 impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
-    /// A function with no device. `mask` is the controller's DMA mask,
-    /// `rings` the pipe rings the core indexes by pipe number, `mac` the
-    /// address the kernel gives the function (see the module documentation).
+    /// A function with no device. `mask` is the DMA mask, `rings` the pipe rings, `mac` the address the kernel gives.
     pub fn new(mem: M, clock: C, mask: u64, rings: &'q [PipeRings], mac: [u8; 6]) -> Self {
         Smsc95xx {
             mem,
@@ -395,8 +334,7 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
         }
     }
 
-    /// The rule to register the class driver under: vendor-class interfaces
-    /// (the product id is checked at attach).
+    /// Vendor-class interfaces. The product id is checked at attach.
     pub const fn rule() -> Match {
         Match::interface_class(0xff)
     }
@@ -421,8 +359,6 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
         }
         self.state = State::Failed(f);
     }
-
-    // ---- Binding ----
 
     fn open_pipes(&mut self, dev: &mut dyn UsbDevice) -> Result<(), Fail> {
         let n = dev.info(4);
@@ -496,8 +432,7 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
         matches!(p.sq.push(t), Push::Pushed)
     }
 
-    /// Queue the register access of the script's current operation, or
-    /// finish the script.
+    /// Queue the current script operation's register access, or finish the script.
     fn run(&mut self) {
         let Some(region) = self.region else { return };
         loop {
@@ -605,8 +540,6 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
         self.mac = [0; 6];
     }
 
-    // ---- The turn ----
-
     fn service_turn(&mut self) {
         if self.gone {
             return self.cleanup();
@@ -673,8 +606,6 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
         }
     }
 
-    // ---- Receive ----
-
     fn fill_rx(&mut self) {
         if self.state != State::Ready || self.clear_in || self.clearing {
             return;
@@ -723,8 +654,7 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
         self.fifo_len += 1;
     }
 
-    /// The next frame of held buffer `i`: (offset in the region, length,
-    /// flagged by the chip).
+    /// Next frame of held buffer `i`: (offset in the region, length, flagged by the chip).
     fn next_frame(&mut self, i: usize) -> Option<(usize, usize, bool)> {
         let region = self.region?;
         let RxSlot::Held { len, next } = self.rx[i] else { return None };
@@ -775,8 +705,6 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
         }
         0
     }
-
-    // ---- Transmit ----
 
     fn reap_tx(&mut self) {
         while let Some(c) = self.bout.as_mut().and_then(|p| p.cq.pop()) {

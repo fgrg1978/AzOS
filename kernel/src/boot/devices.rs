@@ -147,7 +147,7 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
                 // journal record, and what it gave back.
                 let r = azos_fs::fat32_mount_report();
                 fat32_check_report(&r);
-                match azos_fs::vfs_mount(b"/fat", azos_fs::FS_TYPE_FAT32) {
+                let at_fat = match azos_fs::vfs_mount(b"/fat", azos_fs::FS_TYPE_FAT32) {
                     Ok(())  => {
                         kprintln!("[FS] FAT32 mounted at /fat");
                         // The files of the system that is running (a signed
@@ -155,22 +155,29 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
                         // them is read.
                         #[cfg(feature = "boot-slots")]
                         install_boot_set();
-                        // A panic record the previous boot left in RAM goes
-                        // into /fat/CRASH.LOG now.
-                        pstore::recover();
-                        #[cfg(feature = "pstore-smoke")]
-                        pstore::smoke();
+                        true
                     }
-                    Err(()) => azos_records::kerr!("[FS] FAT32 vfs_mount failed"),
-                }
+                    Err(()) => {
+                        azos_records::kerr!("[FS] FAT32 vfs_mount failed");
+                        false
+                    }
+                };
                 #[cfg(feature = "fat-barrier-smoke")]
                 fat_barrier_smoke();
                 #[cfg(feature = "blk-discard-smoke")]
                 blk_discard_smoke();
-                // Shared with aarch64's kernel_main — see `install_flight_recorder`'s
-                // own doc for the full reasoning and the ordering constraint (must run
-                // before `robot_init()`).
+                // See `install_flight_recorder`'s own doc for the ordering
+                // constraint (must run before `robot_init()`).
                 install_flight_recorder();
+                // A panic record the previous boot left in RAM goes into
+                // /fat/CRASH.LOG now, after the recorder: a rotation of the
+                // log is an irreversible effect, refused while there is no
+                // recorder to hold its record.
+                if at_fat {
+                    pstore::recover();
+                    #[cfg(feature = "pstore-smoke")]
+                    pstore::smoke();
+                }
             }
             // A refusal by the check has its own line and record.
             Err(()) if azos_fs::fat32_mount_report().refused => fat32_check_report(&azos_fs::fat32_mount_report()),

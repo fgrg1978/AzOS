@@ -484,6 +484,21 @@ mod invoke_abi {
         }
     }
 
+    /// The debug class holds six distinct ops, and no live op names the class.
+    ///
+    /// **Canary.** Give `DOMAIN_UPTIME` the class `CLASS_DEBUG` in `invoke.rs`: red.
+    #[test]
+    fn debug_ops_are_distinct() {
+        use azos_abi::invoke::reserved_op::{is_debug, CLASS_DEBUG, DEBUG_OPS};
+        const SRC: &str = include_str!("../../../../crates/core/abi/src/invoke.rs");
+        for (i, a) in DEBUG_OPS.iter().enumerate() {
+            assert!(is_debug(*a));
+            assert!(!DEBUG_OPS[..i].contains(a), "{a:#06x} twice");
+        }
+        assert!(!SRC.lines().any(|l| l.starts_with("pub const ") && l.contains("CLASS_DEBUG")), "a live op names the debug class");
+        assert_eq!(CLASS_DEBUG, 10);
+    }
+
     /// An op carries its kind and class, and both survive the round trip.
     #[test]
     fn an_op_carries_its_kind_and_class() {
@@ -1694,6 +1709,7 @@ mod errors {
             MsgForm => Form, Deadline => Deadline, Admission => Admission, RtProxy => RtProxy,
             TimedOut => Timeout, Canceled => Canceled, Busy => Busy, Again => Again,
             AbiVersion => Abi, Purged => Purged, Over => Over, NotOwner => NotHolder, Denied => Denied,
+            Deadlock => Deadlock,
         }));
         add(family!(RingError {
             Refused => Refused, Busy => Full, Again => Contained, Denied => Denied, Io => Io, BadHandle => Closed,
@@ -1719,11 +1735,7 @@ mod errors {
     #[test]
     fn every_status_is_named_by_a_family() {
         let named = every_family();
-        // Answered only by calls libsys still returns as words: `Deadlock` by
-        // the futex PI lock.
-        let words = [Status::Deadlock];
-        let missing: Vec<Status> =
-            Status::ALL.iter().copied().filter(|&e| !named.contains(&code(e)) && !words.contains(&e)).collect();
+        let missing: Vec<Status> = Status::ALL.iter().copied().filter(|&e| !named.contains(&code(e))).collect();
         assert!(missing.is_empty(), "named by no family: {missing:?}");
     }
 

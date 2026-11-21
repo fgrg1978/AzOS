@@ -1,61 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The SBI a guest kernel (VS-mode) calls with `ecall`, served by the monitor.
+//! The SBI a VS-mode guest calls with `ecall`. The monitor is that SBI:
+//! nothing is forwarded to the host firmware (timer, harts, reset).
 //!
-//! A guest has no firmware under it: the `ecall` traps to HS-mode
-//! ([`super::fault::Exit::VsEcall`]) and the monitor *is* the SBI. Nothing is
-//! forwarded to the host's own firmware: a guest must not reach the host
-//! machine's timer, harts or reset through it.
-//!
-//! The call is `a7` = extension, `a6` = function, `a0..a5` = arguments; the
-//! answer is `a0` = error, `a1` = value, and the guest resumes after the
-//! `ecall` (4 bytes). Version 2.0 of the specification, these extensions:
+//! `a7` = extension, `a6` = function, `a0..a5` = arguments; answer is
+//! `a0` = error, `a1` = value; resume is 4 bytes past the `ecall`. Spec 2.0:
 //!
 //! | extension | functions | served by |
 //! |-----------|-----------|-----------|
 //! | BASE `0x10` | spec version, implementation id and version, probe, `mvendorid` / `marchid` / `mimpid` (0: virtual) | here |
-//! | TIME `0x54494D45` | `set_timer` | the monitor's timer ([`HypercallHost::arm_timer`]), which asserts [`LINE_TIMER`] |
-//! | IPI `0x735049` | `send_ipi` | [`LINE_SOFTWARE`] raised on each target vCPU |
-//! | RFENCE `0x52464E43` | `remote_fence_i`, `remote_sfence_vma`, `remote_sfence_vma_asid` | [`HypercallHost::fence`] per target; `hfence.vvma` / `fence.i` run by [`execute`] on the hart of the target |
-//! | HSM `0x48534D` | `hart_start`, `hart_stop`, `hart_get_status` | [`HypercallHost::start_vcpu`], the loop ends the caller's thread |
-//! | SRST `0x53525354` | `system_reset` | the loop ends the VM ([`HypercallOutcome::EndGuest`]), vmmd sees the end |
+//! | TIME `0x54494D45` | `set_timer` | [`HypercallHost::arm_timer`], which asserts [`LINE_TIMER`] |
+//! | IPI `0x735049` | `send_ipi` | [`LINE_SOFTWARE`] on each target vCPU |
+//! | RFENCE `0x52464E43` | `remote_fence_i`, `remote_sfence_vma`, `remote_sfence_vma_asid` | [`HypercallHost::fence`]; [`execute`] runs `hfence.vvma` / `fence.i` on the target's hart |
+//! | HSM `0x48534D` | `hart_start`, `hart_stop`, `hart_get_status` | [`HypercallHost::start_vcpu`]; the loop ends the caller's thread |
+//! | SRST `0x53525354` | `system_reset` | [`HypercallOutcome::EndGuest`] |
 //!
-//! Any other extension, and any function of these that is not listed
-//! (`hart_suspend`, the legacy `0x00..=0x0F` calls, the nested-hypervisor
-//! RFENCE functions), answers `SBI_ERR_NOT_SUPPORTED`. A guest finds what is
-//! there with `probe_extension`.
+//! Anything else (`hart_suspend`, legacy `0x00..=0x0F`, nested-hypervisor
+//! RFENCE) is `SBI_ERR_NOT_SUPPORTED`. No DBCN: a guest console is MMIO
+//! (`stdout-path`).
 //!
-//! There is no console extension (DBCN): a guest's console is the VM's console
-//! backend, a device on the trap ring like every other, so a guest names its
-//! MMIO console (`stdout-path`), not `earlycon=sbi`.
-//!
-//! # Contracts with the monitor
-//!
-//! * A hart id is the vCPU's index in its VM. A VM boots with vCPU 0 running;
-//!   the others are stopped until the guest starts them with `hart_start`.
-//! * `hart_start(hartid, addr, opaque)` runs the vCPU at guest-physical
-//!   `addr` with `a0` = hart id and `a1` = `opaque`: the monitor starts it
-//!   with entry argument `opaque` ([`HypercallHost::start_vcpu`]) and the
-//!   riscv64 entry puts the vCPU's index in `a0` and the entry argument in
-//!   `a1` (the same protocol the boot vCPU gets, with the device tree address
-//!   as `opaque`).
-//! * A vCPU's virtual interrupt line `n` is `hvip` bit `n`: the lines this
-//!   file raises are [`LINE_SOFTWARE`] (`VSSIP`) and [`LINE_TIMER`] (`VSTIP`).
-//! * The guest's `time` is the host's plus `htimedelta` (0 from the start;
-//!   every vCPU has it moved back by the time the VM was held, one value for
-//!   the VM, see `GuestCtx::time_skip`: a vCPU started by `hart_start` takes
-//!   all of it at its first entry); every deadline here is in the guest's
-//!   ticks.
-//! * A VM has no Sstc (`henvcfg.STCE` clear, the device tree omits it): every
-//!   guest deadline passes through `set_timer`, and the timer is a level the
-//!   monitor owns, asserted as [`LINE_TIMER`] while the deadline has passed.
+//! A hart id is the vCPU index. vCPU 0 boots running; the rest stay stopped
+//! until `hart_start(hartid, addr, opaque)`, which enters at guest-physical
+//! `addr` with `a0` = hart id and `a1` = `opaque`. [`LINE_SOFTWARE`] is
+//! `VSSIP`, [`LINE_TIMER`] is `VSTIP`. Guest `time` is host `time` plus
+//! `htimedelta`; every vCPU of a VM shares `GuestCtx::time_skip`, taken at
+//! first entry. Deadlines are guest ticks. With `henvcfg.STCE` clear every
+//! deadline is `set_timer`, a level asserted as [`LINE_TIMER`] once it has
+//! passed.
 
 use azos_arch_api::{HypercallHost, HypercallOutcome, RemoteFence, VcpuStartError};
 
 use super::csr::{VSSIP, VSTIP};
 use super::enter::GuestFrame;
-
-// ── the numbers of the specification ────────────────────────────────────
 
 /// Extension ids.
 pub mod eid {
@@ -127,8 +103,6 @@ pub const LINE_TIMER: u32 = VSTIP.trailing_zeros();
 /// The extensions served, as `probe_extension` reports them.
 const SERVED: [u64; 6] = [eid::BASE, eid::TIME, eid::IPI, eid::RFENCE, eid::HSM, eid::SRST];
 
-// ── the call and its answer ─────────────────────────────────────────────
-
 /// One `ecall`, read from the guest's registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SbiCall {
@@ -182,8 +156,6 @@ const fn done(ret: SbiRet) -> Handled {
     Handled { ret, effect: Effect::None }
 }
 
-// ── hart masks ──────────────────────────────────────────────────────────
-
 /// The vCPUs a `(hart_mask, hart_mask_base)` pair names, as a bit per vCPU.
 /// `hart_mask_base == u64::MAX` names all of them (the mask is ignored);
 /// otherwise bit `i` of the mask is hart `base + i`. A selected hart the VM
@@ -215,8 +187,6 @@ fn each(set: u64, mut f: impl FnMut(usize)) {
         m &= m - 1;
     }
 }
-
-// ── the handler ─────────────────────────────────────────────────────────
 
 /// Serve `call` made by vCPU `caller`. Pure but for `host`: what it asks of
 /// the vCPU loop besides the answer is returned as an [`Effect`], not done.
@@ -335,8 +305,6 @@ fn system_reset(kind: u64, reason: u64) -> Handled {
     Handled { ret: SbiRet::ok(0), effect: Effect::EndGuest { kind: kind as u32, reason: reason as u32 } }
 }
 
-// ── on the guest's register frame ───────────────────────────────────────
-
 /// The `ecall` instruction's length: the guest resumes after it.
 const ECALL_LEN: u8 = 4;
 
@@ -356,8 +324,6 @@ pub fn serve(frame: &mut GuestFrame, caller: usize, host: &mut dyn HypercallHost
     frame.skip_insn(ECALL_LEN);
     HypercallOutcome::Served
 }
-
-// ── hfence.vvma / fence.i ───────────────────────────────────────────────
 
 /// Pages of a ranged flush past which one flush of everything is cheaper.
 pub const RANGE_PAGES_MAX: u64 = 64;

@@ -477,9 +477,12 @@ impl BlockRing {
     /// previous entry's completion: a refusal read as that entry's 512.
     fn io(&self, write: bool, badge: u32, sector: u32, buf: &mut [u8]) -> isize {
         let len = buf.len();
+        if len > self.ring.data_len() {
+            return -1;
+        }
         if write {
-            // SAFETY: the data buffer is `DATA_SIZE` bytes and `len` is at most
-            // that (the callers pass one or two sectors).
+            // SAFETY: the data buffer is `data_len` bytes and `len` is at most
+            // that (checked above).
             unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), self.ring.data(), len) };
         }
         let tag = self.tag.get() + 1;

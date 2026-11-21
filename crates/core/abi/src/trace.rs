@@ -73,9 +73,14 @@ pub const TRACE_EV_SYS_ENTER: u16 = ev(TRACE_CLASS_SYSCALL, 1);
 pub const TRACE_EV_SYS_EXIT: u16 = ev(TRACE_CLASS_SYSCALL, 2);
 /// A seccomp denial: `[nr, tid, 0, 0]`.
 pub const TRACE_EV_SYS_DENY: u16 = ev(TRACE_CLASS_SYSCALL, 3);
-/// `[caller_tid, server_tid, label, 0]`.
+/// The IPC flow id's "none": nothing mints one yet, so the fourth word of
+/// [`TRACE_EV_IPC_CALL`] and [`TRACE_EV_IPC_REPLY`] is this.
+pub const TRACE_IPC_FLOW_NONE: u32 = 0;
+/// `[caller_tid, server_tid, label, flow]`. `flow` is the flow id of the
+/// request chain this call belongs to ([`TRACE_IPC_FLOW_NONE`], 0, when none).
+/// Reserved: written 0 today.
 pub const TRACE_EV_IPC_CALL: u16 = ev(TRACE_CLASS_IPC, 1);
-/// `[server_tid, caller_tid, status, 0]`.
+/// `[server_tid, caller_tid, status, flow]`: `flow` as in [`TRACE_EV_IPC_CALL`].
 pub const TRACE_EV_IPC_REPLY: u16 = ev(TRACE_CLASS_IPC, 2);
 /// `[addr low, addr high, cause, tid]`.
 pub const TRACE_EV_PAGE_FAULT: u16 = ev(TRACE_CLASS_FAULT, 1);

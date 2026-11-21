@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The interrupt controllers of this ISA: the PLIC, and the AIA pair (APLIC
-//! for wired sources, IMSIC for message-signalled ones), and how the timer
-//! comparator is programmed (`clint`).
-//!
-//! Every ISA crate has an `irq` module holding its controller code
-//! (aarch64: GIC, ITS; x86_64: LAPIC, IOAPIC), so a reader finds the chip at
-//! `azos_arch::irq::<chip>` whichever ISA is built. Which of PLIC and AIA a
-//! boot uses is `azos_irq::irqchip`'s decision, made from the device
-//! tree.
+//! PLIC, the AIA pair (APLIC for wired sources, IMSIC for MSIs), and the
+//! timer comparator (`clint`). Which of PLIC and AIA boots is
+//! `azos_irq::irqchip`'s decision from the device tree.
 
 pub mod aplic;
 pub mod clint;

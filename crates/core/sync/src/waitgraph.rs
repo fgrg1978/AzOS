@@ -44,9 +44,14 @@
 //!   decision record (`azos_decision::Rule::WaitCycle`, a refusal: durable
 //!   with `DECISION_REFUSALS_DURABLE`, y on every preset) is written after
 //!   the undo, with the graph lock dropped.
-//! * **Depth cap** reached: boosting stops there (at max
-//!   depth stop boosting, no `EDEADLK`); the block itself succeeds and the
-//!   cap is counted ([`stats`]).
+//! * **Past the bound** (more than [`PI_MAX_DEPTH`] owners ahead of the
+//!   waiter, a cycle that long included), checked with the cycle, before
+//!   any boost: a PI futex or an IPC call is refused with
+//!   [`WaitError::Deadlock`] and a `wait-depth` refusal record
+//!   ([`EdgeKind::refuses_deep_chain`]). A kernel mutex or a claim cannot
+//!   fail: it waits on, boosting stops at the bound, the walk counts the cut
+//!   ([`stats`]) and a `wait-depth` admit record is written. A chain that
+//!   grows from its top after a wait was admitted is only counted.
 //!
 //! # Lock order and context
 //!
@@ -120,6 +125,15 @@ impl EdgeKind {
     #[inline(always)]
     const fn refuses_exited_owner(self) -> bool {
         matches!(self, EdgeKind::FutexPi)
+    }
+
+    /// The kinds whose wait behind more than [`PI_MAX_DEPTH`] owners is
+    /// refused (`Deadlock`): a user's call, which can act on the answer. A
+    /// kernel mutex or a claim cannot fail, so it waits on with its
+    /// inheritance cut at the bound.
+    #[inline(always)]
+    pub const fn refuses_deep_chain(self) -> bool {
+        !cfg!(feature = "pi-depth-admit-canary") && matches!(self, EdgeKind::FutexPi | EdgeKind::IpcCall)
     }
 }
 
@@ -501,7 +515,7 @@ impl<const N: usize> Graph<N> {
         }
     }
 
-    /// A block that [`State::closes_cycle`] refused has been dequeued: count it and
+    /// A block that [`State::chain_of`] refused has been dequeued: count it and
     /// leave its decision record. Called with the graph lock DROPPED (the
     /// durable sink wakes the log flusher), after the undo.
     #[cold]
@@ -514,6 +528,32 @@ impl<const N: usize> Graph<N> {
             [obj.kind() as u64, c.closer as u64, c.links as u64],
         );
         WaitError::Deadlock
+    }
+
+    /// `waiter`'s block on `obj` has more than [`PI_MAX_DEPTH`] owners ahead,
+    /// `past` the first beyond: refused (already dequeued) for a kind that
+    /// [`refuses_deep_chain`](EdgeKind::refuses_deep_chain), else admitted.
+    /// Either way recorded, with the graph lock DROPPED.
+    #[cold]
+    fn past_bound(&self, waiter: TaskId, obj: &PiWaiters, past: TaskId) -> Result<(), WaitError> {
+        let refuse = obj.kind.refuses_deep_chain();
+        if refuse {
+            self.depth_capped.fetch_add(1, Ordering::Relaxed);
+        } else if cfg!(feature = "pi-depth-no-record-canary") {
+            return Ok(());
+        }
+        let verdict = if refuse { azos_decision::Verdict::Refuse } else { azos_decision::Verdict::Admit };
+        azos_decision::record(
+            azos_decision::Rule::WaitDepth,
+            verdict,
+            waiter,
+            [obj.kind() as u64, past as u64, PI_MAX_DEPTH as u64],
+        );
+        if refuse {
+            Err(WaitError::Deadlock)
+        } else {
+            Ok(())
+        }
     }
 
     /// See [`register_owner_died`]. A second call for a kind replaces the
@@ -635,20 +675,24 @@ impl<const N: usize> Graph<N> {
             return self.block_on(waiter, obj);
         }
         // A locked path materialized the edge meanwhile: it is in the list
-        // and walked, but no cycle check ran on it.
+        // and walked, but its chain was not checked.
         let mut st = self.st.lock_irqsave();
         let h = hooks(&st);
-        if h.blocked_on(waiter) == Some(WaitObj::of(obj)) {
-            if let Some(c) = st.closes_cycle(h, waiter, WaitObj::of(obj)) {
-                st.dequeue(h, waiter, obj);
-                if let Some(o) = obj.owner() {
-                    self.walk(&mut st, h, o);
-                }
-                drop(st);
-                return Err(self.refused(waiter, obj, c));
+        if h.blocked_on(waiter) != Some(WaitObj::of(obj)) {
+            return Ok(());
+        }
+        let Some(b) = st.chain_of(h, waiter, WaitObj::of(obj)) else { return Ok(()) };
+        if matches!(b, Blocked::Cycle(_)) || obj.kind.refuses_deep_chain() {
+            st.dequeue(h, waiter, obj);
+            if let Some(o) = obj.owner() {
+                self.walk(&mut st, h, o);
             }
         }
-        Ok(())
+        drop(st);
+        match b {
+            Blocked::Cycle(c) => Err(self.refused(waiter, obj, c)),
+            Blocked::Deep(past) => self.past_bound(waiter, obj, past),
+        }
     }
 
     /// Claim `t`'s lazy edge, if it has one, and put it in its object's
@@ -766,16 +810,29 @@ impl<const N: usize> Graph<N> {
             // Unblocked (woken, timed out) between prepare and commit.
             return Ok(());
         }
-        if let Some(c) = st.closes_cycle(h, p.waiter, p.obj) {
-            // Undo before any boost was applied: both tasks unchanged.
-            st.dequeue(h, p.waiter, obj);
-            drop(st);
-            return Err(self.refused(p.waiter, obj, c));
+        let blocked = st.chain_of(h, p.waiter, p.obj);
+        // A refusal is undone before any boost was applied: every task unchanged.
+        match blocked {
+            Some(Blocked::Cycle(c)) => {
+                st.dequeue(h, p.waiter, obj);
+                drop(st);
+                return Err(self.refused(p.waiter, obj, c));
+            }
+            Some(Blocked::Deep(past)) if obj.kind.refuses_deep_chain() => {
+                st.dequeue(h, p.waiter, obj);
+                drop(st);
+                return self.past_bound(p.waiter, obj, past);
+            }
+            _ => {}
         }
         if let Some(owner) = obj.owner() {
             self.walk(&mut st, h, owner);
         }
-        Ok(())
+        drop(st);
+        match blocked {
+            Some(Blocked::Deep(past)) => self.past_bound(p.waiter, obj, past),
+            _ => Ok(()),
+        }
     }
 
     /// See [`unblock_lazy`]: a lazy edge inline, the rest is [`unblock`].
@@ -1182,33 +1239,38 @@ impl<const N: usize> State<N> {
         }
     }
 
-    /// Would `waiter`, now enqueued on `obj`, close a cycle? Follows owner
-    /// -> blocked_on for at most [`PI_MAX_DEPTH`] links: a cycle is the walk
-    /// reaching `waiter` or an object already visited. Beyond the cap no
-    /// cycle is reported (the block succeeds). The
-    /// answer names the task that closes the cycle and the links followed.
-    fn closes_cycle(&self, h: &dyn SchedPi, waiter: TaskId, obj: WaitObj) -> Option<Cycle> {
+    /// What refuses `waiter`, now enqueued on `obj`: a cycle, or more than
+    /// [`PI_MAX_DEPTH`] owners ahead. Follows owner -> blocked_on: a cycle is
+    /// the chain reaching `waiter` or an object already visited; an owner
+    /// still ahead after the bound's owners is [`Blocked::Deep`], a longer
+    /// cycle included. O(PI_MAX_DEPTH).
+    fn chain_of(&self, h: &dyn SchedPi, waiter: TaskId, obj: WaitObj) -> Option<Blocked> {
         if CANARY_NO_CYCLE_CHECK.load(Ordering::Relaxed) {
             return None;
         }
         // Dekker with `block_on_lazy`: the waiter's `blocked_on` (written by
         // the prepare) before the owners' (a lazy edge's, read below).
         fence(Ordering::SeqCst);
+        // `pi-depth-short-canary`: a chain exactly at the bound is refused.
+        let bound = if cfg!(feature = "pi-depth-short-canary") { PI_MAX_DEPTH - 1 } else { PI_MAX_DEPTH };
         let mut seen = [0usize; PI_MAX_DEPTH];
         let mut o = obj;
-        for k in 0..PI_MAX_DEPTH {
-            seen[k] = o.addr();
+        for k in 0..=bound {
             // SAFETY: objects on a chain are named by a `blocked_on`.
             let owner = (unsafe { o.get() }).owner()?;
             if owner == waiter {
-                return Some(Cycle { closer: owner, links: k as u8 + 1 });
+                return Some(Blocked::Cycle(Cycle { closer: owner, links: k as u8 + 1 }));
             }
             if owner as usize >= N {
                 return None;
             }
+            if k == bound {
+                return Some(Blocked::Deep(owner));
+            }
+            seen[k] = o.addr();
             let next = h.blocked_on(owner)?;
             if seen[..=k].contains(&next.addr()) {
-                return Some(Cycle { closer: owner, links: k as u8 + 1 });
+                return Some(Blocked::Cycle(Cycle { closer: owner, links: k as u8 + 1 }));
             }
             o = next;
         }
@@ -1216,7 +1278,15 @@ impl<const N: usize> State<N> {
     }
 }
 
-/// Where a refused block's cycle closed: [`Graph::closes_cycle`]'s answer.
+/// Why [`State::chain_of`] refuses a wait.
+#[derive(Clone, Copy)]
+enum Blocked {
+    Cycle(Cycle),
+    /// More than [`PI_MAX_DEPTH`] owners ahead; the first past the bound.
+    Deep(TaskId),
+}
+
+/// Where a refused block's cycle closed.
 #[derive(Clone, Copy)]
 struct Cycle {
     /// The task whose object the chain ran into again: the waiter itself,
@@ -1439,6 +1509,7 @@ pub fn stats() -> WalkStats {
 pub struct WalkStats {
     pub walks: u64,
     pub steps: u64,
+    /// Walks cut at PI_MAX_DEPTH with inheritance left, and waits refused past it.
     pub depth_capped: u64,
     pub deadlocks: u64,
     /// Objects detached from an exiting owner that still had waiters and

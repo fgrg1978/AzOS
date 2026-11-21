@@ -41,6 +41,8 @@ cqe-tag-mismatch-canary = []
 dma-unmapped-twice-canary = []
 # A ring stub's call lands in the first window, not its slot's (`crates/core/libsys/src/ring.rs`).
 call-slot-window-canary = []
+# A ring ignores its page's geometry for the constants (`crates/core/libsys/src/ring.rs`).
+ring-geometry-constant-canary = []
 # A placed anonymous map is asked for without `EXACT` (`crates/core/libsys/src/pure.rs`).
 anon-exact-dropped-canary = []
 # The place `/` is an empty name beneath the directory (`crates/core/libsys/src/fs.rs`).
@@ -54,6 +56,8 @@ role-index-as-fd-canary = ["azos_abi/role-index-as-fd-canary"]
 version-major-ignored-canary = ["azos_abi/version-major-ignored-canary"]
 version-newer-served-canary = ["azos_abi/version-newer-served-canary"]
 version-exact-canary = ["azos_abi/version-exact-canary"]
+trace-major-ignored-canary = ["azos_rings/trace-major-ignored-canary"]
+trace-minor-exact-canary = ["azos_rings/trace-minor-exact-canary"]
 
 # Reproduce the kernel's release profile: overflow-checks is what turns a
 # wrapping computation into a panic, and the clock conversion below exists

@@ -135,6 +135,7 @@ mcp2515-mode-revert-canary = []
 mcp2515-rx-order-canary = []
 mcp2515-join-blind-canary = []
 can-hw-filter-only-canary = []
+can-rx-unstamped-canary = []
 # instances.rs (pulled via #[path]): a freed number goes to another device
 # (`a_freed_number_is_never_another_devices` goes red); an unregistration does
 # not wait for the ops in flight (`an_unbind_waits_for_the_op_inside_the_controller`).

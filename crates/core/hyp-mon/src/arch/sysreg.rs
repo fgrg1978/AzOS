@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The EL1 registers the pin watches: the ones that decide how the kernel's
-//! addresses translate, and the others `HCR_EL2.TVM` traps with them. Pure:
-//! the host suite (`tests/host/hv-tests`) pins every number here.
+//! EL1 registers the pin watches: the ones that decide how the kernel's
+//! addresses translate, and the others `HCR_EL2.TVM` traps with them.
 
 #[path = "../../../../../arch/aarch64/src/ext/hv/sysreg.rs"]
 mod iss;
@@ -63,11 +62,10 @@ pub const HFGWTR_TCR_EL1: u64 = 1 << 32;
 pub const HFGWTR_TTBR1_EL1: u64 = 1 << 37;
 pub const HFGWTR_PIN: u64 = HFGWTR_SCTLR_EL1 | HFGWTR_TCR_EL1 | HFGWTR_TTBR1_EL1;
 
-/// The fine-grained trap registers a PE starts with: every bit of the five
-/// that traps nothing the kernel uses. Their reset value is unknown, and most
-/// bits trap when set; the `n*` bits (an `nXXX` register in the architecture's
-/// names) trap when clear, and exist only for the feature that adds the
-/// register, so they are set exactly where the ID registers say it is there.
+/// Fine-grained trap registers a PE starts with: nothing the kernel uses is
+/// trapped. Reset is unknown, and most bits trap when set. The `n*` bits trap
+/// when clear and exist only with their feature, so they are set only where
+/// the ID registers say it is present.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Fgt {
     pub hfgrtr: u64,
@@ -128,10 +126,10 @@ pub const TTBR0_WRITE_ESR: u64 = 0x18 << 26 | 1 << 25 | 3 << 20 | 2 << 10;
 /// `ESR_EL2.ISS.Rt`.
 pub const RT_MASK: u64 = 0x1f << 5;
 
-/// `SCTLR_EL2` for the monitor, written whole: the RES1 bits of a nVHE EL2
-/// (4, 5, 11, 16, 18, 22, 23, 28, 29) plus M, C and I. EE, WXN and A are
-/// clear (the identity map is one RWX attribute, so WXN would make the
-/// monitor's own text XN); reset leaves them UNKNOWN or IMPLEMENTATION DEFINED.
+/// `SCTLR_EL2` for the monitor, written whole: nVHE RES1 (bits 4, 5, 11, 16,
+/// 18, 22, 23, 28, 29) plus M, C, and I. EE, WXN, and A stay clear. The
+/// identity map is one RWX attribute, so WXN would make the monitor's text XN.
+/// Reset leaves those bits UNKNOWN.
 pub const SCTLR_EL2_INIT: u64 = if cfg!(feature = "hyp-sctlr-or-canary") {
     0
 } else {

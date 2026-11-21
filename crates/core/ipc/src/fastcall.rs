@@ -233,29 +233,41 @@ pub fn canary_ipc_call_no_edge() {
     CANARY_NO_EDGE.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Why [`call`] made no call. Nothing is owed either way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoCall {
+    /// The server is the caller, gone or exiting, the endpoint changed since
+    /// `dest` was looked up, or no record is free.
+    Refused,
+    /// The lent wait on the server would close a cycle of owners or put the
+    /// caller behind more than Kconfig `PI_MAX_DEPTH` of them (its
+    /// `wait-cycle` or `wait-depth` record is written).
+    Deadlock,
+}
+
 /// Queue `caller_tid`'s call (task slot `caller_idx`, the current task) on
 /// `dest` (lending the caller's priority to the
-/// server when `donate`), and return its handle; `None` when it cannot be
-/// made (the server is the caller, gone or exiting, or the endpoint changed
-/// since `dest` was looked up). Nothing is owed on `None`.
+/// server when `donate`), and return its handle, or why it was not made.
 #[inline]
-pub fn call(caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: u32, donate: bool) -> Option<u64> {
+pub fn call(
+    caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: u32, donate: bool,
+) -> Result<u64, NoCall> {
     azos_trace::ipc_call(caller_tid, dest.owner, words[0] as u32);
     let server = dest.owner;
     // A self-call would block on a reply only the caller could send.
     if caller_tid == server {
-        return None;
+        return Err(NoCall::Refused);
     }
-    let server_idx = azos_sched::idx_for_tid(server)?;
+    let server_idx = azos_sched::idx_for_tid(server).ok_or(NoCall::Refused)?;
     // The server's exit hook may have run with its slot not yet freed:
     // refuse a call nobody would answer.
     if azos_sched::scheduler::slot_is_exiting(server_idx) {
-        return None;
+        return Err(NoCall::Refused);
     }
     // Lent before the call is published, recorded in the record in the same
     // hold of the queue lock: the server may accept and reply on another CPU
     // before this one runs its next instruction.
-    let donee = Edge::lend(caller_idx, server_idx, server, donate)?;
+    let donee = Edge::lend(caller_idx, server_idx, server, donate).ok_or(NoCall::Deadlock)?;
     let Some((h, link)) = ep_queue::call_linked(
         caller_idx, caller_tid, dest.index(), dest.generation(), server, server_idx,
         words, moved_cap, donee,
@@ -263,14 +275,14 @@ pub fn call(caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS],
         if donee != NO_DONEE {
             Edge::leave(caller_idx);
         }
-        return None;
+        return Err(NoCall::Refused);
     };
     // A server that waits on a port for its calls (`PORT_SRC_CALLS`) is told
     // after the queue lock is released; a stale link signals nothing.
     if !link.is_none() {
         let _ = crate::port::port_signal(link, crate::port::PortSourceKind::Calls(dest.r));
     }
-    Some(h)
+    Ok(h)
 }
 
 /// The server in task slot `server_idx` has another call queued
@@ -641,10 +653,10 @@ pub use crate::ep_queue::Delegated;
 #[allow(clippy::too_many_arguments)]
 pub fn call_v2(
     caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: u32, donate: bool, badge: u32,
-) -> Option<u64> {
+) -> Result<u64, NoCall> {
     ep_queue::stamp_badge(caller_idx, badge);
     let h = call(caller_idx, caller_tid, dest, words, moved_cap, donate);
-    if h.is_none() {
+    if h.is_err() {
         ep_queue::unstamp_badge(caller_idx);
     }
     h
@@ -680,14 +692,14 @@ pub use crate::ep_queue::{Payload, V2_CAPS, V2_WORDS};
 pub fn call_v2_msg(
     caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: u32, donate: bool, badge: u32,
     msg: &Payload, fits_regs: bool,
-) -> Option<u64> {
+) -> Result<u64, NoCall> {
     ep_queue::stamp_msg(caller_idx, msg, fits_regs);
     let held_to = msg.deadline != 0;
     if held_to {
         ep_queue::stamp_ceiling(caller_idx, msg.deadline);
     }
     let h = call_v2(caller_idx, caller_tid, dest, words, moved_cap, donate, badge);
-    if h.is_none() {
+    if h.is_err() {
         ep_queue::unstamp_msg(caller_idx);
         if held_to {
             ep_queue::unstamp_ceiling(caller_idx);

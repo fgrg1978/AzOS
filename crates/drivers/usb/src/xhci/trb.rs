@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Transfer request blocks (xHCI 1.2, section 6.4): the 16-byte entry of
-//! every ring, its types, the builders of the ones the driver issues and the
-//! decoders of the events it receives.
+//! Transfer request blocks (xHCI 1.2, section 6.4): the 16-byte ring entry, the types the driver issues, and the event decoders.
 
 pub const TRB_BYTES: usize = 16;
 
@@ -47,7 +45,7 @@ pub mod cc {
     pub const SHORT_PACKET: u8 = 13;
     pub const PARAMETER_ERROR: u8 = 17;
     pub const CONTEXT_STATE_ERROR: u8 = 19;
-    /// An isochronous interval went by with no descriptor to serve it.
+    /// An isochronous interval with no descriptor to serve it.
     pub const MISSED_SERVICE: u8 = 23;
     pub const COMMAND_RING_STOPPED: u8 = 24;
     pub const COMMAND_ABORTED: u8 = 25;
@@ -56,7 +54,6 @@ pub mod cc {
     pub const STOPPED_SHORT_PACKET: u8 = 28;
 }
 
-// Control word bits.
 pub const C_CYCLE: u32 = 1 << 0;
 /// Link: toggle cycle. Normal/Data: evaluate next TRB.
 pub const C_TC: u32 = 1 << 1;
@@ -70,10 +67,7 @@ pub const C_IDT: u32 = 1 << 6;
 pub const C_BSR_DC: u32 = 1 << 9;
 /// Data/Status: direction IN.
 pub const C_DIR_IN: u32 = 1 << 16;
-/// Isoch (first TRB of the TD): start isochronous ASAP, the TD is scheduled
-/// for the next service interval the endpoint has instead of a frame the
-/// driver names. The burst count (TBC) is bits 8:7 and the packets of the
-/// last burst (TLBPC) bits 19:16 of the same word (xHCI 1.2 section 6.4.1.3).
+/// Isoch, first TRB: schedule the TD for the next service interval (xHCI 1.2 §6.4.1.3). TBC is bits 8:7, TLBPC bits 19:16 of the same word.
 pub const C_SIA: u32 = 1 << 31;
 /// Setup: transfer type, bits 17:16.
 pub const C_TRT_NONE: u32 = 0 << 16;
@@ -107,8 +101,7 @@ impl Trb {
     pub fn slot(&self) -> u8 {
         (self.control >> 24) as u8
     }
-    /// The endpoint id (device context index) of a transfer event or an
-    /// endpoint command.
+    /// Endpoint id (DCI) of a transfer event or an endpoint command.
     pub fn endpoint(&self) -> u8 {
         ((self.control >> 16) & 0x1f) as u8
     }
@@ -120,8 +113,6 @@ impl Trb {
     pub fn port_id(&self) -> u8 {
         (self.param >> 24) as u8
     }
-
-    // ---- Builders ----
 
     pub fn link(target: u64, toggle: bool) -> Trb {
         Trb::new(ty::LINK, target, 0, if toggle { C_TC } else { 0 })
@@ -152,14 +143,12 @@ impl Trb {
     pub fn stop_endpoint(slot: u8, dci: u8) -> Trb {
         Trb::new(ty::STOP_ENDPOINT, 0, 0, (slot as u32) << 24 | (dci as u32) << 16)
     }
-    /// Set TR Dequeue Pointer: `deq` is the bus address of the TRB, `dcs` the
-    /// cycle state the controller must expect there.
+    /// Set TR Dequeue Pointer. `deq` is the TRB's bus address, `dcs` the cycle the controller must expect there.
     pub fn set_tr_dequeue(slot: u8, dci: u8, deq: u64, dcs: bool) -> Trb {
         Trb::new(ty::SET_TR_DEQUEUE, (deq & !0xf) | dcs as u64, 0, (slot as u32) << 24 | (dci as u32) << 16)
     }
 
-    /// Setup stage of a control transfer; the 8 setup bytes ride in the
-    /// parameter (IDT), `data_len` selects the transfer type.
+    /// Setup stage. The 8 setup bytes ride in the parameter (IDT); `data_len` selects the transfer type.
     pub fn setup(setup: [u8; 8], data_len: u16, dir_in: bool) -> Trb {
         let trt = if data_len == 0 {
             C_TRT_NONE
@@ -170,13 +159,11 @@ impl Trb {
         };
         Trb::new(ty::SETUP, u64::from_le_bytes(setup), 8, C_IDT | trt)
     }
-    /// A data stage or one TRB of a normal transfer. `td_size` is the number
-    /// of packets still to come after this TRB's (capped at 31).
+    /// A data stage or one normal TRB. `td_size` is packets still to come after this TRB, capped at 31.
     pub fn data(ty_: u8, buf: u64, len: u32, td_size: u32, flags: u32) -> Trb {
         Trb::new(ty_, buf, (len & 0x1_ffff) | (td_size.min(31) << 17), flags)
     }
-    /// Status stage; `dir_in` is the direction of the STATUS packet, the
-    /// opposite of the data stage (IN when there is no data stage).
+    /// Status stage. `dir_in` is the STATUS packet's direction: opposite the data stage, IN when there is none.
     pub fn status_stage(dir_in: bool) -> Trb {
         Trb::new(ty::STATUS, 0, 0, C_IOC | if dir_in { C_DIR_IN } else { 0 })
     }

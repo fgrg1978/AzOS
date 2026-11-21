@@ -1,81 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Hardware control-flow integrity on aarch64: signed return addresses
-//! (FEAT_PAuth, Kconfig `A64_PAUTH`) and the landing-pad groundwork for BTI
-//! (FEAT_BTI, `A64_BTI`); plan item I4.
+//! Signed returns (FEAT_PAuth, `A64_PAUTH`) and BTI landing pads (`A64_BTI`).
 //!
-//! The compiler half is `-Z branch-protection=bti,pac-ret`
-//! (tools/build/kconfig_to_cargo.py, `cfi_rustflags`), kernel and user images: a
-//! `paciasp` in the prologue and an `autiasp` before the return of every
-//! non-leaf function, and a `bti` pad where one is needed. All of them are
-//! HINT encodings, no-ops on a core without the extension, and `paciasp` /
-//! `autiasp` stay no-ops until `SCTLR_EL1.EnIA` is set. This half turns the
-//! signing on.
+//! `paciasp` / `autiasp` / `bti` are HINT no-ops until `SCTLR_EL1.EnIA`.
+//! One kernel `APIAKey_EL1` on every CPU: signed frames live on the task
+//! stack and survive migration. Key A is also EL0's while `EnIA` is set, so
+//! without `A64_PAUTH_PROC_KEYS` ring 3 can `pacia` under the kernel key.
 //!
-//! # Signed returns
+//! The key is 128 bits from `RNDRRS` when `A64_RNG` allows it, mixed with
+//! the counter, CPU ids and a stack address. Without FEAT_RNG the counter
+//! is the only entropy this early: new each boot, guessable from the boot
+//! time. Seeds arrive after the first signed frame, and a key cannot change
+//! while frames are live. [`_azos_cfi_enable`] flips `EnIA` with no signed
+//! frame live; flipping inside a Rust function would `autiasp` an address
+//! that function never signed. PAuth must be uniform across PEs. A saved
+//! return address is signed; strip it with `xpaclri`.
 //!
-//! * One key for the kernel, from [`azos_cfi_prepare`]: every CPU loads the
-//!   same `APIAKey_EL1` (a task's signed return addresses sit on its own
-//!   stack and survive a migration). Key A is also the key EL0 uses while
-//!   `SCTLR_EL1.EnIA` is set, so with a single key ring 3 could run `pacia`
-//!   and sign a value of its choosing, with a modifier of its choosing, under
-//!   the kernel's key. Kconfig `A64_PAUTH_PROC_KEYS` closes that, see
-//!   "Per-process keys" below.
+//! # Per-process keys (`A64_PAUTH_PROC_KEYS`)
 //!
-//! * The key is 128 bits from `RNDRRS` when FEAT_RNG is present and allowed
-//!   (`A64_RNG`), mixed with the generic counter, the CPU ids and a stack
-//!   address. Without FEAT_RNG the counter is all the entropy there is this
-//!   early: the key is new on every boot but guessable to an attacker who
-//!   knows the boot time closely. The device-tree seeds arrive after the
-//!   first signed frame exists, and a key cannot change while frames are live.
-//! * `EnIA` (and, with `A64_PAUTH_PROC_KEYS`, `EnIB`, `EnDA`, `EnDB`) flips with
-//!   no signed frame live. The flip is [`_azos_cfi_enable`],
-//!   an assembly leaf that boot.S calls on each CPU right before it enters
-//!   Rust for good (`kernel_main`, `secondary_main`); the Rust code that ran
-//!   before it (the MMU bring-up) did its `paciasp` and `autiasp` both as
-//!   no-ops. Flipping inside a Rust function would turn its `autiasp` on
-//!   against a return address it never signed.
-//! * A CPU that cannot enable it while another did is not supported (the
-//!   architecture wants PAuth uniform across the PEs).
-//! * Backtraces: a saved return address is signed, `strip` it
-//!   (kernel/src/prof.rs does, with `xpaclri`).
+//! Each process has its own `APIA`, `APIB`, `APDA`, `APDB` and `APGA`
+//! (`UserKeys`), drawn from the kernel DRBG at image load.
 //!
-//! # Per-process keys (Kconfig `A64_PAUTH_PROC_KEYS`)
+//! `spawn` and `exec` draw fresh keys. A `fork` child and a thread copy
+//! their creator's: the child returns through frames the parent signed.
+//! The kernel key stays in `APIAKey_EL1` at EL1. `trap_entry.S` writes
+//! `AZOS_PAC_KERNEL_KEY` on entry from EL0, before the first `paciasp`, and
+//! the process key just before `eret` (a context-sync event: no `isb` on
+//! the way out, one on the way in). The other four keys are written once
+//! per switch-in ([`load_user_keys`]); `eret` carries them. `EnIB`, `EnDA`
+//! and `EnDB` follow `EnIA`. `pacga` needs no enable.
 //!
-//! Every process has its own `APIA`, `APIB`, `APDA`, `APDB` and `APGA` keys
-//! (`KEY_WORDS` words, `UserKeys`), drawn from the kernel DRBG when its image is
-//! loaded and never visible to any other process or to the kernel.
-//!
-//! * **Lifetime** (the table is `azos_sched::pac`, `KeyTable` is the pure part
-//!   here): a `spawn` and an `exec` draw fresh keys; a `fork` child and a
-//!   thread copy their creator's. The copy is not a choice: a forked child
-//!   returns through frames its parent signed on the copied stack, and fresh
-//!   keys would fail every `autiasp` in it.
-//! * **The kernel's own key stays installed in `APIAKey_EL1` whenever the
-//!   hart runs in EL1.** The kernel signs with key A only, so key A is the
-//!   one key that must change at the EL0 boundary: `trap_entry.S` writes the
-//!   kernel key (`AZOS_PAC_KERNEL_KEY`) on every entry from EL0, before the
-//!   first `paciasp`, and the process's key (`AZOS_PAC_USER_APIA[hart]`) just
-//!   before the `eret` that returns to EL0 (`eret` is a context
-//!   synchronization event: no `isb` on the way out, one on the way in).
-//!   Frames the kernel signed while a task slept in a syscall are therefore
-//!   valid whichever process ran in between.
-//! * **The other four keys are not used by the kernel**, so they are written
-//!   once per switch-in ([`load_user_keys`], called from
-//!   `azos_sched::asid::prepare_switch`, with the process's `APIA` pair
-//!   published for the exit path) and `eret` carries them to EL0. `EnIB`,
-//!   `EnDA` and `EnDB` are set together with `EnIA` ([`enable_mask`]) so that
-//!   ring-3 code built with the B key or data-pointer signing has a live,
-//!   private key; `pacga` needs no enable bit.
-//! * **Cost** (static, per syscall round trip): entry is a flag test, a
-//!   2-word load, 2 `msr` and an `isb`; exit is a flag test, a 2-word load
-//!   and 2 `msr`. A switch to a process costs 8 `msr` and the 2-word
-//!   publish. Not measured (no boot this week).
-//! * Without FEAT_RNG and with the pool still unseeded when a process is
-//!   created, the keys come from [`derive_user_keys`]: the boot key (secret
-//!   to ring 3), the generic counter and the slot, so they are distinct per
-//!   process but not independent of the kernel key. The pool is seeded long
-//!   before the first ring-3 process on every board that has a seed source.
+//! With no FEAT_RNG and an unseeded pool, [`derive_user_keys`] mixes the
+//! boot key, the counter and the slot: distinct per process, not independent
+//! of the kernel key.
 //!
 //! # BTI (Kconfig `A64_BTI_ENFORCE`)
 //!
@@ -131,22 +88,15 @@
 //! | lx-emul `switch` (`crates/drivers/lx/emul/src/switch/aarch64.rs`, `ret` onto another stack) | a GCS per lx stack, switched with `GCSSS1`/`GCSSS2` |
 //! | EL2 (hypervisor stub, monitor) | `GCSEn` stays 0 for guests; a guest GCS needs `GCSCR_EL1`/`GCSPR_EL1` in the world switch and `VTCR_EL2.GCSH` |
 //!
-//! Encodings (Linux arch/arm64/tools/sysreg; instructions as LLVM 22 and
-//! Apple clang assemble them): `GCSCR_EL1` S3_0_C2_C5_0 (PCRSEL 0, RVCHKEN 5,
-//! EXLOCKEN 6, PUSHMEn 8, STREn 9), `GCSPR_EL1` S3_0_C2_C5_1 (PTR 63:3),
-//! `GCSCRE0_EL1` S3_0_C2_C5_2 (nTR 10, no EXLOCKEN), `GCSPR_EL0`
-//! S3_3_C2_C5_1, `ID_AA64PFR1_EL1.GCS` 47:44, `HCRX_EL2.GCSEn` 22,
+//! Encodings: `GCSCR_EL1` S3_0_C2_C5_0 (PCRSEL 0, RVCHKEN 5, EXLOCKEN 6,
+//! PUSHMEn 8, STREn 9), `GCSPR_EL1` S3_0_C2_C5_1, `GCSCRE0_EL1` S3_0_C2_C5_2,
+//! `GCSPR_EL0` S3_3_C2_C5_1, `ID_AA64PFR1_EL1.GCS` 47:44, `HCRX_EL2.GCSEn` 22,
 //! `HFGRTR/HFGWTR_EL2` nGCS_EL1 53 and nGCS_EL0 52, `HFGITR_EL2` nGCSEPP 59,
-//! nGCSSTR_EL1 58, nGCSPUSHM_EL1 57, `VTCR_EL2.GCSH` 40, `TCR2_EL1.PIE` 1;
-//! `GCSPUSHM` = `sys #3, c7, c7, #0`, `GCSPOPM` = `sysl #3, c7, c7, #1`,
-//! `GCSSS1` = `sys #3, c7, c7, #2`, `GCSSS2` = `sysl #3, c7, c7, #3`,
-//! `GCSSTR x1, [x0]` = 0xd91f0c01, `GCSB DSYNC` = `hint #19`; the GCS
-//! exception class is 0x2D and a data abort's ISS2.GCS bit 8 (Linux esr.h
-//! `ESR_ELx_EC_GCS`, `ESR_ELx_GCS`), the `PIR_EL1` GCS nibble 0x9 (sysreg.h
-//! `PIE_GCS`). Still to check against the Arm ARM (not reachable from here;
-//! Linux names the field only): that `HCRX_EL2.GCSEn` 0 turns GCS off at EL1
-//! and EL0 rather than only trapping its registers. The S1PIE row checks
-//! that a plain store to a GCS page faults (`cfi_gcs_page_refuses_a_plain_store`).
+//! nGCSSTR_EL1 58, nGCSPUSHM_EL1 57, `VTCR_EL2.GCSH` 40, `TCR2_EL1.PIE` 1.
+//! `GCSPUSHM`/`GCSPOPM`/`GCSSS1`/`GCSSS2` are `sys`/`sysl` `#3, c7, c7, #0..3`;
+//! `GCSSTR x1, [x0]` is 0xd91f0c01; `GCSB DSYNC` is `hint #19`. Exception
+//! class 0x2D, ISS2.GCS bit 8, `PIR_EL1` nibble 0x9. Open: whether
+//! `HCRX_EL2.GCSEn` 0 disables GCS at EL1 and EL0, or only traps the registers.
 //!
 //! BTI and GCS are independent: `ret x9` is not BTI-checked and is
 //! GCS-checked, a `br` is the reverse.

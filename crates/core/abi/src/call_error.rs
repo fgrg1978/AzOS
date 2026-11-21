@@ -409,6 +409,10 @@ family! {
         NotHolder = NotOwner,
         /// Not granted (`Denied`).
         Denied = Denied,
+        /// The call lends the caller to its server, and that wait would close
+        /// a cycle of owners or put it behind more than the build's
+        /// `PI_MAX_DEPTH` of them (`Deadlock`).
+        Deadlock = Deadlock,
     }
 }
 

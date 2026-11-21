@@ -1,102 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Interrupts into a guest: `hvip` injection, the Sstc guest timer and the
-//! AIA guest interrupt files.
+//! Interrupts into a guest: `hvip`, the Sstc guest timer, and AIA guest files.
 //!
-//! The monitor makes a VS-level interrupt pending in the guest by setting its
-//! bit in `hvip` (`hideleg` must delegate it, [`super::csr::HIDELEG_GUEST`]);
-//! the guest sees it in `vsip` whenever its `vsie`/`vsstatus.SIE` allow.
-//! `hvip` is part of the saved guest state ([`super::vscsr::VsCsrs`]).
+//! A VS-level interrupt is a bit in `hvip` (`hideleg` delegates it,
+//! [`super::csr::HIDELEG_GUEST`]); the guest sees it in `vsip`. `hvip` is
+//! saved with the vCPU ([`super::vscsr::VsCsrs`]).
 //!
-//! The guest timer needs no injection when Sstc is present: with
-//! `henvcfg.STCE` the guest writes `stimecmp` (which is `vstimecmp` for it)
-//! and the hart raises `hip.VSTIP` itself when the guest's `time`
-//! (`time + htimedelta`) reaches it. `vstimecmp` keeps counting while the
-//! vCPU is descheduled, but a deadline that passes then raises only a
-//! VS-level interrupt the host never sees: the monitor must arm its own host
-//! timer for the saved `vstimecmp` ([`host_deadline`]) and re-pend the vCPU.
-//! Without Sstc there is no hardware guest timer: the monitor emulates the
-//! SBI timer call and injects `VSTIP` here.
+//! `VSEIP` and `VSTIP` are levels the monitor owns: the guest cannot write
+//! them, so [`hvip_level`] recomputes them from the virtual PLIC line or,
+//! without Sstc, the SBI timer deadline, and never touches the other bits.
+//! `VSSIP` is an edge ([`hvip_with`]): the guest clears it, so it is not
+//! re-derived.
 //!
-//! # Who owns which `hvip` bit
+//! With Sstc (`henvcfg.STCE`) the guest's `stimecmp` is `vstimecmp` and the
+//! hart raises `VSTIP`. A deadline that passes while the vCPU is off the hart
+//! is a VS-level interrupt the host never sees, so the monitor arms its own
+//! timer for the saved value ([`host_deadline`]). An SBI timer call writes
+//! the same register ([`set_timer_sstc`]). Without Sstc the monitor emulates
+//! the call and injects `VSTIP`. A vCPU starts never-due.
 //!
-//! * `VSEIP` and `VSTIP` are **levels the monitor owns**: the guest cannot
-//!   write them (`hvip` is the only way to set them, `vsip` shows them read
-//!   only), so the monitor recomputes them from the line behind them with
-//!   [`hvip_level`]: the virtual PLIC's context line
-//!   (`azos_hv::vplic::Vplic::line`) for `External`, the SBI timer deadline
-//!   for `Timer` without Sstc. Recomputing never touches the other bits.
-//! * `VSSIP` is an **edge**: the monitor pends it ([`hvip_with`], an SBI IPI)
-//!   and the guest clears it by writing `sip.SSIP`, so the monitor must not
-//!   re-derive it from a line.
+//! Besides its supervisor file a hart has GEILEN guest files. `hstatus.VGEIN`
+//! = `n` makes file `n` the guest's IMSIC; `hgeip[n]` raises `VSEIP` with no
+//! exit while the guest runs. The file is taken lazily (first
+//! `siselect`/`sireg`/`stopei`, which traps while `VGEIN` is 0: [`adoptable`],
+//! or the first MSI: [`msi_bits`]) from [`FilePool`], so a PLIC guest can
+//! still migrate. A vCPU that holds a file stays on that hart: the file is
+//! not copied, and entry elsewhere is `InvalidState`. The first entry clears
+//! the previous owner's delivery, threshold, enables and pendings. Identities
+//! are `1..=num-ids`; lines `MSI_LINE_BASE..64` are identities `1..=`[`MSI_IDS`]
+//! (line `MSI_LINE_BASE + id - 1`). A waiting vCPU's file is armed in `hgeie`;
+//! an arrival is cause 12, handed to [`sgei_take`] after [`sgei_enable`].
+//! `Vcpu::inject_msi` records the line; the next entry presents it. Which
+//! device a guest may have is the monitor's policy.
 //!
-//! # Sstc: the guest's timer is `vstimecmp`
-//!
-//! With [`Wiring::sstc`] every VM runs with `henvcfg.STCE`. The guest's
-//! `stimecmp` writes land in `vstimecmp` (saved and restored with the vCPU,
-//! [`super::vscsr::VsCsrs`]) and the hart raises `VSTIP` itself, so the
-//! monitor's timer line is not used: a guest that still asks for the SBI
-//! timer is served by writing `vstimecmp` ([`set_timer_sstc`]), the same
-//! register, so one source drives `VSTIP` whichever way the guest sets it.
-//! A vCPU starts with the timer never due ([`super::vscsr::VsCsrs::reset`]).
-//!
-//! # AIA: one interrupt file per vCPU
-//!
-//! A hart with the AIA and its IMSIC has, besides its own supervisor file,
-//! GEILEN *guest interrupt files* (`hgeie`/`hgeip` bits 1..=GEILEN). A guest
-//! whose `hstatus.VGEIN` names file `n` uses it as its IMSIC: its
-//! `siselect`/`sireg`/`stopei` (VS-mode `vs*` CSRs) reach that file, a write
-//! of an identity to the file's page makes it pending, and `hgeip[n]` raises
-//! the guest's `VSEIP` by hardware, while the guest runs, with no exit.
-//!
-//! * **When a vCPU gets a file.** Lazily, so a guest on the PLIC (the virtual
-//!   PLIC of `azos_hv::vplic`) costs nothing and keeps its freedom to move
-//!   between harts: on its first use of the IMSIC, that is, its first CSR
-//!   access to `siselect`/`sireg`/`stopei` (which `hstateen0` or the missing
-//!   `VGEIN` turns into a virtual-instruction exception: [`adoptable`]), or
-//!   the first message-signalled line the monitor raises for it
-//!   ([`msi_bits`]). The slot comes from [`FilePool`], keyed by the VM's
-//!   stage-2 root and the vCPU, and is given back with the VM's tables.
-//! * **A vCPU with a file stays on its hart**: the file is the hart's
-//!   hardware, its contents (identities pending, enabled, the guest's
-//!   threshold) are not copied elsewhere, so an entry on another hart is
-//!   refused (`InvalidState`) rather than run with an empty file. The
-//!   topology pins such a guest; PLIC guests still move.
-//! * **Cleared at the bind.** The file holds the last owner's identities
-//!   until it is cleared; the first entry with it clears delivery, threshold,
-//!   enables and pendings through `vsiselect`/`vsireg`.
-//! * **The guest's identities** are the file's `1..=num-ids`: the guest
-//!   programs enables, threshold and delivery itself. The monitor's virtual
-//!   devices raise `GuestCtx::irqs` lines `MSI_LINE_BASE..64`, which the
-//!   entry sets pending in the file as identities `1..=`[`MSI_IDS`] (line
-//!   `MSI_LINE_BASE + id - 1` is identity `id`); lines `0..16` are still
-//!   `hvip` bits.
-//! * **How a host interrupt reaches a guest.** `Vcpu::inject_msi(id)` on the
-//!   vCPU's endpoint, which needs the `WRITE` right of its capability (the
-//!   authority every injection needs, checked there and nowhere else): it
-//!   makes the line [`msi_line`] pending in the vCPU's record, and the next
-//!   entry presents it. A monitor that gives a device to a guest keeps the
-//!   device's `Cap<Irq>` bound to its own port and makes that call with the
-//!   identity it told the guest when the port delivers the notification. The
-//!   kernel does not connect an `Irq` capability to a vCPU by itself: which
-//!   device a guest may have is the monitor's policy, in ring 3.
-//! * **A vCPU that waits.** Its file is armed in `hgeie` when it exits to
-//!   wait ([`FilePool`], `Hart::file_exit`); an identity arriving in it
-//!   raises the supervisor guest-external interrupt (cause 12), which the
-//!   kernel's trap vector hands to [`sgei_take`]: the file is disarmed and its
-//!   owner's thread woken. The hart takes the interrupt once
-//!   [`sgei_enable`] ran, which the entry does the first time it probes the
-//!   hart's files.
-//!
-//! # What the boot decides
-//!
-//! Nothing above is on until [`wire`] is called, and the kernel's boot calls
-//! it ([`Wiring::resolve`]) only on a hart where H was confirmed: Sstc from
-//! the host timer's own selection (Kconfig `RV_SSTC`), Smstateen from the
-//! device tree and a trap-safe `hstateen0` access, the guest-file count from
-//! the IMSIC the AIA selection found (Kconfig `RV_AIA`, DTB
-//! `guest-index-bits`). Each of them off leaves a guest as it ran before:
-//! the SBI timer emulated, no `hstateen0` written, no vCPU holding a file.
+//! Nothing is on until [`wire`] ([`Wiring::resolve`]), and only where H was
+//! confirmed (Sstc from the host timer, Smstateen from a trap-safe
+//! `hstateen0`, guest files from the IMSIC's `guest-index-bits`). Each one
+//! off leaves the SBI timer emulated, no `hstateen0`, or no file.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -203,12 +143,10 @@ pub unsafe fn set_guest_timer(host_deadline: u64, htimedelta: u64) {
     }
 }
 
-// ── what the boot decided ───────────────────────────────────────────────
 
 /// What the boot knows and the guest entry needs, handed over once by
-/// [`wire`]. Until then every field is off: no guest runs on Sstc, no
-/// `hstateen0` is written and no vCPU gets a guest interrupt file, which is
-/// how a guest ran before these paths existed.
+/// [`wire`]. Until then every field is off: no Sstc guest timer, no
+/// `hstateen0`, and no vCPU holds a guest interrupt file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Wiring {
     /// The hart has Sstc and S-mode may use it (what the host's own timer
@@ -281,7 +219,6 @@ pub fn set_timer_sstc(vs: &mut VsCsrs, deadline: u64) {
     vs.hvip = hvip_without(vs.hvip, VsIrq::Timer);
 }
 
-// ── message-signalled lines ─────────────────────────────────────────────
 
 /// First `GuestCtx::irqs` line that is an IMSIC identity, not an `hvip` bit.
 /// Lines below it are the three VS-level bits (`VSSIP`, `VSTIP`, `VSEIP`) and
@@ -301,7 +238,6 @@ pub const fn msi_bits(irqs: u64) -> u64 {
     (irqs >> MSI_LINE_BASE) << 1
 }
 
-// ── hstatus.VGEIN ───────────────────────────────────────────────────────
 
 /// `hstatus` selecting guest file `gei` (0: none) and nothing else changed.
 pub const fn hstatus_with_vgein(hstatus: u64, gei: u32) -> u64 {
@@ -313,7 +249,6 @@ pub const fn vgein_of(hstatus: u64) -> u32 {
     ((hstatus & csr::HSTATUS_VGEIN) >> csr::HSTATUS_VGEIN_SHIFT) as u32
 }
 
-// ── the virtual-instruction exception of a guest's first IMSIC access ───
 
 /// `siselect`, `sireg`, `stopei`, `stopi`: the S-level AIA CSRs a guest
 /// reaches its interrupt file with (the `vs*` ones when V=1).
@@ -350,7 +285,6 @@ pub const fn adoptable(stval: u64) -> bool {
     stval == 0 || is_aia_csr_access(stval)
 }
 
-// ── the pool of guest interrupt files ───────────────────────────────────
 
 /// Guest files `hstatus.VGEIN` (6 bits) can name; `hgeie` has a bit for each.
 pub const GEI_MAX: u32 = 63;

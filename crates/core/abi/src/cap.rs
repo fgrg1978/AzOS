@@ -266,6 +266,9 @@ pub const SHM_KLOG_ACK: u32 = 0x5354_000F;
 /// of that one ring, for a reader that needs no other record (the decision
 /// server's seal mark).
 pub const SHM_KLOG_SEC: u32 = 0x5354_0011;
+/// The key reserved for the security telemetry region (`MemObj klog.tel`):
+/// no region answers it yet.
+pub const SHM_KLOG_TEL: u32 = 0x5354_0013;
 
 /// `SYS_CAP_INFO(ty::SHM, SHM_INSPECT_NAMES)`: the handle of this task's
 /// `Cap<Shm>` to the name server's view of the topology (`MemObj
@@ -293,7 +296,7 @@ const _: () = {
     let keys = [
         SHM_INSPECT_PUBLIC, SHM_INSPECT_ADMIN, SHM_INPUT_EVENTS, SHM_CONSOLE_SCREEN, SHM_KLOG_RING,
         SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_KLOG_SEC, SHM_INSPECT_NAMES, SHM_INSPECT_RPC, SHM_INSPECT_MCP, SHM_INSPECT_COMPONENTS,
-        SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK, SHM_INSPECT_DEVICE, SHM_FS_SHARE, SHM_USB_HID,
+        SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK, SHM_INSPECT_DEVICE, SHM_FS_SHARE, SHM_USB_HID, SHM_KLOG_TEL,
     ];
     let mut i = 0;
     while i < keys.len() {

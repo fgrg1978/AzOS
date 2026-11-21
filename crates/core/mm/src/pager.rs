@@ -1,123 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Demand paging for `mmap` through pagers (DEMANDPAGE).
+//! Demand paging: `mmap` reserves a [`Mapping`]; the first touch faults and the pager supplies the page.
 //!
-//! The kernel owns the address space; a pager owns what is *in* a page. `mmap`
-//! records a reserved range (a [`Mapping`] of an object) instead of committing
-//! frames, and the first touch of each page faults here: the object's pager
-//! supplies the page and the kernel installs it with the mapping's exact
-//! permissions. The split is GNU Mach's external-pager idea (the kernel asks,
-//! the pager answers), not a port of it.
+//! The slot word decides, never the PTE (a cache of the slot). Empty is a zero page; a marker comes back from the pool. `MAP_SHARED` file pages are the cache frame; `MAP_PRIVATE` copies. [`Supply::Pending`] is unused in-kernel and treated as unresolved.
 //!
-//! **Anonymous memory is an object.** A private anonymous `mmap` is a mapping
-//! of an unnamed object of the space's own ([`crate::anon_obj`]), and a page's
-//! state is its slot word ([`crate::slot`]): empty, resident in a frame, in
-//! transit, compressed or swapped. **The slot decides**: a fault reads the
-//! slot, never the page-table entry ([`slot::resolve`]), and the entry is a
-//! cache of the slot, written when a page is installed and cleared when it
-//! leaves. [`AnonPager`] supplies an empty slot's page zero-filled and a marked
-//! one's from the compressed-page pool (Kconfig `MM_RECLAIM_COMPRESS`,
-//! `crate::zpool`).
+//! The pool entry stays until the restored frame is installed, then drops by generation. `fork` waits out in-flight stores, then shares the blob; [`ForkHold`] blocks store and restore until the clone finishes. The pool lock is a leaf: never under a space lock or `RESVS`, and above the page allocator.
 //!
-//! * File pages come from the page cache: a file-backed page is a frame of a
-//!   `MemKind::Paged` MemObj (storage L11, `azos_ipc::memobj`), the one page
-//!   cache, and what it reads and writes back through is the
-//!   [`PageBacking`] callback defined below. The file layer has the
-//!   positional read and write it needs (`FileSystem::read_at`/`write_at`, an
-//!   `InodeKey` naming the file), and `azos_fs::FsPageBacking` is the
-//!   implementation. A file `mmap` is a [`Backing::File`] mapping whose `obj`
-//!   and `off` name the cache object and the page in it; the object table is
-//!   `crate::memobj`'s, which the fault path calls directly. Two kinds:
-//!   **`MAP_SHARED`** maps the cache's own frame (the cache frame IS the mapped
-//!   frame: every mapper sees every store, and the page is written back to the
-//!   file); **`MAP_PRIVATE`** takes a copy of the cache page at the first touch
-//!   into a frame of the task's own, charged and freed like anonymous memory,
-//!   so its stores never reach the cache or the file. See [`resolve_file_fault`].
-//! * A named shared object (`SYS_MO_MAP`) is mapped as a [`Backing::Obj`]
-//!   mapping: its resident frames are mapped when the mapping is made, a page
-//!   of a swappable object that is out is supplied by the fault
-//!   ([`resolve_obj_fault`]), and the space's records are where the mapping is placed,
-//!   cut out whole and torn down ([`unmap_shared`]). The object's mapper list
-//!   ([`crate::memobj`]'s holders) is the reverse map.
-//! * An IPC pager (a ring-3 server answering page requests) is what
-//!   [`Supply::Pending`] and [`PageRequest`] are shaped for: a pager that cannot
-//!   answer at once returns `Pending`, the faulting task waits, and the
-//!   server's reply installs the page through the same mapping re-check
-//!   [`resolve_fault`] does. Not implemented; no pager returns `Pending` today,
-//!   and a `Pending` answer is treated as unresolved.
+//! `mmap` and `brk` charge every reserved page up front. A stored page is discharged; the restore charges it again and cannot be refused. `munmap` of a marker gives nothing back. An empty allocator kills the task. A first touch's tables are [`crate::vmm::TableCharge::Promised`]; a slot-word chunk past the inline slots is the one charge a fault may be refused.
 //!
-//! **The compressed pool** (see [`AnonReclaim`] and the section below). The
-//! reclaimer takes a resident page out of an address space, compresses it into
-//! the pool and leaves a *page marker* in its object's slot
-//! ([`slot::PageMarker`] over [`slot::SlotWords`], the protocol is
-//! `crate::zpool`'s; its leaf is cleared): `InTransit` while the store runs,
-//! `Compressed` (`Swapped` once its segment is on the swap area) after it. A
-//! fault decides from the word it reads, never from a look at the pool: an
-//! empty slot is a zero page, `InTransit` is waited for (so a fault that
-//! races a store neither zero-fills nor restores a copy that is not there yet),
-//! and a marker is restored, the pool's entry being the one whose generation
-//! the marker carries. Three rules keep that sound. The pool's entry stays
-//! until the restored frame is *installed* (a thread that loses the install
-//! race, or a mapping that changed under the fault, leaves it for the retry)
-//! and is then dropped by generation, the copy the fault restored and no other;
-//! whatever ends the address range (`munmap`, `mprotect(PROT_NONE)`, the
-//! space's end) clears the markers and drops the entries; and a `fork` gives
-//! the child a marker, and a pool entry sharing the parent's blob, for each
-//! page the parent has out: it waits for the stores in flight first (a page
-//! in transit would be in neither) and holds the parent until the child's
-//! mappings are cloned ([`ForkHold`]: no store, no restore meanwhile). The pool's entries are keyed by the space
-//! and the page's address, which a private object's single mapper makes
-//! unique and the same name as the object and its page index. A key by object
-//! would need an object handle that outlives reuse (a generation, as the
-//! space's key has) and a per-object duplicate, discard and retag: the shape
-//! objects with several mappers need, not these. The pool's lock is a leaf: taken with
-//! neither a space's lock nor `RESVS` held, and over the page allocator, never the
-//! other way round.
-//!
-//! **Accounting.** Reserve-time charging, from the page-budget model and owner
-//! decision 102 (charge the whole request before taking a frame): `mmap` and
-//! `brk` charge every reserved page to
-//! the task's quota when it reserves, so a fault never refuses on quota — the
-//! same reason a copy-on-write break is "observed, not charged". A page the
-//! reclaimer stores gives its charge back (`PageBudget::storm_note_stored`),
-//! so a page behind a marker is not charged; the fault that restores it
-//! charges it again without refusing it ([`set_restore_hook`],
-//! `PageBudget::charge_restore`), and `munmap` of a marked page gives nothing
-//! back ([`release_range`]). Overcommit
-//! policy: the per-task quota is never overcommitted; physical frames are,
-//! within what memory admission allows, so a fault that finds the page
-//! allocator empty kills the task, as a COW break does. The intermediate
-//! page-table frames a first touch allocates are not in the reservation's
-//! charge (a range's tables are built as its pages are touched), so the fault
-//! takes each from the Domain whatever the limit says
-//! ([`crate::vmm::TableCharge::Promised`]): the charge overshoots by at most
-//! one frame per 2 MiB block the reservation touches, plus the upper levels
-//! (the next reservation is then refused), and the touch is never refused for
-//! a table. The kernel-memory ledger's own ceiling (`kmem_kib`) still applies
-//! to a table. The one charge a fault may be refused is a chunk of slot words
-//! an anonymous object takes past its inline slots (`crate::anon_obj`): kernel
-//! memory the reservation did not count, charged within the limit.
-//!
-//! **Superpage reservations** (Kconfig `MM_THP_RESV`, `crate::resv`). The first
-//! fault in a block-aligned part of an anonymous mapping that one record covers
-//! whole, and where nothing is mapped yet, takes a contiguous run; this and
-//! the following faults fill 4 KiB pages from it, and the fault that fills the
-//! last one replaces the level-0 table with one level-1 leaf. A cut of the
-//! mapping (`munmap`, `mprotect`), a fork, the task's exit, or an allocator that
-//! ran dry breaks the reservation: the frames not yet handed out go back. The
-//! reservation table has its own lock, never held across the page allocator
-//! and never with a space's lock held (the promotion is the one place one is held
-//! over a page-table swap, and takes no other lock). The task's quota is
-//! unaffected: a reservation lies inside a mapping, which was charged whole.
-//!
-//! **State.** One [`MapSet`] per address space, in the space's object
-//! ([`crate::aspace`]), under its IRQ-safe lock held only for lookups and the
-//! install itself, never across the 4 KiB zero or a table walk. The space's
-//! lock is also its anonymous objects' (each has that one mapper), so a fault
-//! takes one lock twice, as before objects. Every install happens under it
-//! after re-finding the mapping and its slot, and `munmap` removes the mapping
-//! under it before sweeping the committed pages: a commit can never land after
-//! the sweep. No path holds two spaces' locks at once.
+//! A superpage reservation promotes when its last page lands. Its lock is never held across the allocator or with a space lock, except the promotion's page-table swap. `munmap` drops the mapping before the sweep, so a commit cannot land after it. No path holds two spaces' locks.
 
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -175,12 +66,8 @@ pub struct PageRequest {
 pub enum Supply {
     /// A frame holding the page's contents, owned by the caller from now on.
     Frame(PhysAddr),
-    /// As `Frame`, and the contents are the page's compressed copy in the pool
-    /// (the generation names it), which the caller drops with
-    /// [`zpool_release`] once the frame is installed (and not before: see the
-    /// module doc). The third is the Domain slot the pool entry was charged to:
-    /// the Domain the storm that stored the page gave its charge back to, and
-    /// so the one the restore charges (see [`set_restore_hook`]).
+    /// A restored frame, the generation to drop with [`zpool_release`] after
+    /// install (not before), and the Domain slot to charge.
     Restored(PhysAddr, u32, usize),
     /// The answer comes later (an IPC pager's server has to be asked). No
     /// in-kernel pager returns this.
@@ -232,8 +119,6 @@ impl Pager for AnonPager {
         }
     }
 }
-
-// ── The compressed-page pool ─────────────────────────────────────────────────
 
 /// Segments are page-allocator frames, taken and returned under the pool's
 /// lock (so the allocator's lock is below it).
@@ -297,13 +182,9 @@ azos_common::ro_hook! {
     static RESTORE_HOOK: fn(usize);
 }
 
-/// Install the hook a fault calls after it installed a page it restored from
-/// the pool: the kernel charges the page again (`PageBudget::charge_restore`;
-/// the reclaimer discharged it when it took the page out) to the Domain slot
-/// the hook is given, the one the pool entry was stored for, whichever task
-/// (or none: a kernel-side fault) is running. `mm` cannot name the scheduler,
-/// so it is a hook, as the page table charge is (`vmm::set_table_hook`). Unset
-/// (host tests) it does nothing.
+/// Hook a fault calls after installing a restored page: charge it again
+/// (`PageBudget::charge_restore`) to the Domain the pool entry was stored for.
+/// A hook because `mm` cannot name the scheduler. Unset, it does nothing.
 pub fn set_restore_hook(f: fn(usize)) {
     RESTORE_HOOK.set(f);
 }
@@ -359,15 +240,9 @@ pub fn zpool_stats() -> zpool::Stats {
     with_pool(|p| p.stats())
 }
 
-// ── Swap (Kconfig `MM_SWAP_BACKEND`) ─────────────────────────────────────────
-//
-// Full segments of the pool go to the swap partition (`crate::swap`); a fault
-// on a page of one brings the segment back first. The keys and slot records
-// are behind a sleeping mutex that a step takes only for `seal`, `open` and a
-// counter (owner rule F1: no mutex is held across the device wait), always
-// before the pool's spinlock and never inside it. Two steps of a kind never
-// overlap: the pool answers `Busy` to the second, and a fault waits on
-// `SWAP_WAIT` for the first to end.
+// Full segments go to the swap partition. The sleeping mutex covers seal, open
+// and a counter only, always before the pool spinlock and never across the
+// device. Two steps of a kind do not overlap: the second sees `Busy`.
 
 type KernelSwap = swap::Swap<'static, { zpool::SWAP_SEGMENTS }, { zpool::SEGMENT_BYTES }>;
 
@@ -435,15 +310,10 @@ pub fn swap_attach(dev: &'static dyn swap::SwapDev, area_sectors: u64, key: &[u8
     slots
 }
 
-/// One eviction storm: write full segments of the pool out until `done` says
-/// there is room again, `max_segments` are out, or nothing more can go. Its
-/// one user is [`swap_segment`], the reclaim pass's third stage; one
-/// `Rule::SwapOut` record is written for it (the policy's `record`).
-///
-/// **Never waits for another swap step**: `Err(Busy)` when a segment is already
-/// leaving (another storm, or a restore making room for itself), with the pool
-/// untouched. The step's own device wait holds no lock (see the section header),
-/// so nothing here can deadlock on the swap mutex either.
+/// Write full pool segments out until `done`, `max_segments`, or nothing more
+/// can go. One `Rule::SwapOut` record. `Err(Busy)` when a segment is already
+/// leaving, pool untouched: the device wait holds no lock, so this cannot
+/// deadlock on the swap mutex.
 fn swap_out(rt_hart: bool, max_segments: u32, done: &dyn Fn() -> bool) -> Result<swap::SwapRecord, swap::SwapError> {
     if rt_hart {
         return Err(swap::SwapError::RtHart);
@@ -454,11 +324,8 @@ fn swap_out(rt_hart: bool, max_segments: u32, done: &dyn Fn() -> bool) -> Result
     swap::swap_out_storm(&PoolLock, &SwapLock, &PmmBacking, rt_hart, max_segments, done)
 }
 
-/// Stage 3 of a reclaim pass: the pool is full, so write one segment to the
-/// swap area, and say whether one went (the pass then runs the compression
-/// stage again). The pages of the segment that went have their markers turned
-/// from `Compressed` to `Swapped`, so their faults go straight to the swap
-/// step. Always `false` with swap off or on a real-time hart.
+/// The pool is full: write one segment to swap. `true` when one went, and its
+/// markers are then `Swapped`. Always `false` with swap off or on a real-time hart.
 pub fn swap_segment(rt_hart: bool) -> bool {
     if !zpool::SWAP || !swap_out(rt_hart, 1, &|| false).is_ok_and(|r| r.paid()) {
         return false;
@@ -467,22 +334,15 @@ pub fn swap_segment(rt_hart: bool) -> bool {
     true
 }
 
-/// A reclaim pass found no pressure: give an elastic swap area (a swap file,
-/// Kconfig `MM_SWAP_BACKEND_FILE`) its free tail back once nothing has moved
-/// through it for `MM_SWAP_FILE_SHRINK_POLLS` passes. `true`: the area shrank.
-/// Always `false` with swap off, on a partition, or when the area is in use.
-/// The one caller is the reclaim task, which holds no lock here.
+/// Give an elastic swap file its free tail back after `MM_SWAP_FILE_SHRINK_POLLS`
+/// idle passes. `false` with swap off, on a partition, or while the area is in use.
 pub fn swap_trim() -> bool {
     zpool::SWAP && SWAP_ON.load(Ordering::Acquire) && swap::swap_trim(&PoolLock, &SwapLock).is_some()
 }
 
-/// Turn the `Compressed` marker of every page whose segment is on swap into a
-/// `Swapped` one (a shared object's page has no marker: its restore asks the
-/// pool). Best effort, and only an optimisation of the fault: a
-/// marker left `Compressed` still finds its entry parked (the lookup says so)
-/// and brings the segment in. The pool is read a handful of entries at a time
-/// (its lock is never held across a page-table write), and an entry that
-/// moves while the scan is between two reads may be missed.
+/// Turn `Compressed` markers of pages whose segment is on swap into `Swapped`.
+/// Best effort: a marker left `Compressed` still finds the entry parked. The
+/// pool lock is never held across a page-table write, so a moving entry can be missed.
 fn mark_swapped() {
     let mut buf = [zpool::Stored { obj: 0, page: 0, gen: 0 }; 32];
     let mut at = 0;
@@ -563,10 +423,8 @@ fn init_codec() -> Result<(), zpool::Error> {
     if seeded { Ok(()) } else { Err(zpool::Error::NoKey) }
 }
 
-/// Run `f` on the codec, where it lives: the key is never copied out of the
-/// lock (a copy on a stack would outlive the call, unzeroed), so the
-/// compression and the cipher run under it and the codec's users take turns.
-/// A leaf lock: `f` takes none.
+/// Run `f` on the codec under its lock: the key is never copied out (a stack
+/// copy would outlive the call, unzeroed). A leaf lock: `f` takes none.
 fn with_codec<R>(f: impl FnOnce(&zpool::Codec) -> R) -> Result<R, zpool::Error> {
     init_codec()?;
     ZCODEC.lock().as_ref().map(f).ok_or(zpool::Error::NoKey)
@@ -582,25 +440,10 @@ unsafe fn frame_bytes<'a>(f: PhysAddr) -> &'a mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(addr::phys_to_virt(f.as_usize()) as *mut u8, PAGE_SIZE) }
 }
 
-/// Compress the resident page at `va` of the address space whose key is
-/// `space` (`frame`) into the pool, charged to Domain slot `owner`. The caller is the
-/// reclaimer ([`AnonReclaim`]). **It must keep the page out of every thread's
-/// reach until this returns**: its slot holds an `InTransit` marker and the
-/// translation is shot down on every hart, so no thread can write the frame
-/// and no fault can install a zero page for the address meanwhile (it waits,
-/// see [`resolve_fault`]). On `Ok` the caller publishes the page's marker,
-/// frees the frame and takes the page off the space's committed count (it is
-/// reserved, not committed, from now on: the restore counts it again); on
-/// `Err` the page stays resident as it was. `Ok((n, gen))`: the bytes the pool
-/// holds for it, 0 for a zero or same-filled page, and the generation of its
-/// entry, which the marker carries. `Incompressible`, `Quota` and `Full` are
-/// the ordinary reasons to leave a page where it is; `Full` ends the storm and
-/// calls for the pass's swap stage ([`swap_segment`]), this store does not
-/// write to swap itself.
-///
-/// The page's address range must be mapped (`reserve`d, not `release_range`d):
-/// a stored page of an unreserved range could never be asked for, and would
-/// stay until the space ends.
+/// Compress `frame` into the pool, charged to Domain slot `owner`. The caller
+/// keeps the page unreachable until this returns, or a fault could install a
+/// zero page. `Ok((bytes, gen))`; the caller publishes the marker. `Full` does
+/// not write swap. The range must still be reserved.
 fn zpool_store(owner: usize, space: usize, va: usize, frame: PhysAddr) -> Result<(usize, u32), zpool::Error> {
     let (obj, pg) = zkey(space, va);
     zpool_store_at(owner, obj, pg, frame)
@@ -635,17 +478,11 @@ fn zpool_store_at(owner: usize, obj: u64, pg: u64, frame: PhysAddr) -> Result<(u
     r.and_then(|(n, gen)| gen.map(|g| (n, g)).ok_or(zpool::Error::Corrupt))
 }
 
-/// The restore half of a fault: a fresh frame holding the page the pool has
-/// for `va`, in the entry of generation `gen` that the page's marker (`kind`)
-/// names, or `None` when the entry is gone (another thread of the space
-/// restored the page first and removed it). The entry stays in the pool; the
-/// caller removes it with [`zpool_release`], given the generation returned
-/// with the frame, after it installed the frame. Frames are taken before the
-/// pool lock, and the decryption and decompression run after it is dropped.
-/// Two frames are taken (the page and a staging page for the stream): when the
-/// allocator cannot give both, even after a reservation is broken, the fault
-/// fails and the task dies, as for a zero page it cannot get. A page-in cannot
-/// reserve its memory first.
+/// A fresh frame for the pool entry `kind`/`gen` names, or `None` if another
+/// thread already restored it. The entry stays until [`zpool_release`] after
+/// install. Frames are taken before the pool lock; decrypt runs after it
+/// drops. Two frames (page and staging); if the allocator cannot give both,
+/// the fault fails. A page-in cannot reserve first.
 fn zpool_restore(space: usize, va: usize, kind: PageMarker, gen: u32) -> KResult<Option<(PhysAddr, u32, usize)>> {
     let (obj, pg) = zkey(space, va);
     zpool_restore_at(obj, pg, kind, Some(gen))

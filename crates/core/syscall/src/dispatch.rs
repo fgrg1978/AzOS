@@ -246,11 +246,15 @@ pub(crate) fn fast_ipc_call_to(
                 // id (same encoding as the server's FAST_ACCEPT handle). The
                 // client blocks on it, so a wake can only match THIS
                 // exchange — the client-side ABA closure.
-                Some(handle) => {
+                Ok(handle) => {
                     ipc_trace!("[IPC] CALL  tid={} handle={:#x} claimed", caller_tid, handle);
                     fast_ipc_call_wait(handle, caller_tid, server_tid, out, false)
                 }
-                None => {
+                Err(azos_ipc::fastcall::NoCall::Deadlock) => {
+                    azos_ipc::endpoint::refund_dest(caller_tid, &dest);
+                    azos_abi::error::Status::Deadlock.to_syscall_ret()
+                }
+                Err(azos_ipc::fastcall::NoCall::Refused) => {
                     azos_ipc::endpoint::refund_dest(caller_tid, &dest);
                     ipc_trace!("[IPC] CALL  tid={} -> srv={} NO SLOT (or bad tid)",
                         caller_tid, server_tid);
@@ -1135,8 +1139,8 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         SYS_MO_UNMAP => crate::memory::sys_mo_unmap(a0, a1, a2),
 
         // AZOS Phase 1 W5 batch 3 — Cap<IoRing> typed io_ring API.
-        SYS_RING_SETUP  => sys_ioring_create_typed(a0),
-        SYS_RING_ENTER  => sys_ioring_submit_typed(a0),
+        SYS_RING_SETUP  => sys_ioring_create_typed(a0, a1, a2),
+        SYS_RING_ENTER  => sys_ioring_submit_typed(a0, a1, a2),
 
         _ => crate::syscall_table::UNKNOWN_CALL,
     }

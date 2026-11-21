@@ -32,6 +32,13 @@ tcp-ephemeral-port-canary = []
 # connect or a first `sendto` to a destination off the node goes out whatever
 # the Domain's `egress` envelope row says. Never in a real build.
 envelope-egress-canary = []
+# Gate canary (net-tests `socket_move`): a socket move re-stamps a socket its
+# sender does not own.
+socket-move-any-owner-canary = []
+# Gate canary (net-tests `socket_move`): a socket move ignores the receiver's quotas.
+socket-move-over-quota-canary = []
+# Gate canary (net-tests `envelope_egress`): a moved socket keeps its old owner's egress clearance.
+socket-move-keeps-egress-canary = []
 # Gate canary (net-tests): a Domain-owned socket sending with no egress gate installed
 # leaves no decision record that nothing was asked.
 egress-gate-unset-silent-canary = []
