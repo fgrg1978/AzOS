@@ -69,13 +69,13 @@ pub(crate) fn ipc_census_task(_arg: usize) {
             // counter says how many; this says WHO — which is what separates
             // "the server is starving" from "an irrelevant background task
             // got stranded".
-            let mut unq = [(0u32, 0u32, 0u32, [0u8; 8], 0u8); 8];
+            let mut unq = [(0u32, 0u32, 0u32, [0u8; 8], 0 as azos_sched::task::ready_site::Tag); 8];
             let nu = azos_sched::ready_unqueued_ids(&mut unq);
             for e in unq.iter().take(nu) {
                 let name = core::str::from_utf8(&e.3).unwrap_or("?");
                 kprintln!("[IPC-CENSUS]   READY-UNQUEUED tid={} prio={} home={} name={} by={} on_hart={}",
                     e.0, e.1, e.2, name,
-                    azos_sched::task::ready_site::name(e.4), e.4 >> 4);
+                    azos_sched::task::ready_site::name(e.4), azos_sched::task::ready_site::hart(e.4));
             }
             // Who is each hart actually running? Separates "ready tasks
             // starve behind a current that never yields" from "ready tasks

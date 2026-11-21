@@ -55,7 +55,7 @@ pub struct VdsoFacts {
     pub tid: u32,
     pub switches_voluntary: u64,
     pub switches_preempted: u64,
-    pub ready_site: u8,
+    pub ready_site: crate::task::ready_site::Tag,
     pub hart: usize,
 }
 
@@ -1270,7 +1270,7 @@ pub fn task_census() -> (u32, u32, u32, [u32; MAX_CPUS], u32, u32, [u32; 5]) {
 /// the impossible state, not just how many. Fills `(tid, priority, home_cpu,
 /// name[0..8])` per victim; unsynchronised like the census, for the same
 /// reason (must not perturb the race it measures).
-pub fn ready_unqueued_ids(out: &mut [(u32, u32, u32, [u8; 8], u8)]) -> usize {
+pub fn ready_unqueued_ids(out: &mut [(u32, u32, u32, [u8; 8], crate::task::ready_site::Tag)]) -> usize {
     let mut n = 0usize;
     unsafe {
         for i in 0..MAX_TASKS {
