@@ -2688,6 +2688,7 @@ const OTA_CAPS: &[CapSpec] = &[CapSpec {
 }];
 
 /// The Linux driver server skeleton's image.
+#[cfg(feature = "lx-server")]
 pub const TASK_LXSRV_IMAGE: &[u8] = b"LXSRV.ELF";
 /// Frame budget of `LXSRV.ELF`: image and stack, a 64 KiB module buffer in
 /// `.bss`, and the two module regions it maps (a few pages for the test

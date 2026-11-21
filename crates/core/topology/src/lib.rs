@@ -160,6 +160,7 @@ pub enum AdmissionError {
     ForeignRowHoldsHardware,
     /// A row with `lx_class` (a Linux driver server) holds anything but
     /// directory trees and read-only entropy, sensor or clock endpoints.
+    #[cfg(feature = "foreign-drivers-lx")]
     LinuxServerRowHoldsEffect,
     /// An `imports` name is empty, too long, outside `[A-Za-z0-9_-]`, or listed
     /// twice in one row.

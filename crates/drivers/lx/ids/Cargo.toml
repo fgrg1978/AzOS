@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+
+[package]
+name = "azos_lx_ids"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+build = "build.rs"
+description = """
+The lx environment's hardware-bus match table: the ids of the Linux leaf drivers
+(crates/drivers/lx/DEVICE_SOURCES, read from the pinned tree when it is checked
+out) and of the project's own test leaves (FIXTURE_IDS), as the foreign table
+azos_hwbus binds through (`Rules::with_foreign`). The build refuses an id the
+native table also holds. Ids only, no Linux code; the kernel links it only with
+Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON (kernel feature `lx-server`).
+"""
+
+[dependencies]
+azos_hwbus = { path = "../../hwbus", features = ["foreign"] }
+
+[build-dependencies]
+# Host-only: the native id lines this configuration keeps (crates/drivers/hwbus/native_ids.rs).
+azos-config = { path = "../../../core/azos-config" }
+
+# Not part of the root workspace: the Linux layer is never a member.
+[workspace]

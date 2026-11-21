@@ -458,8 +458,10 @@ pub struct TaskSpec<'a> {
     /// `lx_class = "<class>"` in the row: the row is the
     /// server of a Linux driver class (`lxsrv-<class>`), and the kernel starts
     /// it only once the hardware bus has bound a device one of that class's
-    /// ids matched (`azos_hwbus::Bus::linux_class_wanted`). Empty unless
-    /// declared: every other row starts as `start` says.
+    /// ids matched (`azos_hwbus::Bus::foreign_class_bound`). Empty unless
+    /// declared: every other row starts as `start` says. Only with the lx
+    /// environment (feature `foreign-drivers-lx`); without it the key is refused.
+    #[cfg(feature = "foreign-drivers-lx")]
     pub lx_class: MaybeStr<'a>,
     /// Start of this row's names in the imports pool.
     pub imports_start: u32,
@@ -635,26 +637,16 @@ pub const fn foreign_row_may_hold(kind: CapKind) -> bool {
     matches!(kind, CapKind::Node)
 }
 
-/// The sensor types a `sensor.<n>` target names (`azos_devif::sensor::TYPES`).
-pub const LX_SERVER_SENSOR_TYPES: u32 = 10;
+/// The registry's interfaces an `lx_class` row may be granted without `WRITE`:
+/// those read the world and move nothing.
+#[cfg(feature = "foreign-drivers-lx")]
+pub const LX_SERVER_READS: &[&str] = &["entropy", "sensor", "clock", "time"];
 
-/// Is `target` an interface of the registry an `lx_class` row may be granted
-/// without `WRITE`, spelled as the registry spells it? Those read the world and
-/// move nothing: `entropy`, `sensor.<n>`, `clock` and `time`. Restated from
-/// `azos_devif` (`IFACES`, `parse_target`), which this crate does not depend
-/// on: its shared-region words need 64-bit atomics and AzOS-micro links this
-/// crate. `tests/host/topology-tests` holds it to `azos_devif::parse_target`.
+/// Is `target` one of [`LX_SERVER_READS`], spelled as the registry spells it
+/// (`azos_devif::parse_target`: `sensor.<n>` below `azos_devif::sensor::TYPES`)?
+#[cfg(feature = "foreign-drivers-lx")]
 pub fn lx_server_reads(target: &str) -> bool {
-    let (name, rest) = target.split_once('.').unwrap_or((target, ""));
-    match name {
-        "entropy" | "clock" | "time" => rest.is_empty(),
-        "sensor" => match rest.strip_prefix("0x") {
-            Some(h) => u32::from_str_radix(h, 16),
-            None => rest.parse(),
-        }
-        .is_ok_and(|n| n < LX_SERVER_SENSOR_TYPES),
-        _ => false,
-    }
+    azos_devif::parse_target(target).is_some_and(|(i, _)| LX_SERVER_READS.contains(&i.name))
 }
 
 /// May a Linux driver server's row hold `c`? An allowlist: a directory tree
@@ -665,6 +657,7 @@ pub fn lx_server_reads(target: &str) -> bool {
 /// else is an effect or an authority the server, which hosts third-party
 /// module code, must not hold: any other interface or task endpoint, a launch
 /// grant, a device register or line, a queue, a port or any other memory object.
+#[cfg(feature = "foreign-drivers-lx")]
 fn lx_server_may_hold(c: &CapSpec<'_>) -> bool {
     match c.kind {
         CapKind::Node => c.target.as_bytes().starts_with(b"/"),
@@ -681,6 +674,7 @@ fn lx_server_may_hold(c: &CapSpec<'_>) -> bool {
 /// Is `target` the shared region of one USB class, `usb.<class>` (`usb.serial`,
 /// `usb.hid`), spelled as `azos_ipc::kregion::TARGET_USB_HID` spells the
 /// first? The class is a driver-class word, as `lx_class` takes.
+#[cfg(feature = "foreign-drivers-lx")]
 fn lx_server_usb_region(target: &str) -> bool {
     target.strip_prefix("usb.").is_some_and(|class| {
         !class.is_empty()
@@ -746,6 +740,7 @@ impl<'a> TaskSpec<'a> {
             restart: RestartPolicy::OnFailure,
             abi: PersonalityId::NATIVE,
             timer_slack: false,
+            #[cfg(feature = "foreign-drivers-lx")]
             lx_class: MaybeStr::from_bytes(&[]),
             imports_start: 0,
             imports_count: 0,
@@ -4629,6 +4624,7 @@ impl<'a> Topology<'a> {
             principal: None,
             // No Linux class unless the row declares one
             // (`set_last_task_lx_class`).
+            #[cfg(feature = "foreign-drivers-lx")]
             lx_class: MaybeStr::from_bytes(&[]),
             // No imports unless the row declares them
             // (`set_last_task_imports`).
@@ -4862,6 +4858,7 @@ impl<'a> Topology<'a> {
     /// holds no effect. The row is complete when this runs (the parser calls it
     /// at the row's close, the builder after `push_task`), whatever order the
     /// row's keys were written in. `Ok(false)` when no task has been pushed.
+    #[cfg(feature = "foreign-drivers-lx")]
     pub fn set_last_task_lx_class(&mut self, class: MaybeStr<'a>) -> Result<bool, AdmissionError> {
         let ok = !class.is_empty()
             && class.len() <= DEVICE_DRIVER_MAX

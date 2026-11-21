@@ -8,7 +8,9 @@
 
 use crate::topo_rows::{parse_with, SCHED};
 use azos_topology::parser::{check_effect_raise, effect_class_word, EFFECT_RAISE_KEY};
-use azos_topology::{parse_binding, AdmissionError, ParseError};
+#[cfg(feature = "foreign-drivers-lx")]
+use azos_topology::AdmissionError;
+use azos_topology::{parse_binding, ParseError, MAX_TASK_NAME_LEN};
 
 fn caps(body: &str) -> Result<(), ParseError> {
     let src: &'static str = Box::leak(format!("format = 1\n{body}").into_boxed_str());
@@ -49,6 +51,7 @@ fn an_effect_row_only_raises() {
 
 /// **Canary** `lx-usb-region-canary`: the USB region is refused like any
 /// other memory object.
+#[cfg(feature = "foreign-drivers-lx")]
 #[test]
 fn lx_row_holds_usb_region() {
     let row = |cap: &str| format!("[task.LXUSB.ELF]\nlx_class = \"usb\"\ncaps = [ {{ kind = \"memobj\", target = \"{cap}\", perm = \"rw\" }} ]\n");
@@ -61,4 +64,18 @@ fn lx_row_holds_usb_region() {
     }
     let plain = "[task.N.ELF]\ncaps = [ { kind = \"memobj\", target = \"klog.ring\", perm = \"r\" } ]\n";
     assert_ne!(caps(plain), refused);
+}
+
+/// Without the lx environment (Kconfig `FOREIGN_DRIVERS_LX` off, feature
+/// `foreign-drivers-lx` off) a row that names a Linux class is refused, not
+/// ignored: no server of the class could ever start. With it the same row
+/// is admitted.
+#[test]
+fn lx_class_refused_when_off() {
+    let row = "[task.LXFS.ELF]\nlx_class = \"fs\"\n";
+    if cfg!(feature = "foreign-drivers-lx") {
+        assert_eq!(caps(row), Ok(()));
+    } else {
+        assert_eq!(caps(row), Err(ParseError::ForeignDriversOff));
+    }
 }

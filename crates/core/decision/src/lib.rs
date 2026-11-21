@@ -616,6 +616,9 @@ pub enum Verdict {
     Place = 2,
     Deny = 3,
 }
+/// A [`Rule::Placement`] `move` word's reason for a binding, not a move.
+pub const PLACEMENT_BOUND: u8 = 3;
+
 /// The verdicts' names, by [`Verdict`] index.
 pub const VERDICTS: [&str; 4] = ["admit", "refuse", "place", "deny"];
 
@@ -755,11 +758,13 @@ pub const RULES: &[RuleInfo] = &[
         // (`azos_topology::placement::Move::pack`: hosts 1 = kernel, 2 = ring
         // 3; reasons 1 = fault, 2 = deadline; cause 0 for a move made, else
         // why it was refused). A refusal names in `limit_ns` what the move
-        // would have had to fit: the counter-offer.
+        // would have had to fit: the counter-offer. A binding
+        // (`placement::record_bound`, reason [`PLACEMENT_BOUND`], host 4 =
+        // foreign) carries the device's handle and identity instead.
         name: "placement",
         subject: "row",
-        fields: ["move", "measured_ns", "limit_ns"],
-        rejected_if_yes: "leave the driver on its host: it faulted there (to ring 3), or its measured call cost broke the row's admitted budget (to the kernel)",
+        fields: ["move", "measured_ns|device", "limit_ns|id"],
+        rejected_if_yes: "leave the driver on its host: it faulted there (to ring 3), or its measured call cost broke the row's admitted budget (to the kernel)|leave the device unbound and the row's server stopped: an id of the server's class matched a device the bus admitted",
         rejected_if_no: "move the driver: the other host's measured cost does not fit the row's admitted budget, the row does not allow the move (not stateless, or flapping), or a safety decision reads the driver",
     },
     RuleInfo {

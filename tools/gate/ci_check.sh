@@ -13561,6 +13561,24 @@ lease_off_row() { # <label>
     fi
 }
 host_job lease_off_row "effect lease: build with it off"
+# Kconfig FOREIGN_DRIVERS_LX off: topology-tests builds without `foreign-drivers-lx`
+# (no `lx_class` field, key or allowlist), and a row naming a Linux class is refused.
+lx_off_row() { # <label>
+    local label="$1" out
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/lx-off-topology" \
+        host_cargo out "${REPO_ROOT}/tests/host/topology-tests" test --release --no-default-features --features dev-key \
+        lx_class_refused_when_off
+    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
+    else
+        bad; echo "      the topology without the lx environment does not refuse lx_class"
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+host_job lx_off_row "topology: lx off refuses lx_class"
+host_job host_canary_row "topology: lx off key ignored canary" topology-tests dev-key,lx-off-ignored-canary \
+    lx_class_refused_when_off --no-default-features
 host_job host_canary_row "effect gate: stop fence canary" actuation-tests effect-wmb-canary a_safe_op_runs_after_the_gate_fenced_its_record
 host_job host_canary_row "esc: halt rule canary" behavior-tests esc-halt-canary a_halted_throttle_is_zero_and_the_envelope_caps_the_rest
 host_job host_canary_row "esc: arm follows flight canary" behavior-tests esc-arm-unconditional-canary arm_under_latch_is_refused
@@ -15570,6 +15588,8 @@ host_job host_canary_row "topology: effect lowering canary" topology-tests topo-
     an_effect_row_only_raises
 host_job host_canary_row "topology: lx usb region canary" topology-tests lx-usb-region-canary \
     lx_row_holds_usb_region
+host_job host_canary_row "placement: foreign binding record canary" topology-tests placement-bound-norecord-canary \
+    foreign_binding_is_placement
 host_job host_canary_row "topology: usb default rows canary" topology-tests usb-default-rows-canary \
     the_default_topology_admits_the_on_board_usb_ethernet_and_a_dev_build_everything
 # The CAPS.TOML version (`format` major, `format_minor` minor): one canary per
@@ -34561,11 +34581,13 @@ PY
         why="the kernel crashed"
     else
         case "$mode" in
+        # The server's start is the placement record of its class's binding.
         load)
             if grep -aqE "\[LXSRV\] module lxtest init=.* refused: PASS" "$log" \
                && grep -aqE "\[LX\] module text mapped RX: .* W\^X read back" "$log" \
+               && grep -aqE "\[HWBUS\] lx-test dt:azos,lx-test placed: linux/lxskel serves it from row [0-9]+ \(decision [1-9][0-9]*\)" "$log" \
                && ! grep -aqE "\[LXSRV\] .*FAIL|W\^X VIOLATED" "$log"; then v=PASS
-            else why="no init PASS with a W^X read-back (or a FAIL/VIOLATED line)"; fi ;;
+            else why="no init PASS with a W^X read-back and the class's placement record (or a FAIL/VIOLATED line)"; fi ;;
         # The kernel lists the modules the bus's admitted devices justify, and a
         # module outside the list is refused (Kconfig LX_MODULE_MAP_PER_ID). The
         # skeleton's second test node is absent (canary `lx-skel-xz-absent`) or the
