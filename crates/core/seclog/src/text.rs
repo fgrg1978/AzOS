@@ -1,22 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The message of a security record's line in `logd`'s files: every field of
-//! the canonical bytes, so a reader recomputes the chain from the text alone.
+//! A security record's line in `logd`'s files: every canonical field, so a
+//! reader recomputes the chain from the text alone.
 //!
 //! ```text
 //! v1 <seq> <ts> <clock> <kind> <cpu> <flags> <payload hex> [<what>]
 //! v1 seam
 //! ```
 //!
-//! Numbers are decimal, the payload is lowercase hex (its length is the
-//! envelope's `len`), and what follows the payload is for a reader's eyes
-//! only: the kind's name, an event's class and verdict, a seal's number. `seam` is the line
-//! `logd` writes when it starts reading the ring from its oldest record (a new
-//! boot, or files that no longer match the ring): the next record may begin
-//! a boot.
-//!
-//! The tag is the format's version: `v1` is 1.0, `v1.1` a later minor, read
-//! as this one is; another major is not read (see the crate's versions).
+//! Numbers are decimal, the payload lowercase hex (`len` bytes); the suffix is
+//! for eyes only. `seam` is where `logd` resumes from the ring's oldest record
+//! (a new boot, or files that no longer match): the next record may begin a
+//! boot. The tag is `v<major>` or `v<major>.<minor>`; another major is not read.
 
 use crate::{kind, Envelope, Event, FormatError, Seal, Version, PAYLOAD, SURFACE, VERSION, VERSION_OF};
 
@@ -109,7 +104,6 @@ pub fn render_seam(out: &mut [u8]) -> usize {
     p.n
 }
 
-/// What a message holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Parsed {
     Record { env: Envelope, payload: [u8; PAYLOAD] },
@@ -150,7 +144,7 @@ fn tag(t: &[u8]) -> Option<Version> {
     Some(Version::new(u16::try_from(major).ok()?, u16::try_from(minor).ok()?))
 }
 
-/// The record or seam a message names; `None` for anything else (a field out of range, a payload of odd or too many digits).
+/// The record or seam a message names. `None`: a field out of range, or a payload of odd or too many digits.
 pub fn parse(msg: &[u8]) -> Option<Parsed> {
     let mut it = msg.split(|&b| b == b' ');
     let found = tag(it.next()?)?;

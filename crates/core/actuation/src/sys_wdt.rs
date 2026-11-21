@@ -152,8 +152,8 @@ pub fn set_boot_good_hook(delay_s: u32, mark: fn()) {
 
 /// Phase 16: system watchdog task.
 ///
-/// Each pass starts by blocking on a timer deadline 500 ms ahead
-/// (`WaitReason::Timer`, `TIMER_FREQ / 2`), then:
+/// Each pass starts by blocking on a timer deadline `WDT_PASS_MS` ahead
+/// (`WaitReason::Timer`, 500 ms by default), then:
 ///
 /// 0. **Effect deadlines** (Kconfig `EFFECT_WRITE_AHEAD`) — `safe_state::sweep`:
 ///    a watched effect overdue at this pass has its device driven to the
@@ -177,7 +177,7 @@ pub fn set_boot_good_hook(delay_s: u32, mark: fn()) {
 ///    and disarms the ESC (same decision as section 1).
 ///
 /// 3. (The GPIO kill switch was a sample of `estop_gpio_pin` here, once per
-///    pass: up to 500 ms to the stop. It is its own task now, woken by the
+///    pass: up to one pass to the stop. It is its own task now, woken by the
 ///    pin's edge interrupt: the task of `azos_kill_switch`.)
 ///
 /// 3b. **Flush** — the pending capability-denial summary, then a flush
@@ -226,7 +226,7 @@ pub fn system_wdt_task(_: usize) {
     // Only enabled under `feature = "qemu"` — on real hardware the shell
     // works reliably and the operator can dump on demand.
     //
-    // WDT iterates every 500 ms (see WDT_CHECK_INTERVAL_DIV).  Report every
+    // WDT iterates every WDT_PASS_MS (500 ms default).  Report every
     // 60 iterations ≈ 30 s — long enough not to spam UART, short enough
     // that a 40 s bench scenario sees at least one report.
     // The auto-report originally lived here in `system_wdt_task`, but
@@ -237,45 +237,18 @@ pub fn system_wdt_task(_: usize) {
     // sys-wdt liveness is a separate preexisting issue, tracked separately.
 
     loop {
-        // Spin-yield until ~500 ms of *real* time has elapsed, measured via the
-        // mtime counter (which keeps advancing even if the timer *interrupt* is
-        // frozen — exactly the failure this watchdog must still detect, so we
-        // must NOT block on a Timer deadline here). The old loop did
-        // `for _ in 0..sched_hz/2 { yield }`, but yields are not time delays —
-        // they return near-instantly, so the liveness check below ran thousands
-        // of times per second and mis-read the tickless timer's sparse
-        // TICK_COUNT advances as false "stalls" (flooding the log). Gating on a
-        // real mtime interval makes a non-advancing TICK_COUNT mean what it
-        // should: the timer ISR genuinely stopped firing.
-        const WDT_CHECK_INTERVAL_DIV: u64 = 2; // TIMER_FREQ / 2 = 500 ms
-        let check_interval = azos_time::TIMER_FREQ / WDT_CHECK_INTERVAL_DIV;
+        // One pass per WDT_PASS_MS, woken by a scheduler timer. A yield spin
+        // would starve the hart at RT priority.
+        let check_interval = azos_time::TIMER_FREQ * azos_limits::WDT_PASS_MS as u64 / 1000;
         let check_start = azos_time::now();
         azos_sched::task_block(azos_sched::WaitReason::Timer(
             check_start + check_interval));
 
-        // WHAT CHANGED HERE, AND WHAT IT COSTS.
-        //
-        // This was a spin on `task_yield` until 500 ms of mtime had passed,
-        // deliberately: mtime keeps advancing even when the timer INTERRUPT is
-        // frozen, which is the failure section 2 below exists to name, so the
-        // old code refused to block on a timer deadline.
-        //
-        // That reasoning was sound and is now paid for elsewhere. This task
-        // runs at RT priority (see `WATCHDOG_PRIORITY`), and a 500 ms yield
-        // spin at RT priority starves its own hart — the exact defect K-C27
-        // closed for the other daemons. Since the task must run at all before
-        // any of its checks mean anything, and it cannot both spin and be
-        // RT, it blocks.
-        //
-        // The freeze case is not lost, it moves to where it always belonged:
-        // the HARDWARE watchdog is kicked from the timer ISR itself, gated on
-        // `CONTROL_HEARTBEAT` and `ENFORCE_HEARTBEAT`. A frozen ISR stops
-        // kicking it and the board resets — a backstop that does not depend
-        // on the scheduler, unlike this task. What section 2 keeps is the case it can still observe: a
-        // timer that STALLS between two wakes rather than stopping outright.
-        // Under `feature = "qemu"` it was already thresholded to 200 stalls
-        // because TCG false-positives, so nothing measurable is given up here.
-
+        // The pass waits on a scheduler timer, so a timer interrupt that stops
+        // outright stops the pass too. That case is the hardware watchdog's:
+        // the timer ISR kicks it, gated on `CONTROL_HEARTBEAT` and
+        // `ENFORCE_HEARTBEAT`, and a frozen ISR lets the board reset. Section 2
+        // observes the case left: a timer that stalls between two wakes.
 
         // ── 0. Effect deadlines ────────────────────────────────────────────
         // First, before anything below that could take its time: the sweep
@@ -380,7 +353,7 @@ pub fn system_wdt_task(_: usize) {
                     // stack-canary branch above — LATCH through the e-stop,
                     // not a bare `motor_stop` the next command undoes within
                     // one control tick. A timer that just resumed stalling
-                    // for `WDT_FROZEN_THRESHOLD` consecutive 500 ms passes
+                    // for `WDT_FROZEN_THRESHOLD` consecutive passes
                     // is not a state `rt_motor_task` should be trusted to
                     // drive out of on its own next tick.
                     azos_records::kerr!("[WDT] Timer FROZEN after {} stalls — SAFE STOP, envelope latched",
@@ -408,7 +381,7 @@ pub fn system_wdt_task(_: usize) {
         // best-effort and returns the count it wrote; a failure here must not
         // stop the watchdog doing its actual job.
         //
-        // Here rather than at the call sites: this task wakes every ~500 ms,
+        // Here rather than at the call sites: this task wakes every WDT_PASS_MS,
         // so the request is the periodic flush. The write itself runs in the
         // `log-flush` task, outside the RT band.
         // A flood that stopped has no further denial to close its window;

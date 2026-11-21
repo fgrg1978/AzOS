@@ -909,7 +909,7 @@ pub const RULES: &[RuleInfo] = &[
         subject: "domain",
         fields: ["state", "blockers", "reason"],
         rejected_if_yes: "keep running: nothing asked for the suspend",
-        rejected_if_no: "refuse the suspend: a task holds a wake lock or an effect is still in flight",
+        rejected_if_no: "refuse the suspend: it is disabled or unsupported, a task holds a wake lock, another CPU is online, or the caller has no wake source",
     },
     RuleInfo {
         name: "battery-degrade",

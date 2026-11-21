@@ -1,50 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Display` interface the kernel hosts (`endpoint = "display.<n>"`): the
-//! generic framebuffer's connector, its modes, and the path from a display
-//! server's image to the screen. The interface, its rules and its wire forms
-//! are `azos_devif::display`; this is the server behind connector 0.
+//! The `Display` interface the kernel hosts: connector 0.
 //!
-//! * **Scanout.** The screen is an `azos_devif::Scanout` the kernel registers
-//!   ([`set_scanout`]): the generic framebuffer (`azos_fb::scanout`: ramfb,
-//!   Limine, `simple-framebuffer`, virtio-gpu), or a display controller's own
-//!   driver. This crate knows only the trait: the framebuffer crate is
-//!   scaffolding, and a core crate does not depend on that (`tools/lint/tcb_check.sh`).
-//!   It runs one mode; its mode list is that mode first, then what the display's
-//!   EDID offers (`azos_fb::scanout::publish_edid`).
-//! * **Claim.** [`claim`](azos_devif::Display::claim) retires the kernel's text
-//!   console (`Scanout::retire_console`); the claim's holder is the task (thread)
-//!   that called it. Release, and the holder's exit ([`release_all`], called
-//!   from the kernel's task-exit hook), give the screen back and the console
-//!   redraws.
-//! * **Surfaces.** A surface is made of bands, `Contig`, read-write MemObjs the
-//!   holder made, each holding whole rows (`azos_devif::display`, "Surfaces",
-//!   for why they are bands and what they cost). The kernel takes its own
-//!   pinned reference on each (as `vm.rs` does for guest RAM), remembers the
-//!   direct-map address of its first frame, and copies from it on every present.
-//!   One band is one contiguous run, so one address; that is why the kind is
-//!   `Contig` and not any MemObj.
-//! * **Present.** The damage rectangles are copied (`Scanout::copy_rect`) from the
-//!   bands they touch to the scanout in the caller's own call, with no lock held
-//!   across a copy, then each rectangle is reported to the display
-//!   (`Scanout::flip`). Only the claim's holder can reach a surface or change
-//!   the state, so no copy races a destroy.
-//! * **Vsync.** After the copy, one `PORT_EVENT_TIMER` event on the attached port
-//!   (module doc of `azos_devif::display`, "Vsync").
+//! The screen is a [`Scanout`](azos_devif::Scanout) ([`set_scanout`]). Claim
+//! retires the text console; release and the holder's exit give it back.
 //!
-//! # Trust in the surface
-//!
-//! The image is shared with its writer by design (the server draws the next
-//! frame while this one is copied); a copy that overlaps a write shows a mix of
-//! two frames, which damage tracking in the server is there to avoid, and costs
-//! the kernel nothing: it reads bytes and writes them to a screen. What the
-//! kernel does rely on is that the frames stay where they were. Each band is a
-//! `Contig` object (one physical run, so one direct-map address) that the
-//! kernel holds a pinned reference on, so it is not freed, resized or revoked
-//! while the surface exists; and a `Contig` object is never shared
-//! copy-on-write (`memobj_clone` shares frames only for `Anon` objects and
-//! copies any other kind), so nothing moves its frames from under the copy.
-//! What the kernel reads is the holder's own pixels.
+//! A surface is bands of read-write `Contig`, each a whole-row run, pinned and
+//! copied from the direct map. `Contig` is one physical run and never
+//! copy-on-write, so the frames stay for the life of the surface. Present
+//! holds no lock across the copy; only the claim holder reaches a surface.
+//! After the copy, one `PORT_EVENT_TIMER` on the attached port.
 
 use azos_abi::cap::{CapHandle, CapPerms};
 use azos_abi::invoke::{op, CLASS_CTL};
@@ -76,11 +41,9 @@ impl Band {
     const NONE: Band = Band { obj: 0, phys: 0, top: 0, rows: 0 };
 }
 
-/// A surface the holder made: its geometry and the bands that cover its first
-/// `covered` rows, in order.
+/// A surface the holder made: geometry and the bands covering its first `covered` rows.
 struct Surf {
-    /// The slot is in use. (A slot is reset in place: the band table is 4 KiB,
-    /// too much to build on a kernel stack and move.)
+    /// The slot is in use. Reset in place: the band table is 4 KiB, too big for a kernel stack.
     live: bool,
     stride: u32,
     covered: u32,
@@ -107,8 +70,7 @@ impl Surf {
     }
 }
 
-/// The port that gets the frame events, by packed reference and the epoch of
-/// its slot.
+/// The port that gets frame events, by packed reference and the epoch of its slot.
 #[derive(Clone, Copy)]
 struct Link {
     port: u32,
@@ -144,14 +106,12 @@ fn scanout() -> Option<&'static dyn Scanout> {
     *SCANOUT.lock()
 }
 
-/// The connector behind a badge: connector 0 is the only one backed; the
-/// others the topology can spell, and an unbadged endpoint, name nothing.
+/// The connector behind a badge. Only connector 0 is backed; the others name nothing.
 fn connector_of(badge: u32) -> Result<(), u32> {
     if badge == display::connector_badge(0) { Ok(()) } else { Err(outcome::NO_RESOURCE) }
 }
 
-/// The connector as the caller `tid` sees it: the scanout's, with the claim's
-/// flags. `None` without a display.
+/// The connector as `tid` sees it: the scanout's, with the claim's flags. `None` without a display.
 fn describe(tid: u32, st: &State) -> Option<ConnectorInfo> {
     let mut info = scanout()?.connector()?;
     if let Some(h) = st.claim.holder() {
@@ -163,13 +123,8 @@ fn describe(tid: u32, st: &State) -> Option<ConnectorInfo> {
     Some(info)
 }
 
-// ── capabilities and memory ─────────────────────────────────────────────
-
-/// The caller's capability `raw` as a `T` with `need`, resolved in place (the
-/// entry stays in the caller's table): the object it names. A refusal for a
-/// right the handle lacks is recorded as a typed denial; anything that is not
-/// such a handle is `BAD_ARGUMENT`. Attaching an object steers its life (the
-/// kernel pins it), so the use is the `CTL` class.
+/// Capability `raw` as a `T` with `need`, resolved in place. A missing right is
+/// a typed denial; anything else is `BAD_ARGUMENT`. Attaching pins, so `CTL`.
 pub(crate) fn resolve<T: CapTarget>(who: &Caller, raw: u32, need: CapPerms) -> Result<u32, u32> {
     let cap: Cap<T> = Cap::from_raw(CapHandle::from_raw(raw));
     match azos_caps::cap_store::with_table(who.tid, |t| t.get_op(cap, need, op(T::TYPE.kind(), CLASS_CTL, 0))) {
@@ -185,8 +140,7 @@ pub(crate) fn resolve<T: CapTarget>(who: &Caller, raw: u32, need: CapPerms) -> R
     }
 }
 
-/// Take the kernel's pinned reference on the memory object `obj`: from then on
-/// it cannot be resized, revoked or freed while the kernel holds the frames.
+/// Pin `obj`: it cannot be resized, revoked or freed while the kernel holds the frames.
 pub(crate) fn pin(obj: u32) -> Result<(), u32> {
     memobj_acquire_ref(MEMOBJ_KERNEL_OWNER, obj).map_err(|_| outcome::FAULT)?;
     if memobj_pin_ref(MEMOBJ_KERNEL_OWNER, obj) != Ok(true) {
@@ -207,9 +161,7 @@ fn unpin_all(s: &Surf) {
     }
 }
 
-/// The object a band may be: read-write, `Contig` (one physical run), not
-/// reclaimable, and visible to the kernel's direct map. Its pages, and the
-/// physical address of the first.
+/// A band's object: read-write `Contig` on the direct map. Page count and the first frame's address.
 fn surface_object(obj: u32) -> Result<(usize, usize), u32> {
     let d = memobj_describe_ref(obj).map_err(|_| outcome::BAD_ARGUMENT)?;
     if d.perms != MemPerms::ReadWrite
@@ -223,10 +175,7 @@ fn surface_object(obj: u32) -> Result<(usize, usize), u32> {
     Ok((d.page_count, phys))
 }
 
-// ── the handover ────────────────────────────────────────────────────────
-
-/// Give the screen back: let go of every surface and the port, free the claim,
-/// and let the text console draw again. `st` is the state with the claim held.
+/// Give the screen back: drop surfaces and the port, free the claim, and let the console draw. `st` holds it.
 fn teardown(st: &mut State, tid: u32) {
     for s in st.surfaces.iter_mut().filter(|s| s.live) {
         unpin_all(s);
@@ -237,17 +186,13 @@ fn teardown(st: &mut State, tid: u32) {
     let _ = st.claim.release(tid);
     let resumed = scanout().is_some_and(|s| s.resume_console());
     if resumed {
-        // The line is also what makes the console draw: its first output after
-        // the handover redraws the whole grid.
+        // The first output after the handover redraws the whole grid.
         azos_records::kprintln!("[DISPLAY] connector 0 released by tid {}: text console resumed", tid);
     }
 }
 
-/// The task `tid` is gone: if it held the claim, the screen goes back to the
-/// text console and its surfaces are let go. Called from the kernel's task-exit
-/// hook, first among the exit work. The kernel's pinned references on the
-/// surfaces are its own and do not depend on the task's capabilities, so the
-/// order against their release does not matter.
+/// `tid` is gone: if it held the claim, the console returns. The kernel's pins
+/// are its own, so the order against capability release does not matter.
 pub fn release_all(tid: u32) {
     let mut st = STATE.lock();
     if st.claim.holder() == Some(tid) {
@@ -259,12 +204,8 @@ pub fn release_all(tid: u32) {
 pub struct Server(pub Caller);
 
 impl Server {
-    /// The gate of a drawing op: the capability carries `WRITE`. Containment is
-    /// not asked of the endpoint: putting pixels on a screen is no actuation, and
-    /// a contained system is when the operator most needs the screen. It is still
-    /// asked of the capabilities an op takes (`resolve`: a band, a port), so
-    /// `band` and `vsync` are refused while contained (the interface's module
-    /// doc).
+    /// `WRITE`, with no containment: pixels are not actuation. Caps the op takes
+    /// (`resolve`) are still contained, so `band` and `vsync` are refused then.
     fn draw_gate<T: Default>(&self) -> Result<(), Out<T>> {
         if self.0.holds(CapPerms::WRITE) {
             return Ok(());
@@ -336,7 +277,7 @@ impl azos_devif::Display for Server {
                 teardown(&mut st, self.0.tid);
                 Out::ok(())
             }
-            // Nobody holds it: nothing to give back.
+            // Nobody holds it.
             Err(outcome::NOT_READY) => Out::ok(()),
             Err(c) => Out::err(c),
         }
@@ -372,8 +313,7 @@ impl azos_devif::Display for Server {
         }
         let who = self.0;
         let Some(info) = describe(who.tid, &STATE.lock()) else { return Out::err(outcome::NOT_READY) };
-        // The capability and the object first, with no lock held; the lock is
-        // then held for the claim, the rows and the pin.
+        // The capability and the object first, lock free; then the claim, the rows and the pin.
         let obj = match resolve::<targets::Shm>(&who, mem.raw(), CapPerms::RW) {
             Ok(o) => o,
             Err(c) => return Out::err(c),
@@ -456,7 +396,7 @@ impl azos_devif::Display for Server {
             }
             surf.stride
         };
-        // A panic owns the screen and nothing may draw over it.
+        // A panic owns the screen: nothing else may draw.
         if sc.panic_active() {
             return Out::err(outcome::BUSY);
         }
@@ -464,9 +404,7 @@ impl azos_devif::Display for Server {
             let end = r.y as u32 + r.h as u32;
             let mut row = r.y as u32;
             while row < end {
-                // The band that holds this row. The holder is the only task that
-                // changes the surfaces, so it is still there when the lock is
-                // gone.
+                // The holder is the only task that changes surfaces, so the band stays once the lock is gone.
                 let band = {
                     let st = STATE.lock();
                     st.surfaces.get(id - 1).filter(|s| s.live).and_then(|s| s.band_of(row))
@@ -475,18 +413,14 @@ impl azos_devif::Display for Server {
                 let take = end.min(band.top + band.rows) - row;
                 let src = azos_mm::addr::phys_to_virt(band.phys) as *const core::sync::atomic::AtomicU8;
                 let len = band.rows as usize * stride as usize;
-                // The rows fit 16 bits: they lie inside the screen the rectangle
-                // was checked against, and a rectangle names its rows in 16 bits.
+                // Rows fit 16 bits: they lie inside the screen the rectangle was checked against.
                 let (Ok(y), Ok(h)) = (u16::try_from(row), u16::try_from(take)) else { return Out::err(outcome::FAULT) };
-                // SAFETY: the object is pinned by the kernel and is one contiguous
-                // run (module doc, "Trust in the surface"); the direct map covers
-                // it, and `rows * stride` bytes of it are rows by `band_take`. The
-                // client writes it meanwhile, so the bytes are atomics.
+                // SAFETY: the kernel pins this contiguous run and the direct map covers
+                // it; `rows * stride` bytes are rows by `band_take`. The client writes, so atomics.
                 let src = unsafe { core::slice::from_raw_parts(src, len) };
                 let copied = sc.copy_rect(src, stride, band.top, Rect { x: r.x, y, w: r.w, h });
                 if !copied {
-                    // `check_surface`, `band_take` and `Present::check` made this
-                    // impossible; the scanout refusing is the kernel's own bug.
+                    // `check_surface`, `band_take` and `Present::check` made a refusal here the kernel's own bug.
                     return Out::err(outcome::FAULT);
                 }
                 row += take;

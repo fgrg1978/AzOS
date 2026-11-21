@@ -1,41 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! `kmalloc` family over a caller-provided arena.
+//! `kmalloc` over a caller-owned arena (no global allocator).
 //!
-//! The server has no global allocator, so the arena is a byte slice the
-//! caller owns (a `static` buffer in lxsrv, a stack array in the tests).
-//! The allocator is first-fit over an implicit list of blocks with boundary
-//! tags: every block starts with a 16-byte header holding its own size (with
-//! an "allocated" bit) and the size of the block before it. The back-link is
-//! what makes coalescing with the *previous* neighbour O(1) without a footer.
-//!
-//! Robustness over speed: `kfree`, `ksize` and `krealloc` never trust a
-//! header at the address the caller passes. They walk the block list from the
-//! start (O(blocks)) to prove the pointer is the payload of a live block. A
-//! driver bug (double free, interior pointer, pointer from elsewhere) is
-//! therefore reported and counted, and the heap is left untouched. The walk is
-//! the price of that guarantee; L0 favours detection over throughput.
+//! First-fit blocks with a 16-byte header: own size (plus an allocated bit)
+//! and the previous block's size, so coalescing backwards is O(1) with no
+//! footer. `kfree`, `ksize` and `krealloc` walk from the start and never
+//! trust a header at the caller's pointer; a bad free is counted and the
+//! heap is left unchanged.
 
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 
-/// Minimum payload alignment, as Linux's `ARCH_KMALLOC_MINALIGN` on the
-/// 64-bit targets AzOS runs on (cache-line DMA safety is a separate matter).
+/// Minimum payload alignment (`ARCH_KMALLOC_MINALIGN` on the 64-bit targets).
 pub const ARCH_KMALLOC_MINALIGN: usize = 16;
 
-/// The pointer `kmalloc(0)` returns: non-null, distinct from every real
-/// allocation, never dereferenceable, and accepted by `kfree`. Same value as
-/// Linux so a driver that compares against it sees what it expects.
+/// `kmalloc(0)`: non-null, not a real allocation, accepted by `kfree`. Same value as Linux.
 pub const ZERO_SIZE_PTR: *mut u8 = 16 as *mut u8;
 
-/// Byte written over freed payloads, so a use-after-free reads a recognisable
-/// pattern instead of plausible stale data.
+/// Byte written over freed payloads, so a use-after-free reads a recognisable pattern.
 pub const POISON_FREE: u8 = 0x6b;
 
-/// Allocation flags (`gfp_t`). In the run-to-completion loop nothing ever
-/// sleeps for memory, so only `__GFP_ZERO` changes behaviour; the others are
-/// accepted so driver call sites translate one-to-one.
+/// Allocation flags (`gfp_t`). Nothing sleeps for memory, so only `__GFP_ZERO` changes behaviour; the rest are accepted so call sites match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gfp(pub u32);
 
@@ -61,8 +47,7 @@ impl Gfp {
 /// Why a pointer was rejected by `kfree`/`ksize`/`krealloc`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FreeError {
-    /// The pointer lies in memory that is currently free: a double free (or
-    /// a free of an already-coalesced block's old payload).
+    /// Pointer into a free block (double free, or a block already coalesced away).
     DoubleFree,
     /// The pointer is inside a live allocation but not at its start.
     NotBlockStart,
@@ -93,10 +78,7 @@ const HDR: usize = 16;
 const MIN_BLOCK: usize = 32;
 const ALLOC_BIT: u64 = 1;
 
-/// The allocator. Holds the arena as a raw pointer taken once from the
-/// caller's `&mut [u8]`: handing out raw pointers and then re-borrowing the
-/// slice for every header access would, under Rust's aliasing rules,
-/// invalidate the pointers already given to drivers.
+/// The allocator. The arena is a raw pointer taken once: re-borrowing the caller's slice would invalidate pointers already handed out.
 pub struct Heap<'a> {
     base: *mut u8,
     len: usize,
@@ -109,15 +91,12 @@ const fn align_up(v: usize, a: usize) -> usize {
 }
 
 impl<'a> Heap<'a> {
-    /// Build a heap over `arena`. The start is aligned up to 16 bytes and the
-    /// length truncated to a multiple of 16; an arena too small for one block
-    /// yields a heap where every allocation fails.
+    /// Heap over `arena`, aligned up to 16 bytes. Too small for one block: every allocation fails.
     pub fn new(arena: &'a mut [u8]) -> Self {
         let start = arena.as_mut_ptr();
         let skip = align_up(start as usize, ARCH_KMALLOC_MINALIGN) - start as usize;
         let usable = arena.len().saturating_sub(skip) & !(ARCH_KMALLOC_MINALIGN - 1);
-        // SAFETY: skip <= 15 and, when it exceeds len, usable is 0 and base is
-        // never dereferenced; otherwise base is inside the arena.
+        // SAFETY: `skip` is at most 15; if it exceeds `len`, `usable` is 0 and `base` is never dereferenced.
         let base = if usable >= MIN_BLOCK { unsafe { start.add(skip) } } else { start };
         let mut h = Heap {
             base,
@@ -158,8 +137,7 @@ impl<'a> Heap<'a> {
 
     fn rd(&self, off: usize) -> u64 {
         debug_assert!(off + 8 <= self.len && off.is_multiple_of(8));
-        // SAFETY: off is a header offset inside the arena, 8-aligned because
-        // base is 16-aligned and every block size is a multiple of 16.
+        // SAFETY: `off` is an 8-aligned header offset (`base` is 16-aligned; block sizes are multiples of 16).
         unsafe { (self.base.add(off) as *const u64).read() }
     }
 
@@ -189,7 +167,6 @@ impl<'a> Heap<'a> {
         self.wr(o + 8, prev as u64);
     }
 
-    /// Fix the back-link of the block following `o`, if there is one.
     fn relink_next(&mut self, o: usize) {
         let n = o + self.size(o);
         if n < self.len {
@@ -203,8 +180,7 @@ impl<'a> Heap<'a> {
         unsafe { NonNull::new_unchecked(self.base.add(o + HDR)) }
     }
 
-    /// Prove `ptr` is the payload of a live block by walking the list;
-    /// returns the block offset. Never reads a header at `ptr` itself.
+    /// Block offset of a live payload, or why `ptr` is not one. Walks from the start; never reads a header at `ptr`.
     fn find_live(&self, ptr: *mut u8) -> Result<usize, FreeError> {
         let addr = ptr as usize;
         let lo = self.base as usize;
@@ -252,9 +228,7 @@ impl<'a> Heap<'a> {
         Some((align_up(size, ARCH_KMALLOC_MINALIGN) + HDR).max(MIN_BLOCK))
     }
 
-    /// Shrink allocated block `o` to `need` bytes if the tail is big enough
-    /// to stand alone as a free block; the tail is merged with a free
-    /// successor so the "no two adjacent free blocks" invariant holds.
+    /// Split a free tail off `o` when it can stand alone, merging it with a free successor so two free blocks never sit adjacent.
     fn split_tail(&mut self, o: usize, need: usize) {
         let s = self.size(o);
         if s - need < MIN_BLOCK {
@@ -272,8 +246,7 @@ impl<'a> Heap<'a> {
         self.relink_next(t);
     }
 
-    /// `kmalloc`: 16-byte aligned memory, `None` on exhaustion.
-    /// `size == 0` returns [`ZERO_SIZE_PTR`].
+    /// `kmalloc`: 16-byte aligned memory, `None` on exhaustion. `size == 0` returns [`ZERO_SIZE_PTR`].
     pub fn kmalloc(&mut self, size: usize, gfp: Gfp) -> Option<NonNull<u8>> {
         self.kmalloc_aligned(size, ARCH_KMALLOC_MINALIGN, gfp)
     }
@@ -283,8 +256,7 @@ impl<'a> Heap<'a> {
         self.kmalloc(size, gfp.or(Gfp::ZERO))
     }
 
-    /// `kmalloc` with a power-of-two alignment (values below 16 are raised
-    /// to 16). A non-power-of-two `align` fails and counts as a failure.
+    /// Power-of-two alignment (below 16 is raised to 16). A non-power-of-two `align` fails and is counted.
     pub fn kmalloc_aligned(&mut self, size: usize, align: usize, gfp: Gfp) -> Option<NonNull<u8>> {
         if size == 0 {
             return NonNull::new(ZERO_SIZE_PTR);
@@ -307,7 +279,7 @@ impl<'a> Heap<'a> {
             if !self.is_alloc(o) {
                 let payload = self.base as usize + o + HDR;
                 let mut gap = align_up(payload, align) - payload;
-                // A leading gap must be able to stand alone as a free block.
+                // A leading gap has to be a free block of its own (`MIN_BLOCK`).
                 while gap != 0 && gap < MIN_BLOCK {
                     gap += align;
                 }
@@ -315,8 +287,7 @@ impl<'a> Heap<'a> {
                     let b = if gap == 0 {
                         o
                     } else {
-                        // Leading gap stays free; its predecessor is allocated
-                        // (no adjacent free blocks), so no merge is needed.
+                        // Leading gap stays free. Its predecessor is allocated, so it does not merge.
                         self.set_size(o, gap, false);
                         let b = o + gap;
                         self.set_size(b, s - gap, false);
@@ -330,7 +301,7 @@ impl<'a> Heap<'a> {
                     let usable = self.size(b) - HDR;
                     let p = self.payload(b);
                     if gfp.contains(Gfp::ZERO) {
-                        // SAFETY: [p, p+usable) is this block's payload.
+                        // SAFETY: `[p, p + usable)` is this block's payload.
                         unsafe { p.as_ptr().write_bytes(0, usable) };
                     }
                     self.account_alloc(usable);
@@ -343,9 +314,7 @@ impl<'a> Heap<'a> {
         None
     }
 
-    /// `kfree`. Null and [`ZERO_SIZE_PTR`] are accepted no-ops. A pointer
-    /// this heap did not hand out (or already took back) is rejected,
-    /// counted, and leaves the heap unchanged.
+    /// `kfree`. Null and [`ZERO_SIZE_PTR`] are no-ops. Any other pointer this heap did not hand out is rejected, counted, and leaves the heap unchanged.
     pub fn kfree(&mut self, ptr: *mut u8) -> Result<(), FreeError> {
         if ptr.is_null() || ptr == ZERO_SIZE_PTR {
             return Ok(());
@@ -354,7 +323,7 @@ impl<'a> Heap<'a> {
         let s = self.size(o);
         self.stats.in_use -= s - HDR;
         self.stats.frees += 1;
-        // SAFETY: the payload of a live block, about to become free.
+        // SAFETY: payload of a live block, about to become free.
         unsafe { self.base.add(o + HDR).write_bytes(POISON_FREE, s - HDR) };
         let mut start = o;
         let mut size = s;
@@ -374,8 +343,7 @@ impl<'a> Heap<'a> {
         Ok(())
     }
 
-    /// `ksize`: usable size of a live allocation (>= the requested size).
-    /// Null and [`ZERO_SIZE_PTR`] give 0.
+    /// `ksize`: usable size of a live allocation (>= the request). Null and [`ZERO_SIZE_PTR`] give 0.
     pub fn ksize(&self, ptr: *mut u8) -> Result<usize, FreeError> {
         if ptr.is_null() || ptr == ZERO_SIZE_PTR {
             return Ok(0);
@@ -384,12 +352,9 @@ impl<'a> Heap<'a> {
         Ok(self.size(o) - HDR)
     }
 
-    /// `krealloc`. `Ok(None)` means out of memory and the old block is
-    /// untouched; `Err` means `ptr` was not a live allocation (counted).
-    /// Null / [`ZERO_SIZE_PTR`] behave as `kmalloc`; `new_size == 0` frees
-    /// and returns [`ZERO_SIZE_PTR`]. With `__GFP_ZERO`, bytes past the old
-    /// usable size are zeroed on growth. Alignment above 16 is not
-    /// preserved when the block has to move.
+    /// `krealloc`. `Ok(None)` is out of memory (old block untouched); `Err` means `ptr` was not live.
+    /// Null allocates; `new_size == 0` frees to [`ZERO_SIZE_PTR`]. `__GFP_ZERO` zeroes the grown tail.
+    /// Alignment above 16 is dropped if the block moves.
     pub fn krealloc(
         &mut self,
         ptr: *mut u8,
@@ -415,7 +380,6 @@ impl<'a> Heap<'a> {
                 return Ok(None);
             }
         };
-        // Grow in place by absorbing a free successor.
         let s = self.size(o);
         let n = o + s;
         if n < self.len && !self.is_alloc(n) && s + self.size(n) >= need {
@@ -429,9 +393,7 @@ impl<'a> Heap<'a> {
                 self.stats.peak = self.stats.in_use;
             }
             if gfp.contains(Gfp::ZERO) {
-                // SAFETY: the grown part of this live block's payload.
-                // Written through the arena's own pointer, never the
-                // caller's: `ptr` was only compared, never dereferenced.
+                // SAFETY: grown tail of this live block, written through `base`. `ptr` was only compared.
                 unsafe { self.base.add(o + HDR + old_usable).write_bytes(0, usable - old_usable) };
             }
             return Ok(NonNull::new(ptr));
@@ -440,17 +402,13 @@ impl<'a> Heap<'a> {
             Some(p) => p,
             None => return Ok(None),
         };
-        // SAFETY: two distinct live blocks of this arena (validated above);
-        // old_usable <= the new block's usable size.
+        // SAFETY: two distinct live blocks; `old_usable` fits in the new one.
         unsafe { core::ptr::copy_nonoverlapping(self.base.add(o + HDR), fresh.as_ptr(), old_usable) };
         self.kfree(ptr)?;
         Ok(Some(fresh))
     }
 
-    /// Walk the block list and check every invariant: sizes are multiples
-    /// of 16 and at least the minimum, back-links match, no two free blocks
-    /// are adjacent, the blocks tile the arena exactly, and `in_use` equals
-    /// the live payload total. Cheap enough for a debug gate.
+    /// Sizes, back-links, no adjacent free blocks, exact tiling, and `in_use`.
     pub fn verify(&self) -> bool {
         let mut o = 0;
         let mut prev_size = 0;
@@ -625,7 +583,7 @@ mod tests {
         let p = h.kmalloc(64, Gfp::KERNEL).unwrap();
         let q = h.kmalloc(64, Gfp::KERNEL).unwrap();
         h.kfree(p.as_ptr()).unwrap();
-        h.kfree(q.as_ptr()).unwrap(); // q merges into p's free block
+        h.kfree(q.as_ptr()).unwrap();
         assert_eq!(h.kfree(q.as_ptr()), Err(FreeError::DoubleFree));
         assert!(h.verify());
     }
@@ -678,7 +636,6 @@ mod tests {
             assert!(h.verify());
         }
         assert!(h.kmalloc_aligned(8, 48, Gfp::KERNEL).is_none());
-        // Small alignments are raised to the minimum.
         let r = h.kmalloc_aligned(8, 4, Gfp::KERNEL).unwrap();
         assert_eq!(r.as_ptr() as usize % 16, 0);
     }
@@ -691,9 +648,7 @@ mod tests {
         for i in 0..64u8 {
             unsafe { p.as_ptr().add(i as usize).write(i) };
         }
-        // Shrink: same pointer.
         assert_eq!(h.krealloc(p.as_ptr(), 10, Gfp::KERNEL), Ok(Some(p)));
-        // Grow in place: successor is free.
         let g = h.krealloc(p.as_ptr(), 200, Gfp::KERNEL.or(Gfp::ZERO)).unwrap().unwrap();
         assert_eq!(g, p);
         assert_eq!(h.ksize(g.as_ptr()), Ok(208));
@@ -701,7 +656,6 @@ mod tests {
         assert!(s[..64].iter().enumerate().all(|(i, &b)| b == i as u8));
         assert!(s[64..].iter().all(|&b| b == 0));
         assert!(h.verify());
-        // Block the successor, then grow: must move and copy.
         let wall = h.kmalloc(16, Gfp::KERNEL).unwrap();
         let m = h.krealloc(g.as_ptr(), 500, Gfp::KERNEL).unwrap().unwrap();
         assert_ne!(m, g);

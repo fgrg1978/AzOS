@@ -1,79 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Sound` interface the kernel hosts (`endpoint = "sound.<n>"`): the
-//! virtio-sound device (`azos_drv_virtio::virtio::snd`) as streams of
-//! memory-object periods. The interface, its stream life and its wire forms
-//! are `azos_devif::sound`; this is the server behind device 0.
+//! virtio-sound period streams, device 0 (`azos_devif::sound`).
 //!
-//! # One stream per task and direction
+//! One stream each way; a second `open` is `BUSY`. Queues re-resolve in
+//! place, so a freed region ends the stream. The arena is a pinned `Contig`
+//! the device DMAs until `close`; a device that will not reset keeps the pin.
 //!
-//! The device has one playback stream and one capture stream, so a direction
-//! holds at most one stream, and the caller of every op other than `info` is
-//! known only by its task, not by the capability it called through: **a task
-//! holds one stream here** (`BUSY` for a second `open`), found by the task id
-//! the stream was opened by. A client that plays and records is two tasks, or
-//! the audio server in front of both (the module doc of `azos_devif::sound`).
+//! [`pump`] also polls (`ready` has no doorbell). [`release_all`] only marks
+//! a dead stream: close talks to the device, and the exit hook must not wait.
 //!
-//! # What `open` takes
-//!
-//! * The two queues, resolved in place exactly as `Uart::attach` resolves its
-//!   (`devices.rs`, "Queues"): the capability stays in the caller's table, the
-//!   kernel keeps the region's packed reference and asks the region table
-//!   again on every push and pop, so a region freed under the stream ends the
-//!   stream and writes nowhere.
-//! * The arena, **pinned**: a `Contig`, read-write, kernel-mapped memory object
-//!   of at least the geometry's size, on which the kernel takes a reference of
-//!   its own (as `display.rs` does for a surface band). The device then DMAs
-//!   from or into the frames themselves, so the frames must not move, be
-//!   resized, revoked or freed while a descriptor names them; the pin is held
-//!   until `close` has made the device let go (`SET_PARAMS`..`RELEASE`, then a
-//!   device reset if it did not; one that will not reset keeps the pin), and
-//!   the arena is never shared copy-on-write (`Contig` is not).
-//!
-//! # The pump
-//!
-//! The kernel does not move periods in the caller's call: `dev-pump`
-//! (`devices.rs`) calls [`pump`], which per stream reaps the device's
-//! completions into `done`, takes periods from `ready` while the device has
-//! room, and ends a playback drain. The device's interrupt wakes the pump
-//! ([`azos_drv_virtio::virtio::snd::irq`], then `devices::wake_pump`); the
-//! `ready` queue has no doorbell on the kernel side, so a running or open
-//! stream is also looked at every `DEVIF_PUMP_POLL_US`. A task's exit ends its
-//! stream the same way ([`release_all`] marks it, the pump closes it: closing
-//! talks to the device, which the exit hook may not wait for).
-//!
-//! # Capture
-//!
-//! A capture stream is an irreversible effect on the person in the room
-//! (`azos_devif::sound`, "Capture needs the microphone effect, the requester's").
-//! `open` with `DIR_CAPTURE` decides [`azos_devif::sound::capture_reason`] for the
-//! **requester** and writes an `audio-capture` decision record naming it for
-//! every attempt, admitted or refused; a refusal answers `REFUSED`.
-//!
-//! * **The requester** is the caller, or, when `on_behalf` names the call the
-//!   caller is serving (`azos_ipc::fastcall::warrant_peer`: the warrant the
-//!   kernel gave it at accept, unanswered, held by it), the task that made that
-//!   call. The audio server serves many clients through one thread, so what it
-//!   lends the device is each client's own request; its class is not consulted.
-//!   A warrant the caller does not hold is refused with the reason
-//!   `MIC_NO_REQUEST`, recorded against the caller.
-//! * **The `mic` effect** is granted only to a task whose scheduler class has an
-//!   `[envelope.NAME]` row with `kind = "mic"` at a level other than `contained`
-//!   (default-deny, `crate::effect`); a class
-//!   with no such row, or a build with no topology, does not have it. The class is the one of the topology row the task
-//!   was seeded from (`azos_sched::seed_row::row_of`); a task with no row has no class,
-//!   so no grant.
-//! * **The indicator** that tells the person a microphone is live is a line on
-//!   the kernel console (`[AUDIO] microphone LIVE`, naming the requester) written
-//!   before the device is asked and again when the stream ends. The console is
-//!   the only channel every build has; a screen or LED indicator replaces
-//!   [`indicator_on`] and [`indicator_off`] when one exists.
-//! * **Held by another task**: one capture stream at a time. The stream belongs
-//!   to the thread that opened it (the server's, which also ends it); the
-//!   requester is who it is for.
-//!
-//! Kconfig `AUDIO_CAPTURE` n compiles the path out: a capture `open` answers
-//! `UNSUPPORTED` and nothing is recorded (there is nothing to decide).
+//! Capture needs the requester's `mic` effect (default-deny), recorded every
+//! attempt. The requester is the caller or the task `on_behalf` names; a
+//! warrant the caller lacks is `MIC_NO_REQUEST`. The server's class is not
+//! asked. The console line is written before the device. `AUDIO_CAPTURE`
+//! off: capture `open` is `UNSUPPORTED` and unrecorded.
 
 use azos_abi::cap::CapPerms;
 use azos_decision::{Rule, Verdict};
@@ -101,15 +41,12 @@ const fn dir_of(d: usize) -> u32 {
     if d == PLAY { DIR_PLAYBACK } else { DIR_CAPTURE }
 }
 
-/// Periods moved from `ready` to the device in one pass, so a flood cannot
-/// keep the pump from the other stream.
+/// Periods moved from `ready` in one pass, so a flood cannot starve the other stream.
 const FEED_MAX: usize = snd::PERIODS_MAX as usize;
 
 /// A stream a task opened.
 struct Hosted {
-    /// The task the stream is for: the task that opened it, or, for a capture
-    /// stream a server opened on a client's call, the client (the indicator
-    /// names it). The task that opened it is `OWNER[d]`.
+    /// Who the stream is for. A server's capture names the client; `OWNER` names the opener.
     subject: u32,
     geo: snd::Geometry,
     ready: QueueEnd,
@@ -129,12 +66,10 @@ struct Host {
     s: [Option<Hosted>; 2],
 }
 
-/// The streams. A sleeping lock: ops and the pump talk to the device while
-/// holding it (a control request waits for the device's answer).
+/// The streams. A sleeping lock: a control request waits for the device.
 static HOST: Mutex<Host> = Mutex::new(Host { s: [None, None] });
 
-/// The task that owns each direction's stream (0: none): readable without
-/// [`HOST`], by `status` and by the exit hook.
+/// Owner of each direction (0: none), readable without [`HOST`] by `status` and the exit hook.
 static OWNER: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
 /// Directions whose owner exited: bit `d`. The pump closes them.
@@ -150,10 +85,7 @@ fn code_of(e: dev::Error) -> u32 {
     }
 }
 
-// ── the microphone ───────────────────────────────────────────────────────
-
-/// The envelope rule: a class has the `mic` effect only when an `[envelope.NAME]`
-/// row of kind `mic` names it at a level other than `contained`.
+/// A class has `mic` only when an `[envelope.NAME]` row of that kind does not contain it.
 pub fn mic_admitted(envelopes: &[azos_topology::EnvelopeSpec<'_>], class: &azos_topology::MaybeStr<'_>) -> bool {
     crate::effect::admitted(azos_topology::EffectKind::Mic, envelopes, class)
 }
@@ -180,15 +112,13 @@ fn mic_effect(tid: u32) -> bool {
     crate::effect::task_has(azos_topology::EffectKind::Mic, tid)
 }
 
-/// The task that made the call `call` names, when `server` is serving it (it
-/// accepted it and has not answered it): the requester a server opens a capture
-/// stream for. `None` for any other warrant, including one a task made up.
+/// The task whose unanswered call `call` names, when `server` is serving it:
+/// who a capture is opened for. `None` for any other warrant.
 fn call_requester(server: u32, call: u64) -> Option<u32> {
     azos_ipc::fastcall::warrant_peer(call, server).map(|(caller, _)| caller)
 }
 
-/// Tell the person a microphone is live. The console is the indicator every
-/// build has.
+/// Tell the person a microphone is live. The console is the indicator every build has.
 fn indicator_on(tid: u32) {
     azos_records::kwarn!("[AUDIO] microphone LIVE: capture stream opened by tid {}", tid);
 }
@@ -202,11 +132,8 @@ const fn indicator_available() -> bool {
     true
 }
 
-// ── the ring ends ────────────────────────────────────────────────────────
-
 impl Hosted {
-    /// Return a period to the client. `false` when `done` can no longer be
-    /// touched (its region is gone: the stream ends).
+    /// Return a period to the client. `false` when `done`'s region is gone: the stream ends.
     fn give(&mut self, p: Period) -> bool {
         match self.done.push::<SLOT_WORDS>(&p.to_slot()) {
             Ok(true) => true,
@@ -241,9 +168,8 @@ impl Hosted {
         true
     }
 
-    /// Take periods from `ready` while the device has room for them. `None`
-    /// when a queue's region is gone; otherwise whether `ready` was found
-    /// empty (a drain may end) or left with periods for the next pass.
+    /// Take periods from `ready` while the device has room. `None` when a queue
+    /// is gone; otherwise whether `ready` was empty (a drain may end).
     fn feed(&mut self, dir: u32) -> Option<bool> {
         for _ in 0..FEED_MAX {
             if !dev::room(dir) {
@@ -254,8 +180,7 @@ impl Hosted {
                 Ok(None) => return Some(true),
                 Err(()) => return None,
             };
-            // A slot the client wrote wrong is consumed and ignored: it names
-            // nothing the server holds.
+            // A slot the client wrote wrong is consumed and ignored: it names nothing held.
             let Some(p) = Period::from_slot(&w) else { continue };
             if p.check(&self.geo, dir).is_err() {
                 continue;
@@ -263,8 +188,7 @@ impl Hosted {
             match dev::submit(dir, p.index, p.frames) {
                 dev::Submit::Queued | dev::Submit::Dup | dev::Submit::Bad | dev::Submit::NotOpen => {}
                 dev::Submit::Full => {
-                    // `room` said yes a moment ago; whatever changed, the
-                    // client gets the period back to post again.
+                    // `room` said yes a moment ago; the client gets the period back to post again.
                     if !self.give(Period { index: p.index, frames: 0, flags: PERIOD_CANCELLED, time_ns: 0 }) {
                         return None;
                     }
@@ -295,10 +219,8 @@ impl Hosted {
     }
 }
 
-// ── close ────────────────────────────────────────────────────────────────
-
-/// End direction `d`'s stream: the device lets go (`STOP`, `RELEASE`), the
-/// kernel's pin on the arena is given back. The host lock is held.
+/// End direction `d`'s stream (host lock held): the device lets go and the pin
+/// returns. `ArenaHeld` keeps the pin.
 fn close_locked(h: &mut Host, d: usize) {
     let Some(s) = h.s[d].take() else { return };
     if dev::close(dir_of(d)) != Err(dev::Error::ArenaHeld) {
@@ -310,11 +232,7 @@ fn close_locked(h: &mut Host, d: usize) {
     }
 }
 
-// ── the pump ─────────────────────────────────────────────────────────────
-
-/// One pass over the streams (the `dev-pump` task calls it): close what a
-/// dead task left, then per stream reap, deliver, feed and end a drain.
-/// Answers when to look again (`None`: no stream, the pump may park).
+/// One pass: close a dead task's stream, then reap, deliver, feed and end a drain. `None` when nothing is open.
 pub fn pump(now_ns: u64, poll_ns: u64) -> Option<u64> {
     if OWNER.iter().all(|o| o.load(Ordering::Acquire) == 0) && ORPHAN.load(Ordering::Acquire) == 0 {
         return None;
@@ -343,8 +261,7 @@ pub fn pump(now_ns: u64, poll_ns: u64) -> Option<u64> {
             }
         }
         if ok && s.draining && empty && dev::drained(dir) {
-            // Everything posted has played: stop the device, return what is
-            // left and the end marker.
+            // Everything posted has played: stop, return what is left, and the end marker.
             ok = dev::finish_drain(dir).is_ok() && s.deliver(dir) && s.give_end();
             s.draining = false;
         }
@@ -358,9 +275,7 @@ pub fn pump(now_ns: u64, poll_ns: u64) -> Option<u64> {
     live.then(|| now_ns.saturating_add(poll_ns))
 }
 
-/// The task `tid` exited: mark its streams for the pump to close. Called from
-/// the kernel's task-exit hook (through `devices::release_all`), which may not
-/// wait for the device.
+/// `tid` exited: mark its streams for the pump to close. The exit hook must not wait for the device.
 pub fn release_all(tid: u32) {
     let mut any = false;
     for d in 0..2 {
@@ -374,12 +289,8 @@ pub fn release_all(tid: u32) {
     }
 }
 
-// ── the interface ────────────────────────────────────────────────────────
-
-/// The `Sound` interface served for one caller: device 0 (`sound.0`, badge 1).
-/// `READ` observes (`info`, `status`); `WRITE` runs a stream. `open` and `start`
-/// make sound (or listen) and are refused while the system is contained; `stop`,
-/// `drain` and `close` are honoured whatever containment says.
+/// The `Sound` interface for one caller, device 0. `open` and `start` are
+/// contained; `stop`, `drain` and `close` are honoured either way.
 pub struct Server(pub Caller);
 
 impl Server {
@@ -387,8 +298,7 @@ impl Server {
         if self.0.badge == snd::device_badge(0) { Ok(()) } else { Err(outcome::NO_RESOURCE) }
     }
 
-    /// The gate of an op that ends or finishes: the capability carries
-    /// `WRITE`; containment does not matter.
+    /// Gate of an op that ends a stream: `WRITE` carried, containment ignored.
     fn end_gate<T: Default>(&self) -> Result<(), Out<T>> {
         if self.0.holds(CapPerms::WRITE) {
             return Ok(());
@@ -445,8 +355,8 @@ impl snd::Sound for Server {
             Ok(g) => g,
             Err(c) => return Out::err(c),
         };
-        // The three objects are lent: the entries name the caller's own
-        // capabilities, which stay in its table (the dispatcher's `khost::takes_caps`).
+        // Lent: the entries name the caller's own capabilities, which stay
+        // in its table.
         let (Some(ready), Some(done), Some(arena)) = (ready.get(), done.get(), arena.get()) else {
             return Out::err(outcome::BAD_ARGUMENT);
         };
@@ -456,8 +366,7 @@ impl snd::Sound for Server {
             return Out::err(outcome::BAD_ARGUMENT);
         }
         let d = if params.dir == DIR_PLAYBACK { PLAY } else { REC };
-        // Whom the stream is for. Playback is nobody's authority to lend: it
-        // names no call.
+        // Playback names no call: `on_behalf` is capture only.
         let mut subject = who.tid;
         if d == PLAY && on_behalf != 0 {
             return Out::err(outcome::BAD_ARGUMENT);
@@ -501,8 +410,7 @@ impl snd::Sound for Server {
             Ok(e) => e,
             Err(c) => return Out::err(c),
         };
-        // Each queue holds at least the periods and the end marker, and they
-        // are two regions: one ring cannot be both directions.
+        // Each queue holds the periods and the end marker, and they are two regions.
         if ready_end.region == done_end.region || ready_end.slots < geo.queue_slots || done_end.slots < geo.queue_slots {
             return Out::err(outcome::BAD_ARGUMENT);
         }
@@ -598,8 +506,7 @@ impl snd::Sound for Server {
         let dir = dir_of(d);
         let mut h = HOST.lock();
         let Some(s) = h.s[d].as_mut() else { return Out::err(outcome::NOT_READY) };
-        // Periods already posted are the server's: playback plays them, so they
-        // go to the device before the drain begins.
+        // Periods already posted are the server's: playback plays them before the drain.
         if d == PLAY && s.feed(dir).is_none() {
             close_locked(&mut h, d);
             return Out::err(outcome::FAULT);
@@ -610,8 +517,7 @@ impl snd::Sound for Server {
                 Out::ok(())
             }
             Ok(true) => {
-                // Capture: the buffer being filled came back short, the rest
-                // cancelled; the stream is open again at once.
+                // Capture: the buffer in flight came back short and the rest cancelled; open again at once.
                 let alive = s.deliver(dir) && s.cancel_ready(dir) && s.give_end();
                 if !alive {
                     close_locked(&mut h, d);
@@ -650,9 +556,8 @@ impl snd::Sound for Server {
     }
 }
 
-/// What the arena may be: read-write, `Contig` (one physical run, so one bus
-/// address for the device), not reclaimable, visible to the kernel's direct
-/// map and at least `bytes` long. The physical address of its first frame.
+/// The arena: read-write `Contig` (one bus address), not reclaimable, on the
+/// direct map, at least `bytes` long. The physical address of its first frame.
 fn arena_object(obj: u32, bytes: u64) -> Result<usize, u32> {
     let d = memobj_describe_ref(obj).map_err(|_| outcome::BAD_ARGUMENT)?;
     if d.perms != MemPerms::ReadWrite
