@@ -140,6 +140,8 @@ topo-device-canary = []
 # Host canary: a file that names a device is accepted on a device with no
 # record when TOPOLOGY_BIND_DEVICE is off.
 topo-lax-unprovisioned-canary = []
+# Gate canary (topology-tests `decision_readers`): the decision-records-readers rule finds nothing.
+decision-readers-any-row-canary = []
 # Host canary, never in a real build: the decision server's seal mark is
 # granted the whole record region (`klog.ring`), not the security ring alone.
 decisd-whole-record-region-canary = []

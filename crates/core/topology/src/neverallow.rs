@@ -34,6 +34,7 @@
 //! | `proxy-endpoint-not-realtime` | a row with a real-time reservation or class holding any grant on a proxy endpoint (`endpoint.rpc-*`) |
 //! | `proxy-endpoint-served-by-rpcsrv-only` | a row other than `RPCSRV.ELF` serving a proxy endpoint |
 //! | `endpoint-grant-transfer-server-only` | a ring-3 row that does not serve a task-hosted endpoint holding a grant on it with `DELEGATE`: whoever holds `DUP` on an unbadged endpoint capability can mint any badge, so only the server may hold the unbadged right |
+//! | `decision-records-readers` | a grant on the decision server's endpoint (`endpoint.decisions`) or its proxy (`endpoint.rpc-decisions`) by any row but the server, the readers named here and the rows of the auditor role: whoever may call it reads every Domain's decisions |
 //! | `record-objects-designated-rows` | a grant on one of the kernel's record objects (`MemObj klog.ring`, `klog.ack`, `klog.sec`) by any row but the one designated for it: the log sink (`LOGD.ELF`) for the record region and its page, the decision server (`DECISD.ELF`) and the rows of the auditor role for the security ring alone |
 //! | `keys-grant-masked` | a `keys` grant with no op mask, or with the session ops outside the SSH server and the login service |
 //! | `safety-read-device-not-ring3` | a ring-3 row holding the registers or the line (`mmio.<selector>`, `irq.<selector>`) of a device whose driver a safety decision reads ([`placement::safety_read_device`](crate::placement::safety_read_device)) |
@@ -348,6 +349,14 @@ fn record_objects_designated_rows(_: &Env, _t: &Topology<'_>, _: &TaskSpec<'_>, 
     c.kind == CapKind::MemObj && RECORD_OBJECTS.contains(&c.target.as_str()) && !cfg!(feature = "record-objects-any-row-canary")
 }
 
+/// The decision server's endpoint and its proxy: the right to call them is
+/// the right to read every Domain's decisions.
+const DECISION_ENDPOINTS: [&str; 2] = ["endpoint.decisions", "endpoint.rpc-decisions"];
+
+fn decision_records_readers(_: &Env, _t: &Topology<'_>, _: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    c.kind == CapKind::Endpoint && DECISION_ENDPOINTS.contains(&c.target.as_str()) && !cfg!(feature = "decision-readers-any-row-canary")
+}
+
 /// A driver a safety decision reads runs in the kernel only, so no ring-3 row
 /// holds its device's registers or line. Which devices those are is compiled
 /// into the image from the safety-read list and the id files, never read from
@@ -363,7 +372,7 @@ fn safety_read_device_not_ring3(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>, 
 
 /// The rules, in the order they are checked. The index is what a decision
 /// record names.
-pub const RULES: [Rule; 12] = [
+pub const RULES: [Rule; 13] = [
     Rule {
         id: "actuation-outside-actuation-row",
         text: "no ring-3 row holds a motor, a PWM or GPIO write grant, or the buzzer, unless the row is an actuation row",
@@ -542,6 +551,61 @@ pub const RULES: [Rule; 12] = [
             },
         ],
         breaks: record_objects_designated_rows,
+    },
+    Rule {
+        id: "decision-records-readers",
+        text: "no row but the decision server, the record readers named here and the rows of the auditor role holds a grant on endpoint.decisions or endpoint.rpc-decisions",
+        // A caller of the decision server reads what every Domain was refused
+        // and why: who may is not a lint the option may turn off.
+        always: true,
+        exceptions: &[
+            Exception {
+                holder: Holder::Row("DECISD.ELF"),
+                permits: &[Permit { kind: CapKind::Endpoint, target: "endpoint.decisions" }],
+                reason: "the decision server serves the records",
+            },
+            Exception {
+                holder: Holder::Row("WHY.ELF"),
+                permits: &[
+                    Permit { kind: CapKind::Endpoint, target: "endpoint.decisions" },
+                    Permit { kind: CapKind::Endpoint, target: "endpoint.rpc-decisions" },
+                ],
+                reason: "the why tool prints the chain of any decision, local or of the peer node",
+            },
+            Exception {
+                holder: Holder::Row("COMPSRV.ELF"),
+                permits: &[Permit { kind: CapKind::Endpoint, target: "endpoint.decisions" }],
+                reason: "the compositor's panel says why a refused window was refused",
+            },
+            Exception {
+                holder: Holder::Row("RPCSRV.ELF"),
+                permits: &[
+                    Permit { kind: CapKind::Endpoint, target: "endpoint.decisions" },
+                    Permit { kind: CapKind::Endpoint, target: "endpoint.rpc-decisions" },
+                ],
+                reason: "the RPC server serves the peer node's decisions and lends this node's to the peer",
+            },
+            Exception {
+                holder: Holder::Row("ZENOHD.ELF"),
+                permits: &[Permit { kind: CapKind::Endpoint, target: "endpoint.decisions" }],
+                reason: "the Zenoh gateway publishes the decisions the topology exports",
+            },
+            Exception {
+                holder: Holder::Row("MCPD.ELF"),
+                permits: &[Permit { kind: CapKind::Endpoint, target: "endpoint.decisions" }],
+                reason: "the MCP bridge answers each call with the decision that admitted or refused it",
+            },
+            Exception {
+                holder: Holder::Role(Role::Auditor),
+                permits: &[
+                    Permit { kind: CapKind::Endpoint, target: "endpoint.decisions" },
+                    Permit { kind: CapKind::Endpoint, target: "endpoint.rpc-decisions" },
+                ],
+                reason: "an auditor reads the decisions as it reads the sealed log, certified by the \
+                         topology's signer",
+            },
+        ],
+        breaks: decision_records_readers,
     },
 ];
 
