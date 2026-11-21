@@ -31,7 +31,7 @@ CHECKS = ("backend", "cap-refusal", "attach", "matmul", "conv1d", "share-refusal
 SCENARIOS = {
     "pass": ("", ()),
     # The driver's and the client's doorbell wakes are never issued: a sleeper stays asleep.
-    "no-wake-canary": ("no-wake-canary", ("matmul",)),
+    "no-wake-canary": ("no-wake-canary", ("done",)),
     # The example never asks for more than the Domain's cap.
     "no-refusal-canary": ("no-refusal-canary", ("cap-refusal",)),
 }
