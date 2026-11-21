@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 949. Domains: 11.
+Options and choices: 950. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 912 | 250 | 37 | 0 |
-| robot | 945 | 287 | 4 | 32 |
-| industrial | 913 | 273 | 36 | 0 |
-| automotive | 912 | 275 | 37 | 0 |
-| firmware | 866 | 197 | 83 | 0 |
-| iot-hmi | 912 | 273 | 37 | 0 |
-| wearable | 866 | 209 | 83 | 0 |
-| gateway | 912 | 268 | 37 | 0 |
-| desktop | 912 | 284 | 37 | 0 |
-| server | 912 | 280 | 37 | 0 |
-| microvm | 912 | 233 | 37 | 0 |
+| generic | 913 | 250 | 37 | 0 |
+| robot | 946 | 287 | 4 | 32 |
+| industrial | 914 | 273 | 36 | 0 |
+| automotive | 913 | 275 | 37 | 0 |
+| firmware | 867 | 197 | 83 | 0 |
+| iot-hmi | 913 | 273 | 37 | 0 |
+| wearable | 867 | 209 | 83 | 0 |
+| gateway | 913 | 268 | 37 | 0 |
+| desktop | 913 | 284 | 37 | 0 |
+| server | 913 | 280 | 37 | 0 |
+| microvm | 913 | 233 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -644,6 +644,7 @@ On by default in exactly one domain, available in others:
 | `CHAOS` | Fault injection (chaos=&lt;point&gt;:&lt;rate&gt; on the kernel command line) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `FLIGHT_TOOL_DRIVETRAIN` | Gate kernel: the drivetrain belongs to FLIGHT.ELF | — | ○ | — | — | — | — | — | — | — | — | — |
 | `KTEST` | In-kernel tests (ktest): run every registered test at boot, then power off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTEST_BENCH` | In-kernel microbenchmarks in ktest (spin lock, decision record, IPC across CPUs, ports, wakes) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KTEST_SEMIHOSTING_EXIT` | ktest runner leaves QEMU through semihosting SYS_EXIT (aarch64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `LAT_FAT_SMOKE` | Gate kernel: the latency smoke with its disk load through FAT32 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `PROFILER_PMU` | Profiler: sample on a PMU cycle-counter overflow | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |

@@ -387,6 +387,8 @@ trace-wx-canary = ["azos_ipc/text-poke-wx-canary"]
 # Kconfig KTEST: the in-kernel test registry's runner
 # (kernel/src/ktest.rs) and every `ktest!` test. Off: none of it is compiled.
 ktest = ["dep:azos_ktest", "azos_sync/ktest", "azos_sched/ktest", "azos_ipc/ktest", "azos_irq/ktest", "azos_fs/ktest", "azos_syscall/ktest", "azos_mm/ktest", "azos_safety_core?/ktest"]
+# In-kernel microbenchmarks run as late ktests (kernel/src/smokes/kbench.rs).
+ktest-bench = ["ktest"]
 # Kconfig LOCKDEP_Y: lockdep-lite in every kernel of the
 # configuration (crates/core/sync/src/lockdep.rs). `ktest` pulls it in too,
 # and Kconfig LOCKDEP_N / LOCKDEP_KTEST then decide whether it checks.

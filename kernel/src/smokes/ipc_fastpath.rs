@@ -90,7 +90,7 @@ impl IpcRegs for Regs {
 
 /// `num` with arguments `a`, as a trap entry makes it: the fast path when it
 /// takes the call, the ordinary dispatch otherwise. `(a0, a0..a6)`.
-fn call(num: u64, a: [u64; 6]) -> (i64, [u64; 7]) {
+pub(crate) fn call(num: u64, a: [u64; 6]) -> (i64, [u64; 7]) {
     call_regs(num, a, false)
 }
 
