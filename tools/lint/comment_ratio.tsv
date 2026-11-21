@@ -54,7 +54,7 @@ crates/core/mm	29364	4768	704	1454	236
 crates/core/ota	6547	1510	325	393	340
 crates/core/percpu	624	81	6	13	160
 crates/core/personality	395	82	27	4	286
-crates/core/pkg	2960	592	299	59	321
+crates/core/pkg	2831	580	183	59	290
 crates/core/records	424	55	15	20	212
 crates/core/recovery	2369	183	96	112	165
 crates/core/relobj	1578	178	86	60	205
@@ -93,7 +93,7 @@ crates/drivers/cam-ring	553	35	17	31	150
 crates/drivers/camera	183	21	18	34	399
 crates/drivers/console	4585	1062	149	356	342
 crates/drivers/display	750	139	75	77	388
-crates/drivers/dma	1528	319	185	60	369
+crates/drivers/dma	1489	326	160	44	356
 crates/drivers/dtb	5176	1013	8	343	264
 crates/drivers/fb	1769	195	128	75	225
 crates/drivers/firmware	630	163	48	15	359
@@ -120,7 +120,7 @@ crates/drivers/rtc	616	57	94	24	284
 crates/drivers/scsi	709	125	51	41	306
 crates/drivers/sensor	2097	348	56	188	282
 crates/drivers/soc	4479	471	506	112	243
-crates/drivers/thermal	3074	588	485	70	372
+crates/drivers/thermal	2898	548	370	55	336
 crates/drivers/tpm	1863	157	83	36	148
 crates/drivers/usb	13737	1079	186	290	113
 crates/drivers/usb-hid	1744	127	68	53	142
