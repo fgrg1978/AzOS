@@ -41,7 +41,7 @@ use azos_sync::SpinLock;
 use crate::khost::Caller;
 
 /// The family operations, implemented by the kernel over the console's code.
-/// Each answers as the syscall does: 0 or a value, or a negative errno. The
+/// Each answers as the syscall does: 0 or a value, or a negative `Status` code. The
 /// capability has been checked before any of these runs.
 pub trait FamilyOps: Sync {
     /// `FLIGHT_OP_ARM` / `FLIGHT_OP_DISARM`. `Unsupported` without the Robot domain.
@@ -73,7 +73,7 @@ fn family_ops() -> Option<&'static dyn FamilyOps> {
     *FAMILY_OPS.lock()
 }
 
-fn errno(e: Status) -> i64 {
+fn refused(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
@@ -83,13 +83,13 @@ fn errno(e: Status) -> i64 {
 fn outcome_of(r: i64) -> u32 {
     if r >= 0 {
         outcome::OK
-    } else if r == errno(Status::Unsupported) {
+    } else if r == refused(Status::Unsupported) {
         outcome::UNSUPPORTED
-    } else if r == errno(Status::NotFound) {
+    } else if r == refused(Status::NotFound) {
         outcome::NO_RESOURCE
-    } else if r == errno(Status::Invalid) {
+    } else if r == refused(Status::Invalid) {
         outcome::BAD_ARGUMENT
-    } else if r == errno(Status::Denied) {
+    } else if r == refused(Status::Denied) {
         outcome::REFUSED
     } else {
         outcome::FAULT
@@ -115,7 +115,7 @@ pub fn creation_gate(what: Create) -> Result<(), i64> {
         return Ok(());
     }
     let key = azos_sched::idx_for_tid(azos_sched::current_task_tid()).map_or(domain::NONE, azos_sched::task_domain);
-    domain::check_create(key, what).map_err(|_| errno(Status::Denied))
+    domain::check_create(key, what).map_err(|_| refused(Status::Denied))
 }
 
 /// Bind the topology's `[policy.NAME]` rows that name the task row `row` to
@@ -139,9 +139,11 @@ pub fn install_policy(key: domain::Key, row: &str) {
         }
     }
     domain::set_policy(key, own, down);
-    let boundary = azos_topology::get()
-        .is_some_and(|t| t.tasks().iter().any(|r| r.security_boundary && r.name.as_bytes() == row.as_bytes()));
-    domain::set_security_boundary(key, boundary);
+    let r = azos_topology::get().and_then(|t| t.tasks().iter().find(|r| r.name.as_bytes() == row.as_bytes()).copied());
+    domain::set_security_boundary(key, r.is_some_and(|r| r.security_boundary));
+    if azos_limits::TIME_PROTECTION {
+        domain::set_time_protection(key, r.is_some_and(|r| r.time_protection));
+    }
 }
 
 /// The bytes of NUL-padded little-endian words, up to the first NUL.
@@ -311,9 +313,9 @@ impl azos_devif::Ota for OtaServer {
                 let r = ops.ota(OTA_OP_SWITCH);
                 if r >= 0 {
                     Out::ok(r as u32)
-                } else if r == errno(Status::Busy) {
+                } else if r == refused(Status::Busy) {
                     Out::err(outcome::BUSY)
-                } else if r == errno(Status::Again) {
+                } else if r == refused(Status::Again) {
                     Out::err(outcome::NOT_READY)
                 } else {
                     Out::err(outcome_of(r))

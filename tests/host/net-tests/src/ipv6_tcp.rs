@@ -663,6 +663,50 @@ fn an_advertisement_that_could_not_come_from_this_link_changes_nothing() {
 }
 
 #[test]
+fn link_local_never_reads_torn() {
+    let _g = begin();
+    let a = [0x02, 0, 0, 0, 0, 0xaa];
+    let b = [0x02, 0x11, 0x11, 0x11, 0x11, 0xbb];
+    let (la, lb) = (ipv6::eui64_link_local(&a), ipv6::eui64_link_local(&b));
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let torn = std::sync::atomic::AtomicU32::new(0);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let got = ipv6::ipv6_link_local();
+                if got != la && got != lb {
+                    torn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+        for i in 0..20_000 {
+            ipv6::ipv6_init(if i % 2 == 0 { &a } else { &b });
+            raw::reset();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    assert_eq!(torn.load(std::sync::atomic::Ordering::Relaxed), 0, "a reader saw half of one address and half of another");
+}
+
+#[test]
+fn net_keeps_no_static_mut() {
+    let src = include_str!("../../../../crates/net/stack/src/ipv6.rs");
+    assert!(!src.contains("static mut"), "the link-local address races: it is shared across harts");
+}
+
+#[test]
+fn full_mtu_echo_is_answered() {
+    let _g = begin();
+    let me = ipv6::ipv6_link_local();
+    let mut echo = vec![128u8, 0, 0, 0, 0x12, 0x34, 0, 1];
+    echo.resize(super::ethernet::ETH_FRAME_MAX - 14 - 40, 0xa5);
+    let out = inject(frame6(OUR_MAC, FE80_PEER, me, 58, 64, echo.clone(), 2));
+    assert_eq!(out.len(), 1, "a request that fills the MTU gets its reply");
+    assert_eq!(out[0].payload.len(), echo.len());
+    assert_eq!(out[0].payload[0], 129);
+}
+
+#[test]
 fn the_global_address_answers_ping_and_neighbour_solicitation_from_itself() {
     let _g = v4_begin();
     inbound::reset();

@@ -135,18 +135,18 @@ pub mod kcall;
 pub mod schedctl;
 /// Which ring-3 task commands each wheel; its exit stops them.
 pub use azos_devhost::motor_commander;
-#[cfg(any(feature = "lx-loader", feature = "az-modules"))]
+#[cfg(feature = "module-loader")]
 pub mod module_ops;
-/// The module window: exact placement for a Linux driver server's modules.
+/// The module window: exact placement for a module host's modules.
 pub mod module_window;
 /// The pure token table `module_ops` keeps (host-tested).
-#[cfg(any(feature = "lx-loader", feature = "az-modules"))]
+#[cfg(feature = "module-loader")]
 pub mod module_tokens;
 /// The build-time digest of a module's relocated text (host-tested).
-#[cfg(any(feature = "lx-loader", feature = "az-modules"))]
+#[cfg(feature = "module-loader")]
 pub mod module_postreloc;
 /// Which modules an admitted device justifies (host-tested).
-#[cfg(any(feature = "lx-loader", feature = "az-modules"))]
+#[cfg(feature = "module-loader")]
 pub mod module_map;
 // Without the Robot domain: what the motor and robot-sensor syscalls see in
 // place of the robot crates (see the module doc).

@@ -369,6 +369,78 @@ entry 0.
 
 A core that this tree does not mitigate for a listed issue is reported `vulnerable` at boot, and `require` refuses it.
 
+## Cache partitions and time protection
+
+Source: `arch/api/src/qos.rs` (the contract), `arch/<isa>/src/ext/qos.rs`
+(each ISA's hardware path), `crates/core/sched/src/qos.rs` (the switch-time
+tag), `crates/core/sched/src/timeprot.rs` (time protection),
+`crates/core/topology/src/boot_admission.rs` (`partition_step`),
+`kernel/src/boot/qos.rs` (the device-tree controllers),
+`config/kernel/Kconfig.hardening`.
+
+A `security_boundary` row may declare `partition_id = N`: its Domain asks for
+a cache share no other Domain holds. Two facts decide whether it gets one,
+and the contract keeps them apart: the hart can tag its memory requests with
+the id (`Cpu::set_qos_tag`), and an allocation controller apportions cache by
+that tag (`Cpu::qos_controller`). A tag alone isolates nothing.
+
+- **A tag that does not fit is refused, never masked.** A masked id would
+  alias another partition. With no tag at all only partition 0 is legal; a
+  non-zero id runs in partition 0.
+- **The plan.** The boot admission takes the partition ids the topology's
+  rows declare (at most `QOS_PARTITIONS_MAX`), gives each an equal,
+  disjoint, contiguous slice of the controller's capacity bitmask and the
+  default partition 0 (every other Domain, the kernel) the first slice, and
+  programs the controllers. With `QOS_BW_MAX_PCT` each non-default
+  partition's memory bandwidth is capped where the controller caps it.
+- **Admission.** Each partitioned row gets a `partition` decision record:
+  Admit when isolated, Place when it runs in the default partition because
+  the machine cannot isolate it (why 1 no tag, 2 a tag with no controller,
+  3 an id above the hardware's, 4 no slice in the plan), Refuse under
+  `QOS_PARTITION_REFUSE`, which refuses the topology at boot and the spawn,
+  exec or autorun of such a row after it. `QOS_PARTITION_REFUSE` is on by
+  default in the Hardened, Separation and Confidential postures.
+
+| ISA | tag | controller | flush on a protected switch | Kconfig |
+|---|---|---|---|---|
+| riscv64 | Ssqosid `srmcfg` RCID | CBQRI capacity controllers (`riscv,cbqri-capacity`) | none: RISC-V architects no branch-predictor or L1 flush | `RV_SSQOSID`, `RV_CBQRI` |
+| aarch64 | MPAM `MPAM0_EL1`/`MPAM1_EL1` PARTID | MPAM MSC cache portions (`arm,mpam-msc`), `MBW_MAX` | FEAT_SPECRES `CFP`/`DVP`/`CPP` (and `COSP`) `RCTX`; no L1D flush is claimed (set/way maintenance is not one) | `A64_MPAM`, `A64_SPECRES` |
+| x86_64 | RDT `IA32_PQR_ASSOC` CLOS | RDT L3 CAT masks, Intel MBA | IBPB, `IA32_FLUSH_CMD` L1D flush | `X86_RDT`, `X86_IBPB`, `X86_L1D_FLUSH` |
+
+**Where it is absent.** No machine the gate has runs a controller: QEMU TCG
+models no MPAM, RDT or CBQRI (QEMU 11.0; no `MPAM*` registers, no `rdt`/`cqm`
+CPU flags, no CBQRI device), HVF exposes no MPAM, and neither Raspberry Pi
+board has MPAM. So on every QEMU row a partitioned row is not isolated and
+says so. `X86_RDT` needs an Intel Xeon or Atom with L3 CAT or an AMD Zen with
+L3 allocation; `A64_MPAM` an Armv8.4+ core with MPAM and firmware that leaves
+it to EL1; `RV_CBQRI` an SoC with Ssqosid and a CBQRI controller (none
+known). The controllers are found in the device tree only: an ACPI
+system's MPAM table and RQSC table are not read, so there MPAM and CBQRI
+read as "no controller". x86_64 partitions the L3 only: a part with L2 CAT
+alone reads as "no controller". QEMU TCG refuses `X86_IBPB` and `X86_L1D_FLUSH` (`-cpu max,+ibpb,+flush-l1d,enforce`:
+"TCG doesn't support requested feature"). QEMU `-cpu max` reports and
+executes `A64_SPECRES`'s instructions, so the aarch64 ktest row runs the
+branch flush (`a64_specres_branch_flush_runs`, `tp_switch_runs_cpu_flushes`:
+mechanism 2 recorded); the invalidation itself needs a real core. Every
+such path is a row of `tools/lint/hw_rows_pending.tsv`, which
+`tools/lint/hw_rows_pending.py` checks, with its host-model tests.
+
+**Time protection (`TIME_PROTECTION`, off by default).** A
+`security_boundary` row may set `time_protection = true`; its Domain and
+each Domain created beneath it (a fork, a spawn; threads share their
+Domain's) are time-protected from every other time-protected Domain. Each
+hart remembers the last protected Domain whose state it still holds, so an
+unprotected Domain or the idle task in between does not reset it. A switch
+into another protected Domain runs the flushes the CPU has, counts the cache partition when
+both Domains hold distinct isolated ones, and, with `TIME_PROTECTION_PAD_NS`,
+spins to a fixed switch time (an overrun is counted and the record leaves the
+pad bit out). The `time-protection` record is written once per Domain and
+mechanism set: Admit with the bits (1 L1D, 2 branch, 4 partition, 8 pad), or
+Deny with 0 when nothing could run, as on riscv64 without a controller. Both
+Domains of a pair opt in: a Domain that does not is not protected from. Until a row opts in the switch path costs one constant
+and one load; a protected switch's cost is vsbench `tp_switch`. The residual
+timing channel is not measured here: that needs the hardware above.
+
 ## Kernel image randomization (KASLR)
 
 Source: `arch/api/src/kaslr.rs`,
@@ -436,7 +508,7 @@ Source: `crates/core/mm/src/wx.rs`, `crates/core/mm/src/vmm.rs`,
   Kconfig `ELF_REFUSE_EXEC_HEADERS` (default `y`) it refuses an executable
   segment that maps the ELF headers. The map calls refuse `PROT_EXEC`. The one
   path that makes anonymous memory executable is `DOMAIN_MODULE_MAP_X` (only
-  with the `lx-loader` feature, `crates/core/syscall/src/module_ops.rs`): it
+  with the `module-loader` feature, `crates/core/syscall/src/module_ops.rs`): it
   flips a Linux driver server's relocated module text from read-write to
   read-execute after `DOMAIN_MODULE_VERIFY` matched the module file's SHA-256
   against the table built into the kernel; the digest covers the file, not the

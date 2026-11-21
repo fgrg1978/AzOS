@@ -653,6 +653,10 @@ mod svadu {
     }
 }
 
+// The per-ISA partition and time-protection paths (`arch/*/src/ext/qos.rs`).
+#[cfg(test)]
+mod qos_tests;
+
 // Ssqosid (Kconfig `RV_SSQOSID`): the real `srmcfg` module, pulled in by path
 // (its asm is riscv64-only and compiles out here).
 #[allow(dead_code)]

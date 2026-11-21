@@ -487,10 +487,17 @@ pub fn irq_move_cpu<C: IrqChip>(chip: &C, from: u32, to: u32, back: bool) -> Mov
             continue;
         };
         let mut bindings = IRQ_BINDINGS.lock_irqsave();
-        let b = &mut bindings[i];
-        if !(b.active && b.irq == irq) {
+        if !(bindings[i].active && bindings[i].irq == irq) {
+            // Unbound meanwhile: routing re-owned the line; hand it back unless rebound.
+            if !msi
+                && !cfg!(feature = "irq-move-leaves-line-canary")
+                && !bindings.iter().any(|b| b.active && !b.msi && b.irq == irq)
+            {
+                line_released(chip, irq);
+            }
             continue;
         }
+        let b = &mut bindings[i];
         b.cpu = if cfg!(feature = "irq-move-records-asked-canary") { dest } else { cpu };
         if msi {
             b.moved = true;

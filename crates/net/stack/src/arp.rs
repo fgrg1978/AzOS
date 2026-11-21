@@ -394,11 +394,20 @@ pub fn lookup_solicited_verified(
     our_mac: &[u8; 6], our_ip: &[u8; 4], ip: &[u8; 4],
 ) -> Option<[u8; 6]> {
     let (ifindex, our_mac, our_ip) = question_link(our_mac, our_ip, ip)?;
+    lookup_solicited_verified_on(ifindex, &our_mac, &our_ip, ip)
+}
+
+/// [`lookup_solicited_verified`] in the cache of link `ifindex`: what
+/// `ip::send` asks, so a datagram never leaves for a MAC nobody was asked
+/// about.
+pub fn lookup_solicited_verified_on(
+    ifindex: IfIndex, our_mac: &[u8; 6], our_ip: &[u8; 4], ip: &[u8; 4],
+) -> Option<[u8; 6]> {
     let now = azos_time::now();
     let found = table(ifindex)?.lock().get_solicited_with_age(ip, now);
     if let Some((mac, stale)) = found {
         if stale && !pending_is_fresh(ifindex, ip, now) {
-            send_request_unicast(ifindex, &our_mac, &our_ip, ip, &mac);
+            send_request_unicast(ifindex, our_mac, our_ip, ip, &mac);
         }
         return Some(mac);
     }
@@ -638,25 +647,4 @@ fn send_reply(our_mac: &[u8; 6], our_ip: &[u8; 4], dst_mac: &[u8; 6], dst_ip: &[
     let mut frame = [0u8; ethernet::EthHdr::SIZE + ARP_PKT_SIZE];
     ethernet::build(&mut frame, dst_mac, our_mac, ETH_TYPE_ARP, &arp_buf);
     let _ = super::net_raw_send(&frame);
-}
-
-/// Print the ARP caches, one block per interface that has entries.
-pub fn dump() {
-    azos_records::kconsoleln!("[ARP] Cache:");
-    for (n, t) in ARP_TABLES.iter().enumerate() {
-        let t = t.lock();
-        for i in 0..ARP_CACHE_SIZE {
-            if t.entries[i].valid {
-                let ip  = &t.entries[i].ip;
-                let mac = &t.entries[i].mac;
-                let name = ip::iface_name(n as IfIndex + 1);
-                azos_records::kconsoleln!(
-                    "[ARP]   {}{}  {}.{}.{}.{} -> {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                    core::str::from_utf8(&name[..3]).unwrap_or("?"), name[3] as char,
-                    ip[0], ip[1], ip[2], ip[3],
-                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-                );
-            }
-        }
-    }
 }

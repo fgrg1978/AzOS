@@ -17,6 +17,8 @@ azos_irq = { path = "shims/irq", package = "irq_test_irq" }
 azos_decision = { path = "../../../crates/core/decision", features = ["on"] }
 
 [features]
+# Gate canary (crates): a hotplug move overtaken by an unbind leaves the line owned.
+irq-move-leaves-line-canary = ["azos_irq/irq-move-leaves-line-canary"]
 # Canary (`a_throttle_masks_an_idle_line_on_the_chip`): the throttle holds an idle line without masking it.
 irq-throttle-no-mask-canary = ["azos_irq/irq-throttle-no-mask-canary"]
 # Canary (`a_held_line_stays_masked_at_its_ack`): an ACK unmasks a line whose owner's budget is spent.
