@@ -21665,6 +21665,24 @@ CPU 5 lacks hwcap bits"
         par "ktest cross-hart wake, -icount ($isa)" ktest_wake_ipi_row "ktest cross-hart wake, -icount ($isa)" "$isa" "" "" "canary=wake-ipi-virtual-time"
         par "ktest cross-hart wake canary, -icount ($isa)" ktest_wake_ipi_row "ktest cross-hart wake canary, -icount ($isa)" "$isa" "" "a_cross_hart_wake_reaches_an_idle_hart_at_once" "canary=wake-ipi-virtual-time,wake-no-ipi"
     done
+    # Kconfig KTEST_BENCH: the in-kernel microbenchmarks (kernel/src/smokes/kbench.rs)
+    # run and print one `# kbench` line per scenario, in virtual time. The row asserts
+    # that the lines exist and that every task ran on its CPU, not a time.
+    # kbench-same-cpu: the second task of a cross-CPU scenario shares the first one's CPU.
+    ktest_bench_row() {
+        local KTEST_FEATS="qemu,use-robot,ktest,ktest-bench,chaos,decisions,decisions-durable"
+        KTEST_QEMU_EXTRA="-icount shift=0,sleep=off" ktest_row "$1" "$2" "" "$3" "$4" "$5"
+    }
+    kbench_lines='^# kbench spin lock\+unlock, N CPUs on one lock: min [0-9]
+^# kbench decision record, N CPUs on one ring: min [0-9]
+^# kbench ipc call\+reply, client and server on two CPUs: min [0-9]
+^# kbench ipc call\+reply, N clients on N CPUs, 1 endpoint: min [0-9]
+^# kbench port, N producers on one port queue_event: min [0-9]
+^# kbench wake to run, waiter on an idle CPU: min [0-9]'
+    for isa in rv arm; do
+        par "ktest bench, -icount ($isa)" ktest_bench_row "ktest bench, -icount ($isa)" "$isa" "" "" "$kbench_lines"
+        par "ktest bench canary, -icount ($isa)" ktest_bench_row "ktest bench canary, -icount ($isa)" "$isa" "kbench_ipc_cross_core kbench_ipc_n_endpoints kbench_wake_local_remote" "canary=kbench-same-cpu" ""
+    done
     # arm-tpidr-all-tasks: only a Linux task's TPIDR_EL0 is kept, not a
     # native task's, the old rule (aarch64 only; riscv64's `tp` is in the trap
     # frame, x86_64's FS base is not EL0-writable).
