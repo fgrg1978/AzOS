@@ -16529,6 +16529,18 @@ host_job host_canary_row "mm: receipt page owner canary" syscall-tests vdso-rece
 # (decision-metrics-public-canary: the public tree carries them).
 host_job host_canary_row "inspect: decision counts admin-only canary" inspect-tests decision-metrics-public-canary \
     public_tree_has_no_decisions
+# A gateway's export-only call is answered from the exporting Domains' records
+# alone, so a non-exporting Domain's record never reaches a remote peer
+# (canary-export-unfiltered: every record is), and a record of no Domain is never
+# an export (canary-export-any-subject).
+host_job host_canary_row "decisions: export-only gateway canary" decisions-tests canary-export-unfiltered \
+    export_call_sees_exported_only
+host_job host_canary_row "decisions: export subject canary" decisions-tests canary-export-any-subject \
+    export_subject_is_a_domain
+# Every copy of a sticky-badged right keeps the kernel's badge
+# (sticky-badge-dropped-canary: a gateway's copy sheds the export bit).
+host_job host_canary_row "caps: sticky badge canary" cap-tests sticky-badge-dropped-canary \
+    a_sticky_badge_survives_every_copy
 # The universal receipt's full form is version 2: a decoder that accepts any
 # version byte takes a layout it cannot read (provenance-version-skip-canary).
 host_job host_canary_row "decisions: provenance version canary" decisions-tests provenance-version-skip-canary \
