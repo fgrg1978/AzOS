@@ -1,17 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Companion Protocol — binary wire format for Robot ↔ companion server communication.
+//! Binary frames between the robot and the companion server.
 //!
-//! Packet frame:
-//!   MAGIC[2] | TYPE[1] | LEN[2 LE] | PAYLOAD[0..65535] | CRC8[1]
-//!
-//! `PAYLOAD` is not bounded to `[0..1400]`: `parse_packet`
-//! bounds nothing below the full range of its 2-byte LE length field, and
-//! CAMERA_FRAME payloads (a JPEG) routinely exceed 1400 bytes — so 1400 was
-//! never the wire limit, only a rough MTU-sized figure for the SENSOR/STATUS
-//! packets below. The receive buffer the caller reads into is the real
-//! bound; `parse_packet` itself refuses anything `buf` does not actually hold
-//! (`buf.len() < total`).
+//! Frame: `MAGIC[2] | TYPE[1] | LEN[2 LE] | PAYLOAD | CRC8[1]`.
+//! `LEN` is a full `u16`. A camera JPEG is larger than a typical MTU.
+//! `parse_packet` only refuses a frame `buf` does not hold
+//! (`buf.len() < total`). The caller's receive buffer is the cap.
 //!
 //! Robot → Server (0x01-0x7F):
 //!   0x01  SENSOR_PACKET   64 bytes (wheeled: 34B header + 28B payload + 2B flags)
@@ -37,7 +31,7 @@
 //!   encoder_r:     i64  (8B)
 //!   range_front:   u16  (2B)
 //!   range_right:   u16  (2B)
-//!   sensor_flags:  u16  (2B)  — PIR/sound/IR digital trigger flags
+//!   sensor_flags:  u16  (2B)  PIR, sound and IR trigger bits
 //!
 //! StatusPacket (8 bytes):
 //!   mode:       u8
@@ -53,60 +47,47 @@
 //!   channels:      [i16; N] LE
 //!
 //! ConfigCmd payload (4 bytes):
-//!   config_key: u8   — subsystem selector (LED, buzzer, power, etc.)
-//!   value:      u8   — command value
-//!   reserved:   u16  — reserved for future use
+//!   config_key: u8   subsystem (LED, buzzer, power, ...)
+//!   value:      u8   command
+//!   reserved:   u16  unused
 
-// `#[wcet(...)]` instrumentation.  The macro emits calls gated
-// `cfg(target_os = "none")`; under host-test builds (regression-tests pulls
-// this file via `#[path]`) those calls disappear, so the macro is safe to
-// apply here.
+// `#[wcet]` expands to calls under `cfg(target_os = "none")` only. Host
+// tests pull this file in with `#[path]`, and those calls are gone there.
 use wcet_macro::wcet;
 
 
 pub const MAGIC: [u8; 2]       = *b"CL";
 
-// Packet types — Robot → Server
+// Robot to server.
 pub const PKT_SENSOR:  u8 = 0x01;
 pub const PKT_CAMERA:  u8 = 0x02;
 pub const PKT_STATUS:  u8 = 0x03;
 
-// Packet types — Robot → Server (OTA)
 pub const PKT_OTA_ACK:  u8 = 0x04;
 
-/// Compact 20-byte sensor frame for E02 LoRa / low-bandwidth links.
-/// Must stay in lockstep with `protocol.SensorCompact` in AzOSRobotBrain.
-/// Wire layout (`<iiHHBBHH>` = 20 bytes, little-endian):
-///   - `lat_deg7`:     i32  — latitude × 1e7
-///   - `lon_deg7`:     i32  — longitude × 1e7
-///   - `alt_cm`:       u16  — altitude in cm
-///   - `battery_mv`:   u16  — battery voltage in mV
-///   - `mode`:         u8   — robot mode byte
-///   - `gps_fix`:      u8   — GPS fix quality
-///   - `speed_cms`:    u16  — ground speed in cm/s
-///   - `heading_cdeg`: u16  — heading in centi-degrees
-/// (A previous comment here mis-documented the layout as
-/// pos_x_mm/pos_y_mm/dist_front/batt_pct/flags/ts_ms — that was wrong and
-/// would mislead any future LoRa encoder; this is the authoritative layout
-/// matching `AzOSRobotBrain/protocol.py:361`.)
+/// Compact 20-byte sensor frame for a LoRa or other low-bandwidth link.
+/// Keep it in lockstep with `protocol.SensorCompact` in AzOSRobotBrain.
+///
+/// Little-endian, struct format `<iiHHBBHH>`: `lat_deg7` i32 (degrees × 1e7),
+/// `lon_deg7` i32, `alt_cm` u16, `battery_mv` u16, `mode` u8, `gps_fix` u8,
+/// `speed_cms` u16, `heading_cdeg` u16.
 pub const PKT_SENSOR_COMPACT: u8 = 0x05;
 
-/// Capability declaration, both directions. **Reserved, not yet
-/// sent or handled** — the number is claimed so a future implementation and a
-/// current build cannot disagree about what 0x06 means.
+/// Capability declaration, both directions. The number is reserved so a
+/// later implementation and a current build agree on what 0x06 means.
+/// Nothing sends or handles it yet.
 ///
-/// Payload will be `epoch u8 | n u8 | types [u8; n]`: the packet types this
-/// side both parses and ACTS ON. That distinction is the point — this tree
-/// decodes `PKT_WAYPOINT` and the three OTA types and dispatches none of them,
-/// so from a sender's side they are as ineffective as a type that does not
-/// exist, and must not be declared.
+/// The payload will be `epoch u8 | n u8 | types [u8; n]`: the types this
+/// side both parses and acts on. This tree decodes `PKT_WAYPOINT` and the
+/// three OTA types and dispatches none of them, so a sender should treat
+/// them as absent and must not declare them.
 ///
-/// Until it is implemented, an arriving 0x06 is recorded by the same
-/// `SAFETY_UNKNOWN_PKT` path as any other type this build does not act on,
-/// which is exactly the visibility that record exists to give.
+/// An arriving 0x06 is recorded on the same
+/// `SAFETY_UNKNOWN_PKT` path as any other type this build does not act on.
+/// That record is how an unknown type stays visible.
 pub const PKT_CAPS: u8 = 0x06;
 
-// Packet types — Server → Robot
+// Server to robot.
 pub const PKT_ACTUATOR:  u8 = 0x80;
 pub const PKT_MODE:      u8 = 0x81;
 pub const PKT_WAYPOINT:  u8 = 0x82;
@@ -114,28 +95,25 @@ pub const PKT_CONFIG:    u8 = 0x83;
 pub const PKT_OTA_BEGIN: u8 = 0x84;
 pub const PKT_OTA_CHUNK: u8 = 0x85;
 pub const PKT_OTA_END:   u8 = 0x86;
-/// E04: Companion → Robot: control an attached payload (spray, gripper, cam trigger).
+/// Companion to robot: drive an attached payload (spray, gripper, shutter).
 pub const PKT_PAYLOAD:   u8 = 0x87;
 pub const PKT_ESTOP:     u8 = 0x88;
-/// Companion → Robot speculative-actuation prediction. Carries the companion's
-/// predicted NEXT actuator command + a confidence byte, so the kernel can act on
-/// it ahead of the confirmed command (gated by the Fase-1 safety envelope and the
-/// `SPECULATIVE_ACTUATION` config, default off). Payload = ActuatorCmd bytes
-/// followed by one confidence byte (0..=255; 255 = certain).
+/// Companion to robot: a predicted next actuator command plus a confidence
+/// byte, so the kernel can move before the confirmed command arrives.
+/// Gated by the safety envelope and `SPECULATIVE_ACTUATION`, default off.
+/// Payload is `ActuatorCmd` bytes followed by one confidence byte, 0 to 255,
+/// 255 meaning certain.
 pub const PKT_PREDICT:   u8 = 0x89;
-/// Companion → Robot degraded-mode trigger. The companion arms degraded mode
-/// when it detects a situational hazard only it can perceive (most concretely:
-/// perception has failed for several cycles — it has gone blind). In degraded
-/// mode the kernel contains the userspace blast radius (every write/actuation
-/// through a user-task capability is denied at the `CapTable::get` chokepoint),
-/// while the in-kernel control loop keeps running and safe-stops as normal.
-/// Payload = 1 reason byte (`DEGRADE_*`); reason 0 = clear.
+/// Companion to robot: arm degraded mode for a hazard only the companion
+/// can see. Perception failing for several cycles is the usual one. In
+/// degraded mode `CapTable::get` denies every user-task write and actuation.
+/// The in-kernel loop keeps running and safe-stops as usual. Payload is one
+/// `DEGRADE_*` reason byte. Reason 0 clears.
 pub const PKT_DEGRADE:         u8 = 0x8A;
-/// Companion → Robot graded semantic-level command. Selects an ordered
-/// restriction level (0 = FULL / normal … 3 = CONTAINED / stop + cap-denial).
-/// Payload = 1 byte: the level index. Out-of-range index → kernel clamps to
-/// CONTAINED (fail-closed). The level is sticky until changed; comms-loss
-/// safe-stop is provided by the existing motor watchdog (500 ms).
+/// Companion to robot: pick a restriction level, 0 full through 3 contained
+/// (stop, and deny caps). Payload is one level byte. An out-of-range index
+/// clamps to contained. The level sticks until a later command. Comms loss
+/// is the motor watchdog's 500 ms safe-stop, not this packet's.
 pub const PKT_SEMANTIC_LEVEL: u8 = 0x8B;
 /// The ring-3 behaviour engine's report of the companion link to the kernel
 /// (engine to kernel only, never on the wire). Payload = 1 byte, one of
@@ -143,51 +121,45 @@ pub const PKT_SEMANTIC_LEVEL: u8 = 0x8B;
 /// being reported, arms the profile's containment (`containment.rs`).
 pub const PKT_LINK_STATE: u8 = 0x8C;
 
-// Robot types
 pub const ROBOT_WHEELED:   u8 = 0;
 pub const ROBOT_DRONE:     u8 = 1;
 pub const ROBOT_HUMANOID:  u8 = 2;
 pub const ROBOT_ACKERMANN: u8 = 3;
 
-// ActuatorCmd flags
 pub const FLAG_EMERGENCY: u8 = 0x01;
 pub const FLAG_ALERT:     u8 = 0x02;
-/// The companion marks a command as low-confidence (e.g. a reactive-LLM
-/// action vs a deterministic scripted/plan step). The kernel tightens the motor
-/// envelope for low-confidence commands (confidence-aware real-time).
+/// The companion marked this command low-confidence, a reactive step rather
+/// than a scripted one. The kernel tightens the motor envelope.
 pub const FLAG_LOW_CONFIDENCE: u8 = 0x04;
 
-// ESTOP reason codes (PKT_ESTOP payload byte 0)
+// `PKT_ESTOP` payload byte 0.
 pub const ESTOP_REASON_OPERATOR:  u8 = 0;
 pub const ESTOP_REASON_SAFETY:    u8 = 1;
 pub const ESTOP_REASON_GEOFENCE:  u8 = 2;
 
-// DEGRADE reason codes (PKT_DEGRADE payload byte 0). Reason 0 clears degraded
-// mode (companion recovered); any non-zero reason arms it.
+// `PKT_DEGRADE` payload byte 0. Zero clears degraded mode. Any other value arms it.
 pub const DEGRADE_CLEAR:                  u8 = 0;
 pub const DEGRADE_REASON_PERCEPTION_BLIND: u8 = 1;
 pub const DEGRADE_REASON_SENSOR_INCOHERENT: u8 = 2;
 pub const DEGRADE_REASON_UNMODELLED_HAZARD: u8 = 3;
 /// Recorded when the companion session or verdict was lost (`PKT_LINK_STATE`).
 pub const DEGRADE_REASON_COMPANION_LOST: u8 = 4;
-/// A `PKT_DEGRADE` arrived with no reason byte at all (fail-closed).
+/// A `PKT_DEGRADE` arrived with no reason byte. Fail closed.
 ///
-/// The handler used to read `unwrap_or(DEGRADE_CLEAR)`, so a truncated frame
-/// DISARMED containment — and because `degraded_set` writes the same atomic as
-/// the graded degrade level, it also reset a `CONTAINED` level to `FULL`. The
-/// sibling `PKT_SEMANTIC_LEVEL`, given the same malformed input on the same
-/// atomic, fails closed. Two handlers, one piece of state, opposite answers.
+/// Reading the missing byte as [`DEGRADE_CLEAR`] would disarm containment.
+/// `degraded_set` writes the same atomic as the graded level, so it would
+/// also reset `CONTAINED` to `FULL`. `PKT_SEMANTIC_LEVEL` on that same
+/// atomic, given the same short input, fails closed.
 ///
-/// A distinct value rather than reusing an existing reason, so the flight
-/// recorder can tell "the companion said the sensors are incoherent" from "we
-/// could not read what the companion said".
+/// Its own value, not a reused reason, so the flight recorder can tell
+/// "the companion said the sensors are incoherent" from "the reason byte
+/// was not there".
 pub const DEGRADE_REASON_MALFORMED: u8 = 0xFF;
 
-// OTA ACK status codes (PKT_OTA_ACK payload byte 0)
+// `PKT_OTA_ACK` payload byte 0.
 pub const OTA_ACK_OK:    u8 = 0;
 pub const OTA_ACK_ERROR: u8 = 1;
 
-// Actuator types
 pub const ACT_DIFF_DRIVE: u8 = 0;
 
 // Camera header: width(u16 LE) + height(u16 LE) + format(u8) = 5 bytes
@@ -195,19 +167,17 @@ pub const CAMERA_HDR_SIZE: usize = 5;
 pub const CAMERA_FMT_GRAY8: u8 = 0;
 pub const CAMERA_FMT_JPEG:  u8 = 1;
 
-// ── Config keys (CONFIG_CMD config_key field) ───────────────────────────────
-
-/// LED state control.
+/// LED pattern.
 pub const CFG_KEY_LED:       u8 = 0x10;
-/// Power mode (ECO / ALERT).
+/// Power mode, ECO or ALERT.
 pub const CFG_KEY_POWER:     u8 = 0x11;
-/// Camera power GPIO (on / off).
+/// Camera power GPIO.
 pub const CFG_KEY_CAMERA:    u8 = 0x12;
-/// ESP32 WiFi sleep mode (batch / continuous).
+/// ESP32 Wi-Fi sleep, batch or continuous.
 pub const CFG_KEY_WIFI:      u8 = 0x13;
 /// LiDAR scan rate in Hz.
 pub const CFG_KEY_LIDAR_HZ:  u8 = 0x14;
-/// Buzzer pattern.
+/// Buzzer pattern id.
 pub const CFG_KEY_BUZZER:    u8 = 0x15;
 /// Siren module (12V MOSFET).
 pub const CFG_KEY_SIREN:     u8 = 0x16;
@@ -219,10 +189,8 @@ pub const CFG_KEY_LASER:     u8 = 0x18;
 pub const CFG_KEY_SERVO_PAN: u8 = 0x19;
 /// Tilt servo angle (0-180 degrees).
 pub const CFG_KEY_SERVO_TILT: u8 = 0x1A;
-/// Speaker / amplifier audio file ID.
+/// Speaker clip id.
 pub const CFG_KEY_SPEAKER:   u8 = 0x1B;
-
-// ── LED state codes ─────────────────────────────────────────────────────────
 
 #[allow(dead_code)] pub const LED_OFF:          u8 = 0x00;
 #[allow(dead_code)] pub const LED_GREEN:        u8 = 0x01;
@@ -236,48 +204,33 @@ pub const CFG_KEY_SPEAKER:   u8 = 0x1B;
 #[allow(dead_code)] pub const LED_BLUE_BLINK:   u8 = 0x09;
 #[allow(dead_code)] pub const LED_WHITE_FLASH:  u8 = 0x0A;
 
-// ── Buzzer patterns ─────────────────────────────────────────────────────────
-
 pub const BUZZER_OFF:   u8 = 0x00;
 pub const BUZZER_BEEP:  u8 = 0x01;
 pub const BUZZER_SIREN: u8 = 0x02;
 #[allow(dead_code)] pub const BUZZER_CHIRP: u8 = 0x03;
 
-// ── Power modes ─────────────────────────────────────────────────────────────
-
 #[allow(dead_code)] pub const POWER_ECO:   u8 = 0x00;
 #[allow(dead_code)] pub const POWER_ALERT: u8 = 0x01;
-
-// ── Camera power ────────────────────────────────────────────────────────────
 
 pub const CAMERA_PWR_OFF: u8 = 0x00;
 pub const CAMERA_PWR_ON:  u8 = 0x01;
 
-// ── WiFi modes ──────────────────────────────────────────────────────────────
-
 #[allow(dead_code)] pub const WIFI_BATCH:      u8 = 0x00;
 #[allow(dead_code)] pub const WIFI_CONTINUOUS: u8 = 0x01;
-
-// ── Device on/off (siren, spotlight, laser) ─────────────────────────────────
 
 #[allow(dead_code)] pub const DEVICE_OFF:       u8 = 0x00;
 #[allow(dead_code)] pub const DEVICE_ON:        u8 = 0x01;
 #[allow(dead_code)] pub const SPOTLIGHT_STROBE: u8 = 0x02;
-
-// ── Speaker audio IDs ───────────────────────────────────────────────────────
 
 #[allow(dead_code)] pub const SPEAKER_STOP:     u8 = 0x00;
 #[allow(dead_code)] pub const SPEAKER_WARNING:  u8 = 0x01;
 #[allow(dead_code)] pub const SPEAKER_DOG_BARK: u8 = 0x02;
 #[allow(dead_code)] pub const SPEAKER_SIREN_FX: u8 = 0x03;
 
-// ── Digital sensor flags (u16 bit flags in sensor_flags field) ──────────────
-
 #[allow(dead_code)] pub const SENSOR_FLAG_PIR:   u16 = 0x0001;
 #[allow(dead_code)] pub const SENSOR_FLAG_SOUND: u16 = 0x0002;
 #[allow(dead_code)] pub const SENSOR_FLAG_IR:    u16 = 0x0004;
 
-// Payload sizes
 pub const SENSOR_PAYLOAD_SIZE: usize = 64;   // 34 header + 28 wheeled + 2 flags
 pub const STATUS_PAYLOAD_SIZE: usize = 8;
 // Frame overhead: MAGIC(2) + TYPE(1) + LEN(2) + CRC(1) = 6
@@ -289,9 +242,7 @@ pub const STATUS_FRAME_SIZE: usize = STATUS_PAYLOAD_SIZE + FRAME_OVERHEAD;  // 1
 /// Maximum channels in an ActuatorCmd.
 pub const MAX_CHANNELS: usize = 8;
 
-// ── ActuatorCmd ───────────────────────────────────────────────────────────────
-
-/// Decoded actuator command from the companion server.
+/// Actuator command from a `PKT_ACTUATOR` payload.
 #[derive(Clone, Copy)]
 pub struct ActuatorCmd {
     pub actuator_type: u8,
@@ -314,8 +265,8 @@ impl ActuatorCmd {
         self.flags & FLAG_EMERGENCY != 0
     }
 
-    /// Whether the companion marked this command low-confidence (the kernel
-    /// tightens the motor envelope when set).
+    /// Companion marked this command low-confidence. The motor envelope
+    /// tightens while this is set.
     pub fn is_low_confidence(&self) -> bool {
         self.flags & FLAG_LOW_CONFIDENCE != 0
     }
@@ -332,8 +283,7 @@ impl ActuatorCmd {
     }
 }
 
-// ── CRC-8/MAXIM (polynomial 0x31) ────────────────────────────────────────────
-
+/// CRC-8/MAXIM. Polynomial 0x31, init 0x00.
 pub fn crc8(data: &[u8]) -> u8 {
     let mut crc: u8 = 0x00;
     for &b in data {
@@ -349,34 +299,26 @@ pub fn crc8(data: &[u8]) -> u8 {
     crc
 }
 
-// ── Frame builder ─────────────────────────────────────────────────────────────
-
-/// Build a framed packet into `out`.
+/// Write one framed packet into `out`.
 ///
-/// `out` must be at least `payload.len() + 6` bytes.
-/// Returns the total bytes written.
+/// `out` needs at least `payload.len() + 6` bytes. Returns the bytes written.
 pub fn build_packet(pkt_type: u8, payload: &[u8], out: &mut [u8]) -> usize {
     let len = payload.len();
-    // Header: MAGIC + TYPE + LEN(LE)
     out[0] = MAGIC[0];
     out[1] = MAGIC[1];
     out[2] = pkt_type;
     out[3] = (len & 0xFF) as u8;
     out[4] = (len >> 8) as u8;
-    // Payload
     out[5..5 + len].copy_from_slice(payload);
-    // CRC over header + payload
     let crc = crc8(&out[..5 + len]);
     out[5 + len] = crc;
     6 + len
 }
 
-// ── Frame parser ──────────────────────────────────────────────────────────────
-
-/// Parse one packet from `buf`.
+/// One frame from `buf`.
 ///
-/// Returns `Some((pkt_type, payload_start, payload_len, total_consumed))`
-/// or `None` if the buffer is incomplete or corrupt.
+/// `Some((pkt_type, payload_start, payload_len, total_consumed))`, or `None`
+/// when the buffer is short, the magic is wrong, or the CRC fails.
 #[wcet(50_us)]
 pub fn parse_packet(buf: &[u8]) -> Option<(u8, usize, usize, usize)> {
     if buf.len() < 6 { return None; }
@@ -385,16 +327,12 @@ pub fn parse_packet(buf: &[u8]) -> Option<(u8, usize, usize, usize)> {
     let length   = (buf[3] as usize) | ((buf[4] as usize) << 8);
     let total    = 5 + length + 1;
     if buf.len() < total { return None; }
-    // CRC check: header (5B) + payload (lengthB)
     let expected = crc8(&buf[..5 + length]);
     if buf[5 + length] != expected { return None; }
-    // Payload starts at offset 5
     Some((pkt_type, 5, length, total))
 }
 
-// ── SensorPacket encoder ──────────────────────────────────────────────────────
-
-/// Encode a wheeled SensorPacket payload (64 bytes) into `buf`.
+/// Wheeled sensor payload, 64 bytes, into `buf`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_sensor_packet(
     buf:            &mut [u8; SENSOR_PAYLOAD_SIZE],
@@ -410,7 +348,7 @@ pub fn encode_sensor_packet(
     range_right_mm: u16,
     sensor_flags:   u16,
 ) {
-    // ── Common header (34 bytes) ──────────────────────────────────────────────
+    // Common header, 34 bytes.
     put_u64(buf, 0,  timestamp_ms);
     put_i32(buf, 8,  accel_mg[0]);
     put_i32(buf, 12, accel_mg[1]);
@@ -419,20 +357,18 @@ pub fn encode_sensor_packet(
     put_i32(buf, 24, gyro_mdps[1]);
     put_i32(buf, 28, gyro_mdps[2]);
     put_u16(buf, 32, battery_mv);
-    // ── Wheeled payload (28 bytes at offset 34) ───────────────────────────────
+    // Wheeled fields, 28 bytes at offset 34.
     put_i32(buf, 34, odom_dist_mm);
     put_i32(buf, 38, odom_hdg_cdeg);
     put_i64(buf, 42, encoder_l);
     put_i64(buf, 50, encoder_r);
     put_u16(buf, 58, range_front_mm);
     put_u16(buf, 60, range_right_mm);
-    // ── Digital sensor flags (2 bytes at offset 62) ───────────────────────────
+    // sensor_flags, 2 bytes at offset 62.
     put_u16(buf, 62, sensor_flags);
 }
 
-// ── StatusPacket encoder ──────────────────────────────────────────────────────
-
-/// Encode a StatusPacket payload (8 bytes) into `buf`.
+/// Status payload, 8 bytes, into `buf`. `canary_ok` is byte 2.
 pub fn encode_status_packet(
     buf:        &mut [u8; STATUS_PAYLOAD_SIZE],
     mode:       u8,
@@ -448,11 +384,7 @@ pub fn encode_status_packet(
     buf[7] = robot_type;
 }
 
-// ── ActuatorCmd decoder ───────────────────────────────────────────────────────
-
-/// Decode an ActuatorCmd from the payload bytes of a `PKT_ACTUATOR` packet.
-///
-/// Returns `None` if payload is too short.
+/// `None` when `payload` is shorter than the 3-byte header plus `n` samples.
 pub fn decode_actuator_cmd(payload: &[u8]) -> Option<ActuatorCmd> {
     if payload.len() < 3 { return None; }
     let actuator_type = payload[0];
@@ -474,120 +406,97 @@ pub fn decode_actuator_cmd(payload: &[u8]) -> Option<ActuatorCmd> {
     })
 }
 
-// ── PredictCmd decoder (speculative actuation) ───────────────────────
-
-/// A predicted next actuator command plus the companion's confidence in it.
+/// A predicted next actuator command, and how sure the companion is.
 #[derive(Clone, Copy)]
 pub struct PredictCmd {
-    /// The predicted next command.
+    /// The predicted command.
     pub cmd: ActuatorCmd,
-    /// Confidence 0..=255 (255 = certain; e.g. a deterministic scripted step).
+    /// 0 to 255. 255 is certain, as with a scripted step.
     pub confidence: u8,
 }
 
-/// Decode a `PKT_PREDICT` payload = `ActuatorCmd` bytes followed by one
-/// confidence byte. Returns `None` if malformed. The kernel uses this only as a
-/// hint, gated by the safety envelope and `SPECULATIVE_ACTUATION` (default off);
-/// a malformed or absent prediction simply means no speculation.
+/// `PKT_PREDICT`: `ActuatorCmd` bytes, then one confidence byte.
+///
+/// `None` when the payload is empty or the command is short. The kernel
+/// treats this as a hint, gated by the safety envelope and
+/// `SPECULATIVE_ACTUATION` (default off). A bad or missing prediction means
+/// no speculation.
 pub fn decode_predict_cmd(payload: &[u8]) -> Option<PredictCmd> {
     if payload.is_empty() { return None; }
-    // The confidence byte is the last byte; the rest is the ActuatorCmd.
+    // Confidence is the last byte. Everything before it is the ActuatorCmd.
     let (cmd_bytes, conf) = payload.split_at(payload.len() - 1);
     let cmd = decode_actuator_cmd(cmd_bytes)?;
     Some(PredictCmd { cmd, confidence: conf[0] })
 }
 
-// ── Camera frame encoder ─────────────────────────────────────────────────
-
-/// Encode the 5-byte camera header into `hdr_buf`.
-///
-/// Format: width(u16 LE) + height(u16 LE) + pixel_format(u8)
+/// 5-byte camera header: width u16 LE, height u16 LE, pixel format.
 pub fn encode_camera_header(hdr_buf: &mut [u8; CAMERA_HDR_SIZE], width: u16, height: u16, fmt: u8) {
     put_u16(hdr_buf, 0, width);
     put_u16(hdr_buf, 2, height);
     hdr_buf[4] = fmt;
 }
 
-// ── ModeCmd ─────────────────────────────────────────────────────────────────
-
-/// Payload size for MODE_CMD: 1 byte (mode_id).
+/// `PKT_MODE` payload, one mode id.
 pub const MODE_PAYLOAD_SIZE: usize = 1;
 
-/// Reserved `mode_id`: the ONLY value that may clear an armed e-stop, or exit
-/// degraded mode, via `PKT_MODE`. Every other
-/// mode id changes mode and must leave both containment states exactly as
-/// they were.
+/// The only `mode_id` that may clear an armed e-stop or leave degraded mode
+/// through `PKT_MODE`. Every other id changes mode and leaves both
+/// containment states alone.
 ///
-/// `PKT_ESTOP` only ever ARMS — grep its handlers — so `PKT_MODE` is the only
-/// rearm path in this tree. Before this constant existed, `decode_mode_cmd`
-/// handed back an unchecked byte and the two `crates/domains/robot/safety-core/src/frames.rs` dispatch
-/// sites cleared on ANY value, with no `mode_id` defined anywhere to check
-/// against.
+/// `PKT_ESTOP` only arms, so `PKT_MODE` is the only rearm path. Both dispatch
+/// sites live in `crates/domains/robot/safety-core/src/frames.rs`.
 ///
-/// Not `0`: a truncated payload, or a buffer that was zeroed and never
-/// actually filled in, reads as `0` by default — `0` would let the single
-/// most common malformed-frame case rearm the robot. Not a small value like
-/// `1` or `2` either: those are the values most likely to be the first "real"
-/// mode ids a companion implementation assigns, so claiming one as the reset
-/// sentinel would collide with an actual operating mode the moment one is
-/// defined. `0xFF` sits at the far end of the byte range, away from where
-/// sequential mode ids will be allocated, cannot arise from a zeroed or
-/// short/truncated payload, and matches the convention this protocol already
-/// uses for a reserved/sentinel byte (see `DEGRADE_REASON_MALFORMED`, also
-/// `0xFF`, above).
+/// Not 0. A truncated payload, or a buffer that was zeroed and never filled,
+/// reads as 0, and that is the usual malformed frame. 1 and 2 are where a
+/// companion will put its first real mode ids, so a sentinel there collides
+/// with an operating mode as soon as one exists. `0xFF` sits at the far end
+/// of the byte, cannot come from a zeroed or short payload, and matches
+/// [`DEGRADE_REASON_MALFORMED`].
 ///
-/// Must stay in lockstep with `MODE_ID_ESTOP_RESET` in
+/// Keep this in lockstep with `MODE_ID_ESTOP_RESET` in
 /// `AzOSRobotBrain/protocol.py`.
 pub const MODE_ID_ESTOP_RESET: u8 = 0xFF;
 
-/// Decoded mode command from the companion server.
+/// Mode id from a `PKT_MODE` payload.
 #[derive(Clone, Copy, Debug)]
 pub struct ModeCmd {
     pub mode_id: u8,
 }
 
-/// Decode a ModeCmd from the payload bytes of a `PKT_MODE` packet.
-///
-/// Returns `None` if payload is too short.
+/// `None` when `payload` has no mode byte.
 pub fn decode_mode_cmd(payload: &[u8]) -> Option<ModeCmd> {
     if payload.len() < MODE_PAYLOAD_SIZE { return None; }
     Some(ModeCmd { mode_id: payload[0] })
 }
 
-/// Whether a `PKT_MODE` mode id is the reserved one that is allowed to clear
-/// e-stop / degraded-mode containment.
+/// Whether `mode_id` is the one `PKT_MODE` value that may clear an e-stop
+/// or degraded mode.
 ///
-/// A pure predicate so the two `crates/domains/robot/safety-core/src/frames.rs` dispatch sites — the TCP
-/// companion link and the `feature = "starfive"` UART bridge, which is compiled out of
-/// every QEMU build — and the host tests all share one answer, instead of two
-/// (or three) copies of the same comparison that can silently drift apart.
+/// The TCP link and the `feature = "starfive"` UART bridge (absent from
+/// every QEMU build) both dispatch in
+/// `crates/domains/robot/safety-core/src/frames.rs`. The host tests need the
+/// same answer, so the comparison lives here once.
 pub fn mode_clears_containment(mode_id: u8) -> bool {
     mode_id == MODE_ID_ESTOP_RESET
 }
 
-/// Decide what a `PKT_MODE` arrival should do to an armed e-stop, and what to
-/// tell the flight recorder.
+/// What a `PKT_MODE` should do to an armed e-stop, and what to record.
 ///
-/// Returns `None` when the e-stop is not currently armed — there is nothing
-/// to clear and nothing to refuse, so nothing is recorded either. Returns
-/// `Some((should_clear, action_code))` when it is: the caller MUST call
-/// `estop_deactivate()` iff `should_clear` is true, and MUST pass
+/// `None` when the e-stop is not armed: nothing to clear, refuse, or record.
+/// `Some((should_clear, action_code))` when it is. The caller calls
+/// `estop_deactivate()` only if `should_clear` is true, and passes
 /// `action_code` to [`crate::logger::log_safety_violation_durable`] with
 /// `SAFETY_ESTOP` either way.
 ///
-/// This exists, and is not left as an inline `if` at each call site, for the
-/// same reason [`crate::logger::semantic_level_record`] exists: the kernel
-/// takes `PKT_MODE` on two dispatch sites that both need the identical
-/// answer, and neither call site is itself reachable from a host test — both
-/// live inside `kernel`'s `no_std` binary. A test that calls this function is
-/// pinning the actual decision the dispatch sites make; a test that
-/// re-derives the same `if` locally would still pass if a future edit
-/// deleted the gate from `crates/domains/robot/safety-core/src/frames.rs` and left `mode_clears_containment`
-/// untouched.
+/// The kernel takes `PKT_MODE` at two sites, and neither is reachable from a
+/// host test. Both live in `kernel`'s `no_std` binary. A test of this
+/// function pins the decision those sites make. A test that repeats the
+/// `if` locally still passes if the gate disappears from
+/// `crates/domains/robot/safety-core/src/frames.rs`.
 ///
-/// `action_code` 3 = cleared, 4 = refused (distinct from the 0/1/2 that the
-/// three activation sources — TCP, UART, GPIO — already pass for this event
-/// code; see the doc comment on `SAFETY_ESTOP` in `logger.rs`).
+/// `action_code` 3 means cleared and 4 means refused, distinct from the
+/// 0, 1 and 2 that TCP, UART and GPIO already pass for this event.
+/// See `SAFETY_ESTOP` in `logger.rs`.
 pub fn mode_estop_record(mode_id: u8, estop_armed: bool) -> Option<(bool, u8)> {
     if !estop_armed {
         return None;
@@ -599,24 +508,23 @@ pub fn mode_estop_record(mode_id: u8, estop_armed: bool) -> Option<(bool, u8)> {
     }
 }
 
-// `refusal_is_worth_recording` and `relatched_within_window` moved with the
-// latch to `azos_actuation::estop`, their only caller.
+// `refusal_is_worth_recording` and `relatched_within_window` live in
+// `azos_actuation::estop`.
 
-/// Decide what a `PKT_MODE` arrival should do to degraded mode,
-/// and what to tell the flight recorder.
+/// What a `PKT_MODE` should do to degraded mode, and what to record.
 ///
-/// Same shape and same reasoning as [`mode_estop_record`], for the sibling
-/// piece of state this same handler touches — see the gate's doc comment in
-/// `crates/domains/robot/safety-core/src/frames.rs` for why degraded-mode clearing is gated on the SAME reserved id.
-/// Returns `None` when degraded mode is not currently active. Returns
-/// `Some((should_clear, action_code, detail))` when it is: the caller MUST
-/// call `degraded_set(false)` iff `should_clear` is true, and MUST pass
-/// `action_code`/`detail` to [`crate::logger::log_safety_violation`] with
+/// Same shape as [`mode_estop_record`], for the other flag this handler
+/// touches. Clearing degraded mode uses the same reserved id. The gate is
+/// documented in `crates/domains/robot/safety-core/src/frames.rs`.
+/// `None` when degraded mode is off. Otherwise
+/// `Some((should_clear, action_code, detail))`. The caller calls
+/// `degraded_set(false)` only if `should_clear` is true, and passes
+/// `action_code` and `detail` to [`crate::logger::log_safety_violation`] with
 /// `SAFETY_DEGRADE` either way.
 ///
-/// `action_code` 0 = now full authority (matches the `PKT_DEGRADE` clear
-/// path, `detail` 1 marks the source as MODE rather than DEGRADE); 2 =
-/// refused, `detail` carries the mode id that was rejected.
+/// `action_code` 0 is full authority, matching the `PKT_DEGRADE` clear.
+/// `detail` 1 marks the source as MODE. `action_code` 2 is a refusal, and
+/// `detail` is the mode id that was rejected.
 pub fn mode_degrade_record(mode_id: u8, degraded_active: bool) -> Option<(bool, u8, u32)> {
     if !degraded_active {
         return None;
@@ -628,13 +536,9 @@ pub fn mode_degrade_record(mode_id: u8, degraded_active: bool) -> Option<(bool, 
     }
 }
 
-// ── WaypointCmd ─────────────────────────────────────────────────────────────
-
-/// Payload size for WAYPOINT_CMD: 14 bytes.
-///   lat_deg7(i32) + lon_deg7(i32) + alt_cm(u16) + speed_cms(u16) + action(u8) + flags(u8)
+/// `PKT_WAYPOINT` payload: lat i32, lon i32, alt u16, speed u16, action, flags.
 pub const WAYPOINT_PAYLOAD_SIZE: usize = 14;
 
-// Field offsets within WaypointCmd payload
 const WP_OFF_LAT:       usize = 0;
 const WP_OFF_LON:       usize = 4;
 const WP_OFF_ALT:       usize = 8;
@@ -642,20 +546,18 @@ const WP_OFF_SPEED:     usize = 10;
 const WP_OFF_ACTION:    usize = 12;
 const WP_OFF_FLAGS:     usize = 13;
 
-/// Decoded waypoint command from the companion server.
+/// One waypoint from a `PKT_WAYPOINT` payload.
 #[derive(Clone, Copy, Debug)]
 pub struct WaypointCmd {
     pub lat_deg7:  i32,   // latitude × 1e7
     pub lon_deg7:  i32,   // longitude × 1e7
     pub alt_cm:    u16,   // altitude in cm
     pub speed_cms: u16,   // speed in cm/s
-    pub action:    u8,    // action at waypoint
-    pub flags:     u8,    // waypoint flags
+    pub action:    u8,
+    pub flags:     u8,
 }
 
-/// Decode a WaypointCmd from the payload bytes of a `PKT_WAYPOINT` packet.
-///
-/// Returns `None` if payload is too short.
+/// `None` when `payload` is shorter than 14 bytes.
 pub fn decode_waypoint_cmd(payload: &[u8]) -> Option<WaypointCmd> {
     if payload.len() < WAYPOINT_PAYLOAD_SIZE { return None; }
     Some(WaypointCmd {
@@ -668,19 +570,14 @@ pub fn decode_waypoint_cmd(payload: &[u8]) -> Option<WaypointCmd> {
     })
 }
 
-// ── ConfigCmd ───────────────────────────────────────────────────────────────
-
-/// Total payload size for CONFIG_CMD: key(1) + value(1) + reserved(2) = 4 bytes.
+/// `PKT_CONFIG` payload: key, value, and a reserved u16.
 pub const CONFIG_PAYLOAD_SIZE: usize = 4;
 
-// Field offsets within ConfigCmd payload
 const CFG_OFF_KEY:      usize = 0;
 const CFG_OFF_VALUE:    usize = 1;
 const CFG_OFF_RESERVED: usize = 2;
 
-/// Decoded config command from the companion server.
-///
-/// 4-byte format: config_key(u8) + value(u8) + reserved(u16 LE).
+/// Config key, value, and a reserved little-endian u16.
 #[derive(Clone, Copy, Debug)]
 pub struct ConfigCmd {
     pub config_key: u8,
@@ -688,9 +585,7 @@ pub struct ConfigCmd {
     pub reserved:   u16,
 }
 
-/// Decode a ConfigCmd from the payload bytes of a `PKT_CONFIG` packet.
-///
-/// Returns `None` if payload is too short.
+/// `None` when `payload` is shorter than 4 bytes.
 pub fn decode_config_cmd(payload: &[u8]) -> Option<ConfigCmd> {
     if payload.len() < CONFIG_PAYLOAD_SIZE { return None; }
     Some(ConfigCmd {
@@ -700,27 +595,24 @@ pub fn decode_config_cmd(payload: &[u8]) -> Option<ConfigCmd> {
     })
 }
 
-// ── PayloadCmd (E04) ────────────────────────────────────────────────────────
-
-/// Payload type: spray pump (GPIO on/off).
+/// Spray pump. Value is on or off.
 pub const PAYLOAD_TYPE_SPRAY:       u8 = 0;
-/// Payload type: gripper servo (0=closed … 100=open).
+/// Gripper servo. 0 is closed, 100 is open.
 pub const PAYLOAD_TYPE_GRIPPER:     u8 = 1;
-/// Payload type: external camera shutter trigger (GPIO pulse).
+/// External camera shutter. One GPIO pulse.
 pub const PAYLOAD_TYPE_CAM_TRIGGER: u8 = 2;
 
-/// Generic off state for spray / digital payloads.
+/// Off, for spray and the other on/off payloads.
 pub const PAYLOAD_OFF: u8 = 0;
-/// Generic on state for spray / digital payloads.
+/// On, for spray and the other on/off payloads.
 pub const PAYLOAD_ON:  u8 = 1;
 
-/// Gripper: fully open (value=100).
+/// Gripper fully open.
 pub const GRIPPER_OPEN:   u8 = 100;
-/// Gripper: fully closed (value=0).
+/// Gripper fully closed.
 pub const GRIPPER_CLOSED: u8 = 0;
 
-/// Total payload size for PKT_PAYLOAD:
-/// payload_type(1) + channel(1) + value(1) + duration_ms(2 LE) = 5 bytes.
+/// `PKT_PAYLOAD` body: type, channel, value, duration u16 LE.
 pub const PAYLOAD_PAYLOAD_SIZE: usize = 5;
 
 const PL_OFF_TYPE:     usize = 0;
@@ -728,22 +620,20 @@ const PL_OFF_CHANNEL:  usize = 1;
 const PL_OFF_VALUE:    usize = 2;
 const PL_OFF_DURATION: usize = 3;
 
-/// Decoded payload command from the companion server.
+/// One `PKT_PAYLOAD` command.
 #[derive(Clone, Copy, Debug)]
 pub struct PayloadCmd {
-    /// Which payload type (PAYLOAD_TYPE_*).
+    /// `PAYLOAD_TYPE_*`.
     pub payload_type: u8,
-    /// Which device index (0 = first of that type).
+    /// Device index. 0 is the first of that type.
     pub channel:      u8,
-    /// Command value: 0/1 for on/off; 0-100 for gripper position.
+    /// 0 or 1 for on/off. 0 to 100 for the gripper.
     pub value:        u8,
-    /// Optional duration (ms); 0 = indefinite / one-shot.
+    /// Milliseconds. 0 means hold, or a one-shot with no timed release.
     pub duration_ms:  u16,
 }
 
-/// Decode a PayloadCmd from the payload bytes of a `PKT_PAYLOAD` packet.
-///
-/// Returns `None` if the payload is too short.
+/// `None` when `payload` is shorter than [`PAYLOAD_PAYLOAD_SIZE`].
 pub fn decode_payload_cmd(payload: &[u8]) -> Option<PayloadCmd> {
     if payload.len() < PAYLOAD_PAYLOAD_SIZE { return None; }
     Some(PayloadCmd {
@@ -754,11 +644,8 @@ pub fn decode_payload_cmd(payload: &[u8]) -> Option<PayloadCmd> {
     })
 }
 
-// ── Little-endian helpers ─────────────────────────────────────────────────────
-
-// All these emit a single store on RV64 once the optimiser sees the
-// slice operation. The hand-rolled byte-by-byte version had to retain
-// per-byte bounds checks in some build configurations.
+// `copy_from_slice` of `to_le_bytes()` lowers to one store on RV64.
+// `put_u64` stays a byte loop, which keeps a bounds check per byte in some builds.
 
 #[inline]
 fn put_u16(buf: &mut [u8], off: usize, v: u16) {
@@ -786,8 +673,6 @@ fn put_i64(buf: &mut [u8], off: usize, v: i64) {
     buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-// ── Little-endian reader helpers ─────────────────────────────────────────────
-
 #[inline]
 fn get_u16(buf: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([buf[off], buf[off + 1]])
@@ -798,15 +683,17 @@ fn get_i32(buf: &[u8], off: usize) -> i32 {
     i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-/// How many bytes of a frame's body an operator's warrant must bind when the
-/// frame RELAXES the machine (`Some(n)`: the frame is `body[..n]`, the nonce,
-/// then the signature), or `None` when it tightens or leaves the restrictions
-/// alone and needs no warrant. Relaxing is clearing degraded mode (which also
-/// lifts the low-confidence cap), lowering the semantic level toward full
-/// operation, and, while the machine is contained (`contained`), a payload or
-/// configuration frame that turns something on or moves it; `level_now` is the
-/// semantic level in force. Tightening is always admitted: it can only stop or
-/// slow the machine, and spray, buzzer and camera power off are tightening.
+/// How many body bytes an operator's warrant must cover when the frame
+/// relaxes the machine.
+///
+/// `Some(n)` means the signed span is `body[..n]`, then the nonce, then the
+/// signature. `None` means the frame tightens the restrictions, or leaves
+/// them, and needs no warrant. Relaxing is clearing degraded mode (that
+/// also lifts the low-confidence cap), lowering the semantic level toward
+/// full operation, or, while `contained` is set, a payload or config frame
+/// that turns something on or moves it. `level_now` is the level in force.
+/// A frame that only stops or slows the machine is admitted without a
+/// warrant. Spray off, buzzer off and camera power off are that kind.
 pub fn relax_body_len(kind: u8, payload: &[u8], contained: bool, level_now: u8) -> Option<usize> {
     let spray_off = || decode_payload_cmd(payload)
         .is_some_and(|c| c.payload_type == PAYLOAD_TYPE_SPRAY && c.value == PAYLOAD_OFF);
@@ -824,18 +711,19 @@ pub fn relax_body_len(kind: u8, payload: &[u8], contained: bool, level_now: u8) 
     }
 }
 
-/// The longest e-stop frame the UART scanner waits for: the header, a body of
-/// at most 8 bytes and the CRC. A header that claims more is not waited for, so
-/// bytes lost to an overrun cannot hold the line.
+/// Longest e-stop frame the UART scanner will wait out: the header, a body
+/// of at most 8 bytes, and the CRC. A header that claims more is not waited
+/// for, so bytes lost to an overrun cannot hold the line.
 pub const ESTOP_FRAME_MAX: usize = FRAME_OVERHEAD + 8;
 
-/// Scan the first `len` bytes of `buf` for whole frames and count the
-/// `PKT_ESTOP` frames among them; every other frame is dropped (the line that
-/// feeds this carries only the e-stop). A frame is looked for at every byte, so
-/// a truncated header never hides the frames inside its claimed span. Only the
-/// start of an e-stop frame still arriving (at most [`ESTOP_FRAME_MAX`] bytes,
-/// after the last whole frame) is moved to the front of `buf` for the next
-/// read. Returns the e-stop count and the bytes kept.
+/// Count whole `PKT_ESTOP` frames in the first `len` bytes of `buf`.
+///
+/// Every other frame is dropped. This line carries only the e-stop. The
+/// scan starts at every byte, so a truncated header cannot hide a frame
+/// inside the span it claims. The start of an e-stop frame still arriving,
+/// at most [`ESTOP_FRAME_MAX`] bytes after the last whole frame, is moved
+/// to the front of `buf`. Returns the e-stop count and how many bytes
+/// were kept.
 pub fn take_estop_frames(buf: &mut [u8], len: usize) -> (usize, usize) {
     let len = len.min(buf.len());
     let (mut at, mut estops, mut consumed) = (0usize, 0usize, 0usize);
@@ -853,7 +741,7 @@ pub fn take_estop_frames(buf: &mut [u8], len: usize) -> (usize, usize) {
     (estops, len - from)
 }
 
-/// Whether `rest` can still become a whole e-stop frame of at most
+/// Whether `rest` can still grow into a whole e-stop frame of at most
 /// [`ESTOP_FRAME_MAX`] bytes.
 fn estop_arriving(rest: &[u8]) -> bool {
     let claimed = |r: &[u8]| FRAME_OVERHEAD + ((r[3] as usize) | ((r[4] as usize) << 8));
