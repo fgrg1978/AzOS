@@ -328,15 +328,11 @@ sh-optin-launch-canary = []
 # instead of the autorun row's, so `flight arm` from the user shell can
 # succeed (one writer per motor). Implies the actuation profile.
 flight-tool-drivetrain = ["profile-actuation"]
-# Kconfig PERSONALITY_LINUX (kernel feature `personality-linux`): the built-in
-# topology's Linux rows (BusyBox, the gate's Linux test rows) and the runtime
-# pages a Linux row's budget carries. Off, no Linux row is built in.
-personality-linux = []
 # The Linux personality's test row, `LXHELLO.ELF`
 # (abi = "linux", no capabilities), and the shell's right to start it. Gate
 # only. `linux-abi-caps-canary` grants the row `/fat` read-write so the
 # image's create under `/fat` is no longer refused.
-linux-abi-test = ["personality-linux"]
+linux-abi-test = []
 linux-abi-caps-canary = ["linux-abi-test"]
 # Gate only: `abichild`'s row holds `/fat` read-write, so a ring-3 child's fault leaves its core file
 # (Kconfig CRASHDUMP_CORE_*) on the volume the gate reads back (rows `core file: a fault`).

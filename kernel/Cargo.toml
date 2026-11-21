@@ -99,7 +99,7 @@ foreign-fork-template-tamper-canary = ["azos_syscall/foreign-fork-template-tampe
 foreign-fork-template-noseal-canary = ["azos_syscall/foreign-fork-template-noseal-canary"]
 # Kconfig PERSONALITY_LINUX: the Linux personality (`azos_syscall::linux`) and everything that
 # calls into it is compiled; without it none of that is in the image.
-personality-linux = ["azos_syscall/personality-linux", "azos_sched/personality-linux", "azos_topology/personality-linux", "dep:azos_linux_abi"]
+personality-linux = ["azos_syscall/personality-linux", "azos_sched/personality-linux", "dep:azos_linux_abi"]
 # Kconfig PERSONALITY_FOREIGN: the foreign-ABI family and the trap return's reflect
 # and resume.
 personality-foreign = ["azos_syscall/personality-foreign", "azos_sched/personality-foreign"]

@@ -14,8 +14,9 @@ entries included. The rules:
 
   edge     a dependency that resolves into LINUX is optional and every feature
            that turns it on is a Linux feature (no implicit feature); a `default`
-           list or a dependency's `features = [...]` names no Linux feature, and
-           no Kconfig option outside the personality file maps to one;
+           list or a dependency's `features = [...]` names no Linux feature, no
+           Kconfig option outside the personality file maps to one, and a root's
+           untagged feature that turns Linux on is a test hook (HOOK);
   build    a build script (build.rs and the files it includes) reads no Linux-layer
            data, so a native build is the same with or without third_party/linux;
   items    an item, field or variant whose name says lx or linux, in a crate that
@@ -47,9 +48,19 @@ KCONFIG = "config/axes/Kconfig.personality"
 LX_DATA = ("crates/drivers/lx", "third_party/linux", "tools/build/lx_", "userspace/lib/linux_rt",
            "userspace/services/lx", "crates/core/linux-abi")
 # Items whose name says Linux and that stay: the personality id the native ABI names every
-# personality by, and the in-kernel translator's PI-futex owner names, which go with that
-# translator (Kconfig PERSONALITY_LINUX without the runtime).
-ALLOW = {("crates/core/abi/src/personality.rs", "LINUX"), ("crates/core/sync/src/pi_futex.rs", "LinuxTid")}
+# personality by; the in-kernel translator's PI-futex owner names, which go with that
+# translator; and the built-in topology's Linux application rows, which are const-gated on
+# Kconfig PERSONALITY_LINUX because every topology consumer (host tools, ring-3 services)
+# builds them from the configuration, not from the kernel's features.
+ALLOW = {
+    ("crates/core/abi/src/personality.rs", "LINUX"),
+    ("crates/core/sync/src/pi_futex.rs", "LinuxTid"),
+    ("crates/core/topology/src/builder.rs", "LINUX_RUNTIME_PAGES"),
+    ("crates/core/topology/src/builder.rs", "LINUX_FORK_INSTANCES_TEST"),
+    ("crates/core/topology/src/builder.rs", "LX_LAUNCHES"),
+    ("crates/core/topology/src/builder.rs", "SH_CAPS_UNLOCKED_LX"),
+}
+HOOK = re.compile(r"-(canary|test|smoke|probe)$")
 PATH = re.compile(r'\bpath\s*=\s*"([^"]+)"')
 WS = re.compile(r"\bworkspace\s*=\s*true")
 OPTIONAL = re.compile(r"\boptional\s*=\s*true\b")
@@ -206,6 +217,9 @@ def check(root, roots=ROOTS, item_roots=ITEM_ROOTS):
     errs = [f"{r}: no Cargo.toml (update ROOTS)" for r in roots if not os.path.exists(os.path.join(root, r, "Cargo.toml"))]
     g.load([r for r in roots + item_roots if os.path.exists(os.path.join(root, r, "Cargo.toml"))])
     native = reach(g, [r for r in roots if r in g.crates], errs)
+    for r in roots:
+        for bad in sorted(f for f in g.gates.get(r, ()) if f not in g.tags and not HOOK.search(f)):
+            errs.append(f"{r}: `{bad}` turns Linux on and is neither a {KCONFIG} feature nor a test hook")
     for rel in sorted(native):
         c = g.crates[rel]
         for bad in sorted(set(c.features.get("default", ())) & g.gates[rel]):
@@ -576,6 +590,14 @@ def self_test():
         expect("canary: a native Kconfig option that turns Linux on is caught",
                any("`net`, a Kconfig option" in e for e in check(d, roots, ())))
         w("crates/core/mid/Cargo.toml", gated)
+        kernel = ('[package]\nname = "k"\n[dependencies]\nazos_mid = { workspace = true }\n'
+                  '[features]\nlx-server = ["azos_mid/lx"]\n')
+        w("kernel/Cargo.toml", kernel + 'board = ["lx-server"]\n')
+        expect("canary: an untagged root feature that turns Linux on is caught",
+               any("`board` turns Linux on" in e for e in check(d, roots, ())))
+        w("kernel/Cargo.toml", kernel + 'lx-wx-canary = ["lx-server"]\n')
+        expect("a root's test hook may turn Linux on", check(d, roots, ()) == [])
+        w("kernel/Cargo.toml", kernel)
 
         # Build scripts read no Linux-layer data.
         w("crates/core/leaf/build.rs", "mod ids;\nfn main() {}\n")
