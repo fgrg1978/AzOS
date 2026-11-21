@@ -7732,6 +7732,14 @@ mod ntp_client {
     /// 2020-01-01 in the NTP epoch, comfortably above the plausibility floor.
     const PLAUSIBLE_NTP_SEC: u32 = 3_786_825_600;
 
+    #[test]
+    fn poll_timeout_follows_the_tick_rate() {
+        for freq in [4_000_000u64, 10_000_000, 54_000_000, 1_000_000_000] {
+            assert_eq!(ntp::poll_timeout_ticks(freq, 0), 2 * freq, "first poll lasts 2 s at {freq} Hz");
+            assert_eq!(ntp::poll_timeout_ticks(freq, 2), 4 * freq, "each retry adds 1 s at {freq} Hz");
+        }
+    }
+
     fn begin() -> std::sync::MutexGuard<'static, ()> {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         inbound::reset();
