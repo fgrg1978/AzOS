@@ -1,37 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! riscv64 virtual KASLR (Kconfig `KASLR`): where the image may sit, and what
-//! the rest of the kernel needs to know about where it did.
+//! Virtual KASLR (Kconfig `KASLR`): where the image may sit.
 //!
-//! **The layout.** The kernel runs identity-mapped (virtual = physical) in the
-//! low half of Sv39, where RAM and the device windows are. The *upper half*
-//! (VPN[2] 256..=511, `0xFFFF_FFC0_0000_0000` up, 256 GiB) holds nothing else,
-//! so it is the image window: the kernel image, slid to a random 2 MiB-aligned
-//! base inside it, is mapped there onto the frames the loader put it in. The
-//! two halves never overlap, so a slid image is a second mapping of its own
-//! frames (the identity alias is made read-only and not executable at boot,
-//! as the x86_64 one is), and `phys_to_virt` stays the identity.
+//! The kernel is identity-mapped in the low half of Sv39. The upper half
+//! (VPN[2] 256..=511, `0xFFFF_FFC0_0000_0000` up) holds nothing else, so the
+//! image slides to a random 2 MiB-aligned base there, a second mapping of
+//! the loader's frames. The identity alias is read-only and not executable.
+//! `phys_to_virt` stays the identity.
 //!
-//! | window       | step  | image in one root slot | bits (30 MiB image) |
-//! |--------------|-------|------------------------|---------------------|
-//! | 256 GiB      | 2 MiB | 1 GiB                  | about 16            |
+//! | window | step | image in one root slot | bits (30 MiB image) |
+//! |--------|------|------------------------|---------------------|
+//! | 256 GiB | 2 MiB | 1 GiB | about 16 |
 //!
-//! Sv39 only (the one paging mode this port has); the window is VPN[2]
-//! slots 256..=511, every one of which is a kernel-only slot (above
-//! `vmm::set_user_ceiling`), so every task root links the kernel's L1 table
-//! for the slot word for word and the trap vector stays mapped in a user root.
+//! Every window slot is kernel-only (above `vmm::set_user_ceiling`), so each
+//! task root links that L1 word for word and the trap vector stays mapped.
 //!
-//! **Before the MMU.** A slid image runs from the first instruction of the
-//! boot hart past the jump in `boot.S` on a boot root of its own
-//! ([`AZOS_RV64_BOOT_SATP`], built by `kaslr_boot`: the low 256 GiB mapped
-//! 1:1 with gigapages, plus the image window). Every other hart enters at the
-//! physical `_secondary_start`, installs the same root and jumps to the slid
-//! address; the kernel's own table (`vmm::enable_paging`) replaces it later.
-//! SBI is handed physical addresses ([`phys_of`]).
+//! Until `vmm::enable_paging`, the image runs on [`AZOS_RV64_BOOT_SATP`]:
+//! the low 256 GiB as gigapages, plus the image window. Secondaries enter
+//! at physical `_secondary_start`, install that root and jump. SBI is handed
+//! physical addresses ([`phys_of`]).
 //!
-//! With the policy `n` (or a build with no window, KASLR_AVAILABLE false) the
-//! whole layer is absent: [`ENABLED`] is false, the bias is 0 and every
-//! function here folds to the identity the kernel had before.
+//! Policy `n` (or no window): [`ENABLED`] is false, the bias is 0 and every
+//! function here is the identity.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -130,8 +120,6 @@ pub fn slide_bits() -> u32 {
 pub fn seed_sources() -> u64 {
     SEED_SOURCES.load(Ordering::Relaxed)
 }
-
-// ── the boot root, as numbers (pure, host-tested) ────────────────────────
 
 /// PTE bits of a kernel leaf the boot root uses: V R W X A D.
 pub const BOOT_LEAF: u64 = 0xCF;

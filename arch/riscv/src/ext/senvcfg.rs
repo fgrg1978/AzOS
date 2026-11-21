@@ -1,29 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `senvcfg`: what U-mode may do of the hart's environment (Kconfig
-//! `RV_SENVCFG`).
+//! `senvcfg` (0x10A, privileged spec 1.12): what U-mode may do (Kconfig
+//! `RV_SENVCFG`). Cache-block ops (CBZE, CBCFE, CBIE), pointer masking
+//! (PMM), landing pads (LPE), shadow stack (SSE) and FIOM.
 //!
-//! The CSR (0x10A, privileged spec 1.12) gates U-mode's cache-block
-//! instructions (CBZE bit 7 `cbo.zero`, CBCFE bit 6 `cbo.clean`/`cbo.flush`,
-//! CBIE bits 5:4 `cbo.inval`), pointer masking (PMM bits 33:32, Ssnpm), the
-//! U-mode landing pads and shadow stack (LPE bit 2, SSE bit 3) and FIOM (bit
-//! 0). Its reset value is not defined, and the firmware's `menvcfg` opens the
-//! cache-block instructions to S-mode where the hart has them, so what U-mode
-//! may run was whatever the reset left: no task owns that state. Every hart
-//! writes [`USER_ENV`] before ring 3 runs on it ([`init_this_hart`]: the boot
-//! hart at [`select`], each secondary from `secondary_irq_init`, a resumed
-//! hart through the same path).
+//! Reset is undefined, and `menvcfg` opens the cache-block ops to S-mode, so
+//! U-mode would otherwise inherit whatever reset left. Every hart writes
+//! [`USER_ENV`] (0: none of it; a ring-3 user of `cbo.zero` would set CBZE
+//! here) before ring 3 runs ([`init_this_hart`]).
 //!
-//! [`USER_ENV`] is 0: no ring-3 program uses a cache-block instruction or
-//! pointer masking (relibc, stdrt and the Linux servers have none), so U-mode
-//! gets none and each traps as an illegal instruction. Linux sets CBZE where
-//! Zicboz is (user space's `cbo.zero`); the day a ring-3 user exists, its bit
-//! goes here.
-//!
-//! A hart before Priv 1.12 has no `senvcfg` (the access traps), and no device
-//! tree token names it: the probe is one trap-safe read under a private
-//! `stvec` on the boot hart (`seed.rs`'s shape), the harts of one machine
-//! taken to be uniform, as for Ssqosid.
+//! No device-tree token names the CSR. A hart before Priv 1.12 traps on it.
+//! The probe is one trap-safe read under a private `stvec` on the boot hart.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 

@@ -1,25 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! APLIC (Advanced Platform-Level Interrupt Controller) driver, MSI
-//! delivery mode — RISC-V AIA.
+//! APLIC in MSI mode: wired sources become MSIs into the S-level IMSIC.
+//! IDC delivery is not implemented; QEMU `virt,aia=aplic-imsic` gives S-mode
+//! an MSI-mode domain.
 //!
-//! Routes wired sources (UART, virtio-mmio lines) as MSIs into the S-level
-//! IMSIC (`super::imsic`). Direct (IDC) delivery mode is not implemented:
-//! QEMU `virt,aia=aplic-imsic` gives S-mode an MSI-mode domain.
-//!
-//! Only the S-domain is touched. `virt,aia=aplic-imsic` has two
-//! `riscv,aplic` nodes: the M-level root (has `riscv,children` and
-//! `riscv,delegation`) and the S-level child. M-mode firmware owns the
-//! root: it delegates the sources to the child and programs the root's
-//! `smsiaddrcfg`, which is where the S-domain's MSI target addresses come
-//! from — S-mode cannot write it. A source the firmware did not delegate
-//! reads back 0 from the child's `sourcecfg`; [`Aplic::wire_source`]
-//! reports that instead of assuming the write took.
-//!
-//! Register offsets (AIA spec APLIC chapter; Linux
-//! `include/linux/irqchip/riscv-aplic.h`): `domaincfg` 0x0,
-//! `sourcecfg[i]` 0x4 + 4*(i-1), `setienum` 0x1edc, `clrienum` 0x1fdc,
-//! `setipnum_le` 0x2000, `target[i]` 0x3004 + 4*(i-1).
+//! Only the S-domain is touched. Firmware owns the M-level root: it delegates
+//! sources and programs `smsiaddrcfg` (S-mode cannot). A source it did not
+//! delegate reads back 0 from the child's `sourcecfg`; [`Aplic::wire_source`]
+//! reports that.
 
 const REG_DOMAINCFG: usize = 0x0000;
 const REG_SOURCECFG_BASE: usize = 0x0004;
