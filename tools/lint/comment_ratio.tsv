@@ -137,7 +137,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	16258	3159	216	1505	300
 crates/net/tftp	687	139	11	53	295
-kernel	79084	8278	4212	8540	266
+kernel	79753	8299	4246	8552	265
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8605	1458	90	817	275
 userspace/bench/vssrv	45	3	16	2	467
