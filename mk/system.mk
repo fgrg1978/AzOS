@@ -24,7 +24,7 @@ define system_volume_recipe
 	mkfs.fat -F 32 -n "ROBTOS" $@ 32768
 	@printf "Hello from AzOS FAT32!\n" > $@.tmp_hello.txt
 	@printf "$(SYS_INI)autorun=\n" > $@.tmp_config.ini
-	@printf "active_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" > $@.tmp_bootmeta
+	@printf "format=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" > $@.tmp_bootmeta
 	mcopy -i $@ $@.tmp_hello.txt ::HELLO.TXT
 	$(if $(filter PKGD PKG,$(USER_ON)),mmd -i $@ ::PKG)
 	$(if $(filter AUDREF,$(USER_ON)),mmd -i $@ ::AUDIT)

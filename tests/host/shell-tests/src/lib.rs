@@ -23,11 +23,11 @@ mod tests {
 
     /// The two commands the lockdown adds, the two checked on every build.
     const LOCKDOWN_ONLY: [&str; 2] = [CMD_CONFIG_SET_WATCHDOG, CMD_OTA_ROLLBACK];
-    const ALWAYS: [&str; 2] = [CMD_REBOOT, CMD_SHUTDOWN];
+    const ALWAYS: [&str; 3] = [CMD_REBOOT, CMD_SHUTDOWN, CMD_OTA_BOOTMETA_REPAIR];
 
     #[test]
     fn the_table_names_four_commands_and_each_once() {
-        assert_eq!(AUTHORITY_TABLE.len(), 4);
+        assert_eq!(AUTHORITY_TABLE.len(), 5);
         for cmd in LOCKDOWN_ONLY.iter().chain(ALWAYS.iter()) {
             assert_eq!(AUTHORITY_TABLE.iter().filter(|r| r.cmd == *cmd).count(), 1, "{cmd}");
         }
@@ -38,6 +38,7 @@ mod tests {
         for (cmd, iface) in [
             (CMD_CONFIG_SET_WATCHDOG, key::CONFIG),
             (CMD_OTA_ROLLBACK, key::OTA),
+            (CMD_OTA_BOOTMETA_REPAIR, key::OTA),
             (CMD_REBOOT, key::POWER),
             (CMD_SHUTDOWN, key::POWER),
         ] {

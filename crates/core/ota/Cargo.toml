@@ -25,6 +25,8 @@ trust-canary-off-applies = []
 # Canaries of tests/host/ota-tests trust_tests (the chain's persistence and floors).
 trust-canary-tail-append = []
 trust-canary-cut-chain = []
+# An enforced boot keeps the replay's set of a cut chain (`trust::in_force_after_load`).
+trust-canary-cut-keeps-set = []
 trust-canary-truncating-persist = []
 trust-canary-load-floors = []
 trust-canary-recovery-key = []
@@ -54,6 +56,23 @@ update-canary-kernel-sig = []
 # Takes a kernel-only stream that does not carry its signature where a signature
 # is required (`pure::ota_stream_refused_pure`).
 update-canary-recv-sidecar = []
+# Reads a BOOTMETA of any `format=` as this build's (`pure::boot_meta_format_ok`).
+update-canary-bootmeta-format = []
+# Takes an OTA header with an undefined flag bit, a proof without a signature or a
+# reserved byte set (`pure::ota_parse_header`).
+update-canary-header-malformed = []
+# Validates an OTA header that says a proof follows (`pure::ota_validate_header`).
+update-canary-proof-accepted = []
+# Reads a refused BOOTMETA file as a torn one (`pure::ota_boot_meta_state`).
+update-canary-meta-refused-open = []
+# Corrupts the parsed record on a key the build does not know (`pure::parse_boot_meta`).
+update-canary-bootmeta-unknown-key = []
+# Takes a proof trailer head of any version (`pure::ota_parse_proof_head`).
+update-canary-proof-head = []
+# The refused BOOTMETA state keeps floors at 0, or slot A; a repair may lower a floor (`pure.rs`).
+update-canary-refused-floors = []
+update-canary-refused-slot = []
+update-canary-repair-floor = []
 # Takes every byte of the stream for the image (the trailing signature file is
 # written and checksummed with it).
 update-canary-split-stream = []
