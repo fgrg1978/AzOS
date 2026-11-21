@@ -1,0 +1,18 @@
+[package]
+name = "azos_accel_soft"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The software accelerator backend: the contract's matmul and convolution ops run on the CPU, in integers, with no hardware. Hosted in ring 3 by userspace/drivers/accel_drv; host-tested in tests/host/accel-tests."
+
+[lib]
+name = "azos_accel_soft"
+
+[features]
+# Host canary (tests/host/accel-tests): the matmul accumulates in i8 and
+# wraps, so the reference comparison must fail. Never in a real build.
+narrow-acc-canary = []
+
+[dependencies]
+azos_accel = { path = "../../core/accel" }

@@ -1,0 +1,26 @@
+[package]
+name = "azos_accel"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The accelerator contract: device classes, the job and completion slots of the shared rings, the op set every backend shares, the per-Domain admission ledger with its refusal record, and the backend trait. Pure no_std, host-tested in tests/host/accel-tests."
+
+[lib]
+name = "azos_accel"
+
+[features]
+# Host canaries (tests/host/accel-tests); each removes one rule and the named
+# test must fail. Never in a real build. check: `Job::check` accepts any range.
+# domain: the per-Domain cap is not applied. record: a refusal leaves no
+# record. window: the slice window never refills. qpu-live: the reserved
+# quantum class decodes as a class.
+check-canary = []
+domain-canary = []
+record-canary = []
+window-canary = []
+qpu-live-canary = []
+
+[dependencies]
+azos_abi = { path = "../abi" }
+azos_decision = { path = "../decision" }
