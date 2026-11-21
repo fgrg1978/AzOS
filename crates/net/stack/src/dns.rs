@@ -29,8 +29,12 @@ pub const DNS_MAX_CNAME_HOPS: usize = 8;
 /// DNS query class IN (Internet).
 const DNS_CLASS_IN: u16 = 1;
 
-/// Maximum hostname length.
-const DNS_MAX_NAME_LEN: usize = 63;
+/// Longest hostname in presentation form: the 255 octets a name takes on the
+/// wire, less the first length octet and the root (RFC 1035 §2.3.4).
+const DNS_MAX_NAME_LEN: usize = 253;
+
+/// Longest label (RFC 1035 §2.3.4).
+const DNS_MAX_LABEL_LEN: usize = 63;
 
 /// DNS header size in bytes.
 const DNS_HDR_SIZE: usize = 12;
@@ -39,9 +43,12 @@ const DNS_HDR_SIZE: usize = 12;
 const DNS_CACHE_SIZE: usize = azos_limits::DNS_CACHE_SIZE;
 
 /// Maximum size of the encoded question section we keep for echo matching:
-/// a `DNS_MAX_NAME_LEN`-byte name encodes to at most `len + 2` bytes of
-/// labels, plus 4 bytes of QTYPE/QCLASS.  80 leaves headroom.
-const DNS_QUESTION_MAX: usize = 80;
+/// a `DNS_MAX_NAME_LEN`-byte name encodes to `len + 2` bytes of labels, plus
+/// 4 bytes of QTYPE/QCLASS.
+const DNS_QUESTION_MAX: usize = DNS_MAX_NAME_LEN + 2 + 4;
+
+/// The largest query datagram: the header and the question.
+const DNS_QUERY_MAX: usize = DNS_HDR_SIZE + DNS_QUESTION_MAX;
 
 /// FNV-1a constants for the transaction-ID mixer (see `new_tx_id`).
 const FNV_OFFSET_BASIS: u32 = 0x811C_9DC5;
@@ -352,7 +359,7 @@ fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> 
     // Build the query.  The encoded question lives at `query_buf[12..]`; we
     // keep a copy so the response's echoed question can be matched exactly.
     let tx_id = new_tx_id();
-    let mut query_buf = [0u8; 128];
+    let mut query_buf = [0u8; DNS_QUERY_MAX];
     let query_len = build_query(&mut query_buf, tx_id, hostname, qtype)?;
     let question_len = query_len - DNS_HDR_SIZE;
     if question_len > DNS_QUESTION_MAX { return None; }
@@ -488,7 +495,7 @@ pub fn handle_response(src_ip: &[u8; 4], src_port: u16, dst_port: u16, data: &[u
 }
 
 /// Build a DNS A-record query. Returns query length or None.
-fn build_query(buf: &mut [u8; 128], tx_id: u16, hostname: &str, qtype: u16) -> Option<usize> {
+fn build_query(buf: &mut [u8; DNS_QUERY_MAX], tx_id: u16, hostname: &str, qtype: u16) -> Option<usize> {
     // Header: ID, flags(RD=1), QDCOUNT=1, ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
     buf[0..2].copy_from_slice(&tx_id.to_be_bytes());
     buf[2..4].copy_from_slice(&DNS_FLAG_RD.to_be_bytes());
@@ -499,7 +506,7 @@ fn build_query(buf: &mut [u8; 128], tx_id: u16, hostname: &str, qtype: u16) -> O
     let mut pos = DNS_HDR_SIZE;
     for label in hostname.split('.') {
         // Room for this label, the root byte and QTYPE + QCLASS.
-        if label.is_empty() || label.len() > 63 || pos + 1 + label.len() + 1 + 4 > 128 {
+        if label.is_empty() || label.len() > DNS_MAX_LABEL_LEN || pos + 1 + label.len() + 1 + 4 > DNS_QUERY_MAX {
             return None;
         }
         buf[pos] = label.len() as u8;
