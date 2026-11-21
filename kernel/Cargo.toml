@@ -112,13 +112,14 @@ personality-linux-runtime = ["azos_sched/personality-runtime"]
 # of its window; off, none of that code is linked.
 sysimage = ["azos_sched/sysimage", "azos_caps/sysimage"]
 # The Linux driver layer (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON): the
-# module loader's two syscalls and digest table (`azos_syscall/lx-loader`)
+# module loader's two syscalls and digest table (`azos_syscall/lx-loader`),
+# the hardware bus's lx match table (`azos_lx_ids`, the bus's foreign table)
 # and `LXSRV.ELF`'s topology row with `start = true`
 # (`azos_topology/lx-server`). The server is the
 # empty skeleton: no Linux object is linked anywhere. Off by default: the
 # default kernel neither starts LXSRV.ELF (no row) nor can make ring-3 memory
 # executable (630/631 unassigned).
-lx-server = ["azos_syscall/lx-loader", "azos_topology/lx-server"]
+lx-server = ["azos_syscall/lx-loader", "azos_topology/lx-server", "dep:azos_lx_ids"]
 # Kconfig AZ_MODULES: native driver modules (`.az`) load into their ring-3
 # host through the two module calls, admitted by their signature
 # (`azos_syscall/az-modules`). Module code runs in the kernel only with
@@ -899,7 +900,8 @@ linux-wait-exited-canary = ["azos_syscall/linux-wait-exited-canary", "linux-thre
 # (`userspace/lib/linux_rt`, built to $AZOS_OUT/build/linux_rt.elf) is embedded in the
 # kernel image and mapped into every Linux process at spawn.
 # The Linux driver layer (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON): the
-# module loader's two syscalls and digest table (`azos_syscall/lx-loader`)
+# module loader's two syscalls and digest table (`azos_syscall/lx-loader`),
+# the hardware bus's lx match table (`azos_lx_ids`, the bus's foreign table)
 # and `LXSRV.ELF`'s topology row with `start = true`
 # (`azos_topology/lx-server`). The server is the
 # empty skeleton: no Linux object is linked anywhere. Off by default: the
@@ -1816,6 +1818,7 @@ azos_limits    = { workspace = true }
 # The Linux personality's numbers (the aarch64 trap snapshots a
 # Linux `clone` like a native fork).
 azos_linux_abi = { workspace = true, optional = true }
+azos_lx_ids = { path = "../crates/drivers/lx/ids", optional = true }
 # The safety path (crates/domains/robot/safety-core). The kernel creates its
 # tasks, calls its ISR-side functions and installs its OTA boot-good hook.
 azos_safety_core = { path = "../crates/domains/robot/safety-core", optional = true }

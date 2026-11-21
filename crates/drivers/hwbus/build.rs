@@ -1,156 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The two match tables of `azos_hwbus` (see `src/tables.rs`).
-//!
-//! Native: every hwbus.ids `ID_FILES` lists, one `<driver> <selector>
-//! [boot] [if=<KCONFIG_SYMBOL>]` per line. A line whose symbol is not `y` in
-//! `.config` is left out (no `.config`: every line is kept); `if=A|B` keeps it
-//! when either is. Linux:
-//! `tools/build/lx_device_table.py`. Then two checks, each a build failure that
-//! names the ids: no native pattern overlaps a Linux one, and no two native
-//! drivers claim overlapping patterns. The native table is also emitted by
-//! driver (`DRIVERS`, `native_drivers!`): the ids half of each record.
+//! The native match table of `azos_hwbus` (see `src/tables.rs`), from the
+//! id lines `native_ids.rs` reads, and the check that no two native drivers
+//! claim overlapping patterns, a build failure that names the ids. It is
+//! also emitted by driver (`DRIVERS`, `native_drivers!`): the ids half of
+//! each record. A foreign driver environment's table is built by that
+//! environment, never here.
 
-use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 
 #[allow(dead_code)]
 #[path = "../../core/hwbus-match/src/pattern.rs"]
 mod pattern;
 mod id_files;
-use pattern::{first_overlap, Pattern, ANY};
-
-struct Native {
-    pattern: String,
-    driver: String,
-    boot: bool,
-    origin: String,
-}
-
-struct Linux {
-    pattern: String,
-    class: String,
-    module: String,
-}
-
-fn lit(p: &Pattern<'_>) -> String {
-    let f = |v: u32| if v == ANY { "crate::pattern::ANY".to_string() } else { format!("{v:#x}") };
-    match p {
-        Pattern::Pci { vendor, device, class, class_mask } => format!(
-            "Pattern::Pci {{ vendor: {}, device: {}, class: {:#x}, class_mask: {:#x} }}",
-            f(*vendor), f(*device), class, class_mask
-        ),
-        Pattern::Dt(s) => format!("Pattern::Dt({s:?})"),
-        Pattern::Virtio(id) => format!("Pattern::Virtio({id})"),
-    }
-}
+mod native_ids;
+use native_ids::{lit, Native};
+use pattern::{first_overlap, Pattern};
 
 fn sel(p: &str) -> Pattern<'_> {
     Pattern::parse(p).unwrap()
 }
 
-/// The `if=` symbols of the id files, as the configuration sets them: only
-/// these, so a change to any other option leaves the tables fresh.
-fn config(root: &Path, files: &[PathBuf]) -> Option<BTreeMap<String, String>> {
-    let mut names: Vec<String> = Vec::new();
-    for f in files {
-        for line in fs::read_to_string(f).unwrap().lines() {
-            for tok in line.split('#').next().unwrap().split_whitespace() {
-                if let Some(syms) = tok.strip_prefix("if=") {
-                    names.extend(syms.split('|').map(str::to_string));
-                }
-            }
-        }
-    }
-    names.sort();
-    names.dedup();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    azos_config::limits::lookup(root, &names).map(|m| m.into_iter().collect())
-}
-
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest.ancestors().nth(3).expect("workspace root").to_path_buf();
-
-    // ── Native ──────────────────────────────────────────────────────────
-    let files = id_files::id_files(&root).unwrap_or_else(|e| panic!("azos_hwbus: {e}"));
-    let cfg = config(&root, &files);
-    let mut native: Vec<Native> = Vec::new();
-    for f in &files {
-        let text = fs::read_to_string(f).unwrap();
-        for (n, line) in text.lines().enumerate() {
-            let line = line.split('#').next().unwrap().trim();
-            if line.is_empty() {
-                continue;
-            }
-            let origin = format!("{}:{}", f.strip_prefix(&root).unwrap().display(), n + 1);
-            let mut it = line.split_whitespace();
-            let (driver, selector) = match (it.next(), it.next()) {
-                (Some(d), Some(s)) => (d, s),
-                _ => panic!("azos_hwbus: {origin}: want `<driver> <selector> [if=SYMBOL]`"),
-            };
-            let mut keep = true;
-            let mut boot = false;
-            for opt in it {
-                if opt == "boot" {
-                    boot = true;
-                    continue;
-                }
-                let Some(sym) = opt.strip_prefix("if=") else {
-                    panic!("azos_hwbus: {origin}: unknown option {opt:?} (boot, if=SYMBOL)");
-                };
-                if let Some(cfg) = &cfg {
-                    keep &= sym.split('|').any(|s| cfg.get(s).is_some_and(|v| v == "y"));
-                }
-            }
-            if Pattern::parse(selector).is_none() {
-                panic!("azos_hwbus: {origin}: {selector:?} is not a selector (pci:V:D, pciclass:C:M, dt:S, virtio:N)");
-            }
-            if keep {
-                native.push(Native { pattern: selector.to_string(), driver: driver.to_string(), boot, origin });
-            }
-        }
-    }
-
-    // ── Linux ───────────────────────────────────────────────────────────
-    let gen = root.join("tools/build/lx_device_table.py");
-    println!("cargo:rerun-if-changed={}", gen.display());
-    println!("cargo:rerun-if-changed={}", root.join("crates/drivers/lx/DEVICE_SOURCES").display());
-    println!("cargo:rerun-if-changed={}", root.join("crates/drivers/lx/FIXTURE_IDS").display());
-    let out = Command::new("python3")
-        .arg(&gen)
-        .arg(&root)
-        .output()
-        .unwrap_or_else(|e| panic!("azos_hwbus: cannot run python3 {}: {e}", gen.display()));
-    if !out.status.success() {
-        panic!("azos_hwbus: {} failed:\n{}", gen.display(), String::from_utf8_lossy(&out.stderr));
-    }
-    let mut linux: Vec<Linux> = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let mut it = line.split_whitespace();
-        let (Some(class), Some(sel), Some(module)) = (it.next(), it.next(), it.next()) else {
-            panic!("azos_hwbus: lx_device_table printed {line:?}");
-        };
-        let module = module.strip_prefix("module=").unwrap_or(module);
-        if Pattern::parse(sel).is_none() {
-            panic!("azos_hwbus: lx_device_table printed an unparsable selector {sel:?}");
-        }
-        linux.push(Linux { pattern: sel.to_string(), class: class.to_string(), module: module.to_string() });
-    }
+    let native: Vec<Native> = native_ids::read(&root);
 
     // ── Checks ──────────────────────────────────────────────────────────
-    if let Some((i, j)) = first_overlap(&native, &linux, |n| sel(&n.pattern), |l| sel(&l.pattern)) {
-        let (n, l) = (&native[i], &linux[j]);
-        panic!(
-            "azos_hwbus: {} is in both tables: native driver {:?} ({}) and Linux module {:?} (class {:?}, {}). \
-             One id has one owner: take it out of one of the two.",
-            n.pattern, n.driver, n.origin, l.module, l.class, l.pattern
-        );
-    }
     for (i, a) in native.iter().enumerate() {
         let rest = &native[i + 1..];
         let other: Vec<&Native> = rest.iter().filter(|b| b.driver != a.driver).collect();
@@ -205,17 +84,4 @@ fn main() {
     s.push_str(" }\n    };\n}\n");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     fs::write(out_dir.join("hwbus_native.rs"), s).unwrap();
-
-    let mut s = String::from("// GENERATED by crates/drivers/hwbus/build.rs from tools/build/lx_device_table.py. Do not edit.\n");
-    s.push_str("/// The Linux match table.\npub static LINUX: &[LinuxEntry] = &[\n");
-    for l in &linux {
-        let p = Pattern::parse(&l.pattern).unwrap();
-        let _ = writeln!(
-            s,
-            "    LinuxEntry {{ pattern: {}, class: {:?}, module: {:?} }},",
-            lit(&p), l.class, l.module
-        );
-    }
-    s.push_str("];\n");
-    fs::write(out_dir.join("hwbus_linux.rs"), s).unwrap();
 }

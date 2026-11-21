@@ -332,7 +332,7 @@ rows.
 | `stateless` | 6 | boolean | The driver can be started on the other host with no state transfer. Default `false`. |
 | `call_budget_us` | 6 | integer (`u32`) | The call budget a move into the kernel is admitted against, and the budget a call with a deadline is admitted against on a passive server. 0 means none. |
 | `donate_budget_us` | 6 | integer (`u32`) | The time one call may spend on the caller's reservation before the scheduler stops the donation (Kconfig `IPC_CALL_BUDGET_ENFORCE`). Separate from `call_budget_us`, which drives placement and admission; 0 means none. |
-| `lx_class` | 6 | string | The row serves a Linux driver class; the kernel starts it only once a device of that class has been bound. |
+| `lx_class` | 6 | string | The row serves a Linux driver class; the kernel starts it only once a device of that class has been bound. Refused (`ForeignDriversOff`) in a build without `FOREIGN_DRIVERS_LX`. |
 | `shadow` | 7 | boolean | Observe-only admission: the task starts with weak (read-only) capabilities and each effect it asks for that a strong holder would have been refused is recorded instead of applied. |
 | `isolated` | 7 | boolean | The row owns one CPU of `[sched] isolcpus` by itself. |
 | `kmem_kib` | 7 | integer (`u32`) | Ceiling on the kernel memory charged to the row's domain. 0 means no ceiling of its own. |

@@ -57,13 +57,7 @@ fn machine() -> &'static Machine {
             let rtc = b.add(hwbus::Device::dt("rtc@101000", b"google,goldfish-rtc\0", 0x0010_1000, 0x1000, 11), &mut q).unwrap();
             let bus = b.add(hwbus::Device::dt("page@4000000", b"vendor,page\0", 0x0400_0000, 0x1000, 0), &mut q).unwrap();
             let uart = b.add(hwbus::Device::dt("uart@10000000", b"ns16550a\0", 0x1000_0000, 0x100, 10), &mut q).unwrap();
-            let rules = hwbus::Rules {
-                native: &[hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("ns16550a"), driver: "uart", boot: true }],
-                linux: &[],
-                rows: &[],
-                policy: hwbus::Policy::Auto,
-                linux_per_device: false,
-            };
+            let rules = hwbus::Rules::new(&[hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("ns16550a"), driver: "uart", boot: true }], &[], hwbus::Policy::Auto);
             b.bind_all(&rules, &mut Accepting, &mut q);
             Machine { rtc: rtc.0, bus: bus.0, uart: uart.0 }
         })
@@ -261,13 +255,7 @@ fn a_device_not_yet_decided_or_whose_probe_failed_is_einval() {
                 Ok(())
             }
         }
-        let rules = hwbus::Rules {
-            native: &[hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("vendor,fail"), driver: "faildrv", boot: false }],
-            linux: &[],
-            rows: &[],
-            policy: hwbus::Policy::Auto,
-            linux_per_device: false,
-        };
+        let rules = hwbus::Rules::new(&[hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("vendor,fail"), driver: "faildrv", boot: false }], &[], hwbus::Policy::Auto);
         b.bind(failed, &rules, &mut Refusing, &mut q);
         (waiting.0, failed.0)
     });
@@ -287,19 +275,13 @@ fn a_mapped_device_is_never_bound_to_a_kernel_driver_afterwards() {
     let h = hwbus::with(|b| {
         let mut q = Quiet;
         let h = b.add(hwbus::Device::dt("book@7000000", b"vendor,book\0", 0x0700_0000, 0x1000, 0), &mut q).unwrap();
-        let none = hwbus::Rules { native: &[], linux: &[], rows: &[], policy: hwbus::Policy::Auto, linux_per_device: false };
+        let none = hwbus::Rules::new(&[], &[], hwbus::Policy::Auto);
         b.bind(h, &none, &mut Accepting, &mut q);
         h
     });
     hold(h.0, CapPerms::RW);
     assert!(map(h.0 as u64, RW) > 0, "an undriven device maps");
-    let rules = hwbus::Rules {
-        native: &[hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("vendor,book"), driver: "bookdrv", boot: false }],
-        linux: &[],
-        rows: &[],
-        policy: hwbus::Policy::Auto,
-        linux_per_device: false,
-    };
+    let rules = hwbus::Rules::new(&[hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("vendor,book"), driver: "bookdrv", boot: false }], &[], hwbus::Policy::Auto);
     let state = hwbus::with(|b| {
         b.bind(h, &rules, &mut Accepting, &mut Quiet);
         b.get(h).unwrap().state
@@ -565,7 +547,7 @@ mod dma {
         let h = hwbus::with(|b| {
             let mut q = Quiet;
             let h = b.add(hwbus::Device::dt("dma@7200000", b"vendor,dmadev\0", 0x0720_0000, 0x1000, 0), &mut q).unwrap();
-            let none = hwbus::Rules { native: &[], linux: &[], rows: &[], policy: hwbus::Policy::Auto, linux_per_device: false };
+            let none = hwbus::Rules::new(&[], &[], hwbus::Policy::Auto);
             b.bind(h, &none, &mut Accepting, &mut q);
             h
         });
@@ -573,13 +555,7 @@ mod dma {
         let (obj, idx, _) = object(1, SHM_KIND_CONTIG);
         OBJ.store(idx, Ordering::SeqCst);
         assert_eq!(op(dev, DEVICE_DMA_MAP, obj, DMA_TO_DEVICE).0, 0);
-        let rules = hwbus::Rules {
-            native: &[hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("vendor,dmadev"), driver: "dmadrv", boot: false }],
-            linux: &[],
-            rows: &[],
-            policy: hwbus::Policy::Auto,
-            linux_per_device: false,
-        };
+        let rules = hwbus::Rules::new(&[hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("vendor,dmadev"), driver: "dmadrv", boot: false }], &[], hwbus::Policy::Auto);
         let state = hwbus::with(|b| {
             b.bind(h, &rules, &mut Accepting, &mut Quiet);
             b.get(h).unwrap().state
@@ -639,7 +615,7 @@ mod dma {
         hwbus::with(|b| {
             let mut q = Quiet;
             let h = b.add(hwbus::Device::dt(name, compatible, base, 0x1000, 0), &mut q).unwrap();
-            let none = hwbus::Rules { native: &[], linux: &[], rows: &[], policy: hwbus::Policy::Auto, linux_per_device: false };
+            let none = hwbus::Rules::new(&[], &[], hwbus::Policy::Auto);
             b.bind(h, &none, &mut Accepting, &mut q);
             h.0
         })
@@ -893,17 +869,11 @@ fn the_open_of_ports_a_kernel_driver_took_since_the_grant_is_refused_and_recorde
                 &mut q,
             )
             .unwrap();
-        let rules = hwbus::Rules {
-            native: &[hwbus::NativeEntry {
+        let rules = hwbus::Rules::new(&[hwbus::NativeEntry {
                 pattern: hwbus::Pattern::Pci { vendor: 0x1af4, device: 0x1000, class: 0, class_mask: 0 },
                 driver: "nic",
                 boot: true,
-            }],
-            linux: &[],
-            rows: &[],
-            policy: hwbus::Policy::Auto,
-            linux_per_device: false,
-        };
+            }], &[], hwbus::Policy::Auto);
         b.bind_all(&rules, &mut Accepting, &mut q);
         h.0
     });

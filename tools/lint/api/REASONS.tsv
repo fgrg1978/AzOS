@@ -35,6 +35,8 @@ topology	2	wake sources and wake sets: WakeSpec, ClosureSpec, WakeSet, Admission
 topology	3	neverallow: decision-records-readers (who may call the decision server) (+0 -0 ~2)
 devif	2	decisions: the export-only badge of endpoint.decisions (+4 -0 ~0)
 topology	3	export_decisions: a task row's opt-in to the gateways' export (+2 -0 ~0)
+hwbus	2	foreign binding behind feature foreign: Binding/Choice::Foreign, Rules::new/with_foreign, foreign_class_bound and foreign_modules_wanted; the lx table moves to azos_lx_ids; decide and natural take the Rules (+17 -13 ~4)
+topology	3	lx_class, its allowlist and set_last_task_lx_class behind foreign-drivers-lx (LX_SERVER_READS from the devif registry, ForeignDriversOff); builder Linux rows behind personality-linux; placement::record_bound for a foreign binding (+7 -1 ~5)
 arch_api	2	partition contract (qos module, Cpu qos_controller/qos_apply_plan/time_protect*), the Partition rule, time-protection topology key and boot-admission partition step (+71 -0 ~0)
 topology	2	partition contract (qos module, Cpu qos_controller/qos_apply_plan/time_protect*), the Partition rule, time-protection topology key and boot-admission partition step (+6 -0 ~0)
 arch_api	2	DtSpec and Cpu::qos_dt_controllers: the ISA describes its device-tree cache controllers (+7 -0 ~0)

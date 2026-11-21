@@ -63,11 +63,15 @@ const PERIPHERALS: &[&str] = &[
     "sifive,test0", "sifive,test1", "syscon",
     "spacemit,k1-syscon-apbc", "spacemit,k1-syscon-mpmu", "spacemit,k1-syscon-apmu",
     "azos,thermal-fixture",
-    // The Linux skeleton server's test nodes: no hardware behind them.
-    "azos,lx-test", "azos,lx-xz",
     // A camera sensor on I2C: the CSI-2 receiver it streams to does the DMA.
     "sony,imx219",
 ];
+
+/// The lx skeleton server's soft test nodes: no hardware behind them.
+#[cfg(feature = "foreign")]
+const FOREIGN_FIXTURES: &[&str] = &["azos,lx-test", "azos,lx-xz"];
+#[cfg(not(feature = "foreign"))]
+const FOREIGN_FIXTURES: &[&str] = &[];
 
 /// Names the old substring rule took for peripherals; kept only for the canary.
 const BARE_TOKENS: &[&str] = &["uart", "serial", "rtc", "gpio", "i2c", "pwm", "wdt", "pinctrl", "thermal"];
@@ -83,6 +87,7 @@ pub fn dt_role<'a>(list: impl Iterator<Item = &'a str>) -> DtRole {
     for (i, c) in list.enumerate() {
         master |= MASTERS.iter().any(|t| c.contains(t));
         let listed = PERIPHERALS.contains(&c)
+            || FOREIGN_FIXTURES.contains(&c)
             || (cfg!(feature = "dt-bare-token-canary") && BARE_TOKENS.iter().any(|t| c.contains(t)));
         peripheral |= listed && (i == 0 || cfg!(feature = "dt-fallback-canary"));
     }

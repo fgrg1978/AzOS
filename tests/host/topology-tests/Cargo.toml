@@ -72,7 +72,7 @@ auditor-role-any-row-canary = ["azos_topology/auditor-role-any-row-canary"]
 rt-dl-cap-canary = ["azos_topology/rt-dl-cap-canary"]
 usb-port-ignored-canary = ["azos_topology/usb-port-ignored-canary"]
 # Host canary: an `lx_class` row is admitted with any capability.
-lx-row-caps-canary = ["azos_topology/lx-row-caps-canary"]
+lx-row-caps-canary = ["foreign-drivers-lx", "azos_topology/lx-row-caps-canary"]
 # Host canary: the default topology carries no `[usb.*]` row.
 usb-default-rows-canary = ["azos_topology/usb-default-rows-canary"]
 # Host canary (`compmgr_budget`): the manager's budget is the old fixed 32 pages.
@@ -135,7 +135,11 @@ move-lifts-depth-canary = []
 # feature, so `--no-default-features` builds topology the way a production
 # build without `TOPOLOGY_PUBKEY_PATH` does: the gate's `topology key` row
 # uses exactly that to watch the build refuse.
-default = ["dev-key", "effect-leases"]
+default = ["dev-key", "effect-leases", "foreign-drivers-lx"]
+# Kconfig FOREIGN_DRIVERS_LX: the `lx_class` key, its field and its allowlist. `--no-default-features` (with dev-key) is the build with it off.
+foreign-drivers-lx = ["azos_topology/foreign-drivers-lx"]
+# Host canary: with it off, an `lx_class` key is ignored (`lx_class_refused_when_off`).
+lx-off-ignored-canary = ["azos_topology/lx-off-ignored-canary"]
 # Kconfig EFFECT_LEASES: the device row's lease keys parse. `--no-default-features` (with dev-key) is the build with it off.
 effect-leases = ["azos_topology/effect-leases"]
 # Host canary: coast is admitted on a gravity axis.
@@ -196,6 +200,8 @@ linux-busybox-test = ["linux-abi-test", "azos_topology/linux-busybox-test"]
 linux-exec-row-test = ["linux-busybox-test", "azos_topology/linux-exec-row-test"]
 # The Linux driver server skeleton's row (`LXSRV.ELF`).
 lx-server = ["azos_topology/lx-server"]
+# Host canary: `placement::record_bound` writes nothing (`foreign_binding_is_placement`).
+placement-bound-norecord-canary = ["azos_topology/placement-bound-norecord-canary"]
 # The emitter (`src/bin/topo_emit.rs`, `make topology-files`) writes the
 # topology a kernel of one ISA builds, kernel-only rows included.
 emit-target-riscv64 = ["azos_topology/emit-target-riscv64"]
@@ -228,7 +234,7 @@ topo-reserved-canary = ["azos_topology/topo-reserved-canary"]
 wake-closure-canary = ["azos_topology/wake-closure-canary"]
 wake-open-canary = ["azos_topology/wake-open-canary"]
 topo-effect-lower-canary = ["azos_topology/topo-effect-lower-canary"]
-lx-usb-region-canary = ["azos_topology/lx-usb-region-canary"]
+lx-usb-region-canary = ["foreign-drivers-lx", "azos_topology/lx-usb-region-canary"]
 topo-same-lax-canary = ["azos_topology/topo-same-lax-canary"]
 # Placement canary: a move is committed without its record.
 placement-norecord-canary = ["azos_topology/placement-norecord-canary"]
