@@ -1,66 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Boot helpers for early aarch64 init.
-//!
-//! Today this module exposes a single helper, [`drop_to_el1`], the
-//! EL2→EL1 trampoline that's needed before any GICv3 sysreg /
-//! generic-timer / MMU programming runs at EL1 on QEMU virt and
-//! similar bare-metal entry environments where firmware (or QEMU
-//! itself) drops the kernel at EL2 by default.
-//!
-//! It lives in the arch crate so the kernel and any other bare-metal
-//! binary that links against `arch-aarch64` share the same one-shot
-//! trampoline instead of reimplementing it.
+//! [`drop_to_el1`]: EL2 to EL1 before GICv3, the timer, or the MMU.
+//! QEMU virt enters at EL2.
 
 #[cfg(target_arch = "aarch64")]
 use core::arch::global_asm;
 
-// EL2→EL1 trampoline. Called via `bl _azos_drop_to_el1` from EL2
-// code; the asm preserves the caller's LR, programs the minimum
-// set of sysregs EL1 needs to run safely, then ERETs into EL1 at
-// the saved LR. Clobbers x10-x12 — AAPCS-clean.
+// `bl _azos_drop_to_el1` from EL2. Preserves LR, ERETs to it at EL1h.
+// Clobbers x10-x12.
 //
-// With the hypervisor built in (cargo feature `hv`, Kconfig HV, derived from
-// VIRT) EL2 is kept, not given up: VBAR_EL2 points at the resident stub's
-// vector table (`ext/hv/stub.rs`), so an HVC from EL1 returns and any other
-// trap to EL2 parks with its syndrome recorded, instead of hanging on a vector
-// table that did not exist. `azos_hv_state` records that EL2 was kept, and
-// SP_EL2 is zeroed (the stub reads it to tell the host's HVC from a trap of a
-// guest). Every PE that enters at EL2 takes this trampoline (the primary, and
-// each PSCI CPU_ON secondary), so every PE gets the vectors. Without the
-// hypervisor none of that is done: VIRT none drops to EL1 as it always did,
-// and the stub's code is not in the image.
+// Feature `hv`: EL2 stays. `VBAR_EL2` is the stub, `SP_EL2` is 0 (the stub
+// tells a host HVC from a guest trap by it), `azos_hv_state` records that
+// EL2 was kept. Every PE that enters at EL2 takes this path. Without `hv`,
+// EL2 is dropped and the stub is not in the image.
 //
-// Sysreg setup, in order:
-//   VBAR_EL2 = _azos_hv_vectors the resident stub (above; hypervisor builds only)
-//   SP_EL2 = 0                 no guest runs (hypervisor builds only)
-//   HCR_EL2.RW=1               EL1 runs in AArch64
-//   HCR_EL2.API=APK=1          EL1 may use pointer-authentication keys/insns
-//   HCR_EL2 other bits = 0     defends vs stale TGE / E2H
-//   CPTR_EL2 = 0x22FF          RES1 bits set, every trap bit clear:
-//                              FP/SIMD, SVE and SME not trapped to
-//                              EL2 (B2-07 — see comment below)
-//   HCRX_EL2 = 0 | TCR2En      where FEAT_HCX: GCSEn 0 (no EL1&0 GCS);
-//                              TCR2En on a FEAT_TCR2 core, but with the
-//                              hypervisor stub (boot.S zeroes TCR2_EL1)
-//   CNTHCTL_EL2 EL1PCEN+PCTEN  EL1 may use the physical counter/timer (the
-//                              kernel itself runs on the VIRTUAL ones, which
-//                              EL1 reaches without any grant; kept so a
-//                              parked or foreign EL1 payload is unaffected)
-//   CNTVOFF_EL2 = CNTVOFF_INIT 0 — virtual count == physical count. The
-//                              kernel does not depend on it (it reads
-//                              CNTVCT_EL0, as ring 3 does); only the
-//                              `cntvoff-canary` feature sets it nonzero
-//   MDCR_EL2 = HPMN            EL1 sees every PMU counter, no debug or PMU
-//                              access trapped to EL2 (Linux's __init_el2_debug)
-//   ICC_SRE_EL2 SRE+Enable=1   EL1 may use GICv3 sysregs (only where
-//                              ID_AA64PFR0_EL1.GIC says they exist)
-//   SCTLR_EL1 = SCTLR_EL1_BOOT the boot word (sysregs), MMU off; boot.S
-//                              writes it again, with SPAN, on both paths
-//   CPACR_EL1.FPEN = 0b11      EL0/EL1 may use FP/SIMD/NEON
-//   SPSR_EL2 = 0x3C5           EL1h, DAIF masked (boot.S sets PAN)
-//   ELR_EL2 = LR               return into caller at EL1
-//   eret
+// Order: VBAR_EL2 and SP_EL2 (hv only); HCR_EL2.RW plus API/APK, other bits
+// 0 (a stale TGE/E2H); CPTR_EL2 = 0x22FF (RES1, FP/SVE/SME not trapped);
+// HCRX_EL2 GCSEn 0 and TCR2En where FEAT_HCX (boot.S zeroes TCR2_EL1 under
+// the stub); CNTHCTL_EL2 physical timer for a foreign EL1 (this kernel uses
+// the virtual timer, which needs no grant); CNTVOFF_EL2 = CNTVOFF_INIT
+// (`cntvoff-canary` is the only nonzero); MDCR_EL2 = HPMN (EL1 sees every
+// PMU counter); ICC_SRE_EL2 where the GIC sysregs exist; SCTLR_EL1_BOOT
+// (boot.S writes SPAN again); CPACR_EL1.FPEN = 0b11; SPSR_EL2 = 0x3C5
+// (EL1h, DAIF masked; boot.S sets PAN); ELR_EL2 = LR; eret.
 /// `CNTVOFF_EL2` as `_azos_drop_to_el1` leaves it: 0 — and a large nonzero
 /// offset under `cntvoff-canary`, the stand-in for firmware or a hypervisor
 /// that set one. A kernel stamping with the physical count while ring 3's
@@ -310,23 +272,14 @@ const _: () = assert!(
     !((cfg!(feature = "hv") || cfg!(feature = "hyp-monitor")) && cfg!(target_os = "none") && !azos_limits::A64_S1PIE_NEVER)
 );
 
-/// Drop the calling thread from EL2 to EL1.
-///
-/// On return, the caller is running at EL1h with DAIF masked and a
-/// minimal sysreg setup suitable for the existing aarch64 boot
-/// path: GICv3 sysregs and the physical timer are accessible,
-/// MMU is still off, FP/SIMD trap is cleared. The caller is
-/// responsible for checking `CurrentEL` first — calling this from
-/// EL1 will either undef-trap or behave undefined-ly.
+/// Drop from EL2 to EL1h, DAIF masked, MMU still off. GICv3 sysregs and the
+/// physical timer are reachable; the FP trap is clear. From EL1 the `mrs`/`msr`
+/// of EL2 registers is undefined.
 ///
 /// # Safety
 ///
-/// - The caller must be running at EL2.
-/// - The trampoline reads the link register (LR) on entry and
-///   uses it as the EL1 entry point. Any code that wraps this call
-///   in inline asm or otherwise mutates LR before the asm body
-///   runs will return to the wrong address — call it from a plain
-///   Rust callsite that uses the standard AAPCS `bl` lowering.
+/// Caller is at EL2. The trampoline returns to the LR it reads on entry, so
+/// call it with an ordinary `bl`, not after inline asm that has moved LR.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 pub unsafe fn drop_to_el1() {
@@ -336,10 +289,7 @@ pub unsafe fn drop_to_el1() {
     unsafe { _azos_drop_to_el1() }
 }
 
-/// Host-build stub so the trait surface compiles cross-target. A
-/// non-aarch64 target should never reach this; the panic catches
-/// any accidental call (e.g. from a test that forgot to gate the
-/// arch crate).
+/// Host-build stub.
 #[cfg(not(target_arch = "aarch64"))]
 pub unsafe fn drop_to_el1() {
     unreachable!("drop_to_el1() is aarch64-only")

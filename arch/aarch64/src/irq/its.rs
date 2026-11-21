@@ -1,49 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! GICv3 ITS (Interrupt Translation Service) — PCI MSI/MSI-X → LPI
-//! delivery.
+//! GICv3 ITS: a PCI MSI-X write to `GITS_TRANSLATER` becomes an LPI
+//! (INTID >= [`crate::irq::gic::LPI_INTID_BASE`]). Command queue, the
+//! Devices `GITS_BASERn` table, one ITT per device. A wrong opcode or bit
+//! range does not fault; it maps nothing.
 //!
-//! Companion to `gic.rs`'s new LPI section (redistributor PROPBASER/
-//! PENDBASER/EnableLPIs — see that module's doc for the memory-attribute
-//! decision the two share). This module owns the ITS side: the command
-//! queue, the Devices `GITS_BASERn` table, and one Interrupt Translation
-//! Table (ITT) per PCI device. Together they let a virtio-net-pci
-//! (or any MSI-X) device's write to `GITS_TRANSLATER` turn into an LPI
-//! (INTID >= [`crate::irq::gic::LPI_INTID_BASE`]) delivered to a CPU interface.
+//! One collection (id 0, boot CPU). `GITS_TYPER.HCC >= 1` keeps it in
+//! hardware; `HCC == 0` (QEMU virt) needs a one-page Collection table, or
+//! [`ItsError::NoCollectionCapacity`] when no slot has that type. More
+//! collections (one per hart) are not here.
 //!
-//! # Register offsets / command opcodes — verified, not recalled
-//!
-//! Every constant below was cross-checked against Linux v7.2.7's
-//! `include/linux/irqchip/arm-gic-v3.h` and the `its_encode_*`/
-//! `its_build_*_cmd` bodies in `drivers/irqchip/irq-gic-v3-its.c`
-//! (elixir.bootlin.com, this session) rather than trusted from memory —
-//! a wrong command opcode or bit range does not fault, it silently maps
-//! nothing, which is exactly the failure mode this driver's absence already
-//! meant ("MSIs have nowhere to go").
-//!
-//! # Scope (stage 1a, matches the brief's incremental structure)
-//!
-//! - **One collection (id 0, bound to the boot CPU).** `GITS_TYPER.HCC`
-//!   (Hardware Collection Count) says how many collections the ITS holds
-//!   internally. With `HCC >= 1` collection 0 lives in hardware; with
-//!   `HCC == 0` (QEMU `virt`'s ITS) [`ItsDriver::init`] programs a one-page
-//!   memory-backed table in the `GITS_BASERn` slot of Type Collection, and
-//!   returns [`ItsError::NoCollectionCapacity`] only if no such slot exists.
-//!   Multi-CPU LPI routing (more collections, one per hart) is follow-up
-//!   work, not
-//!   this stage's acceptance criterion (one virtio-net-pci device's
-//!   MSI-X vectors landing as LPIs).
-//! - **No Indirect device table.** [`MAX_DEVICES`] is small (this
-//!   stage's device list is "the one virtio-net-pci function" plus
-//!   headroom); a direct (non-indirect) `GITS_BASERn` table sized for
-//!   `MAX_DEVICES * entry_size` fits in one 4 KiB page on every QEMU
-//!   `virt` entry-size this driver has seen, and [`ItsDriver::init`]
-//!   checks that rather than assuming it.
-//! - **One command at a time, synchronously.** Every mapping call issues
-//!   its command(s), a `SYNC`, and polls `GITS_CREADR` to completion
-//!   before returning — no batching, no async completion tracking. Wrong
-//!   for a hot path; irrelevant here, since device/vector mapping happens
-//!   a handful of times at boot, not per-packet.
+//! No indirect device table: [`MAX_DEVICES`] times the hardware entry size
+//! fits one 4 KiB page on QEMU virt, and [`ItsDriver::init`] checks that.
+//! Each map issues its commands, a `SYNC`, and polls `GITS_CREADR`.
 
 #[path = "gic_fmt.rs"]
 mod fmt;
@@ -52,45 +21,24 @@ pub use fmt::*;
 #[cfg(any(target_arch = "aarch64", test))]
 use super::gic;
 
-// ──────────────────────────────────────────────────────────────────────────
-// Pure decode/encode — no `target_arch` gate (see `gic.rs`'s own header
-// comment for exactly why that matters on this project: the host test
-// target is `aarch64-apple-darwin`, where `target_arch = "aarch64"` is
-// true but EL1-only asm is not legal at EL0).
-// ──────────────────────────────────────────────────────────────────────────
+// Pure decode/encode. Not gated on `target_arch` alone: the host is
+// aarch64 at EL0.
 
-/// PCI RequesterID convention used as the ITS `DeviceID`: `bus<<8 |
-/// device<<3 | function`. Matches `azos_pci::Bdf`'s own field masks
-/// (`device` 0..=31, `function` 0..=7) — callers on the PCI side should
-/// build this from a `Bdf` rather than pack the fields by hand a second
-/// time (see `A2-pci.diff`, delivered to A1, for the arch hook that does
-/// exactly that).
+/// ITS `DeviceID` in the PCI RequesterID packing: `bus<<8 | device<<3 | function`.
 pub const fn device_id(bus: u8, device: u8, function: u8) -> u32 {
     ((bus as u32) << 8) | (((device & 0x1f) as u32) << 3) | ((function & 0x07) as u32)
 }
 
-/// Physical address the ITS/redistributor must be given for a kernel
-/// static. The aarch64 kernel runs in the TTBR1 upper half
-/// (`crate::mmu::KERNEL_VA_OFFSET`, `phys_to_virt(pa) = pa | OFFSET`), so a
-/// `'static`'s address is a HIGH virtual address, not the physical one the
-/// GIC's table walker uses. Masking the offset back off is exact for a VA
-/// produced by that OR and idempotent on an already-low address — the same
-/// idiom `crates/core/mm::addr::virt_to_phys` uses, which this crate cannot
-/// depend on. An image address of a slid kernel (Kconfig `KASLR`) is not such
-/// a VA: [`crate::mmu::kaslr::kva_to_pa`] takes it through the image bias.
-/// (This driver used to pass `addr_of!(STATIC) as u64` straight through,
-/// under a stated identity-mapping assumption that stopped being true when
-/// the kernel moved into TTBR1.)
+/// Physical address of a kernel static for the ITS table walker. A
+/// `'static` is a TTBR1 VA (`pa | KERNEL_VA_OFFSET`), not the PA. A KASLR
+/// image address is not that OR; [`crate::mmu::kaslr::kva_to_pa`] applies
+/// the image bias.
 pub fn kva_to_pa(va: u64) -> u64 {
     crate::mmu::kaslr::kva_to_pa(va)
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Driver — target_arch-gated (see `gic.rs`'s header comment for why: the
-// host test target is `aarch64-apple-darwin`, `target_arch = "aarch64"`
-// there too, so anything that touches real MMIO or EL1-only state lives
-// only behind this gate, never reachable from `cargo test`).
-// ──────────────────────────────────────────────────────────────────────────
+// MMIO and EL1 state. `target_arch` alone is true on the host, so this
+// stays behind the bare-metal gate.
 
 /// ITS MMIO base for `qemu-system-aarch64 -M virt,gic-version=3,its=on`
 /// (QEMU's `virt_memmap[VIRT_GIC_ITS]`). Same caveat as `gic.rs`'s
@@ -187,10 +135,8 @@ pub enum ItsError {
     /// Every `GITS_BASERn` register's reset `Type` came back
     /// != [`BASER_TYPE_DEVICE`] — no slot for the Devices table.
     NoDeviceBaser,
-    /// The hardware-defined `EntrySize` times [`MAX_DEVICES`] does not
-    /// fit the single page [`DeviceTable`] provides — a real board with
-    /// an unusually wide device-table entry would need a bigger (or
-    /// indirect) table, which this stage-1a driver does not build.
+    /// `EntrySize * MAX_DEVICES` does not fit [`DeviceTable`]'s one page.
+    /// This driver does not build an indirect table.
     DeviceTableTooSmall,
     /// `GITS_TYPER.HCC == 0` AND no `GITS_BASERn` slot of Type
     /// Collection — the ITS can hold no collection at all.
@@ -198,12 +144,10 @@ pub enum ItsError {
     /// [`MAX_DEVICES`] already-mapped devices; [`ItsDriver::map_device`]
     /// has no free ITT slot left.
     TooManyDevices,
-    /// A command queue drain ([`GITS_CREADR`] catching up to
-    /// `GITS_CWRITER`) or `GITS_CTLR.Quiescent` did not happen within
-    /// [`ITS_MAX_SPINS`] — the canary this driver's own acceptance test
-    /// (unmap the device, or skip `MAPTI`) is expected to trip
-    /// differently (count stays 0, not a timeout) but a genuinely wedged
-    /// ITS surfaces here instead of hanging boot forever.
+    /// `GITS_CREADR` did not catch `GITS_CWRITER`, or `Quiescent` did not
+    /// arrive, within [`ITS_MAX_SPINS`]. The canary (device unmapped, or
+    /// `MAPTI` skipped) leaves the LPI count at 0; a timeout here is a
+    /// wedged ITS, not that canary.
     CommandTimedOut,
     /// The monitor that owns the ITS refused the call.
     Refused,
@@ -419,14 +363,8 @@ impl ItsDriver {
         }
         debug_assert!(slot < self.n_devices);
         debug_assert!(lpi_intid >= gic::LPI_INTID_BASE);
-        // Canary hook (the ITS acceptance test) — see this
-        // crate's Cargo.toml `its-skip-mapti` feature doc. Skipping the
-        // MAPTI submission below must be the ONLY thing this feature
-        // changes: the device is still registered (`map_device` above
-        // ran), the ITS is still enabled, only the one command that would
-        // have made an EventID resolve to an LPI never goes out — so the
-        // failure this produces is "count stays 0", not a boot fault or a
-        // compile error, matching the acceptance criterion's own wording.
+        // Canary (`its-skip-mapti`): the device stays mapped and the ITS
+        // stays enabled; only MAPTI is omitted, so the LPI count stays 0.
         #[cfg(feature = "its-skip-mapti")]
         {
             let _ = (event_id, lpi_intid);
@@ -476,13 +414,9 @@ impl ItsDriver {
         }
     }
 
-    /// Issue `SYNC` for this driver's one collection target, then poll
-    /// `GITS_CREADR` until it catches up with the last `CWRITER` write —
-    /// the acceptance criterion's canary (device unmapped in the ITS, or
-    /// `MAPTI` skipped) manifests as the per-vector LPI count staying 0,
-    /// NOT as this timing out, so [`ItsError::CommandTimedOut`] here
-    /// means the ITS itself is wedged, a different failure than the
-    /// canary exercises.
+    /// `SYNC`, then poll `GITS_CREADR` up to `CWRITER`. The canary (device
+    /// unmapped, or `MAPTI` skipped) is a zero LPI count, not
+    /// [`ItsError::CommandTimedOut`].
     fn drain(&mut self) -> Result<(), ItsError> {
         self.submit(cmd_sync(self.target));
         let mut spins = 0u32;
@@ -506,10 +440,7 @@ impl ItsDriver {
 mod tests {
     use super::*;
 
-    /// **With a monitor behind it the driver touches no register**, and what it
-    /// asks is what the monitor is told: the redistributor layout at init, a
-    /// device id, an event and an LPI. A refusal is an error, never a retry that
-    /// reaches the hardware (a touched register here would be a bus fault).
+    /// A refusal is an error. A register touch here would be a bus fault.
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn an_its_a_monitor_owns_is_driven_by_calls_only() {
@@ -612,7 +543,6 @@ mod tests {
         assert_eq!(inv[0] & 0xff, GITS_CMD_INV as u64);
         assert_eq!(clear[0] & 0xff, GITS_CMD_CLEAR as u64);
         assert_eq!(discard[0] & 0xff, GITS_CMD_DISCARD as u64);
-        // Same devid/event_id encoding underneath every one of the three.
         assert_eq!(inv[0] & !0xffu64, clear[0] & !0xffu64);
         assert_eq!(inv[1], clear[1]);
         assert_eq!(clear[0] & !0xffu64, discard[0] & !0xffu64);
@@ -673,7 +603,7 @@ mod tests {
 
     #[test]
     fn cbaser_value_masks_phys_base_to_the_4k_aligned_field() {
-        let v = cbaser_value(0x4020_0FFF, 0, true); // low 12 bits must be dropped
+        let v = cbaser_value(0x4020_0FFF, 0, true);
         assert_eq!(v & genmask(51, 12), 0x4020_0000);
     }
 

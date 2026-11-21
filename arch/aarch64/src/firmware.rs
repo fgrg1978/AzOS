@@ -1,25 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The calls into the firmware: PSCI v1.0 (Power State Coordination
-//! Interface) and Arm semihosting.
+//! PSCI v1.0 (`ARM DEN 0022D.b` Table 5-1) and Arm semihosting.
 //!
-//! # PSCI
-//!
-//! ARM's standard SMC/HVC interface for shutdown, reboot, and
-//! starting secondary CPUs. Function IDs from `ARM DEN 0022D.b`
-//! Table 5-1.
-//!
-//! **Conduit selection.** PSCI calls can travel through either
-//! `SMC` (handled by EL3 firmware — TF-A, OP-TEE) or `HVC`
-//! (handled by EL2 — a hypervisor or, in our case, QEMU's
-//! built-in PSCI emulator). The right one depends on the
-//! platform: real hardware with ATF wants SMC; QEMU `-machine
-//! virt` defaults to HVC (psci-conduit=hvc). We expose a runtime
-//! selector so both work without a recompile.
-//!
-//! Default = HVC, which is what QEMU virt expects. Call
-//! [`set_conduit`] before any PSCI call to switch to SMC on
-//! platforms with EL3 firmware.
+//! Calls go by `SMC` (EL3 firmware) or `HVC` (EL2; QEMU virt's
+//! default). Default is HVC. [`set_conduit`] before the first call
+//! selects SMC where EL3 owns PSCI.
 
 /// PSCI function IDs (32-bit + SMC32 convention; 64-bit variants
 /// add `0x40000000` to the FID).
@@ -166,21 +151,13 @@ pub fn cpu_on(target_cpu: u64, entry_point_phys: u64, context_id: u64) -> i32 {
     psci_call(PSCI_CPU_ON_64, target_cpu, entry_point_phys, context_id) as i32
 }
 
-// ── Deep idle: CPU_SUSPEND, standby, retention and power-down ───────────────
-//
-// `Cpu::cpu_idle(depth)` enters the platform's `depth`-th idle state (device
-// tree `cpu-idle-states`, in order) with `CPU_SUSPEND(arm,psci-suspend-param)`.
-// A STANDBY or RETENTION state (power_state StateType 0) keeps the PE's whole
-// context: the call returns on a wake-up event and execution goes on after it,
-// as after a `wfi`. A POWER-DOWN state (StateType 1) loses it and resumes at
-// the entry point given to the call, with the MMU off: the PE keeps its
-// context in its `SaveArea` first, and resumes at the SECONDARY entry, which
-// restores it (below). That needs the resume entry the kernel registers with
-// [`set_resume`] (Kconfig `CPU_IDLE_POWERDOWN`); until it has, such a state is
-// treated as absent, and the CPU enters the deepest standby state at or below
-// the depth asked for, else `wfi`. A state with `local-timer-stop` stays
-// absent either way: the PE's timer stops in it and nothing else wakes the PE
-// for its own deadline.
+// `CPU_SUSPEND`: StateType 0 (standby/retention) returns in place, like `wfi`.
+// StateType 1 (power-down) loses context and resumes at the entry point with
+// the MMU off, so the PE saves into its `SaveArea` and comes back through the
+// secondary entry. Until [`set_resume`] (`CPU_IDLE_POWERDOWN`), a power-down
+// state is treated as absent and the deepest standby at or below the depth is
+// used, else `wfi`. `local-timer-stop` stays absent: the PE timer stops and
+// nothing else wakes it for its own deadline.
 
 /// Idle states per CPU the ladder keeps: the device tree reader's
 /// `cpu-idle-states` bound (`azos_dtb::DT_ENERGY_CPU_IDLE`).
@@ -410,13 +387,8 @@ impl IdleLadder {
     }
 }
 
-// ── A PE that stops and starts again (CPU hotplug) ──────────────────────────
-//
-// `CPU_OFF` ends the calling PE: it returns only with an error, and the PE is
-// `OFF` until another PE starts it with `CPU_ON`. The kernel stops a PE through
-// [`stop_current`], which keeps its context first, so a later `CPU_ON` at the
-// secondary entry resumes it where it stopped (the saved-context path below)
-// instead of booting it from nothing.
+// `CPU_OFF` returns only on error; the PE stays off until `CPU_ON`.
+// [`stop_current`] saves context first, so that `CPU_ON` resumes it.
 
 /// `AFFINITY_INFO` values (`ON`, `OFF`, `ON_PENDING`).
 pub const AFFINITY_ON: i32 = 0;
@@ -461,22 +433,15 @@ pub unsafe fn stop_current() -> isize {
     unsafe { save_and_run(hart_now(), finish_cpu_off, 0) }
 }
 
-// ── Saved context: a power-down state, a stopped PE ─────────────────────────
-//
-// A PE that loses its context (a power-down `CPU_SUSPEND`, or a stop the kernel
-// will undo) leaves it in its slot (the table given to [`set_resume`]) and is started again at the
-// SECONDARY entry (`_aarch64_secondary_entry`, `kernel/src/entry/aarch64/asm/
-// boot.S`), the same symbol `CPU_ON` boots every secondary PE through: past
-// the EL drop, the per-PE registers, the boot stack, the MMU and the signed
-// returns, the entry asks [`resume_area`] for a slot to restore, and
-// a PE without one goes on to `secondary_main` as before. Restoring is
-// `azos_cpu_resume_restore` (`kernel/src/entry/aarch64/resume.rs`): `TTBR0_EL1`
-// (the entry has put the kernel table there, the idle task may be on another),
-// the EL0 thread registers, then the registers the AAPCS64 keeps across a call,
-// `sp` and `lr`, and it returns [`RESUMED`] from `azos_cpu_save_run`.
-//
-// The save side cleans the slot to the point of coherency before the firmware
-// call: a power-down loses the PE's caches, and the entry reads it back.
+// A power-down or a stop the kernel will undo stores its context in the
+// [`set_resume`] slot and restarts at `_aarch64_secondary_entry` (the same
+// `CPU_ON` path). After the EL drop, MMU and signed returns, the entry
+// restores a slot via [`resume_area`]; none means `secondary_main`.
+// `azos_cpu_resume_restore` reloads `TTBR0_EL1` (the idle task may not be on
+// the kernel table the entry installed), the EL0 thread registers, the
+// AAPCS64 callee-saves, `sp` and `lr`, and returns [`RESUMED`].
+// The save cleans the slot to the point of coherency: power-down drops the
+// PE's caches, and the entry reads the slot back.
 //
 // What is NOT kept, and so is redone by the resume hook ([`set_resume`]): the
 // interrupt controller's per-PE state and the timer (the secondary start's
@@ -692,16 +657,10 @@ pub fn cpu_suspend_powerdown(power_state: u32) -> i32 {
     }
 }
 
-// ── System suspend: SYSTEM_SUSPEND, to RAM ─────────────────────────────────
-//
-// `SYSTEM_SUSPEND(entry_point_address, context_id)` (PSCI 1.0) puts the whole
-// machine in its deepest state with the calling CPU the only one on. It does
-// not return when it works: the CPU restarts at the entry point with the MMU
-// and caches off and `context_id` in X0, like a `CPU_ON` target, having lost
-// its context. A return is therefore an error code. The kernel does not call
-// it unless it has an entry point (`RESUME_ENTRY`) that restores the context
-// saved before the call; none exists yet, which is the refusal the sequence
-// (`azos_drv_power::pm::suspend`) reports as `NoResumeEntry`.
+// `SYSTEM_SUSPEND` (PSCI 1.0) puts the machine in its deepest state with only
+// the calling CPU on. Success does not return: the CPU restarts at the entry
+// point, MMU and caches off, `context_id` in X0. A return is an error. The
+// kernel refuses the call while [`RESUME_ENTRY`] is `None` (`NoResumeEntry`).
 
 /// The physical address `SYSTEM_SUSPEND` resumes the CPU at: the trampoline
 /// that turns the MMU back on and returns into the saved context. None yet.
@@ -756,11 +715,7 @@ pub fn system_suspend(entry_point_phys: u64, context_id: u64) -> i32 {
     psci_call(PSCI_SYSTEM_SUSPEND_64, entry_point_phys, context_id, 0) as i32
 }
 
-// ── Return-code decoding ────────────────────────────────────────────────
-
-/// Decoded `PSCI_CPU_ON_64` outcome — the form a caller actually wants to
-/// match on, rather than comparing a raw `i32` against the `PSCI_*`
-/// constants by hand at every call site.
+/// Decoded `PSCI_CPU_ON_64` outcome.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CpuOnOutcome {
     /// `PSCI_OK` — the target PE is now running at the given entry point.
@@ -782,22 +737,12 @@ pub enum CpuOnOutcome {
     Unknown(i32),
 }
 
-/// Decode a raw PSCI return value (as read from X0) into a
-/// [`CpuOnOutcome`]. Pure — no `target_arch` gate, no
-/// `core::arch::asm!` — safe to run on any host, including this
-/// project's Apple Silicon dev machines where `cargo test`'s own target
-/// (`aarch64-apple-darwin`) makes `target_arch = "aarch64"` true (see
-/// `gic.rs`'s header comment on the same trap).
+/// Decode X0 into a [`CpuOnOutcome`]. Pure, so a host test can call it.
 ///
-/// Takes the UNTRUNCATED 64-bit return rather than an already-narrowed
-/// `i32` and truncates it here via `as i32`: PSCI's calling convention
-/// defines the status as a signed 32-bit value in the low word of X0 and
-/// requires firmware to sign-extend it into the rest of the register, but
-/// not every implementation does. `as i32` on a `u64`/`i64` keeps the low
-/// 32 bits regardless of what the high 32 held, so a firmware that
-/// zero-extended `-4` into `0x0000_0000_FFFF_FFFC` decodes identically to
-/// one that properly sign-extended it into `0xFFFF_FFFF_FFFF_FFFC` —
-/// tested explicitly below rather than assumed.
+/// Truncates with `as i32`: the status is a signed 32-bit value in the low
+/// word. Firmware should sign-extend it, but a zero-extended `-4`
+/// (`0x0000_0000_FFFF_FFFC`) must decode the same as
+/// `0xFFFF_FFFF_FFFF_FFFC`.
 pub fn decode_cpu_on(raw_x0: i64) -> CpuOnOutcome {
     match raw_x0 as i32 {
         PSCI_OK => CpuOnOutcome::Success,
@@ -814,24 +759,16 @@ pub fn decode_cpu_on(raw_x0: i64) -> CpuOnOutcome {
     }
 }
 
-/// [`cpu_on`] + [`decode_cpu_on`] in one call — the form SMP bring-up
-/// code actually wants (match on outcome, not compare a raw code against
-/// constants at every call site). `cpu_on` itself returns the raw code
-/// (`api_impl`'s `hart_start` reads it).
+/// [`cpu_on`] decoded. `cpu_on` itself still returns the raw code
+/// (`hart_start` reads it).
 #[cfg(target_arch = "aarch64")]
 pub fn cpu_on_checked(target_cpu: u64, entry_point_phys: u64, context_id: u64) -> CpuOnOutcome {
     decode_cpu_on(cpu_on(target_cpu, entry_point_phys, context_id) as i64)
 }
 
-// ── Platform reset (firmware without PSCI) ──────────────────────────────
-//
-// A board whose firmware has no PSCI (the Raspberry Pis below the Pi 4 boot
-// through the VideoCore's spin table, and their tree has no `/psci` node)
-// resets through a device instead: the kernel installs that device's handler
-// here when the hardware bus binds it (the BCM2835 PM watchdog,
-// `azos_wdt::pm_reset`). [`system_reset`] and [`system_off`] call it
-// only when the tree named no PSCI conduit: where the firmware has PSCI, PSCI
-// answers, as on Linux, whose PSCI restart handler outranks the watchdog's.
+// No `/psci` node (VideoCore spin-table boards): reset goes through the
+// handler the bus installs (BCM2835 PM watchdog). [`system_reset`] and
+// [`system_off`] call it only when the tree named no PSCI conduit.
 
 azos_common::ro_hook! {
     /// The reset handler of a board without PSCI: `true` powers off, `false`
@@ -889,56 +826,23 @@ pub fn system_reset() -> ! {
     }
 }
 
-// ── B2-06: conduit auto-detection ───────────────────────────────────────────
-//
-// The hardcoded HVC default above is right for QEMU virt without
-// `virtualization=on` (entry at EL1, no real EL2 — see
-// `select_conduit_from_entry_el`), but wrong once the guest has a real
-// EL2 above EL1: `HVC` from EL1 then traps to *our own* EL2, which has
-// no VBAR_EL2 handler, and hangs (see `mmu/boot.rs`'s CPTR_EL2 comment for
-// the sibling bug this wave also fixed). Linux avoids hardcoding
-// either conduit at all — it reads the `/psci` node's `method`
-// property out of the FDT the boot protocol hands it in x0. We do the
-// same as the primary path, and fall back to an entry-EL heuristic
-// only when there's no usable FDT.
+// Conduit from the FDT `method`, else from the entry EL. HVC from EL1
+// with a real EL2 traps to this kernel's VBAR_EL2, which has no handler.
 
 /// Find the PSCI conduit from the `/psci` node's `method` property in
 /// a flattened devicetree (`"hvc"` or `"smc"`), and apply it via
 /// [`set_conduit`]; a well-formed tree with no `/psci` node at all selects
 /// [`Conduit::None`] (no PSCI firmware, a Raspberry Pi 3).
 ///
-/// Every offset this walk touches is checked against the header's own
-/// declared bounds — `size_dt_struct` for the struct walk, `size_dt_strings`
-/// for property names, both in turn checked against `totalsize` — before it
-/// is read via `[u8]::get`, never raw indexing — a truncated, corrupt, or
-/// adversarial FDT just makes the lookup return `false` at the first bad
-/// offset, never a panic or an out-of-bounds read. Node/property-name
-/// lengths are additionally capped (`MAX_NAME_LEN`) so a blob that never
-/// places a NUL can't turn the scan into an unbounded one, and node nesting
-/// is capped (`MAX_DEPTH`) so a blob with no matching `END_NODE` can't
-/// either.
+/// Offsets are checked against `size_dt_struct` / `size_dt_strings` and
+/// `totalsize`, then read through `[u8]::get`. Name length and nesting are
+/// capped (`MAX_NAME_LEN`, `MAX_DEPTH`). A bad blob returns `false`.
+/// `nameoff` past the strings block fails closed even when it still sits
+/// inside `totalsize`.
 ///
-/// Audited against the DTB parser's own adversarial checklist
-/// (header/bounds consistency, unterminated nodes, property lengths past
-/// the end, string-table offsets outside the strings block, depth,
-/// arithmetic): every arithmetic step already used `checked_add`/
-/// `checked_sub` and every read went through `.get()`, so no input can
-/// panic or read out of bounds. The one real gap this audit closed: neither
-/// `strings` nor the struct walk was bounded by the header's OWN
-/// `size_dt_strings`/`size_dt_struct` fields (only by `totalsize`), so a
-/// property's `nameoff` landing past the true strings block — but still
-/// inside the blob — resolved against whatever bytes followed it instead of
-/// failing closed. Not independently exploitable (the caller of this
-/// function already controls the whole blob, so crafting a real `method`
-/// property costs nothing extra over exploiting this), but it is a spec-
-/// conformance gap this audit is specifically checking for, so it is
-/// closed rather than left as a note.
-///
-/// Returns `true` iff a `method` property naming a conduit we
-/// recognise (`"hvc"` / `"smc"`) was found under a node named `psci`
-/// or `psci@...` and applied. `fdt_ptr == 0`, a bad magic, or any
-/// malformed structure returns `false` — the caller is expected to
-/// fall back to [`select_conduit_from_entry_el`] in that case.
+/// `true` when a `psci` node's `method` is `"hvc"` or `"smc"` and applied,
+/// or the tree has no PSCI node ([`Conduit::None`]). Otherwise `false`;
+/// the caller falls back to [`select_conduit_from_entry_el`].
 ///
 /// # Safety
 ///
@@ -1122,38 +1026,17 @@ pub unsafe fn select_conduit_from_fdt(fdt_ptr: u64) -> bool {
 /// nothing usable — no valid FDT pointer, or a `/psci` node without a
 /// recognised `method` property.
 ///
-/// QEMU virt's PSCI is emulated by QEMU itself, not by real EL3/EL2
-/// firmware, and which conduit it services depends on whether the
-/// guest was given an EL2 at all:
-///   - No EL2 (`virtualization=on` not set — entry lands directly at
-///     EL1): there's no real EL2 for `HVC` to trap to, so QEMU
-///     intercepts it itself as the PSCI service call. → HVC (this is
-///     also `set_conduit`'s own default, and the config every
-///     existing gate row before this wave exercised).
-///   - EL2 present (`virtualization=on` — entry at EL2, we drop to
-///     EL1 via `boot::drop_to_el1`): `HVC` from EL1 is now a real
-///     architectural trap to *our own* EL2, which has no handler —
-///     see the CPTR_EL2 comment in `mmu/boot.rs` for the sibling failure
-///     mode. QEMU's PSCI shim answers `SMC` instead in this
-///     configuration. → SMC.
-///
-/// `entered_at_el2` must be captured by the caller at the very top of
-/// `_start` (before `_azos_drop_to_el1` runs, which is the only
-/// place `CurrentEL` still reads the boot-time value).
+/// No EL2: QEMU intercepts `HVC` itself, so the conduit is HVC. EL2
+/// present: `HVC` from EL1 traps to this kernel's EL2, which has no
+/// handler, and QEMU's shim answers `SMC`. `entered_at_el2` is `CurrentEL`
+/// before `_azos_drop_to_el1`.
 #[cfg(target_arch = "aarch64")]
 pub fn select_conduit_from_entry_el(entered_at_el2: bool) {
     set_conduit(if entered_at_el2 { Conduit::Smc } else { Conduit::Hvc });
 }
 
-// ── Semihosting ──────────────────────────────────────────────────────────
-//
-// Arm semihosting, the one call the kernel makes: `SYS_EXIT` with a status.
-//
-// QEMU's aarch64 `virt` machine has no power-off device that carries a
-// status (PSCI `SYSTEM_OFF` exits 0 whatever happened), so the ktest runner
-// leaves through semihosting when Kconfig KTEST_SEMIHOSTING_EXIT is on.
-// QEMU must run with `-semihosting-config enable=on,target=native`;
-// without it `HLT #0xF000` is an undefined instruction at EL1.
+// Semihosting `SYS_EXIT`: PSCI `SYSTEM_OFF` cannot carry a status.
+// `HLT #0xF000` is undefined unless QEMU was started with semihosting.
 
 /// End the emulator with exit status `code`. Does not return; if the call
 /// comes back (a host that ignores it), park with interrupts masked.

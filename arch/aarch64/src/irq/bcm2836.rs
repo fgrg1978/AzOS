@@ -1,46 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Raspberry Pi 2/3 interrupt controllers, for a machine with no GIC: the
-//! BCM2836 ARM-local controller (`brcm,bcm2836-l1-intc`: per-core timer
-//! interrupts, four mailboxes per core, the PMU, and the line the GPU's
-//! interrupts arrive on) and behind it the BCM2835 "armctrl" controller
-//! (`brcm,bcm2836-armctrl-ic`: the peripherals' 72 lines in three banks).
+//! BCM2836 local controller and BCM2835 armctrl, for a machine with no GIC.
+//! [`select`] runs when the device tree names both; `irq::gic` then keeps
+//! GIC INTIDs:
 //!
-//! The boot selects it ([`select`]) when the device tree names both nodes;
-//! `azos_irq::gic` makes the choice. Every `irq::gic` function then
-//! comes here, so the callers (the IRQ handler, the IPI sender, the console
-//! and ring-3 line bindings) keep the GIC's vocabulary of INTIDs:
+//! | INTID    | source |
+//! |----------|--------|
+//! | 0..=15   | SGI `n`: bit `n` of the target core's mailbox 0 |
+//! | 23       | PMU (local source 9) |
+//! | 26, 27   | EL2 physical timer, virtual timer (local 2, 3) |
+//! | 29, 30   | secure and non-secure EL1 physical timers (local 0, 1) |
+//! | 32 + `h` | armctrl line `h = bank * 32 + n` (bank 0: eight ARM lines) |
 //!
-//! | INTID      | source                                                      |
-//! |------------|-------------------------------------------------------------|
-//! | 0..=15     | SGI `n`: bit `n` of the target core's mailbox 0             |
-//! | 23         | the PMU (local source 9)                                    |
-//! | 26, 27     | the EL2 physical timer, the virtual timer (local 2, 3)      |
-//! | 29, 30     | the secure and non-secure EL1 physical timers (local 0, 1)  |
-//! | 32 + `h`   | armctrl line `h = bank * 32 + n` (bank 0: the ARM block's   |
-//! |            | eight, banks 1 and 2: GPU interrupts 0..31 and 32..63)      |
-//!
-//! The PPI numbers are the ones the generic timer's and the PMU's GIC
-//! bindings use, so `PPI_VIRT_TIMER` means the same line on either machine.
-//!
-//! What differs from a GIC: no priorities, no trigger configuration (every
-//! line is a level), and no per-line routing. The GPU's interrupts go to one
-//! core together (`GPU_INT_ROUTING`, core 0 at reset, which is left as is);
-//! a bind to another core is enabled where it is. An SGI is acknowledged when
-//! it is read ([`iar`] clears its mailbox bit), so the end of an interrupt
-//! ([`eoir`]) has nothing to write.
-//!
-//! References: BCM2836 "ARM Quad A7 core" (QA7) for the local block; BCM2835
-//! ARM Peripherals §7 for armctrl; Linux `irq-bcm2836.c` and `irq-bcm2835.c`
-//! for how the two are walked. The pure halves (the INTID mapping, the
-//! pending-word decode) compile everywhere so the host tests run them as
-//! written; only the MMIO is `aarch64`-gated.
+//! PPI numbers match the GIC bindings. No priorities, no trigger config
+//! (every line is level), no per-line routing. GPU interrupts share one
+//! core (`GPU_INT_ROUTING`, core 0 at reset). An SGI is acknowledged in
+//! [`iar`], so [`eoir`] writes nothing. QA7 §4; BCM2835 ARM Peripherals §7.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-// ──────────────────────────────────────────────────────────────────────────
 // Local controller registers (QA7 §4)
-// ──────────────────────────────────────────────────────────────────────────
 
 const LOCAL_PMU_ROUTE_SET: usize = 0x10;
 const LOCAL_PMU_ROUTE_CLR: usize = 0x14;
@@ -61,9 +40,7 @@ const LOCAL_MAILBOX0_CLR0: usize = 0xC0;
 const SRC_MAILBOX0: u32 = 1 << 4;
 const SRC_GPU: u32 = 1 << 8;
 
-// ──────────────────────────────────────────────────────────────────────────
 // armctrl registers (BCM2835 ARM Peripherals §7.5, from the node's `reg`)
-// ──────────────────────────────────────────────────────────────────────────
 
 const ARM_PENDING_BASIC: usize = 0x00;
 const ARM_PENDING1: usize = 0x04;
@@ -81,9 +58,7 @@ pub const ARMCTRL_LINES: u32 = 3 * BANK_LINES;
 /// records, so ring 3 cannot bind past it.
 pub const INTID_LIMIT: u32 = 32 + ARMCTRL_LINES;
 
-// ──────────────────────────────────────────────────────────────────────────
 // Pure mapping — no `target_arch` gate
-// ──────────────────────────────────────────────────────────────────────────
 
 /// The INTID of a local source (`brcm,bcm2836-l1-intc`'s first cell). The
 /// mailboxes (4..7) are SGIs, not named by a source number; the GPU line (8)
@@ -207,9 +182,7 @@ pub const fn decode_source(src: u32, mbox: u32) -> Source {
     Source::None
 }
 
-// ──────────────────────────────────────────────────────────────────────────
 // Selection
-// ──────────────────────────────────────────────────────────────────────────
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOCAL: AtomicUsize = AtomicUsize::new(0);
@@ -243,9 +216,7 @@ pub fn windows() -> [(usize, usize); 2] {
     ]
 }
 
-// ──────────────────────────────────────────────────────────────────────────
 // MMIO
-// ──────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_arch = "aarch64")]
 #[inline]

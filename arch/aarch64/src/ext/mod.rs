@@ -4,8 +4,7 @@
 
 /// The words the task switch keeps per task (pure, so a host suite pins them).
 pub mod callee_saved;
-/// Hypervisor primitives (step H1): the resident EL2 stub, stage-2 tables, the
-/// vGICv3 list-register model, the virtual timer.
+/// Hypervisor: resident EL2 stub, stage-2 tables, vGICv3, virtual timer.
 pub mod hv;
 /// Speculation mitigations (`A64_MIT_*`): the probe, the verdicts, `PSTATE.SSBS`.
 pub mod mitigations;
