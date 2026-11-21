@@ -114,6 +114,20 @@ pub const ABI_NOTE_TYPE: u32 = 2;
 pub const ABI_NOTE_TYPE_PRE_V1: u32 = 1;
 /// The name of that note, with its terminating NUL.
 pub const ABI_NOTE_NAME: &[u8; 5] = b"AZOS\0";
+/// The note type that binds a native image to a sealed system image: its
+/// descriptor is [`SYSIMAGE_NOTE_DESC_LEN`] bytes, `sha256 [u8; 32]`, `base
+/// u64`, `len u32`, `flags u32` (zero), all little-endian. The loader runs
+/// such an image only while it maps the system image of that digest at
+/// `[base, base + len)`; a kernel with no such image refuses it. If the loader
+/// relocates an image that names a system image, it keeps the displacement
+/// between the two.
+pub const SYSIMAGE_NOTE_TYPE: u32 = 3;
+/// The length of that note's descriptor.
+pub const SYSIMAGE_NOTE_DESC_LEN: usize = 48;
+/// An `AZOS` note whose type has this bit clear is critical: the loader
+/// refuses an image carrying one of a type it does not know. A type with the
+/// bit set may be ignored.
+pub const NOTE_TYPE_OPTIONAL: u32 = 1 << 31;
 
 // Every surface with a struct header froze at the major of ABI_V1, and an
 // addition never moves it.

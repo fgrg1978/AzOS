@@ -17318,6 +17318,17 @@ host_job host_canary_row "elf: relocation type canary (host)" sched-wake-tests e
 # as one of this ABI's.
 host_job host_canary_row "elf: pre-freeze image loaded canary (host)" sched-wake-tests abi-pre-v1-loaded-canary \
     pre_freeze_images_are_refused
+# The system-image note (`elf_bounds::sysimage_served`, the walk; tests in
+# sched-wake-tests `sysimage_walk`): a client runs only against the sealed
+# image its note names. Each canary turns its named test red alone.
+host_job host_canary_row "sysimage: note ignored canary (host)" sched-wake-tests sysimage-note-ignored-canary \
+    no_image_refuses_the_client
+host_job host_canary_row "sysimage: digest unchecked canary (host)" sched-wake-tests sysimage-digest-unchecked-canary \
+    another_image_is_refused
+host_job host_canary_row "sysimage: window overlap canary (host)" sched-wake-tests sysimage-overlap-canary \
+    segment_on_window_is_refused
+host_job host_canary_row "elf: unknown critical note canary (host)" sched-wake-tests note-unknown-ignored-canary \
+    unknown_critical_note_is_refused
 # QoS timer tolerance: `qos-rt-slack-canary` gives the stop, deadline and
 # real-time classes the fair class's timer slack: the policy test in
 # sched-policy-tests (`sc::timer_slack_us`) must fail. Its in-kernel twin is

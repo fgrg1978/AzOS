@@ -177,6 +177,8 @@ fn image_params() -> elf_bounds::ImageParams {
         abi_note_type: azos_abi::ABI_NOTE_TYPE,
         abi_note_type_pre_v1: azos_abi::ABI_NOTE_TYPE_PRE_V1,
         abi: azos_abi::ABI,
+        sysimage_note_type: azos_abi::SYSIMAGE_NOTE_TYPE,
+        sysimage: crate::sysimage::loaded(),
     }
 }
 
@@ -945,6 +947,14 @@ fn load_elf_into(
             Err(elf_bounds::WalkReject::Abi(r)) => {
                 azos_records::kwarn!("[EXEC] image REFUSED: {} (this kernel serves ABI {})", r, azos_abi::ABI);
                 *abi = Some(r);
+                return None;
+            }
+            Err(elf_bounds::WalkReject::SysImage(r)) => {
+                azos_records::kwarn!("[EXEC] image REFUSED: {}", r);
+                return None;
+            }
+            Err(elf_bounds::WalkReject::UnknownNote(t)) => {
+                azos_records::kwarn!("[EXEC] image REFUSED: a critical AZOS note of unknown type {:#x}", t);
                 return None;
             }
             Err(_) => return None,

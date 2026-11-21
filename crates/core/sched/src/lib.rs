@@ -56,6 +56,7 @@ pub mod group;
 pub mod futex;
 pub mod futex_table;
 pub mod spawn;
+pub mod sysimage;
 // The riscv64 F/D state of Linux tasks.
 pub mod fp;
 /// Ring-3 port I/O: each thread's open ports, loaded on every switch.
