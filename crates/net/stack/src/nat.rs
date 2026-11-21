@@ -401,8 +401,6 @@ pub fn tracked(now: u64) -> usize {
     NAT.lock().ents.iter().filter(|e| e.live(now)).count()
 }
 
-// ── Checksums ────────────────────────────────────────────────────────────────
-
 /// Recompute the header checksum of the IPv4 packet `pkt`.
 fn fix_ip_checksum(pkt: &mut [u8], ihl: usize) {
     pkt[10] = 0;
@@ -459,8 +457,6 @@ fn rewrite_echo_id(pkt: &mut [u8], at: usize, id: u16) {
     pkt[at + 4..at + 6].copy_from_slice(&new);
     adjust(pkt, at + 2, &old, &new);
 }
-
-// ── Translation ──────────────────────────────────────────────────────────────
 
 /// What the filter's forward hook would be told of an outbound packet: whether
 /// its flow is one the table has seen answered. Changes nothing.

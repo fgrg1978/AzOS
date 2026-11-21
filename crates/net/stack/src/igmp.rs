@@ -1,25 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! IPv4 multicast group membership and IGMPv2 (RFC 1112 / RFC 2236).
+//! IPv4 multicast membership and IGMPv2 (RFC 1112 / RFC 2236).
 //!
-//! **Why this exists.** The IPv4 receive filter in `ip::handle` admits our
-//! unicast address and the two broadcast forms, and drops everything else.
-//! A datagram to `239.1.2.3` was therefore discarded no matter what userspace
-//! wanted, and `ip::send` mapped a multicast destination through `arp::lookup`,
-//! where nobody answers — the same shape of bug that made broadcast impossible
-//! from ring 3 until RFC 919/922 was implemented.
+//! `ip::handle` otherwise admits only our address and the two broadcasts, and
+//! `ip::send` would ARP a multicast destination, which nobody answers.
 //!
-//! IPv6 already had the equivalent: `ipv6::is_joined` gates reception and
-//! `ethernet::send_ipv6` maps `FF02::` to `33:33:`. This is the v4 half.
-//!
-//! **Deviation from RFC 2236, recorded deliberately.** A full implementation
-//! delays a Membership Report by a random interval in `[0, Max Resp Time]` and
-//! cancels it if another member reports first, which suppresses duplicate
-//! reports on a shared segment. This stack reports immediately. On a segment
-//! with one host — which is this robot's link — the suppression never fires,
-//! so the observable behaviour is identical; on a busy segment it means one
-//! extra report per query. Implementing it needs a timer wheel entry per
-//! group, and the trade was not worth it. It is a deviation, not conformance.
+//! Reports go out at once. RFC 2236 delays them into `[0, Max Resp Time]` and
+//! cancels on another member's report. On a one-host link that suppression
+//! never fires; on a busy one this sends one extra report per query. A timer
+//! per group was not worth that.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use azos_sync::SpinLock;
