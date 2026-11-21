@@ -125,6 +125,11 @@ domain-gone-queued-canary = []
 # (`a_full_port_does_not_take_another_tasks_doorbell`).
 port-bell-leak-canary = []
 port-bells-shared-canary = []
+# `port.rs`'s lock canaries: every port lock sits behind one shared lock
+# (`a_producer_on_one_port_does_not_wait_for_the_lock_of_another`), and a
+# released port lock publishes no hints (`the_hints_a_scan_reads_name_what_the_port_holds`).
+port-global-lock-canary = []
+port-hints-stale-canary = []
 
 # MemObj host canaries (tests/host/ipc-tests, syscall-tests): the object table is in `azos_mm`.
 memobj-move-keeps-map-canary = ["azos_mm/memobj-move-keeps-map-canary"]
