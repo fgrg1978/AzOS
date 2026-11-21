@@ -15838,6 +15838,10 @@ host_job host_canary_row "wait graph: heap shape canary" sync-tests pi-heap-no-s
 host_job host_canary_row "timer heap: rank canary" sched-wake-tests timer-rank-canary wake_due_pops_the_urgent_class_first
 host_job host_canary_row "time: deadline rounds up canary" time-tests deadline-floor-canary a_deadline_is_never_reached_early
 host_job host_canary_row "wait seam: dropped wake canary" sync-tests wait-seam-wake-canary one_installer_routes_every_call --test=wait_seam
+# The sync-tests shim leases a hart of its own to every thread that names none:
+# shared, threads a test spawns race on one hart's queued-lock node and hang.
+host_job host_canary_row "sync tests: hart lease canary" sync-tests unnamed-hart-zero-canary \
+    unnamed_threads_own_distinct_harts --lib
 host_job host_canary_row "tlbi: no ceiling canary" arch-tests tlbi-no-ceiling-canary a_shootdown_past_the_ceiling_is_one_flush
 # The PLIC's per-CPU S-mode context comes from the device tree's map: dropped,
 # the VisionFive 2's U74 harts take QEMU virt's odd contexts.
