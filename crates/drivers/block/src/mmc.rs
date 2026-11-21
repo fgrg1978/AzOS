@@ -1,57 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// SD/eMMC host driver for the SD Host Controller Interface (SDHCI) v3.0
-// register model (SDHCI Specification v3.00, SD Association) with ADMA2 data
-// transfers and interrupt completion.
+// SDHCI v3.00 host with ADMA2 (SpacemiT K1 `spacemit,k1-sdhci`, and QEMU
+// `sdhci-pci` under `mmc-pci`). The JH7110 is a DesignWare MSHC (`dwmshc.rs`).
 //
-// Which hardware speaks this register set:
-//   - SpacemiT K1 (`k1`): both MMC blocks, `sdhci0@d4280000` and
-//     `emmc@d4281000`, are `compatible = "spacemit,k1-sdhci"` in mainline
-//     `k1.dtsi` (checked against the Linux v7.2.9 tree).
-//   - QEMU's `sdhci-pci`, under `mmc-pci` (the MMC flush and interrupt rows).
-// The StarFive JH7110 (VisionFive 2) does NOT: its SDIO blocks are
-// `starfive,jh7110-mmc`, a Synopsys DesignWare MSHC with a different register
-// file, driven by `dwmshc.rs`. This file used to be the VisionFive 2's driver
-// as well, modelling the wrong IP.
+// Up to `MAX_XFER_BLOCKS` sectors per command (CMD17/24, or CMD18/25 with
+// Auto CMD12) through one 8-byte 32-bit descriptor per bounce page, the last
+// flagged End. Pages and the table are below 4 GiB. `harvest` reads
+// INT_STATUS, clears exactly the bits it read (write-1-to-clear) and ORs
+// them into `EVENTS`. Until `mmc_set_irq_mode` a waiter spins; after that it
+// sleeps, bounded by the deadline and a slice, so a lost line is latency.
 //
-// K1 has not run on silicon either; everything below is checked against QEMU's
-// model and the host register model only.
-//
-// Boot flow (SD card, SDHC):
-//   mmc_init → SW-reset → power-on → clock@400kHz → CMD0 → CMD8 → ACMD41 ×N
-//             → CMD2 → CMD3(RCA) → CMD9(CSD: the card's size) → CMD7(select)
-//             → ACMD6(4-bit) → clock@25MHz
-//
-// Data path. `mmc_read`/`mmc_write` move up to `MAX_XFER_BLOCKS` sectors per
-// command (CMD17/24, or CMD18/25 with Auto CMD12) through ADMA2: the host
-// controller walks a descriptor table in RAM (one 8-byte 32-bit descriptor
-// per 4 KiB bounce page, the last one flagged End) and moves the data
-// itself, so the CPU copies a request in and out of the bounce pages once
-// and never touches the Buffer Data Port. The pages and the table are taken
-// below 4 GiB (`azos_dma::alloc_below`: a 32-bit ADMA2 descriptor cannot
-// name more) and bracketed with the DMA domain's cache maintenance for a
-// controller that is not coherent with the CPU.
-//
-// Completion. The controller's interrupt status is the only thing a request
-// waits on. `harvest` reads INT_STATUS, clears exactly the bits it read and
-// ORs them into `EVENTS`; the interrupt handler (`irq`, called from the
-// kernel's external-interrupt arm and, with Kconfig IRQ_THREADED, from the
-// `irq-thread`) and a polling waiter both call it, so one wait path serves
-// both modes. Until the kernel wires the line (`mmc_set_irq_mode`) a waiter
-// spins on INT_STATUS; afterwards it sleeps (`IrqHooks::block_until`) and
-// the handler wakes it by TID, bounded by the request's deadline and a
-// short slice so a lost line costs latency, not a hang.
-//
-// `mmc_flush` is the SD/eMMC durability point: CMD13
-// SEND_STATUS until the card is back in `tran` with READY_FOR_DATA, error
-// bits checked, and — only if an eMMC cache was ever enabled, which this
-// driver never does — CMD6 FLUSH_CACHE. Under `--features mmc-pci` (QEMU
-// only) this same file drives QEMU's `sdhci-pci`, an SDHCI-v3 model, through
-// a BAR the kernel assigns; that is the one place any of it has run.
-//
-// The register file is reached through [`Mmio`]: the kernel's
-// [`Window`] is the slot's MMIO window, the host test (`tests/host/drivers-tests`) drives
-// the very same functions over a model of the controller and the card.
+// `mmc_flush` is CMD13 until the card is in `tran` with READY_FOR_DATA. CMD6
+// FLUSH_CACHE runs only if an eMMC cache was enabled; this driver never
+// enables one.
 
 use azos_drv_api::block::{DeviceWait, FlushError};
 use azos_drvkit::{Mmio, Window};
@@ -60,97 +21,83 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsiz
 use crate::dev_queue::{DevQueue, Turn};
 use crate::sd_csd::{csd_from_sdhci, csd_sectors};
 
-// ── SDHCI register offsets ────────────────────────────────────────────────────
-const SDHCI_BLOCK_SIZE:    usize = 0x04; // 16-bit: [14:12] boundary, [11:0] size
-const SDHCI_BLOCK_COUNT:   usize = 0x06; // 16-bit
-const SDHCI_ARGUMENT:      usize = 0x08; // 32-bit
-const SDHCI_TRANSFER_MODE: usize = 0x0C; // 16-bit
-const SDHCI_COMMAND:       usize = 0x0E; // 16-bit
-const SDHCI_RESPONSE0:     usize = 0x10; // 32-bit  response[31:0]
-const SDHCI_RESPONSE1:     usize = 0x14; // 32-bit  response[63:32]
-const SDHCI_RESPONSE2:     usize = 0x18; // 32-bit  response[95:64]
-const SDHCI_RESPONSE3:     usize = 0x1C; // 32-bit  response[127:96]
-const SDHCI_PRESENT_STATE: usize = 0x24; // 32-bit  read-only
-const SDHCI_HOST_CONTROL:  usize = 0x28; // 8-bit
-const SDHCI_POWER_CONTROL: usize = 0x29; // 8-bit
-const SDHCI_CLOCK_CONTROL: usize = 0x2C; // 16-bit
-const SDHCI_TIMEOUT:       usize = 0x2E; // 8-bit   data timeout counter
-const SDHCI_SW_RESET:      usize = 0x2F; // 8-bit
-const SDHCI_INT_STATUS:    usize = 0x30; // 32-bit
-const SDHCI_INT_ENABLE:    usize = 0x34; // 32-bit  status enable
-const SDHCI_SIGNAL_ENABLE: usize = 0x38; // 32-bit  IRQ signal enable
-const SDHCI_ADMA_ERROR:    usize = 0x54; // 32-bit  ADMA error status
-const SDHCI_ADMA_ADDRESS:  usize = 0x58; // 64-bit  ADMA2 descriptor table address
-const SDHCI_CAPABILITIES:  usize = 0x40; // 64-bit; [15:8] = base clock MHz
+// BLOCK_SIZE is 16-bit: [14:12] boundary, [11:0] size. CAPABILITIES is 64-bit;
+// [15:8] is the base clock in MHz.
+const SDHCI_BLOCK_SIZE:    usize = 0x04;
+const SDHCI_BLOCK_COUNT:   usize = 0x06;
+const SDHCI_ARGUMENT:      usize = 0x08;
+const SDHCI_TRANSFER_MODE: usize = 0x0C;
+const SDHCI_COMMAND:       usize = 0x0E;
+const SDHCI_RESPONSE0:     usize = 0x10;
+const SDHCI_RESPONSE1:     usize = 0x14;
+const SDHCI_RESPONSE2:     usize = 0x18;
+const SDHCI_RESPONSE3:     usize = 0x1C;
+const SDHCI_PRESENT_STATE: usize = 0x24;
+const SDHCI_HOST_CONTROL:  usize = 0x28;
+const SDHCI_POWER_CONTROL: usize = 0x29;
+const SDHCI_CLOCK_CONTROL: usize = 0x2C;
+const SDHCI_TIMEOUT:       usize = 0x2E;
+const SDHCI_SW_RESET:      usize = 0x2F;
+const SDHCI_INT_STATUS:    usize = 0x30;
+const SDHCI_INT_ENABLE:    usize = 0x34;
+const SDHCI_SIGNAL_ENABLE: usize = 0x38;
+const SDHCI_ADMA_ERROR:    usize = 0x54;
+const SDHCI_ADMA_ADDRESS:  usize = 0x58;
+const SDHCI_CAPABILITIES:  usize = 0x40;
 
 /// CAPABILITIES bit 19: the host supports ADMA2.
 const CAP_ADMA2: u32 = 1 << 19;
 
-// PRESENT_STATE bits
 const STATE_CMD_INHIBIT:  u32 = 1 << 0;
 const STATE_DAT_INHIBIT:  u32 = 1 << 1;
 const STATE_CARD_PRESENT: u32 = 1 << 16;
 
-// INT_STATUS bits
 const INT_CMD_COMPLETE:  u32 = 1 << 0;
 const INT_TRANSFER_DONE: u32 = 1 << 1;
-/// Bits 16..=25 (bit 15, the Error Interrupt summary, follows them and is
-/// not tracked): command timeout / CRC / end bit / index, data timeout /
-/// CRC / end bit, current limit, Auto CMD12 and ADMA errors.
+/// Bits 16..=25. Bit 15, the error summary, follows them and is not tracked.
 const INT_ERR_MASK:      u32 = 0x03FF_0000;
 const INT_ADMA_ERROR:    u32 = 1 << 25;
-/// What a request waits on, and what the controller is asked to report (both
-/// the status enable and, in interrupt mode, the signal enable).
+/// What a request waits on, and what status-enable and signal-enable report.
 const EV_MASK:           u32 = INT_CMD_COMPLETE | INT_TRANSFER_DONE | INT_ERR_MASK;
 
-// SW_RESET bits
 const RESET_ALL:  u8 = 1 << 0;
 const RESET_CMD:  u8 = 1 << 1;
 const RESET_DAT:  u8 = 1 << 2;
 
-// HOST_CONTROL bits
 const HC_4BIT_BUS:    u8 = 1 << 1;
 /// DMA Select [4:3] = 0b10: ADMA2 with 32-bit descriptors.
 const HC_DMA_ADMA2_32: u8 = 0b10 << 3;
 
-// POWER_CONTROL: 3.3 V, power on
+/// 3.3 V, power on.
 const PWR_33V_ON: u8 = 0x0F;
 
-// TRANSFER_MODE bits (16-bit register at 0x0C)
 const TM_DMA_EN:     u16 = 1 << 0;
 const TM_BLK_CNT_EN: u16 = 1 << 1;
 const TM_AUTO_CMD12: u16 = 1 << 2;
 const TM_READ:       u16 = 1 << 4; // 1 = card-to-host, 0 = host-to-card
 const TM_MULTI:      u16 = 1 << 5;
 
-// ── ADMA2 descriptor (SDHCI v3.00 §1.13.2, 32-bit address form) ──────────────
-// 8 bytes, little-endian: attribute (16), length (16), address (32).
+// ADMA2 descriptor, SDHCI v3.00 §1.13.2, 32-bit form: attribute, length, address.
 const ADMA2_VALID:    u16 = 1 << 0;
 const ADMA2_END:      u16 = 1 << 1;
 /// Act [5:4] = 0b10: transfer the described data ("tran").
 const ADMA2_ACT_TRAN: u16 = 0b10 << 4;
 const ADMA2_DESC_BYTES: usize = 8;
 
-// ── Response type flags for send_cmd ─────────────────────────────────────────
-// Encode SDHCI Command Register bits [5:0]:
-//   [5] Data Present Select
-//   [4] Command Index Check Enable
-//   [3] Command CRC Check Enable
-//   [2] reserved (0)
-//   [1:0] Response Type: 00=none, 01=136-bit, 10=48-bit, 11=48-bit+busy
-const RESP_NONE: u16 = 0x00; // No response
-const RESP_R1:   u16 = 0x1A; // 48-bit, CRC + index check
-const RESP_R1B:  u16 = 0x1B; // 48-bit + busy (DAT0), CRC + index check
-const RESP_R2:   u16 = 0x09; // 136-bit, CRC check only (no index)
-const RESP_R3:   u16 = 0x02; // 48-bit, no CRC, no index (OCR)
-const RESP_R6:   u16 = 0x1A; // 48-bit, CRC + index (RCA) — same encoding as R1
-const RESP_R7:   u16 = 0x1A; // 48-bit, CRC + index (IF_COND)
-const RESP_DATA: u16 = 0x20; // OR into flags when command transfers data
+// Command register [5:0]: data-present, index check, CRC check, response type
+// (00 none, 01 136-bit, 10 48-bit, 11 48-bit + busy).
+const RESP_NONE: u16 = 0x00;
+const RESP_R1:   u16 = 0x1A;
+const RESP_R1B:  u16 = 0x1B; // 48-bit + busy on DAT0
+const RESP_R2:   u16 = 0x09;
+const RESP_R3:   u16 = 0x02; // OCR: no CRC, no index
+const RESP_R6:   u16 = 0x1A; // same encoding as R1
+const RESP_R7:   u16 = 0x1A;
+const RESP_DATA: u16 = 0x20; // OR in when the command transfers data
 /// Command Type 11b (Command register bits 7:6): an Abort command, which the
 /// controller issues although the data lines are busy (SDHCI v3.00 2.2.5).
 const CMDTYPE_ABORT: u16 = 0xC0;
 
-// ── SD command indices ────────────────────────────────────────────────────────
 const CMD_GO_IDLE:        u16 = 0;
 const CMD_ALL_SEND_CID:   u16 = 2;
 const CMD_SEND_RCA:       u16 = 3;
@@ -158,7 +105,7 @@ const CMD_SEND_CSD:       u16 = 9;
 const CMD_SELECT:         u16 = 7;
 const CMD_SEND_IF_COND:   u16 = 8;
 const CMD_STOP_TRANSMISSION: u16 = 12;
-const CMD_SWITCH:         u16 = 6;  // eMMC SWITCH (CMD6); SD's CMD6 is a different command
+const CMD_SWITCH:         u16 = 6;  // eMMC SWITCH; SD's CMD6 is a different command
 const CMD_SEND_STATUS:    u16 = 13;
 const CMD_SET_BLOCKLEN:   u16 = 16;
 const CMD_READ_SINGLE:    u16 = 17;
@@ -169,15 +116,9 @@ const CMD_APP_CMD:        u16 = 55;
 const ACMD_SD_SEND_OP:    u16 = 41;
 const ACMD_SET_BUS_WIDTH: u16 = 6;
 
-// ── R1 card status (SD Physical Layer spec, "Card Status") ───────────────────
-/// Error bits: OUT_OF_RANGE(31) ADDRESS_ERROR(30) BLOCK_LEN_ERROR(29)
-/// ERASE_SEQ_ERROR(28) ERASE_PARAM(27) WP_VIOLATION(26) LOCK_UNLOCK_FAILED(24)
-/// COM_CRC_ERROR(23) ILLEGAL_COMMAND(22) CARD_ECC_FAILED(21) CC_ERROR(20)
-/// ERROR(19) CSD_OVERWRITE(16) WP_ERASE_SKIP(15) AKE_SEQ_ERROR(3). Most are
-/// clear-on-read: the card reports them ONCE, in the response of the command
-/// that saw them or of the next one — which is why `mmc_write` checks its
-/// own CMD24/CMD25 response instead of leaving everything to `mmc_flush`'s
-/// CMD13.
+/// R1 error bits (SD Physical Layer, Card Status). Most are clear-on-read:
+/// the card reports them once, so `mmc_write` checks its own response and
+/// does not leave them to `mmc_flush`'s CMD13.
 const R1_ERRORS:         u32 = 0xFDF9_8008;
 const R1_READY_FOR_DATA: u32 = 1 << 8;
 /// eMMC only: SWITCH_ERROR(7), set when a CMD6 was refused.
@@ -188,9 +129,8 @@ const STATE_TRAN: u32 = 4;
 const STATE_RCV:  u32 = 6;
 const STATE_PRG:  u32 = 7;
 
-// ── Timeouts and sizes ───────────────────────────────────────────────────────
-// Wall-clock bounds on the timebase (the controller has its own data timeout
-// too, `SDHCI_TIMEOUT`); a request that misses one fails instead of hanging.
+// Wall-clock bounds. The controller has its own data timeout too; a miss
+// fails the request instead of hanging.
 /// A command's Command Complete: a 48-bit exchange at 400 kHz is ~0.2 ms.
 const CMD_TIMEOUT_US: u64 = 100_000;
 /// CMD/DAT inhibit to clear before a command is issued.
@@ -207,9 +147,8 @@ const IDLE_SETTLE_US: u64 = 1_000;
 const POWER_UP_POLL_GAP_US: u64 = 100;
 /// The pause between the CMD13 polls of `mmc_flush` when completions are polled.
 const STATUS_POLL_GAP_US: u64 = 200;
-/// `mmc_flush` waiting for the card to leave `prg`: sized for an SD card's
-/// garbage collection after a batch of writes (250 ms per block write per
-/// the SD spec), not measured on any board.
+/// `mmc_flush` waiting to leave `prg`. The SD spec allows 250 ms per block
+/// write for garbage collection.
 const FLUSH_TIMEOUT_US: u64 = 5_000_000;
 /// SDHCI Timeout Control: DAT timeout = TMCLK × 2^(13 + 0xE), the maximum.
 const DATA_TIMEOUT_MAX: u8 = 0x0E;
@@ -222,12 +161,11 @@ const MAX_XFER_BLOCKS: u32 = (XFER_PAGES * PAGE / 512) as u32;
 /// The highest address a 32-bit ADMA2 descriptor can name (inclusive).
 const DMA_MASK_32: u64 = u32::MAX as u64;
 
-// ── Per-slot runtime state ────────────────────────────────────────────────────
 #[derive(Clone, Copy)]
 struct SlotState {
-    rca:      u32,  // Relative Card Address
-    is_sdhc:  bool, // High-Capacity card (block-addressed)
-    capacity: u64,  // Usable sectors (512 B each)
+    rca:      u32,
+    is_sdhc:  bool,
+    capacity: u64,
     ready:    bool,
     /// An eMMC volatile cache was switched on (EXT_CSD[33] CACHE_CTRL = 1).
     /// Nothing in this driver ever sets it: `mmc_init` runs the SD flow only.
@@ -286,22 +224,10 @@ pub fn mmc_flush_evidence() -> (u32, u32) {
     (FLUSH_STATUS_READS.load(Ordering::Acquire), FLUSH_LAST_STATUS.load(Ordering::Acquire))
 }
 
-/// One request queue per slot. A request
-/// (`mmc_read`, `mmc_write`, `mmc_flush`) owns its controller from its turn
-/// to its last `INT_TRANSFER_DONE` — two harts interleaving
-/// `SDHCI_ARGUMENT`/`SDHCI_COMMAND` writes would each read back the other's
-/// data — but holds the queue's `Mutex` only while it writes the
-/// registers that start a command ([`Turn::program`]). Every device wait
-/// (`wait_inhibit`, `wait_events`, the CMD13 polls) runs in [`Turn::wait`]
-/// with no lock held, and a second caller sleeps in the queue until its turn
-/// instead of spinning on a mutex held across the transfer. Per slot: the two
-/// slots are two independent controllers ([`mmc_bind_slot`]). `mmc_init` runs
-/// at boot before any request and does not queue.
+/// One queue per slot (F1). The ticket owns the controller until its last
+/// event; the mutex covers only [`Turn::program`]. Device waits run unlocked.
+/// `mmc_init` runs at boot and does not queue.
 static MMC_QUEUES: [DevQueue; 2] = [DevQueue::new(), DevQueue::new()];
-
-// ── Register access ──────────────────────────────────────────────────────────
-// A controller's SDHCI register file is a `Mmio`: the window of a slot in the
-// kernel, a model of the controller and the card in the host test.
 
 /// The SDHCI window at `base`, a slot's (`slot_base`).
 fn hw(base: usize) -> Window {
@@ -344,7 +270,6 @@ fn pause_us(us: u64) {
     }
 }
 
-// ── Completion events and the interrupt ──────────────────────────────────────
 pub use crate::dev_queue::IrqHooks;
 
 static HOOKS: AtomicPtr<IrqHooks> = AtomicPtr::new(core::ptr::null_mut());
@@ -529,7 +454,6 @@ pub fn mmc_irq_counts(slot: MmcSlot) -> (u32, u32) {
     (IRQ_TAKEN[i].load(Ordering::Relaxed), IRQ_SLEPT[i].load(Ordering::Relaxed))
 }
 
-// ── DMA memory ───────────────────────────────────────────────────────────────
 /// A slot's ADMA2 descriptor table and bounce pages: CPU and bus addresses,
 /// allocated once at the first `mmc_init` and kept.
 struct DmaMem {
@@ -656,7 +580,6 @@ fn bounce_out(idx: usize, dst: &mut [u8]) {
     }
 }
 
-// ── Clock setup ───────────────────────────────────────────────────────────────
 /// Set SDCLK to the highest frequency ≤ `target_hz`.
 ///
 /// Reads the base clock from CAPABILITIES[15:8] (MHz), or the platform's
@@ -668,7 +591,6 @@ fn mmc_set_clock<R: Mmio>(r: &R, idx: usize, target_hz: u32) -> bool {
     let timeout = r.read8(SDHCI_TIMEOUT);
     r.write16(SDHCI_CLOCK_CONTROL, 0);
 
-    // Base clock from capabilities [15:8] in MHz (8-bit field in SDHCI v3).
     let caps     = r.read32(SDHCI_CAPABILITIES);
     let base_mhz = ((caps >> 8) & 0xFF) as u32;
     let platform = BASE_CLOCK_HZ[idx].load(Ordering::Acquire);
@@ -708,7 +630,6 @@ fn mmc_set_clock<R: Mmio>(r: &R, idx: usize, target_hz: u32) -> bool {
     false
 }
 
-// ── Command engine ────────────────────────────────────────────────────────────
 /// A step that writes registers: under the queue's lock when queued.
 fn programming<T>(turn: Option<&Turn<'_>>, f: impl FnOnce() -> T) -> T {
     match turn { Some(t) => t.program(f), None => f() }
@@ -867,8 +788,6 @@ fn xfer_chunk<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>, write: bool, addr: u3
     Ok(r1)
 }
 
-// ── Public API ────────────────────────────────────────────────────────────────
-
 /// MMC/SD controller slot.
 #[derive(Clone, Copy, PartialEq)]
 pub enum MmcSlot {
@@ -925,13 +844,7 @@ pub fn mmc_irq_off(slot: MmcSlot) {
     if base != 0 { irq_off_on(&hw(base), slot); }
 }
 
-/// Initialise an SD card in `slot`.
-///
-/// Performs the full SD initialisation sequence:
-///   SW-reset → power-on → 400 kHz clock → CMD0 → CMD8 → ACMD41×N →
-///   CMD2 → CMD3 → CMD7 → CMD16 (SDSC) → ACMD6 (4-bit) → 25 MHz clock.
-///
-/// Returns `true` on success.  Safe to call multiple times (re-initialises).
+/// Bring the card in `slot` up. `true` on success. Safe to call again.
 pub fn mmc_init(slot: MmcSlot) -> bool {
     let base = slot_base(slot);
     if base == 0 { return false; }
@@ -942,7 +855,6 @@ pub fn mmc_init(slot: MmcSlot) -> bool {
 pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
     let idx  = slot as usize;
 
-    // ── 1. Software reset (all lines) ─────────────────────────────────────────
     r.write8(SDHCI_SW_RESET, RESET_ALL);
     for _ in 0..200_000u32 {
         if r.read8(SDHCI_SW_RESET) & RESET_ALL == 0 { break; }
@@ -958,42 +870,35 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
         return false;
     }
 
-    // ── 2. Power on at 3.3 V ──────────────────────────────────────────────────
     r.write8(SDHCI_POWER_CONTROL, PWR_33V_ON);
 
-    // ── 3. SD clock at 400 kHz (card identification frequency) ───────────────
     if !mmc_set_clock(r, idx, 400_000) {
         azos_records::kerr!("[MMC] slot {}: clock setup failed", idx);
         return false;
     }
 
-    // ── 4. Event reporting: status bits on, the line only once the kernel ────
-    // routes it (`mmc_set_irq_mode`); the reset above dropped both.
+    // Status bits on now. The line waits for `mmc_set_irq_mode`; the reset
+    // dropped both.
     r.write8(SDHCI_TIMEOUT, DATA_TIMEOUT_MAX);
     r.write32(SDHCI_INT_ENABLE,    EV_MASK);
     r.write32(SDHCI_SIGNAL_ENABLE, if irq_mode(idx) { EV_MASK } else { 0 });
     clear_events(r, idx);
 
-    // ── 5. Card presence ──────────────────────────────────────────────────────
     if r.read32(SDHCI_PRESENT_STATE) & STATE_CARD_PRESENT == 0 {
         azos_records::kprintln!("[MMC] slot {}: no card present", idx);
         return false;
     }
 
-    // ── 6. CMD0 — GO_IDLE_STATE ───────────────────────────────────────────────
     send_cmd(r, idx, CMD_GO_IDLE, 0, RESP_NONE);
     pause_us(IDLE_SETTLE_US);
 
-    // ── 7. CMD8 — SEND_IF_COND (VHS=1 → 2.7-3.6 V, check pattern=0xAA) ───────
-    // A valid echo-back (pattern matches) means the card supports SDHC/SDXC.
+    // Echo of 0x1AA (VHS=1, pattern 0xAA) means the card can be SDHC/SDXC.
     let sdhc_hint = match send_cmd(r, idx, CMD_SEND_IF_COND, 0x0000_01AA, RESP_R7) {
         Some(resp) if resp[0] & 0x1FF == 0x1AA => true,
         _ => false,
     };
 
-    // ── 8. ACMD41 — SD_SEND_OP_COND, repeat until power-up bit set ───────────
-    // HCS=1 if sdhc_hint (tells card we support high capacity).
-    // Voltage window: 3.0-3.6 V (0xFF8000). Bounded by time, and given up on at
+    // HCS if CMD8 echoed; voltage window 3.0–3.6 V. Bounded, and given up on
     // the first command the controller does not complete.
     let acmd41_arg = if sdhc_hint { 0x4000_0000u32 } else { 0 } | 0x00FF_8000;
     let checked = !cfg!(feature = "mmc-init-unchecked-canary");
@@ -1001,7 +906,7 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
     let mut ocr = 0u32;
     let mut tries = 0u32;
     loop {
-        let prefix = send_cmd(r, idx, CMD_APP_CMD, 0, RESP_R1); // CMD55 prefix
+        let prefix = send_cmd(r, idx, CMD_APP_CMD, 0, RESP_R1);
         let op = send_cmd(r, idx, ACMD_SD_SEND_OP, acmd41_arg, RESP_R3);
         if checked && (prefix.is_none() || op.is_none()) {
             azos_records::kerr!("[MMC] slot {}: ACMD41: the controller did not complete a command", idx);
@@ -1009,7 +914,7 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
         }
         if let Some(resp) = op {
             ocr = resp[0];
-            if ocr >> 31 != 0 { break; } // power-up complete
+            if ocr >> 31 != 0 { break; }
         }
         tries += 1;
         if if checked { now() >= deadline } else { tries >= 1_000 } { break; }
@@ -1019,15 +924,13 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
         azos_records::kerr!("[MMC] slot {}: ACMD41 timeout (OCR={:#x})", idx, ocr);
         return false;
     }
-    let is_sdhc = (ocr >> 30) & 1 != 0; // CCS bit: 1 = SDHC/SDXC block-addressed
+    let is_sdhc = (ocr >> 30) & 1 != 0; // CCS: 1 = SDHC/SDXC, block-addressed
 
-    // ── 9. CMD2 — ALL_SEND_CID ────────────────────────────────────────────────
     if send_cmd(r, idx, CMD_ALL_SEND_CID, 0, RESP_R2).is_none() && checked {
         azos_records::kerr!("[MMC] slot {}: CMD2 (CID) failed", idx);
         return false;
     }
 
-    // ── 10. CMD3 — SEND_RELATIVE_ADDR → get RCA ───────────────────────────────
     let rca = match send_cmd(r, idx, CMD_SEND_RCA, 0, RESP_R6) {
         Some(resp) => resp[0] >> 16,
         None => {
@@ -1036,7 +939,7 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
         }
     };
 
-    // ── 11. CMD9 — SEND_CSD (the card's size), in stand-by, before it is selected
+    // CSD while the card is still in stand-by, before CMD7 selects it.
     let capacity = if cfg!(feature = "mmc-hardcoded-capacity-canary") {
         if is_sdhc { 0x100_0000 } else { 0x40_0000 }
     } else {
@@ -1051,19 +954,16 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
         sectors
     };
 
-    // ── 12. CMD7 — SELECT card (tran state); R1b: done when DAT0 is released ─
     if send_cmd(r, idx, CMD_SELECT, rca << 16, RESP_R1B).is_none() {
         azos_records::kerr!("[MMC] slot {}: CMD7 (select) failed", idx);
         return false;
     }
 
-    // ── 13. CMD16 — SET_BLOCKLEN 512 B (SDSC only; SDHC ignores it) ──────────
     if !is_sdhc && send_cmd(r, idx, CMD_SET_BLOCKLEN, 512, RESP_R1).is_none() && checked {
         azos_records::kerr!("[MMC] slot {}: CMD16 failed", idx);
         return false;
     }
 
-    // ── 14. ACMD6 — SET_BUS_WIDTH 4-bit; the host's DMA is ADMA2 ─────────────
     let acmd6 = send_cmd(r, idx, CMD_APP_CMD, rca << 16, RESP_R1)
         .and_then(|_| send_cmd(r, idx, ACMD_SET_BUS_WIDTH, 2, RESP_R1)); // 2 = 4-bit
     if acmd6.is_none() && checked {
@@ -1072,13 +972,11 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
     }
     r.write8(SDHCI_HOST_CONTROL, HC_4BIT_BUS | HC_DMA_ADMA2_32);
 
-    // ── 15. Raise clock to 25 MHz (data transfer frequency) ──────────────────
     if !mmc_set_clock(r, idx, 25_000_000) && checked {
         azos_records::kerr!("[MMC] slot {}: data clock setup failed", idx);
         return false;
     }
 
-    // ── Store slot state ──────────────────────────────────────────────────────
     // SAFETY: boot-time, before any request of this slot.
     unsafe {
         *(&raw mut SLOT_STATE[idx]) = SlotState { rca, is_sdhc, capacity, ready: true, cache_on: false };
@@ -1246,20 +1144,9 @@ fn wait_card_ready<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>, rca: u32, extra_
     }
 }
 
-/// Make every write this slot completed durable on the card.
-///
-/// SD/eMMC semantics: a CMD24 completes when the controller has sent the
-/// block and the card released DAT0 busy; the card may still be moving it
-/// from its buffer into flash. The card reports it is done by returning to
-/// `tran` with READY_FOR_DATA, which is what CMD13 is polled for here. If an
-/// eMMC cache were enabled (`SlotState::cache_on`, never set by this
-/// driver), the data could still sit in that cache: CMD6 SWITCH
-/// FLUSH_CACHE (EXT_CSD[32] = 1), a DAT0 busy wait, and a second CMD13
-/// (which also carries SWITCH_ERROR) would follow.
-///
-/// `Ok` only on a confirmed card status. A slot that is not initialised, a
-/// write that failed since the last flush (`WRITE_FAULT`), a CMD13 or CMD6
-/// that did not complete, an error bit, or the deadline → `Err(Io)`.
+/// Make writes durable: CMD13 until `tran` and READY_FOR_DATA. CMD24's DAT0
+/// release is not that. CMD6 FLUSH_CACHE only if `cache_on` (never set here).
+/// `Ok` only on a confirmed status; `WRITE_FAULT` or a missed deadline is `Err(Io)`.
 pub fn mmc_flush(slot: MmcSlot) -> Result<(), FlushError> {
     let base = slot_base(slot);
     if base == 0 { return Err(FlushError::Io); }
