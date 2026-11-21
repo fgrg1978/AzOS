@@ -15,8 +15,7 @@
 //! way ([`BinSource::load_owned`]) and answer `resolve`.
 use azos_decisions::{Filter, Mark, MsgDesc, Owned, ProvenanceRecord, SecRing, Source, OWNED_SIZE, PROVENANCE_SIZE};
 
-/// Is `req` a call through the export-only right (`azos_abi::cap::DECISIONS_EXPORT_BADGE`,
-/// the kernel's sticky badge on a gateway's lend right)?
+/// Is `req` a call through a gateway's export-only right?
 pub fn export_only(req: &MsgDesc) -> bool {
     if cfg!(feature = "canary-export-unfiltered") {
         return false;
@@ -35,7 +34,6 @@ pub struct BinSource<R> {
     n: usize,
     owned: [Owned; MAX],
     n_owned: usize,
-    /// The records loaded are the export view: a receipt resolves only to one of them.
     export_only: bool,
     ring: Option<R>,
 }
@@ -47,7 +45,7 @@ impl<R: SecRing> BinSource<R> {
         Self { recs: [ProvenanceRecord::new(0, 0, 0, [0; 3]); MAX], n: 0, owned: [NO_OWNED; MAX], n_owned: 0, export_only: false, ring: None }
     }
 
-    /// The records loaded are the export view ([`export_only`]).
+    /// The records loaded are the export view: a receipt resolves only to one of them.
     pub fn set_export_only(&mut self, on: bool) {
         self.export_only = on;
     }

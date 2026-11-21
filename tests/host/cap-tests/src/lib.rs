@@ -423,7 +423,7 @@ mod cap_store_tests {
     /// derived from. **Canary** `sticky-badge-dropped-canary`: the copy loses the
     /// source's bits.
     #[test]
-    fn a_sticky_badge_survives_every_copy() {
+    fn sticky_badge_survives_every_copy() {
         let _g = guard();
         if !crate::cap::SLOT_EXT {
             return;
