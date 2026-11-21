@@ -26,6 +26,7 @@ driver-swap = ["azos_sched/driver-swap", "azos_ipc/driver-swap"]
 # flags, a badge, a deadline or a clock; an IPC send's badge passes.
 invoke-desc-unused-canary = []
 invoke-unknown-op-invalid-canary = []
+debug-class-live-canary = []
 syscall-unknown-number-canary = []
 cap-info-unknown-invalid-canary = []
 futex-unknown-op-invalid-canary = []
