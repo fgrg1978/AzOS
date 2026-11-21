@@ -1,36 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// UART bridge driver — secondary UART for ESP32-C3 WiFi bridge.
-///
-/// VF2: JH7110 UART1 (DesignWare APB UART, `snps,dw-apb-uart`) at
-/// 0x10010000, 115200 baud. Same IP as UART0 — see `uart.rs`'s module doc
-/// comment: real hardware needs `reg-shift = 2` / 32-bit-wide MMIO accesses,
-/// confirmed for this exact node (`serial@10010000`) against StarFive's
-/// `u-boot` tree, `arch/riscv/dts/jh7110.dtsi`.
-/// QEMU/K1: stubs (no bridge hardware).
-///
-/// Architecture:
-///   VF2 ──UART1 (TX/RX/GND)──→ ESP32-C3 ──WiFi/TCP──→ macOS (companion server)
-///
-/// On a robot the line is the companion's TCP-independent e-stop channel: the
-/// kernel reads it and takes only `PKT_ESTOP` frames (MAGIC "CL" framed;
-/// `azos_safety_core::enforce`). Otherwise it is the `Uart` interface's port 1.
-/// The ESP32 firmware is a transparent byte relay between its UART and a TCP
-/// socket to the companion server.
+/// JH7110 UART1 (`snps,dw-apb-uart`) at 0x10010000, 115200 8N1, register
+/// stride 4 (`reg-shift = 2`). QEMU and K1 stub it. On a robot the line is the
+/// e-stop channel (`PKT_ESTOP`); otherwise it is `Uart` port 1.
 
 use core::sync::atomic::AtomicBool;
 
-/// The line is the e-stop channel: a kernel reader takes every byte, and the
-/// `Uart` interface refuses to attach it.
+/// E-stop owns the line: the kernel reads every byte and `Uart` will not attach.
 static ESTOP_LINE: AtomicBool = AtomicBool::new(false);
 
 /// Whether this build has the bridge hardware.
 pub const BRIDGE_IN_BUILD: bool = cfg!(feature = "starfive");
 
-/// Give the line to the kernel's e-stop reader and initialise it, whatever
-/// else brings the network up. Called at boot, before any ring-3 program can
-/// attach the line (`azos_safety_core::actuation::install`); whether the line
-/// answers.
+/// Claim the line for e-stop and initialise it, before any ring-3 attach. `true` when the UART answers.
 pub fn bridge_claim_for_estop() -> bool {
     ESTOP_LINE.store(true, core::sync::atomic::Ordering::Release);
     bridge_init() == 0
@@ -39,8 +21,6 @@ pub fn bridge_claim_for_estop() -> bool {
 fn claimed_for_estop() -> bool {
     ESTOP_LINE.load(core::sync::atomic::Ordering::Acquire)
 }
-
-// ── QEMU / K1: no bridge hardware ───────────────────────────────────────────
 
 #[cfg(not(feature = "starfive"))]
 pub fn bridge_init() -> i32 { -1 }
@@ -54,8 +34,7 @@ pub fn bridge_send(_data: &[u8]) -> i32 { -1 }
 #[cfg(not(feature = "starfive"))]
 pub fn bridge_recv(_buf: &mut [u8]) -> i32 { 0 }
 
-/// Same shape as the real one so a caller does not need a `cfg`. Zeroes are
-/// honest here: with no bridge there is no link to lose bytes on.
+/// `(0, 0)`: this build has no bridge to lose bytes on.
 #[cfg(not(feature = "starfive"))]
 pub fn bridge_losses() -> (u32, u32) { (0, 0) }
 
@@ -63,8 +42,6 @@ pub fn bridge_losses() -> (u32, u32) { (0, 0) }
 pub fn bridge_info() {
     azos_records::kprintln!("[BRIDGE] Not available (no VF2 UART1)");
 }
-
-// ── VF2: NS16550A UART1 for ESP32 bridge ─────────────────────────────────────
 
 #[cfg(feature = "starfive")]
 mod uart1 {
@@ -74,8 +51,7 @@ mod uart1 {
     /// The bridge UART's window ([`bridge_attach`]); 0 while none is.
     static BASE: AtomicUsize = AtomicUsize::new(0);
 
-    /// Hand the driver the bridge UART the kernel found at `base` (Kconfig
-    /// `UART_BRIDGE_BASE`, a node of the device tree), its window mapped.
+    /// Mapped window of the bridge UART (`UART_BRIDGE_BASE`).
     pub fn bridge_attach(base: usize) {
         BASE.store(base, Ordering::Release);
     }
@@ -85,7 +61,6 @@ mod uart1 {
         BASE.load(Ordering::Acquire)
     }
 
-    // NS16550A register offsets
     const THR: usize = 0;
     const RBR: usize = 0;
     const IER: usize = 1;
@@ -95,10 +70,7 @@ mod uart1 {
     const LSR: usize = 5;
 
     const LSR_DATA_READY: u8 = 1 << 0;
-    /// Overrun Error: the receiver was handed a byte before the previous one
-    /// was read, and the previous one is GONE. Unless the driver looks at this
-    /// bit, hardware-level byte loss is not merely
-    /// unhandled — it is undetectable.
+    /// OE: the unread byte is already gone. Reading LSR clears the bit.
     const LSR_OVERRUN:    u8 = 1 << 1;
     const LSR_THR_EMPTY:  u8 = 1 << 5;
     const LCR_8BITS:      u8 = 0x03;
@@ -106,9 +78,7 @@ mod uart1 {
     const LCR_SPAR:       u8 = 1 << 5;
     const FCR_FIFO:       u8 = 0x07; // enable + clear RX + clear TX
 
-    // DW-APB-UART busy-detect status register — same IP as UART0, same
-    // quirk. See uart.rs's `set_lcr` for the full citation (Linux
-    // `8250_dwlib.h`'s `DW_UART_USR`/`DW_UART_USR_BUSY`).
+    // `DW_UART_USR` (Linux `8250_dwlib.h`): the core drops an LCR write while busy.
     const USR: usize = 0x1f;
     const USR_BUSY: u8 = 1 << 0;
 
@@ -117,31 +87,20 @@ mod uart1 {
 
     static INIT_DONE: AtomicBool = AtomicBool::new(false);
 
-    // RX ring buffer (polled, not IRQ-driven — bridge runs in its own task)
     const RX_CAP: usize = 512;
     static mut RX_BUF: [u8; RX_CAP] = [0u8; RX_CAP];
     static RX_HEAD: AtomicUsize = AtomicUsize::new(0);
     static RX_TAIL: AtomicUsize = AtomicUsize::new(0);
 
-    /// Bytes dropped because the software ring was full.
-    ///
-    /// The drop itself is not new; the COUNT is. A silent discard on a link
-    /// that carries actuator commands means a frame can go missing with no
-    /// trace anywhere, and the first symptom is a robot that ignored an
-    /// instruction. Cheap to count, impossible to reconstruct afterwards.
+    /// Bytes dropped because the software ring was full. A silent drop here is a missing command.
     static RX_DROPPED: AtomicU32 = AtomicU32::new(0);
-    /// Times the hardware reported an overrun — bytes lost inside the UART,
-    /// before the driver ever saw them.
+    /// Overruns: bytes lost in the UART before the driver read them.
     static RX_OVERRUN: AtomicU32 = AtomicU32::new(0);
 
-    // JH7110 DW-APB-UART: reg-shift=2, reg-io-width=4 — see module doc
-    // comment. 4-byte register stride, 32-bit accesses; low byte carries
-    // the 16550-compatible register value.
+    // reg-shift=2: 4-byte stride, 32-bit access, value in the low byte.
     #[inline(always)]
     fn regs() -> azos_drvkit::Window {
-        // SAFETY: the kernel maps UART1's window before `bridge_attach` hands
-        // it over; every register is one of the eight 16550 registers at a
-        // 4-byte stride.
+        // SAFETY: the kernel maps UART1's window before `bridge_attach`.
         unsafe { azos_drvkit::Window::new(base()) }
     }
 
@@ -155,10 +114,7 @@ mod uart1 {
         regs().write32(reg << 2, val as u32)
     }
 
-    // Busy-detect-safe LCR write — see the USR/USR_BUSY doc comment above.
-    // A real DW-APB-UART core silently drops an LCR write made while it's
-    // mid-transaction; this retries it the same way Linux's
-    // `dw8250_check_lcr`/`dw8250_idle_enter` does.
+    // A DW APB UART drops an LCR write while `USR_BUSY` (Linux `dw8250_check_lcr`).
     fn set_lcr(value: u8) {
         wr(LCR, value);
         if (rd(LCR) & !LCR_SPAR) == (value & !LCR_SPAR) {
@@ -189,18 +145,17 @@ mod uart1 {
         if base() == 0 {
             return -1;
         }
-        wr(IER, 0x00);           // disable interrupts
-        set_lcr(LCR_DLAB);      // enable DLAB for divisor access
-        wr(RBR, DIVISOR);       // divisor low
-        wr(IER, 0x00);          // divisor high = 0
-        set_lcr(LCR_8BITS);     // 8N1, DLAB off
-        wr(FCR, FCR_FIFO);      // enable + clear FIFOs
-        wr(MCR, 0x03);          // DTR + RTS
+        wr(IER, 0x00);
+        set_lcr(LCR_DLAB);
+        wr(RBR, DIVISOR);
+        wr(IER, 0x00);
+        set_lcr(LCR_8BITS);
+        wr(FCR, FCR_FIFO);
+        wr(MCR, 0x03);
 
-        // Verify: read LSR to confirm UART is responsive
         let lsr = rd(LSR);
         if lsr == 0xFF {
-            // No UART at this address (floating bus)
+            // 0xFF: nothing driving the bus.
             azos_records::kprintln!("[BRIDGE] UART1 @ {:#010x} not responding", base());
             return -1;
         }
@@ -214,8 +169,7 @@ mod uart1 {
         0
     }
 
-    /// A byte through the UART's own loopback (MCR bit 4): the transmitter and
-    /// receiver work, within a bounded wait. The far side is not involved.
+    /// One byte through MCR loopback: TX and RX work. The far side is not involved.
     fn loopback() -> bool {
         const MCR_LOOP: u8 = 1 << 4;
         const PROBE: u8 = 0xA5;
@@ -243,17 +197,9 @@ mod uart1 {
         INIT_DONE.load(Ordering::Acquire)
     }
 
-    /// Drain hardware FIFO into software ring buffer (non-blocking).
-    ///
-    /// Both loss paths are COUNTED here, and neither was before: the hardware
-    /// overrun (bytes gone inside the UART) and the ring-full discard (bytes
-    /// gone in software). See [`bridge_losses`].
     fn poll_rx() {
         loop {
-            // One LSR read per byte, and the overrun bit is checked from it:
-            // reading LSR is what CLEARS OE on a 16550, so a second read to
-            // ask about it separately would race with the clear and lose the
-            // report.
+            // Reading LSR clears OE, so overrun is taken from this same read.
             let lsr = rd(LSR);
             if lsr & LSR_OVERRUN != 0 {
                 RX_OVERRUN.fetch_add(1, Ordering::Relaxed);
@@ -272,11 +218,7 @@ mod uart1 {
         }
     }
 
-    /// `(ring_dropped, hardware_overruns)` since boot.
-    ///
-    /// Exposed rather than merely logged: a link that loses bytes intermittently
-    /// looks exactly like a peer that sends malformed frames, and telling those
-    /// two apart after the fact is impossible without a number.
+    /// `(ring_dropped, hardware_overruns)` since boot. A loss looks like a bad frame unless counted.
     pub fn bridge_losses() -> (u32, u32) {
         (
             RX_DROPPED.load(Ordering::Relaxed),
@@ -284,25 +226,13 @@ mod uart1 {
         )
     }
 
-    /// Send raw bytes over UART1, draining RX while it waits.
-    ///
-    /// **The drain is the fix.** This used to spin on `THR_EMPTY` and nothing
-    /// else, so for the whole duration of a send the receiver was unattended:
-    /// the hardware FIFO is 16 bytes, and at 115200 baud a 70-byte
-    /// `SensorPacket` takes ~6 ms — about 69 byte-times in which an inbound
-    /// frame could overrun with the driver looking the other way. The link is
-    /// full duplex; the driver was not.
-    ///
-    /// Still blocking, and that is now affordable: the camera path that made
-    /// one send 1.67 seconds long is gone (see `behavior_task`), so the
-    /// longest thing this carries is a sensor packet.
+    /// Send bytes, draining RX while THR is busy. The FIFO is 16 bytes and the
+    /// link is full duplex, so an unattended receiver overruns during a send.
     pub fn bridge_send(data: &[u8]) -> i32 {
         if !INIT_DONE.load(Ordering::Acquire) { return -1; }
         for &b in data {
             while rd(LSR) & LSR_THR_EMPTY == 0 {
-                // Serve the receiver while the transmitter is busy. `poll_rx`
-                // only moves bytes into the ring, so it cannot re-enter this
-                // function or block.
+                // `poll_rx` only fills the ring, so this wait cannot re-enter `bridge_send`.
                 poll_rx();
                 core::hint::spin_loop();
             }
@@ -311,19 +241,17 @@ mod uart1 {
         data.len() as i32
     }
 
-    /// Receive bytes from UART1 into `buf` (non-blocking).
-    /// Returns number of bytes read (0 if none available).
+    /// Bytes copied into `buf`. `0` when none are waiting.
     pub fn bridge_recv(buf: &mut [u8]) -> i32 {
         if !INIT_DONE.load(Ordering::Acquire) { return 0; }
 
-        // Drain hardware FIFO first
         poll_rx();
 
         let mut count = 0usize;
         while count < buf.len() {
             let tail = RX_TAIL.load(Ordering::Relaxed);
             if tail == RX_HEAD.load(Ordering::Acquire) {
-                break; // ring empty
+                break;
             }
             buf[count] = unsafe { RX_BUF[tail] };
             RX_TAIL.store((tail + 1) % RX_CAP, Ordering::Release);
@@ -339,8 +267,7 @@ mod uart1 {
         }
         let lsr = rd(LSR);
         azos_records::kprintln!("[BRIDGE] UART1 @ {:#010x} (115200 8N1)", base());
-        // Printed even when zero: "no losses" is the useful reading, and a
-        // line that only appears on failure cannot be checked for absence.
+        // Printed at zero too: a line that appears only on failure cannot show "none".
         let (dropped, overruns) = bridge_losses();
         azos_records::kwarn!("[BRIDGE]   lost: {} ring-full, {} hw overrun", dropped, overruns);
         azos_records::kprintln!("[BRIDGE]   LSR={:#04x} (data_ready={}, thr_empty={})",
@@ -357,13 +284,8 @@ mod uart1 {
 #[cfg(feature = "starfive")]
 pub use uart1::*;
 
-// ── The `Uart` interface (azos_devif::uart) ───────────────────────────────────
-//
-// The bridge is one port, UART1, with a line the board fixed (115200 8N1).
-// The host (the kernel, or a ring-3 driver endpoint) checks the op class the
-// capability carries before it calls in, resolves the queue handles the client
-// moved ([`BridgePort::queues`]) to their driver ends and calls
-// [`BridgePort::pump`] from its service loop. Bytes never cross a call.
+// One port, line fixed at 115200 8N1. The host checks the capability's op class,
+// resolves [`BridgePort::queues`], and calls [`BridgePort::pump`]. Bytes stay in the queues.
 
 use azos_devif::uart::{self as iface, Chunk, ChunkSink, ChunkSource, RxQueue, TxQueue};
 use azos_devif::{outcome, Cap, Out};
@@ -375,8 +297,7 @@ pub const BRIDGE_PORT: u32 = 1;
 /// queue cannot keep the service loop from the other.
 const PUMP_CHUNKS: usize = 8;
 
-/// The `Uart` interface over the bridge's UART1.
-/// `Clone`: the host runs a pass on a copy, with its lock released.
+/// `Uart` over UART1. `Clone` so the host can pump with its lock released.
 #[derive(Clone)]
 pub struct BridgePort {
     port: u32,
@@ -407,9 +328,7 @@ impl BridgePort {
         dropped.wrapping_add(overruns)
     }
 
-    /// Move what the line received to `rx` and what the client queued on
-    /// `tx` to the line; the number of chunks moved. Does nothing while no
-    /// rings are attached.
+    /// Chunks moved from the line to `rx` and from `tx` to the line. Zero while unattached.
     pub fn pump(&mut self, rx: &mut impl ChunkSink, tx: &mut impl ChunkSource) -> usize {
         if self.rings.is_none() {
             return 0;
@@ -461,8 +380,7 @@ impl azos_devif::Uart for BridgePort {
         if !bridge_is_ready() {
             return Out::err(outcome::NOT_READY);
         }
-        // The divisor and the line control register are set once, in
-        // `bridge_init`: the line is the board's, not the client's.
+        // The line is fixed in `bridge_init`; anything else is unsupported.
         if (baud, data_bits, parity, stop_bits) == (115_200, 8, iface::PARITY_NONE, 1) {
             Out::ok(())
         } else {
