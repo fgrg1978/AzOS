@@ -6825,7 +6825,7 @@ mod dns_resolver {
     /// A reply to a query from a NAT-translated port would match a LAN mapping
     /// and be forwarded: no source port may fall in that range.
     #[test]
-    fn source_ports_avoid_the_nat_range() {
+    fn ports_avoid_the_nat_range() {
         let (lo, hi) = (azos_limits::NAT_PORT_MIN as u32, azos_limits::NAT_PORT_MAX as u32);
         let mut prev = 0u32;
         for off in 0..dns::DNS_SOURCE_PORT_SPAN {
@@ -6839,7 +6839,7 @@ mod dns_resolver {
     }
 
     #[test]
-    fn queries_never_leave_from_nat_ports() {
+    fn queries_avoid_nat_ports() {
         let _g = begin();
         let (lo, hi) = (azos_limits::NAT_PORT_MIN, azos_limits::NAT_PORT_MAX);
         for i in 0..120 {

@@ -633,6 +633,10 @@ mod glue {
         })
         .map_err(map)
     }
+    /// Answer the calls a rebind found no donation for, `ENDPOINTS` released.
+    pub fn complete_refused(i: usize, server: u32) {
+        crate::fastcall::complete_refused_endpoint(i, server)
+    }
     pub fn represent(i: usize, gen: u32, old: u32) -> Result<(usize, usize), HandoverError> {
         crate::ep_queue::represent(i, gen, old).map_err(map)
     }
@@ -736,6 +740,7 @@ mod glue {
     ) -> Result<crate::port_link::PortLink, HandoverError> {
         refusal(i).map(|()| crate::port_link::PortLink::NONE)
     }
+    pub fn complete_refused(_i: usize, _server: u32) {}
     pub fn represent(_i: usize, _gen: u32, _old: u32) -> Result<(usize, usize), HandoverError> { Ok((0, 0)) }
     pub fn in_service(_i: usize, _old: u32) -> usize { 0 }
     use crate::port_link::{LinkSet, PortLink};
@@ -2060,6 +2065,14 @@ pub fn endpoint_rebind_all(old: u32, new: u32) -> Result<usize, HandoverError> {
         n += 1;
     }
     drop(eps);
+    // The calls whose donation the successor's wait refused are answered
+    // `Deadlock` now, and their callers woken: the successor may be blocked
+    // on one of them and never accept.
+    for (i, &(_, r)) in owed.iter().enumerate() {
+        if r != 0 {
+            glue::complete_refused(i, new);
+        }
+    }
     // The successor's port hears of the calls queued during the handover,
     // with no lock held (`port::port_signal`'s rule).
     for &(link, r) in owed.iter().filter(|(l, _)| !l.is_none()) {
@@ -2619,7 +2632,7 @@ mod tests {
     /// interface for the first time: one endpoint results, and every holder
     /// reaches it.
     #[test]
-    fn racing_first_grants_make_one_endpoint() {
+    fn racing_grants_make_one_endpoint() {
         let _g = setup();
         let tids = [SERVER, CLIENT, THIRD, HEIR];
         for round in 0..300u32 {

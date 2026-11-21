@@ -726,6 +726,40 @@ pub fn rebind(
     Ok(if q.send_head != NIL { q.link } else { PortLink::NONE })
 }
 
+/// After [`rebind`], with no lock held: answer [`DEADLOCK`] every call it left
+/// marked [`DONEE_REFUSED`] on endpoint slot `ep`, now served by `server`, one
+/// record per hold of the queue lock, handing each to `done` (which must wake
+/// its caller). The successor's accept answers a marked call too, if it gets
+/// there first; this makes the answer not depend on the successor's accepting,
+/// which it may be unable to do. Returns how many.
+pub fn complete_refused(ep: usize, server: u32, mut done: impl FnMut(Completed)) -> usize {
+    let Some(l) = QUEUES.get(ep) else { return 0 };
+    let mut n = 0;
+    loop {
+        let c = {
+            let mut q = l.lock_irqsave();
+            if q.refused == 0 {
+                break;
+            }
+            let mut p = q.send_head;
+            while p != NIL && rec(p as usize).donee.load(Ordering::Relaxed) != DONEE_REFUSED {
+                p = rec(p as usize).next.load(Ordering::Relaxed);
+            }
+            if p == NIL {
+                q.refused = 0;
+                break;
+            }
+            unlink_send(&mut q, p as usize);
+            q.refused -= 1;
+            rec(p as usize).server.store(server, Ordering::Relaxed);
+            complete_locked(p as usize, ep, DEADLOCK, server, false)
+        };
+        n += 1;
+        done(c);
+    }
+    n
+}
+
 /// Would [`rebind`] refuse slot `ep` now? The same answer, nothing changed:
 /// the endpoint layer asks it of every endpoint before it flips the first
 /// one, so a set of endpoints moves to the successor whole or not at all.
@@ -1557,9 +1591,9 @@ pub fn in_service_call(caller_idx: usize) -> Option<(usize, u64)> {
 /// the dying caller's donation to give back).
 ///
 /// A call no server took strands every capability it moved: a queued one
-/// in the endpoint owner's table, and one the v1 accept refused
-/// ([`V1_ACCEPT`], not yet collected) in the table of the server that
-/// refused it. A call a server accepted, or answered, strands none (the
+/// in the endpoint owner's table, and one the v1 accept or a live swap
+/// refused ([`V1_ACCEPT`], [`DEADLOCK`], not yet collected) in the table of the
+/// server that refused it. A call a server accepted, or answered, strands none (the
 /// request's capabilities were delivered; the answer's are in the dying
 /// caller's own table).
 pub fn release_caller(idx: usize, tid: u32) -> Option<Completed> {
@@ -1577,7 +1611,7 @@ pub fn release_caller(idx: usize, tid: u32) -> Option<Completed> {
         unlink_send(&mut q, idx);
     }
     let refused = tag_state(t) == S_DONE
-        && r.status.load(Ordering::Relaxed) == V1_ACCEPT;
+        && matches!(r.status.load(Ordering::Relaxed), V1_ACCEPT | DEADLOCK);
     let strands = pending || refused;
     let (n_v2_caps, v2_caps) = if strands { take_v2_caps(idx, tag_gen(t)) } else { (0, [0; V2_CAPS]) };
     let c = Completed {
@@ -3565,8 +3599,10 @@ mod tests {
     }
 
     /// A queued call whose donation the successor's wait refuses (a cycle, or
-    /// a chain past `PI_MAX_DEPTH`) is answered `Deadlock`, as the call that
-    /// closed the cycle would have been; the calls around it are served.
+    /// a chain past `PI_MAX_DEPTH`) is answered `Deadlock` once the rebind is
+    /// done, as the call that closed the cycle would have been, with no accept
+    /// by the successor (which may be blocked on that very caller); the calls
+    /// around it are served.
     #[test]
     fn a_refused_donation_answers_deadlock() {
         let _e = env();
@@ -3576,12 +3612,48 @@ mod tests {
         let refuse_first = |caller_idx: usize, _d: u32| (caller_idx != client(0).0).then_some(NEW);
         assert_eq!(super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, refuse_first), Ok(PortLink::NONE));
         let mut seen = Vec::new();
-        let (h, ..) = super::accept::<true>(NEW_IDX, NEW, |c| seen.push(c)).expect("the other call is served");
-        assert_eq!(h, h1);
-        assert_eq!(seen.len(), 1, "one call refused");
+        assert_eq!(complete_refused(EP, NEW, |c| seen.push(c)), 1, "one call refused");
         assert_eq!((seen[0].handle, seen[0].donee, seen[0].caller), (h0, NO_DONEE, client(0).1));
         assert_eq!(collect(h0, client(0).1), Collected::Done(DEADLOCK, NO_DONEE));
+        assert_eq!(complete_refused(EP, NEW, |_| panic!("answered once")), 0);
+        let (h, ..) = super::accept::<true>(NEW_IDX, NEW, |_| panic!("nothing left to refuse")).expect("the other call is served");
+        assert_eq!(h, h1);
         assert_eq!(rec(client(1).0).donee.load(Ordering::Relaxed), NEW, "the donation of the rest moved");
+    }
+
+    /// The caller of a swap-refused call that exits before it collects leaves
+    /// no capability behind in the successor's table.
+    #[test]
+    fn swap_refusal_exit_strands_caps() {
+        let _e = env();
+        handover();
+        let (idx, tid) = client(0);
+        let req = payload(0x40);
+        stamp_badge(idx, 0);
+        stamp_msg(idx, &req, false);
+        let h = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, req.caps[0], SERVER).unwrap();
+        assert_eq!(super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, |_, _| None), Ok(PortLink::NONE));
+        assert_eq!(complete_refused(EP, NEW, |_| {}), 1);
+        let c = release_caller(idx, tid).unwrap();
+        assert_eq!((c.handle, c.server), (h, NEW), "the table the capabilities sit in");
+        assert_eq!(c.stranded().collect::<Vec<_>>(), req.caps[..V2_CAPS].to_vec());
+    }
+
+    /// The successor that accepts before the answer is made answers the marked
+    /// call itself, and the call is not answered twice.
+    #[test]
+    fn accept_answers_refused_call_first() {
+        let _e = env();
+        handover();
+        let h0 = donating_call_from(0, SERVER);
+        let h1 = donating_call_from(1, SERVER);
+        let refuse_first = |caller_idx: usize, _d: u32| (caller_idx != client(0).0).then_some(NEW);
+        assert_eq!(super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, refuse_first), Ok(PortLink::NONE));
+        let mut seen = Vec::new();
+        let (h, ..) = super::accept::<true>(NEW_IDX, NEW, |c| seen.push(c)).expect("the other call is served");
+        assert_eq!((h, seen.len(), seen[0].handle), (h1, 1, h0));
+        assert_eq!(collect(h0, client(0).1), Collected::Done(DEADLOCK, NO_DONEE));
+        assert_eq!(complete_refused(EP, NEW, |_| panic!("answered twice")), 0);
     }
 
     /// A refused call its caller withdraws before any accept leaves nothing behind.
