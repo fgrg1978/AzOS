@@ -20,7 +20,7 @@ crates/core/chaos	327	56	16	4	232
 crates/core/common	1514	325	162	54	357
 crates/core/config	1022	235	108	78	412
 crates/core/crypto	5039	827	463	233	302
-crates/core/decision	4879	791	218	429	295
+crates/core/decision	4888	792	218	431	295
 crates/core/devhost	5057	504	125	144	153
 crates/core/devhost-api	354	67	45	13	353
 crates/core/devif	7274	1907	1058	94	421
@@ -65,9 +65,9 @@ crates/core/sched-core	1162	233	17	20	232
 crates/core/seclog	2665	206	55	37	112
 crates/core/stdrt	2729	350	201	120	246
 crates/core/sync	10173	2259	813	517	353
-crates/core/syscall	27016	4692	1454	2138	307
+crates/core/syscall	27023	4692	1454	2138	307
 crates/core/time	1023	218	38	28	278
-crates/core/topology	18859	3892	501	1441	309
+crates/core/topology	18929	3905	506	1442	309
 crates/core/trace	2446	327	89	64	196
 crates/core/wcet	526	51	2	12	124
 crates/core/wcet-macro	239	9	41	42	385
@@ -99,7 +99,7 @@ crates/drivers/fb	1769	195	128	75	225
 crates/drivers/firmware	630	163	48	15	359
 crates/drivers/gpio	1943	360	147	112	319
 crates/drivers/gps	563	74	11	54	247
-crates/drivers/hwbus	2159	382	162	54	277
+crates/drivers/hwbus	2171	384	159	53	275
 crates/drivers/imu	274	51	11	6	248
 crates/drivers/ina219	299	65	25	13	344
 crates/drivers/ina219/az	113	11	8	8	239
@@ -109,6 +109,7 @@ crates/drivers/iommu	2528	144	54	70	106
 crates/drivers/kill-switch	231	22	37	33	398
 crates/drivers/kit	1396	208	106	32	248
 crates/drivers/lx/emul	8428	669	142	121	111
+crates/drivers/lx/ids	98	0	7	4	112
 crates/drivers/lx/loader	520	80	71	13	315
 crates/drivers/net	4086	369	68	74	125
 crates/drivers/nvme	509	60	5	13	153
@@ -137,7 +138,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	16172	3134	216	1505	300
 crates/net/tftp	687	139	11	53	295
-kernel	78820	8266	4197	8524	266
+kernel	78845	8270	4197	8524	266
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8560	1452	90	812	275
 userspace/bench/vssrv	45	3	16	2	467
@@ -154,7 +155,7 @@ userspace/lib/coreutils	3228	108	41	39	58
 userspace/lib/decisions	327	53	44	7	318
 userspace/lib/ext4	1242	138	40	33	170
 userspace/lib/inspect	246	31	12	6	199
-userspace/lib/linux_rt	2563	363	87	90	211
+userspace/lib/linux_rt	2567	363	87	90	210
 userspace/lib/login	168	46	27	2	446
 userspace/lib/logstore	369	51	43	18	304
 userspace/lib/mcp	1033	63	53	15	127
