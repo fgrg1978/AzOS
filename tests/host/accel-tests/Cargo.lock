@@ -16,6 +16,7 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_decision",
+ "azos_rings",
 ]
 
 [[package]]
@@ -34,6 +35,7 @@ dependencies = [
  "azos_accel_soft",
  "azos_decision",
  "azos_devif",
+ "azos_rings",
 ]
 
 [[package]]
