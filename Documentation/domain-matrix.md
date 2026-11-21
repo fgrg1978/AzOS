@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 975. Domains: 11.
+Options and choices: 977. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 938 | 252 | 37 | 0 |
-| robot | 971 | 289 | 4 | 32 |
-| industrial | 939 | 276 | 36 | 0 |
-| automotive | 938 | 278 | 37 | 0 |
-| firmware | 892 | 200 | 83 | 0 |
-| iot-hmi | 938 | 276 | 37 | 0 |
-| wearable | 892 | 212 | 83 | 0 |
-| gateway | 938 | 271 | 37 | 0 |
-| desktop | 938 | 287 | 37 | 0 |
-| server | 938 | 283 | 37 | 0 |
-| microvm | 938 | 236 | 37 | 0 |
+| generic | 940 | 248 | 37 | 0 |
+| robot | 973 | 285 | 4 | 32 |
+| industrial | 941 | 272 | 36 | 0 |
+| automotive | 940 | 274 | 37 | 0 |
+| firmware | 894 | 200 | 83 | 0 |
+| iot-hmi | 940 | 272 | 37 | 0 |
+| wearable | 894 | 212 | 83 | 0 |
+| gateway | 940 | 267 | 37 | 0 |
+| desktop | 940 | 283 | 37 | 0 |
+| server | 940 | 279 | 37 | 0 |
+| microvm | 940 | 232 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -144,7 +144,7 @@ On by default in exactly one domain, available in others:
 | `USERSPACE_FLIGHT` | FLIGHT.ELF (userspace/services/famtools) | — | ● | — | — | — | — | — | — | — | — | — |
 | `USERSPACE_INPUTD` | INPUTD.ELF (userspace/services/inputd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_LOGD` | LOGD.ELF (userspace/services/logd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_LOGIND` | LOGIND.ELF (userspace/services/logind) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_LOGIND` | LOGIND.ELF (userspace/services/logind) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_LXSRV` | LXSRV.ELF (userspace/services/lxsrv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_MCPD` | MCPD.ELF (userspace/services/mcpd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_MLSRV` | MLSRV.ELF (userspace/services/infsrv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
@@ -158,7 +158,7 @@ On by default in exactly one domain, available in others:
 | `USERSPACE_RPCQUIC` | RPCQUIC.ELF (userspace/services/rpcquic) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_RPCSRV` | RPCSRV.ELF (userspace/services/rpcsrv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_SH` | SH.ELF (userspace/services/sh) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_SSHD` | SSHD.ELF (userspace/services/sshd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `USERSPACE_SSHD` | SSHD.ELF (userspace/services/sshd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_TERMD` | TERMD.ELF (userspace/services/termd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_TOOLBOX` | TOOLBOX.ELF (userspace/services/toolbox) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_TRACECTL` | TRACECTL.ELF (userspace/services/tracectl) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
@@ -751,7 +751,8 @@ On by default in exactly one domain, available in others:
 | `A64_MIT_SSB_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_MIT_SSB_PROBE` | probe: mitigate when the core is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_MIT_SSB_REQUIRE` | require: refuse to boot on an affected core the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `CONSOLE_LOCKDOWN` | Production console lockdown: no kernel console, unprivileged user shell | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CONSOLE_LOCKDOWN` | Production console lockdown: no kernel console, unprivileged user shell | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `DEV_RELAXED_ACCESS` | Development access: no console lockdown, no console login, the MCP operator warrant on the console | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ELF_REFUSE_EXEC_HEADERS` | ELF loader: refuse an executable segment that maps the ELF headers | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `INFER_MODEL_SIG_REQUIRED` | Require an Ed25519 signature on the inference service's model data files | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `MITIGATION_SPECTRE_V1_INDEX` | Spectre v1: mask table indices that come from ring 3 | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
@@ -1133,10 +1134,10 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `CONSOLE_LOGIN` | Console login: the native shell starts only after a secure-attention login | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CONSOLE_LOGIN` | Console login: the native shell starts only after a secure-attention login | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `DRIVER_SWAP` | Live update of a supervised server: the recovery console's swap command | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KERNEL_CMDLINE_INIT` | Honour init=/fat/NAME.ELF on the kernel command line (development, secure boot off) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RECOVERY_CONSOLE` | Recovery console: a kernel console task for when ring 3 cannot start | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
+| `RECOVERY_CONSOLE` | Recovery console: a kernel console task for when ring 3 cannot start | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.display
 
@@ -1332,14 +1333,15 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `MCP_BRIDGE` | MCP bridge (MCPD.ELF): the endpoints a row can call as Model Context Protocol tools | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `MCP_OPERATOR_WARRANT_CONSOLE` | MCP bridge: print the operator's warrant on the console at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `NTP_CLIENT` | SNTP client task: keep the wall clock steered from a time server | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `PTPD` | PTP daemon (PTPD.ELF): IEEE 1588 slave over UDP or Ethernet steering the wall clock | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SSHD_COREUTIL_EXEC` | SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ZENOH_GW` | Zenoh gateway (ZENOHD.ELF): the decision records as topics, the Decisions ops as queryables | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.ota
