@@ -1498,8 +1498,9 @@ fn an_estop_between_hold_and_commit_refuses_the_commit_and_so_does_a_tightened_e
     clear_probes();
     REPLAYED.lock().unwrap().clear();
     let dom = own_domain(&s);
-    assert_eq!(w.spec_end(true), Out::ok([0 << 32 | 0 << 16, 1]), "the caller's receipt comes back");
-    assert_eq!(azos_decision::owned::resolve(s.tid, 1), Some(6060), "and names the gate's record");
+    let on = azos_decision::OWN_IDS;
+    assert_eq!(w.spec_end(true), Out::ok([0 << 32 | 0 << 16, on as u64]), "the caller's receipt comes back");
+    assert_eq!(azos_decision::owned::resolve(s.tid, 1), on.then_some(6060), "and names the gate's record");
     leave_domain(&s, dom);
     assert_eq!(REPLAYED.lock().unwrap().as_slice(), [Replayed::Refused(6060)]);
     assert!(pwm_calls().is_empty(), "a refused commit wrote the wheel");
@@ -1528,9 +1529,10 @@ fn refused_hold_answers_a_receipt() {
     let mut w = who(&s, 0, CapPerms::RW);
     GATE_REFUSES.store(true, SeqCst);
     let dom = own_domain(&s);
-    assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::new(outcome::REFUSED, 1));
-    assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::new(outcome::REFUSED, 2));
-    assert_eq!(azos_decision::owned::resolve(s.tid, 2), Some(5150));
+    let on = azos_decision::OWN_IDS as u64;
+    assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::new(outcome::REFUSED, on));
+    assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::new(outcome::REFUSED, 2 * on));
+    assert_eq!(azos_decision::owned::resolve(s.tid, 2), (on == 1).then_some(5150));
     leave_domain(&s, dom);
     assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::new(outcome::REFUSED, 0), "a task with no Domain gets none");
 }

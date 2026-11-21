@@ -264,9 +264,8 @@ config DECISION_VIEW_ROWS
 config DECISION_OWN_IDS
     bool "Explainable decision records: a refusal hands back its Domain's own id"
     depends on DECISION_RECORDS_DEV || DECISION_REFUSALS_DURABLE
-    # Where records are kept the refused task gets a receipt to quote; the
-    # record's own id is a sequence over every Domain and is never the receipt.
-    default y if DECISION_REFUSALS_DURABLE
+    # Wherever records are kept a refused task gets a receipt to quote.
+    default y if DECISION_REFUSALS_DURABLE || DECISION_RECORDS_DEV
     help
       A refusal that answers its caller with a receipt (the counter-offer of
       a call refused at admission, in words[0] of SYS_IPC_CALL's descriptor
@@ -281,8 +280,6 @@ config DECISION_OWN_IDS
       endpoint.decisions (`why own TID ID`).
 
       Off: those refusals answer 0 and the page keeps 0. In neither case is
-      the record's own id handed to the task: it counts every Domain's
-      decisions, and two of them would tell a task what other Domains did.
-      Costs one atomic add on the Domain, five stores into the table and one
+      a record's own id handed to the task. Costs one atomic add on the Domain, five stores into the table and one
       into the page per receipt handed back, and DECISION_VIEW_ROWS x 16
       bytes of table and as many in the admin region.

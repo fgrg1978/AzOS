@@ -59,11 +59,11 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 azos_common::ro_hook! {
     /// The slot an id was kept in (the admin region writes it).
-    static VIEW: fn(usize);
+    static OWNED_VIEW: fn(usize);
 }
 
 pub fn set_owned_sink(f: fn(usize)) {
-    VIEW.set(f);
+    OWNED_VIEW.set(f);
 }
 
 pub fn own(o: Owned) {
@@ -79,7 +79,7 @@ pub fn own(o: Owned) {
     s.who.store(u64::from(o.tid) << 32 | u64::from(o.domain), Ordering::Relaxed);
     s.id.store(o.id, Ordering::Relaxed);
     s.stamp.store(k + 1, Ordering::Release);
-    if let Some(f) = VIEW.get() {
+    if let Some(f) = OWNED_VIEW.get() {
         f(at);
     }
 }

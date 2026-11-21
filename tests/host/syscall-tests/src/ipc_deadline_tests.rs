@@ -221,8 +221,14 @@ fn out_of_domain(tid: u32, dom: azos_sched::domain::Key) {
 }
 
 /// The record a refusal's receipt names: the receipt is the Domain's first,
-/// never the record's own id, and resolves for its task.
+/// never the record's own id, and resolves for its task. With Kconfig
+/// `DECISION_OWN_IDS` off there is no receipt, and the record is the newest of
+/// `tid`'s.
 fn receipt_record(tid: u32, receipt: u64) -> azos_decision::Record {
+    if !azos_decision::OWN_IDS {
+        assert_eq!(receipt, 0, "off: no receipt");
+        return *admissions_for(tid).last().expect("the refusal is recorded");
+    }
     assert_eq!(receipt, 1, "the receipt is the Domain's own count");
     let seq = azos_decision::owned::resolve(tid, receipt).expect("the receipt is kept for its task");
     assert_ne!(seq, receipt, "not the record's id");

@@ -694,7 +694,7 @@ asserts its struct against them with `offset_of!`):
 | 48 | u64 | publications of the page |
 | 56 | u64 | timebase counter at the last publication |
 | 64 | 10 slots of 64 B | sensor slots (`VTP_SENSORS`, stride `VTP_SENSOR_STRIDE`) |
-| 704 | u64 | `VTP_LAST_DECISION`: the receipt of the owner's last refusal that has a record, its Domain's own number (0: none); outside the seqlock |
+| 704 | u64 | `VTP_LAST_DECISION`: the receipt of the owner's last refusal answered with one ([Receipts](#receipts)), its Domain's own number (0: none); outside the seqlock |
 
 A sensor slot: `seq` u32, `len` u32, `stamp` u64 (timebase counter at
 publication), `data` up to `VTP_SENSOR_DATA_MAX` (32) bytes at offset 16, and

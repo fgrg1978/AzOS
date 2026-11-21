@@ -637,15 +637,15 @@ pub fn vdso_task_counters() -> Option<VdsoTaskCounters> {
     })
 }
 
-/// The per-Domain id of this task's last refusal that has a decision record,
-/// with the task id it was handed to: the pair a holder of the record-read
-/// authority resolves (`Decisions::resolve`). `None` before [`vdso_task_map`];
-/// an id of 0 is no refusal yet. No syscall.
+/// The receipt of this task's last refusal answered with one (its Domain's
+/// own number, `VTP_LAST_DECISION`), with the task id it was handed to: the
+/// pair a holder of the record-read authority resolves (`Decisions::resolve`).
+/// `None` before [`vdso_task_map`]; 0 is none yet. No syscall.
 pub fn vdso_last_decision() -> Option<(u32, u64)> {
     vdso_task_read(|b| unsafe {
         (
             core::ptr::read_volatile((b + VTP_OWNER_TID) as *const u32),
-            (*((b + VTP_LAST_DECISION) as *const core::sync::atomic::AtomicU64)).load(core::sync::atomic::Ordering::Acquire),
+            core::ptr::read_volatile((b + VTP_LAST_DECISION) as *const u64),
         )
     })
 }

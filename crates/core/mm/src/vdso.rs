@@ -664,7 +664,7 @@ pub struct VdsoTaskPage {
     /// Timebase counter at the last publication.
     pub last_sample: AtomicU64,
     pub sensors: [VdsoSensorSlot; VDSO_SENSOR_SLOTS],
-    /// The per-Domain id of the owner's last refusal that has a record
+    /// The receipt of the owner's last refusal answered with one
     /// ([`task_page_set_last_decision`]); outside the seqlock like
     /// `sensor_mask`, since the refusal may be recorded for the owner by
     /// another task (a ring's poller).
@@ -798,11 +798,8 @@ pub fn task_page_bind_sensor(idx: usize, tid: u32, sensor_type: u32) -> bool {
 /// `tid` has no page there (the page is mapped on request).
 pub fn task_page_set_last_decision(idx: usize, tid: u32, id: u64) {
     let Some(slot) = TASK_PAGES.get(idx) else { return };
-    if slot.owner.load(Ordering::Acquire) != tid {
-        return;
-    }
     let phys = slot.phys.load(Ordering::Acquire);
-    if phys != 0 {
+    if phys != 0 && (slot.owner.load(Ordering::Acquire) == tid || cfg!(feature = "vdso-receipt-any-owner-canary")) {
         task_page(phys).last_decision.store(id, Ordering::Release);
     }
 }

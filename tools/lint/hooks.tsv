@@ -55,7 +55,7 @@ crates/core/decision/src/lib.rs	TAI_OFFSET	-	trait-pending	azos_records sink and
 crates/core/decision/src/lib.rs	VIEW	-	trait-pending	azos_records sink and TimeSource
 crates/core/decision/src/lib.rs	set_durable_sink	kernel/src/boot/rt/mod.rs	trait-pending	azos_records sink and TimeSource
 crates/core/decision/src/lib.rs	set_view_sink	kernel/src/boot/inspect_views.rs	trait-pending	azos_records sink and TimeSource
-crates/core/decision/src/owned.rs	VIEW	-	trait-pending	azos_records sink and TimeSource
+crates/core/decision/src/owned.rs	OWNED_VIEW	-	trait-pending	azos_records sink and TimeSource
 crates/core/decision/src/owned.rs	set_owned_sink	kernel/src/boot/inspect_views.rs	trait-pending	azos_records sink and TimeSource
 crates/core/decision/src/security.rs	LINEAGE	-	trait-pending	azos_records sink and TimeSource
 crates/core/devhost/src/authority_host.rs	HANDLER	-	extension	robot effect provider through azos_ext_api
