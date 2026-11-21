@@ -16,11 +16,11 @@ riscv64-qemu	.rodata	537888
 riscv64-qemu	.data	545976
 riscv64-qemu	.bss	2359024
 riscv64-qemu	reason	sealed system image compiled out without SHARED_SYSIMAGE (45 B of its symbols left), and main merged
-riscv64-sysimage	.text	111976
-riscv64-sysimage	.rodata	13120
+riscv64-sysimage	.text	111304
+riscv64-sysimage	.rodata	13040
 riscv64-sysimage	.data	0
 riscv64-sysimage	.bss	0
-riscv64-sysimage	reason	sealed system image of the riscv64 development system (SHARED_SYSIMAGE, 16 clients)
+riscv64-sysimage	reason	COMPMGR.ELF always static: 15 clients
 x86_64-microvm	.text	2748809
 x86_64-microvm	.rodata	192640
 x86_64-microvm	.data	680480
