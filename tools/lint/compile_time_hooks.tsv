@@ -380,3 +380,5 @@ usb-listed-test	pending
 usb-admit-all-canary	pending
 wait-by-tid-canary	host-shared	tests/host/syscall-tests builds crates/core/syscall with the same feature (DOMAIN_WAIT by task id)
 wait-any-domain-canary	host-shared	tests/host/syscall-tests builds crates/core/syscall with the same feature (DOMAIN_WAIT on DOMAIN_SELF)
+partition-claims-isolation-canary	host-shared	crates/core/topology/src/boot_admission.rs partition_receipt, also built by tests/host/topology-tests with this feature
+tp-no-record-canary	hot	crates/core/sched/src/timeprot.rs record_once, on the context-switch path (asid::tp_protect) with interrupts masked, in a crate `canary!` does not reach

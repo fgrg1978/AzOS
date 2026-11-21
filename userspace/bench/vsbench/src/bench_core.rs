@@ -711,11 +711,8 @@ pub trait Proc {
     /// would be timing bookkeeping instead of allocation.
     fn brk_grow(&self, delta: u64) -> Result<u64, i64>;
 
-    /// Time-protect this process's context switches (`on`), or stop, for
-    /// `tp-pingpong`. Linux: `PR_SET_SPECULATION_CTRL` asks for the L1D flush
-    /// and the indirect-branch barrier (IBPB), both inherited by a fork.
-    /// AzOS: `Ok` and nothing: the protection is the image's topology row
-    /// (`time_protection`, the kernel's `tp-bench` row), not a call.
+    /// Time-protect this process's switches, or stop (`tp-pingpong`). AzOS
+    /// answers `Ok`: the protection is its topology row, not a call.
     fn time_protect_self(&self, on: bool) -> Result<(), i64>;
 
     /// Fork a peer. `Some(true)` in the child, `Some(false)` in the parent,
