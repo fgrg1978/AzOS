@@ -629,7 +629,7 @@ pub(crate) fn install_records(w: Writer<'static>, rows: [NodeId; DECISION_ROWS])
             break;
         }
         for &id in &ids[..n] {
-            decision_stored(id, azos_decision::durable_held(id));
+            decision_stored(id, azos_decision::durable_held(id), None);
         }
         f.after = ids[n - 1];
     }
@@ -640,17 +640,44 @@ pub(crate) fn install_records(w: Writer<'static>, rows: [NodeId; DECISION_ROWS])
 /// another caller is written once more by it ([`super::inspect_tasks::coalesce`]),
 /// with the newest id for the slot.
 #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
-fn decision_stored(seq: u64, durable: bool) {
+fn decision_stored(seq: u64, durable: bool, words: Option<&[u64; azos_decision::PROVENANCE_WORDS]>) {
     // SAFETY: set once, to a leaked allocation that lives for good.
     let Some(r) = (unsafe { RECORDS.load(Ordering::Acquire).as_ref() }) else { return };
     let nth = durable.then(|| r.durable.fetch_add(1, Ordering::Relaxed));
     let k = azos_decision::view_slot(DECISION_ROWS, azos_decision::ON && azos_decision::DURABLE, seq, nth);
     r.seq[k].fetch_max(seq, Ordering::AcqRel);
     super::inspect_tasks::coalesce(&r.busy[k], || {
-        if let Some(p) = azos_decision::lookup(r.seq[k].load(Ordering::Acquire)) {
-            let _ = r.w.set_bytes(r.rows[k], &p.to_bytes());
+        let newest = r.seq[k].load(Ordering::Acquire);
+        match words {
+            Some(w) if newest == seq => {
+                let _ = r.w.set_bytes_words(r.rows[k], w);
+            }
+            _ => {
+                if let Some(p) = azos_decision::lookup(newest) {
+                    let _ = r.w.set_bytes_words(r.rows[k], &p.to_words());
+                }
+            }
         }
     });
+}
+
+/// ktest: the bytes the admin region shows in the row decision `seq` took
+/// (a decision only the ring holds), read back as ring 3 reads it; with
+/// `scribble`, the row is overwritten first with zeros, as a view that fell
+/// behind would show.
+#[cfg(all(feature = "ktest", any(feature = "decisions", feature = "decisions-durable")))]
+pub(crate) fn decision_row_bytes(seq: u64, scribble: bool) -> Option<alloc::vec::Vec<u8>> {
+    use azos_inspect::{Class, Reader, Value};
+    // SAFETY: set once, to a leaked allocation that lives for good.
+    let r = unsafe { RECORDS.load(Ordering::Acquire).as_ref() }?;
+    let k = azos_decision::view_slot(DECISION_ROWS, azos_decision::ON && azos_decision::DURABLE, seq, None);
+    if scribble {
+        r.w.set_bytes(r.rows[k], &[0u8; azos_decision::PROVENANCE_SIZE]).ok()?;
+    }
+    match Reader::open(r.w.region(), Class::Admin).ok()?.read(r.rows[k]).ok()? {
+        Value::Bytes(b) => Some(b.as_bytes().to_vec()),
+        _ => None,
+    }
 }
 
 /// A short line built in place: a list of names, the two endpoint columns.

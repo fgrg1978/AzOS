@@ -1851,7 +1851,23 @@ pub fn ticks_to_ns(t: u64) -> u64 {
     if !CLOCK_NOW.is_set() {
         return 0;
     }
-    ((t as u128 * 1_000_000_000) / CLOCK_HZ.load(Ordering::Relaxed) as u128).min(u64::MAX as u128) as u64
+    scale_ns(t, CLOCK_HZ.load(Ordering::Relaxed))
+}
+
+/// `t` ticks of `hz` per second in nanoseconds, rounded down and clamped to
+/// `u64::MAX`: the exact value of `t * 1e9 / hz`, split into whole seconds and
+/// the remainder so that no 128-bit division runs for any timebase up to
+/// 18 GHz.
+fn scale_ns(t: u64, hz: u64) -> u64 {
+    const NS: u64 = 1_000_000_000;
+    if hz > u64::MAX / NS {
+        return ((t as u128 * NS as u128) / hz as u128).min(u64::MAX as u128) as u64;
+    }
+    let part = if cfg!(feature = "ticks-ns-truncate-canary") { 0 } else { (t % hz) * NS / hz };
+    match (t / hz).checked_mul(NS) {
+        Some(whole) => whole.saturating_add(part),
+        None => u64::MAX,
+    }
 }
 
 azos_common::ro_hook! {
@@ -1949,18 +1965,31 @@ azos_common::ro_hook! {
     /// recorded: the kernel's introspection tree writes it into the admin
     /// region's records ([`view_slot`]). Any context (some records are made
     /// on the wake path): the hook takes no lock. Unset: none.
-    static VIEW: fn(u64, bool);
+    static VIEW: fn(u64, bool, Option<&[u64; PROVENANCE_WORDS]>);
 }
 
 /// Install the [`VIEW`] hook (the kernel, at boot).
-pub fn set_view_sink(f: fn(u64, bool)) {
+pub fn set_view_sink(f: fn(u64, bool, Option<&[u64; PROVENANCE_WORDS]>)) {
     VIEW.set(f);
 }
 
+/// A record went down the durable path: the hook finds it in the journal.
 #[inline(never)]
-fn view(seq: u64, durable: bool) {
+fn view(seq: u64) {
     if let Some(f) = VIEW.get() {
-        f(seq, durable);
+        f(seq, true, None);
+    }
+}
+
+/// A record only the ring holds: the hook is handed its words, which are what
+/// [`lookup`] would answer for `seq` (the ring's record, widened), so it does
+/// not read the ring back.
+#[inline(never)]
+fn view_ring(seq: u64, rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3], ts: u64) {
+    if let Some(f) = VIEW.get() {
+        let ts = if cfg!(feature = "view-record-no-clock-canary") { 0 } else { ts };
+        let r = Record { seq, rule: rule as u8, verdict: verdict as u8, subject, n, ts };
+        f(seq, false, Some(&ProvenanceRecord::from_record(&r).to_words()));
     }
 }
 
@@ -2222,7 +2251,7 @@ fn record_full(r: Receipt) -> u64 {
     // The id: claimed by a record that is stored anywhere (with the ring, the
     // ring's index claims it). `SKIP` (gate canary) claims none, so nothing
     // is stored.
-    let seq = if ON { write(rule, verdict, subject, n) } else if to_sink { claim() } else { 0 };
+    let (seq, ts) = if ON { write(rule, verdict, subject, n) } else if to_sink { (claim(), 0) } else { (0, 0) };
     if to_sink {
         durable(&r, n, seq);
     }
@@ -2238,7 +2267,11 @@ fn record_full(r: Receipt) -> u64 {
     #[cfg(not(feature = "security"))]
     let _ = held;
     if seq != 0 {
-        view(seq, to_sink);
+        if to_sink {
+            view(seq);
+        } else {
+            view_ring(seq, rule, verdict, subject, n, ts);
+        }
     }
     seq
 }
@@ -2302,14 +2335,15 @@ fn claim() -> u64 {
 /// whose Kconfig keeps no ring (the feature without the symbol) claims the
 /// id alone.
 #[inline(never)]
-fn write(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -> u64 {
+fn write(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -> (u64, u64) {
     if SKIP.load(Ordering::Relaxed) {
-        return 0;
+        return (0, 0);
     }
     #[cfg(feature = "on")]
     if let Some(w) = azos_records::writer(azos_records::SOURCE_DECISION) {
+        let ts = clock_now();
         let h = azos_records::Head {
-            ts: clock_now(),
+            ts,
             clock: azos_records::CLOCK_TIMEBASE,
             kind: rule as u16 | (verdict as u16) << 8,
             len: azos_records::DECISION_PAYLOAD as u16,
@@ -2323,10 +2357,10 @@ fn write(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -> u64 {
             p.word(16, n[1]);
             p.word(24, n[2]);
         });
-        return i + 1;
+        return (i + 1, ts);
     }
     let _ = (rule, verdict, subject, n);
-    claim()
+    (claim(), 0)
 }
 
 /// Ids claimed since boot (the newest record's id).

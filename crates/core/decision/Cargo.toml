@@ -29,6 +29,12 @@ decision-slack = []
 # Host canary (decision-replay-tests `slack_`), never in a real build: the
 # journal drops the slack the site passed.
 canary-slack-dropped = []
+# Host canaries (decisions-tests `view`), never in a real build: the word form
+# swaps the topology row and the node id; a timebase tick is scaled without the
+# remainder of its division; the view is handed the record without its clock.
+prov-words-swap-canary = []
+ticks-ns-truncate-canary = []
+view-record-no-clock-canary = []
 # Host canary (decisions-tests), never in a real build: a memory kill writes no record.
 mem-kill-unrecorded-canary = []
 # Host canaries (decisions-tests), never in a real build: the off build stores

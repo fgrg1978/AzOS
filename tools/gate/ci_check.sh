@@ -16452,6 +16452,13 @@ host_job zpool_host_canary_row "swap: pinned skip once canary" swap-skip-every-p
     a_skipped_pinned_object_is_recorded_once_per_storm
 host_job host_canary_row "swap: kernel ring refused canary" syscall-tests swappable-ring-allowed-canary \
     a_swappable_object_is_refused_as_a_kernel_ring_and_recorded
+# The word form, the tick scale and the record the view is handed (decisions-tests view.rs).
+host_job host_canary_row "decisions: word form canary" decisions-tests prov-words-swap-canary \
+    the_word_form_is_the_byte_form_read_as_words
+host_job host_canary_row "decisions: tick scale canary" decisions-tests ticks-ns-truncate-canary \
+    ticks_scale_as_the_exact_division
+host_job host_canary_row "decisions: view record canary" decisions-tests ring,view-record-no-clock-canary \
+    a_ring_record_reaches_the_view_as_the_words_lookup_answers
 host_job host_canary_row "decisions: memory kill canary" decisions-tests mem-kill-unrecorded-canary \
     a_memory_kill_is_a_record_of_its_victim
 # The durable receipt keeps every number whole (the first two saturated to 32 bits
@@ -17401,6 +17408,8 @@ host_job host_canary_row "wake: ring exclusion canary (host)" sched-wake-tests w
 # `wake-public-tid-canary` (`inspect_metrics.rs`): the public region's wake row carries
 # the TID of the task woken, so a reader of the region without the admin right sees
 # another Domain's task: the inspect-tests row must fail.
+host_job host_canary_row "inspect: bytes from words canary" inspect-tests bytes-words-len-canary \
+    bytes_set_as_words_read_back_as_bytes_set_whole
 host_job host_canary_row "wake: public TID canary (host)" inspect-tests wake-public-tid-canary \
     a_public_reader_never_sees_a_task_id
 
@@ -21767,10 +21776,12 @@ CPU 5 lacks hwcap bits"
     # `fdt-reserve-skip`: the device tree blob stays in the page allocator
     # (`mm_fdt_reserved`; QEMU leaves it in free RAM on both ISAs: riscv64
     # near the top, aarch64 mid-RAM).
-    KTEST_RT_CANARIES="canary=stack-guard-skip,chaos-leak,decision-skip,ioring-fsync-inline,camera-encode-per-consumer,preempt-isr-leak,irq-storm,commander-exit-late,fdt-reserve-skip,geofence-stale-read"
+    KTEST_RT_CANARIES="canary=stack-guard-skip,chaos-leak,decision-skip,ioring-fsync-inline,camera-encode-per-consumer,preempt-isr-leak,irq-storm,commander-exit-late,fdt-reserve-skip,geofence-stale-read,decision-view-stale"
+    # `decision-view-stale`: the admin region's row of a decision is overwritten after the
+    # record (`decision_view_row_is_the_record_lookup_answers`).
     # `decision-skip` also silences the records these tests read: cap_table_full_refuses_with_a_record,
     # crash_core_refusal_is_a_decision_record, refusal_flood_costs_no_other_domain and the two hang detectors.
-    KTEST_RT_CANARIED="sched_stack_guards_unmapped chaos_frame_alloc_no_leak decision_admission_recorded decision_cap_denial_recorded why_resolves_a_refused_reservation ioring_fsync_completes_after_flush camera_one_encode_per_frame preempt_count_survives_irq_nesting irq_storm_is_contained motor_commander_exit_stops_its_wheels mm_fdt_reserved safety_geofence_breach_latches_estop cap_table_full_refuses_with_a_record crash_core_refusal_is_a_decision_record hung_task_detector_reports_a_blocked_owner_wait refusal_flood_costs_no_other_domain stuck_cpu_detector_names_the_cpu"
+    KTEST_RT_CANARIED="sched_stack_guards_unmapped chaos_frame_alloc_no_leak decision_admission_recorded decision_cap_denial_recorded why_resolves_a_refused_reservation ioring_fsync_completes_after_flush camera_one_encode_per_frame preempt_count_survives_irq_nesting irq_storm_is_contained motor_commander_exit_stops_its_wheels mm_fdt_reserved safety_geofence_breach_latches_estop cap_table_full_refuses_with_a_record crash_core_refusal_is_a_decision_record hung_task_detector_reports_a_blocked_owner_wait refusal_flood_costs_no_other_domain stuck_cpu_detector_names_the_cpu decision_view_row_is_the_record_lookup_answers"
     par "ktest runtime canaries (rv)" ktest_row "ktest runtime canaries (rv)" rv "" "$KTEST_RT_CANARIED" "$KTEST_RT_CANARIES"
     par "ktest runtime canaries (arm)" ktest_row "ktest runtime canaries (arm)" arm "" "$KTEST_RT_CANARIED" "$KTEST_RT_CANARIES"
     # `canary=lockdep-abba` takes the test's two
