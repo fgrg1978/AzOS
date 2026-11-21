@@ -250,6 +250,17 @@ pub fn cpu_features(_fw: &()) {
     // Kconfig X86_INVLPGB: the remote half of a TLB shootdown is INVLPGB
     // when allowed and probed (`tlb::shootdown`), the IPI otherwise.
     azos_arch::tlb::invlpgb_select(p::INVLPGB.allowed(), f.invlpgb, f.invlpgb_max_pages);
+    // Kconfig X86_RDT, X86_IBPB, X86_L1D_FLUSH: from CPUID alone; an MSR is
+    // written only once CPUID has named it (`azos_arch::ext::qos`).
+    let rdt_hw = azos_arch::ext::qos::decode(&azos_arch::ext::qos::read_leaves());
+    let (l7_edx, e8_ebx) = azos_arch::ext::qos::read_flush_words();
+    let flush_hw = azos_arch::ext::qos::flush_caps(l7_edx, e8_ebx, true, true);
+    azos_arch::ext::qos::select(p::RDT.allowed().then_some(rdt_hw),
+        azos_arch::ext::qos::flush_caps(l7_edx, e8_ebx, p::IBPB.allowed(), p::L1D_FLUSH.allowed()));
+    if azos_arch::ext::qos::max_partition() != 0 {
+        kprintln!("[QOS] RDT: CLOS 1..={} over {} L3 ways{}", rdt_hw.cos_max, rdt_hw.cbm_len,
+            if rdt_hw.mba_max_delay != 0 { ", MBA" } else { "" });
+    }
     crate::boot::isa::report(p::LEVEL, &[
         e("sse4.2", "X86_SSE4_2", p::SSE4_2, f.sse4_2),
         e("popcnt", "X86_POPCNT", p::POPCNT, f.popcnt),
@@ -290,6 +301,9 @@ pub fn cpu_features(_fw: &()) {
         e("tsc-deadline", "X86_TSC_DEADLINE", p::TSC_DEADLINE, f.tsc_deadline),
         e("invariant-tsc", "X86_INVARIANT_TSC", p::INVARIANT_TSC, f.invariant_tsc),
         e("waitpkg", "X86_WAITPKG", p::WAITPKG, f.waitpkg),
+        e("rdt-cat", "X86_RDT", p::RDT, rdt_hw.cbm_len != 0),
+        e("ibpb", "X86_IBPB", p::IBPB, flush_hw & azos_arch_api::qos::mech::BRANCH != 0),
+        e("l1d-flush", "X86_L1D_FLUSH", p::L1D_FLUSH, flush_hw & azos_arch_api::qos::mech::L1D != 0),
         e("split-lock", "X86_SPLIT_LOCK", p::SPLIT_LOCK, split_lock),
         e("svm", "X86_SVM", p::SVM, hv.svm.usable()),
         e("vmx", "X86_VMX", p::VMX, hv.vmx.usable()),

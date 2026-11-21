@@ -418,6 +418,11 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
             azos_actuation::logger::SAFETY_EXEC_REFUSED, 0, 0);
         return;
     }
+    if !azos_syscall::topo_sched::partition_admissible(mem) {
+        azos_records::kwarn!("[AUTORUN][QOS] REFUSED: {} runs under row {}, whose partition {} cannot be isolated \
+                   here (QOS_PARTITION_REFUSE) -- not exec'd", profile.image, mem_row, mem.partition);
+        return;
+    }
     kprintln!("[AUTORUN][MEM] tid={} {} row={} budget={} pages ({} KiB){}",
         azos_sched::current_task_tid(), profile.image, mem_row, mem.limit, mem.limit * 4,
         if mem.locked { " LOCKED" } else { "" });

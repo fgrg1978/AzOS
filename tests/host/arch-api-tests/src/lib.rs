@@ -141,6 +141,8 @@ mod pmu;
 // Ring-3 port I/O: a thread's open ports and their keys (`ioport.rs`).
 #[cfg(test)]
 mod ioport;
+#[cfg(test)]
+mod qos;
 
 // The user FP state machine every ISA shares (`azos_arch_api::lazy_fp`).
 #[cfg(test)]

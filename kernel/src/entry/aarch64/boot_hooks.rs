@@ -382,6 +382,15 @@ pub fn cpu_features(_fw: &Firmware) {
     use azos_arch_api::isa::Ext;
     let regs = azos_arch::cpu::features::read_id_regs();
     let f = regs.features();
+    // Kconfig A64_MPAM: the ID registers, then one trap-safe touch of the MPAM
+    // registers (`n` touches nothing); A64_SPECRES: the ID register alone.
+    let mpam_id = azos_arch::ext::qos::mpam_present(regs.pfr0, regs.pfr1);
+    let specres = azos_arch::ext::qos::specres(regs.isar1);
+    azos_arch::ext::qos::select(policy::MPAM.allowed(), mpam_id, azos_arch::ext::qos::probe, policy::SPECRES.allowed(), specres);
+    let mpam = if policy::MPAM.allowed() { azos_arch::ext::qos::max_partition() != 0 } else { mpam_id };
+    if azos_arch::ext::qos::max_partition() != 0 {
+        kprintln!("[QOS] MPAM: PARTID 1..={}", azos_arch::ext::qos::max_partition());
+    }
     let e = |name, symbol, policy, present| Ext { name, symbol, policy, present };
     crate::boot::isa::report(policy::LEVEL, &[
         e("lse", "A64_LSE", policy::LSE, f.lse),
@@ -403,6 +412,8 @@ pub fn cpu_features(_fw: &Firmware) {
         e("tlbirange", "A64_TLBIRANGE", policy::TLBIRANGE, regs.tlbirange()),
         e("hafdbs", "A64_HAFDBS", policy::HAFDBS, regs.hafdbs()),
         e("pmu", "A64_PMU", policy::PMU, regs.pmuv3()),
+        e("mpam", "A64_MPAM", policy::MPAM, mpam),
+        e("specres", "A64_SPECRES", policy::SPECRES, specres >= 1),
     ]);
     // Kconfig A64_E0PD: TCR_EL1.E0PD1 on this (boot) PE when the ID register
     // has FEAT_E0PD, before the secondaries start (they copy TCR_BOOT_VALUE,

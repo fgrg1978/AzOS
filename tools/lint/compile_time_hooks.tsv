@@ -300,6 +300,7 @@ slab-freelist-canary	hot	crates/core/mm/src/slab.rs: the slab allocator
 spawn-census	pending	
 spin-service-canary	pending	
 sqpoll-bench	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
+tp-bench	pending	adds a row key to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 storm-ignore-locked-canary	host-shared	crates/core/mm/src/budget.rs: mm-tests builds the same source
 subreaper-mark-canary	pending	
 sup-canary	pending	
@@ -380,3 +381,5 @@ usb-listed-test	pending
 usb-admit-all-canary	pending
 wait-by-tid-canary	host-shared	tests/host/syscall-tests builds crates/core/syscall with the same feature (DOMAIN_WAIT by task id)
 wait-any-domain-canary	host-shared	tests/host/syscall-tests builds crates/core/syscall with the same feature (DOMAIN_WAIT on DOMAIN_SELF)
+partition-claims-isolation-canary	host-shared	crates/core/topology/src/boot_admission.rs partition_receipt, also built by tests/host/topology-tests with this feature
+tp-no-record-canary	hot	crates/core/sched/src/timeprot.rs record_once, on the context-switch path (asid::tp_protect) with interrupts masked, in a crate `canary!` does not reach
