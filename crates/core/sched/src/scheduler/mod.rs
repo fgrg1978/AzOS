@@ -3958,6 +3958,11 @@ pub(crate) fn chaos_spurious_ipi() {
 #[path = "../timer_sleepers.rs"]
 pub mod timer_sleepers;
 
+// The freezer of a system suspend: tasks of frozen rows stop at their return
+// to user mode.
+#[path = "../freezer.rs"]
+pub mod freezer;
+
 
 /// Read-only reference to task via raw pointer (avoids aliasing with task_mut).
 /// # Safety

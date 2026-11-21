@@ -93,7 +93,7 @@ tests/host/ualloc-tests/**	mm
 tools/lint/unsafe_budget.*	mm
 # sched
 crates/core/{sched,sched-core,sync,percpu}/**	sched
-kernel/src/boot/{sched_init,smp,sched_ktests,percpu}.rs	sched
+kernel/src/boot/{sched_init,smp,sched_ktests,freezer_ktests,percpu}.rs	sched
 kernel/src/boot/{sched,sync,rt}/**	sched
 kernel/src/tasks/{create,place,system}.rs	sched
 tools/lint/task_place_lint*	sched

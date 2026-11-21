@@ -161,6 +161,15 @@ pub trait Power {
     #[on_failure(degrade)]
     #[budget_us = 1_000]
     fn sync(&mut self) -> Out<u32>;
+    /// End a partial wake from system suspend: every frozen row thaws and the
+    /// suspend comes back up (`suspend` answers). `NO_RESOURCE` when no
+    /// suspend is running; `UNSUPPORTED` without Kconfig `SUSPEND_FREEZER`.
+    /// Needs `WRITE`.
+    #[idempotent]
+    #[on_failure(degrade)]
+    #[deadline_ns = 1_000_000]
+    #[budget_us = 50]
+    fn wake_all(&mut self) -> Out<()>;
 }
 
 // ---------------------------------------------------------------------------

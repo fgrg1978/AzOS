@@ -216,6 +216,8 @@ pub(crate) mod chaos;
 #[cfg(feature = "ktest")]
 mod asym_ktests;
 #[cfg(feature = "ktest")]
+mod freezer_ktests;
+#[cfg(feature = "ktest")]
 mod sched_ktests;
 // The instruction count of one block request's submit.
 #[cfg(feature = "ktest")]

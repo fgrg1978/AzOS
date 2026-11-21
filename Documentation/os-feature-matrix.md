@@ -585,6 +585,8 @@ Options and choices: 994. Defconfigs: 27.
 | `SOC_K1` | SpacemiT K1 providers: CPU cluster clocks with their PLL tree | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | n | n | n | n | n | n | n |
 | `SOC_SPACEMIT` | SpacemiT SoC drivers (K1) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | n | n | n | n | n | n | n |
 | `SOC_STARFIVE` | StarFive SoC drivers (JH7110) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | y | n | n | n | n | n | n |
+| `SUSPEND_FREEZER` | System suspend: the freezer | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `SUSPEND_TO_IDLE` | System suspend: suspend to idle | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `SYSTEM_SUSPEND` | System suspend to RAM | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | choice | Target board | GENERIC | GENERIC | QEMU | QEMU | QEMU | QEMU | QEMU | QEMU | QEMU | QEMU | QEMU | GENERIC | QEMU | QEMU | QEMU | GENERIC | RPI5 | QEMU | QEMU | K1 | VF2 | QEMU | QEMU | QEMU | QEMU | QEMU | GENERIC |
 
