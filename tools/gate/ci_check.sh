@@ -17990,7 +17990,7 @@ for oi_mode in on off; do
     oi_s=$(cd "${REPO_ROOT}/tests/host/sched-wake-tests" && KCONFIG_CONFIG="$oi_cfg" CARGO_TARGET_DIR="$oi_t-sched" "$CARGO" test --release -- domain_receipts:: 2>&1)
     echo "$oi_s" | qgrep -qE "^test result: ok\. 1 passed" || oi_bad="$oi_bad $oi_mode:sched"
     oi_d=$(cd "${REPO_ROOT}/tests/host/decisions-tests" && KCONFIG_CONFIG="$oi_cfg" CARGO_TARGET_DIR="$oi_t-dec" "$CARGO" test --release -- owned:: 2>&1)
-    echo "$oi_d" | qgrep -qE "^test result: ok\. 4 passed" || oi_bad="$oi_bad $oi_mode:decisions"
+    echo "$oi_d" | qgrep -qE "^test result: ok\. 6 passed" || oi_bad="$oi_bad $oi_mode:decisions"
 done
 if [ -z "$oi_bad" ]; then
     ok
