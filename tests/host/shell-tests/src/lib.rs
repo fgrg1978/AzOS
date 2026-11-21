@@ -9,9 +9,8 @@
 //! same commands are checked per op by the kernel-hosted interfaces
 //! (`tests/host/syscall-tests`, `power_guards.rs`, `family_guards.rs`).
 //!
-//! Canary (run by hand): make `authority_policy::enforced`
-//! return `row.always` (ignore the lockdown switch). The lockdown tests below
-//! fail; the default-build tests still pass.
+//! Canary: `console-authority-canary` (gate row) checks `ota rollback` and
+//! `config set watchdog_ms` only under the lockdown again.
 
 #[path = "../../../../crates/core/caps/src/authority_policy.rs"]
 pub mod authority_policy;
@@ -21,14 +20,15 @@ mod tests {
     use super::authority_policy::*;
     use azos_devif::key;
 
-    /// The two commands the lockdown adds, the two checked on every build.
-    const LOCKDOWN_ONLY: [&str; 2] = [CMD_CONFIG_SET_WATCHDOG, CMD_OTA_ROLLBACK];
+    /// The commands that were checked only under the lockdown; every row is
+    /// checked on every build now.
+    const WATCHED: [&str; 2] = [CMD_CONFIG_SET_WATCHDOG, CMD_OTA_ROLLBACK];
     const ALWAYS: [&str; 3] = [CMD_REBOOT, CMD_SHUTDOWN, CMD_OTA_BOOTMETA_REPAIR];
 
     #[test]
-    fn the_table_names_four_commands_and_each_once() {
+    fn the_table_names_five_commands_and_each_once() {
         assert_eq!(AUTHORITY_TABLE.len(), 5);
-        for cmd in LOCKDOWN_ONLY.iter().chain(ALWAYS.iter()) {
+        for cmd in WATCHED.iter().chain(ALWAYS.iter()) {
             assert_eq!(AUTHORITY_TABLE.iter().filter(|r| r.cmd == *cmd).count(), 1, "{cmd}");
         }
     }
@@ -46,26 +46,23 @@ mod tests {
             assert_eq!(r.iface, iface, "{cmd}");
             assert!(r.need_write, "{cmd}");
         }
-        for cmd in LOCKDOWN_ONLY {
-            assert!(!row(cmd).unwrap().always, "{cmd} is checked on every build; the default build must not change");
-        }
     }
 
+    /// A console that holds no grant cannot roll the OTA slot back nor change
+    /// the watchdog, with the lockdown on or off.
+    ///
+    /// **Canary.** `console-authority-canary`: the two rows are checked only
+    /// under the lockdown, so the lockdown-off assertions go red.
     #[test]
-    fn without_the_lockdown_the_lockdown_rows_proceed_without_the_capability() {
-        for cmd in LOCKDOWN_ONLY {
-            assert!(!enforced(row(cmd).unwrap(), false), "{cmd}");
-            assert!(may_proceed(cmd, false, false), "{cmd}");
+    fn console_rows_need_grant_always() {
+        for lockdown in [false, true] {
+            for cmd in WATCHED {
+                assert!(enforced(row(cmd).unwrap(), lockdown), "{cmd} lockdown={lockdown}");
+                assert!(!may_proceed(cmd, lockdown, false), "{cmd} proceeded without the endpoint's WRITE (lockdown={lockdown})");
+                assert!(may_proceed(cmd, lockdown, true), "{cmd} refused although the console holds it");
+            }
         }
-    }
-
-    #[test]
-    fn under_the_lockdown_the_lockdown_rows_need_the_capability() {
-        for cmd in LOCKDOWN_ONLY {
-            assert!(enforced(row(cmd).unwrap(), true), "{cmd}");
-            assert!(!may_proceed(cmd, true, false), "{cmd} proceeded without the endpoint's WRITE");
-            assert!(may_proceed(cmd, true, true), "{cmd} refused although the console holds it");
-        }
+        assert!(AUTHORITY_TABLE.iter().all(|r| r.always), "a row is checked only under the lockdown");
     }
 
     /// The console's `reboot` and `shutdown` need `WRITE` on the

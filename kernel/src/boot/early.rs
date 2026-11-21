@@ -153,6 +153,12 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
 
     a.trap_init();
     a.boot_banner(boot_hw_id, fw_table);
+    if azos_limits::DEV_RELAXED_ACCESS {
+        azos_records::kwarn!(
+            "[SECURITY] DEVELOPMENT ACCESS: console lockdown and console login off by default, \
+             MCP operator warrant on the console; not for a release image"
+        );
+    }
     // The clock the decision records are stamped with and a capability
     // denial's durable record is rate-limited on (DECISION_DENY_DURABLE_PER_SEC):
     // the timebase, from the first record on (on x86_64 uncalibrated until
