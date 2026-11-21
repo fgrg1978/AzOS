@@ -1,30 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! Device model: one bus, its devices and drivers, binding and deferred
-//! probe.
+//! One bus: devices, drivers, binding, deferred probe.
 //!
-//! Behaviour reproduced from Linux's driver core (re-implemented, not
-//! ported):
+//! `device_add` tries drivers in registration order; the first probe that
+//! returns 0 binds. Anything but `-EPROBE_DEFER` is recorded and the next
+//! driver is tried. `-EPROBE_DEFER` queues the device; every successful
+//! bind retries that list, in deferral order, until a round binds nothing.
+//! `driver_register` tries the new driver on unbound devices in add order.
 //!
-//! * `device_add` tries registered drivers in registration order; the first
-//!   whose probe returns 0 binds. A probe error other than
-//!   `-EPROBE_DEFER` is recorded and the next driver is tried.
-//! * `driver_register` tries the new driver on every unbound device, in the
-//!   order the devices were added.
-//! * A probe returning `-EPROBE_DEFER` stops the search and puts the device
-//!   on the deferred list. Every successful bind triggers a retry of the
-//!   whole deferred list in the order devices were deferred; retries that
-//!   bind trigger another round, until a round binds nothing.
-//! * `device_del` calls the driver's `remove` and unbinds;
-//!   `driver_unregister` does that for every device bound to the driver.
-//!
-//! Probes may re-enter the model (a bus driver's probe adds child devices).
-//! The model's borrow is released before every callback and every handle is
-//! re-validated afterwards. A device being probed is never probed again
-//! from inside its own probe, and the deferred-retry pass waits until the
-//! outermost probe returns, so a child's successful bind cannot re-probe a
-//! parent that is still mid-probe.
+//! Probes may re-enter. The model is not borrowed across a callback, a
+//! device is not probed from inside its own probe, and a deferred retry
+//! waits until the outermost probe returns.
 
 use crate::errno::EPROBE_DEFER;
 use crate::kref::Refcount;
@@ -71,8 +58,7 @@ impl<C> fmt::Debug for Driver<C> {
     }
 }
 
-/// Default bus match, as the platform bus: a devicetree compatible string
-/// in the driver's table, otherwise equal names.
+/// Platform-bus match: a devicetree compatible string, otherwise equal names.
 pub fn default_match<C>(dev: &DeviceInfo, drv: &Driver<C>) -> bool {
     if let Some(c) = dev.compatible {
         if drv.compatible.contains(&c) {
@@ -103,8 +89,7 @@ pub enum DevError {
     Full,
     /// Stale or foreign handle, or a device already deleted.
     BadHandle,
-    /// The operation is not allowed while the device is being probed, or
-    /// would drop the reference `device_add` owns.
+    /// Not allowed while probing, or would drop the reference `device_add` owns.
     Busy,
 }
 
@@ -299,10 +284,7 @@ impl<C, const D: usize, const R: usize> DeviceModel<C, D, R> {
         Ok(())
     }
 
-    /// `put_device`. The slot is reclaimed when the last reference goes
-    /// after `device_del`. Dropping the reference `device_add` holds while
-    /// the device is still present is refused: that one belongs to
-    /// `device_del`.
+    /// `put_device`. Reclaimed on the last put after `device_del`. Dropping the reference `device_add` holds while the device is present is refused.
     pub fn put_device(&mut self, h: DeviceHandle) -> Result<(), DevError> {
         let d = self.dev_mut(h).ok_or(DevError::BadHandle)?;
         if d.present && d.refs.read() == 1 {
@@ -343,7 +325,6 @@ impl<C, const D: usize, const R: usize> DeviceModel<C, D, R> {
         self.ndeferred += 1;
     }
 
-    /// Driver handles in registration order.
     fn drivers_in_order(&self) -> ([Option<DriverHandle>; R], usize) {
         let mut out = [None; R];
         let mut n = 0;
@@ -366,7 +347,6 @@ impl<C, const D: usize, const R: usize> DeviceModel<C, D, R> {
         (out, n)
     }
 
-    /// Present devices in add order.
     fn devices_in_order(&self) -> ([Option<DeviceHandle>; D], usize) {
         let mut out = [None; D];
         let mut n = 0;
@@ -402,7 +382,7 @@ impl<C, const D: usize, const R: usize> DeviceModel<C, D, R> {
     }
 }
 
-/// Probe `dev` with one driver. Releases the model borrow around the call.
+/// Probe `dev` with one driver. The model is not borrowed across the call.
 fn probe_one<C, const D: usize, const R: usize>(
     ctx: &mut C,
     get: fn(&mut C) -> &mut DeviceModel<C, D, R>,
@@ -467,8 +447,7 @@ fn attach<C, const D: usize, const R: usize>(
     Outcome::Other
 }
 
-/// The deferred-probe trigger: retry the deferred list until a round binds
-/// nothing. Postponed while a probe is running (see the module docs).
+/// Retry the deferred list until a round binds nothing. Postponed while a probe runs.
 fn trigger_deferred<C, const D: usize, const R: usize>(
     ctx: &mut C,
     get: fn(&mut C) -> &mut DeviceModel<C, D, R>,
@@ -495,8 +474,7 @@ fn trigger_deferred<C, const D: usize, const R: usize>(
             if m.state(dev) != Some(DevState::Deferred) {
                 continue;
             }
-            // Re-queued (at the tail, preserving order) unless it binds or
-            // fails for good.
+            // Re-queued at the tail, unless it binds or fails for good.
             match attach(ctx, get, dev) {
                 Outcome::Bound => bound = true,
                 Outcome::Deferred => {}
@@ -515,8 +493,7 @@ fn trigger_deferred<C, const D: usize, const R: usize>(
     }
 }
 
-/// `device_add`: register a device and probe it. The device holds one
-/// reference until `device_del`.
+/// `device_add`: register and probe. The device holds one reference until `device_del`.
 pub fn device_add<C, const D: usize, const R: usize>(
     ctx: &mut C,
     get: fn(&mut C) -> &mut DeviceModel<C, D, R>,
@@ -547,8 +524,7 @@ pub fn device_add<C, const D: usize, const R: usize>(
     Ok(h)
 }
 
-/// `device_del`: unbind (calling `remove`), drop from the deferred list and
-/// release the reference taken by `device_add`.
+/// `device_del`: unbind (`remove`), drop from the deferred list, release `device_add`'s reference.
 pub fn device_del<C, const D: usize, const R: usize>(
     ctx: &mut C,
     get: fn(&mut C) -> &mut DeviceModel<C, D, R>,
@@ -581,8 +557,7 @@ pub fn device_del<C, const D: usize, const R: usize>(
     Ok(())
 }
 
-/// `driver_register`: add the driver and try it on every unbound device in
-/// add order.
+/// `driver_register`: add the driver and try it on unbound devices, in add order.
 pub fn driver_register<C, const D: usize, const R: usize>(
     ctx: &mut C,
     get: fn(&mut C) -> &mut DeviceModel<C, D, R>,
@@ -617,9 +592,7 @@ pub fn driver_register<C, const D: usize, const R: usize>(
     Ok(dh)
 }
 
-/// `driver_unregister`: unbind every device bound to the driver (calling
-/// `remove`, in device add order) and release the driver slot. Unbound
-/// devices are not re-probed against other drivers, as on Linux.
+/// `driver_unregister`: unbind this driver's devices (`remove`, in add order) and free the slot. Unbound devices are not re-probed, as on Linux.
 pub fn driver_unregister<C, const D: usize, const R: usize>(
     ctx: &mut C,
     get: fn(&mut C) -> &mut DeviceModel<C, D, R>,
@@ -652,13 +625,10 @@ mod tests {
     use super::*;
     use crate::errno::{ENODEV, ENOMEM};
 
-    /// Test context: the model plus a script of probe results and a log.
     struct Ctx {
         bus: DeviceModel<Ctx, 8, 4>,
         log: Vec<String>,
-        /// Names of devices whose dependencies are "ready".
         ready: Vec<&'static str>,
-        /// Device a probe should add as a child.
         child: Option<DeviceInfo>,
     }
 
@@ -674,8 +644,6 @@ mod tests {
         c.bus.info(h).unwrap().name
     }
 
-    /// Binds if the device is in `ready`, defers otherwise; becoming bound
-    /// makes "dep:<name>" ready for others.
     fn probe_dep(c: &mut Ctx, h: DeviceHandle) -> i32 {
         let n = name(c, h);
         c.log.push(format!("probe {}", n));
@@ -690,7 +658,6 @@ mod tests {
         let n = name(c, h);
         c.log.push(format!("ok {}", n));
         if n == "provider" {
-            // Its consumers can now probe.
             c.ready.extend(["consumer-a", "consumer-b", "consumer-c"]);
         }
         0
@@ -708,7 +675,6 @@ mod tests {
         if let Some(info) = c.child.take() {
             device_add(c, bus, info).unwrap();
         }
-        // The parent itself must not be re-probed from inside this call.
         assert_eq!(c.bus.state(h), Some(DevState::Probing));
         c.log.push(format!("parent {} done", n));
         0
@@ -759,7 +725,7 @@ mod tests {
         assert_eq!(c.log, vec!["ok one", "ok two"]);
         assert_eq!(c.bus.bound_driver(d1), Some(h));
         assert_eq!(c.bus.bound_driver(d2), Some(h));
-        // A second driver does not steal bound devices.
+        // A later driver does not steal a device that is already bound.
         driver_register(&mut c, bus, drv("drv2", &["x"], probe_ok)).unwrap();
         assert_eq!(c.log.len(), 2);
     }
@@ -793,7 +759,6 @@ mod tests {
         driver_register(&mut c, bus, drv("consumer", &["cons"], probe_dep)).unwrap();
         device_add(&mut c, bus, dev("consumer-a", Some("cons"))).unwrap();
         c.log.clear();
-        // A device that binds to nothing is not a trigger.
         device_add(&mut c, bus, dev("lonely", Some("none"))).unwrap();
         assert!(c.log.is_empty());
         assert_eq!(c.bus.stats().retry_rounds, 0);
@@ -801,7 +766,6 @@ mod tests {
 
     #[test]
     fn chained_dependencies_resolve_over_several_rounds() {
-        // c2 needs c1 bound, c1 needs the provider: two retry rounds.
         fn probe_chain(c: &mut Ctx, h: DeviceHandle) -> i32 {
             let n = name(c, h);
             c.log.push(format!("try {}", n));
@@ -823,7 +787,6 @@ mod tests {
         let c1 = device_add(&mut c, bus, dev("c1", Some("chain"))).unwrap();
         c.log.clear();
         device_add(&mut c, bus, dev("provider", Some("chain"))).unwrap();
-        // Round 1: c2 defers again, c1 binds; round 2: c2 binds.
         assert_eq!(c.log, vec!["try provider", "try c2", "try c1", "try c2"]);
         assert!(matches!(c.bus.state(c1), Some(DevState::Bound(_))));
         assert!(matches!(c.bus.state(c2), Some(DevState::Bound(_))));
@@ -851,8 +814,6 @@ mod tests {
         c.child = Some(dev("kid", Some("leaf")));
         c.log.clear();
         let p = device_add(&mut c, bus, dev("parent", Some("bus"))).unwrap();
-        // The child binds inside the parent's probe; the retry its bind
-        // triggers waits for the parent's probe to return, then runs.
         assert_eq!(c.log, vec!["parent parent", "ok kid", "parent parent done", "probe consumer-a"]);
         assert!(matches!(c.bus.state(p), Some(DevState::Bound(_))));
         assert_eq!(c.bus.deferred().count(), 0);
@@ -907,7 +868,6 @@ mod tests {
         assert_eq!(c.bus.state(cdev), Some(DevState::Unbound));
         assert_eq!(c.bus.bound_driver(b), Some(dy));
         assert_eq!(driver_unregister(&mut c, bus, dx), Err(DevError::BadHandle));
-        // The slot is reusable and the stale handle stays dead.
         let dz = driver_register(&mut c, bus, drv("dz", &["z"], probe_ok)).unwrap();
         assert_eq!(dz.idx, dx.idx);
         assert_eq!(c.bus.driver_name(dx), None);

@@ -1,27 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The sealer's pass over the security ring: pure, so the kernel's `seclog`
-//! task and the host tests run the same code.
+//! The sealer's pass over the security ring, pure so the kernel's `seclog`
+//! task and the host tests share it.
 //!
-//! A pass reads the ring from where the last one stopped and folds every
-//! record into the chain. What it declares, in records that are themselves
-//! in the chain: what the ring overwrote before it read it, or a record a
-//! producer never finished (still pending three passes later), with the
-//! classes the producers copied and no pass folded (`loss`, an upper bound:
-//! a record copied while the pass ran counts too); what the producers' rate
-//! cap held back, by class and by the subjects held most (`held`); and what
-//! the sink says on its page it never wrote (`sink-loss`), the part the ring
-//! has really dropped, with the classes the pass folded. A claim of records
-//! still in the ring waits until the ring drops them.
-//!
-//! It seals at its first pass, every `seal_s`, `urgent_s` after a record of
-//! a high-value class, after it declared a loss (so the declaration is
-//! covered), and when forced. A seal that is not due by the period is urgent,
-//! at most one every `urgent_s`: the high-value ones at most `urgent_per_day`
-//! in a day, the declarations' at most `declaration_per_day` from a budget of
-//! their own (what a trigger spends never delays a declaration's seal), so the
-//! TPM takes at most `86400 / seal_s + urgent_per_day + declaration_per_day`
-//! seals a day.
+//! It folds new records and declares losses, the rate cap, and sink claims of
+//! records the ring has dropped. It seals on the first pass, every `seal_s`,
+//! `urgent_s` after a high-value record, after a loss, and when forced. An
+//! off-period seal is urgent, from separate daily budgets, so the TPM takes
+//! at most `86400 / seal_s + urgent_per_day + declaration_per_day` seals a day.
 
 use crate::ack::{Page, CLAIMS};
 use crate::chain::Sealer;
@@ -38,28 +24,23 @@ pub trait Hw {
     fn read(&mut self) -> Option<Hash>;
 }
 
-/// What the pass needs of the kernel.
 pub trait Host {
     /// The timebase now.
     fn now(&self) -> u64;
-    /// The producers' copies and what their cap held back, by class, and the
-    /// subjects it held most: `(subject, count)`.
+    /// Copies and what the cap held back, by class, and the subjects held most: `(subject, count)`.
     fn tally(&self) -> ([u32; CLASSES], [u32; CLASSES], [(u32, u32); Held::SUBJECTS]);
     /// Publish a record of `kind` to the security ring: its sequence number.
     fn publish(&mut self, kind: u16, payload: &[u8]) -> u64;
     /// A seal was taken (the console line).
     fn sealed(&mut self, seal: &Seal, hardware: bool);
-    /// Something the console should say.
     fn note(&mut self, n: Note);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Note {
-    /// The hardware did not take a seal after every try: the boot's seals are
-    /// advisory from here.
+    /// The hardware did not take a seal after every try: later seals this boot are advisory.
     Refused,
-    /// The hardware did not take a seal: it is tried again after a wait, and
-    /// nothing is sealed meanwhile.
+    /// The hardware did not take a seal: retry after a wait, and seal nothing meanwhile.
     Retrying,
     /// The anchor read back is not the one the extend gives.
     Diverged,
@@ -69,8 +50,7 @@ pub enum Note {
     UrgentBudget,
 }
 
-/// The pass's numbers (Kconfig `SEC_LOG_SEAL_S`, `SEC_LOG_SEAL_URGENT_S`,
-/// `SEC_LOG_URGENT_PER_DAY`, the timebase's rate).
+/// The pass's numbers (Kconfig `SEC_LOG_SEAL_S`, `SEC_LOG_SEAL_URGENT_S`, `SEC_LOG_URGENT_PER_DAY`, the timebase's rate).
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub hz: u64,
@@ -80,17 +60,14 @@ pub struct Config {
     pub declaration_per_day: u32,
 }
 
-/// Tries a seal makes at the hardware before the boot's seals go advisory, and
-/// the wait before the second (seconds), doubled after each failure: a TPM
-/// that rate-limits NV writes or is busy answers again within a few tries.
+/// Tries before seals go advisory, and the wait before the second (seconds), doubled each failure. A busy or rate-limited TPM answers within these tries.
 const HW_TRIES: u8 = 5;
 const HW_BACKOFF_S: u64 = 1;
 
 /// Passes a record may stay pending before the sealer declares it lost.
 const PENDING_PASSES: u32 = 3;
 
-/// The sealer across passes; `LOG` records' classes remembered by sequence
-/// number (what a `sink-loss` can name).
+/// The sealer across passes. `LOG` is how many records' classes are remembered by sequence, so a sink-loss can name them.
 pub struct Pass<const LOG: usize> {
     s: Sealer,
     cursor: u64,
@@ -114,9 +91,7 @@ pub struct Pass<const LOG: usize> {
     /// A declaration no seal covers yet.
     uncovered: bool,
     hw_failed: bool,
-    /// Failed tries at the hardware since its last seal, when the next is
-    /// due, and the counter value a try took whose extend failed (the retry
-    /// extends under it instead of incrementing again).
+    /// Failed tries since the last hardware seal, when the next is due, and a counter whose extend failed. The retry extends under it.
     hw_tries: u8,
     hw_retry_at: u64,
     hw_counter: Option<u64>,
@@ -127,8 +102,7 @@ pub struct Pass<const LOG: usize> {
 }
 
 impl<const LOG: usize> Pass<LOG> {
-    /// A boot's pass: the sealer it folds into, the flags its seals carry
-    /// (`FLAG_UNDELETABLE`), and the time it starts.
+    /// A boot's pass: the sealer, the flags its seals carry (`FLAG_UNDELETABLE`), and the time it starts.
     pub fn new(s: Sealer, flags: u8, now: u64) -> Self {
         Pass {
             s,
@@ -163,14 +137,11 @@ impl<const LOG: usize> Pass<LOG> {
         &self.s
     }
 
-    /// When the sink's heartbeat last moved.
     pub fn sink_alive_at(&self) -> u64 {
         self.beat_at
     }
 
-    /// Fold what the ring holds, declare what was lost or held, and seal if
-    /// one is due (or `force`d): the seal record's sequence number when one
-    /// was taken.
+    /// Fold, declare, and seal if one is due or `force`d. The seal record's sequence number when one was taken.
     pub fn run(
         &mut self, ring: &Ring, sink: Option<&Page>, hw: Option<&mut dyn Hw>, host: &mut dyn Host, cfg: &Config, force: bool,
     ) -> Option<u64> {
@@ -269,8 +240,7 @@ impl<const LOG: usize> Pass<LOG> {
         declared
     }
 
-    /// A loss: merged with the one before when they touch, else the one
-    /// before is declared now.
+    /// A loss, merged with the one before when they touch; otherwise the one before is declared now.
     fn note_loss(&mut self, l: Option<(u64, u64)>, host: &mut dyn Host) -> bool {
         let Some((first, count)) = l else { return false };
         self.loss = Some(match self.loss {
@@ -301,9 +271,7 @@ impl<const LOG: usize> Pass<LOG> {
         host.publish(kind::LOSS, &Loss { first, count, by_class, sink_alive: false }.encode());
     }
 
-    /// Declare the pass's loss, what the cap held back and what the sink
-    /// claims: whether a loss was declared. A sink loss says whether the sink's
-    /// heartbeat had moved within `stall` ticks.
+    /// Declare this pass's loss, what the cap held back, and sink claims. A sink loss notes whether the heartbeat moved within `stall`. Returns whether a loss was declared.
     fn declare(&mut self, ring: &Ring, sink: Option<&Page>, host: &mut dyn Host, now: u64, stall: u64) -> bool {
         let mut declared = self.loss.is_some();
         self.flush_loss(host);
@@ -348,8 +316,7 @@ impl<const LOG: usize> Pass<LOG> {
                 self.nclaims += 1;
             }
         }
-        // Only what the ring has dropped and the pass has read; the rest of
-        // a claim waits for the ring to drop it.
+        // Only what the ring has dropped and the pass has read; the rest of a claim waits.
         let mut i = 0;
         while i < self.nclaims {
             let (first, end) = self.claims[i];
@@ -386,11 +353,7 @@ impl<const LOG: usize> Pass<LOG> {
         host.publish(kind::SINK_LOSS, &Loss { first, count, by_class, sink_alive }.encode());
     }
 
-    /// Take a seal: its record's sequence number, or `None` when the
-    /// hardware did not take it and a retry is due (nothing is sealed, and
-    /// the counter a failed extend took is kept for the retry). After
-    /// [`HW_TRIES`] failures, or when `force`d (the last pass), the seal is
-    /// taken advisory and the boot's later seals are too.
+    /// Take a seal: its record's sequence, or `None` while a retry is due (nothing is sealed; the failed extend's counter is kept). After [`HW_TRIES`], or when `force`d, the seal and later ones are advisory.
     fn seal(&mut self, hw: Option<&mut dyn Hw>, host: &mut dyn Host, now: u64, hz: u64, force: bool) -> Option<u64> {
         let hw = hw.filter(|_| !self.hw_failed);
         let present = hw.is_some();
@@ -399,8 +362,7 @@ impl<const LOG: usize> Pass<LOG> {
                 Some(c) => {
                     let retry = self.hw_counter.replace(c).is_some();
                     let want = self.s.expected(c);
-                    // An extend the TPM took with its answer lost is not taken again:
-                    // the value it holds is read first on a retry and after a failure.
+                    // An extend the TPM took, whose answer was lost, is not taken again: read the value it holds on a retry and after a failure.
                     let readback = !cfg!(feature = "canary-extend-readback");
                     let ok = (readback && retry && h.read() == Some(want))
                         || h.extend(&self.s.data(c))

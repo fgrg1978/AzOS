@@ -13,6 +13,5 @@ pub mod file_cap;
 pub mod seccomp;
 pub mod spawn_policy;
 
-// The scheduler modules under the names `seccomp.rs` and `spawn_policy.rs`
-// use; the host suites that mount those files give the same names.
+// Host suites `#[path]`-mount `seccomp.rs` and `spawn_policy.rs` under these names.
 use azos_sched::{filter, scheduler, task};
