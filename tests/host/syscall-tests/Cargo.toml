@@ -255,9 +255,11 @@ mmap-break-only-canary = []
 # Mirrors azos_syscall's gate canary (plan 4a) in the pulled-in
 # ipc_handlers.rs. Off: the real behaviour.
 thread-objects-canary = []
-# Mirrors azos_syscall's `lx-loader` in the pulled-in invoke.rs (the module ops
-# of the domain). Off: the host has no module loader.
-lx-loader = []
+# Mirror azos_syscall's `module-loader` and the two features that turn it on,
+# in the pulled-in invoke.rs and module_window.rs (the module ops of the
+# domain). Off: the host has no module loader.
+module-loader = []
+lx-loader = ["module-loader"]
 # The pagers never resolve a fault.
 demand-region-canary = ["azos_mm/demand-region-canary"]
 # Mirrors azos_syscall's canaries of the same names
@@ -485,7 +487,7 @@ commander-exit-nostop-canary = []
 irq-ack-canary = []
 irq-route-canary = []
 # Pulled in by #[path] from crates/core/syscall/src/invoke.rs.
-az-modules = []
+az-modules = ["module-loader"]
 # Gate canary: the native module window moved off its format constant (az_window_is_format_const).
 az-window-moved-canary = []
 
