@@ -4958,10 +4958,11 @@ impl<'a> Topology<'a> {
         if !t.start {
             return Some(LazyRefusal::NotStarted);
         }
-        if t.name.as_bytes() == crate::builder::TASK_COMPMGR_IMAGE
-            || !t.lx_class.is_empty()
-            || t.place.host != crate::placement::Host::Ring3
-        {
+        #[cfg(feature = "foreign-drivers-lx")]
+        let lx_row = !t.lx_class.is_empty();
+        #[cfg(not(feature = "foreign-drivers-lx"))]
+        let lx_row = false;
+        if t.name.as_bytes() == crate::builder::TASK_COMPMGR_IMAGE || lx_row || t.place.host != crate::placement::Host::Ring3 {
             return Some(LazyRefusal::NotStartable);
         }
         let fair = self.find_class(&t.class_name).is_none_or(|c| c.policy == PolicyKind::Fair);
