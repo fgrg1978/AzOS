@@ -1,80 +1,52 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The failsafe priority chain, and the one decision upstream of it.
+//! Failsafe priority chain, and the RC-frame check that feeds its RC branch.
 //!
-//! Split into its own file for a reason that is not tidiness: `lib.rs` names
-//! `azos_drv_*`, whose acquire paths carry RV64 assembly, so nothing in
-//! it can be compiled for the host. This module names NO external crate, which
-//! is what lets `tests/host/flight-tests` pull it in with `#[path]` and run it —
-//! the same arrangement `path3d.rs` already uses.
-//!
-//! `check_failsafe` and `FailsafeAction` are tested here on the host, since the
-//! failsafe chain of a flying machine must not rest on review alone.
+//! `lib.rs` names `azos_drv_*`, whose acquire paths contain RV64 assembly,
+//! so that file cannot be built for the host. This module names no external
+//! crate. `tests/host/flight-tests` therefore pulls it in with `#[path]`,
+//! the same way it pulls in `path3d`.
 
-// ── Failsafe ────────────────────────────────────────────────────────────────
-
-/// Failsafe priority chain result.
+/// What the flight task should do about a failed link or estimate.
 #[derive(Clone, Copy, PartialEq)]
 pub enum FailsafeAction {
-    /// No failsafe active — continue normal operation.
+    /// Nothing tripped.
     None,
-    /// Switch to position hold (server link lost).
+    /// Server link is gone. Hold position.
     PosHold,
-    /// Return to launch (RC link lost).
+    /// RC link is gone. Return to launch.
     RTL,
-    /// Level and descend (attitude estimation failure).
+    /// Attitude estimate is stale. Level and descend.
     Land,
-    /// Immediate motor shutoff (HW watchdog / critical failure).
+    /// Hardware watchdog, or another fault that is not recoverable in the air. Cut the motors.
     Disarm,
 }
 
-/// Check failsafe conditions.
+/// Whether a just-decoded RC frame may be published as fresh input.
 ///
-/// - `attitude_age_us`: age of last attitude estimate in microseconds
-/// - `rc_age_us`: age of last RC input in microseconds
-/// - `server_age_us`: age of last server command in microseconds
-/// Should a just-decoded RC frame be published as fresh input?
+/// The publish site is inside `safety-core`'s flight task, which no host
+/// test can enter, and [`check_failsafe`]'s RC branch is unreachable
+/// unless this answer is right.
 ///
-/// # Why this is a function and not one `if` at the call site
-///
-/// It is the decision that makes [`check_failsafe`]'s RC branch reachable at
-/// all, and the call site is inside `crates/domains/robot/safety-core/src/flight_ctrl.rs`'s flight task, which
-/// no host test can enter. Same split, and the same reason, as
-/// `irq_wait_ret` and `wake_action`.
-///
-/// # The failure it closes
-///
-/// `check_failsafe` detects RC link loss by AGE — the RC channel going stale.
-/// The flight task published every frame `rc_read()` returned, including
-/// frames whose failsafe flag was set, which is the receiver saying *"I have
-/// lost the transmitter"*. Publishing one refreshes the channel, so the age
-/// never grows, so `FailsafeAction::RTL` could not fire — and the sticks in
-/// that frame are what `FlightMode::Stabilize` then flies on.
-///
-/// The flag itself was read in exactly one place in the tree: a telemetry
-/// `rssi` of 0 versus 100, and an info print. Nothing acted on it.
-///
-/// This was invisible in the tree as it stands because the only `rc_init`
-/// caller selects `RcMode::Simulated`, which never raises the flag. It would
-/// have become a flying drone's problem on the first real SBUS decoder, and
-/// it would have looked like the failsafe was broken rather than the publish.
-///
-/// A failsafe frame is therefore **not** fresh input: it is the absence of
-/// input, and the age is how this design says so.
+/// Link loss is an age. A frame with the failsafe flag set is the receiver
+/// saying the transmitter is gone. Publishing it refreshes the age, so
+/// `FailsafeAction::RTL` never fires, and Stabilize then flies the sticks
+/// inside that frame. A failsafe frame is missing input. Age is how this
+/// design says so.
 #[inline]
 pub const fn rc_frame_is_fresh_input(failsafe: bool) -> bool {
     !failsafe
 }
 
-/// How long a drone whose companion link was lost holds position before it
-/// lands (µs).
+/// How long a drone with a lost companion link holds position before it lands, in microseconds.
 pub const HANDOFF_HOLD_US: u64 = 10_000_000;
 
-/// The failsafe a lost companion link asks of a drone, `held_us` after the
-/// handoff was requested. Only a server-driven flight (Auto, PosHold) follows
-/// it: under the pilot's sticks, or already landing, the link was not what flew
-/// the drone. It holds position, then lands; it never disarms, since motors
-/// are cut only on the ground or by an e-stop.
+/// Failsafe for a lost companion link, `held_us` after the handoff was requested.
+///
+/// Only a server-driven flight (Auto, PosHold) follows it. Under the
+/// pilot's sticks, or while already landing, the link was not what flew
+/// the drone. Hold position, then land. Motors are cut only on the ground
+/// or by an e-stop, so this does not disarm.
 pub const fn handoff_action(server_driven: bool, held_us: u64) -> FailsafeAction {
     if !server_driven {
         FailsafeAction::None
@@ -97,17 +69,20 @@ const fn severity(a: FailsafeAction) -> u8 {
     }
 }
 
-/// `ticks` of a `freq` Hz clock in µs, without the overflow of multiplying
-/// first (a stale request can be hours old at a GHz timebase).
+/// `ticks` of a `freq` Hz clock, in microseconds.
+///
+/// Divide before multiplying. A stale request can sit for hours on a GHz
+/// timebase, and `ticks * 1_000_000` overflows.
 pub const fn ticks_to_us(ticks: u64, freq: u64) -> u64 {
     (ticks / freq).saturating_mul(1_000_000).saturating_add((ticks % freq) * 1_000_000 / freq)
 }
 
-/// What the flight task acts on each tick: the ages' chain and, while a lost
-/// companion link's handoff stands (`handoff_held_ticks` since its request),
-/// the more severe of that and the chain. The chain answers PosHold on its own
-/// once the server's target is stale, which a lost link makes certain, so the
-/// handoff must be able to raise a hold to a landing.
+/// Action for this tick: the age chain, or the lost-link handoff when that is more severe.
+///
+/// `handoff_held_ticks` is how long the handoff has stood, in ticks of `freq`.
+/// A lost companion link also makes the server target stale, so the chain
+/// on its own answers PosHold. The handoff has to be able to raise that
+/// hold into a landing.
 pub fn flight_failsafe(
     attitude_age_us: u64, rc_age_us: u64, server_age_us: u64,
     server_driven: bool, handoff_held_ticks: Option<u64>, freq: u64,
@@ -122,21 +97,20 @@ pub fn flight_failsafe(
 }
 
 pub fn check_failsafe(attitude_age_us: u64, rc_age_us: u64, server_age_us: u64) -> FailsafeAction {
-    // Priority 1: attitude estimation failure (>50 ms old).
+    // No attitude newer than 50 ms. The estimate is not flyable.
     if attitude_age_us > 50_000 {
         return FailsafeAction::Land;
     }
 
-    // Priority 2: RC link loss (>1 second).
+    // RC quiet for more than a second.
     if rc_age_us > 1_000_000 {
         return FailsafeAction::RTL;
     }
 
-    // Priority 3: server link loss (>3 seconds) — switch to PosHold.
+    // Server quiet for more than three seconds. RC is still live, so hold rather than RTL.
     if server_age_us > 3_000_000 {
         return FailsafeAction::PosHold;
     }
 
     FailsafeAction::None
 }
-

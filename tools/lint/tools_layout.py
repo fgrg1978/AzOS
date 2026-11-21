@@ -82,7 +82,7 @@ ROLES = {
         "kaslr_boot_row.sh", "ktest_registry.py", "land_bisect.sh", "link_peer.py",
         "net_pair_smoke.sh", "nocompanion_check.sh",
         "netboot/", "nvme_dma_mask_row.sh", "preset_boot_green.tsv", "qemu_a64.py", "qemu_sendkeys.py", "qemu_tap.py", "repro_check.sh", "rows_for_diff.py",
-        "sbom.sh", "text_equiv.py", "triage.py", "vmmd_withhold_row.sh", "volume_stale_selftest.sh",
+        "lazy_start_row.sh", "sbom.sh", "text_equiv.py", "triage.py", "vmmd_withhold_row.sh", "volume_stale_selftest.sh",
     ],
     "lint": ["abi_snapshot.py", "abi_snapshot.tsv", "api_surface.py", "api/", "companion_dep_lint.py", "profile_cut_lint.py", "gate_select_lint.py", "limits_presence_lint.py", "build_script_paths_lint.py",
         "aarch64_fp_free_check.sh", "advisories.sh", "arch_cfg_lint.baseline", "arch_cfg_lint.py",
@@ -109,7 +109,7 @@ ROLES = {
     "bench": [
         "chain_linux.sh", "hyp_cost.py", "hyp_cost_selftest.py", "lat_linux/", "limits_cost.py", "linux_seccomp_launch/", "net_lane_baseline.tsv", "net_lane_gate.py", "net_lane_gate_selftest.py",
         "vsbench_aarch64.sh", "vsbench_compare.sh", "vsbench_cost.sh", "vsbench_linux.conf", "vsbench_linux_image.sh", "vsbench_linux_in.sh",
-        "vsbench_split.sh", "vsbench_tcp_pcap.py", "vsbench_tcp_peer.py", "vsbench_x86_64.sh",
+        "vsbench_split.sh", "vsbench_tcp_pcap.py", "vsbench_tcp_peer.py", "vsbench_x86_64.sh", "xcore_linux/",
     ],
     "dev": [
         "buildq", "debug_script.py", "dev_dfu_recovery.sh", "dev_uart.py", "esp32_bridge/", "farm/",
@@ -137,6 +137,7 @@ INCOMING = {
 # and each line says why it stays manual (owner batch IV; the other
 # tools that had no caller were wired, merged, moved out or deleted).
 NO_CALLER = {
+    "lazy_start_row.sh": "the QEMU row of lazy start, written and not run: it needs a lazy test row and a caller with a deadline, which the tree does not have yet",
     "chain_linux.sh": "the Linux side of the deadline-chain lanes, a measurement a person runs against a vsbench build",
     "merge_generated.py": "settles a merge's conflicts in the regenerated files and the budget baselines: run by hand in a stopped merge",
     "coverage.sh": "host-suite region coverage: an occasional measurement, minutes of instrumented builds",
@@ -147,6 +148,7 @@ NO_CALLER = {
     "text_equiv.py": "compares two kernels' .text: an A/B a person picks the two builds for",
     "qemu.sh": "interactive QEMU launcher (console, gdb): a person at the terminal",
     "limits_cost.py": "RAM cost of a sizing option: two builds per option a person chooses to price",
+    "xcore_linux/": "the Linux side of the in-kernel cross-CPU lines (KTEST_BENCH): a person runs it on a Linux machine or guest next to a ktest-bench boot",
 }
 
 # Files that are data or a self-contained unit's own parts: called through the

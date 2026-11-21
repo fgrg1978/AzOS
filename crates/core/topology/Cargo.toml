@@ -55,6 +55,12 @@ irq-book-skipped-canary = []
 topo-same-lax-canary = []
 # Host canary (tests/host/topology-tests): `receives_dir` never reaches the row.
 receives-dir-skipped-canary = []
+# Host canaries (tests/host/topology-tests `lazy_rows`): a row is made lazy without the check; the
+# once-only endpoint list is empty.
+lazy-unchecked-canary = []
+lazy-once-only-canary = []
+# Host canary (`lazy_rows`): a call with no deadline wakes a lazy row.
+lazy-nodeadline-canary = []
 # Host canary (tests/host/topology-tests): every row with scratch shares /tmp, as with SHARED_TMP.
 shared-scratch-canary = []
 # Host canary (tests/host/topology-tests): the rows that read /fat hold the root directory instead.

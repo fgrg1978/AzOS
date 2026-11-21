@@ -75,11 +75,11 @@ Options and choices: 977. Domains: 11.
 | industrial | 941 | 276 | 36 | 0 |
 | automotive | 940 | 278 | 37 | 0 |
 | firmware | 894 | 200 | 83 | 0 |
-| iot-hmi | 940 | 278 | 37 | 0 |
-| wearable | 894 | 214 | 83 | 0 |
+| iot-hmi | 940 | 276 | 37 | 0 |
+| wearable | 894 | 212 | 83 | 0 |
 | gateway | 940 | 271 | 37 | 0 |
-| desktop | 940 | 289 | 37 | 0 |
-| server | 940 | 283 | 37 | 0 |
+| desktop | 940 | 288 | 37 | 0 |
+| server | 940 | 284 | 37 | 0 |
 | microvm | 940 | 236 | 37 | 0 |
 
 ### Domain-specific features
@@ -634,8 +634,6 @@ On by default in exactly one domain, available in others:
 | `SOC_K1` | SpacemiT K1 providers: CPU cluster clocks with their PLL tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `SOC_SPACEMIT` | SpacemiT SoC drivers (K1) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SOC_STARFIVE` | StarFive SoC drivers (JH7110) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SUSPEND_FREEZER` | System suspend: the freezer | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
-| `SUSPEND_TO_IDLE` | System suspend: suspend to idle | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
 | `SYSTEM_SUSPEND` | System suspend to RAM | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
 | choice | Target board | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU |
 
@@ -670,6 +668,7 @@ On by default in exactly one domain, available in others:
 | `CHAOS` | Fault injection (chaos=&lt;point&gt;:&lt;rate&gt; on the kernel command line) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `FLIGHT_TOOL_DRIVETRAIN` | Gate kernel: the drivetrain belongs to FLIGHT.ELF | — | ○ | — | — | — | — | — | — | — | — | — |
 | `KTEST` | In-kernel tests (ktest): run every registered test at boot, then power off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KTEST_BENCH` | In-kernel microbenchmarks in ktest (spin lock, decision record, IPC across CPUs, ports, wakes) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KTEST_SEMIHOSTING_EXIT` | ktest runner leaves QEMU through semihosting SYS_EXIT (aarch64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `LAT_FAT_SMOKE` | Gate kernel: the latency smoke with its disk load through FAT32 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `PROFILER_PMU` | Profiler: sample on a PMU cycle-counter overflow | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -918,6 +917,7 @@ On by default in exactly one domain, available in others:
 | `IPC_LABELS` | IPC: provenance labels, and the effect gate's meet over them | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `IPC_PORT_NOTICES` | Endpoint no-senders and source-gone notices on event ports | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `IPC_RESOLVE_CACHE` | IPC: per-task cache of the last endpoint a fast call resolved | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LAZY_START` | Lazy start: a row with start = "lazy" is started by its first call | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `SYSCALL_LEAN_ENTRY` | Native syscalls save only what the native ABI preserves | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
 ## config/kernel/Kconfig.livepatch
