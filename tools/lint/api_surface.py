@@ -49,6 +49,7 @@ CRATES = {
     "drvkit": "crates/drivers/kit",
     "hwbus": "crates/drivers/hwbus",
     "idl": "crates/core/idl",
+    "relobj": "crates/core/relobj",
     "topology": "crates/core/topology",
     "time": "crates/core/time",
     "sched_core": "crates/core/sched-core",

@@ -6,7 +6,7 @@
 //! text depends on where the module is placed and nothing else: the host
 //! writes its kit functions' addresses into the table, which stays data.
 
-use azos_lx_loader::Isa;
+use azos_relobj::Isa;
 
 /// Bytes of one stub.
 pub const STUB_LEN: u64 = 16;
