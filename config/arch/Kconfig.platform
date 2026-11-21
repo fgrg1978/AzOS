@@ -416,6 +416,68 @@ config POWER_ASSERTION_TTL_MAX_MS
       streamed to the boot volume takes minutes on a slow card). Read only
       with ENERGY.
 
+config SUSPEND_FREEZER
+    bool "System suspend: the freezer"
+    depends on SYSTEM_SUSPEND
+    default y if USE_DESKTOP || USE_IOT_HMI || USE_WEARABLE
+    help
+      The freeze step of a system suspend: a user task whose topology row
+      is not thawed stops at its next return to user mode (a safe point, no
+      kernel lock held) and runs again when its row thaws. Kernel tasks are
+      never stopped. A task woken while frozen by one of the topology's wake
+      sources (`thaws` on an interrupt or input-stream grant, `wakes` on a
+      timer activity) thaws that source's signed wake set: a partial wake,
+      recorded as `suspend` state 3. A task called by a thawed one thaws its
+      own row (the set widens, recorded the same way).
+
+      On by default where system suspend is (desktop, IoT-HMI, wearable):
+      it is what lets a suspend freeze at all. Off, `suspend` is refused
+      with reason `no task freezer`, and every freeze point is a constant.
+
+config SUSPEND_TO_IDLE
+    bool "System suspend: suspend to idle"
+    depends on SUSPEND_FREEZER
+    default y if USE_DESKTOP || USE_IOT_HMI || USE_WEARABLE
+    help
+      The sleep of a system suspend without the firmware: freeze, quiesce,
+      then the last CPU in its deepest enterable idle state until a wake
+      source fires. No resume entry and no ACPI are needed, so it is the one
+      suspend all three ISAs can enter. A partial wake goes back down once
+      its set is idle (state 4, `REDARK`) unless a power assertion is live.
+
+      On by default with the freezer: it is the sleep the desktop, IoT-HMI
+      and wearable presets can reach. Off, the firmware call is the sleep,
+      and it is refused where the kernel has no resume entry.
+
+config SUSPEND_WAKE_SOURCES
+    int "System suspend: wake sources one topology may name"
+    range 1 64
+    default 8
+    help
+      The `thaws` grants and `wakes` activities of one topology the freezer
+      keeps (`azos_sched::scheduler::freezer`), each with its signed wake
+      set: one bit per row. A topology that names more is refused at parse.
+      Read only with SUSPEND_FREEZER.
+
+config SUSPEND_WAKE_CLOSURE
+    int "System suspend: rows one wake set may list"
+    range 1 255
+    default 16
+    help
+      The longest `wake_closure` a root row of the signed topology may carry:
+      the rows a partial wake of that root thaws, computed by the signing
+      tool (`topo_emit`) from the call grants. Read only with SUSPEND_FREEZER.
+
+config WAKE_REDARK_IDLE_MS
+    int "System suspend: idle time before a partial wake goes back down (ms)"
+    range 1 60000
+    default 200
+    help
+      How long every task of a woken set must stay blocked, with no system
+      power assertion live, before the machine goes back down. Short keeps
+      a watch's wrist-raise cheap; long keeps a burst of work from paying
+      for a second wake. Read only with SUSPEND_TO_IDLE.
+
 config CPU_HOTPLUG
     bool "CPU hotplug: take a CPU offline and bring it back at run time"
     default y if USE_GENERIC || USE_DESKTOP || USE_SERVER || USE_GATEWAY || USE_IOT_HMI || USE_WEARABLE

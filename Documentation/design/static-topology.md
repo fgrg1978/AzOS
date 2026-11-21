@@ -338,6 +338,7 @@ rows.
 | `kmem_kib` | 7 | integer (`u32`) | Ceiling on the kernel memory charged to the row's domain. 0 means no ceiling of its own. |
 | `principal` | 7 | string | `system`, `service`, `user` or `agent`: who the row acts as, over its class's. Default: the class's; and when that is `system`, the principal of the task that spawned it (an agent's children stay agents). |
 | `receives` | 8 | string array | Endpoint names (`term` for `endpoint.term`) the row may be handed a call capability on by its spawner (`SYS_SPAWN_EX`, `MOVE_KIND_ENDPOINT`). Grants nothing. |
+| `wake_closure` | 1 | string array | The rows a partial wake of this row thaws (see [Wake sources](#wake-sources)), at most `SUSPEND_WAKE_CLOSURE`. Written by the signing tool. Kconfig `SUSPEND_FREEZER` only. |
 
 Notes on the keys:
 
@@ -396,6 +397,7 @@ caps = [
 | `target` (or `resource`) | What the grant names; its spelling depends on the kind. Default empty. |
 | `perm` (or `perms`) | Letters from `r` read, `w` write, `x` exec, `d` dup, `t` transfer, `m` map (either case). Default `r`. |
 | `transfer` | Boolean. `true` adds the delegate right (dup and transfer), so the task may hand the capability to another task. Default `false`. |
+| `thaws` | A task row name, on a `device` grant of `irq.<N>` or `msi.<k>` or the `memobj` grant of `input.events` only: the row a wake from this source thaws out of a system suspend (see [Wake sources](#wake-sources)). Kconfig `SUSPEND_FREEZER` only. |
 | `ops` | Positive integer, for a grant of a kernel-hosted interface only (`target = "linkkey"`, `"gpio.17"`, ...): a mask of the IDL ops the holder may call, bit n for the op numbered n of the interface, counted from 1. The kernel mints it as an `OP_MASK` caveat of the capability and holds every call through it to the mask. Absent: every op the rights reach. `0`, a non-number, and a grant of a task's endpoint (`endpoint.NAME`) or of any other kind are refused at parse. The built-in rows of `RPCSRV.ELF`, `MCPD.ELF` and `SSHD.ELF` hold `READ` on `linkkey` with `ops = 4` (`node_key`, the second op), so they can ask for their node identity and cannot read the board seed. |
 
 A grant transfers authority only when it says so; omission never does.
@@ -446,18 +448,42 @@ and a flag at its default value (`false`) means nothing.
 | `ttl` | grant | integer | type; not 0 |
 | `raise_effect` | grant | `safe`, `reversible`, `irreversible` | the word |
 | `dtb_sha256` | top level, binding file | 64 hex digits | the digits |
-| `thaws` | grant | a task row name | type and length; only on a `device` grant of `irq.<N>` or `msi.<k>`, or the `memobj` grant of `input.events` |
-| `wakes` | `[activity.NAME]` | boolean | type; `trigger = "timer"` only |
-
-`thaws` and `wakes` name the wake sources of a partial wake from system
-suspend. `thaws = "ROW"` on an interrupt grant, or on the grant of the kernel
-input drivers' stream, names the row that source thaws; `wakes = true` on a timer activity makes its period a wake source for
-its task. The reason codes and record states that go with them are listed in
-[energy.md](../energy.md#system-suspend).
 
 Source: `crates/core/topology/src/parser.rs` (`ParseError::Reserved`,
-`cap_spec_from_inline`, `ActivityStage`),
-`tests/host/topology-tests/src/reserved_keys.rs`.
+`cap_spec_from_inline`), `tests/host/topology-tests/src/reserved_keys.rs`.
+
+### Wake sources
+
+With Kconfig `SUSPEND_FREEZER`, a row names what may wake the machine out of
+a system suspend, and what then runs ([energy.md](../energy.md#system-suspend)).
+Without it each of these keys is refused as `Unsupported`.
+
+- `thaws = "ROW"` on an interrupt grant (`irq.<N>`, `msi.<k>`) or on the
+  `input.events` grant: an event of that source thaws `ROW`'s wake set.
+- `wakes = true` on a `[activity.NAME]` with `trigger = "timer"`: the
+  activity's task wakes the machine every `period_ms` and its wake set thaws.
+- `wake_closure = [...]` on a root row (a row some `thaws` names, or a waking
+  activity's task): the rows its wake set holds, the root among them. The
+  signing tool (`topo_emit`, through `emit`) writes it from
+  `Topology::wake_closure`: the root and every row it reaches over its calls,
+  which are the servers of its `endpoint.<name>` call grants, imports and
+  receives, and the writers of the `stream.<name>` regions it reads. A
+  kernel-hosted endpoint is no edge. A topology that declares none (the
+  built-in one) gets the computed closure.
+
+The set a source thaws is its root's closure with the source's holder. At
+admission every source names rows that exist, a closure holds its root and
+names rows that exist (`BadRow(Wake)`), at most `SUSPEND_WAKE_SOURCES` sources
+and four `thaws` per row (`DuplicateRow(Wake)`), and a closure is closed: a row
+in it that calls a row outside it is refused (`WakeSetOpen`), since a partial
+wake would wait on a frozen server.
+
+Source: `crates/core/topology/src/types.rs` (`WakeSpec`, `ClosureSpec`,
+`Topology::push_wake`, `calls_of`, `wake_closure`, `wake_set`,
+`wake_admission`), `crates/core/topology/src/parser.rs`
+(`cap_spec_from_inline`, `TaskExt`, `ActivityStage`),
+`crates/core/topology/src/emit.rs` (`emit_closure`),
+`tests/host/topology-tests/src/wake_sets.rs`.
 
 ### Rows that are not tasks
 
@@ -727,7 +753,7 @@ authorize = "allow"
 | `[mission]` | `reserve_mj` (at least 1, required); `task`. | At most one section. The named task row must exist. |
 | `[boot_chain.NAME]` | `stage` (0 to 255) and `digest` (64 hex digits), both required. | Name and stage unique, digest not all-zero, stages consecutive from 0. |
 | `[island.NAME]` | `image` (a file name), `sha256` (64 hex digits) and `mailbox` (a queue name) required; `wake` (string array of event names, at most `TOPOLOGY_ISLAND_WAKE`). | Image and mailbox unique, digest not all-zero, event names in the endpoint alphabet and unique. |
-| `[activity.NAME]` | `task` and `trigger` (`idle`, `charging`, `timer`) required; `period_ms`; `wakes` (reserved, see [Reserved keys](#reserved-keys)). | `period_ms` (at least 1) exactly for `timer`. One activity per task, and the task row must exist. |
+| `[activity.NAME]` | `task` and `trigger` (`idle`, `charging`, `timer`) required; `period_ms`; `wakes` (boolean, timer rows only, see [Wake sources](#wake-sources)). | `period_ms` (at least 1) exactly for `timer`. One activity per task, and the task row must exist. |
 | `[numa.NAME]` | `node` (0 to 63) and `cpus` (CPU mask, not empty), both required. | Node unique; no CPU in two nodes. |
 | `[envelope.NAME]` | `kind` (`config`, `ota`, `egress`, `delete`, `rt_time`, `mic`, `cam`), `class` and `level` (`full`, `cautious`, `slow`, `contained`), all required. | One row per class and kind. The class must exist. Read by the privacy effects, default-deny (`mic` of `Sound::open` and `cam` of `Frame::next`: a class has the effect only through a row of that kind at a level other than `contained`), and, with Kconfig `EFFECT_WRITE_AHEAD`, by the effect gate for `delete` (unlink, rename over a file, cut below a file's size, snapshot drop), `egress` (a Domain's first packet to a destination off the node, by class), `config` (a write of a configuration key, by the key's reach), `ota` (staging an update, switching to it) and `rt_time` (the share of a hart one deadline reservation may take); the levels are ceilings, see [Storage and network envelopes](../effects.md#storage-and-network-envelopes) and [Configuration, update and real-time-time envelopes](../effects.md#configuration-update-and-real-time-time-envelopes). The built-in topology states all five as `full` for `soft_rt`, `best_effort` and `session` (15 rows). A class with no row is `full`. |
 | `[rtc]` | `dev` (required); `utc` (boolean, default `true`). | At most one section. |
@@ -837,6 +863,7 @@ known.
 | No two rows hold `WRITE` on one motor; `flight` implies both wheels. | `MotorWriteConflict`, `FlightWithoutDrivetrain` |
 | Every `imports` name is one the name server's row lends: the row holding `READ` on `endpoint.names` must also hold a `WRITE` grant with `transfer = true` and no `READ` on that name. | `UnknownImport` |
 | Every `receives` name is an endpoint some row serves (`READ` on `endpoint.<name>`), and not one the same row imports. | `UnknownReceive` |
+| Every wake source names rows that exist, and every `wake_closure` holds its root and is closed over the calls of its rows ([Wake sources](#wake-sources)). | `BadRow(Wake)`, `WakeSetOpen` |
 | Every `export` names an endpoint the row may lend and a declared peer class. | `UnknownExport` |
 | No `neverallow` rule is broken (when `TOPOLOGY_NEVERALLOW` is set). | `Neverallow` |
 | The real-time profiles are feasible (below). | `Deadline` |

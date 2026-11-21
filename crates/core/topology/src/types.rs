@@ -857,6 +857,10 @@ pub struct Topology<'a> {
     islands: Table<IslandSpec<'a>, MAX_ISLANDS>,
     /// `[activity.NAME]` rows.
     activities: Table<ActivitySpec<'a>, MAX_ACTIVITIES>,
+    /// The wake sources: `thaws` grants and `wakes` activities.
+    wakes: Table<WakeSpec<'a>, MAX_WAKE_SOURCES>,
+    /// The `wake_closure` of each root row that carries one.
+    closures: Table<ClosureSpec<'a>, MAX_WAKE_SOURCES>,
     /// `[numa.NAME]` rows.
     numas: Table<NumaSpec<'a>, MAX_NUMA>,
     /// `[envelope.NAME]` rows.
@@ -2307,6 +2311,10 @@ table_limits! {
     ISLAND_WAKE = TOPOLOGY_ISLAND_WAKE;
     /// `[activity.NAME]` rows (Kconfig `TOPOLOGY_MAX_ACTIVITIES`).
     MAX_ACTIVITIES = TOPOLOGY_MAX_ACTIVITIES;
+    /// Wake sources one topology names (Kconfig `SUSPEND_WAKE_SOURCES`).
+    MAX_WAKE_SOURCES = SUSPEND_WAKE_SOURCES;
+    /// Rows one `wake_closure` lists (Kconfig `SUSPEND_WAKE_CLOSURE`).
+    WAKE_CLOSURE_MAX = SUSPEND_WAKE_CLOSURE;
     /// `[numa.NAME]` rows (Kconfig `TOPOLOGY_MAX_NUMA`).
     MAX_NUMA = TOPOLOGY_MAX_NUMA;
     /// `[envelope.NAME]` rows (Kconfig `TOPOLOGY_MAX_ENVELOPES`).
@@ -2620,6 +2628,79 @@ impl<'a> ActivitySpec<'a> {
         Self { name: MaybeStr::from_bytes(&[]), task: MaybeStr::from_bytes(&[]), trigger: ActivityTrigger::Idle, period_ms: 0 }
     }
 }
+
+/// What a wake source is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WakeKind {
+    /// An interrupt grant (`irq.<N>`, `msi.<k>`) with `thaws`.
+    Irq,
+    /// The `input.events` grant with `thaws`.
+    Input,
+    /// A timer `[activity.NAME]` with `wakes = true`.
+    Timer,
+}
+
+/// One wake source: the row that takes it, the row it thaws, the grant it
+/// sits on (empty for a timer) and a timer's period.
+///
+/// Consumed by the freezer of a system suspend (`azos_sched::scheduler::freezer`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WakeSpec<'a> {
+    /// What the source is.
+    pub kind: WakeKind,
+    /// The row that takes the source: the grant's row, the activity's task.
+    pub holder: MaybeStr<'a>,
+    /// The row it thaws: `thaws`, or the activity's task.
+    pub root: MaybeStr<'a>,
+    /// The grant's target; empty for a timer.
+    pub target: MaybeStr<'a>,
+    /// A timer's period; 0 for the others.
+    pub period_ms: u32,
+}
+
+impl<'a> WakeSpec<'a> {
+    /// An empty placeholder.
+    pub const fn empty() -> Self {
+        Self {
+            kind: WakeKind::Timer,
+            holder: MaybeStr::from_bytes(&[]),
+            root: MaybeStr::from_bytes(&[]),
+            target: MaybeStr::from_bytes(&[]),
+            period_ms: 0,
+        }
+    }
+}
+
+/// A root row's `wake_closure`: the rows a partial wake of it thaws, as the
+/// signing tool computed them, the root first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ClosureSpec<'a> {
+    /// The row that carries it.
+    pub root: MaybeStr<'a>,
+    /// The rows, in `rows[..len]`.
+    pub rows: [MaybeStr<'a>; WAKE_CLOSURE_MAX],
+    /// Entries of `rows` in use.
+    pub len: u8,
+}
+
+impl<'a> ClosureSpec<'a> {
+    /// An empty placeholder.
+    pub const fn empty() -> Self {
+        Self { root: MaybeStr::from_bytes(&[]), rows: [MaybeStr::from_bytes(&[]); WAKE_CLOSURE_MAX], len: 0 }
+    }
+
+    /// The rows listed.
+    pub fn rows(&self) -> &[MaybeStr<'a>] {
+        &self.rows[..self.len as usize]
+    }
+}
+
+/// Words of a [`WakeSet`]: one bit per row, rows numbered from 1 as the
+/// kernel numbers them (topology index + 1).
+pub const WAKE_SET_WORDS: usize = (MAX_TASKS + 1).div_ceil(64);
+
+/// A set of rows, bit `i + 1` for the task row at index `i`.
+pub type WakeSet = [u64; WAKE_SET_WORDS];
 
 /// One `[numa.NAME]` row: a memory node and the CPUs
 /// attached to it. Where firmware describes the nodes (SRAT, devicetree) the
@@ -3035,6 +3116,169 @@ impl<'a> Topology<'a> {
         self.activities.as_slice()
     }
 
+    /// The wake sources, in file order.
+    pub fn wakes(&self) -> &[WakeSpec<'a>] {
+        self.wakes.as_slice()
+    }
+
+    /// The declared `wake_closure` of root row `root`.
+    pub fn closure_of(&self, root: &[u8]) -> Option<&ClosureSpec<'a>> {
+        self.closures.as_slice().iter().find(|c| c.root.as_bytes() == root)
+    }
+
+    /// Add a wake source. `Err(DuplicateRow(Wake))` past `MAX_WAKE_SOURCES`
+    /// or for a holder that names the same grant twice; `BadRow(Wake)` for an
+    /// empty or too long name.
+    pub fn push_wake(&mut self, spec: WakeSpec<'a>) -> Result<(), AdmissionError> {
+        let name_ok = |n: &MaybeStr<'a>| !n.is_empty() && n.as_bytes().len() <= MAX_TASK_NAME_LEN;
+        if !name_ok(&spec.holder) || !name_ok(&spec.root) {
+            return Err(AdmissionError::BadRow(RowKind::Wake));
+        }
+        if self.wakes().iter().any(|w| w.holder == spec.holder && w.kind == spec.kind && w.target == spec.target)
+            || !self.wakes.push(spec)
+        {
+            return Err(AdmissionError::DuplicateRow(RowKind::Wake));
+        }
+        Ok(())
+    }
+
+    /// Set the `wake_closure` of the task pushed last.
+    pub fn set_last_task_closure(&mut self, rows: &[MaybeStr<'a>]) -> Result<(), AdmissionError> {
+        let Some(root) = self.tasks().last().map(|t| t.name) else { return Err(AdmissionError::BadRow(RowKind::Wake)) };
+        if rows.is_empty() || rows.len() > WAKE_CLOSURE_MAX || self.closure_of(root.as_bytes()).is_some() {
+            return Err(AdmissionError::BadRow(RowKind::Wake));
+        }
+        let mut c = ClosureSpec { root, ..ClosureSpec::empty() };
+        c.rows[..rows.len()].copy_from_slice(rows);
+        c.len = rows.len() as u8;
+        if !self.closures.push(c) {
+            return Err(AdmissionError::DuplicateRow(RowKind::Wake));
+        }
+        Ok(())
+    }
+
+    /// The index of task row `name`.
+    fn task_index(&self, name: &[u8]) -> Option<usize> {
+        self.tasks().iter().position(|t| t.name.as_bytes() == name)
+    }
+
+    /// The rows task row `r` calls: the servers of its endpoint grants, of
+    /// its imports and receives, and the writers of the streams it reads.
+    pub fn calls_of(&self, r: usize, mut out: impl FnMut(usize)) {
+        let Some(task) = self.tasks().get(r) else { return };
+        let serves = |want: &[u8]| {
+            self.tasks().iter().position(|t| {
+                self.caps_of(t).iter().any(|c| {
+                    c.kind == CapKind::Endpoint && c.perms.contains(CapPerms::READ) && endpoint_target(c) == Some(want)
+                })
+            })
+        };
+        for c in self.caps_of(task) {
+            if c.kind == CapKind::Endpoint && !c.perms.contains(CapPerms::READ) {
+                if let Some(s) = endpoint_target(c).and_then(serves) {
+                    out(s);
+                }
+            }
+            if c.kind == CapKind::MemObj && c.target.as_bytes().starts_with(b"stream.") && c.perms.contains(CapPerms::READ) {
+                let writer = self.tasks().iter().position(|t| {
+                    self.caps_of(t).iter().any(|w| {
+                        w.kind == CapKind::MemObj && w.target == c.target && w.perms.contains(CapPerms::WRITE)
+                    })
+                });
+                if let Some(w) = writer {
+                    out(w);
+                }
+            }
+        }
+        for n in self.imports_of(task).iter().chain(self.receives_of(task)) {
+            if let Some(s) = serves(n.as_bytes()) {
+                out(s);
+            }
+        }
+    }
+
+    /// The closure of task row `root` over [`Topology::calls_of`].
+    pub fn wake_closure(&self, root: usize) -> WakeSet {
+        let mut set = [0u64; WAKE_SET_WORDS];
+        let n = self.tasks().len();
+        if root >= n {
+            return set;
+        }
+        let bit = |r: usize| ((r + 1) / 64, 1u64 << ((r + 1) % 64));
+        let (w, b) = bit(root);
+        set[w] |= b;
+        // To a fixed point: no stack of rows, so a server topology's
+        // admission does not need one on the kernel stack.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for r in 0..n {
+                let (w, b) = bit(r);
+                if set[w] & b == 0 || (cfg!(feature = "wake-closure-canary") && r != root) {
+                    continue;
+                }
+                self.calls_of(r, |s| {
+                    let (w, b) = bit(s);
+                    if set[w] & b == 0 {
+                        set[w] |= b;
+                        changed = true;
+                    }
+                });
+            }
+        }
+        set
+    }
+
+    /// The set a wake source thaws: its root's declared closure (the
+    /// computed one for a topology that declares none), with the holder.
+    /// `None` for a source whose rows do not exist.
+    pub fn wake_set(&self, w: &WakeSpec<'a>) -> Option<WakeSet> {
+        let holder = self.task_index(w.holder.as_bytes())?;
+        let root = self.task_index(w.root.as_bytes())?;
+        let mut set = match self.closure_of(w.root.as_bytes()) {
+            Some(c) => {
+                let mut s = [0u64; WAKE_SET_WORDS];
+                for n in c.rows() {
+                    let b = self.task_index(n.as_bytes())? + 1;
+                    s[b / 64] |= 1 << (b % 64);
+                }
+                s
+            }
+            None => self.wake_closure(root),
+        };
+        let b = holder + 1;
+        set[b / 64] |= 1 << (b % 64);
+        Some(set)
+    }
+
+    /// The wake checks: every source's rows exist, every declared closure
+    /// holds its root and names rows that exist, and is closed: a row in it
+    /// calls no row outside it (`WakeSetOpen`).
+    fn wake_admission(&self) -> Result<(), AdmissionError> {
+        for w in self.wakes() {
+            if self.task_index(w.holder.as_bytes()).is_none() || self.task_index(w.root.as_bytes()).is_none() {
+                return Err(AdmissionError::BadRow(RowKind::Wake));
+            }
+        }
+        for c in self.closures.as_slice() {
+            let has = |b: usize| c.rows().iter().any(|n| self.task_index(n.as_bytes()) == Some(b));
+            let root = self.task_index(c.root.as_bytes()).ok_or(AdmissionError::BadRow(RowKind::Wake))?;
+            if !has(root) || c.rows().iter().any(|n| self.task_index(n.as_bytes()).is_none()) {
+                return Err(AdmissionError::BadRow(RowKind::Wake));
+            }
+            let mut open = false;
+            for n in c.rows() {
+                if let Some(r) = self.task_index(n.as_bytes()) {
+                    self.calls_of(r, |s| open |= !has(s));
+                }
+            }
+            if open && !cfg!(feature = "wake-open-canary") {
+                return Err(AdmissionError::WakeSetOpen);
+            }
+        }
+        Ok(())
+    }
+
     /// The activity of task row `task`.
     pub fn activity_of(&self, task: &[u8]) -> Option<&ActivitySpec<'a>> {
         self.activities().iter().find(|a| a.task.as_bytes() == task)
@@ -3219,6 +3463,7 @@ impl<'a> Topology<'a> {
         if self.activities().iter().any(|a| self.find_task(&a.task).is_none()) {
             return Err(AdmissionError::BadRow(RowKind::Activity));
         }
+        self.wake_admission()?;
         if self.keys().iter().any(|k| k.user.is_some_and(|u| self.find_user(u.as_bytes()).is_none())) {
             return Err(AdmissionError::BadRow(RowKind::Key));
         }
@@ -3296,6 +3541,8 @@ impl<'a> Topology<'a> {
             boot_chain: Table::new(BootChainSpec::empty()),
             islands: Table::new(IslandSpec::empty()),
             activities: Table::new(ActivitySpec::empty()),
+            wakes: Table::new(WakeSpec::empty()),
+            closures: Table::new(ClosureSpec::empty()),
             numas: Table::new(NumaSpec::empty()),
             envelopes: Table::new(EnvelopeSpec::empty()),
             rtc: None,
@@ -3346,6 +3593,8 @@ impl<'a> Topology<'a> {
         self.boot_chain.clear();
         self.islands.clear();
         self.activities.clear();
+        self.wakes.clear();
+        self.closures.clear();
         self.numas.clear();
         self.envelopes.clear();
         self.rtc = None;
