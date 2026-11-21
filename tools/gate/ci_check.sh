@@ -13447,6 +13447,7 @@ host_job host_canary_row "lazy fp: replace area canary" arch-api-tests lazy-fp-r
 host_job host_canary_row "lazy fp: scrub canary" arch-api-tests lazy-fp-scrub-canary a_released_state_is_scrubbed
 host_job host_generic_row "sensor: vdso bind, board-io image without the robot extension" a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain
 host_job host_generic_row "sensor: vdso bind, image with neither robot nor board I/O" a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain virtio-snd,personality-linux
+host_job host_canary_row "dma: ring-3 unconfined device canary" syscall-tests dma-ring3-unconfined-canary an_unconfined_device_is_refused_without_the_acceptance
 host_job host_canary_row "sensor: vdso bind canary" syscall-tests virtio-snd,personality-linux,board-io,vdso-bind-canary \
     a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain --no-default-features
 # The native basic utilities (userspace/lib/coreutils): each canary puts one bug back, and the
