@@ -8217,7 +8217,7 @@ mod export_decisions_tests {
     }
 
     #[test]
-    fn export_is_a_rows_opt_in() {
+    fn export_opt_in_per_row() {
         let (t, r) = parse(b"format = 1\n[task.APP.ELF]\nclass = \"best_effort\"\npriority = 20\ncaps = []\n");
         assert_eq!(r, Ok(()));
         assert!(!t.tasks()[0].export_decisions, "absent is no export");

@@ -16540,7 +16540,7 @@ host_job host_canary_row "decisions: export subject canary" decisions-tests cana
 # Every copy of a sticky-badged right keeps the kernel's badge
 # (sticky-badge-dropped-canary: a gateway's copy sheds the export bit).
 host_job host_canary_row "caps: sticky badge canary" cap-tests sticky-badge-dropped-canary \
-    a_sticky_badge_survives_every_copy
+    sticky_badge_survives_every_copy
 # The universal receipt's full form is version 2: a decoder that accepts any
 # version byte takes a layout it cannot read (provenance-version-skip-canary).
 host_job host_canary_row "decisions: provenance version canary" decisions-tests provenance-version-skip-canary \

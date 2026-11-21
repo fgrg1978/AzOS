@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Host tests of a refusal's receipt in the refused task's per-task vDSO page
 // (`azos_mm::vdso::task_page_set_last_decision`, `VTP_LAST_DECISION`), and of
 // the way there from `azos_sched::domain::hand_out`.

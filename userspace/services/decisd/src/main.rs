@@ -99,9 +99,6 @@ struct Decisions<'a> {
 
 impl Handler<Calls> for Decisions<'_> {
     fn call(&mut self, _k: &mut Calls, _handle: u64, req: &MsgDesc, rep: &mut MsgDesc) {
-        // A call through the export-only right (a gateway's, the badge the
-        // kernel stamps and every copy keeps) reads the exporting Domains'
-        // records alone: what it may not forward it never sees.
         let export = bin::export_only(req);
         let path = if export { "decisions/export" } else { "decisions/records" };
         let n = self.tree.as_mut().map_or(0, |t| read_records(t, self.file, path));

@@ -205,6 +205,7 @@ crate::mod call_slot
 crate::mod can	
 crate::mod clock	
 crate::mod compositor	
+crate::mod decisions	
 crate::mod display	
 crate::mod entropy	
 crate::mod families	
@@ -270,6 +271,9 @@ crate::use uart::{Uart, UartCall, UartClient, UartIdl, UART_ID}
 crate::use vm::{Vcpu, VcpuCall, VcpuClient, VcpuIdl, Vm, VmCall, VmClient, VmIdl, VCPU_ID, VM_ID}	
 crate::use vmctl::{VmCtl, VmCtlCall, VmCtlClient, VmCtlIdl, VMCTL_ID}	
 crate::use volume::{Report as VolumeReport, Volume, VolumeCall, VolumeClient, VolumeIdl, VOLUME_ID}	
+decisions::const ENDPOINT	const ENDPOINT: &str = "endpoint.decisions"
+decisions::const EXPORT_BADGE	const EXPORT_BADGE: u32 = azos_abi::cap::DECISIONS_EXPORT_BADGE
+decisions::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
 display::const BANDS_MAX	const BANDS_MAX: usize = 128
 display::const CONNECTORS	const CONNECTORS: u32 = 4
 display::const CONN_CLAIMED	const CONN_CLAIMED: u32 = 1 <<2

@@ -848,6 +848,7 @@ types::field TaskSpec.auditor	bool
 types::field TaskSpec.caps_count	u32
 types::field TaskSpec.caps_start	u32
 types::field TaskSpec.class_name	MaybeStr<'a>
+types::field TaskSpec.export_decisions	bool
 types::field TaskSpec.exports_count	u32
 types::field TaskSpec.exports_start	u32
 types::field TaskSpec.imports_count	u32
@@ -1070,6 +1071,7 @@ types::fn Topology::set_last_signer_auditor	fn set_last_signer_auditor(&mut self
 types::fn Topology::set_last_task_abi	fn set_last_task_abi(&mut self, abi: PersonalityId) -> Result<bool, AdmissionError>
 types::fn Topology::set_last_task_auditor	fn set_last_task_auditor(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_boundary	fn set_last_task_boundary(&mut self, security_boundary: bool, partition_id: u16) -> bool
+types::fn Topology::set_last_task_export_decisions	fn set_last_task_export_decisions(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_exports	fn set_last_task_exports(&mut self, entries: &[ExportSpec<'a>]) -> Result<(), AdmissionError>
 types::fn Topology::set_last_task_imports	fn set_last_task_imports(&mut self, names: &[MaybeStr<'a>]) -> Result<(), AdmissionError>
 types::fn Topology::set_last_task_instances	fn set_last_task_instances(&mut self, n: u16) -> bool
