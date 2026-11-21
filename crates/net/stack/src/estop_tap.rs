@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The e-stop ingress's taps on the stack (Kconfig `ESTOP_INGRESS_ETH`,
-//! `ESTOP_INGRESS_UDP`): frames of EtherType [`ETH_TYPE_AZES`] leave the
-//! receive pass before ARP or IP looks at them, and datagrams to the ingress
-//! port leave the UDP dispatch before the socket table. Both go to the
-//! receiver the robot extension installs at boot; this crate judges nothing.
-//! The way back (the robot's STATUS frame) is [`send_eth`] and [`send_udp`].
+//! Taps for the e-stop ingress (`ESTOP_INGRESS_ETH`, `ESTOP_INGRESS_UDP`).
+//!
+//! Frames of EtherType [`ETH_TYPE_AZES`] leave the receive pass before ARP or
+//! IP, and datagrams to the ingress port leave UDP dispatch before the socket
+//! table. Both go to the receiver the robot extension installs; this crate
+//! judges nothing. The way back is [`send_eth`] and [`send_udp`].
 
 #[cfg(feature = "estop-ingress-eth")]
 use crate::ethernet;

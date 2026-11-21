@@ -227,24 +227,12 @@ fn loopback_hart() -> usize { 0 }
 /// deep per call stack. `false`: refused, because this call stack is already
 /// inside a loopback delivery (a TCP answer to a looped-back segment).
 ///
-/// **The guard is a property of the call stack, not of the machine.** It was
-/// one global flag, held across `handle` with preemption ON (syscalls run
-/// with interrupts enabled). A task preempted inside its own delivery left
-/// the flag up, and every other task's loopback send was refused with -1
-/// until it ran again: the vsbench UDP echo lost its reply whenever a wake-up
-/// preempted the client between delivering its request and dropping the
-/// flag, and the client then waited out its whole poll budget (product
-/// kernel, -icount: one refused send in 21, read from a QEMU exec trace). On SMP two harts sending to themselves refused each other the same
-/// way. Now the flag is per hart and the delivery runs with preemption off, so
-/// the task that raised it is the only one that can see it: a recursion on
-/// the same stack is still refused, nothing else is. A tick that lands inside
-/// is paid when the guard drops, after the flag is down.
-///
-/// Cost: preemption is off for one `handle` of one packet (a UDP ring push,
-/// or one TCP input step, whose own answer is refused here and not sent).
-/// `loopback-guard-canary` restores the old global flag without the guard;
-/// `loopback-preempt-probe` asks for a reschedule inside the window on every
-/// delivery, as a tick landing there would (gate rows).
+/// Per hart, with preemption off for the delivery. A global flag held with
+/// preemption on let a preempted task refuse every other loopback until it
+/// ran again, and on SMP two harts refused each other. A recursion on the
+/// same stack is still refused. A tick that lands inside is paid when the
+/// guard drops. `loopback-guard-canary` restores the global flag;
+/// `loopback-preempt-probe` reschedules inside the window.
 fn loopback_deliver(packet: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) -> bool {
     #[cfg(not(feature = "loopback-guard-canary"))]
     let _pinned = loopback_pin();
@@ -347,10 +335,8 @@ fn send_flags(
     // straight into it, so options cost no second buffer on the stack.
     //
     // Built in place, behind room for the Ethernet header: the frame is
-    // finished by writing 14 bytes in front instead of copying the whole
-    // packet into a second 1.5 KB stack buffer (IO-QUEUES N5: copies per
-    // transmitted frame 3 -> 2; the last one is the driver's staging copy,
-    // which the asynchronous TX ring needs).
+    // finished by writing 14 bytes in front instead of copying the packet
+    // into a second 1.5 KB stack buffer. The driver's staging copy remains.
     const ETH_HDR: usize = ethernet::EthHdr::SIZE;
     let mut frame = [0u8; ethernet::ETH_FRAME_MAX];
     if ETH_HDR + total_len > frame.len() { return -1; }
@@ -371,26 +357,11 @@ fn send_flags(
         super::filter::Verdict::Reject => return -1,
     }
 
-    // ── Loopback ───────────────────────────────────────────────────────
-    //
-    // **Local traffic used to go out to the wire.** There was no check for a
-    // self-addressed destination: a datagram aimed at our own IP fell into the
-    // `arp::lookup` below, found no MAC — nobody answers ARP for its own
-    // address — emitted a pointless ARP request and returned -1. In practice,
-    // **two local processes could not talk to each other over IP**.
-    //
-    // Only `dst_ip == our_ip`, not `127.0.0.0/8`: the destination filter in
-    // `handle` exists so we do not ingest a neighbour's traffic on shared
-    // media, and widening it deserves its own decision.
-    //
-    // **Reuses `ip_payload`.** The first version declared its own `ETH_MTU`
-    // buffer, and with a 16 KB task stack this function already spent 2032
-    // bytes of frame. Duplicating a 1500-byte buffer on the network path,
-    // under `panic = "abort"`, is not waste: it is moving a board reset closer.
-    //
-    // With several interfaces "our own IP" is the address of any of them: a
-    // datagram to eth1's address from eth0's socket never leaves either link.
-    // It is delivered as arriving on the interface that holds the address.
+    // A destination this host owns is delivered locally. Only our own
+    // addresses, not `127.0.0.0/8`: widening `handle`'s destination filter is
+    // a separate decision. Reuses `ip_payload`; a second MTU buffer on the
+    // 16 KB task stack is a board reset waiting. With several interfaces, a
+    // datagram to another interface's address is delivered as arriving there.
     let owner = iface_owning(dst_ip).and_then(iface_get);
     if (dst_ip == our_ip && *our_ip != [0, 0, 0, 0]) || owner.is_some() {
         let (lo_mac, lo_ip) = owner.map_or((*our_mac, *our_ip), |i| (i.mac, i.ip));
@@ -401,38 +372,18 @@ fn send_flags(
         return if loopback_deliver(&ip_payload[..total_len], &lo_mac, &lo_ip) { 0 } else { -1 };
     }
 
-    // ── Multicast local delivery ────────────────────────
-    //
-    // A sender that has joined the group receives its own datagram: that is
-    // the `IP_MULTICAST_LOOP` default of 1, not a convenience. A process
-    // subscribed to a group expects to see traffic on it regardless of which
-    // process on this host produced it, and the alternative -- local senders
-    // being invisible to local receivers -- is the exact bug that made two
-    // processes unable to talk over IP before loopback existed here.
-    //
-    // Unlike the unicast case this does **not** return: the datagram still
-    // goes to the wire, because other hosts are members too. The same depth
-    // guard applies, for the same reason.
+    // A joined group receives its own send (`IP_MULTICAST_LOOP` default 1).
+    // Unlike unicast this does not return: other hosts are members too.
+    // Same depth-1 guard as loopback.
     if super::igmp::is_multicast(dst_ip) && super::igmp::is_joined(dst_ip) {
         let _ = loopback_deliver(&ip_payload[..total_len], our_mac, our_ip);
     }
 
-    // ── Egress: which link, which next hop (RFC 1122 §3.3.1) ───────────────
-    //
-    // **there was no route beyond the local segment.** Every
-    // destination was ARPed directly regardless of subnet, and an off-link
-    // host (`dns.rs`'s `8.8.8.8` default, a companion or OTA host on another
-    // network) drew a broadcast ARP request nobody on the link could answer.
-    // Then there was one gateway and no table. Now [`route`] picks the link
-    // and the next hop, by longest prefix, across every interface; the IP
-    // header above already carries the real `dst_ip`, only the link-layer
-    // next hop changes. A destination no route covers is refused (-1) instead
-    // of being ARPed on whatever link happens to exist.
-    //
-    // Broadcast and multicast are addressed to a link, not routed: they
-    // leave by the interface that owns the source address, or the first one
-    // up when the source is unset (a DHCP client has no address yet, and
-    // brings its own raw path for it).
+    // [`route`] picks the link and next hop by longest prefix (RFC 1122
+    // §3.3.1). The header already has the real `dst_ip`; only the link-layer
+    // hop changes. No route is -1 rather than an ARP on whatever link exists.
+    // Broadcast and multicast leave by the interface that owns the source, or
+    // the first one up when the source is unset (DHCP has no address yet).
     let is_multicast = super::igmp::is_multicast(dst_ip);
     let eg = if is_multicast || *dst_ip == [0xff; 4] {
         let ifindex = match iface_owning(our_ip).or_else(first_attached) {
@@ -469,30 +420,13 @@ fn emit(
     let (our_mac, our_ip) = (&eg.iface.mac, &eg.iface.ip);
     const ETH_HDR: usize = ethernet::EthHdr::SIZE;
 
-    // ── Broadcast (RFC 919 / RFC 922) ──────────────────────────────────
-    //
-    // **Broadcasting from here was impossible.** A broadcast destination fell
-    // into the `arp::lookup` below, and **nobody answers ARP for a broadcast
-    // address**: a pointless request went out and -1 came back.
-    //
-    // DHCP working does not contradict this — it confirms it: `dhcp.rs`
-    // carries its own raw path with the comment "bypass ARP — broadcast".
-    // Every protocol needing broadcast had to duplicate that workaround, and
-    // from ring 3 there was simply no way at all.
-    //
-    // The two forms the standard defines:
-    //   * **limited** `255.255.255.255` (RFC 919) — never forwarded
-    //   * **subnet** `network | ~mask` (RFC 922) — everyone on this link:
-    //     the egress link's own subnet, so the route already put it there
-    //
-    // Both go to the broadcast MAC `ff:ff:ff:ff:ff:ff` without asking ARP.
+    // Limited `255.255.255.255` (RFC 919, never forwarded) and subnet
+    // `network | ~mask` (RFC 922, this link) both go to `ff:ff:ff:ff:ff:ff`
+    // with no ARP. Nobody answers ARP for a broadcast address.
     let is_broadcast = *dst_ip == [0xff; 4] || *dst_ip == eg.iface.broadcast();
 
-    // ── Multicast (RFC 1112 §6.4) ──────────────────────────────────────
-    //
-    // A group address is mapped straight to `01:00:5E:xx:xx:xx`; asking ARP
-    // for it is meaningless — no host owns a group — and would have failed
-    // exactly the way broadcast did before RFC 919/922 was implemented here.
+    // RFC 1112 §6.4: a group maps to `01:00:5E:xx:xx:xx`. No host owns it,
+    // so ARP would fail.
     let dst_mac = if is_multicast {
         super::igmp::multicast_mac(dst_ip)
     } else if is_broadcast {
@@ -501,18 +435,9 @@ fn emit(
         match arp::lookup_on(eg.ifindex, &eg.next_hop) {
             Some(m) => m,
             None    => {
-                // **The packet is QUEUED, not dropped.** This used to send an
-                // ARP request and return -1, so the FIRST datagram to any
-                // address whose MAC was not already cached was lost —
-                // guaranteed, every time, on a cold cache. Callers were told
-                // "retry after delay" by a comment; none of them did.
-                //
-                // Same shape as Linux's `neigh` queue: the request goes out,
-                // the frame waits for the answer, and the caller is told the
-                // packet was ACCEPTED. See `enqueue_for_arp` for what that
-                // costs and what is dropped instead. Keyed on the link and
-                // the next hop (the gateway when off-link), matching what
-                // `arp::send_request_on` asked for.
+                // Unknown MAC: the ARP goes out and the frame waits. The caller
+                // is told the packet was accepted. Keyed on the link and the
+                // next hop (the gateway when off-link). See `enqueue_for_arp`.
                 arp::send_request_on(eg.ifindex, our_mac, our_ip, &eg.next_hop);
                 return enqueue_for_arp(eg.ifindex, our_mac, &eg.next_hop, &frame[ETH_HDR..ETH_HDR + total_len]);
             }
@@ -527,35 +452,19 @@ fn emit(
     if super::net_raw_send(&frame[..frame_len]) > 0 { 0 } else { -1 }
 }
 
-// ── Interfaces and routes ───────────────────────────────────────────────
+// One interface per NIC that came up, numbered from 1 (`eth<ifindex - 1>`,
+// 0 meaning none), each with its own MAC, MTU, address, mask, gateway and
+// IPv6 link-local. Interface 1 is primary: TCP, DHCP, DNS, NTP, IGMP and
+// IPv6 still read it through `net_get_ip()`.
 //
-// **One host, several links.** The stack used to have one address, one mask,
-// one gateway and one MAC (`NET_CFG` in `lib.rs`), and `send` ARPed whatever
-// the mask and the gateway told it to. This is the table that replaces them:
-// every NIC the driver layer reports ready is an *interface*, numbered from 1
-// in the order it came up (`ifindex`, the way every other stack numbers them,
-// with 0 meaning "none"), named `eth<ifindex - 1>`, with its own MAC, MTU,
-// IPv4 address and mask, the default gateway its address configuration
-// produced (a DHCP lease, or `CONFIG.INI`) and an IPv6 link-local address.
-// Interface 1 is the *primary* one: the single-address consumers that have not
-// been made per-interface yet (TCP's source address, DHCP, DNS, NTP, IGMP, the
-// IPv6 stack) read it through `net_get_ip()` and friends.
+// A destination leaves by the longest prefix, then lowest metric, then kind
+// (connected, static, lease), then lowest interface. Connected routes are
+// derived from each interface, so a DHCP move cannot leave them stale. The
+// lease default is `0.0.0.0/0` at [`LEASE_METRIC`], so a static default beats
+// it. No route is -1 (`ENETUNREACH`): an off-link destination with no gateway
+// is not ARPed.
 //
-// **Routes.** A destination leaves by the best of three kinds of route, chosen
-// by longest prefix, then lowest metric, then kind (connected, static, lease),
-// then lowest interface number:
-//   * *connected* — each configured interface's own `ip/mask`, never stored:
-//     it is derived from the interface, so it cannot go stale when DHCP moves
-//     the address;
-//   * *static* — the `[route.NAME]` rows of the topology ([`route_add`]);
-//   * *lease* — `0.0.0.0/0` via the interface's configured gateway, at
-//     [`LEASE_METRIC`], so a static default (metric 0 unless the row says
-//     otherwise) beats it.
-// No route is `-1`, as `ENETUNREACH`: the stack no longer ARPs an off-link
-// destination directly when it has no gateway.
-//
-// **Locks.** `IFACES`, then `ROUTES`; neither is held across an ARP lookup or
-// a send (the caller gets a copy), the rule `arp_resolved` already follows.
+// Lock order: `IFACES`, then `ROUTES`. Neither is held across ARP or send.
 
 /// A network interface number: 1-based, 0 is "none".
 pub type IfIndex = u8;
@@ -868,13 +777,6 @@ pub fn ifaces_reset_for_test() {
     *ROUTES.lock() = [None; MAX_STATIC_ROUTES];
 }
 
-// ── Pending-ARP transmit queue ──────────────────────────────────────────
-//
-// Frames that could not leave because the destination MAC was unknown, held
-// until the ARP reply arrives. Bounded in every direction on purpose: a queue
-// on the transmit path of a robot is a place where memory and latency both go
-// wrong quietly.
-
 /// Frames held at once, across ALL destinations.
 ///
 /// Four, matching the spirit of Linux's default `unres_qlen` (3) rather than
@@ -1036,39 +938,17 @@ pub fn arp_resolved(ifindex: IfIndex, ip: &[u8; 4], mac: &[u8; 6]) {
     }
 }
 
-// ── Forwarding ───────────────────────────────────────────────────────────
-//
-// **A router, when Kconfig `NET_IP_FORWARD` says so.** A unicast packet that
-// arrives for an address no interface holds is sent on by the route table
-// instead of being dropped as a host drops it. Forwarded packets skip the
-// ingress and egress hooks of the packet filter (they are neither for this host
-// nor from it) and meet the forward hook, in this order:
-//
-//   1. the checks: multicast is dropped silently (routine on a LAN); with the
-//      masquerade on, a packet from the uplink that answers no mapping is
-//      refused (nothing from outside opens a flow); so is one with a source or
-//      destination that is not a unicast address (broadcast, loopback, class
-//      E), a directed broadcast of an interface (RFC 2644) and one for an
-//      address of this host (the hairpin). A refusal goes through
-//      `filter::refuse`: counted and recorded. TTL above 1 (else ICMP "time
-//      exceeded");
-//   2. an answer to a masqueraded flow is translated back (`nat::inbound`), so
-//      the rest sees the LAN host's address as destination;
-//   3. the route (else ICMP "network unreachable"); a packet that would leave
-//      by the interface it arrived on is refused, no hairpin and no redirect;
-//      one longer than the egress MTU draws "fragmentation needed" with that
-//      MTU (the stack does not fragment, DF or not);
-//   4. TTL decremented, header checksum rewritten;
-//   5. the filter's forward hook, with the NAT's view of the flow;
-//   6. an outbound packet leaving by the uplink is masqueraded (`nat::outbound`),
-//      a refusal there (no mapping room, a protocol without ports) goes through
-//      `filter::refuse`;
-//   7. the packet is put on the link ([`emit`]), queued for ARP if need be.
-//
-// The packet is copied once into a frame buffer (the received one is read-only
-// and the translation rewrites it), with room in front for the Ethernet header,
-// exactly the buffer `send` builds into: no second copy before the driver's.
-// The ICMP errors a router owes are rate-limited like the filter's rejections.
+// When Kconfig `NET_IP_FORWARD` is on, a unicast packet for an address no
+// interface holds is routed on. It skips the filter's ingress and egress
+// hooks and meets the forward hook: drop multicast; refuse an unmapped
+// uplink packet, a non-unicast, a directed broadcast (RFC 2644) and a
+// hairpin; translate a masqueraded answer (`nat::inbound`); route, or ICMP
+// "network unreachable"; refuse a packet that would leave by the interface it
+// arrived on; ICMP "fragmentation needed" above the egress MTU (this stack
+// does not fragment); decrement TTL; the forward hook; masquerade an uplink
+// send (`nat::outbound`); [`emit`]. The received buffer is read-only, so the
+// packet is copied once into the same frame `send` builds. ICMP errors are
+// rate-limited (RFC 1812 §4.3.2.8).
 
 /// Is forwarding on? Starts as Kconfig `NET_IP_FORWARD`.
 static FORWARDING: core::sync::atomic::AtomicBool =

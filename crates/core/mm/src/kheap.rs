@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// Kernel heap allocator: a per-CPU size-class cache (`slab.rs`) whose slabs
-/// are page blocks of the page allocator, and exact page runs for requests
-/// above the largest class. Pages are taken on demand and given back when
-/// freed; Kconfig `KERNEL_HEAP_SIZE` is a ceiling on the pages held, not a
-/// reservation.
+/// Kernel heap: a per-CPU size-class cache (`slab.rs`) plus exact page runs
+/// above the largest class. `KERNEL_HEAP_SIZE` is a ceiling, not a reservation.
 ///
-/// Implements `GlobalAlloc` so Rust's `alloc` crate works (Vec, Box, String, etc).
-/// A refusal (cache, ceiling or page allocator) first has the cache give back
-/// what it holds (`Slab::reclaim`), then is retried once, and a second refusal
-/// is returned as null: OOM is a refusal, never a panic.
-///
-/// An interrupt handler may allocate: the slab's own locks are taken with
-/// interrupts masked, and so are the page allocator's.
+/// A refusal reclaims the cache and retries once; the second is null. OOM is
+/// a refusal, never a panic. Interrupt handlers may allocate: slab and page
+/// locks are taken with interrupts masked.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
@@ -26,28 +19,20 @@ use crate::kheap_guard as guard;
 use crate::pmm::{self, Pfn};
 use crate::slab::{Backing, Params, Slab, NO_CLASS};
 
-/// Whether the token from `disable_all` says interrupts were enabled. The
-/// encoding is the ISA's: `sstatus.SIE` set on riscv64, `DAIF.I` clear on
-/// aarch64, `RFLAGS.IF` set on x86_64 (the bits `restore` writes back).
+/// Did `disable_all`'s token have interrupts enabled? `sstatus.SIE` on
+/// riscv64, `DAIF.I` clear on aarch64, `RFLAGS.IF` on x86_64.
 #[inline(always)]
 fn token_on(t: u64) -> bool {
     ARCH.irq_token_enabled(t) || cfg!(feature = "kheap-token-canary")
 }
 
-/// [`token_on`] of a token [`irq_off`] returned: did that call find interrupts
-/// enabled. The slab asks it inside its masked window, and an interrupt-context
-/// allocation (the answer is no) never restores them around a backing-heap call.
+/// Did [`irq_off`] find interrupts enabled? Asked inside the masked window:
+/// a no means an interrupt-context alloc must not restore them around the heap.
 pub fn irq_was_on(t: usize) -> bool { token_on(t as u64) }
 
-/// Mask interrupts for a magazine operation; the token restores them. Also
-/// the scheduler's window for reading "which task am I" (`on_this_hart`).
-///
-/// One instruction on riscv64 (`csrrci`), two on aarch64 (`mrs` + `msr
-/// DAIFSet`, IRQ and FIQ as `disable_all`), against `disable_all`'s
-/// read-modify-write. Like the arch primitives, the asm has no `nomem`, so
-/// the compiler keeps every magazine access inside the window. With
-/// `lat-trace` the arch calls are used instead, so the masked-window tracer
-/// sees these windows.
+/// Mask interrupts for a magazine op. The asm has no `nomem`, so magazine
+/// accesses stay inside the window. `lat-trace` uses the arch calls so the
+/// masked-window tracer sees it. Also the window for `on_this_hart`.
 #[inline(always)]
 pub fn irq_off() -> usize {
     if cfg!(feature = "lat-trace") {
@@ -58,9 +43,8 @@ pub fn irq_off() -> usize {
     }
 }
 
-/// Undo [`irq_off`]. Interrupts are masked here, so on riscv64 restoring
-/// `SIE` is setting it back when the token had it (`csrs`), and on aarch64
-/// the token is the whole of `DAIF`.
+/// Undo [`irq_off`]. On riscv64 that sets `SIE` back when the token had it;
+/// on aarch64 the token is the whole of `DAIF`.
 #[inline(always)]
 pub fn irq_restore(t: usize) {
     if cfg!(feature = "lat-trace") {
@@ -118,14 +102,10 @@ unsafe impl Backing for KBacking {
     // percpu-hint: the slab calls it inside its irq_off window
     fn cpu(&self) -> usize { ARCH.hart_id() }
 
-    /// The entropy pool's next two words, one for the slab page and one
-    /// stirred into the page allocator's seed (`buddy::stir`), when the pool
-    /// is seeded and interrupts are on. The pool lock is a plain spin that an
-    /// interrupt handler of this hart could find held by the task it
-    /// interrupted, so a caller with interrupts masked never takes it.
-    /// Otherwise (early boot, or masked): the timer tick and the hart, which
-    /// is not secret but differs per page and per boot, and is not stirred
-    /// into the page allocator.
+    /// Two pool words when interrupts are on: one for the slab page, one for
+    /// [`buddy::stir`]. The pool lock is a plain spin an interrupt handler
+    /// could find held, so a masked caller never takes it and uses the tick
+    /// and hart instead (not stirred into the page allocator).
     fn entropy(&self, irqs_on: bool) -> u64 {
         if irqs_on {
             let mut b = [0u8; 16];
@@ -153,12 +133,8 @@ static SLAB: KSlab = Slab::new(KBacking);
 // beyond it would still be served, through the locked path.
 const _: () = assert!(crate::slab::MAX_CPUS >= azos_sync::isr_depth::MAX_HARTS);
 
-/// The allocator itself, census excluded.
-///
-/// Shaped for the common cases: a small request whose class this CPU's
-/// magazine can serve is answered inline, with no call and so no stack
-/// frame (`alloc_fast`); a large one is one tail call to the heap
-/// (`alloc_large`); everything else one tail call to `alloc_small`.
+/// The allocator, census excluded. A magazine hit is inline (no frame); a
+/// large request tail-calls [`alloc_large`]; the rest tail-calls [`alloc_small`].
 #[inline(always)]
 unsafe fn inner_alloc(layout: Layout) -> *mut u8 {
     if layout.size() > KSlab::G.max { return alloc_large(layout); }
@@ -310,11 +286,8 @@ pub fn init(ceiling: usize) {
 /// Bytes the heap holds from the page allocator now.
 pub fn held() -> usize { HELD.load(Ordering::Relaxed) * PAGE_SIZE }
 
-/// Bytes in use: what the heap holds, less what the size-class cache holds
-/// free (objects in its slabs, depot and magazines; other CPUs' magazines
-/// read as a snapshot) and what the heap guard holds in quarantine. Slab
-/// headers and tails, the cache's magazines and the unused tail of a large
-/// request's last page count as used.
+/// Bytes in use: pages held, less free cache objects and the guard's
+/// quarantine. Headers, magazines, and a large request's unused tail count.
 pub fn used() -> usize {
     let h = held().saturating_sub(SLAB.cached_bytes());
     if guard::ENABLED { h.saturating_sub(guard::bytes_held()) } else { h }
@@ -339,19 +312,11 @@ pub fn free() -> usize {
 /// Bytes the size-class cache holds free.
 pub fn slab_cached() -> usize { SLAB.cached_bytes() }
 
-/// Boot self-test of the size-class cache, in the kernel's own environment
-/// (its interrupt masking, its hart id, the real heap behind it): every
-/// class gets enough objects to go through its magazines, the depot and a
-/// new slab; each object is checked for its alignment and tagged at both
-/// ends. Half are freed and `reclaim` pushes what the cache holds back into
-/// the slab free lists, then as many are allocated again, so the second
-/// round comes from those lists. Every live tag is then re-read: an object
-/// handed out twice, or overlapping another, has had a tag overwritten. All
-/// are freed and a last `reclaim` must leave the cache holding nothing.
-///
-/// Run by `kernel_main` (both ISAs) when `KHEAP_SLAB_DEBUG` is on, on the
-/// boot hart before the others start. Returns the objects checked and the
-/// bytes the final reclaim gave back, or what failed.
+/// Boot self-test (`KHEAP_SLAB_DEBUG`, boot hart, before other harts).
+/// Each class is filled through its magazines, depot, and a new slab, tagged
+/// at both ends. Half are freed, `reclaim` runs, and they are allocated
+/// again; a live tag that changed was handed out twice. Returns objects
+/// checked and bytes the last reclaim gave back.
 pub fn slab_selftest() -> Result<(usize, usize), &'static str> {
     const N: usize = 192;
     let g = &KSlab::G;

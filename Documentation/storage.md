@@ -32,7 +32,7 @@ open-file table (one inode per open file); it holds no directory tree.
 | Mount | File system | Notes |
 |-------|-------------|-------|
 | `/` | tmpfs (`TMPFS_ROOT`) | files and directories |
-| `/tmp` | tmpfs (`TMPFS_TMP`) | a second instance with its own bounds |
+| `/tmp` | tmpfs (`TMPFS_TMP`) | a second instance with its own bounds; each row's private scratch `/tmp/<IMAGE>` (Kconfig `SHARED_TMP` off, [services.md](services.md)) |
 
 `crates/fs/src/tmpfs.rs` is one fixed table of `TMPFS_MAX_FILES` entries (files
 and directories) per instance, with file data on the kernel heap. The bounds

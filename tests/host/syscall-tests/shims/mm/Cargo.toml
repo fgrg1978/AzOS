@@ -225,3 +225,5 @@ mem-image-skip-canary = []
 mem-window-skip-canary = []
 # Pulled in by #[path] from crates/core/mm/src/vmm.rs.
 kmod = []
+# Pulled in by #[path] from crates/core/mm/src/vmm_user.rs.
+vdso-code-unmap-canary = []

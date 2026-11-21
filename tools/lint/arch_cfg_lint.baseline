@@ -56,7 +56,7 @@
 3	crates/core/relobj/src/lib.rs
 1	crates/core/mm/src/kstack.rs
 1	crates/core/mm/src/uaccess.rs
-2	crates/core/mm/src/vdso.rs
+1	crates/core/mm/src/vdso.rs
 2	crates/core/recovery/src/lib.rs
 6	crates/core/sched/src/cpuid_probe.rs
 5	crates/core/sched/src/ctx_probe.rs
@@ -157,7 +157,7 @@
 13	userspace/services/lxsrv/src/main.rs
 2	userspace/services/vmmd/src/loader.rs
 33	userspace/tests/abichild/src/main.rs
-56	userspace/tests/abitest/src/main.rs
+55	userspace/tests/abitest/src/main.rs
 26	userspace/tests/captest/src/main.rs
 7	userspace/tests/hello/src/main.rs
 7	userspace/tests/ipctest/src/main.rs

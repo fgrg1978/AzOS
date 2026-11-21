@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! DNS resolver — minimal A-record lookup over UDP (F05).
-//!
-//! Sends a DNS query to the configured DNS server (from DHCP) and waits
-//! for a response. Caches the last successful result.
+//! A-record lookup over UDP. One query to the configured server, one cached answer.
 
 use super::udp;
 use core::sync::atomic::{AtomicU32, Ordering};
 use azos_rings::{Log, Writer};
 use azos_sync::SpinLock;
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
 
 /// DNS server port.
 const DNS_SERVER_PORT: u16 = 53;
@@ -57,20 +50,12 @@ const FNV_PRIME:        u32 = 0x0100_0193;
 /// DNS cache entry TTL in CLINT ticks (5 minutes).
 const DNS_CACHE_TTL_TICKS: u64 = 5 * 60 * azos_time::TIMER_FREQ;
 
-// ---------------------------------------------------------------------------
-// DNS header flags
-// ---------------------------------------------------------------------------
-
-/// QR bit: this is a response.
+/// QR: this message is a response.
 const DNS_FLAG_QR: u16 = 1 << 15;
 /// RD bit: recursion desired.
 const DNS_FLAG_RD: u16 = 1 << 8;
 
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
-
-/// DNS server IP (set by DHCP or manually): a latest-value cell, a `Log` of
+/// DNS server address (DHCP or manual): a latest-value cell, a `Log` of
 /// one slot. Default: Google DNS.
 static DNS_SERVER: Log<[u8; 4], 1> = Log::new([8, 8, 8, 8]);
 /// `DNS_SERVER`'s one writer, taken on the first set. The lock orders the
@@ -185,7 +170,7 @@ pub fn active_port() -> u16 {
 const DNS_SOURCE_PORT_MIN: u16 = 1024;
 /// How many ports `DNS_SOURCE_PORT_MIN..=65535` holds.
 const DNS_SOURCE_PORT_SPAN: u64 = 65536 - DNS_SOURCE_PORT_MIN as u64;
-/// mDNS (RFC 6762). The resolver used to send every query from it.
+/// mDNS (RFC 6762). A query never leaves from this port.
 const MDNS_PORT: u16 = 5353;
 /// Draws before `new_source_port` gives up. At most `UDP_MAX_SOCKETS` + 2 of
 /// the 64 512 ports are ever refused, so eight misses in a row do not happen
@@ -197,17 +182,10 @@ static DNS_TX_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// Mint a transaction ID from runtime entropy.
 ///
-/// From the kernel entropy pool when a seeded source is installed (see
-/// [`runtime_entropy`]).  Entropy honesty for the fallback, same as
-/// `dhcp::counter_xid`: **counters, not a TRNG.**  The value is then derived
-/// from `rdcycle`, the CLINT `mtime` counter and a per-boot sequence,
-/// avalanched so the few live bits reach all 16.  That is
-/// enough to stop the attack the old `0x1234 + n` counter allowed outright —
-/// reading the binary told you every future ID — but it is not cryptographic
-/// randomness, and an attacker who can observe our traffic or bound our boot
-/// instant can still shrink the space.  The source pin and question echo in
-/// `handle_response` are what carry the real weight; the ID is one factor of
-/// several, which is exactly the posture RFC 5452 asks for.
+/// Pool when seeded ([`runtime_entropy`]); otherwise `rdcycle`, `mtime` and a
+/// per-boot sequence, avalanched. Counters, not a TRNG: an observer who can
+/// bound boot time can shrink the space. The source pin and question echo in
+/// `handle_response` carry the weight (RFC 5452).
 fn new_tx_id() -> u16 {
     let h = runtime_entropy();
     // Fold both halves in so the 16-bit result keeps the whole avalanche.
@@ -269,10 +247,6 @@ fn runtime_entropy() -> u32 {
     h ^= h >> 16;
     h
 }
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
 
 /// Set the DNS server IP address (called by DHCP on lease).
 pub fn set_dns_server(ip: [u8; 4]) {
@@ -425,7 +399,7 @@ fn resolve_type(hostname: &str, qtype: u16, yield_fn: fn()) -> Option<[u8; 16]> 
     let deadline = now + timeout_ticks;
     let mut answered = false;
     let mut result: Option<[u8; 16]> = None;
-    // N7: the answer's `handle_response` wakes this task (see `crate::wait`).
+    // `handle_response` wakes this task (see `crate::wait`).
     let armed = crate::wait::DNS_WAITERS.arm();
     while azos_time::now() < deadline {
         super::net_poll();
@@ -509,13 +483,9 @@ pub fn handle_response(src_ip: &[u8; 4], src_port: u16, dst_port: u16, data: &[u
     q.response_len   = n;
     q.response_ready = true;
     drop(q);
-    // N7: the resolver waiting on this answer looks now (lock dropped above).
+    // The waiter looks now; the lock is already dropped.
     crate::wait::DNS_WAITERS.notify();
 }
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
 
 /// Build a DNS A-record query. Returns query length or None.
 fn build_query(buf: &mut [u8; 128], tx_id: u16, hostname: &str, qtype: u16) -> Option<usize> {

@@ -183,3 +183,79 @@ fn signal_and_foreign_work_runs_at_the_return_when_pending() {
     enter::<_, false>(&mut f);
     assert!(at("return_work").unwrap() < logged().iter().rposition(|l| l == "census_exit").unwrap());
 }
+
+// ── Kconfig SYSCALL_VDSO_ONLY: the call site ────────────────────────────────
+
+/// A frame of each ISA whose trap sits at `pc` (the ISA's own PC meaning).
+fn calls_at(num: u64, rv_pc: u64, arm_pc: u64, x86_pc: u64) -> (RvFrame, ArmFrame, X86Frame) {
+    let (mut rv, mut arm, mut x86) = (rv_call(num, [0, 0]), arm_call(num, [0, 0]), x86_call(num, [0, 0]));
+    rv.sepc = rv_pc;
+    arm.elr = arm_pc;
+    x86.rip = x86_pc;
+    (rv, arm, x86)
+}
+
+/// The three ISAs' traps from `num`'s own vDSO entry.
+fn entry_calls(num: u64) -> (RvFrame, ArmFrame, X86Frame) {
+    let e = azos_abi::vdso::syscall_entry(num) as u64;
+    calls_at(num, e + trap_pc::<RvFrame>(), e + trap_pc::<ArmFrame>(), e + trap_pc::<X86Frame>())
+}
+
+fn run_all(f: &mut (RvFrame, ArmFrame, X86Frame)) -> [i64; 3] {
+    enter::<_, false>(&mut f.0);
+    enter::<_, false>(&mut f.1);
+    enter::<_, false>(&mut f.2);
+    [f.0.regs[10] as i64, f.1.regs[0] as i64, f.2.rax as i64]
+}
+
+/// **With the option on, a raw native trap outside the vDSO is answered
+/// `Denied`, recorded, not dispatched, and still stepped over.**
+#[test]
+fn raw_trap_refused_when_on() {
+    reset();
+    with(|s| s.vdso_only = true);
+    let mut f = calls_at(SYS_CAP_INFO, 0x1000, 0x2000, 0x3000);
+    let denied = azos_abi::error::Status::Denied.to_syscall_ret();
+    assert_eq!(run_all(&mut f), [denied; 3]);
+    assert!(with(|s| s.dispatches.is_empty()), "a refused trap ran: {:?}", logged());
+    assert!(saw("call_site_refused 1 0x1000") && saw("call_site_refused 1 0x3000"));
+    assert_eq!(f.0.sepc, 0x1004, "riscv64: stepped over the ecall");
+}
+
+/// **With the option off the same raw trap runs.**
+#[test]
+fn raw_trap_runs_when_off() {
+    reset();
+    let mut f = calls_at(SYS_CAP_INFO, 0x1000, 0x2000, 0x3000);
+    assert_eq!(run_all(&mut f), [1000; 3]);
+    assert!(!saw("call_site_refused"));
+}
+
+/// **On, a trap from the number's own entry runs on every ISA; one from
+/// another number's entry is refused.**
+#[test]
+fn entry_trap_runs_when_on() {
+    reset();
+    with(|s| s.vdso_only = true);
+    assert_eq!(run_all(&mut entry_calls(SYS_CAP_INFO)), [1000; 3]);
+    let mut wrong = entry_calls(SYS_INVOKE);
+    wrong.0.regs[17] = SYS_CAP_INFO;
+    wrong.1.regs[8] = SYS_CAP_INFO;
+    wrong.2.rax = SYS_CAP_INFO;
+    let denied = azos_abi::error::Status::Denied.to_syscall_ret();
+    assert_eq!(run_all(&mut wrong), [denied; 3], "a jump into another number's entry");
+}
+
+/// **A personality's trap (a Linux task's, a foreign-mode thread's) is its
+/// own ABI: not checked.**
+#[test]
+fn personality_trap_not_checked() {
+    reset();
+    with(|s| {
+        s.vdso_only = true;
+        s.kind = EntryKind::Personality;
+    });
+    let mut f = calls_at(SYS_CAP_INFO, 0x1000, 0x2000, 0x3000);
+    assert_eq!(run_all(&mut f), [1000; 3]);
+    assert!(!saw("call_site_refused"));
+}

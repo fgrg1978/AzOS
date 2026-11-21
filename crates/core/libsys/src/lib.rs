@@ -23,6 +23,12 @@
 //!   syscall
 //!   rax = return value (i64, negative = error)
 //!
+//! No program issues the trap instruction itself: every primitive loads the
+//! registers above and branches to its number's entry in the vDSO code page
+//! (`azos_abi::vdso::syscall_entry`), which traps and returns through the
+//! link register (`ra`, `x30`, `r12`). With Kconfig SYSCALL_VDSO_ONLY the
+//! kernel refuses a native trap from anywhere else.
+//!
 //! The RISC-V and AArch64 conventions are a direct, register-for-register
 //! analogue of each other (`x0..=x5` for `a0..=a5`, `x8` for `a7`); all three
 //! are documented in full, including what the kernel must preserve/clobber,
@@ -1006,10 +1012,11 @@ word64! {
 // Raw syscall primitives (unsafe, internal)
 // ---------------------------------------------------------------------------
 
-// Each primitive below is ONE function whose trap-issuing `asm!` block is
-// `#[cfg(target_arch = ..)]`-selected: one branch per ISA (riscv64 `ecall`,
-// aarch64 `svc` mapping `a0..=a5`/`a7` to `x0..=x5`/`x8` register-for-register,
-// x86_64 `syscall`) — see
+// Each primitive below is ONE function whose `asm!` block, branching to the
+// number's vDSO entry, is `#[cfg(target_arch = ..)]`-selected: one branch per
+// ISA (riscv64 `jalr`, aarch64 `blr` mapping `a0..=a5`/`a7` to
+// `x0..=x5`/`x8` register-for-register, x86_64 `jmp` with the return in
+// `r12`) — see
 // `crates/core/abi/src/syscall_nr.rs`'s "Register convention" section. Keeping
 // one function (not two `#[cfg]`'d functions of the same name) matters for
 // `tests/host/seccomp-tests`, whose `libsys_fns()` scanner would otherwise see
@@ -1021,21 +1028,25 @@ unsafe fn syscall0(nr: u64) -> isize {
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("a7") nr,
             lateout("a0") ret,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         #[cfg(target_arch = "aarch64")]
         asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("x8") nr,
             lateout("x0") ret,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
@@ -1043,10 +1054,14 @@ unsafe fn syscall0(nr: u64) -> isize {
         // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
         #[cfg(target_arch = "x86_64")]
         asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             inlateout("rax") nr as isize => ret,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -1059,21 +1074,25 @@ unsafe fn syscall1(nr: u64, a0: u64) -> isize {
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("a7") nr,
             inlateout("a0") a0 as isize => ret,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         #[cfg(target_arch = "aarch64")]
         asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("x8") nr,
             inlateout("x0") a0 as isize => ret,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
@@ -1081,11 +1100,15 @@ unsafe fn syscall1(nr: u64, a0: u64) -> isize {
         // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
         #[cfg(target_arch = "x86_64")]
         asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             inlateout("rax") nr as isize => ret,
             in("rdi") a0,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -1098,23 +1121,27 @@ unsafe fn syscall2(nr: u64, a0: u64, a1: u64) -> isize {
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("a7") nr,
             inlateout("a0") a0 as isize => ret,
             in("a1") a1,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         #[cfg(target_arch = "aarch64")]
         asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("x8") nr,
             inlateout("x0") a0 as isize => ret,
             in("x1") a1,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
@@ -1122,12 +1149,16 @@ unsafe fn syscall2(nr: u64, a0: u64, a1: u64) -> isize {
         // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
         #[cfg(target_arch = "x86_64")]
         asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             inlateout("rax") nr as isize => ret,
             in("rdi") a0,
             in("rsi") a1,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -1140,18 +1171,21 @@ unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("a7") nr,
             inlateout("a0") a0 as isize => ret,
             in("a1") a1,
             in("a2") a2,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         #[cfg(target_arch = "aarch64")]
         asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("x8") nr,
             inlateout("x0") a0 as isize => ret,
             in("x1") a1,
@@ -1159,6 +1193,7 @@ unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
@@ -1166,13 +1201,17 @@ unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
         // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
         #[cfg(target_arch = "x86_64")]
         asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             inlateout("rax") nr as isize => ret,
             in("rdi") a0,
             in("rsi") a1,
             in("rdx") a2,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -1185,7 +1224,8 @@ unsafe fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> isize {
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("a7") nr,
             inlateout("a0") a0 as isize => ret,
             in("a1") a1,
@@ -1193,11 +1233,13 @@ unsafe fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> isize {
             in("a3") a3,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         #[cfg(target_arch = "aarch64")]
         asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("x8") nr,
             inlateout("x0") a0 as isize => ret,
             in("x1") a1,
@@ -1206,6 +1248,7 @@ unsafe fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> isize {
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
@@ -1213,7 +1256,10 @@ unsafe fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> isize {
         // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
         #[cfg(target_arch = "x86_64")]
         asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             inlateout("rax") nr as isize => ret,
             in("rdi") a0,
             in("rsi") a1,
@@ -1221,6 +1267,7 @@ unsafe fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> isize {
             in("r10") a3,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -1233,7 +1280,8 @@ unsafe fn syscall5(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> isiz
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("a7") nr,
             inlateout("a0") a0 as isize => ret,
             in("a1") a1,
@@ -1242,11 +1290,13 @@ unsafe fn syscall5(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> isiz
             in("a4") a4,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         #[cfg(target_arch = "aarch64")]
         asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("x8") nr,
             inlateout("x0") a0 as isize => ret,
             in("x1") a1,
@@ -1256,6 +1306,7 @@ unsafe fn syscall5(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> isiz
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
@@ -1263,7 +1314,10 @@ unsafe fn syscall5(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> isiz
         // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
         #[cfg(target_arch = "x86_64")]
         asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             inlateout("rax") nr as isize => ret,
             in("rdi") a0,
             in("rsi") a1,
@@ -1272,6 +1326,7 @@ unsafe fn syscall5(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> isiz
             in("r8") a4,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -1284,7 +1339,8 @@ unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("a7") nr,
             inlateout("a0") a0 as isize => ret,
             in("a1") a1,
@@ -1294,11 +1350,13 @@ unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64
             in("a5") a5,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         #[cfg(target_arch = "aarch64")]
         asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("x8") nr,
             inlateout("x0") a0 as isize => ret,
             in("x1") a1,
@@ -1309,6 +1367,7 @@ unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         // x86_64: `syscall`, number in rax, arguments in rdi rsi rdx r10 r8
@@ -1316,7 +1375,10 @@ unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64
         // instruction itself writes rcx (return RIP) and r11 (RFLAGS).
         #[cfg(target_arch = "x86_64")]
         asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             inlateout("rax") nr as isize => ret,
             in("rdi") a0,
             in("rsi") a1,
@@ -1326,6 +1388,7 @@ unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64
             in("r9") a5,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -1857,7 +1920,8 @@ pub fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_INVOKE),
             in("a7") SYS_INVOKE,
             inlateout("a0") handle as u64 => ret,
             inlateout("a1") opw => r1,
@@ -1868,11 +1932,13 @@ pub fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
             lateout("a6") _,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         #[cfg(target_arch = "aarch64")]
         asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_INVOKE),
             in("x8") SYS_INVOKE,
             inlateout("x0") handle as u64 => ret,
             inlateout("x1") opw => r1,
@@ -1884,13 +1950,17 @@ pub fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         // x86_64: arguments in rdi rsi rdx r10 r8 r9 (a0..a5); a1..a6 come
         // back in rdx rsi rdi r8 r9 r10 (the kernel's `SYSCALL_OUT` order).
         #[cfg(target_arch = "x86_64")]
         asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_INVOKE),
             inlateout("rax") SYS_INVOKE as isize => ret,
             inlateout("rdi") handle as u64 => r3,
             inlateout("rsi") opw => r2,
@@ -1900,6 +1970,7 @@ pub fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
             inlateout("r9") w[3] => _,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -1976,7 +2047,8 @@ pub(crate) fn fast_call_regs(endpoint: u32, words: [u64; 4]) -> (isize, [u64; 4]
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_CALL),
             in("a7") SYS_IPC_CALL,
             inlateout("a0") endpoint as u64 => ret,
             inlateout("a1") 0u64 => r1,
@@ -1989,12 +2061,14 @@ pub(crate) fn fast_call_regs(endpoint: u32, words: [u64; 4]) -> (isize, [u64; 4]
             lateout("a6") _,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         // aarch64 twin of the riscv64 block above.
         #[cfg(target_arch = "aarch64")]
         asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_CALL),
             in("x8") SYS_IPC_CALL,
             inlateout("x0") endpoint as u64 => ret,
             inlateout("x1") 0u64 => r1,
@@ -2006,11 +2080,15 @@ pub(crate) fn fast_call_regs(endpoint: u32, words: [u64; 4]) -> (isize, [u64; 4]
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         #[cfg(target_arch = "x86_64")]
         asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_CALL),
             inlateout("rax") SYS_IPC_CALL as isize => ret,
             inlateout("rdi") endpoint as u64 => r3,
             inlateout("rsi") 0u64 => r2,
@@ -2020,6 +2098,7 @@ pub(crate) fn fast_call_regs(endpoint: u32, words: [u64; 4]) -> (isize, [u64; 4]
             inlateout("r9") words[3] => _,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -2041,7 +2120,8 @@ pub(crate) fn fast_accept_regs() -> (isize, u64, [u64; 4], u64) {
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_ACCEPT),
             in("a7") SYS_IPC_ACCEPT,
             inlateout("a0") 0u64 => ret,
             inlateout("a1") FAST_ACCEPT_SENTINEL => caller,
@@ -2053,12 +2133,14 @@ pub(crate) fn fast_accept_regs() -> (isize, u64, [u64; 4], u64) {
             lateout("a6") moved,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         // aarch64: x0..=x6 mirror a0..=a6.
         #[cfg(target_arch = "aarch64")]
         asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_ACCEPT),
             in("x8") SYS_IPC_ACCEPT,
             inlateout("x0") 0u64 => ret,
             inlateout("x1") FAST_ACCEPT_SENTINEL => caller,
@@ -2070,11 +2152,15 @@ pub(crate) fn fast_accept_regs() -> (isize, u64, [u64; 4], u64) {
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         #[cfg(target_arch = "x86_64")]
         asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_ACCEPT),
             inlateout("rax") SYS_IPC_ACCEPT as isize => ret,
             inlateout("rsi") FAST_ACCEPT_SENTINEL => w0,
             lateout("rdx") caller,
@@ -2084,6 +2170,7 @@ pub(crate) fn fast_accept_regs() -> (isize, u64, [u64; 4], u64) {
             lateout("r10") moved,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -2104,7 +2191,8 @@ pub(crate) fn fast_reply_accept_regs(handle: u64, words: [u64; 4]) -> (isize, u6
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_REPLY_ACCEPT),
             in("a7") SYS_IPC_REPLY_ACCEPT,
             inlateout("a0") handle => ret,
             inlateout("a1") FAST_ACCEPT_SENTINEL => caller,
@@ -2119,12 +2207,14 @@ pub(crate) fn fast_reply_accept_regs(handle: u64, words: [u64; 4]) -> (isize, u6
             lateout("a6") moved,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         // aarch64: x0..=x6 mirror a0..=a6.
         #[cfg(target_arch = "aarch64")]
         asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_REPLY_ACCEPT),
             in("x8") SYS_IPC_REPLY_ACCEPT,
             inlateout("x0") handle => ret,
             inlateout("x1") FAST_ACCEPT_SENTINEL => caller,
@@ -2136,11 +2226,15 @@ pub(crate) fn fast_reply_accept_regs(handle: u64, words: [u64; 4]) -> (isize, u6
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         #[cfg(target_arch = "x86_64")]
         asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_IPC_REPLY_ACCEPT),
             inlateout("rax") SYS_IPC_REPLY_ACCEPT => ret,
             inlateout("rdi") handle => w1,
             inlateout("rsi") FAST_ACCEPT_SENTINEL => w0,
@@ -2150,6 +2244,7 @@ pub(crate) fn fast_reply_accept_regs(handle: u64, words: [u64; 4]) -> (isize, u6
             inlateout("r9") words[3] => w3,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -2488,7 +2583,8 @@ pub fn cap_info(handle: u32) -> Result<CapInfo, isize> {
     unsafe {
         #[cfg(target_arch = "riscv64")]
         asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_CAP_INFO),
             in("a7") SYS_CAP_INFO,
             inlateout("a0") handle as u64 => ret,
             inlateout("a1") CAP_INFO_QUERY => badge,
@@ -2497,11 +2593,13 @@ pub fn cap_info(handle: u32) -> Result<CapInfo, isize> {
             lateout("a4") _, lateout("a5") _, lateout("a6") _,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         #[cfg(target_arch = "aarch64")]
         asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_CAP_INFO),
             in("x8") SYS_CAP_INFO,
             inlateout("x0") handle as u64 => ret,
             inlateout("x1") CAP_INFO_QUERY => badge,
@@ -2511,12 +2609,16 @@ pub fn cap_info(handle: u32) -> Result<CapInfo, isize> {
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         // x86_64: a1..a6 come back in rdx rsi rdi r8 r9 r10.
         #[cfg(target_arch = "x86_64")]
         asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_CAP_INFO),
             inlateout("rax") SYS_CAP_INFO as isize => ret,
             inlateout("rdi") handle as u64 => _,
             inlateout("rsi") CAP_INFO_QUERY => expiry,
@@ -2525,6 +2627,7 @@ pub fn cap_info(handle: u32) -> Result<CapInfo, isize> {
             lateout("r8") _, lateout("r9") _,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }

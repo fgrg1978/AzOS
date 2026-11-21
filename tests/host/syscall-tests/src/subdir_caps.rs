@@ -745,3 +745,28 @@ fn lent_only_to_declaring_row() {
     assert!(spawn_with(&[lend(job, Role::Dir, 0)], dir_row()).is_ok());
     assert_eq!(trees(CHILD), 1);
 }
+
+/// **The read-only root does not reach another row's scratch.** With each
+/// row's scratch private (Kconfig `SHARED_TMP` off), a path beneath
+/// `/tmp/<IMAGE>` is opened or named through the root directory only for a
+/// task that holds a tree covering it there: the shell reaches `/tmp/SH`,
+/// never `/tmp/KIBI`; the volume and `/tmp` itself stay reachable.
+///
+/// **Canary.** `scratch-reach-canary`: the root reaches every scratch.
+#[test]
+fn root_misses_other_scratch() {
+    let _g = serial();
+    let _u = Uninstall;
+    let page = scene();
+    let root = grant(PARENT, "/", CapPerms::READ);
+    let _ = grant(PARENT, "/tmp/SH", CapPerms::RW);
+    let _ = calls();
+    let private = !azos_limits::SHARED_TMP;
+    assert_eq!(open(page, root, b"tmp/KIBI/X.TXT\0"), if private { ecapperms() } else { FS_ANSWER });
+    assert_eq!(sub(page, root, b"tmp/KIBI/D\0", CapPerms::READ) < 0, true, "no handle beneath it either");
+    assert_eq!(open(page, root, b"tmp/SH/X.TXT\0"), FS_ANSWER, "its own scratch");
+    assert_eq!(open(page, root, b"fat/X.TXT\0"), FS_ANSWER, "the volume");
+    if private {
+        assert!(!calls().iter().any(|c| c.contains("KIBI")), "the filesystem never saw the other scratch");
+    }
+}

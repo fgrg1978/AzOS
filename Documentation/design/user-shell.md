@@ -18,8 +18,8 @@ kernel, and each one's row is its whole authority.
 |---|---|---|
 | `TERMD.ELF` | The terminal server. Owns console input, runs the line discipline (editing, echo, history, type-ahead) and serves the `Terminal` object. It is the *console program*. | Serves `endpoint.term`; claims console input; maps the kernel's input event ring (`input.events`, with a keyboard or mouse driver) and console screen (`console.screen`, with `FB_CONSOLE`); with the login service, the call right on `endpoint.login`. |
 | `NAMESD.ELF` | The name server. Lends the shell an attenuated capability on `endpoint.term`. | Serves `endpoint.names`; may lend `endpoint.term`. |
-| `SH.ELF` | The shell: parses a line, starts programs, owns the job table, builtins and environment. | The right to start a fixed list of images, the `/fat` and `/tmp` trees, a read-only root directory. No hardware. |
-| `COREUTIL.ELF` | One multicall image for the basic utilities (section 8): the file and text tools. | The shell's `/fat` and `/tmp` write trees (`/tmp` alone under the lockdown; never the USB stick) and the read-only root directory they are opened beneath. No endpoint, no region, no task view. |
+| `SH.ELF` | The shell: parses a line, starts programs, owns the job table, builtins and environment. | The right to start a fixed list of images, the `/fat` tree and its scratch `/tmp/SH`, a read-only root directory. No hardware. |
+| `COREUTIL.ELF` | One multicall image for the basic utilities (section 8): the file and text tools. | `/fat` and its own scratch `/tmp/COREUTIL` read-write (the scratch alone under the lockdown; never the USB stick) and the read-only root directory they are opened beneath. No endpoint, no region, no task view. |
 | `TOOLBOX.ELF` | One multicall image for the system and device tools. | Read-only root directory (no write tree), the task view, the introspection regions (Kconfig `INSPECT`), `READ` on `net` and `clock`, the audio server's endpoint or `sound.0`, the call rights on the input server and the compositor where their rows exist, and `imports = ["vmctl"]` where the monitor's row exists. |
 | `POWER.ELF`, `FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF`, `OTA.ELF` | One image per privileged family. | Their own family endpoint with read and write rights (`POWER.ELF` also reads one sensor endpoint and calls the `DevicePower` endpoints of the devices it manages). |
 | `LOGIND.ELF` (Kconfig `CONSOLE_LOGIN`) | The login service (section 13). | Serves `endpoint.login`; the `login` op of `keys`; the right to start `SH.ELF`; the `inspect.logins` view. |
@@ -510,7 +510,7 @@ has instead and the status 126, not a pretence:
 | `mkfifo` | Pipes are made by `\|` in the shell; a device or service is an endpoint of the signed topology. |
 
 A tool changes the tree only where `COREUTIL.ELF`'s row holds a write tree covering the path
-(the shell's `/fat` and `/tmp`; `/tmp` alone under `CONSOLE_LOCKDOWN`), and answers
+(`/fat` and its scratch `/tmp/COREUTIL`; the scratch alone under `CONSOLE_LOCKDOWN`), and answers
 `denied` otherwise. Status: 0 done, 1 failed, 2 wrong command line, 126 refused,
 130 stopped. Source: `userspace/lib/coreutils`, `userspace/services/coreutil/src/native.rs`,
 host tests in `tests/host/coreutils-tests`.
@@ -543,7 +543,7 @@ Source: `userspace/services/sh/src/parse.rs`, `userspace/services/sh/src/path.rs
 
 **The shell's row.** Class `session` (the interactive class: fair-share at the latency QoS tier, reported as `interactive`), priority 26, a 64-page frame budget
 and no heap. It imports `term`. Outside lockdown it holds a launch grant for
-each tool image, read and write on `/fat` and `/tmp`, the read-only root
+each tool image, read and write on `/fat` and its scratch `/tmp/SH`, the read-only root
 directory the redirections open beneath, and the full task view (`"tasks"`).
 It holds no `Power`, motor, GPIO, PWM, I2C, socket or disk authority. Tools run
 at priority 27, so a CPU-bound tool does not out-rank the shell on its hart.
@@ -575,7 +575,7 @@ shell's priority, so the interrupt key is read as promptly as the shell can act
 on it.
 
 **Lockdown.** With `CONSOLE_LOCKDOWN` the built-in rows shrink. The shell may
-start only `TOOLBOX.ELF`, may write `/tmp` and holds the read-only root
+start only `TOOLBOX.ELF`, may write its scratch and holds the read-only root
 directory (and so does `TOOLBOX.ELF`); the shell and the utilities cannot change `/fat`, has no task view, and holds no launch grant
 on the privileged tools, so they are refused at `SYS_SPAWN_EX` and recorded.
 The kernel console task is not created at all (section 10). A privileged

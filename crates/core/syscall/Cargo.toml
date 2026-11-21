@@ -67,6 +67,8 @@ azos_crypto = { workspace = true }
 azos_azmod = { workspace = true, optional = true }
 
 [features]
+# SYSCALL_VDSO_ONLY: the call-site check accepts a trap from anywhere (its gate rows must fail).
+vdso-entry-check-canary = []
 # A descriptor that carries capability entries is served by an op, which takes words only
 # (host row: syscall-tests fuzz_invoke replay).
 invoke-desc-caps-canary = []

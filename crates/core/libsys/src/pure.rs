@@ -97,6 +97,21 @@ pub fn below_root(path: &[u8]) -> &[u8] {
     &path[i..]
 }
 
+/// The name, beneath the directory whose absolute path is `at`, of the
+/// absolute path `path`: `/fat/VM/DISK.IMG` beneath `/fat/VM` is `DISK.IMG`,
+/// and `at` itself is `.`. `None` when `path` is not beneath `at`. It
+/// resolves nothing: a `..` stays for the kernel to refuse.
+#[inline]
+pub fn name_beneath<'p>(at: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
+    let at = &at[..at.len() - at.iter().rev().take_while(|&&b| b == b'/').count()];
+    let rest = path.strip_prefix(at)?;
+    let name = below_root(rest);
+    if name.len() == rest.len() && !rest.is_empty() && rest[0] != 0 {
+        return None;
+    }
+    Some(if name.is_empty() || name[0] == 0 { b".\0" } else { name })
+}
+
 // The ring over shared memory is `azos_rings::region` (the kernel produces
 // into it too, so its layout is shared by both sides). `lib.rs` re-exports it,
 // so every `azos_libsys::SpscRing` path resolves.

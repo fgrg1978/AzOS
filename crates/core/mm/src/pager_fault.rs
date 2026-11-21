@@ -2,21 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::*;
 
-/// Resolve a fault in a file mapping (`r`, copied out of the set, of the
-/// object `obj`; `page` the faulting page). The same two phases as
-/// [`resolve_fault`]: the page is supplied with no lock held, then the mapping
-/// is found again and the entry installed under the lock.
+/// Resolve a fault in a file mapping. Same two phases as [`resolve_fault`].
 ///
-/// * **Shared**: the cache's frame ([`memobj::memobj_paged_frame_pinned_ref`]) is installed with the
-///   mapping's permissions. The mapper's record in the object (made by the
-///   syscall layer when it mapped) is what lets the cache drop the page from
-///   this space, so after the install the cache is asked again: the same frame
-///   means the install is covered, anything else means the page was dropped
-///   between the lookup and the install, and the install is undone (the retry
-///   faults again).
-/// * **Private**: a frame of the task's own, the page's bytes copied in from the
-///   cache and zeros after them. It is owned (munmap and the space's end free
-///   it) and was charged when the mapping was reserved.
+/// Shared: the cache's frame is installed, then checked again. A different
+/// frame means the page was dropped between lookup and install, and the
+/// install is undone. Private: the task's own frame, bytes copied from the
+/// cache, charged when the mapping was reserved.
 fn resolve_file_fault(space: SpaceRef, page: usize, r: &Mapping, obj: u32, shared: bool) -> KResult<()> {
     let idx = r.page_index(page);
     let mut _pin = InstallHold(None);
@@ -202,10 +193,8 @@ fn restore_claimed(obj: u32, idx: usize) -> KResult<()> {
     Ok(())
 }
 
-/// Bring back every page of the object `obj` that is out, for a process that
-/// is admitted to pinning its memory (a real-time class, a locked Domain): it
-/// has none out from then on. A page a store is moving is waited for. `Err` when a page cannot be brought back; nothing is half done
-/// that matters, the pages restored stay in memory.
+/// Bring back every page of `obj` that is out (a pinned process). A page a
+/// store is moving is waited for. `Err` leaves the pages already restored.
 pub fn restore_object(obj: u32, pages: usize) -> KResult<()> {
     for idx in 0..pages {
         let mut tries = 0;
@@ -248,12 +237,9 @@ pub fn restore_domain_objects(key: u32) -> KResult<()> {
     restore_each(|from| memobj::memobj_out_object_in_domain(key, from))
 }
 
-/// The admission of a Domain lock with live processes (an exec into a `mem =
-/// "locked"` row, `azos_sched::process`): `lock(true)` puts the lock in force
-/// first, so a storm takes no more of their objects' pages, then every page they
-/// have out comes back ([`restore_domain_objects`]). When one cannot,
-/// `lock(false)` takes the lock back and the refusal is a `pin-restore` record
-/// of site 4 with `tid`, the task that asked, its subject.
+/// Admit a Domain lock with live processes. `lock(true)` first, so a storm
+/// takes no more pages, then [`restore_domain_objects`]. On failure `lock(false)`
+/// and a `pin-restore` record of site 4 for `tid`.
 ///
 /// Canaries: `domain-restore-before-lock-canary` (the pages come back before the
 /// lock lands, so a storm in between takes one again), `domain-lock-kept-canary`
@@ -335,41 +321,22 @@ fn resolve_obj_fault(space: SpaceRef, page: usize, m: &Mapping, obj: u32, seq: u
     }
 }
 
-/// Resolve a fault at `va` of the space `r` from its mapping's pager.
+/// Resolve a fault at `va` from its mapping.
 ///
-/// `NotMapped` when no mapping holds `va` (the caller kills the task, as
-/// before demand paging). `Ok` when the access should retry: the page is now
-/// present (installed here or by another thread first), or the mapping changed
-/// under the fault (`mprotect`, `munmap`) and the retry decides afresh.
+/// `NotMapped` kills the task. `Ok` means retry: the page is present, or the
+/// mapping changed and the retry looks again.
 ///
-/// Two phases, so interrupts are never off across the pager or the walk: the
-/// mapping and the page's slot word are copied out under the lock, the page
-/// supplied (4 KiB zeroed) and the tables walked without it, then the lock is
-/// retaken, the mapping and the slot found again and the entry installed. The
-/// install is the only step under the lock besides the lookups, which is what
-/// keeps `release_range`'s promise: no commit lands after a removal, because
-/// every install re-finds its mapping. The same shape is what an IPC pager
-/// needs: its `Pending` answer is a supply that finishes later.
+/// The slot word is copied out under the lock, the page is supplied and the
+/// tables walked without it, then the lock is retaken and the install
+/// re-finds the mapping. That is what keeps a commit from landing after
+/// `release_range`. The install replaces that exact slot word and the leaf
+/// read with it; a change in between (reclaim, fork, another fault) fails
+/// the install and the fault starts again, bounded by [`FAULT_TRIES`]. A
+/// wait for a fork is not a try: a kernel copy does not fault again.
 ///
-/// **The slot decides.** What an anonymous page is, a zero page, a resident
-/// page whose leaf is missing, a page in transit, a page in the pool, is read
-/// from its object's slot ([`slot::resolve`]), never from its leaf, before
-/// anything is supplied, and the install replaces exactly that slot word and
-/// the leaf word read with it: whatever changed either in between (the
-/// reclaimer, a fork, another fault) makes the install fail and the fault
-/// start again, bounded by [`FAULT_TRIES`]. A page in transit is waited for.
-/// The same two steps are why the kernel's own access to a user page
-/// ([`vmm::translate_user`]) can rely on this: it does not return before the
-/// page is resident or the access is hopeless.
-///
-/// A wait for a fork's hold on the space is no try: the fault waits as long as
-/// the fork runs, so a kernel copy (which does not fault again) does not give
-/// up on a page a long fork keeps out.
-///
-/// `AlreadyMapped` when a leaf maps the page at the first look: the fault was
-/// not the pager's (a store to a read-only page, or a sibling's install the
-/// caller tells apart, `vmm::handle_user_fault`). A page found mapped after an
-/// attempt of this call raced is resolved.
+/// `AlreadyMapped` on the first look is not the pager's fault (a store to a
+/// read-only page, or a sibling's install). A page mapped after a raced
+/// attempt of this call is resolved.
 pub fn resolve_fault(r: SpaceRef, va: usize) -> KResult<()> {
     let page = va & !(PAGE_SIZE - 1);
     let mut tries = 0;

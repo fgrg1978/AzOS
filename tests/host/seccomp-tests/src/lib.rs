@@ -1363,6 +1363,7 @@ mod image_profiles {
         // pure half, `tree.rs`) and the table of IDL failure contracts.
         ("COMPMGR.ELF", Lang::Rust, &[
             src!("userspace/services/compmgr/src/main.rs"),
+            src!("userspace/services/compmgr/src/scratch.rs"),
             src!("userspace/services/compmgr/src/tree.rs"),
             src!("userspace/services/compmgr/src/contracts.rs"),
             src!("userspace/services/compmgr/src/request.rs"),
@@ -2543,7 +2544,7 @@ mod image_profiles {
             let a7 = "in(\"a7\")";
             let sites: Vec<usize> = with_strings.match_indices(a7).map(|(i, _)| i).collect();
             assert_eq!(
-                with_strings.matches("\"ecall\"").count(),
+                trap_sites(&with_strings, RV_TRAPS),
                 sites.len(),
                 "{path}: an `ecall` whose a7 is not set by `in(\"a7\")`; the scanner cannot see \
                  what it issues",
@@ -2567,6 +2568,16 @@ mod image_profiles {
             }
         }
         (out, ops_out)
+    }
+
+    /// A native call site: the raw trap, or the branch to the number's vDSO
+    /// entry that replaced it (`azos_abi::vdso::syscall_entry`; the sysabi
+    /// probes carry the entry in a fixed register).
+    const RV_TRAPS: &[&str] = &["\"ecall\"", "\"jalr {entry}\"", "\"jalr a5\""];
+    const ARM_TRAPS: &[&str] = &["\"svc #0\"", "\"blr {entry}\"", "\"blr x5\""];
+
+    fn trap_sites(src: &str, traps: &[&str]) -> usize {
+        traps.iter().map(|t| src.matches(t).count()).sum()
     }
 
     fn named(table: &[(&str, &str, &str)], image: &str) -> BTreeSet<u16> {
@@ -4178,7 +4189,7 @@ mod image_profiles {
     fn every_aarch64_svc_in_the_userspace_sources_has_a_declared_x8() {
         fn assert_paired(where_: &str, src: &str) {
             let with_strings = lex(src, true);
-            let svc = with_strings.matches("\"svc #0\"").count();
+            let svc = trap_sites(&with_strings, ARM_TRAPS);
             let x8 = with_strings.matches("in(\"x8\")").count();
             assert_eq!(
                 svc, x8,
@@ -4203,7 +4214,7 @@ mod image_profiles {
             assert_paired(&format!("stdrt[{i}]"), src);
             let with_strings = lex(src, true);
             assert_eq!(
-                with_strings.matches("\"ecall\"").count(),
+                trap_sites(&with_strings, RV_TRAPS),
                 with_strings.matches("in(\"a7\")").count(),
                 "stdrt[{i}]: an `ecall` whose number the scanner cannot see",
             );
