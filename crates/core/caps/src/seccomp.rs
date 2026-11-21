@@ -1756,6 +1756,8 @@ mod riscv64_image_table {
 }
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 use riscv64_image_table::IMAGE_SHA256;
+#[cfg(all(target_arch = "riscv64", target_os = "none", feature = "sysimage"))]
+use riscv64_image_table::SYSIMAGE_SHA256;
 #[cfg(not(all(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"), target_os = "none")))]
 include!(concat!(env!("AZOS_OUT"), "/build/image_hashes.rs")); // host builds: the riscv64 (QEMU) table
 // Host builds (`cargo test` on aarch64-apple-darwin, `target_arch =
@@ -1792,6 +1794,8 @@ mod aarch64_image_table {
 }
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 use aarch64_image_table::IMAGE_SHA256;
+#[cfg(all(target_arch = "aarch64", target_os = "none", feature = "sysimage"))]
+use aarch64_image_table::SYSIMAGE_SHA256;
 
 // **x86_64: its own table** (`make $AZOS_OUT/build/image_hashes_x86_64.rs`, from the
 // `$AZOS_OUT/build/x86_64/*.elf` the x86_64 disk images carry), for the same reason the
@@ -1804,6 +1808,8 @@ mod x86_64_image_table {
 }
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 use x86_64_image_table::IMAGE_SHA256;
+#[cfg(all(target_arch = "x86_64", target_os = "none", feature = "sysimage"))]
+use x86_64_image_table::SYSIMAGE_SHA256;
 
 // ── Third-party images (Kconfig USERSPACE_GPL + BUSYBOX) ────────────────────
 //
@@ -1972,6 +1978,18 @@ pub use azos_crypto::sha256::Sha256 as ImageHasher;
 /// syscall path.
 pub fn image_digest(elf: &[u8]) -> [u8; 32] {
     sha256::sha256(elf)
+}
+
+/// The SHA-256 the build compiled in for SYSIMG.ELF, the sealed system image
+/// (Kconfig SHARED_SYSIMAGE); `None` when the build has none. Never a
+/// program's digest: no exec site finds a profile for it.
+/// Only a `sysimage` build reads the table's constant: a table made before it
+/// existed still builds every other kernel.
+pub fn sysimage_digest() -> Option<[u8; 32]> {
+    #[cfg(all(feature = "sysimage", any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"), target_os = "none"))]
+    return SYSIMAGE_SHA256;
+    #[allow(unreachable_code)]
+    None
 }
 
 /// The profile of the image whose bytes have SHA-256 `digest`, or `None` when

@@ -13,13 +13,37 @@ $(IMAGE_HASHES_BOARD): userspace/image_hashes.py \
 	@mkdir -p $(BOARD_DIR)
 	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_BOARD)
 
+# Kconfig SHARED_SYSIMAGE: the sealed system image of each ISA, linked from
+# the recorded links of the selected images, which it packs in place as its
+# clients (tools/build/sysimage_link.py). Made after every image and before the
+# table that binds their digests, which then also names SYSIMG.ELF's.
+SYSIMG_ELF         := $(OUT_BUILD)/SYSIMG.ELF
+SYSIMG_ELF_AARCH64 := $(AARCH64_DIR)/SYSIMG.ELF
+SYSIMG_ELF_X86_64  := $(X86_64_DIR)/SYSIMG.ELF
+sysimg_conf = $(shell sed -n 's/^CONFIG_$(1)=//p' '$(KCONFIG_CONFIG)' 2>/dev/null)
+SYSIMG_TOOLS := tools/build/sysimage_link.py tools/image/sysimage_pack.py tools/build/sysimage_ld.py
+# $(call sysimage_link,<isa>,<NAME=path ...>,<page size>,<work dir>)
+define sysimage_link
+	python3 tools/build/sysimage_link.py --isa $(1) --records $(SYSIMG_RECORDS) --work $(4) --out $@ \
+	    --window-kib $(call sysimg_conf,SYSIMAGE_WINDOW_KIB) --page $(3) \
+	    $(if $(filter y,$(call sysimg_conf,SYSIMAGE_CRYPTO)),,--no-crypto) \
+	    $(if $(filter y,$(call sysimg_conf,SYSIMAGE_LX_CORE)),--lx-core) \
+	    --static='$(call sysimg_conf,SYSIMAGE_STATIC)' $(2)
+endef
+$(SYSIMG_ELF): $(SYSIMG_TOOLS) $(IMAGE_ELF_PATHS_ON) $(USER_ON_STAMP) $(KCONFIG_CONFIG)
+	$(call sysimage_link,riscv64,$(IMAGE_ELFS_ON),4096,$(OUT_BUILD)/sysimg/riscv64)
+$(SYSIMG_ELF_AARCH64): $(SYSIMG_TOOLS) $(IMAGE_ELF_PATHS_AARCH64_ON) $(USER_ON_STAMP) $(KCONFIG_CONFIG)
+	$(call sysimage_link,aarch64,$(IMAGE_ELFS_AARCH64_ON),$(AARCH64_PAGE_SIZE),$(OUT_BUILD)/sysimg/aarch64$(AARCH64_PG_SUFFIX))
+$(SYSIMG_ELF_X86_64): $(SYSIMG_TOOLS) $(IMAGE_ELF_PATHS_X86_64_ON) $(USER_ON_STAMP) $(KCONFIG_CONFIG)
+	$(call sysimage_link,x86_64,$(IMAGE_ELFS_X86_64_ON),4096,$(OUT_BUILD)/sysimg/x86_64)
+
 # Every image the tables bind is relocatable: ET_DYN, relative relocations
 # only (tools/lint/elf_relocs.py --pie; the Linux image is not held to it).
 $(IMAGE_HASHES): userspace/image_hashes.py $(IMAGE_ELF_PATHS_ON) $(USER_ON_STAMP) \
-               $(if $(LXRT_NEED),$(LXRT_ELF))
+               $(if $(LXRT_NEED),$(LXRT_ELF)) $(if $(SYSIMG_ON),$(SYSIMG_ELF))
 	@mkdir -p $(OUT_BUILD)
 	$(if $(filter-out $(LXHELLO_ELF),$(IMAGE_ELF_PATHS_ON)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF),$(IMAGE_ELF_PATHS_ON)))
-	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_ON)
+	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_ON) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF))
 	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(OUT_BUILD)/thirdparty_hashes.rs \
 		BUSYBOX.ELF=$(BUSYBOX_ELF_RISCV64) LXTHR.ELF=$(LXTHR_ELF_RISCV64)
 
@@ -85,10 +109,10 @@ $(OUT_BUILD)/disk-x86_64-busybox.img: $(OUT_BUILD)/disk-x86_64.img $(wildcard $(
 	@echo "[DISK] x86_64 FAT32 image: $@ (user shell, LXHELLO.ELF, third-party BUSYBOX.ELF)"
 
 $(IMAGE_HASHES_AARCH64): userspace/image_hashes.py $(IMAGE_ELF_PATHS_AARCH64_ON) $(USER_ON_STAMP) \
-               $(if $(LXRT_NEED),$(LXRT_ELF_AARCH64))
+               $(if $(LXRT_NEED),$(LXRT_ELF_AARCH64)) $(if $(SYSIMG_ON),$(SYSIMG_ELF_AARCH64))
 	@mkdir -p $(OUT_BUILD)
 	$(if $(filter-out $(LXHELLO_ELF_AARCH64),$(IMAGE_ELF_PATHS_AARCH64_ON)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF_AARCH64),$(IMAGE_ELF_PATHS_AARCH64_ON)))
-	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_AARCH64_ON)
+	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_AARCH64_ON) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_AARCH64))
 	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(OUT_BUILD)/thirdparty_hashes_aarch64.rs \
 		BUSYBOX.ELF=$(BUSYBOX_ELF_AARCH64) LXTHR.ELF=$(LXTHR_ELF_AARCH64)
 
@@ -981,11 +1005,11 @@ $(OUT_BUILD)/disk-recovery.img: $(OUT_BUILD)/disk.img $(OUT_BUILD)/KERN_R.BIN $(
 # otherwise) is a target of its own, so an output tree whose image table is
 # already current still gets it.
 $(IMAGE_HASHES_X86_64): userspace/image_hashes.py $(IMAGE_ELF_PATHS_X86_64_ON) $(USER_ON_STAMP) \
-               $(if $(LXRT_NEED_X86_64),$(LXRT_ELF_X86_64)) $(THIRDPARTY_HASHES_X86_64)
+               $(if $(LXRT_NEED_X86_64),$(LXRT_ELF_X86_64)) $(THIRDPARTY_HASHES_X86_64) $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
 	@mkdir -p $(OUT_BUILD)
 	python3 tools/lint/user_entry_lint.py --image $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_ON))
 	$(if $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_ON)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_ON)))
-	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_X86_64_ON)
+	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_X86_64_ON) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_X86_64))
 
 $(THIRDPARTY_HASHES_X86_64): userspace/image_hashes.py $(wildcard $(BUSYBOX_ELF_X86_64))
 	@mkdir -p $(OUT_BUILD)

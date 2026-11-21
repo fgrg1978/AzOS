@@ -3385,6 +3385,8 @@ mod wake_list_tests {
 mod marker_pte;
 #[cfg(test)]
 mod elf_walk;
+#[cfg(test)]
+mod sysimage_walk;
 
 /// A TID-directed wake whose slot changed hands after it was resolved.
 #[cfg(test)]

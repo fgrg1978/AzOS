@@ -3146,6 +3146,18 @@ size_microvm_row() {
     fi
 }
 ci_row "size budget: microvm" size_microvm_row
+# The sealed system image (`make size-check-sysimage`: SYSIMG.ELF of the
+# riscv64 development system with SHARED_SYSIMAGE on, label riscv64-sysimage).
+size_sysimage_row() {
+    local out
+    printf "  %-26s" "size budget: sysimage..."
+    if out="$(make size-check-sysimage 2>&1)"; then
+        ok
+    else
+        bad; printf '%s\n' "$out" | grep -E "FAIL|stale|^error|\*\*\*|failed" | sed -n 1,10p | sed 's/^/      /'
+    fi
+}
+ci_row "size budget: sysimage" size_sysimage_row
 # The native kernels carry no personality (`make native-not-unix`: the microvm
 # cells above and riscv64's, against tools/lint/native_not_unix.tsv): no signal
 # tables, no fork copy, no foreign family, no devfs, by symbol and by data
@@ -3769,6 +3781,38 @@ for kaslr_isa in aarch64 riscv64 x86_64; do
     par "kaslr: slid ($kaslr_isa)"  kaslr_row "$kaslr_isa" slid
     par "kaslr: plain ($kaslr_isa)" kaslr_row "$kaslr_isa" plain
 done
+# ── The sealed system image (Kconfig SHARED_SYSIMAGE) ───────────────────
+#
+# tools/image/sysimage_system.sh builds the QEMU development system with the
+# option on; tools/gate/sysimage_boot_row.sh boots it: `shared` wants the image
+# sealed, two clients reading back the same frames at the window, no program
+# fault and the user shell; `tampered` flips a byte of SYSIMG.ELF on a copy of
+# the volume and wants it refused by its digest and a client refused by name.
+# The host rows (`sysimage:` canaries, sched-wake-tests) hold the checks the
+# canaries break.
+sysimage_row() { # sysimage_row <riscv64|aarch64> <shared|tampered|unrecorded>
+    local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths out append="" want=0
+    [ "$mode" = unrecorded ] && { mode=tampered; append="canary=sysimage-unrecorded"; want=1; label="sysimage: unrecorded refusal canary ($1)"; }
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    out="$CI_LOG_DIR/sysimage-$isa-$mode.out"
+    if ! paths="$("$REPO_ROOT/tools/image/sysimage_system.sh" "$isa" 2>"$out.build")"; then
+        bad; echo "      the $isa system did not build: log kept: $out.build"; return
+    fi
+    par_ready
+    SYSIMG_APPEND="$append" SYSIMG_LOG_DIR="$CI_LOG_DIR" "$REPO_ROOT/tools/gate/sysimage_boot_row.sh" "$isa" $paths "$mode" >"$out" 2>&1
+    local rc=$?
+    if [ "$want" = 0 ] && [ "$rc" != 0 ]; then bad; sed 's/^/      /' "$out"; return; fi
+    if [ "$want" = 1 ] && ! grep -q 'left no decision record' "$out"; then
+        bad; echo "      canary did not bite: a refusal with no record passed"; return
+    fi
+    ok; rm -f "$out" "$out.build"
+}
+par "sysimage: shared boot (riscv64)" sysimage_row riscv64 shared
+par "sysimage: tampered boot (riscv64)" sysimage_row riscv64 tampered
+par "sysimage: unrecorded refusal canary (riscv64)" sysimage_row riscv64 unrecorded
+par "sysimage: shared boot (aarch64)" sysimage_row aarch64 shared
+par "sysimage: tampered boot (aarch64)" sysimage_row aarch64 tampered
 # ── ramfb on a slid kernel (riscv64, DRV_DISPLAY_RAMFB) ──────────────────
 #
 # QEMU's ramfb reads guest physical memory: the framebuffer address and the
@@ -17424,6 +17468,19 @@ host_job host_canary_row "elf: relocation type canary (host)" sched-wake-tests e
 # as one of this ABI's.
 host_job host_canary_row "elf: pre-freeze image loaded canary (host)" sched-wake-tests abi-pre-v1-loaded-canary \
     pre_freeze_images_are_refused
+# The system-image note (`elf_bounds::sysimage_served`, the walk; tests in
+# sched-wake-tests `sysimage_walk`): a client runs only against the sealed
+# image its note names. Each canary turns its named test red alone.
+host_job host_canary_row "sysimage: note ignored canary (host)" sched-wake-tests sysimage-note-ignored-canary \
+    no_image_refuses_the_client
+host_job host_canary_row "sysimage: digest unchecked canary (host)" sched-wake-tests sysimage-digest-unchecked-canary \
+    another_image_is_refused
+host_job host_canary_row "sysimage: window overlap canary (host)" sched-wake-tests sysimage-overlap-canary \
+    segment_on_window_is_refused
+host_job host_canary_row "elf: unknown critical note canary (host)" sched-wake-tests note-unknown-ignored-canary \
+    unknown_critical_note_is_refused
+host_job host_canary_row "sysimage: boot unverified canary (host)" sched-wake-tests sysimage-boot-unverified-canary \
+    boot_refuses_a_tampered_image
 # QoS timer tolerance: `qos-rt-slack-canary` gives the stop, deadline and
 # real-time classes the fair class's timer slack: the policy test in
 # sched-policy-tests (`sc::timer_slack_us`) must fail. Its in-kernel twin is
@@ -18348,6 +18405,25 @@ if ci_row_begin "az: native window is its own Kconfig name"; then
 printf "  %-26s" "az: native window is its own Kconfig name..."
 if aw_out="$(python3 "${REPO_ROOT}/tools/build/test_az_module_window.py" 2>&1)"; then ok
 else bad; printf '%s\n' "$aw_out" | grep FAIL | sed -n '1,6p' | sed 's/^/      /'; fi
+fi; ci_row_end
+# The system-image packer (tools/image/sysimage_pack.py): the window compare
+# across clients, SYSIMG.ELF's segments, a packed client's note and relocations.
+# The canary skips the compare and must turn the test red.
+sysimage_pack_row() { # <label> <canary: 0|1>
+    local out
+    printf "  %-26s" "${1}..."
+    out="$(SYSIMAGE_PACK_NOCOMPARE="$2" python3 "${REPO_ROOT}/tools/image/test_sysimage_pack.py" 2>&1)"
+    if [ $? -eq 0 ] && [ "$2" = 0 ]; then ok
+    elif [ "$2" = 1 ] && printf '%s\n' "$out" | grep -q "FAIL 1:"; then ok
+    else bad; printf '%s\n' "$out" | sed -n '1,6p' | sed 's/^/      /'; fi
+}
+ci_row "sysimage: pack compare" sysimage_pack_row "sysimage: pack compare" 0
+ci_row "sysimage: pack nocompare canary" sysimage_pack_row "sysimage: pack nocompare canary" 1
+# Recovery runs without the image: COMPMGR.ELF is always on the static link.
+if ci_row_begin "sysimage: component manager static"; then
+printf "  %-26s" "sysimage: component manager static..."
+if ss_out="$(python3 "${REPO_ROOT}/tools/build/test_sysimage_static.py" 2>&1)"; then ok
+else bad; printf '%s\n' "$ss_out" | grep FAIL | sed -n '1,6p' | sed 's/^/      /'; fi
 fi; ci_row_end
 lx_lint_row() { # <label> <args>
     local label="$1" args="$2" out
