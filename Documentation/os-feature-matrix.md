@@ -619,6 +619,7 @@ Options and choices: 992. Defconfigs: 27.
 | `CHAOS` | Fault injection (chaos=&lt;point&gt;:&lt;rate&gt; on the kernel command line) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `FLIGHT_TOOL_DRIVETRAIN` | Gate kernel: the drivetrain belongs to FLIGHT.ELF | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `KTEST` | In-kernel tests (ktest): run every registered test at boot, then power off | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `KTEST_BENCH` | In-kernel microbenchmarks in ktest (spin lock, decision record, IPC across CPUs, ports, wakes) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `KTEST_SEMIHOSTING_EXIT` | ktest runner leaves QEMU through semihosting SYS_EXIT (aarch64) | n | n | y | y | y | n | n | n | n | n | n | n | y | n | n | n | n | y | y | n | n | n | n | n | n | n | n |
 | `LAT_FAT_SMOKE` | Gate kernel: the latency smoke with its disk load through FAT32 | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `PROFILER_PMU` | Profiler: sample on a PMU cycle-counter overflow | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
