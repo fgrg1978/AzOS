@@ -13770,6 +13770,7 @@ host_job host_canary_row "personality: state read by the scheduler canary" sched
     the_personality_is_the_abi_byte_whatever_the_state
 host_job host_canary_row "personality: hosted refusal in the native word canary" sched-wake-tests hosted-refusal-native-word-canary \
     a_hosted_program_is_refused_in_its_personality_words
+host_job host_canary_row "signal: sender per slot canary" sched-wake-tests signal-sender-per-slot-canary later_post_keeps_other_senders
 # The identity calls are the Linux personality's one body
 # (userspace/lib/linux_rt `Runtime::identity`), run over the program's memory
 # only, as the kernel's instance runs them. The canary keeps no mask.

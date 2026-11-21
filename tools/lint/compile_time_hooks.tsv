@@ -44,6 +44,7 @@ call-wait-always-timed-canary	host-shared	crates/core/devif/src/call_slot.rs (a 
 call-abandon-answered-canary	host-shared	crates/core/ipc/src/ep_queue.rs: ipc-fast-tests and srv-tests build the same source with this feature
 gpio-badge-canary	host-shared	crates/core/devif/src/gpio.rs (a const fn): devif-tests and syscall-tests build the same source with this feature
 personality-refusal-native-word-canary	host-shared	kernel/src/trap/syscall.rs (the syscall flow), also built by tests/host/trap-tests with this feature
+signal-sender-per-slot-canary	host-shared	crates/core/sched/src/signal_state.rs: sender_ix, also built by tests/host/sched-wake-tests with this feature
 tmpfs-bound-canary	host-shared	crates/fs/src/tmpfs.rs, also built by tests/host/fs-tests with this feature
 console-format-in-lock	pending	
 console-isig-canary	pending	

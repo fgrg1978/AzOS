@@ -49,6 +49,14 @@ azos_devif = { path = "../../../crates/core/devif" }
 [dev-dependencies]
 
 [features]
+# Gate canaries of `signal_state.rs` (pulled by path), never in a build.
+linux-sig-thread-canary = []
+# Declared for `signal_state.rs`, which names it; never on here (its SIGKILL path is the stub).
+personality-linux = []
+exec-sig-handover-canary = []
+# Gate canary (sched-wake-tests `signal_tests`): one sender cell for every signal of a slot (`later_post_keeps_other_senders` goes red).
+signal-sender-per-slot-canary = []
+ktest = []
 # `wait.rs` `client_waits_on`: a reply does not wake a caller that bounds its wait by a timer (host: sched-wake-tests `a_reply_wakes_timed_caller`).
 call-timed-wake-canary = []
 # Mirrors azos_sched's (domain.rs is pulled in): the pledge refusal bucket is the task's.
@@ -121,7 +129,6 @@ state-gen-canary = []
 tid-reuse-gen-canary = []
 # `wait.rs`'s timer-tick hook for the kernel's `preempt::ktest_probe`;
 # declared for the lint, never enabled here.
-ktest = []
 # `scheduler/wake/preempt.rs`: the canary build never asks the waking CPU to
 # reschedule, and `a_preempting_wake_on_the_same_cpu_sets_need_resched` must fail.
 wake-preempt-canary = []
