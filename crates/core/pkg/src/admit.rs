@@ -1,26 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Is this verified package acceptable HERE, and what does it add to the
-//! topology?
+//! Whether a verified package may run on this device, and the rows it adds.
 //!
-//! The device is a [`Device`]: its hardware class, its ABI version and the
-//! level of each IDL interface it serves. The package's rows are merged into
-//! the topology the device already has, and the merged topology is judged by
-//! the same `Topology::admission_check` a signed CAPS.TOM is, so the
-//! `neverallow` rules, the scheduling classes, one writer per motor and the
-//! real-time admission apply to a package row exactly as they do to a row of
-//! the device's owner. What is additional is the signer's ceiling: a package
-//! row may hold only what its signer's `warrants` cover, ask for real time (a
-//! reservation, the band, locked or huge memory, a ring poller) only if the
-//! signer may, take the auditor role only if the signer is certified for it
-//! (`auditor = true`), and no more frames, over all its instances, than the
-//! signer's maximum.
+//! [`Device`] is the hardware class, the ABI and the level of each
+//! interface. Rows are merged into the topology and judged by the same
+//! `Topology::admission_check` as a signed CAPS.TOM, so neverallow,
+//! scheduling, one writer per motor and real-time admission apply. A row may
+//! also ask only for what its signer's ceiling allows: warrants, real time
+//! (a reservation, the band, locked or huge memory, a ring poller), the
+//! auditor role (`auditor = true`), and frames across all instances.
 //!
-//! `topo` is left as it was when [`admit`] refuses (the rows it parsed in are
-//! rolled back), and holds the package's rows when it admits. The rows' text
-//! must outlive the topology (the rows borrow it), so [`admit`] takes it as an
-//! argument: the caller that merges several packages keeps each one's rows
-//! where they stay put, not in the buffer the next package is read into.
+//! A refusal rolls `topo` back. An admission leaves the new rows in place.
+//! They borrow the rows text, so [`admit`] takes that text from the caller.
+//! Someone merging several packages keeps each text where the next read will
+//! not overwrite it.
 
 use azos_topology::{parse_caps, Topology};
 
@@ -40,7 +33,7 @@ pub struct Device<'d> {
     /// The security epoch floor in force (`azos_ota`: BOOTMETA's
     /// `min_sec_epoch`, lifted by the hardware floor): a package signed
     /// against a lower epoch is refused. The ring-3 installer cannot read it
-    /// and passes 0; the boot-time apply (`kernel/src/boot/pkg_apply.rs`)
+    /// and passes 0. The boot-time apply (`kernel/src/boot/pkg_apply.rs`)
     /// passes the real one.
     pub epoch_floor: u32,
     /// The interfaces this device serves and the level of each: what a
@@ -72,9 +65,9 @@ pub struct Admitted {
     pub rows: usize,
 }
 
-/// The sections of the rows text: every one must be `[task.NAME]`. A line
-/// that begins a section is a line whose first non-blank byte is `[`; a grant
-/// list continues on lines that begin with `{` or `]`, never `[`.
+/// Every section of the rows text must be `[task.NAME]`. A section starts
+/// where the first non-blank byte is `[`. A grant list continues on lines
+/// that begin with `{` or `]`, never `[`.
 fn only_task_sections(rows: &[u8]) -> bool {
     rows.split(|&b| b == b'\n').all(|l| {
         let l = &l[l.iter().position(|&b| b != b' ' && b != b'\t').unwrap_or(l.len())..];
@@ -123,8 +116,8 @@ fn merge<'a>(v: &Verified<'_, 'a>, rows: &'a [u8], topo: &mut Topology<'a>) -> R
     parse_caps(rows, topo).map_err(Refusal::Rows)?;
     let rows = topo.tasks_len() - first_row;
 
-    // One row per image, by name; the names are unique among the rows (a
-    // repeat would leave an image without a row).
+    // One row per image, matched by name. A repeated name would leave an
+    // image without a row.
     if rows == 0
         || rows != meta.images().len()
         || !topo.tasks()[first_row..].iter().all(|t| meta.images().iter().any(|i| i.name.as_bytes() == t.name.as_bytes()))

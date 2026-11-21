@@ -921,6 +921,7 @@ mod compmgr_view {
                     needs: f[3].as_bytes(),
                     dir: f.get(4).copied().unwrap_or("").as_bytes(),
                     args: b"",
+                    lazy: false,
                 }
             })
             .collect()
@@ -2717,6 +2718,8 @@ mod pm_endpoint_tests;
 
 #[cfg(test)]
 mod boot_admission_tests;
+#[cfg(test)]
+mod lazy_rows;
 
 #[cfg(test)]
 mod input_trusted_tests;
@@ -8266,4 +8269,4 @@ const _: () = assert!(azos_drv_api::API_LEVEL == 1);
 const _: () = assert!(azos_devif::API_LEVEL == 2);
 const _: () = assert!(azos_hwbus::API_LEVEL == 1);
 const _: () = assert!(azos_idl::API_LEVEL == 1);
-const _: () = assert!(azos_topology::API_LEVEL == 2);
+const _: () = assert!(azos_topology::API_LEVEL == 3);

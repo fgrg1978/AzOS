@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The pages a driver owns and maps once at bring-up (a controller's queues
-//! and staging pages): a [`MapLog`] maps each through the device's domain and
-//! remembers the mapping, so a failed bring-up takes every one of them back
-//! before the pages go to the allocator (a translating domain would otherwise
-//! keep a translation to a page somebody else owns now), and [`confinement`]
-//! says what the domain does with the device, for the driver's log line.
+//! Pages a driver maps once at bring-up (queues, staging pages) and must take
+//! back if bring-up fails.
+//!
+//! [`MapLog`] maps each run through the device's domain and remembers it. On
+//! failure every mapping comes back before those pages return to the
+//! allocator. Left in place, a translating domain would still point at a page
+//! someone else owns. [`confinement`] is the line a driver logs about how far
+//! the domain holds the device.
 
 use crate::{Direction, DmaAddr, DmaDomain, DmaError, DomainKind};
 
-/// Up to `N` mappings, in the order made.
+/// Mappings made so far, oldest first. `N` is the most it will remember.
 pub struct MapLog<const N: usize> {
     at: [(u64, usize); N],
     n: usize,
@@ -20,8 +22,8 @@ impl<const N: usize> MapLog<N> {
         MapLog { at: [(0, 0); N], n: 0 }
     }
 
-    /// Map `[pa, pa + len)` through `domain` for `dir` and remember it. The
-    /// bus address is what the device is told.
+    /// Map `[pa, pa + len)` through `domain` for `dir` and remember it, so a
+    /// later failure can take it back. Returns the bus address to program.
     pub fn map(&mut self, domain: &dyn DmaDomain, pa: u64, len: usize, dir: Direction) -> Result<DmaAddr, DmaError> {
         if self.n == N {
             return Err(DmaError::TableFull);
@@ -32,9 +34,10 @@ impl<const N: usize> MapLog<N> {
         Ok(bus)
     }
 
-    /// Take every remembered mapping back, the last first. How many the
-    /// domain refused: those pages may still be reachable by the device and
-    /// must not be given back.
+    /// Unmap every remembered run, last one first.
+    ///
+    /// The count is how many the domain refused. Those pages may still be
+    /// reachable by the device, so the caller must not free them.
     pub fn unmap_all(&mut self, domain: &dyn DmaDomain) -> usize {
         if cfg!(feature = "owned-keep-mapped-canary") {
             self.n = 0;
@@ -51,7 +54,6 @@ impl<const N: usize> MapLog<N> {
         refused
     }
 
-    /// Mappings held.
     pub const fn len(&self) -> usize {
         self.n
     }
@@ -61,20 +63,21 @@ impl<const N: usize> MapLog<N> {
     }
 }
 
-/// What a device's DMA is held to.
+/// What limits a device's DMA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confinement {
-    /// A hardware IOMMU (named) refuses every page the driver did not map.
+    /// A hardware IOMMU, named by the string, refuses every page the driver did not map.
     Translated(&'static str),
-    /// Software checks each mapping; a device that ignores its descriptors
-    /// is not stopped.
+    /// Each mapping is checked in software. A device that ignores its
+    /// descriptors is not stopped.
     Checked,
-    /// Nothing refuses anything: the device reaches all of RAM.
+    /// Nothing checks the device. It can reach all of RAM.
     PassThrough,
 }
 
-/// The confinement a domain of `kind` gives its device. Whatever the
-/// placement asked for, only the domain the driver was handed counts.
+/// Confinement the domain of `kind` actually gives its device.
+///
+/// The placement request does not count. Only the domain the driver was handed.
 pub const fn confinement(kind: DomainKind) -> Confinement {
     if cfg!(feature = "claim-translated-canary") {
         return Confinement::Translated("claimed");

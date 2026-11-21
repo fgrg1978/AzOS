@@ -41,7 +41,7 @@ crates/core/idl	0	0	0	0	1	0
 crates/core/idl-macros	0	0	0	0	1	-
 crates/core/image	0	0	0	0	1	0
 crates/core/inspect	1	1	0	0	0	3
-crates/core/ipc	32	9	5	0	0	62
+crates/core/ipc	32	9	5	0	0	61
 crates/core/irq	0	0	0	0	1	0
 crates/core/ktest	3	0	0	0	0	66
 crates/core/libsys	124	16	2	0	0	94
@@ -57,7 +57,7 @@ crates/core/limits/robot	0	0	0	0	1	0
 crates/core/limits/storage	0	0	0	0	1	0
 crates/core/limits/sys	0	0	0	0	1	0
 crates/core/linux-abi	0	0	0	0	1	0
-crates/core/mm	327	50	13	0	0	83
+crates/core/mm	325	50	13	0	0	82
 crates/core/ota	0	0	0	0	0	0
 crates/core/percpu	2	4	1	0	0	74
 crates/core/personality	0	0	0	0	1	0
@@ -67,7 +67,7 @@ crates/core/recovery	5	0	0	0	0	55
 crates/core/relobj	0	0	0	0	1	0
 crates/core/rings	48	15	10	0	0	94
 crates/core/safety-list	0	0	0	0	1	0
-crates/core/sched	414	151	15	3	0	68
+crates/core/sched	412	151	15	3	0	68
 crates/core/sched-core	0	0	0	0	1	0
 crates/core/seclog	0	0	0	0	1	0
 crates/core/stdrt	49	1	5	0	0	-
@@ -142,7 +142,7 @@ crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
 crates/net/stack	17	0	2	0	0	50
 crates/net/tftp	0	0	0	0	1	-
-kernel	423	15	10	52	0	56
+kernel	422	15	10	52	0	55
 micro	20	4	0	0	0	67
 tools/bench/linux_seccomp_launch	11	2	0	2	0	-
 tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-
@@ -206,4 +206,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	478
+@unsafe-share	477

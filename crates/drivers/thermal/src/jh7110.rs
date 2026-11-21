@@ -1,27 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! StarFive JH7110: the `sfctemp` temperature sensor and the board object.
+//! StarFive JH7110 `sfctemp` (`starfive,jh7110-temp`, `sfctemp@120e0000` on
+//! the VisionFive 2) and the CPU-clock seam the clock framework implements.
 //!
-//! The sensor (`starfive,jh7110-temp`, `sfctemp@120e0000` in the VisionFive 2
-//! tree) is one 32-bit control/data register:
+//! One 32-bit control/data register. Bit 0 `RSTN` holds the block in reset
+//! until the analog core is up. Bit 1 `PD` powers that core down when set.
+//! Bit 2 `RUN` enables conversions. Bits 27:16 `DOUT` are the last sample.
+//! `temperature = DOUT * 237.5 / 4094 - 81.1` degrees Celsius. A `DOUT` of 0
+//! is [`SensorError::Invalid`], not a temperature. The layout is the public
+//! binding's, and it has not been checked on a VisionFive 2.
 //!
-//! | Bits | Name | Meaning |
-//! |---|---|---|
-//! | 0 | `RSTN` | 0 = reset, 1 = released (release only once the analog core is up) |
-//! | 1 | `PD` | 0 = analog core powered, 1 = powered down |
-//! | 2 | `RUN` | 1 = conversions enabled |
-//! | 27:16 | `DOUT` | the last conversion, 12 bits |
-//!
-//! `temperature = DOUT * 237.5 / 4094 - 81.1` degrees Celsius.
-//!
-//! Register layout and constants are the ones the mainline sensor's public
-//! binding documents; they were not checked against the board in this
-//! change, so the host suite pins the arithmetic and the power-up order and
-//! the testing week confirms them on a VisionFive 2 (a conversion that reads
-//! 0 is reported as [`SensorError::Invalid`], never as a temperature).
-//!
-//! The CPU clock is not this crate's to drive: it is the clock framework's
-//! (`crate::soc`). [`CpuClock`] is the seam it implements.
+//! The cluster clock itself is [`crate::soc`]. [`CpuClock`] is what that
+//! framework implements.
 
 use azos_energy::model::Opp;
 use azos_energy::opp::{ActuateError, OppActuator};
@@ -29,23 +19,23 @@ use azos_energy::opp::{ActuateError, OppActuator};
 use crate::sensor::SensorError;
 use azos_drvkit::{Mmio, Ticks};
 
-/// Register offset of the control/data word.
+/// The block's only register: control and the last sample share it.
 pub const REG_CTRL: usize = 0x00;
-/// `RSTN`.
+/// `RSTN`. Leave it clear until the analog core has been powered and waited out.
 pub const CTRL_RSTN: u32 = 1 << 0;
-/// `PD`.
+/// `PD`. Set while the analog core should be off.
 pub const CTRL_PD: u32 = 1 << 1;
-/// `RUN`.
+/// `RUN`. Conversions run while this is set.
 pub const CTRL_RUN: u32 = 1 << 2;
-/// Shift of `DOUT`.
+/// `DOUT` starts at bit 16 (bits 27:16).
 pub const DOUT_SHIFT: u32 = 16;
-/// Mask of `DOUT`, after the shift.
+/// Twelve bits of `DOUT`, applied after the shift.
 pub const DOUT_MASK: u32 = 0xFFF;
-/// Numerator of the conversion, milli-degrees at full scale.
+/// Scale numerator, milli-degrees at full scale.
 pub const Y_MDEG: i64 = 237_500;
-/// Full scale of the conversion.
+/// Full-scale divisor. The published formula divides by 4094, not 4095 or 4096.
 pub const Z: i64 = 4094;
-/// Offset of the conversion, milli-degrees.
+/// Subtracted after the scale, milli-degrees.
 pub const K_MDEG: i64 = 81_100;
 /// The analog core needs this long after `PD` falls before `RSTN` may rise.
 pub const POWER_UP_US: u32 = 50;
@@ -57,25 +47,25 @@ pub const fn dout_to_mdeg(dout: u32) -> i32 {
     ((dout as i64 & DOUT_MASK as i64) * Y_MDEG / Z - K_MDEG) as i32
 }
 
-/// The sensor: its register window and the clock its power-up waits by.
+/// `sfctemp` window, and the clock [`SfcTemp::start`] waits on.
 pub struct SfcTemp<B, T> {
     bus: B,
     clock: T,
 }
 
 impl<B: Mmio, T: Ticks> SfcTemp<B, T> {
-    /// The sensor behind `bus`. It is not running yet: call [`SfcTemp::start`].
+    /// Sensor behind `bus`. Conversions stay off until [`SfcTemp::start`].
     pub const fn new(bus: B, clock: T) -> Self {
         Self { bus, clock }
     }
 
-    /// Busy-wait at least `us` microseconds.
     fn delay_us(&self, us: u32) {
         self.clock.wait_us(us as u64, || false);
     }
 
-    /// Power up and start conversions: hold reset, power the core, wait,
-    /// release reset, enable `RUN`.
+    /// Power the analog core while reset stays asserted, then release reset and start conversions.
+    ///
+    /// `RSTN` rises only after [`POWER_UP_US`] with `PD` already clear.
     pub fn start(&mut self) {
         self.bus.write32(REG_CTRL, CTRL_PD);
         self.delay_us(RESET_US);
@@ -86,7 +76,10 @@ impl<B: Mmio, T: Ticks> SfcTemp<B, T> {
         self.bus.write32(REG_CTRL, CTRL_RSTN | CTRL_RUN);
     }
 
-    /// The last conversion, milli-degrees Celsius.
+    /// Last conversion, milli-degrees Celsius.
+    ///
+    /// [`SensorError::Invalid`] when the core is down, conversions are off,
+    /// reset is still held, or `DOUT` is 0.
     pub fn read_mdeg(&mut self) -> Result<i32, SensorError> {
         let v = self.bus.read32(REG_CTRL);
         let dout = (v >> DOUT_SHIFT) & DOUT_MASK;
@@ -97,14 +90,13 @@ impl<B: Mmio, T: Ticks> SfcTemp<B, T> {
     }
 }
 
-/// What the clock framework provides: run the CPU cluster at `khz` and say
-/// whether it could.
+/// The clock framework's side of a cluster frequency change.
 pub trait CpuClock {
-    /// Run the cluster at `khz`.
+    /// Run the cluster at `khz`. `Err` when the framework will not.
     fn set_cpu_khz(&mut self, khz: u32) -> Result<(), ActuateError>;
 }
 
-/// The JH7110's CPU clock as an actuator: domain 0 is the cluster.
+/// JH7110 cluster clock as an actuator. Domain 0 is the cluster. Anything else is `Unsupported`.
 pub struct Cluster<C>(pub C);
 
 impl<C: CpuClock> CpuClock for &mut C {

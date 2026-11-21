@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The container: the bytes of a `.azpkg` file and the message its author
-//! signs.
+//! Bytes of a `.azpkg` file, and the message the author signs.
 //!
 //! ```text
 //! offset size
@@ -16,37 +15,33 @@
 //!     24  key_len | sig_len | meta_len | rows_len | images_len
 //! ```
 //!
-//! Every length is checked against the bytes there are, and nothing may follow
-//! the last image. The key and the signature are variable-length so that a
-//! post-quantum algorithm needs a new [`SigAlg`] (`azos_crypto::sig`, the
-//! one registry every signed format shares) and no new container: the device
-//! names a key by its id ([`key_id`]), which is 32 bytes whatever the
-//! algorithm. The device accepts only the algorithm of its trust anchors
-//! ([`SigAlg::CONFIGURED`]).
+//! Every length is checked against the bytes present, and nothing may follow
+//! the last image. Key and signature lengths are fields, so a new [`SigAlg`]
+//! (`azos_crypto::sig`, the registry every signed format shares) needs no new
+//! container. A key is named by [`key_id`], 32 bytes for every algorithm. The
+//! device accepts only [`SigAlg::CONFIGURED`].
 //!
-//! # What is signed
-//!
-//! Not the file but a 78-byte message ([`message`]): a domain tag, the
-//! algorithm, and the SHA-256 of the metadata and of the rows. The images are
-//! bound through the metadata, which carries one SHA-256 and one size per
-//! image, so the verifier checks the signature before it hashes a megabyte.
-//! The algorithm is inside the message so a signature cannot be replayed
-//! under another algorithm id, and the domain tag keeps it from being valid
-//! as anything else the same key signs (firmware manifests, topologies).
+//! The signature covers a 78-byte message ([`message`]), not the file: domain
+//! tag, algorithm, SHA-256 of the metadata, SHA-256 of the rows. Each image
+//! is bound by the hash and size in the metadata, so the signature is checked
+//! before a megabyte is hashed. The algorithm is inside the message, which
+//! stops a signature being replayed under another id. The domain tag keeps
+//! the same key's firmware manifests and topologies from verifying as a
+//! package.
 
 use azos_crypto::sha256::{sha256, Sha256};
 
 /// `AZPK`.
 pub const MAGIC: [u8; 4] = *b"AZPK";
-/// The only container format: its major.
+/// Format major. Readers here know 1.
 pub const FORMAT: u16 = 1;
-/// The container format's minor: the additions since its major.
+/// Format minor. Nothing has been added on top of major 1.
 pub const FORMAT_MINOR: u16 = 0;
-/// Bytes before the key.
+/// Fixed header, through the byte before the key.
 pub const HEADER_LEN: usize = 24;
-/// The domain tag of the signed message.
+/// Domain-separation tag inside the signed message.
 pub const DOMAIN: [u8; 12] = *b"azos-pkg-v1\0";
-/// Bytes of the signed message: tag, algorithm, two SHA-256 digests.
+/// Signed-message length: tag, algorithm, two SHA-256 digests.
 pub const MESSAGE_LEN: usize = DOMAIN.len() + 2 + 32 + 32;
 
 /// Longest public key a header may declare.
@@ -73,7 +68,7 @@ pub enum ParseError {
 /// A package, borrowed from the bytes it was read from.
 #[derive(Clone, Copy, Debug)]
 pub struct Package<'a> {
-    /// The signature algorithm id, as written (not yet known to be supported).
+    /// Algorithm id as written. Parse does not check that the device accepts it.
     pub alg_id: u16,
     /// The author's public key.
     pub key: &'a [u8],
@@ -91,10 +86,9 @@ pub struct Package<'a> {
     pub images_len: usize,
 }
 
-/// The algorithm `alg_id` names, if it is the one this device trusts
-/// ([`SigAlg::CONFIGURED`]) and `key` and `sig` have the lengths its keys and
-/// signatures have. Every signed file of this crate (packages, indexes) is
-/// held to it.
+/// The [`SigAlg`] `alg_id` names, when it is [`SigAlg::CONFIGURED`] and `key`
+/// and `sig` have that algorithm's lengths. Packages and indexes both go
+/// through here.
 pub fn accepted_alg(alg_id: u16, key: &[u8], sig: &[u8]) -> Option<SigAlg> {
     let a = SigAlg::accepted(alg_id)?;
     (key.len() == a.key_len() && sig.len() == a.sig_len()).then_some(a)
@@ -109,9 +103,8 @@ pub(crate) fn le32(b: &[u8], at: usize) -> usize {
 }
 
 impl<'a> Package<'a> {
-    /// Split `bytes` into the parts its header declares. Nothing is verified:
-    /// the parts are still the author's claims. The whole file must be there,
-    /// and nothing may follow it.
+    /// Split `bytes` on the lengths the header declares. The parts are still
+    /// the author's claims. The file must be complete, with nothing after it.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, ParseError> {
         let p = Self::parse_head(bytes)?;
         if (p.images.len()) != p.images_len {
@@ -120,11 +113,10 @@ impl<'a> Package<'a> {
         Ok(p)
     }
 
-    /// [`parse`](Self::parse) of a file read only as far as its rows: the
-    /// header, key, signature, metadata and rows are there, the images may be
-    /// missing or partial. What the signature covers is all in the head, so a
-    /// reader that wants the admission of a package and not its programs (the
-    /// installer, listing what is staged) reads a few kilobytes of it.
+    /// [`parse`](Self::parse) of a file read only through the rows. Images may
+    /// be missing or partial. The signature covers only the head, so the
+    /// installer can admit a package, or list what is staged, from a few
+    /// kilobytes.
     pub fn parse_head(bytes: &'a [u8]) -> Result<Self, ParseError> {
         if bytes.len() < HEADER_LEN {
             return Err(ParseError::Short);
@@ -165,9 +157,7 @@ impl<'a> Package<'a> {
         Ok(Self { alg_id, key, sig, meta, rows, images: &bytes[head..], images_len })
     }
 
-    /// The algorithm, if it is the one this device trusts
-    /// ([`SigAlg::CONFIGURED`]) and the key and signature have the lengths its
-    /// keys and signatures have.
+    /// [`accepted_alg`] for this package.
     pub fn alg(&self) -> Option<SigAlg> {
         accepted_alg(self.alg_id, self.key, self.sig)
     }
@@ -182,10 +172,8 @@ impl<'a> Package<'a> {
         message(self.alg_id, self.meta, self.rows)
     }
 
-    /// The package's id: the SHA-256 of the signed message and the id of the
-    /// author's key, so it names this metadata, these rows (and through them
-    /// these images) under this algorithm AND this author, and no other
-    /// package: the same bytes signed by another key are another package.
+    /// SHA-256 of the signed message followed by the author's key id. The same
+    /// bytes under another key are a different package.
     pub fn id(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(&self.message());
