@@ -116,7 +116,7 @@ SUBSYS = [
      "crates/core/syscall/src/linux.rs crates/core/syscall/src/linux_native.rs crates/core/syscall/src/foreign.rs "
      "crates/core/syscall/src/foreign_fork.rs crates/core/sched/src/foreign.rs crates/core/sched/src/signal_state.rs "
      "kernel/src/trap/foreign.rs userspace/tests/lxhello/** userspace/tests/lxthreads/**"),
-    ("lx", r"\blx\b|lx:|lx_|lxsrv|linux.?driver",
+    ("lx", r"\blx\b|lx:|lx_|lxsrv|linux.?driver|linux module",
      "crates/drivers/lx/** crates/core/lx-loader/** userspace/services/lxsrv/** userspace/tests/lxbench/** "
      "userspace/tests/lxmod/**"),
     ("trace", r"trace|flight recorder", "crates/core/trace/** crates/core/rings/** kernel/src/lat_trace.rs"),
