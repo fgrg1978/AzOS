@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# relobj: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
+# api_level 1
+crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::const EM_AARCH64	const EM_AARCH64: u16 = 183
+crate::const EM_RISCV	const EM_RISCV: u16 = 243
+crate::const EM_X86_64	const EM_X86_64: u16 = 62
+crate::const MAX_SECTION_ALIGN	const MAX_SECTION_ALIGN: u64 = 4096
+crate::const Policy::ELF	const ELF: Policy = Policy { unplaced: &[], refused_prefixes: &[], placed_despite_prefix: &[] }
+crate::const SHN_LORESERVE	const SHN_LORESERVE: u16 = 0xff00
+crate::const SHN_UNDEF	const SHN_UNDEF: u16 = 0
+crate::const SHT_NOBITS	const SHT_NOBITS: u32 = 8
+crate::enum Error	enum Error<'a>
+crate::enum Error/BadSection(usize)	
+crate::enum Error/MissingHi20(u64)	
+crate::enum Error/NoSymtab	
+crate::enum Error/NotElf64Le	
+crate::enum Error/NotRelocatable	
+crate::enum Error/Overflow(u32, u64)	
+crate::enum Error/Privileged(&'a [u8], u64, u32)	
+crate::enum Error/RefusedSection(&'a [u8])	
+crate::enum Error/RefusedSymbol(&'a [u8])	
+crate::enum Error/RegionTooSmall	
+crate::enum Error/RelocOutOfBounds(u32, u64)	
+crate::enum Error/Truncated	
+crate::enum Error/Unresolved(&'a [u8])	
+crate::enum Error/UnsupportedReloc(u32, usize)	
+crate::enum Error/WrongMachine(u16)	
+crate::enum Isa	enum Isa
+crate::enum Isa/Aarch64	
+crate::enum Isa/Riscv64	
+crate::enum Isa/X86_64	
+crate::enum Region	enum Region
+crate::enum Region/Data	
+crate::enum Region/Text	
+crate::field Layout.data_align	u64
+crate::field Layout.data_size	u64
+crate::field Layout.text_align	u64
+crate::field Layout.text_size	u64
+crate::field Policy.placed_despite_prefix	&'static [&'static [u8]]
+crate::field Policy.refused_prefixes	&'static [&'static [u8]]
+crate::field Policy.unplaced	&'static [&'static [u8]]
+crate::field Section.align	u64
+crate::field Section.entsize	u64
+crate::field Section.flags	u64
+crate::field Section.info	u32
+crate::field Section.kind	u32
+crate::field Section.link	u32
+crate::field Section.name_off	u32
+crate::field Section.offset	u64
+crate::field Section.size	u64
+crate::field Symbol.info	u8
+crate::field Symbol.name	&'a [u8]
+crate::field Symbol.shndx	u16
+crate::field Symbol.value	u64
+crate::fn Isa::native	const fn native() -> Option<Isa>
+crate::fn Isa::of_machine	const fn of_machine(m: u16) -> Option<Isa>
+crate::fn Loaded::base	fn base(&self, r: Region) -> u64
+crate::fn Loaded::module	fn module(&self) -> &Module<'a>
+crate::fn Loaded::symbol	fn symbol(&self, name: &[u8]) -> Option<u64>
+crate::fn Module::for_each_import	fn for_each_import(&self, mut f: impl FnMut(&'a [u8])) -> Result<usize, Error<'a>>
+crate::fn Module::isa	fn isa(&self) -> Isa
+crate::fn Module::layout	fn layout(&self) -> Result<Layout, Error<'a>>
+crate::fn Module::load	fn load(&self, text: &mut [u8], text_base: u64, data: &mut [u8], data_base: u64, resolve: &mut dyn F...#2bfbf3541d
+crate::fn Module::load_with	fn load_with<R>(&self, text: &mut [u8], text_base: u64, data: &mut [u8], data_base: u64, resolve: &m...#eff6a5bf13
+crate::fn Module::parse	fn parse(obj: &'a [u8], expect: Option<Isa>) -> Result<Self, Error<'a>>
+crate::fn Module::parse_with	fn parse_with(obj: &'a [u8], expect: Option<Isa>, policy: &'static Policy) -> Result<Self, Error<'a>>
+crate::fn Module::placement	fn placement(&self, i: usize) -> Result<Option<(Region, u64)>, Error<'a>>
+crate::fn Module::section	fn section(&self, i: usize) -> Result<Section, Error<'a>>
+crate::fn Module::section_bytes	fn section_bytes(&self, i: usize) -> Result<&'a [u8], Error<'a>>
+crate::fn Module::section_count	fn section_count(&self) -> usize
+crate::fn Module::section_name	fn section_name(&self, i: usize) -> Result<&'a [u8], Error<'a>>
+crate::fn Module::symbol_at	fn symbol_at(&self, i: usize) -> Result<Symbol<'a>, Error<'a>>
+crate::fn Module::symbol_count	fn symbol_count(&self) -> usize
+crate::mod encode	
+crate::struct Layout	struct Layout
+crate::struct Loaded	struct Loaded<'a> @opaque
+crate::struct Module	struct Module<'a> @opaque
+crate::struct Policy	struct Policy
+crate::struct Section	struct Section
+crate::struct Symbol	struct Symbol<'a>
+crate::use window::{Placement, Window, WindowError}	
+encode::use crate::aarch64::encode as aarch64	
+encode::use crate::riscv64::encode as riscv64	
+~aarch64::encode::fn adr	fn adr(insn: u32, imm21: i64) -> u32
+~aarch64::encode::fn imm12	fn imm12(insn: u32, imm: u64) -> u32
+~aarch64::encode::fn imm14	fn imm14(insn: u32, off: i64) -> u32
+~aarch64::encode::fn imm16	fn imm16(insn: u32, v: u64) -> u32
+~aarch64::encode::fn imm19	fn imm19(insn: u32, off: i64) -> u32
+~aarch64::encode::fn imm26	fn imm26(insn: u32, off: i64) -> u32
+~aarch64::encode::fn page	fn page(x: u64) -> u64
+~aarch64::mod encode	
+~riscv64::encode::fn b_type	fn b_type(insn: u32, off: i64) -> u32
+~riscv64::encode::fn cb_type	fn cb_type(insn: u16, off: i64) -> u16
+~riscv64::encode::fn cj_type	fn cj_type(insn: u16, off: i64) -> u16
+~riscv64::encode::fn hi_lo	fn hi_lo(v: i64) -> (i64, i64)
+~riscv64::encode::fn i_type	fn i_type(insn: u32, imm: i64) -> u32
+~riscv64::encode::fn j_type	fn j_type(insn: u32, off: i64) -> u32
+~riscv64::encode::fn s_type	fn s_type(insn: u32, imm: i64) -> u32
+~riscv64::encode::fn u_type	fn u_type(insn: u32, hi20: i64) -> u32
+~riscv64::mod encode	
+~window::enum WindowError	enum WindowError
+~window::enum WindowError/Full	
+~window::enum WindowError/Misaligned	
+~window::enum WindowError/Slot	
+~window::field Placement.data_base	u64
+~window::field Placement.data_len	u64
+~window::field Placement.text_base	u64
+~window::field Placement.text_len	u64
+~window::fn Window::cursor	fn cursor(&self) -> u64
+~window::fn Window::new	const fn new(base: u64, size: u64, page: u64) -> Result<Self, WindowError>
+~window::fn Window::place	fn place(&mut self, l: &Layout) -> Result<Placement, WindowError>
+~window::fn Window::place_in	fn place_in(&self, slot: &Placement, l: &Layout) -> Result<Placement, WindowError>
+~window::struct Placement	struct Placement
+~window::struct Window	struct Window @opaque

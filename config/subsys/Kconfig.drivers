@@ -1010,6 +1010,27 @@ config AZ_MODULES
       unless FOREIGN_DRIVERS_LX has them). Generic default n: no driver is a
       module unless its placement says so.
 
+config MODULE_TOKENS
+    int "Module verification tokens live at once"
+    range 1 64
+    default 4
+    help
+      Slots in the one table of one-shot tokens DOMAIN_MODULE_VERIFY grants
+      and DOMAIN_MODULE_MAP_X consumes (crates/core/syscall/src/module_ops.rs),
+      shared by every module host: the native .az hosts (AZ_MODULES) and the
+      foreign driver environments, whose shares (LX_MODULE_TOKENS) the build
+      refuses above it. Each token is bound to the verifying task and is
+      dropped when that task exits. A grant with every slot taken evicts one,
+      and its owner must verify again.
+
+      Cost: 24 B of .bss per slot on riscv64 and aarch64 (96 B at the
+      default), plus a binding record per slot with AZ_MODULES, and a scan of
+      the table per verify, map and task exit (a few instructions per slot;
+      nothing when no module host is built: both calls are then unassigned).
+      Raise it only when more module hosts than this verify at once. Always
+      defined, so the constant exists without AZ_MODULES and without the
+      Linux personality.
+
 config AZ_MODULE_WINDOW_BASE
     hex "Native module window: base address"
     default 0x04000000
