@@ -29,7 +29,7 @@ const DRIVER_TIMEOUT_MS: u64 = 5000;
 /// supervisor (`supervisor.rs`) has its own limit: Kconfig
 /// `SUP_RESTART_BURST` restarts within `SUP_RESTART_INTERVAL_S` (default 3
 /// within 300 s), on failure only.
-pub const DRIVER_MAX_RESTARTS: u8 = 3;
+pub const DRIVER_MAX_RESTARTS: u8 = azos_limits::DRIVER_MAX_RESTARTS as u8;
 
 /// Restart cooldown period (ms). The M4 supervisor spaces its second and
 /// later restarts by this much; its first is immediate.
