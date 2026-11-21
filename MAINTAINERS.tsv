@@ -370,6 +370,7 @@ tools/image/test_user_images.py	userspace
 userspace/image_hashes.py	userspace
 userspace/bench/**	userspace
 tools/bench/vsbench*	userspace
+tools/bench/xcore_linux/**	userspace
 # domains
 crates/domains/**	domains
 crates/lib/**	domains

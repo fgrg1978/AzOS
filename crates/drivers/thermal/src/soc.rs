@@ -1,31 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The CPU clock over the SoC clock framework: [`jh7110::CpuClock`]
-//! implemented with a clock of the [`azos_soc`] tree.
+//! [`jh7110::CpuClock`] on a clock from the [`azos_soc`] tree.
 //!
-//! One thermal step is one `set_cpu_khz`. The register write in it goes
-//! through the framework, so it is a write-ahead effect (a `KIND_CLOCK`
-//! set-rate) like any other clock change: the cap that cools the machine is on
-//! the flight recorder before the clock moves.
+//! One thermal step is one `set_cpu_khz`. The register write goes through
+//! the framework, so it is a write-ahead `KIND_CLOCK` set-rate, same as any
+//! other clock change. The cap that cools the machine is on the flight
+//! recorder before the clock moves.
 //!
-//! # The supply is not moved
+//! The cluster rail stays where firmware left it. The only regulator
+//! provider is the fixed one, and it has no register. The clock may drop
+//! below the boot rate and come back up to it, and no further.
+//! `ceiling_khz` is that boot rate, the only rate the unmoved rail is known
+//! to carry. A faster request is [`ActuateError::Refused`], which the
+//! runtime counts the same way as a clock that will not move. A board that
+//! can move the rail adds the voltage step (rail first on the way up, clock
+//! first on the way down) together with its regulator provider.
 //!
-//! No regulator provider can move the cluster's rail today (the only one is
-//! the fixed one, which has no register), so the voltage is whatever firmware
-//! left. The clock may then go down from where it was at boot and back up to
-//! it, never above: `ceiling_khz` is the rate read at boot, the only one the
-//! unmoved rail is known to carry. A request above it is refused
-//! ([`ActuateError::Refused`]), which the thermal runtime counts like a clock
-//! that will not move. A board whose rail can be moved adds the voltage step
-//! (rail first going up, clock first going down) together with its regulator
-//! provider, not before.
-//!
-//! # Users
-//!
-//! Host-tested (`tests/host/soc-tests`, `thermal` module). The kernel's thermal
-//! task (`kernel/src/boot/thermal.rs`) builds one per tick on a board with the
-//! frameworks (the VisionFive 2): [`cpu_clock`] finds the clock the first CPU's
-//! node names, and the rate read at boot is the `ceiling_khz`.
+//! On the VisionFive 2 the kernel thermal task
+//! (`kernel/src/boot/thermal.rs`) builds one of these per tick. [`cpu_clock`]
+//! is the clock the first CPU node names, and the rate read at boot is the
+//! ceiling.
 
 use azos_energy::opp::ActuateError;
 use azos_soc::clk::{Clk, ClockTree};
@@ -35,22 +29,21 @@ use azos_soc::{EffectSink, Error};
 
 use crate::jh7110::CpuClock;
 
-/// The CPU clock of a board that has the SoC frameworks. Built for one tick
-/// from the kernel's clock tree and effect sink.
+/// One tick's view of the cluster clock. The kernel rebuilds it from the
+/// clock tree and the effect sink on every wake.
 pub struct SocCpuClock<'a, 'p> {
-    /// The clock tree.
+    /// Clock tree for this tick.
     pub tree: &'a mut ClockTree<'p>,
-    /// Where the effects are recorded.
+    /// Flight recorder. The set-rate effect lands here before the register write.
     pub fx: &'a mut dyn EffectSink,
-    /// The clock the cluster runs from (a divider of the CPU root).
+    /// Cluster clock (a divider off the CPU root).
     pub clk: Clk,
-    /// The fastest clock the unmoved supply is known to carry, kHz.
+    /// Fastest rate the unmoved rail is known to carry, kHz. The boot rate.
     pub ceiling_khz: u32,
 }
 
-/// What a framework error means to the thermal runtime: a request the
-/// hardware or the sink turned down is `Refused`; a timeout or a hardware
-/// fault is a transport failure with the errno-style code of the cause.
+/// Timeout (`-110`) and a hardware fault (`-5`) stay transport failures.
+/// Anything the framework or the sink simply rejected is `Refused`.
 fn actuate(e: Error) -> ActuateError {
     match e {
         Error::Timeout => ActuateError::Fault(-110),
@@ -59,11 +52,12 @@ fn actuate(e: Error) -> ActuateError {
     }
 }
 
-/// The clock the cluster runs from: the first entry of the `clocks` of the
-/// first `device_type = "cpu"` node under `/cpus`. The SoCs this crate has a
-/// board object for (the JH7110) run every core from one clock, so the first
-/// CPU's is the cluster's. `None` when the tree has no such node, or it names
-/// no clock the manager has a provider for.
+/// Cluster clock: `clocks` entry 0 of the first `device_type = "cpu"` node
+/// under `/cpus`.
+///
+/// The JH7110 runs every core from that one clock, so the first CPU's clock
+/// is the cluster's. `None` when the tree has no such node, or the manager
+/// has no provider for the clock it names.
 pub fn cpu_clock(fdt: &Fdt<'_>, tree: &ClockTree<'_>) -> Option<Clk> {
     let root = NodeId(0);
     let cpus = fdt.children(root).find(|&n| fdt.name(n) == Some("cpus"))?;
