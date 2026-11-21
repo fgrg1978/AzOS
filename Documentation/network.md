@@ -676,7 +676,7 @@ The resolver is a kernel-side function set in `azos_net::dns`:
 take the wait function the caller sleeps with. There is one outstanding query
 at a time (a second caller waits its turn, for at most the query timeout,
 `NET_DNS_TIMEOUT_MS`), a cache of `DNS_CACHE_SIZE` entries (one entry per name
-and record type, kept five minutes whatever the record's TTL), and the server
+and record type, kept for its record's TTL, at most DNS_CACHE_MAX_TTL, and not at all for TTL 0), and the server
 address comes from DHCP (`set_dns_server`).
 
 A response is accepted only if it answers the query in flight. The code checks
