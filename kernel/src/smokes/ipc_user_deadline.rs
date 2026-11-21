@@ -132,7 +132,7 @@ fn server(rig: usize) {
                 REPLY_RC[req.words[1] as usize].store(reply(h, &answer(req.words[1])), Ordering::Release);
             }
             _ => {
-                let _ = reply(h, &answer(req.words[0] + 1));
+                let _ = reply(h, &answer(req.words[1] + 1));
                 if op == OP_STOP {
                     break;
                 }
