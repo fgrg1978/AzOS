@@ -1,35 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The sensor seam, and the board object that joins a sensor source to a clock.
+//! Temperature source, and the object that pairs one with a clock mover.
 
 use azos_energy::model::Opp;
 use azos_energy::opp::{ActuateError, OppActuator};
 
-/// Why a sensor gave no temperature.
+/// Why a read produced no temperature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SensorError {
-    /// The board has no such sensor.
+    /// No sensor at that index.
     Absent,
     /// The sensor or its transport failed or timed out.
     Io,
-    /// It answered, but not with a temperature (a conversion that has not
-    /// finished, a value outside what the part can measure).
+    /// The part answered, but the value is not a temperature: the conversion
+    /// has not finished, or the reading is outside what it can measure.
     Invalid,
 }
 
-/// The sensors of a board, by the index a thermal zone names.
+/// Board sensors, indexed the way a thermal zone names them.
 pub trait SensorBank {
-    /// Read sensor `sensor`: milli-degrees Celsius.
+    /// Sensor `sensor`, milli-degrees Celsius.
     fn read_mdeg(&mut self, sensor: u8) -> Result<i32, SensorError>;
 }
 
-/// A board object: where the temperatures come from, and what moves the clock.
-/// The kernel's sensor source is the sensor class (every board's sensor is an
-/// instance of it); the tests' are scripted.
+/// One board, as the runtime sees it: a temperature source and a clock mover.
+///
+/// The kernel's source is an instance of the sensor class. Tests pass a
+/// scripted reading instead.
 pub struct Joined<S, A> {
-    /// The temperatures.
+    /// Where `read_mdeg` goes.
     pub sensor: S,
-    /// The clock.
+    /// Where `set_opp` goes.
     pub actuator: A,
 }
 
