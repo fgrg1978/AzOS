@@ -345,6 +345,8 @@ txn-align-route-canary	pending
 uaccess-mmio-canary	pending	
 udp-recv-zero-canary	hot	crates/net/stack/src/udp.rs: the receive path
 user-stack-request-canary	pending	
+vdso-code-unmap-canary	hot	crates/core/mm/src/vmm_user.rs: the page-table leaf clear
+vdso-entry-check-canary	hot	crates/core/syscall/src/handlers.rs: the syscall entry's call-site check
 vdso-write-canary	hot	crates/core/mm/src/vmm.rs: the page-table walk
 vdso-write-window	pending	
 virtio-input-canary	pending	

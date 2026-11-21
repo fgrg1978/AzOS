@@ -6,7 +6,7 @@
 # Syscall ABI:
 #   a7 = syscall number
 #   a0..a5 = arguments
-#   ecall
+#   jalr to the number's vDSO entry (VDSO_ENTRY_<NAME>), which traps
 #   a0 = return value
 #
 # The numbers are not restated here: the Makefile assembles this file with
@@ -29,19 +29,22 @@ _azos_entry:
     li   a1, 0              # CAP_INFO_LOOKUP
     li   a2, CONSOLE_TYPE
     li   a3, 0
-    ecall
+    li   t1, VDSO_ENTRY_SYS_CAP_INFO
+    jalr t1
 
     # --- console write(msg, msg_len); a0 is the handle ---
     li   a7, SYS_INVOKE
     li   a1, INVOKE_CONSOLE_WRITE
     la   a2, msg            # buf ptr
     li   a3, 23             # length of "Hello from user-space!\n"
-    ecall
+    li   t1, VDSO_ENTRY_SYS_INVOKE
+    jalr t1
 
     # --- exit(0) ---
     li   a7, SYS_EXIT
     li   a0, 0
-    ecall
+    li   t1, VDSO_ENTRY_SYS_EXIT
+    jalr t1
 
     # should never reach here
 1:  j 1b

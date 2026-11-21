@@ -23,3 +23,4 @@ idl	1	IDL #[unstable] ops (OpInfo::unstable, SERVE_UNSTABLE): additions only (+2
 idl	1	IDL: Unsupported status for an unserved unstable op, UNSTABLE_OP_BASE, OpInfo::served, unstable_layout: additions only (+4 -0 ~0)
 devif	2	CAN Frame: len, ts_ns, frame-kind flags, check_send (ABI v1 reservation) (+12 -2 ~1)
 topology	1	IRQ thread booking at boot admission (+14 -0 ~0)
+arch_api	2	arch contract: ArchPlatform::vdso_syscall_entry (required) and VdsoSyscallEntry, the vDSO code page's per-ISA entry (Kconfig SYSCALL_VDSO_ONLY) (+6 -0 ~1)

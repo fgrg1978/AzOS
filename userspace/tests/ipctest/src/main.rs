@@ -210,34 +210,42 @@ fn ring_enter_word(word: u32) -> isize {
     unsafe {
         #[cfg(target_arch = "riscv64")]
         core::arch::asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_RING_ENTER),
             in("a7") SYS_RING_ENTER,
             inlateout("a0") word as isize => ret,
             in("a1") 0u64, in("a2") 0u64,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_RING_ENTER),
             in("x8") SYS_RING_ENTER,
             inlateout("x0") word as isize => ret,
             in("x1") 0u64, in("x2") 0u64,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_RING_ENTER),
             inlateout("rax") SYS_RING_ENTER as isize => ret,
             in("rdi") word as u64,
             in("rsi") 0u64,
             in("rdx") 0u64,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -776,7 +784,8 @@ fn spawn(role: u32, arg: u32) -> isize {
     unsafe {
         #[cfg(target_arch = "riscv64")]
         core::arch::asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_FOREIGN_FORK),
             in("a7") SYS_FOREIGN_FORK,
             lateout("a0") pid,
             out("a1") _,
@@ -838,7 +847,8 @@ fn spawn(role: u32, arg: u32) -> isize {
         // not listable.
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_FOREIGN_FORK),
             in("x8") SYS_FOREIGN_FORK,
             lateout("x0") pid,
             out("x1") _,
@@ -853,20 +863,24 @@ fn spawn(role: u32, arg: u32) -> isize {
             lateout("x8") _,
             options(nostack),
         );
-        // x86_64 twin. `r12` stands in for `s11`: a callee-saved register the
+        // x86_64 twin. `r13` stands in for `s11` (`r12` is the link into the
+        // vDSO entry): a callee-saved register the
         // compiler may not assume survives the trap. `rbx` and `rbp` cannot be
         // listed (LLVM reserves them), like RISC-V's `s0`/`s1`. Every other
         // general register is declared clobbered for the same reason as above;
         // `syscall` itself writes rcx and r11.
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_FOREIGN_FORK),
             inlateout("rax") SYS_FOREIGN_FORK as isize => pid,
-            inout("r12") FORK_CANARY => observed,
+            inout("r13") FORK_CANARY => observed,
             out("rdi") _, out("rsi") _, out("rdx") _,
             out("r8") _, out("r9") _, out("r10") _,
             out("rcx") _, out("r11") _,
-            out("r13") _, out("r14") _, out("r15") _,
+            out("r12") _, out("r14") _, out("r15") _,
             options(nostack),
         );
     }

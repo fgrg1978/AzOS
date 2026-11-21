@@ -224,7 +224,7 @@ fn fork_cow_inner<const CONCURRENT: bool>(
 ) -> KResult<()> {
     let entries = ARCH.entries_per_table();
     // The trampoline's frame, read once (0 on aarch64).
-    let tramp = crate::vdso::sigtramp_phys();
+    let tramp = crate::vdso::code_page_phys();
     let kpt = vmm::kernel_pagetable();
     // One level-2 table on riscv64 and aarch64; each PDPT on x86_64.
     if vmm::root_level() <= 2 {
