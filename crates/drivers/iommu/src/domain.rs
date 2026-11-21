@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The IOMMU domain of one device: its I/O page table and the mappings in it.
+//! One device's I/O page table. IOVA equals the physical address, so a driver
+//! keeps the addresses it has. A shared page takes the union of the mappings'
+//! permissions until the last one goes.
 //!
-//! IOVA == physical address. The page table holds exactly the pages a
-//! driver mapped, with the permission its transfer direction needs, so the
-//! device cannot reach any other page, and a driver can keep using the
-//! physical addresses it already has. A page shared by two mappings is
-//! mapped for the union of their permissions and stays until the last one
-//! goes.
-//!
-//! The granularity is the page, as the hardware's: a buffer that shares a
-//! page with other data (a driver's `static` state) leaves that data
-//! reachable by the device. Page-aligning the buffers closes it; the virtio
-//! drivers align what a non-coherent device needs aligned, not more.
+//! The hardware page is the granule. A buffer that shares a page with other
+//! data leaves that data reachable; virtio aligns only what a non-coherent
+//! device requires.
 
 use azos_dma::{DmaAddr, DmaError, Direction, DomainKind, DomainOps};
 
@@ -21,7 +15,7 @@ use crate::{DomainMode, Flavour, TableMem, UnitHandle, PAGE};
 
 #[derive(Clone, Copy, Debug)]
 struct Entry {
-    /// First byte and length as the driver gave them.
+    /// First byte as the driver gave it, not page-aligned. `len` is the driver's length.
     pa: u64,
     len: usize,
     perm: Perm,
@@ -47,10 +41,8 @@ pub struct IoDomain<const N: usize> {
     mem: &'static dyn TableMem,
     pt: IoPageTable,
     coherent: bool,
-    /// The unit translates through this domain's table.
     enabled: bool,
-    /// A flush failed: the unit may still hold translations the table no
-    /// longer has. Never cleared.
+    /// A flush failed. The unit may still hold translations the table no longer has. Never cleared.
     stale: bool,
     entries: [Option<Entry>; N],
 }
@@ -64,10 +56,7 @@ fn pt_err(e: PtError) -> DmaError {
 }
 
 impl<const N: usize> IoDomain<N> {
-    /// An empty domain for requester id `dev`. It translates nothing, and
-    /// the unit does not know it, until `enable`.
-    ///
-    /// `fmt` is the page-table format the unit walks (`IommuUnit::pt_format`).
+    /// Empty domain for requester id `dev`. The unit does not know it until `enable`.
     pub fn new(
         dev: u32,
         flavour: Flavour,
@@ -80,34 +69,28 @@ impl<const N: usize> IoDomain<N> {
         Ok(IoDomain { dev, flavour, unit, mem, pt, coherent, enabled: false, stale: false, entries: [None; N] })
     }
 
-    /// The requester id this domain is for.
     pub fn dev(&self) -> u32 {
         self.dev
     }
 
-    /// Has `enable` pointed the unit at this table?
     pub fn enabled(&self) -> bool {
         self.enabled
     }
 
-    /// Does the domain reach nothing: no mapping recorded, and no flush that
-    /// failed (the unit may still hold what an unmap took out of the table)?
+    /// No mapping recorded, and no failed flush (a failed flush may leave translations the table dropped).
     pub fn is_empty(&self) -> bool {
         cfg!(feature = "domain-empty-canary")
             || (!(self.stale && !cfg!(feature = "domain-stale-canary")) && self.entries.iter().all(Option::is_none))
     }
 
-    /// Make the table agree with `entries` for pages `first..=last`: each
-    /// page gets the union of the permissions of the entries covering it, or
-    /// is unmapped when none does. Returns whether any entry changed: the unit
-    /// may hold a stale translation, or (caching mode on VT-d, `NpCache` on
-    /// AMD-Vi) a cached "not present" for a page that is mapped now.
+    /// Pages `first..=last` take the union of covering entries, or are unmapped.
+    /// A changed leaf may be a stale translation or a cached miss (VT-d caching mode, AMD-Vi `NpCache`).
     fn sync_pages(&mut self, first: u64, last: u64) -> Result<bool, DmaError> {
         let (changed, r) = self.sync_progress(first, last);
         r.map(|()| changed)
     }
 
-    /// [`Self::sync_pages`], also saying whether any page changed before an error.
+    /// [`Self::sync_pages`], but the bool counts pages changed before an error.
     fn sync_progress(&mut self, first: u64, last: u64) -> (bool, Result<(), DmaError>) {
         let mut changed = false;
         let mut page = first;
@@ -134,20 +117,15 @@ impl<const N: usize> IoDomain<N> {
         }
     }
 
-    /// Flush the unit's cached translations of this device. A flush that
-    /// succeeds drops everything the unit held, so it also clears `stale`.
+    /// Flush cached translations of this device. Success clears `stale`: the unit dropped what it held.
     fn flush(&mut self) -> Result<(), DmaError> {
         let r = self.unit.flush(self.dev).map_err(|_| DmaError::Iommu);
         self.stale = r.is_err();
         r
     }
 
-    /// A map that failed with `why` after it started writing the table: take
-    /// `entry` (in `slot`) out again, and flush when the unit may have seen
-    /// it (`flushed_once`: the map's own flush ran and failed; else when the
-    /// rollback changed a page). `why` if the unit now agrees with the table,
-    /// nothing is mapped; `MaybeMapped` if it does not (the domain is stale and
-    /// the caller must keep the frames).
+    /// Undo a `map` that failed with `why` after writing. Returns `why`, or
+    /// `MaybeMapped` if the rollback or its flush failed (`flushed_once` counts as seen).
     fn take_back(&mut self, slot: usize, entry: Entry, why: DmaError, flushed_once: bool) -> DmaError {
         self.entries[slot] = None;
         let undone = match self.sync_pages(entry.first_page(), entry.last_page()) {
@@ -212,9 +190,7 @@ impl<const N: usize> DomainOps for IoDomain<N> {
         DomainKind::Iommu(self.flavour.name())
     }
 
-    /// Point the device at this domain's page table. Until now it was in
-    /// whatever mode the unit had it (bypass, from the boot's sweep over
-    /// every function).
+    /// Map the MSI doorbell for device writes if needed. The device stays as the unit left it (bypass after the boot sweep) until `enable`.
     fn allow_msi(&mut self, doorbell: u64) -> Result<(), DmaError> {
         let page = doorbell & !(PAGE - 1);
         if self.entries.iter().flatten().any(|e| e.pa == page && e.len == PAGE as usize) {
