@@ -78,8 +78,8 @@ Options and choices: 952. Domains: 11.
 | iot-hmi | 915 | 273 | 37 | 0 |
 | wearable | 868 | 209 | 84 | 0 |
 | gateway | 915 | 268 | 37 | 0 |
-| desktop | 915 | 284 | 37 | 0 |
-| server | 915 | 280 | 37 | 0 |
+| desktop | 915 | 286 | 37 | 0 |
+| server | 915 | 282 | 37 | 0 |
 | microvm | 915 | 233 | 37 | 0 |
 
 ### Domain-specific features
@@ -1083,8 +1083,8 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `EXEC_REMOVABLE_REHASH` | Hash every image spawned from a removable volume (no digest or kept-frame cache) | ○ | ● | ● | ● | — | ○ | — | ● | ● | ● | ○ |
 | `SDK_TEST_PROGRAMS` | Native SDK: build the SDK's own test and the TLS probe with the system | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SHARED_SYSIMAGE` | Sealed shared system image: one read-only copy of the leaf crates | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SYSIMAGE_CRYPTO` | Crypto crates in the system image | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SHARED_SYSIMAGE` | Sealed shared system image: one read-only copy of the leaf crates | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
+| `SYSIMAGE_CRYPTO` | Crypto crates in the system image | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `SYSIMAGE_LX_CORE` | The lx core (lx_emul, the lx loader) in the system image | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.audio

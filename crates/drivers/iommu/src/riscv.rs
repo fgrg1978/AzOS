@@ -1,23 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! RISC-V IOMMU (ratified spec 1.0; QEMU `riscv-iommu-pci`).
+//! RISC-V IOMMU (spec 1.0; QEMU `riscv-iommu-pci`), PCI class 0x0806, registers
+//! in BAR 0. A device directory maps a requester id to a context naming an
+//! Sv39 or Sv48 table, or Bare for pass-through. Queues are polled.
 //!
-//! The unit is a PCI function (class 0x0806) whose BAR 0 holds the
-//! registers. The device directory table (DDT) maps a requester id to a
-//! device context (DC); a DC names the first-stage page table (`fsc`, here
-//! Sv39 or Sv48), or Bare for pass-through. Commands go in a command queue,
-//! faults come out of a fault queue; both are polled, interrupts stay off.
-//!
-//! # Layouts used
-//!
-//! DC, base format (32 bytes): `tc`, `iohgatp`, `ta`, `fsc`. Extended format
-//! (64 bytes, when `capabilities.MSI_FLAT`): the same four, then `msiptp`,
-//! `msi_addr_mask`, `msi_addr_pattern`, reserved. `tc.V` is bit 0; `fsc` is
-//! `PPN[43:0] | MODE[63:60]` (Bare 0, Sv39 8, Sv48 9); `ta.PSCID` is bits
-//! 31:12, the tag of the device's cached first-stage translations (`tc.PDTV`
-//! clear: no process directory); `iohgatp` stays Bare (second stage unused). A DDT non-leaf entry is `V | PPN<<10`. Fault
-//! record (32 bytes): `hdr` (`CAUSE[11:0]`, `TTYP[39:34]`, `DID[63:40]`),
-//! reserved, `iotval`, `iotval2`.
+//! DC: `tc`, `iohgatp`, `ta`, `fsc` (32 bytes, or 64 with `MSI_FLAT` and the MSI
+//! words zero). `fsc` is `PPN[43:0] | MODE[63:60]` (Bare 0, Sv39 8, Sv48 9);
+//! `ta.PSCID` is bits 31:12 with `PDTV` clear; `iohgatp` stays Bare. A non-leaf
+//! DDT entry is `V | PPN<<10`. Fault record: `CAUSE[11:0]`, `TTYP[39:34]`,
+//! `DID[63:40]`, `iotval`, `iotval2`.
 
 use crate::pgtable::{PtFormat, PtKind};
 use crate::{
@@ -26,7 +17,6 @@ use crate::{
 };
 use azos_drvkit::Mmio;
 
-// ---- registers (byte offsets) ----
 pub const REG_CAP: usize = 0x00;
 pub const REG_FCTL: usize = 0x08;
 pub const REG_DDTP: usize = 0x10;
@@ -39,17 +29,14 @@ pub const REG_FQT: usize = 0x34;
 pub const REG_CQCSR: usize = 0x48;
 pub const REG_FQCSR: usize = 0x4c;
 
-// capabilities
 pub const CAP_SV39: u64 = 1 << 9;
 pub const CAP_SV48: u64 = 1 << 10;
 pub const CAP_MSI_FLAT: u64 = 1 << 22;
 
-// ddtp
 pub const DDTP_BUSY: u64 = 1 << 4;
 pub const DDTP_MODE_2LVL: u64 = 3;
 pub const DDTP_PPN_SHIFT: u32 = 10;
 
-// queue control and status (cqcsr / fqcsr)
 pub const QCSR_EN: u32 = 1 << 0;
 pub const QCSR_MEM_FAULT: u32 = 1 << 8;
 pub const QCSR_CMD_TO_OR_OVERFLOW: u32 = 1 << 9; // cqcsr.CMD_TO, fqcsr.FQOF
@@ -57,18 +44,15 @@ pub const QCSR_CMD_ILL: u32 = 1 << 10; // cqcsr only
 pub const QCSR_ON: u32 = 1 << 16;
 pub const QCSR_BUSY: u32 = 1 << 17;
 
-// ---- device context ----
 pub const DC_TC_V: u64 = 1 << 0;
 const ATP_MODE_SHIFT: u32 = 60;
 const ATP_PPN_MASK: u64 = (1 << 44) - 1;
 const TA_PSCID_SHIFT: u32 = 12;
-/// PSCIDs are 20 bits wide.
 const PSCID_MASK: u32 = (1 << 20) - 1;
 pub const ATP_MODE_BARE: u64 = 0;
 pub const ATP_MODE_SV39: u64 = 8;
 pub const ATP_MODE_SV48: u64 = 9;
 
-/// A device context. `encode` builds it, `to_dwords` lays it out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceContext {
     pub tc: u64,
@@ -78,10 +62,7 @@ pub struct DeviceContext {
 }
 
 impl DeviceContext {
-    /// The context for `mode`; `levels` is the first-stage depth (3 = Sv39,
-    /// 4 = Sv48) and `pscid` the tag of a translating device's cached
-    /// translations. `Block` is a context with `tc.V` clear: the unit refuses
-    /// the device with cause 258 (DDT entry not valid).
+    /// Context for `mode`. `levels` 3 is Sv39 and 4 is Sv48. `Block` clears `tc.V` (cause 258, DDT entry not valid).
     pub fn encode(mode: DomainMode, levels: u8, pscid: u32) -> Self {
         match mode {
             DomainMode::Block => DeviceContext { tc: 0, iohgatp: 0, ta: 0, fsc: 0 },
@@ -102,8 +83,7 @@ impl DeviceContext {
         self.tc & DC_TC_V != 0
     }
 
-    /// The mode this context encodes, or `None` for a first-stage mode this
-    /// crate does not emit.
+    /// The mode this context encodes, or `None` for a first-stage mode this crate does not emit.
     pub fn decode_mode(&self) -> Option<DomainMode> {
         if !self.is_valid() {
             return Some(DomainMode::Block);
@@ -115,16 +95,14 @@ impl DeviceContext {
         }
     }
 
-    /// The context as the 64-bit words of memory: 4 (base format) or 8
-    /// (extended, the MSI words zero). Returns the array and the length.
+    /// The DC as 64-bit words: 4, or 8 when `ext` (MSI words zero). Returns the array and the length.
     pub fn to_dwords(&self, ext: bool) -> ([u64; 8], usize) {
         ([self.tc, self.iohgatp, self.ta, self.fsc, 0, 0, 0, 0], if ext { 8 } else { 4 })
     }
 }
 
-/// `(DDI[1], DDI[0])` of a requester id in a two-level DDT, or `None` when
-/// it does not fit. Base format: 7 bits at the leaf, 9 above (16 total);
-/// extended: 6 and 9 (15 total).
+/// `(DDI[1], DDI[0])` of a requester id in a two-level DDT, or `None` if it
+/// does not fit. Base format: 7 leaf bits and 9 above; extended: 6 and 9.
 pub const fn ddt_index(dev: u32, ext: bool) -> Option<(usize, usize)> {
     let leaf_bits = if ext { 6 } else { 7 };
     if dev >= 1 << (leaf_bits + 9) {
@@ -133,33 +111,27 @@ pub const fn ddt_index(dev: u32, ext: bool) -> Option<(usize, usize)> {
     Some(((dev >> leaf_bits) as usize, (dev & ((1 << leaf_bits) - 1)) as usize))
 }
 
-/// A DDT non-leaf entry pointing at the leaf page `pa`.
 pub const fn ddt_nonleaf(pa: u64) -> u64 {
     ((pa >> 12) << DDTP_PPN_SHIFT) | 1
 }
 
-// ---- commands (two 64-bit words) ----
-
-/// `IODIR.INVAL_DDT` for device `dev`: forget the cached device context.
+/// `IODIR.INVAL_DDT` for `dev`: drop the cached device context.
 pub const fn cmd_iodir_inval_ddt(dev: u32) -> [u64; 2] {
-    // opcode 3 (IODIR), func 0 (INVAL_DDT), DV (bit 33), DID (63:40).
+    // Opcode 3 (IODIR), func 0 (INVAL_DDT), DV (bit 33), DID (63:40).
     [3 | (1 << 33) | ((dev as u64 & 0xff_ffff) << 40), 0]
 }
 
-/// `IOTINVAL.VMA` scoped to process soft-context `pscid` (PSCV, bit 32;
-/// PSCID 31:12), no address or guest scope: every first-stage translation
-/// cached under that tag.
+/// `IOTINVAL.VMA` for PSCID `pscid` (PSCV bit 32, PSCID 31:12), no address or
+/// guest scope: every first-stage translation cached under that tag.
 pub const fn cmd_iotinval_vma_pscid(pscid: u32) -> [u64; 2] {
     [1 | (((pscid & PSCID_MASK) as u64) << 12) | (1 << 32), 0]
 }
 
-/// `IOFENCE.C` ordering all prior reads and writes (PR, PW); no memory
-/// write (AV clear). Completion is the queue head reaching it.
+/// `IOFENCE.C` ordering prior reads and writes (PR, PW). AV stays clear, so
+/// completion is the queue head reaching the command.
 pub const fn cmd_iofence() -> [u64; 2] {
     [2 | (1 << 12) | (1 << 13), 0]
 }
-
-// ---- fault record ----
 
 /// Cause codes this crate names (spec table "Fault causes").
 pub mod cause {
@@ -183,14 +155,14 @@ pub struct FaultRecord {
 }
 
 impl FaultRecord {
-    /// Decode a 32-byte record.
+    /// Decode a 32-byte record: cause in `hdr` bits 11:0, device id in bits 63:40, IOVA in `iotval`.
     pub fn decode(buf: &[u8; 32]) -> Self {
         let hdr = u64::from_le_bytes(buf[0..8].try_into().unwrap());
         let iotval = u64::from_le_bytes(buf[16..24].try_into().unwrap());
         FaultRecord { cause: (hdr & 0xfff) as u32, device_id: ((hdr >> 40) & 0xff_ffff) as u32, iotval }
     }
 
-    /// Encode a record the way a unit lays it out (for tests of `decode`).
+    /// Lay a record out the way a unit does (tests of `decode`).
     pub fn encode(&self) -> [u8; 32] {
         let hdr = (self.cause as u64 & 0xfff) | ((self.device_id as u64 & 0xff_ffff) << 40);
         let mut buf = [0u8; 32];
@@ -214,15 +186,12 @@ pub fn classify(record: &FaultRecord) -> DmaFault {
     DmaFault { device_id: record.device_id, fault_addr: record.iotval, kind }
 }
 
-// ---- the unit ----
-
-/// The first PSCID of a translating device (0 is left alone, as Linux does).
+/// First PSCID of a translating device. PSCID 0 is left unused.
 const PSCID_FIRST: u16 = 1;
 
 const CQ_ENTRIES: u32 = 256; // 16 bytes each: one page
 const FQ_ENTRIES: u32 = 128; // 32 bytes each: one page
 
-/// One RISC-V IOMMU, brought up with a two-level DDT and polled queues.
 pub struct RiscvIommu<M: Mmio> {
     mmio: M,
     mem: &'static dyn TableMem,
@@ -233,13 +202,11 @@ pub struct RiscvIommu<M: Mmio> {
     cq_tail: u32,
     fq: u64,
     fq_head: u32,
-    /// The PSCID of each translating device.
     tags: Tags,
 }
 
 impl<M: Mmio> RiscvIommu<M> {
-    /// Bring the unit up: queues on, device directory installed. Every
-    /// device is refused (DC invalid) until `attach`ed.
+    /// Queues on, device directory installed. Every DC stays invalid until `attach`.
     pub fn new(mmio: M, mem: &'static dyn TableMem) -> Result<Self, IommuError> {
         let caps = mmio.read64(REG_CAP);
         let levels = if caps & CAP_SV39 != 0 {
@@ -266,7 +233,6 @@ impl<M: Mmio> RiscvIommu<M> {
         }) {
             return Err(IommuError::Timeout("riscv-iommu: command queue did not come on"));
         }
-        // Fault queue.
         mmio.write64(REG_FQB, ((fq >> 12) << 10) | (FQ_ENTRIES.trailing_zeros() as u64 - 1));
         mmio.write32(REG_FQCSR, QCSR_EN);
         if !wait_for(POLL, || {
@@ -276,7 +242,7 @@ impl<M: Mmio> RiscvIommu<M> {
             return Err(IommuError::Timeout("riscv-iommu: fault queue did not come on"));
         }
 
-        // Install the device directory: from Off, any table mode is allowed.
+        // DDTP is Off, so any table mode is legal here.
         mmio.write64(REG_DDTP, DDTP_MODE_2LVL | ((ddt_root >> 12) << DDTP_PPN_SHIFT));
         if !wait_for(POLL, || mmio.read64(REG_DDTP) & DDTP_BUSY == 0) {
             return Err(IommuError::Timeout("riscv-iommu: ddtp stayed busy"));
@@ -299,7 +265,6 @@ impl<M: Mmio> RiscvIommu<M> {
         })
     }
 
-    /// Does this unit use the 64-byte device context?
     pub fn extended_dc(&self) -> bool {
         self.ext
     }
@@ -359,8 +324,7 @@ impl<M: Mmio + Send> IommuUnit for RiscvIommu<M> {
         self.pt
     }
 
-    /// A translating device gets a PSCID of its own; one that stops
-    /// translating gives it back once the unit forgot what it cached under it.
+    /// A translating device gets a PSCID and returns it once the unit has dropped that tag.
     fn attach(&mut self, dev: u32, mode: DomainMode) -> Result<(), IommuError> {
         let slot = self.dc_slot(dev)?;
         let pscid = match mode {
@@ -371,8 +335,7 @@ impl<M: Mmio + Send> IommuUnit for RiscvIommu<M> {
         };
         let dc = DeviceContext::encode(mode, self.pt.levels, pscid as u32);
         let (words, n) = dc.to_dwords(self.ext);
-        // A valid context may be cached: make it invalid, flush, rewrite the
-        // body, and make it valid last (spec 3.1.3 "Device-context update").
+        // A cached valid context is invalidated, flushed, rewritten, then made valid last (spec 3.1.3).
         if rd64(self.mem, slot, 0) & DC_TC_V != 0 {
             wr64(self.mem, slot, 0, 0);
             self.mem.clean(slot, 8);
@@ -386,9 +349,7 @@ impl<M: Mmio + Send> IommuUnit for RiscvIommu<M> {
         wr64(self.mem, slot, 0, words[0]);
         self.mem.clean(slot, 8);
         self.command(cmd_iodir_inval_ddt(dev))?;
-        // A device's PSCID tags the translations of whatever table it had
-        // before: they go with the context, and a tag is free again only once
-        // they are gone.
+        // This PSCID still names translations of the previous table. The tag is free only once those are gone.
         let Some(tag) = self.tags.of(dev) else {
             return self.command(cmd_iofence());
         };
@@ -424,8 +385,7 @@ impl<M: Mmio + Send> IommuUnit for RiscvIommu<M> {
             self.fq_head = (self.fq_head + 1) % FQ_ENTRIES;
             self.mmio.write32(REG_FQH, self.fq_head);
         }
-        // The unit stops logging on overflow or a memory fault until these
-        // (write-1-to-clear) bits are cleared.
+        // Overflow or a memory fault stops logging until these write-1-to-clear bits are cleared.
         let csr = self.mmio.read32(REG_FQCSR);
         if csr & (QCSR_MEM_FAULT | QCSR_CMD_TO_OR_OVERFLOW) != 0 {
             self.mmio.write32(REG_FQCSR, QCSR_EN | (csr & (QCSR_MEM_FAULT | QCSR_CMD_TO_OR_OVERFLOW)));

@@ -2,17 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A durable refusal receipt of the flight recorder against the sealed chain.
 //!
-//! The recorder's files (`/LOG/LOGnnnnn.BIN`) are plain files: a writer of the
-//! volume can append a record that decodes exactly like the kernel's. A receipt
-//! of a rule whose records are sealed (a security class) is [`Seal::Chained`]
-//! when the verified chain holds the event it records, and [`Seal::Unverified`]
-//! otherwise: appended after the fact, refused before the chain existed, or
-//! written with `SEC_LOG` off.
-//!
-//! A receipt is the compact form of `azos_decision::ProvenanceRecord`: a head
-//! and three parts, a fourth when the subject has an image hash, each of
-//! [`BASE_LEN`] bytes, every number whole. The constants are pinned equal to
-//! the writer's by a host test of `decisions-tests`.
+//! Recorder files are plain, so a volume writer can append a record that
+//! decodes like the kernel's. A receipt of a sealed rule is [`Seal::Chained`]
+//! when the verified chain holds its event, otherwise [`Seal::Unverified`].
+//! It is the compact form of `azos_decision::ProvenanceRecord`: a head, parts
+//! 1..=3, and an optional image part, each [`BASE_LEN`] bytes.
 
 use crate::Event;
 
@@ -20,8 +14,7 @@ use crate::Event;
 pub const BASE_CODE: u8 = 0x1B;
 /// The code of a receipt's other parts (`azos_decision::COMPACT_EXT_CODE`).
 pub const EXT_CODE: u8 = 0x1C;
-/// The layout version, the high nibble of every part's byte 3
-/// (`azos_decision::COMPACT_VERSION`).
+/// Layout version: the high nibble of every part's byte 3 (`azos_decision::COMPACT_VERSION`).
 pub const VERSION: u8 = 1;
 /// Bytes of one part (`azos_decision::COMPACT_BYTES`).
 pub const BASE_LEN: usize = 20;
@@ -33,7 +26,6 @@ const PART_IMAGE: u8 = 4;
 /// The head and the parts 1..=3; the image part is optional.
 const REQUIRED_PARTS: u8 = 0b1111;
 
-/// A receipt as the recorder keeps it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Receipt {
     /// The decision's id (`Event::id`).
@@ -51,8 +43,7 @@ pub enum Seal {
     Unverified,
 }
 
-/// What every part of one receipt carries alike: the rule, the verdict and the
-/// low half of the id.
+/// What every part of one receipt carries alike: the rule, the verdict, and the low half of the id.
 pub type Key = (u8, u8, u32);
 
 fn le32(p: &[u8], at: usize) -> u32 {
@@ -63,8 +54,7 @@ fn le64(p: &[u8], at: usize) -> u64 {
     le32(p, at) as u64 | (le32(p, at + 4) as u64) << 32
 }
 
-/// The receipt a recorder payload is a part of, and the part's number (0: the
-/// head); `None`: not a part of a receipt of this layout.
+/// The receipt a payload belongs to, and its part number (0: the head). `None`: not a part of this layout.
 pub fn part_of(p: &[u8]) -> Option<(Key, u8)> {
     if p.len() < BASE_LEN || p[3] >> 4 != VERSION {
         return None;
@@ -79,9 +69,7 @@ pub fn part_of(p: &[u8]) -> Option<(Key, u8)> {
 }
 
 impl Receipt {
-    /// The receipt the payloads of ONE receipt make, in any order; `None` when
-    /// one is not a part of it, a part comes twice, or the head or a part
-    /// 1..=3 is missing (a receipt a reset cut).
+    /// The receipt these payloads make, in any order. `None` when one is not a part of it, a part repeats, or the head or a part 1..=3 is missing (a reset cut it).
     pub fn from_parts(parts: &[&[u8]]) -> Option<Receipt> {
         let head = parts.iter().find(|p| part_of(p).is_some_and(|(_, n)| n == 0))?;
         let (key, _) = part_of(head)?;
@@ -104,8 +92,7 @@ impl Receipt {
         (seen & REQUIRED_PARTS == REQUIRED_PARTS).then_some(r)
     }
 
-    /// Does `e` say what this receipt says? The topology row is not compared:
-    /// a placement's receipt names the placed row, its event the caller's.
+    /// Does `e` say what this receipt says? The topology row is not compared: a placement's receipt names the placed row, its event the caller's.
     pub fn is_of(&self, e: &Event) -> bool {
         self.id == e.id
             && self.rule == e.rule
