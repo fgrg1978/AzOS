@@ -6,18 +6,18 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	2976508
-aarch64-microvm	.rodata	382256
-aarch64-microvm	.data	509960
-aarch64-microvm	.bss	1079344
-aarch64-microvm	reason	B13 fixes: signal sender table (LINUX_SIGINFO_SLOTS), DNS names/TTL/cache entries, NAT local-port check, fair-mean rebase, ready_site width
-riscv64-qemu	.text	3055074
-riscv64-qemu	.rodata	537568
+aarch64-microvm	.text	2987760
+aarch64-microvm	.rodata	382656
+aarch64-microvm	.data	510216
+aarch64-microvm	.bss	1079376
+aarch64-microvm	reason	next next-b332-b352-r1: accumulated growth of its reviewed fronts
+riscv64-qemu	.text	3061398
+riscv64-qemu	.rodata	537936
 riscv64-qemu	.data	546104
-riscv64-qemu	.bss	2371312
-riscv64-qemu	reason	B13 fixes: signal sender table (LINUX_SIGINFO_SLOTS), DNS names/TTL/cache entries, NAT local-port check, fair-mean rebase, ready_site width
-x86_64-microvm	.text	2750921
+riscv64-qemu	.bss	2371456
+riscv64-qemu	reason	next next-b332-b352-r1: accumulated growth of its reviewed fronts
+x86_64-microvm	.text	2756425
 x86_64-microvm	.rodata	192304
-x86_64-microvm	.data	680736
-x86_64-microvm	.bss	1070704
-x86_64-microvm	reason	B13 fixes: signal sender table (LINUX_SIGINFO_SLOTS), DNS names/TTL/cache entries, NAT local-port check, fair-mean rebase, ready_site width
+x86_64-microvm	.data	681656
+x86_64-microvm	.bss	1071000
+x86_64-microvm	reason	next next-b332-b352-r1: accumulated growth of its reviewed fronts
