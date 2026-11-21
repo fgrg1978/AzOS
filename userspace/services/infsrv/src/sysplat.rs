@@ -106,7 +106,10 @@ impl Platform for SysPlatform {
     }
 
     fn drop_cap(&mut self, cap: u32) {
-        let _ = sys::shm_release_typed(cap);
+        // A memory object goes with its mapping; any other kind is closed.
+        if sys::shm_release_typed(cap) as i64 == azos_abi::error::Status::CapKind.to_syscall_ret() {
+            let _ = sys::close_typed(cap);
+        }
     }
 
     fn log_region(&mut self, slot: usize) -> Option<LogObject> {

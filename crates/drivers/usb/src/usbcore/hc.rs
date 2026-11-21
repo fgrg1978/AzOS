@@ -1,18 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The controller under the core: an xHCI ([`Xhci`]) or a DesignWare USB 2.0
-//! core ([`Dwc2`], Kconfig `USB_DWC2`).
-//!
-//! Both present the model the core is written against (slots, endpoints with
-//! a queue of transfer descriptors, completion events in xHCI's codes, a root
-//! hub of ports whose status reads as PORTSC), so one core, one set of class
-//! drivers and one `usb` task serve either; which one a machine has is the
-//! device tree's (or PCI's) answer at probe time. [`Hc`] dispatches each
-//! call to the controller it holds.
-//!
-//! The controllers are tens of KB, so each is built in place
-//! ([`Hc::init_xhci`], [`Hc::init_dwc2`]): the storage is a union of the two,
-//! and the tag says which one was built.
+//! The controller under the core: an xHCI or a DWC2 (`USB_DWC2`). Both present
+//! slots, transfer-descriptor queues, xHCI completion codes and PORTSC-shaped
+//! port status, so one core serves either. Each is tens of KB and is built in
+//! place in a tagged union ([`Hc::init_xhci`], [`Hc::init_dwc2`]).
 
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::addr_of_mut;
@@ -43,8 +34,7 @@ pub struct Hc<R: Regs, M: Memory, C: Clock> {
     store: Store<R, M, C>,
 }
 
-/// Call `$call` on whichever controller `$hc` holds: `each!` lends it shared,
-/// `each_mut!` exclusively.
+/// Call `$call` on whichever controller `$hc` holds. `each!` lends it shared, `each_mut!` exclusively.
 macro_rules! each {
     ($hc:expr, $c:ident => $call:expr) => {
         match $hc.kind {
@@ -178,8 +168,7 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
             Kind::Dwc2 => true,
         }
     }
-    /// The controller was reset under the core's devices ([`Xhci::reset_pending`]).
-    /// A DWC2 has no reset path: never.
+    /// The controller was reset under the core's devices ([`Xhci::reset_pending`]). A DWC2 never was.
     pub fn reset_pending(&self) -> bool {
         match self.kind {
             Kind::Xhci => self.xhci_ref().reset_pending(),
@@ -258,8 +247,7 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
     pub fn recover_halted(&mut self) -> usize {
         each_mut!(self, c => c.recover_halted())
     }
-    /// End what endpoint `ep` holds now: on return the controller no longer
-    /// touches those buffers, or it is dead and quarantined its memory.
+    /// Stop endpoint `ep`. On return the controller no longer touches its buffers, or it is dead and its memory is quarantined.
     pub fn abort_ep(&mut self, ep: u16) {
         each_mut!(self, c => c.abort_ep(ep))
     }

@@ -1,24 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-command authority for the recovery console (audit U11-5).
+//! Per-command authority for the recovery console.
 //!
 //! The console is a kernel task, and `handlers::cap_check` lets every kernel
-//! task through (`current_user_pt() == 0`), so it cannot be asked. This module
-//! calls the machinery `cap_check` itself calls past that bypass: the console's
-//! own `CapTable` (`azos_caps::cap_store`) and the same predicates the kernel's
-//! endpoint servers use. The table and the decision are `authority_policy.rs`
-//! (host-tested by `tests/host/shell-tests`); only the capability lookup lives
-//! here.
+//! task through (`current_user_pt() == 0`). This module calls what that
+//! bypass skips: the console's `CapTable` (`azos_caps::cap_store`) and the
+//! endpoint predicates. Which row is enforced lives in `authority_policy.rs`;
+//! only the lookup is here.
 //!
-//! The commands this console has that the table names: `reboot` and
-//! `shutdown` (checked on every build), `ota rollback` and `config set
-//! watchdog_ms` (checked under `CONSOLE_LOCKDOWN`, where the console does not
-//! exist; kept for a build that gives the console a signed row). The ring-3
-//! forms of these (`power`, `ota`, `config` endpoints) are checked by the
-//! kernel-hosted interfaces, over the calling image's capability.
+//! `reboot` and `shutdown` are checked on every build. `ota rollback` and
+//! `config set watchdog_ms` are checked under `CONSOLE_LOCKDOWN`, where this
+//! console is absent; the rows stay for a build that gives it a signed one.
+//! Ring-3 `power`, `ota` and `config` are checked on the caller's capability.
 //!
-//! [`seed_console_authority`] mints what `authority_policy::console_seed_ifaces`
-//! names, through the same minter the topology uses for a ring-3 row.
+//! [`seed_console_authority`] mints `authority_policy::console_seed_ifaces`
+//! through the topology's minter.
 
 use azos_abi::cap::{CapKind, CapPerms};
 use azos_caps::cap::CapError;
@@ -35,13 +31,11 @@ pub fn row_enforced(row: &policy::AuthorityRow) -> bool {
     policy::enforced(row, LOCKDOWN)
 }
 
-/// Seed the console's own capability table. Call once, from the recovery task,
-/// before the command loop starts.
+/// Seed the console's capability table once, before the command loop.
 ///
-/// What it mints is `authority_policy::console_seed_ifaces(LOCKDOWN)`:
-/// nothing under the console lockdown (owner round 36), so every checked
-/// command is refused there, `reboot` and `shutdown` included. No task view:
-/// no command of the console lists tasks.
+/// Mints `authority_policy::console_seed_ifaces(LOCKDOWN)`: nothing under
+/// lockdown, so every checked command is refused, `reboot` and `shutdown`
+/// included. No task view: no command lists tasks.
 pub fn seed_console_authority() {
     let tid = azos_sched::current_task_tid();
     let ifaces = policy::console_seed_ifaces(LOCKDOWN);
@@ -50,18 +44,14 @@ pub fn seed_console_authority() {
             "[AUTHORITY] console lockdown: the power, config and ota endpoints \
              withheld — reboot, shutdown and the lockdown rows are refused");
     }
-    // The console's OWN authority over the irreversible effects it still
-    // offers: `WRITE` on the endpoints of `reboot`/`shutdown`, `config set` and
-    // `ota rollback`, the rights the ring-3 tools hold from their rows.
+    // WRITE on the endpoints of the irreversible commands this console still offers.
     for &iface in ifaces {
         let _ = endpoint::kernel_endpoint_cap(tid, CapPerms::WRITE, iface, 0);
     }
 }
 
-/// Write one `SAFETY_CAP_DENIED_TYPED` record for a refused command and
-/// print a refusal line. The printed string ("AUTHORITY ... REFUSED") is
-/// failure-only: a command's success path never prints it, so a gate row can grep for it as proof of the negative case without also
-/// matching the positive one.
+/// One `SAFETY_CAP_DENIED_TYPED` record and a refusal line. The printed
+/// "AUTHORITY ... REFUSED" appears only on failure, so a gate can grep it.
 fn record_denial(cmd: &str) {
     azos_records::kconsoleln!(
         "[AUTHORITY] {} REFUSED: console lacks the endpoint right WRITE", cmd);
@@ -79,13 +69,11 @@ fn console_holds_write(iface: u16) -> bool {
     cap_store::with_table(tid, |t| endpoint::table_holds_host_right(t, iface, CapPerms::WRITE)).unwrap_or(false)
 }
 
-/// The endpoint `WRITE` gate of a table row (`authority_policy::CMD_REBOOT`
-/// and its siblings). A row checked on every build looks the capability up;
-/// a lockdown-only row proceeds without looking off the lockdown. Returns
-/// `true` iff the command may proceed.
+/// Endpoint `WRITE` gate for a table row. An always-checked row looks the
+/// capability up; a lockdown-only row does not, off the lockdown. `true`
+/// when the command may proceed.
 pub fn check_power_row(cmd: &'static str) -> bool {
-    // Look the capability up only when the row is enforced: off the lockdown
-    // nothing changes, not even a table read.
+    // Look up only when the row is enforced: off lockdown, not even a table read.
     let row = policy::row(cmd);
     let enforced = row.map(row_enforced).unwrap_or(false);
     let holds = enforced && row.is_some_and(|r| console_holds_write(r.iface));
@@ -97,30 +85,14 @@ pub fn check_power_row(cmd: &'static str) -> bool {
     }
 }
 
-// No `#[cfg(test)]` module here: `azos_sched`/`azos_ipc`/
-// `azos_drv_*` are the REAL kernel crates and do
-// not host-compile (arch-specific asm, MMIO). The decision itself (which row
-// is enforced, under which switch) is host-tested through
-// `authority_policy.rs` in `tests/host/shell-tests`; what only QEMU can show is
-// the capability lookup. The RED->GREEN proof for `reboot`/`shutdown` is the
-// QEMU canary: comment out the `authority::seed_console_authority()` call in
-// `recovery_run`, boot, run `reboot`, observe `[AUTHORITY] reboot REFUSED` and
-// that `System reboot...` does NOT print; restore the call, observe it proceed.
+// No `#[cfg(test)]` here: `azos_sched`, `azos_ipc` and `azos_drv_*` do not
+// host-compile. Which row is enforced is host-tested via `authority_policy.rs`;
+// the lookup is the QEMU canary — comment out `seed_console_authority` in
+// `recovery_run`, and `reboot` must print `[AUTHORITY] reboot REFUSED` and
+// not `System reboot...`.
 //
-// **Known imprecision, not fixed here.** `table_holds_host_right` answers on the
-// *contained* predicate (`holds_kind_resource_with`, which also refuses a
-// WRITE while degraded-mode containment is armed — see
-// `crates/core/ipc/src/motor_cap.rs`'s own doc on that function). During a
-// containment episode this reads identically to "no capability", so
-// `record_denial` writes a `SAFETY_CAP_DENIED_TYPED` record with
-// `MissingPerms` even though the real cause is containment, not a missing
-// grant — a shape `logger.rs`'s own doc on that record says containment
-// must never produce (`CapError::Contained` is filtered by `is_denial()`
-// on every OTHER path that writes this record). This module cannot filter
-// it the same way because these predicates return `bool`, not
-// `Result<(), CapError>` — unlike the single-cap `get`/`get_uncontained`,
-// they do not distinguish "absent" from "contained". Fixing this needs a
-// `crates/core/ipc` change (not this front's) or a second, containment-aware
-// call here. Rare in practice — the false denial fires only inside an
-// already-degraded episode — but it is a real small mismeasurement of
-// "why", not just "whether".
+// `table_holds_host_right` is the contained predicate, so during containment
+// it looks like a missing grant. `record_denial` then writes
+// `SAFETY_CAP_DENIED_TYPED` with `MissingPerms`, which other paths never do
+// for `CapError::Contained` (`is_denial()` filters it). These predicates
+// return `bool`, so absent and contained are the same answer here.

@@ -103,8 +103,6 @@ fn claim_addr_of(base: usize, context: usize) -> usize {
     base.wrapping_add(0x20_0004).wrapping_add(context << 12)
 }
 
-// ---- MMIO helpers (same volatile pattern as UART) ----
-
 #[inline(always)]
 fn mmio_read32(addr: usize) -> u32 {
     unsafe { core::ptr::read_volatile(addr as *const u32) }
@@ -115,24 +113,15 @@ fn mmio_write32(addr: usize, val: u32) {
     unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
 }
 
-// ---- Public API ----
-
 /// The sources this kernel tracks (Kconfig `PLIC_MAX_SOURCES`): the tables
 /// below are sized by it; which of them exist is [`init_global`]'s probe.
 pub const MAX_IRQS: u32 = azos_limits::PLIC_MAX_SOURCES as u32;
 
-/// Initialize the PLIC for `hart`: the global half once ([`init_global`]),
-/// then this hart's own context ([`init_hart`]).
+/// Global half once ([`init_global`]), then this hart's context ([`init_hart`]).
 ///
-/// Every hart that takes supervisor external interrupts calls this (the boot
-/// hart in its interrupt bring-up, each secondary in `secondary_main`).
-/// Before, it rewrote every source's priority to 1 on each call: priorities
-/// are global, so a second call — a secondary's init, or any later re-init —
-/// unmasked the ring-3 lines `user_irq` holds masked at priority 0 until
-/// their ACK.
-///
-/// `ring3_owned` says whether a source belongs to ring 3 (`user_irq::owned`,
-/// which lives above this crate); see [`init_global`].
+/// Priorities are global. A second call must not rewrite them: ring 3 holds
+/// its lines at priority 0 until ACK, and a rewrite would unmask them.
+/// `ring3_owned` is `user_irq::owned`.
 pub fn init(hart: u32, ring3_owned: fn(u32) -> bool) {
     init_global(ring3_owned);
     init_hart(hart);
@@ -149,15 +138,9 @@ const IMPL_WORDS: usize = (MAX_IRQS as usize).div_ceil(32);
 /// 1..=95 (`riscv,ndev = <0x5f>`) against [`MAX_IRQS`] = 128.
 static IMPLEMENTED: [AtomicU32; IMPL_WORDS] = [const { AtomicU32::new(0) }; IMPL_WORDS];
 
-/// The global half of [`init`], effective ONCE: every source's priority to 1
-/// ("may interrupt" at threshold 0) and the implemented-source probe. A
-/// second call returns at once, and a source ring 3 owns is skipped even on
-/// the first (its priority is `user_irq`'s mask: 0 until its ACK), which
-/// `ring3_owned` tells.
-///
-/// Runs at boot before any ring-3 bind, so the probe's read-back cannot race
-/// the external-interrupt handler's mask of a live line — which a read-back
-/// at bind time would.
+/// Once: priority 1 on every source ring 3 does not own, and the
+/// implemented-source probe (priority is WARL; an unimplemented source reads
+/// back 0). Before any ring-3 bind, so the read-back cannot race a mask.
 pub fn init_global(ring3_owned: fn(u32) -> bool) {
     if GLOBAL_DONE.swap(true, Ordering::AcqRel) || base() == 0 {
         return;
@@ -173,11 +156,8 @@ pub fn init_global(ring3_owned: fn(u32) -> bool) {
     }
 }
 
-/// The per-hart half of [`init`]: this hart's S-mode context accepts every
-/// priority above 0 (threshold 0; OpenSBI leaves it at 7, "mask all"). The
-/// context's enable bits are left alone: they are the routing
-/// (`user_irq::bind`), and a re-init must not drop it. No-op when `hart` has
-/// no S-mode context ([`s_context`]).
+/// Threshold 0. OpenSBI leaves 7, which masks everything. Enable bits stay:
+/// they are `user_irq::bind`'s routing. No-op with no S-mode context.
 pub fn init_hart(hart: u32) {
     if let Some(addr) = threshold_addr(hart) {
         mmio_write32(addr, 0);
@@ -205,13 +185,9 @@ pub fn set_priority(irq: u32, priority: u32) {
     mmio_write32(priority_addr(irq), priority & 0x7);
 }
 
-/// Serialises the read-modify-write of the enable words. Each context's
-/// enable bits share 32-bit words, and they change at run
-/// time from any hart: a ring-3 bind routes its line to the binding task's
-/// hart (`user_irq::bind`), and [`complete`] toggles a bit a concurrent
-/// re-route cleared. Linux holds `plic_handler::enable_lock` for the same
-/// reason. Taken with interrupts off: [`complete`] takes it from the
-/// external-interrupt handler.
+/// One lock for every context's enable word: a bind and a completion can
+/// both change the same 32-bit word. [`complete`] takes it from the
+/// external-interrupt handler, so the lock also clears interrupts.
 static ENABLE_LOCK: AtomicBool = AtomicBool::new(false);
 
 fn with_enable_lock<R>(f: impl FnOnce() -> R) -> R {
@@ -273,20 +249,13 @@ fn claim_cold(hart: u32) -> u32 {
     }
 }
 
-/// Signal completion of interrupt handling.
+/// Complete `irq` on `hart`.
 ///
-/// # A source disabled for this context between claim and complete
-///
-/// Per the PLIC spec: "If the completion ID does not match an interrupt
-/// source that is currently enabled for the target, the completion is
-/// silently ignored." That happens when a ring-3 line is re-routed to
-/// another hart (`user_irq::bind`, which disables the old context first)
-/// while this hart has it claimed. Skipping the write — what this function
-/// used to do — leaves the source claimed at the gateway forever: it never
-/// interrupts again. Linux's `plic_irq_eoi` enables the source for this
-/// context, writes the completion, and disables it again; so does this, under
-/// [`ENABLE_LOCK`]. The common path (bit set) is unchanged: one read, one
-/// write.
+/// The PLIC ignores a completion id that is not enabled for the target.
+/// A ring-3 re-route (`user_irq::bind`) disables the old context while this
+/// hart still has the source claimed; skipping the write then leaves it
+/// claimed at the gateway forever. The disabled path enables, completes and
+/// disables again, under [`ENABLE_LOCK`].
 pub fn complete(hart: u32, irq: u32) {
     if irq == 0 || irq >= MAX_IRQS { return; }
     let context = match cached(hart) {
@@ -297,7 +266,6 @@ pub fn complete(hart: u32, irq: u32) {
     let base = base();
     let (addr, caddr) = (enable_addr_of(base, context, irq), claim_addr_of(base, context));
     let bit  = 1u32 << (irq % 32);
-    // Re-read enable register from hardware (not a cached software flag).
     if mmio_read32(addr) & bit != 0 {
         mmio_write32(caddr, irq);
     } else {
@@ -315,7 +283,7 @@ fn complete_cold(hart: u32, irq: u32) {
     }
 }
 
-/// [`complete`]'s rare half, out of line so the common path stays as it was.
+/// [`complete`]'s rare half, out of line.
 #[inline(never)]
 fn complete_disabled(addr: usize, caddr: usize, irq: u32) {
     let bit = 1u32 << (irq % 32);

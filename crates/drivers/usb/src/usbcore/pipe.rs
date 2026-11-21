@@ -1,20 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Pipes: the data path of a class driver.
-//!
-//! A pipe is a pair of `Queue` rings. The class driver pushes [`Transfer`]s
-//! into the submission ring and pops [`Completion`]s from the completion ring;
-//! the USB core is the other end of both (`Queue` hands out one producer and
-//! one consumer, so a second writer cannot exist). A transfer names a buffer
-//! by its bus address: the buffer is the class driver's own (a MemObj it
-//! mapped through the device's DMA domain), the core never allocates for it
-//! and never copies, and a buffer the controller cannot reach is refused with
-//! [`Status::Bounce`], not bounced behind the driver's back.
-//!
-//! The ring depth ([`PIPE_DEPTH`], Kconfig `USB_PIPE_DEPTH`) is also the most
-//! transfers a driver may have outstanding (submitted and not yet reaped):
-//! the core pulls a submission only while the completion ring has room for it
-//! to finish, so a completion is never dropped.
+//! A pipe is a pair of `Queue` rings: the driver submits [`Transfer`]s and reaps
+//! [`Completion`]s. Buffers are the driver's, named by bus address; one the
+//! controller cannot reach is [`Status::Bounce`], not copied. Depth
+//! ([`PIPE_DEPTH`]) caps outstanding transfers: a submission is pulled only
+//! while the completion ring can hold it.
 
 use azos_rings::{Consumer, Full, Producer, Queue};
 
@@ -32,8 +22,7 @@ pub struct Transfer {
     /// Returned in the completion.
     pub tag: u32,
     pub dir: Dir,
-    /// The setup packet, for a control pipe; ignored otherwise (the
-    /// direction is then the setup's).
+    /// Setup packet of a control pipe; ignored otherwise (the setup's direction is used).
     pub setup: [u8; 8],
     /// Bus address of the buffer, `len` bytes.
     pub buf: u64,
@@ -44,11 +33,9 @@ pub struct Transfer {
 pub enum Status {
     /// Done; `actual` bytes moved (fewer than asked is a short packet).
     Ok,
-    /// The endpoint stalled. The device side is cleared with
-    /// CLEAR_FEATURE(ENDPOINT_HALT) on the control pipe.
+    /// Endpoint stalled. Clear the device side with CLEAR_FEATURE(ENDPOINT_HALT) on the control pipe.
     Stall,
-    /// More data than the buffer held, or the device sent a packet it should
-    /// not have.
+    /// More data than the buffer held, or a packet the device should not have sent.
     Babble,
     /// A bus error that persisted through the controller's retries.
     Transaction,
@@ -71,8 +58,7 @@ pub struct Completion {
     pub actual: u32,
 }
 
-/// The two rings of a pipe. The kernel keeps `MAX_PIPES` of them in static
-/// memory; the pipe table of the core indexes them.
+/// The two rings of a pipe, indexed by the core's pipe table.
 pub struct PipeRings {
     pub(crate) sq: Queue<Transfer, PIPE_DEPTH>,
     pub(crate) cq: Queue<Completion, PIPE_DEPTH>,
@@ -98,8 +84,7 @@ pub struct PipeEnd<'q> {
 }
 
 impl<'q> PipeEnd<'q> {
-    /// Take the driver's ends of `rings`. `None` while a previous holder still
-    /// has either end.
+    /// The driver's ends of `rings`. `None` while a previous holder still has either end.
     pub fn take(rings: &'q PipeRings, id: u8) -> Option<PipeEnd<'q>> {
         let sq = rings.sq.producer()?;
         let cq = rings.cq.consumer()?;

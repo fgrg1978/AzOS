@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Arm speculation mitigations (config/axes/Kconfig.security, `A64_MIT_*`):
-//! what this core is exposed to, from its ID registers first and the MIDR
-//! tables only for what has no register bit, what the firmware offers for the
-//! rest, and what the kernel does about it. The aarch64 twin of
-//! `arch-x86_64/src/ext/mitigations.rs`.
+//! Arm speculation mitigations (`A64_MIT_*`): ID registers first, MIDR tables
+//! only where no register bit exists, then what the firmware offers.
 //!
-//! Everything is decided PER CORE: `boot.S` runs it on every CPU, the
-//! secondaries included, so a big.LITTLE part gets the verdict of each core
-//! type from that core's own MIDR and ID registers.
+//! Per core: `boot.S` runs this on every CPU, so a big.LITTLE part is judged
+//! from that core's own MIDR and ID registers.
 //!
 //! | bug (Kconfig)               | the CPU / firmware says                 | the kernel                  |
 //! |-----------------------------|-----------------------------------------|-----------------------------|
@@ -28,35 +24,23 @@
 //! |                             | unlisted, WORKAROUND_3 = -2 / absent    | not affected                |
 //! |                             | anything else                           | not affected                |
 //!
-//! OPEN means the tree has no mitigation for it yet: probe prints it as
-//! vulnerable, `require` refuses the boot (on a secondary, the power-off).
-//! The three OPEN rows are mitigations that run on EVERY entry from EL0: the
-//! SMCCC `ARCH_WORKAROUND_1` call (Spectre v2), `clrbhb` and the branch
-//! history clearing loop (Spectre-BHB, or `ARCH_WORKAROUND_3`). They belong in
-//! the lower-EL vector slots of `kernel/src/entry/aarch64/asm/trap_entry.S`
-//! and cost a few instructions (a firmware call for WORKAROUND_1/3) per EL0
-//! entry; they are not written. The firmware column only decides what the
-//! reason line says: "the firmware offers it" is a different gap from "nothing
-//! to call".
+//! OPEN: no mitigation in this tree. `probe` prints vulnerable; `require`
+//! refuses the boot (a secondary powers off). The three OPEN rows run on
+//! every EL0 entry (`ARCH_WORKAROUND_1`, `clrbhb`, the BHB loop or
+//! `ARCH_WORKAROUND_3`) and are not in `trap_entry.S` yet. "Firmware offers
+//! it" and "nothing to call" are different gaps.
 //!
-//! What the kernel does once per CPU, [`apply_this_cpu`]: `PSTATE.SSBS` = 0 on
-//! a core with FEAT_SSBS, so a load never bypasses an older store to the same
-//! address, kernel and ring 3 alike (EL0 starts with SSBS = 0 as well; the
-//! user-controlled bit is not exposed); or, on a core without it, the firmware
-//! call `SMCCC_ARCH_WORKAROUND_2(1)`, which keeps the firmware's mitigation on
-//! for this PE until it is turned off (it never is).
+//! [`apply_this_cpu`], once per CPU: `PSTATE.SSBS` = 0 where FEAT_SSBS exists
+//! (a load must not bypass an older store; EL0 starts at 0 and the bit is not
+//! exposed), else `SMCCC_ARCH_WORKAROUND_2(1)`, left on for the life of the PE.
 //!
-//! The firmware is asked only when the answer matters (a core that needs a
-//! workaround and has no bit for it) and only through `PSCI_FEATURES` first:
-//! QEMU's PSCI shim answers PSCI function ids only, and an `HVC` or `SMC` with
-//! any other id would be an undefined instruction there.
+//! The firmware is asked only when a core needs a workaround and has no bit,
+//! and only after `PSCI_FEATURES`: QEMU's PSCI shim treats any other id as an
+//! undefined instruction.
 //!
-//! The MIDR lists are Linux's (arch/arm64/kernel/proton-pack.c:
-//! `spectre_v2_safe_list`, `spectre_v4_safe_list`, `spectre_bhb_loop_affected`)
-//! as remembered, Arm cores only, not machine-checked against Arm's Cache
-//! Speculation Issues update; a core on no list reads as unaffected by BHB.
-//! The host tests pin what the tables say, not what Arm says. Audit them
-//! before relying on a verdict for a core this table has never seen.
+//! MIDR lists follow Linux `proton-pack.c` (`spectre_v2_safe_list`,
+//! `spectre_v4_safe_list`, `spectre_bhb_loop_affected`), Arm cores only. A
+//! core on no list reads as unaffected by BHB. The host tests pin the tables.
 
 use azos_arch_api::isa::ExtPolicy;
 

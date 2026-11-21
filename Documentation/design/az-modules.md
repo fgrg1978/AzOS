@@ -55,6 +55,7 @@ The object carries one non-allocated note, `.note.azos.module` (owner
 | `caps` | The grants it asks for (`az::grant`: `I2C`, `MMIO`, `IRQ`, `DMA`) |
 | `class` | `NORMAL`, `RT`, `BEFORE_DEVHOST`, `SAFETY_READ` (`az::class`) |
 | `placements` | The placements it allows: `STATIC` (`y`), `KERNEL` (`d`), `RING3` (`m`) |
+| `hardening` | The build defences the object was compiled with (`az::hardening`: `LANDING_PADS`, `RETURN_SIGNED`, `INDIRECT_THUNK`), written by `make az`; an unknown bit refuses the note |
 | `latency_budget_us`, `irq_rate_hz`, `ops_per_period` | What the automatic choice weighs |
 | `name` | Up to 16 printable bytes |
 
@@ -88,7 +89,9 @@ does, and the contract lints check both backends.
 - **Import table** (`azos_drvkit::az::SYMBOLS`), versioned `ABI_MAJOR`.
   `ABI_MINOR` (`0.1`), a surface of its own outside the ABI v1 freeze. A
   symbol is only added, with the minor that added it; changing one is a new
-  major.
+  major. A module has stubs for the symbols of its own minor only
+  (`azos_azmod::admit`), so a symbol a later minor adds changes neither its
+  relocated text nor its signed binding.
 
 | Symbol | Signature | Grant |
 |---|---|---|
@@ -163,7 +166,7 @@ p99.9 of (a) and (b) into the board's placement inputs.
 
 `azos_azmod::Host` is the host's half; the host process supplies the kernel
 calls, its memory, its kit functions and its row's grants
-(`azos_azmod::Platform`). The module window (`LX_MODULE_WINDOW_*`) is split
+(`azos_azmod::Platform`). The module window (`AZ_MODULE_WINDOW_*`) is split
 into two slots: the running module's and its replacement's.
 
 - **Load**: `DOMAIN_MODULE_VERIFY` first (the kernel's verdict on the file
@@ -242,12 +245,12 @@ anywhere else, or written after its relocation, never runs.
 
 The text depends on its slot alone: an import resolves to a kit stub at the
 end of the module's text (`azos_azmod::stubs`, one 16-byte indirect jump per
-kit symbol: `jmp [rip+d]`, `adrp/ldr/br x16`, `auipc/ld/jr t3`) through a
+kit symbol of the module's minor: `jmp [rip+d]`, `adrp/ldr/br x16`, `auipc/ld/jr t3`) through a
 word of a table at the end of its data, which the host fills with its kit
 functions' addresses. A host rebuild does not invalidate a module. The
 signing tool computes the digests with the code a host loads with
 (`az_bind`, `azos_azmod::bind_slot`) for the window and page size of the
-configuration (`LX_MODULE_WINDOW_BASE`, `LX_MODULE_WINDOW_SIZE`,
+configuration (`AZ_MODULE_WINDOW_BASE`, `AZ_MODULE_WINDOW_SIZE`,
 `PAGE_SHIFT`); a host with another layout refuses the module before it asks
 the kernel (`Refusal::Binding`), and so does one whose relocated text is not
 the bound one.
@@ -293,8 +296,12 @@ host loads, built once for both rings, and the same lifecycle
   needs and ring 3 runs as it is, since the kit and the class exports pass
   integers only. Its text is relative to itself and its data (aarch64 and
   riscv64 static, x86_64 PIE with PLT calls), and every function starts with
-  a landing pad (`bti c`, `endbr64`). The tool refuses an object that names
-  an FP or SIMD register.
+  a landing pad (`bti c`, `endbr64`). It is built with the strictest
+  defences any kernel of the ISA has, so one object serves every placement:
+  aarch64 `bti,pac-ret`, x86_64 IBT and retpolines of its own (the kernel's
+  thunk is out of a ring-3 module's reach). The tool writes them into the
+  note's `hardening` byte, and refuses an object that names an FP or SIMD
+  register or that claims retpolines and still branches indirectly.
 - **Verification.** The same checks as `DOMAIN_MODULE_VERIFY`, on the file in
   kernel memory and before any byte of the payload is parsed
   (`module_ops::verify_az_kernel`): a module key and no other role's key, a
@@ -302,6 +309,14 @@ host loads, built once for both rings, and the same lifecycle
   A refusal is recorded. A driver on the safety-read list is refused by its
   signed name, whatever its note says, and the admission at `KERNEL` refuses
   a note that does not allow the kernel or a class that must be linked in.
+  A module whose `hardening` lacks a defence the kernel was built with
+  (`A64_BTI`, `A64_PAUTH`, `X86_CET_IBT` not `n`; `X86_MIT_SPECTRE_V2` =
+  probe, the thunk build) is refused before anything is written
+  (`Refusal::Hardening`, the missing bits); a ring-3 host requires none.
+  The byte is the signer's attestation of its build: the host checks
+  landing pads only at the entry and the class exports and `RETURN_SIGNED`
+  not at all, so it is as trustworthy as the module key. A new bit is a new
+  kit minor (an older host refuses the note).
 - **Where it runs.** RAM reserved at boot (`AZ_KMOD_POOL_KIB`, two slots: the
   running module's and its replacement's), reached only through the RAM map,
   whose megapages over it are split then, while one CPU runs; afterwards only
@@ -314,8 +329,11 @@ host loads, built once for both rings, and the same lifecycle
 - **W^X.** The slot is read-write and not executable while the text is
   relocated; then the kit stubs are rewritten into direct branches to the
   kernel's kit functions (`stubs::direct`: a relative branch in reach, else
-  the address as a literal of the text, `movabs r11` on x86_64 and `ldr x16`
-  on aarch64; riscv64 out of `auipc` reach keeps the table stub), and only
+  the address as a literal of the text, `movabs r11` then a direct jump to
+  the module's own retpoline (`__llvm_retpoline_r11`) on x86_64, and
+  `ldr x16` on aarch64; riscv64 out of `auipc` reach keeps the table stub; a
+  kernel that requires `INDIRECT_THUNK` refuses a far x86_64 stub with no
+  retpoline to go through), and only
   then is the text flipped to read-execute (`kmod_set_exec`: each leaf read
   back, every CPU's TLB entry shot down, the data cache cleaned and every
   CPU's instruction fetch synchronised). The RAM map is the frames' only
@@ -369,7 +387,10 @@ byte for byte, canary `ring0-bound-base-canary`), `ring0_kit_calls_are_direct`,
 `ring0_text_never_wx` (canary `ring0-exec-early-canary`),
 `ring0_unload_revokes_all` (canary `ring0-unload-keeps-grant-canary`),
 `ring0_replace_swaps_slots`, `ring0_refuses_linked_only` (canary
-`placement-ignored-canary`), `ring0_needs_landing_pads`; QEMU (`drvkaz_row`)
+`placement-ignored-canary`), `ring0_needs_landing_pads`,
+`ring0_refuses_weaker_module` (canary `hardening-ignored-canary`),
+`ring0_far_stub_needs_retpoline` (the far x86_64 stub, canary
+`far-stub-bare-canary` on `ring0_kit_calls_are_direct`); QEMU (`drvkaz_row`)
 `drivers: INA219.AZ in ring 0` (load, readings, then replace, unload and
 load again), `drivers: tampered .az refused in ring 0`.
 
@@ -382,7 +403,14 @@ module; a good replace swaps slots; the automatic choice; and the module's
 code run on the host against a fake chip next to the linked chip logic (the
 same records and the same register writes). Canaries:
 `unload-keeps-data-canary`, `replace-unloads-first-canary`,
-`import-any-canary`, `kit-major-ignored-canary`. `tests/host/seccomp-tests`
+`import-any-canary`, `kit-major-ignored-canary`. The kit minor:
+`older_minor_keeps_its_text` (the suite's host table has one
+symbol of the next minor, `azos_azmod/kit-grown-fixture`; canary
+`kit-stubs-all-canary`). The hardening byte: `module_declares_its_build`,
+`hardening_byte_round_trips`, `unknown_hardening_bit_is_refused` (canary
+`hardening-bits-unchecked-canary`). The kit table: `kit_table_is_frozen`
+(the published order), `minor_zero_imports_refused` (canary
+`import-since-ignored-canary`). `tests/host/seccomp-tests`
 with and without `az-modules`. QEMU (`tools/gate/ci_check.sh`, `drvaz_row`):
 the INA219 served from the module, and a tampered module refused.
 
@@ -399,7 +427,8 @@ the INA219 served from the module, and a tampered module refused.
 - The administrator's surface for a ring-0 replace or unload: an IDL op of an
   endpoint the kernel serves (no new syscall number under the freeze).
 - Kit stubs out of reach of the image: on x86_64 (the image in the top 2 GiB,
-  the pool in the RAM map) a stub is `movabs r11; jmp r11`, an indirect
-  branch the kernel's retpoline setting does not cover; on riscv64 with a
+  the pool in the RAM map) a stub goes through the module's own retpoline,
+  never patched to a plain jump the way the kernel's thunk is under eIBRS
+  (20-30 cycles a kit call); on riscv64 with a
   slid image it stays indirect through the table word, a writable pointer on
   the ring-0 path. A pool within ±2 GiB of the image would make both direct.

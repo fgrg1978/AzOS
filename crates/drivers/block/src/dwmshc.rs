@@ -1,65 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// SD card driver for the Synopsys DesignWare Mobile Storage Host Controller
-// (DW_mshc), the StarFive JH7110's SDIO blocks (`starfive,jh7110-mmc`,
-// `jh7110.dtsi`: `mmc0@16010000` is the eMMC, `mmc1@16020000` the microSD
-// socket of the VisionFive 2).
+// DesignWare MSHC for the StarFive JH7110 (`starfive,jh7110-mmc`): `mmc1` is
+// the VisionFive 2 microSD. Register offsets follow U-Boot `include/dwmmc.h`;
+// bits marked databook are not in that header (CTRL.INT_ENABLE, CMD.SEND_INIT,
+// IDSTS bits other than TI/RI, HCON fields other than ADDR_CONFIG).
 //
-// SOURCES. Nothing here has run on silicon, and there is no QEMU model of this
-// IP. The pinned Linux tree (v7.2.9, sparse) does not carry
-// `drivers/mmc/host/dw_mmc*`; the register file was checked against U-Boot
-// 2025.07 (the pinned tree, `third_party/u-boot`: `include/dwmmc.h` and
-// `drivers/mmc/dw_mmc.c`, which lists `starfive,jh7110-mmc` among its
-// matches in `drivers/mmc/snps_dw_mmc.c`), and the board facts (clocks
-// `biu`/`ciu`, interrupts 74/75, `cd-gpios` on mmc1, `non-removable` on mmc0)
-// against the local `jh7110.dtsi` and `jh7110-starfive-visionfive-2.dtsi`.
-// Each constant below says "U-Boot" when that source has it. What U-Boot does
-// not have and this file uses anyway is marked "databook": the Synopsys
-// DesignWare Cores Mobile Storage Host databook, from memory of its register
-// descriptions, NOT re-read here:
-//   - CTRL.INT_ENABLE (bit 4), the global interrupt enable;
-//   - CMD.SEND_INIT (bit 15), the 80 initialisation clocks before CMD0;
-//   - the IDSTS bits other than TI/RI (FBE, DU, CES, NI, AI) and their
-//     IDINTEN enables;
-//   - the HCON fields other than ADDR_CONFIG (bit 27).
-//
-// What it does. The controller is driven by its internal DMA controller
-// (IDMAC): per request the driver builds a descriptor chain over bounce pages
-// (a chained descriptor holds one buffer: DES0 control, DES1 size, DES2 buffer
-// address, DES3 next descriptor, the layout the databook calls dual-buffer
-// used in chain mode, `CH=1`, as U-Boot does; HCON.ADDR_CONFIG selects the
-// 32-bit form or the 64-bit form with its own offsets), points DBADDR at it,
-// enables the IDMAC and issues the command. The CPU never touches the FIFO
-// data port. The bounce pages and the chain sit below 4 GiB and are bracketed
-// with the DMA domain's cache maintenance, because the controller is not
-// coherent with the CPU.
-//
-// Init (`init_on`): controller reset, PWREN, FIFOTH from the power-on RX
-// watermark, IDMAC reset, 400 kHz, CMD0 (with the initialisation clocks), CMD8,
-// CMD55+ACMD41 until the card is powered up (bounded, one second), CMD2, CMD3,
-// CMD9 (the capacity comes from the CSD, not a constant), CMD7, CMD16 on a
-// standard-capacity card, CMD55+ACMD6 (4-bit, CTYPE), 25 MHz, then CMD6
-// high speed (a 64-byte data read through the same IDMAC path) and 50 MHz when
-// the card offers it. No UHS, no tuning, no `starfive,sysreg` sample phase.
-//
-// Requests: CMD17/CMD24 for one sector, CMD18/CMD25 for more followed by an
-// explicit CMD12 (U-Boot's way: no auto-stop). A command is complete when
-// RINTSTS says so; a data command also when the IDMAC reports TI/RI. A card
-// that is busy after a write is waited out through STATUS.DATA_BUSY, bounded.
-//
-// Completion. `harvest` reads RINTSTS and IDSTS, clears exactly the bits it
-// read (write-1-to-clear: an event raised in between stays pending) and ORs
-// them into `EVENTS`. The interrupt handler (`irq`) and a polling waiter both
-// call it. Until the kernel wires the line (`set_irq_mode`) a waiter spins on
-// RINTSTS; afterwards it sleeps with the device-wait pattern
-// (`azos_drv_api::block::DeviceWait`: list the task, fence, look again, only
-// then block) for at most one slice at a time and until the request's deadline,
-// and the handler wakes it by TID. Every wait is bounded by the request's
-// deadline.
-//
-// The register file is reached through [`Mmio`]: the kernel's [`Window`] is the
-// node's MMIO window, the host test (`tests/host/drivers-tests`) drives the
-// very same functions over a register model of the controller and a card.
+// IDMAC, not the FIFO: a descriptor chain over bounce pages below 4 GiB
+// (chain mode, `CH=1`; HCON.ADDR_CONFIG picks 32- or 64-bit layout),
+// cache-maintained because the controller is not coherent. CMD18/CMD25 stop
+// with an explicit CMD12. `harvest` clears exactly the RINTSTS/IDSTS bits it
+// read. After `set_irq_mode` the waiter sleeps at most one slice at a time,
+// bounded by the request deadline.
 
 use crate::dev_queue::{DevQueue, IrqHooks, Turn};
 use crate::sd_csd::csd_bits;
@@ -69,7 +20,6 @@ use azos_drv_api::block::{DeviceWait, FlushError};
 use azos_drvkit::{Mmio, Window};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-// ── Registers (U-Boot `include/dwmmc.h`, offsets and bits) ───────────────────
 const CTRL: usize = 0x000;
 const PWREN: usize = 0x004;
 const CLKDIV: usize = 0x008;
@@ -91,12 +41,12 @@ const STATUS: usize = 0x048;
 const FIFOTH: usize = 0x04C;
 const HCON: usize = 0x070;
 const BMOD: usize = 0x080;
-// IDMAC registers, 32-bit descriptor mode (U-Boot `DWMCI_DBADDR` ..).
+// 32-bit IDMAC: DBADDR, then IDSTS and IDINTEN.
 /// Descriptor base address (the low word in 64-bit mode too).
 const DBADDR: usize = 0x088;
 const IDSTS32: usize = 0x08C;
 const IDINTEN32: usize = 0x090;
-// IDMAC registers, 64-bit descriptor mode (U-Boot `DWMCI_DBADDRU` ..).
+// 64-bit IDMAC uses the same window; DBADDRU sits at 0x08C.
 const DBADDRU64: usize = 0x08C;
 const IDSTS64: usize = 0x090;
 const IDINTEN64: usize = 0x094;
@@ -105,7 +55,6 @@ const IDINTEN64: usize = 0x094;
 /// `dwmci_init_dma`).
 const HCON_ADDR64: u32 = 1 << 27;
 
-// CTRL (U-Boot).
 const CTRL_RESET: u32 = 1 << 0;
 const CTRL_FIFO_RESET: u32 = 1 << 1;
 const CTRL_DMA_RESET: u32 = 1 << 2;
@@ -115,7 +64,6 @@ const CTRL_DMA_EN: u32 = 1 << 5;
 const CTRL_IDMAC_EN: u32 = 1 << 25;
 const CTRL_RESET_ALL: u32 = CTRL_RESET | CTRL_FIFO_RESET | CTRL_DMA_RESET;
 
-// CMD (U-Boot).
 const CMD_RESP_EXP: u32 = 1 << 6;
 const CMD_RESP_LEN: u32 = 1 << 7;
 const CMD_CHECK_CRC: u32 = 1 << 8;
@@ -129,22 +77,18 @@ const CMD_UPD_CLK: u32 = 1 << 21;
 const CMD_USE_HOLD: u32 = 1 << 29;
 const CMD_START: u32 = 1 << 31;
 
-// CLKENA (U-Boot).
 const CLKENA_ENABLE: u32 = 1 << 0;
 const CLKENA_LOW_PWR: u32 = 1 << 16;
 
-// CTYPE (U-Boot).
 const CTYPE_4BIT: u32 = 1 << 0;
 
-// STATUS (U-Boot): the card holds DAT0 low.
+// The card holds DAT0 low.
 const STATUS_DATA_BUSY: u32 = 1 << 9;
 
-// BMOD (U-Boot).
 const BMOD_SWR: u32 = 1 << 0;
 const BMOD_FB: u32 = 1 << 1;
 const BMOD_DE: u32 = 1 << 7;
 
-// RINTSTS bits (U-Boot `DWMCI_INTMSK_*`).
 const RI_RE: u32 = 1 << 1;
 const RI_CDONE: u32 = 1 << 2;
 const RI_DTO: u32 = 1 << 3;
@@ -164,7 +108,7 @@ const RI_ERR: u32 =
 /// card-detect bit belong to a PIO driver).
 const RI_MASK: u32 = RI_CDONE | RI_DTO | RI_ERR;
 
-// IDSTS / IDINTEN bits: TI and RI are U-Boot's; the rest is the databook's.
+// TI and RI are in U-Boot; the other IDSTS bits are databook-only.
 const ID_TI: u32 = 1 << 0;
 const ID_RI: u32 = 1 << 1;
 const ID_FBE: u32 = 1 << 2;
@@ -181,7 +125,6 @@ const EV_DTO: u32 = RI_DTO;
 const EV_DMA_DONE: u32 = (ID_TI | ID_RI) << 16;
 const EV_ERR: u32 = RI_ERR | (ID_ERR << 16);
 
-// IDMAC descriptor control word (U-Boot `DWMCI_IDMAC_*`).
 const DES0_OWN: u32 = 1 << 31;
 /// Disable interrupt on completion: the descriptor raises no IDSTS TI/RI.
 const DES0_DIC: u32 = 1 << 1;
@@ -191,10 +134,8 @@ const DES0_LD: u32 = 1 << 2;
 const DESC32_BYTES: usize = 16;
 const DESC64_BYTES: usize = 32;
 
-// FIFOTH (U-Boot `MSIZE`, `RX_WMARK`, `TX_WMARK`).
 const FIFOTH_RX_SHIFT: u32 = 16;
 
-// ── SD commands (SD Physical Layer spec) ─────────────────────────────────────
 const CMD_GO_IDLE: u32 = 0;
 const CMD_ALL_SEND_CID: u32 = 2;
 const CMD_SEND_RCA: u32 = 3;
@@ -235,7 +176,6 @@ const STATE_TRAN: u32 = 4;
 const STATE_RCV: u32 = 6;
 const STATE_PRG: u32 = 7;
 
-// ── Timeouts and sizes ───────────────────────────────────────────────────────
 /// A command's Command Done: a 48-bit exchange at 400 kHz is ~0.2 ms.
 const CMD_TIMEOUT_US: u64 = 100_000;
 /// A data command's data over (the whole chunk).
@@ -273,7 +213,6 @@ const MAX_XFER_BLOCKS: u32 = (XFER_PAGES * PAGE / 512) as u32;
 /// The highest address a 32-bit IDMAC descriptor can name (inclusive).
 const DMA_MASK_32: u64 = u32::MAX as u64;
 
-// ── What went wrong ──────────────────────────────────────────────────────────
 /// Why a command or a transfer did not complete.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fault {
@@ -286,11 +225,6 @@ pub enum Fault {
     /// The driver's own deadline passed with no event.
     Deadline,
 }
-
-// ── Register access ──────────────────────────────────────────────────────────
-// The controller's register file is a `Mmio`, all 32-bit: the window of the
-// bound node in the kernel, a model of the controller and the card in the host
-// test.
 
 /// The controller's window at `base`, the node the hardware bus mapped (`attach`).
 fn hw(base: usize) -> Window {
@@ -333,11 +267,8 @@ fn delay_us(us: u64) {
     }
 }
 
-// ── The one controller ───────────────────────────────────────────────────────
-// The driver serves ONE controller: the microSD socket. The VisionFive 2's
-// other block, `mmc0`, is the eMMC (`non-removable` in the board tree) and
-// needs the eMMC init (CMD1, EXT_CSD) this driver does not have; the probe arm
-// refuses it (`attach` is for a removable SD slot).
+// One controller: the microSD socket. `mmc0` is eMMC (CMD1, EXT_CSD), which
+// this driver does not speak; the probe refuses it.
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static LINE: AtomicU32 = AtomicU32::new(u32::MAX);
 static CIU_HZ: AtomicU32 = AtomicU32::new(0);
@@ -386,7 +317,6 @@ pub fn attached() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-// ── Card state ───────────────────────────────────────────────────────────────
 static READY: AtomicBool = AtomicBool::new(false);
 static IS_SDHC: AtomicBool = AtomicBool::new(false);
 static RCA: AtomicU32 = AtomicU32::new(0);
@@ -418,7 +348,6 @@ pub fn high_speed() -> bool {
     HIGH_SPEED.load(Ordering::Acquire)
 }
 
-// ── Completion events and the interrupt ──────────────────────────────────────
 static HOOKS: AtomicPtr<IrqHooks> = AtomicPtr::new(core::ptr::null_mut());
 
 fn hooks() -> Option<&'static IrqHooks> {
@@ -684,7 +613,6 @@ pub fn irq_counts() -> (u32, u32) {
     (IRQ_TAKEN.load(Ordering::Relaxed), IRQ_SLEPT.load(Ordering::Relaxed))
 }
 
-// ── DMA memory ───────────────────────────────────────────────────────────────
 /// The IDMAC descriptor chain and bounce pages: CPU and bus addresses,
 /// allocated once at the first `init_on` and kept.
 struct DmaMem {
@@ -837,7 +765,6 @@ fn bounce_out(dst: &mut [u8]) {
     }
 }
 
-// ── Clock ────────────────────────────────────────────────────────────────────
 /// CLKDIV for a card clock of at most `target_hz` from a `ciu_hz` clock: the
 /// card clock is `ciu / (2 * div)`, `div = 0` is bypass (U-Boot
 /// `dwmci_setup_bus`). `None` when the 8-bit divider cannot reach the target.
@@ -878,7 +805,6 @@ fn set_clock<R: Mmio>(r: &R, target_hz: u32) -> bool {
     update_clock(r)
 }
 
-// ── Command engine ───────────────────────────────────────────────────────────
 /// The response a command expects.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Resp {
@@ -1073,7 +999,6 @@ fn xfer_chunk<R: Mmio>(r: &R, turn: &Turn<'_>, write: bool, addr: u32, nblk: u32
     res
 }
 
-// ── Card init ────────────────────────────────────────────────────────────────
 /// Switch the card to high speed (CMD6 in two steps, the second one only when
 /// the first said the function is there) and run the clock at 50 MHz.
 /// `false` leaves the card at the default speed.
@@ -1126,7 +1051,6 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
         return false;
     }
 
-    // ── 1. Reset the controller, its FIFO and the IDMAC ─────────────────────
     r.write32(PWREN, 1);
     r.write32(CTRL, CTRL_RESET_ALL);
     if !wait_clear(r, CTRL, CTRL_RESET_ALL, RESET_TIMEOUT_US) {
@@ -1134,9 +1058,8 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
         return false;
     }
 
-    // ── 2. FIFO watermarks and the IDMAC ────────────────────────────────────
-    // MSIZE 0b010 (burst of 8), RX watermark thr - 1, TX watermark thr, with
-    // thr half the FIFO (U-Boot `dwmci_init_fifo`).
+    // MSIZE 0b010 (burst of 8), RX watermark `thr - 1`, TX watermark `thr`,
+    // `thr` half the FIFO (U-Boot `dwmci_init_fifo`).
     let thr = FIFO_DEPTH.load(Ordering::Acquire) / 2;
     r.write32(FIFOTH, (0x2 << 28) | ((thr - 1) << FIFOTH_RX_SHIFT) | thr);
     r.write32(BMOD, BMOD_SWR);
@@ -1147,26 +1070,23 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
         return false;
     }
 
-    // ── 3. Event reporting: status polled until the kernel routes the line ──
     r.write32(TMOUT, TMOUT_MAX);
     r.write32(CTYPE, 0);
     clear_events(r);
     enable_irqs(r);
 
-    // ── 4. Card clock at 400 kHz ────────────────────────────────────────────
     if !set_clock(r, CLK_IDENT_HZ) {
         azos_records::kerr!("[SDMMC] clock setup failed");
         return false;
     }
 
-    // ── 5. CMD0, CMD8 ───────────────────────────────────────────────────────
     let _ = send_cmd_on(r, None, CMD_GO_IDLE, 0, Resp::None);
     delay_us(1_000);
     // A valid echo of the check pattern means the card is SD 2.0+ (SDHC/SDXC
     // possible). A card that does not answer is SD 1.x or absent.
     let v2 = matches!(send_cmd_on(r, None, CMD_SEND_IF_COND, 0x0000_01AA, Resp::R1), Ok(resp) if resp[0] & 0x1FF == 0x1AA);
 
-    // ── 6. ACMD41 until the card is powered up (HCS if CMD8 answered) ───────
+    // HCS (bit 30) only if CMD8 echoed: the card is SD 2.0+.
     let acmd41_arg = if v2 { 0x4000_0000u32 } else { 0 } | 0x00FF_8000;
     let deadline = deadline_after_us(POWER_UP_TIMEOUT_US);
     let mut ocr = 0u32;
@@ -1193,7 +1113,6 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
     }
     let is_sdhc = (ocr >> 30) & 1 != 0; // CCS: 1 = SDHC/SDXC, block-addressed
 
-    // ── 7. CMD2, CMD3, CMD9 ─────────────────────────────────────────────────
     if send_cmd_on(r, None, CMD_ALL_SEND_CID, 0, Resp::R2).is_err() {
         azos_records::kerr!("[SDMMC] CMD2 (CID) failed");
         return false;
@@ -1217,7 +1136,6 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
         return false;
     };
 
-    // ── 8. CMD7 selects the card (R1b), CMD16 on a standard-capacity card ───
     if send_cmd_on(r, None, CMD_SELECT, rca << 16, Resp::R1).is_err() {
         azos_records::kerr!("[SDMMC] CMD7 (select) failed");
         return false;
@@ -1227,14 +1145,12 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
         return false;
     }
 
-    // ── 9. ACMD6: 4-bit bus, then the controller's CTYPE ────────────────────
     if send_acmd_on(r, None, rca, ACMD_SET_BUS_WIDTH, 2, Resp::R1).is_err() {
         azos_records::kerr!("[SDMMC] ACMD6 (bus width) failed");
         return false;
     }
     r.write32(CTYPE, CTYPE_4BIT);
 
-    // ── 10. 25 MHz, then high speed (50 MHz) when the card has it ───────────
     if !set_clock(r, CLK_DEFAULT_HZ) {
         return false;
     }
@@ -1252,7 +1168,6 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
     true
 }
 
-// ── Requests ─────────────────────────────────────────────────────────────────
 /// The card address of sector `lba`: block-addressed on SDHC, byte-addressed
 /// on SDSC.
 fn card_addr(lba: u64) -> u32 {
@@ -1370,13 +1285,8 @@ fn wait_card_ready<R: Mmio>(r: &R, turn: &Turn<'_>, rca: u32) -> Result<u32, Flu
     }
 }
 
-/// Make every write the controller completed durable on the card: a CMD24 is
-/// complete when the block is sent and DAT0 is released, but the card may
-/// still be moving it into flash. It reports it is done by returning to `tran`
-/// with READY_FOR_DATA, which is what CMD13 is polled for. There is no eMMC
-/// cache here to flush. `Ok` only on a confirmed card status; a write that
-/// failed since the last flush, a CMD13 that did not complete, an error bit,
-/// or the deadline answer `Err(Io)`.
+/// Make writes durable: CMD13 until `tran` and READY_FOR_DATA. DAT0 release
+/// is not that, and there is no eMMC cache. `Ok` only on a confirmed status.
 pub fn flush() -> Result<(), FlushError> {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {

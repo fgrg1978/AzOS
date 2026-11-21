@@ -128,6 +128,8 @@ decision-replay:
 #
 #   SIM_DEFCONFIG  the defconfig (default the gate's riscv64 cell, generic-sbc-riscv64-dev+qemu+linux+gui)
 #   SIM_TOPOLOGY   `builtin` (default) or a directory with CAPS.TOM + SCHED.TOM
+#   SIM_ISA        riscv64 (default), aarch64 or x86_64: x86_64 threads no IRQ lines, so
+#                  its admission books no IRQ thread share
 #   SIM_CPUS       the board's CPU count or QEMU's -smp (default NR_CPUS, a ceiling)
 #   SIM_SELECT     the selection the kernel was built with beyond its
 #                  defconfig (tools/build/kconfig_to_cargo.py --select; default none)
@@ -151,4 +153,4 @@ sim: | $(IMAGE_HASHES)
 	feats="azos_topology/emit-target-$$isa $(call topo_features,$(SIM_KCONFIG),$(SIM_SELECT),$(SIM_KCONFIG:.config=-sel.config)) $(SIM_EXTRA_FEATURES)"; \
 	echo "[SIM] $(SIM_DEFCONFIG) ($$isa), selection '$(SIM_SELECT)'"; \
 	cd tools/gate/azos_sim && KCONFIG_CONFIG="$(abspath $(SIM_KCONFIG))" CARGO_TARGET_DIR="$(OUT_TGT)/tools/gate/azos_sim" \
-		$(CARGO) run -q --release --features "$$feats" -- $(if $(SIM_CPUS),--cpus $(SIM_CPUS)) $(SIM_ARGS) "$(SIM_TOPOLOGY)"
+		$(CARGO) run -q --release --features "$$feats" -- $(if $(SIM_CPUS),--cpus $(SIM_CPUS)) $(if $(SIM_ISA),--isa $(SIM_ISA)) $(SIM_ARGS) "$(SIM_TOPOLOGY)"

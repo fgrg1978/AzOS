@@ -1,27 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Svnapot: 64 KiB naturally aligned leaves (Kconfig `RV_SVNAPOT`).
+//! Svnapot: 64 KiB leaves (Kconfig `RV_SVNAPOT`).
 //!
-//! A level-0 leaf with the N bit (PTE bit 63) and PPN[3:0] = `0b1000` maps
-//! the 64 KiB around it: the other fifteen slots of its aligned group hold
-//! the SAME word, and the hart may cache the group as one TLB entry. Unlike
-//! the aarch64 contiguous hint, no member names its own frame: the PPN is the
-//! run's base with the size marker in its low four bits, so a reader that
-//! wants the frame of one page adds the offset inside the run itself
-//! (`Mmu::pte_leaf0_span`, `Pte::phys_addr` returning the base).
+//! A level-0 leaf with N (PTE bit 63) and PPN[3:0] = `0b1000` covers 64 KiB.
+//! The other fifteen slots of the aligned group hold the same word; the hart
+//! may cache the group as one TLB entry. The PPN is the run base with the
+//! size marker in its low four bits, so the frame of one page is that base
+//! plus the offset inside the run (`Pte::phys_addr` returns the base).
 //!
-//! The rules the encoders keep, from the privileged spec (Svnapot):
-//! * the run is 16 slots of one level-0 table, aligned to 16 slots, virtual
-//!   and physical;
-//! * all sixteen words equal: same PPN field, same permissions, A and D;
-//! * a hart that finds them unequal may use any of them. A break (this file's
-//!   [`member`]) therefore changes no translation: the sixteen plain words
-//!   name the same frames the run did, and the order they are stored in does
-//!   not matter. RISC-V defines no TLB conflict abort for it, so no
-//!   break-before-make (`Mmu::block_change_needs_bbm` is false here).
+//! Sixteen slots, 16-aligned, virtual and physical, all sixteen words equal.
+//! A hart that finds them unequal may use any of them, and there is no TLB
+//! conflict abort, so a break ([`member`]) needs no break-before-make.
 //!
-//! Svnapot has no enable bit (Svpbmt has `menvcfg.PBMTE`): the device tree's
-//! `riscv,isa` token is the whole probe, as for `svpbmt_select`.
+//! No enable bit (`menvcfg.PBMTE` is Svpbmt's). The `riscv,isa` token is the probe.
 
 use crate::mmu::{Pte, PteFlags, PAGE_SIZE, PTE_N};
 use core::sync::atomic::{AtomicBool, Ordering};

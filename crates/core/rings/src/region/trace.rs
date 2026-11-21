@@ -60,12 +60,17 @@
 //! used as an address or a length. A hostile reader can lose its own events
 //! and nothing else.
 
+use azos_abi::version::Version;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 /// `"KTR1"`, little-endian.
 pub const TRACE_MAGIC: u32 = u32::from_le_bytes(*b"KTR1");
-/// Layout version.
-pub const TRACE_VERSION: u32 = 1;
+/// Layout version, `major.minor`: a reader takes any minor of its own major (a
+/// newer minor only adds classes and events, which it skips) and refuses
+/// another major.
+pub const TRACE_VERSION_OF: Version = Version::new(1, 0);
+/// [`TRACE_VERSION_OF`] as the header word ([`HDR_VERSION`]).
+pub const TRACE_VERSION: u32 = TRACE_VERSION_OF.to_word();
 /// Bytes of one record.
 pub const TRACE_REC_BYTES: usize = 32;
 const REC_SHIFT: u32 = TRACE_REC_BYTES.trailing_zeros();
@@ -380,6 +385,18 @@ pub struct TraceGeometry {
     pub classes: u32,
 }
 
+/// May this reader take a region whose header version word is `word`?
+fn version_readable(word: u32) -> bool {
+    let rec = Version::from_word(word);
+    if cfg!(feature = "trace-major-ignored-canary") {
+        return true;
+    }
+    if cfg!(feature = "trace-minor-exact-canary") {
+        return rec == TRACE_VERSION_OF;
+    }
+    TRACE_VERSION_OF.reads("trace", rec).is_ok()
+}
+
 impl TraceGeometry {
     /// Read and check the header at `base`.
     pub fn from_header(base: usize, mapped: usize) -> Option<TraceGeometry> {
@@ -395,7 +412,7 @@ impl TraceGeometry {
             ts_source: r(HDR_TS_SOURCE),
             classes: r(HDR_CLASSES),
         };
-        let ok = r(HDR_VERSION) == TRACE_VERSION
+        let ok = version_readable(r(HDR_VERSION))
             && r(HDR_REC_BYTES) == TRACE_REC_BYTES as u32
             && g.entries.is_power_of_two()
             && g.ncpu >= 1

@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! build.rs for `azos_wcet`
-//!
-//! Turns the committed WCET point index, `wcet_points.json`, into
-//! `wcet_points_generated.rs` in OUT_DIR (`src/lib.rs` includes it): a
-//! `POINT_<FN>` const per `#[wcet(...)]` annotation, named after the bare
-//! function as the proc-macro names it, and `WCET_FN_NAMES`.
-//!
-//! The index is made from the annotations by `tools/build/wcet_points.py
-//! --write` and checked by the lints tier (`--check`). Only the index is
-//! watched: a scan of the tree from here listed every `.rs` file as a rerun
-//! trigger, so any edit anywhere rebuilt this crate and every crate above it.
+//! Turns `wcet_points.json` into `POINT_<FN>` consts and `WCET_FN_NAMES`. Only the index is a rerun input: watching every `.rs` file rebuilt this crate and everything above it.
 
 use std::env;
 use std::fs;

@@ -67,6 +67,7 @@ pub trait Motor {
     /// `BAD_ARGUMENT`. Needs `WRITE`. `REFUSED` for a nonzero speed while
     /// halted.
     #[on_failure(safe_state)]
+    #[effect(reversible, physical)]
     #[deadline_ns = 2_000_000]
     #[budget_us = 200]
     fn speed(&mut self, pct: u32) -> Out<()>;
@@ -74,6 +75,7 @@ pub trait Motor {
     /// `BAD_ARGUMENT`) at `pct` percent (more than 100 is `BAD_ARGUMENT`).
     /// Needs `WRITE`. `REFUSED` for forward or backward while halted.
     #[on_failure(safe_state)]
+    #[effect(reversible, physical)]
     #[deadline_ns = 2_000_000]
     #[budget_us = 200]
     fn drive(&mut self, dir: u32, pct: u32) -> Out<()>;
@@ -81,12 +83,14 @@ pub trait Motor {
     /// [`DIR_FORWARD`]..=[`DIR_COAST`]. Needs `WRITE`. `REFUSED` for forward
     /// or backward while halted.
     #[on_failure(safe_state)]
+    #[effect(reversible, physical)]
     #[deadline_ns = 2_000_000]
     #[budget_us = 200]
     fn direction(&mut self, dir: u32) -> Out<()>;
     /// The wheel's accumulated encoder ticks. Needs `READ`.
     #[idempotent]
     #[on_failure(degrade)]
+    #[effect(safe)]
     #[deadline_ns = 1_000_000]
     #[budget_us = 50]
     fn angle(&self) -> Out<i64>;
@@ -129,6 +133,7 @@ pub trait Motor {
     /// write the durable safety record. Needs `WRITE` on any wheel; not
     /// refused for containment.
     #[on_failure(escalate)]
+    #[effect(safe, physical)]
     #[deadline_ns = 5_000_000]
     #[budget_us = 1_000]
     fn estop(&mut self) -> Out<()>;

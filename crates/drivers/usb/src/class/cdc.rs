@@ -1,121 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The communications class drivers: a USB serial line (CDC-ACM) and a USB
-//! network interface (CDC-ECM, CDC-NCM).
+//! CDC-ACM (a `Uart`) and CDC-ECM/NCM (a NIC). The kernel locks one function and calls
+//! [`CdcNet::service`] or [`CdcAcm::pump`].
 //!
-//! Both are class drivers like the mass-storage one ([`super::msc`]): they
-//! serve [`UsbClass`], claim interfaces, and move data only through the pipes
-//! the core opened for those claims. This file is the protocol and nothing
-//! else: no lock, no hardware. The kernel half wraps one function in a lock
-//! (`crates/drivers/usb-net/src/usb_net.rs` for the NIC, which registers with the
-//! device table as `net_queue::register_usb`) and turns the crank from the
-//! `usb` task: [`CdcNet::session_wanted`] / [`CdcNet::open`] after each turn
-//! of the core, then [`CdcNet::service`] ([`CdcAcm::pump`] for a serial line).
+//! A function is two claims, communications (class 2) then data (class 0x0a); register the
+//! same object twice. The data interface is accepted only when this driver already holds
+//! that device's communications interface; a union that names another is [`Fail::Mismatch`].
+//! ECM/NCM bulk endpoints are in alternate setting 1. Class descriptors are re-read.
+//! Each control step has `CTL_TIMEOUT_US` (USB 2.0 §9.2.6.4).
 //!
-//! # Two interfaces, two claims
-//!
-//! A CDC function is a communications interface (class 2: the class requests
-//! and, for ACM, the line) and a data interface (class 0x0a: the bulk
-//! endpoints). The core hands each interface to one driver, and a claim names
-//! one interface, so a function holds **two claims**, the communications one
-//! first (it precedes its data interface in every descriptor set seen; a data
-//! interface listed first is declined). Both are offered to the same driver
-//! object: register it twice, under [`CdcNet::comm_rule`] and
-//! [`CdcNet::data_rule`] (or the ACM pair), through two handles to one
-//! lock. The data interface is accepted only when the same driver already
-//! holds the communications interface of the same device, so a composite
-//! device with an ACM and an ECM function reaches each driver the right
-//! interface. The union functional descriptor is read at setup and a data
-//! interface it does not name fails the function ([`Fail::Mismatch`]).
-//!
-//! # Alternate settings
-//!
-//! ECM and NCM put their bulk endpoints in alternate setting 1 of the data
-//! interface and none in setting 0 (so an idle function holds no bandwidth).
-//! The core keeps the endpoints of the first setting that has some
-//! ([`UsbDevice::info`] key 6 names it); setup selects it with SET_INTERFACE
-//! before a pipe carries anything.
-//!
-//! # Setup (all through the control pipes, one request at a time)
-//!
-//! The configuration descriptor is read again (the core's tables do not keep
-//! class-specific descriptors) for the union, the Ethernet networking
-//! descriptor (MAC string, segment size), the NCM descriptor and the ACM
-//! capabilities; then, for ECM and NCM, the MAC address string; for NCM,
-//! GET_NTB_PARAMETERS and, when the device's blocks may exceed ours,
-//! SET_NTB_INPUT_SIZE; then SET_INTERFACE; then SET_ETHERNET_PACKET_FILTER
-//! (directed, broadcast, all multicast; a device that refuses it is used
-//! anyway, as hosts do). Every step has `CTL_TIMEOUT_US` (5 s, USB 2.0
-//! §9.2.6.4) to finish.
-//!
-//! # Network data path
-//!
-//! `USB_CDC_BUFS` receive buffers are posted to bulk-IN at all times; a
-//! completed one is *held* until the stack has taken its frames, then posted
-//! again, so the device is flow-controlled by the stack and nothing is copied
-//! but the frame itself. ECM: one frame per transfer. NCM: one NTB-16
-//! ([`ntb`]) per transfer, parsed lazily, datagram by datagram; a block that
-//! lies about itself ends at the first bad field and counts in
-//! [`NetStats::ntb_malformed`]. Transmit: one buffer per ECM frame; NCM packs
-//! frames into the open block until [`CdcNet::flush`] (the doorbell of
-//! `NetQueue::ring`, which the table rings at once outside a batch, so a lone
-//! frame leaves alone). The block honours the device's alignment, divisor, remainder,
-//! size and datagram limits.
-//!
-//! **No zero-length packets.** The core queues no zero-length transfer, so a
-//! transmission whose length is a multiple of the endpoint's packet size
-//! would never end at the device. ECM and NCM append one zero byte then: an
-//! Ethernet frame may carry padding, and an NTB states its own length.
-//!
-//! # Serial data path (ACM)
-//!
-//! The `Uart` interface of `azos_devif`: [`CdcAcm`] implements it, and the
-//! host resolves the queues the client attached ([`CdcAcm::queues`]) and calls
-//! [`CdcAcm::pump`], which moves bytes between the pipes and
-//! [`Chunk`]s. `configure` queues SET_LINE_CODING and answers at once;
-//! `attach` raises DTR and RTS (a device that holds its data until the port
-//! is opened sends it then), `detach` drops them. While no client holds the
-//! port the receive pipe is not posted, so the device keeps its data. Once it
-//! is, bytes are lost, and counted, rather than stalling the bus: the receive
-//! pipe is drained into chunks as they arrive and a full queue loses its
-//! chunk (the next one that fits is flagged `CHUNK_OVERRUN`).
-//!
-//! # Errors
-//!
-//! A STALL on a bulk pipe is cleared (CLEAR_FEATURE on the data claim's
-//! control pipe) and the buffer posted again; any other bad completion is
-//! counted and the buffer posted again, and [`MAX_BAD_RUN`] in a row fail the
-//! function (it stays failed until unplugged, as the mass-storage driver
-//! does). A setup step that fails or times out fails the function.
-//!
-//! # Limits
-//!
-//! One network function and one serial function at a time (a second of each
-//! is declined `BUSY`); NTB-16 only (the format every NCM device must
-//! support), CRC mode off; no link-status notifications (the function is up
-//! while it is present) and no network statistics, multicast filter lists or
-//! power filters; Ethernet frames up to the device's segment size, 1518 bytes
-//! at most; a serial write whose length is a multiple of the packet size may
-//! sit in the device until the next write (no zero-length packets, above).
-//! There is no `Terminal` interface in the tree: a serial line is a `Uart`.
-//!
-//! # Kernel binding
-//!
-//! Both functions are bound in the kernel (Kconfig `USB_CDC`,
-//! `kernel/src/boot/usb.rs`). The network function becomes a NIC. The serial
-//! function becomes a **port of the `Uart` table**
-//! (`crates/core/devhost/src/devices.rs`): when it is ready the kernel offers
-//! it as `uart.2` ([`CdcAcm`] behind a sleeping lock, `kernel/src/boot/usb/serial.rs`),
-//! and withdraws it when the device is unplugged, so a task that holds a
-//! `uart.2` endpoint attaches its queues like on the bridge's port and the
-//! host pumps them through [`CdcAcm::pump`]. With Kconfig `USB_CDC_CONSOLE` the
-//! kernel holds the line itself ([`CdcAcm::attach_kernel`], a holder with no
-//! queues): what the console writes is sent to the device and what the device
-//! sends is the console's input, so a PC or a board with no UART has a console
-//! over USB. QEMU has no CDC-ACM device (`-device usb-serial` is an FTDI
-//! adapter, which this driver does not claim): the protocol is exercised by
-//! `tests/host/usb-cdc-tests` over the xHCI mock, and the rest on a board or a
-//! PC with a CDC-ACM gadget (`g_serial`, a Pico or ESP32-S3 USB-CDC).
+//! ECM is one frame per transfer; NCM is one NTB-16, parsed lazily, cut at the first bad field.
+//! The core queues no zero-length transfer, so a multiple of the packet size grows by one zero
+//! byte. A serial write of that length can sit until the next write. `attach` raises DTR/RTS.
+//! With no client the receive pipe is not posted; a full queue drops a chunk (`CHUNK_OVERRUN`).
+//! [`MAX_BAD_RUN`] bad bulk completions, or a failed setup step, fail the function until unplug.
+//! NTB-16 only, CRC off. The serial line is `uart.2`; `USB_CDC_CONSOLE` holds it with no queues.
 
 use azos_devif::outcome::{BAD_ARGUMENT, BUSY, NOT_READY, OK, UNSUPPORTED};
 use azos_devif::uart::{self as uart, Chunk, ChunkSink, ChunkSource, RxQueue, TxQueue};
@@ -131,7 +30,7 @@ use crate::usbcore::pipe::{Completion, Dir, PipeEnd, PipeRings, Status, Transfer
 
 use ntb::{Bytes, Rx16, Tx16, TxParams};
 
-// ---- Protocol constants (USB CDC 1.2, PSTN 1.2, ECM 1.2, NCM 1.0) ----
+// USB CDC 1.2, PSTN 1.2, ECM 1.2, NCM 1.0.
 
 /// Class of a communications interface.
 pub const CLASS_COMM: u8 = 2;
@@ -157,17 +56,14 @@ const REQ_SET_PACKET_FILTER: u8 = 0x43;
 const REQ_GET_NTB_PARAMETERS: u8 = 0x80;
 const REQ_SET_NTB_INPUT_SIZE: u8 = 0x86;
 
-// SET_ETHERNET_PACKET_FILTER bits (CDC ECM 1.2 table 62): 0 promiscuous, 1 all
-// multicast, 2 directed, 3 broadcast, 4 multicast list.
+// SET_ETHERNET_PACKET_FILTER (CDC ECM 1.2 table 62): 0 promiscuous, 1 all-multicast, 2 directed, 3 broadcast, 4 multicast list.
 const FILTER_ALL_MULTICAST: u16 = 1 << 1;
 const FILTER_DIRECTED: u16 = 1 << 2;
 const FILTER_BROADCAST: u16 = 1 << 3;
-/// What the host listens to: its own address, broadcast, every multicast
-/// (the stack does the group filtering, as it does on any Ethernet).
+/// Directed, broadcast, and all-multicast. The stack filters groups, as on any Ethernet.
 const PACKET_FILTER: u16 = FILTER_DIRECTED | FILTER_BROADCAST | FILTER_ALL_MULTICAST;
 
-/// ACM bmCapabilities bit 1: the device takes SET_LINE_CODING,
-/// SET_CONTROL_LINE_STATE and GET_LINE_CODING.
+/// ACM bmCapabilities bit 1: the device takes SET_LINE_CODING, SET_CONTROL_LINE_STATE, GET_LINE_CODING.
 const ACM_CAP_LINE: u8 = 1 << 1;
 /// NCM bmNetworkCapabilities bit 0: SET_ETHERNET_PACKET_FILTER is supported.
 const NCM_CAP_FILTER: u8 = 1 << 0;
@@ -175,29 +71,23 @@ const NCM_CAP_FILTER: u8 = 1 << 0;
 /// DTR | RTS of SET_CONTROL_LINE_STATE.
 const LINE_ACTIVE: u16 = 0b11;
 
-/// How long one control request of setup may take: the USB 2.0 limit for a
-/// request with a data stage (§9.2.6.4).
+/// USB 2.0 §9.2.6.4: the limit for one control request that has a data stage.
 pub(crate) const CTL_TIMEOUT_US: u64 = 5_000_000;
-/// Language the MAC address string is asked in: US English, which every
-/// device that has strings has (index 0 lists others; none is needed).
+/// US English (0x0409). A device with strings lists it; no other language is needed.
 const LANG_EN_US: u16 = 0x0409;
 
 /// Consecutive bad bulk completions that fail a function.
 pub const MAX_BAD_RUN: u32 = 32;
 
-// ---- Sizes (Kconfig USB_CDC_BUFS, USB_CDC_NTB_KB) ----
-
 /// Buffers per direction.
 pub(crate) const BUFS: usize = azos_limits::USB_CDC_BUFS as usize;
 /// NTB buffer of an NCM function.
 const NTB_BYTES: usize = azos_limits::USB_CDC_NTB_KB as usize * 1024;
-/// Buffer of an ECM function: one frame, VLAN tag included, a multiple of
-/// every bulk packet size (64, 512, 1024).
+/// One ECM frame, VLAN included, a multiple of every bulk packet size (64, 512, 1024).
 const ECM_BYTES: usize = 2048;
 /// Buffer of an ACM function: a multiple of every bulk packet size.
 const ACM_BYTES: usize = 1024;
-/// Largest Ethernet frame handed up or accepted: header, 1500 of payload, a
-/// VLAN tag.
+/// Largest frame accepted: header, 1500 of payload, a VLAN tag.
 pub const FRAME_MAX: usize = 1518;
 /// Smallest: an Ethernet header.
 pub const FRAME_MIN: usize = 14;
@@ -207,8 +97,7 @@ const _: () = assert!(BUFS <= 8, "the buffer masks are eight bits");
 const _: () = assert!(NTB_BYTES % PAGE == 0 && NTB_BYTES >= PAGE && NTB_BYTES <= 60 * 1024);
 const _: () = assert!(ECM_BYTES > FRAME_MAX && ACM_BYTES % 64 == 0);
 
-// The control area, the first page of a function's region: the configuration
-// descriptor, a string descriptor, the small payloads.
+// First page: configuration descriptor, a string descriptor, the small payloads.
 const CFG_OFF: usize = 0;
 const CFG_MAX: usize = 1024;
 const STR_OFF: usize = 1024;
@@ -219,14 +108,11 @@ const SMALL_MAX: usize = 64;
 const POOL_OFF: usize = PAGE;
 const _: () = assert!(SMALL_OFF + SMALL_MAX <= PAGE);
 
-// Transfer tags.
 const TAG_STEP: u32 = 0x200;
 const TAG_OUT: u32 = 0x100;
 const TAG_CLEAR_IN: u32 = 0x301;
 const TAG_CLEAR_OUT: u32 = 0x302;
 const TAG_LINE: u32 = 0x303;
-
-// ---- Shared states ----
 
 /// Why a function is failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,13 +123,11 @@ pub enum Fail {
     Pipe,
     /// No DMA memory for the buffers.
     NoMemory,
-    /// The configuration or a string descriptor is not what a CDC function
-    /// of this kind has.
+    /// The configuration or a string is not what a CDC function of this kind has.
     Descriptor,
     /// The union descriptor names another data interface than the claimed one.
     Mismatch,
-    /// The device's NTB parameters cannot be driven (no NTB-16, a block limit
-    /// too small for one frame).
+    /// NTB parameters this driver cannot use: no NTB-16, or a block too small for one frame.
     Params,
     /// A setup request failed (the argument is the step's code).
     Control(u8),
@@ -256,9 +140,7 @@ pub enum Fail {
 }
 
 impl Fail {
-    /// The device is what failed (a request it answered wrongly or not at
-    /// all, a run of failed transfers), not a driver limit, a descriptor
-    /// this driver does not drive or an unplug.
+    /// The device failed (a bad or missing reply, or a run of failed transfers), not a driver limit or an unplug.
     pub fn is_the_devices(self) -> bool {
         matches!(self, Fail::Control(_) | Fail::Timeout | Fail::Transport)
     }
@@ -276,8 +158,6 @@ pub enum State {
     Ready,
     Failed(Fail),
 }
-
-// ---- The network transfer block (NCM 1.0, NTB-16) ----
 
 /// NTB-16: parse a received block, build a block to send. Pure functions over
 /// bytes, so the host tests feed it blocks the way a hostile device would.
@@ -358,8 +238,7 @@ pub mod ntb {
     pub struct Rx16 {
         /// The end of the block (wBlockLength, or what arrived when it is 0).
         limit: usize,
-        /// The NDP being read (0: none left), where its entries end, the
-        /// entry to read next, and the NDP that follows.
+        /// NDP index (0: none left), where its entries end, the next entry, and the NDP that follows.
         ndp: usize,
         ndp_end: usize,
         entry: usize,
@@ -416,9 +295,8 @@ pub mod ntb {
             Ok(())
         }
 
-        /// The next datagram of the block as (offset, length) from the start
-        /// of the block; `None` after the last. An error ends the block: what
-        /// was yielded before it stands, nothing more is read.
+        /// Next datagram as (offset, length) from the start of the block, or `None`.
+        /// An error ends the block: what was already yielded stands.
         #[allow(clippy::type_complexity)]
         pub fn next<B: Bytes + ?Sized>(&mut self, b: &B) -> Result<Option<(usize, usize)>, NtbError> {
             loop {
@@ -491,10 +369,8 @@ pub mod ntb {
             })
         }
 
-        /// The limits of the blocks built for this device, no larger than
-        /// `cap` bytes (the caller keeps a byte of its buffer for the pad). A value a device states wrongly (an alignment that is
-        /// not a power of two, under 4 or a lie) is replaced by 4, as the
-        /// reference host does.
+        /// Limits for blocks built for this device, at most `cap` (the caller keeps one byte for the pad).
+        /// A bad alignment (not a power of two, under 4, or a lie) becomes 4, as the reference host does.
         pub fn tx(&self, cap: usize) -> TxParams {
             let ok = |v: usize, min: usize| v >= min && v <= MAX_ALIGN && v.is_power_of_two();
             let align = if ok(self.out_align as usize, 4) { self.out_align as usize } else { 4 };
@@ -526,9 +402,7 @@ pub mod ntb {
         pub max_datagrams: usize,
     }
 
-    /// The building of one block to send: an NTH, the datagrams, the NDP last.
-    /// The caller writes through a closure, so the same code fills a DMA
-    /// buffer and a `Vec`.
+    /// One block to send: an NTH, the datagrams, the NDP last. The caller writes through a closure.
     #[derive(Clone, Copy, Debug)]
     pub struct Tx16 {
         p: TxParams,
@@ -548,8 +422,7 @@ pub mod ntb {
             Tx16 { p: Self::norm(p), pos: NTH16_LEN, entries: [(0, 0); TX_MAX_DATAGRAMS], count: 0, seq: 0 }
         }
 
-        /// A divisor or an alignment of 0 is 1 (no constraint); a remainder
-        /// past the divisor is 0.
+        /// A divisor or alignment of 0 is 1; a remainder past the divisor is 0.
         const fn norm(mut p: TxParams) -> TxParams {
             if p.divisor == 0 {
                 p.divisor = 1;
@@ -580,8 +453,7 @@ pub mod ntb {
             self.count
         }
 
-        /// Where a datagram written at `pos` starts, and the length of the
-        /// block if it were the last.
+        /// Where a datagram at `pos` starts, and the block length if it were the last.
         fn place(&self, len: usize) -> (usize, usize) {
             #[cfg_attr(feature = "canary-ntb-align", allow(unused_variables))]
             let d = self.p.divisor;
@@ -604,8 +476,7 @@ pub mod ntb {
             self.place(len).1 <= self.p.max_size
         }
 
-        /// Append a datagram: `put(offset, bytes)` writes into the block.
-        /// `false` (nothing written) when it does not fit.
+        /// Append a datagram. `put(offset, bytes)` writes it. `false` when it does not fit.
         pub fn add(&mut self, frame: &[u8], put: &mut dyn FnMut(usize, &[u8])) -> bool {
             if !self.can_add(frame.len()) {
                 return false;
@@ -621,8 +492,7 @@ pub mod ntb {
             true
         }
 
-        /// Close the block: the NDP after the datagrams, the NTH at the start.
-        /// Returns the block's length; the builder is empty again.
+        /// Close the block: NDP after the datagrams, NTH at the start. Returns the length; the builder is empty.
         pub fn finish(&mut self, put: &mut dyn FnMut(usize, &[u8])) -> usize {
             let ndp = align_up(self.pos, self.p.ndp_align);
             if ndp > self.pos {
@@ -655,13 +525,10 @@ pub mod ntb {
     }
 }
 
-// ---- The class-specific descriptors ----
-
 /// What the functional descriptors of a communications interface say.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CommInfo {
-    /// The data interface the union descriptor names (the interface after
-    /// the communications one when there is no union).
+    /// Data interface the union names, or the interface after communications when there is no union.
     pub data_iface: u8,
     pub has_union: bool,
     /// iMACAddress of the Ethernet networking descriptor (0: none).
@@ -676,9 +543,8 @@ pub struct CommInfo {
     pub has_acm: bool,
 }
 
-/// Read the class-specific descriptors that follow interface `comm_iface`
-/// (setting 0) in the configuration descriptor `cfg`. A damaged descriptor
-/// ends the walk; what was read before it stands.
+/// Class-specific descriptors after interface `comm_iface` (setting 0) in `cfg`.
+/// A damaged descriptor ends the walk; what was read stands.
 pub fn parse_comm<B: Bytes + ?Sized>(cfg: &B, comm_iface: u8) -> CommInfo {
     let mut info = CommInfo { data_iface: comm_iface.wrapping_add(1), ..CommInfo::default() };
     let size = cfg.size();
@@ -733,8 +599,7 @@ pub fn parse_comm<B: Bytes + ?Sized>(cfg: &B, comm_iface: u8) -> CommInfo {
     info
 }
 
-/// The MAC address in an iMACAddress string descriptor: twelve hexadecimal
-/// digits in UTF-16, upper or lower case.
+/// MAC address from an iMACAddress string: twelve hex digits in UTF-16.
 pub fn mac_from_string(d: &[u8]) -> Option<[u8; 6]> {
     if d.len() < 2 + 24 || d[1] != DT_STRING || (d[0] as usize) < 2 + 24 {
         return None;
@@ -774,8 +639,6 @@ impl Bytes for View<'_> {
     }
 }
 
-// ---- What both functions share: the claims, the pipes ----
-
 /// The two claims of a function and the pipes opened on them.
 struct Bind<'q> {
     comm: Option<Claim>,
@@ -814,9 +677,7 @@ impl<'q> Bind<'q> {
         self.comm == Some(c) || self.data == Some(c)
     }
 
-    /// Take an interface if it is this function's to take: a communications
-    /// interface of a subclass `comm_ok` accepts, or the data interface that
-    /// follows one already held on the same device.
+    /// Take a communications interface `comm_ok` accepts, or the data interface that follows one already held.
     fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, comm_ok: fn(u8) -> bool) -> u32 {
         let c = Claim(claim);
         if c.is_device_scope() {
@@ -859,8 +720,7 @@ impl<'q> Bind<'q> {
         self.ctl_c.is_some() && self.ctl_d.is_some() && self.bin.is_some() && self.bout.is_some()
     }
 
-    /// Open what the session `dev` is for: the control pipe of the
-    /// communications claim, or the control and bulk pipes of the data claim.
+    /// Open the communications control pipe, or the data claim's control and bulk pipes.
     fn open(&mut self, rings: &'q [PipeRings], dev: &mut dyn UsbDevice) -> Result<(), Fail> {
         if self.ctl_c.is_none() {
             self.ctl_c = Some(open_one(dev, rings, 0)?);
@@ -922,8 +782,7 @@ impl<'q> Bind<'q> {
         }
     }
 
-    /// Submit a control request on the communications (`data`: the data
-    /// claim's) control pipe.
+    /// Submit a control request on the communications pipe, or the data claim's when `data` is set.
     fn ctl(&mut self, data: bool, tag: u32, s: Setup, buf: u64) -> bool {
         let p = if data { self.ctl_d.as_mut() } else { self.ctl_c.as_mut() };
         let Some(p) = p else { return false };
@@ -966,8 +825,7 @@ impl<'q> Bind<'q> {
         self.ctl_d.as_mut()?.cq.pop()
     }
 
-    /// Let go of every pipe end (draining what the core completed as
-    /// disconnected) and of the claims.
+    /// Drop every pipe end, draining what the core completed as disconnected, and the claims.
     fn release(&mut self) {
         for p in [&mut self.ctl_c, &mut self.ctl_d, &mut self.bin, &mut self.bout] {
             if let Some(mut e) = p.take() {
@@ -978,8 +836,7 @@ impl<'q> Bind<'q> {
     }
 }
 
-/// Open the pipe of endpoint `ep` (0: control) and take the driver's ends of
-/// its rings.
+/// Open endpoint `ep` (0: control) and take the driver's ends of its rings.
 pub(crate) fn open_one<'q>(dev: &mut dyn UsbDevice, rings: &'q [PipeRings], ep: u8) -> Result<PipeEnd<'q>, Fail> {
     let p = dev.pipe_open(ep as u32);
     if p.code != OK {
@@ -1032,8 +889,7 @@ struct Halts {
 }
 
 impl Halts {
-    /// Collect a finished clear and start the next one. `true` when a
-    /// request was queued.
+    /// Collect a finished clear and start the next. `true` when a request was queued.
     fn poll(&mut self, b: &mut Bind<'_>, done: Option<Completion>) -> bool {
         if done.is_some_and(|c| c.tag == self.busy) {
             self.busy = 0;
@@ -1065,10 +921,6 @@ impl Halts {
         self.clear_in || self.busy == TAG_CLEAR_IN
     }
 }
-
-// ============================================================================
-// Network: CDC-ECM and CDC-NCM
-// ============================================================================
 
 /// Which Ethernet function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1111,8 +963,7 @@ pub struct NetStats {
     pub tx_transfers: u32,
     /// Blocks refused, or cut short at a bad field.
     pub ntb_malformed: u32,
-    /// Received frames larger than the caller's buffer, or under an Ethernet
-    /// header.
+    /// Received frames larger than the caller's buffer, or shorter than an Ethernet header.
     pub rx_dropped: u32,
     /// Bad bulk completions (counted, the buffer posted again).
     pub rx_errors: u32,
@@ -1155,25 +1006,21 @@ pub struct CdcNet<'q, M: Memory, C: Clock> {
     region: Option<DmaBuf>,
     step: Step,
     step_deadline_us: u64,
-    // What setup learned.
     info: CommInfo,
     mac: [u8; 6],
     ntb_params: ntb::Params,
     /// Bytes of one bulk buffer, and the largest frame accepted.
     stride: usize,
     seg_max: usize,
-    // Receive.
     rx: [RxBuf; BUFS],
     fifo: [u8; BUFS],
     fifo_head: usize,
     fifo_len: usize,
-    // Transmit.
     tx_busy: [bool; BUFS],
     tx16: Tx16,
     /// The buffer the block under construction is in.
     tx_open: Option<usize>,
-    /// A finished block whose submit the endpoint refused: buffer and length,
-    /// retried by the next `flush` or `send` before anything else is sent.
+    /// A finished block the endpoint refused: retried by the next `flush` or `send` before anything else.
     tx_stuck: Option<(usize, usize)>,
     /// Test bench: the next this many submits are refused although a buffer is free.
     #[cfg(feature = "test-refuse-submit")]
@@ -1186,8 +1033,7 @@ pub struct CdcNet<'q, M: Memory, C: Clock> {
 }
 
 impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
-    /// A function with no device. `mask` is the controller's DMA mask,
-    /// `rings` the pipe rings the core indexes by pipe number.
+    /// A function with no device. `mask` is the DMA mask; `rings` are the pipe rings indexed by pipe number.
     pub fn new(mem: M, clock: C, mask: u64, rings: &'q [PipeRings]) -> Self {
         CdcNet {
             mem,
@@ -1224,8 +1070,7 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         }
     }
 
-    /// The rule of the communications interface (ECM and NCM are told apart
-    /// by [`UsbClass::attach`]; an ACM interface is declined there).
+    /// Communications-interface match. ECM and NCM are told apart in [`UsbClass::attach`]; ACM is declined there.
     pub const fn comm_rule() -> Match {
         Match::interface_class(CLASS_COMM)
     }
@@ -1260,36 +1105,27 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         self.stats
     }
 
-    /// Whether a transfer went into a pipe since the last call: the core
-    /// moves it to the controller on its next turn, so whoever runs the core
-    /// is woken when this is true.
+    /// A transfer was queued since the last call. The core submits it next, so the caller is woken.
     pub fn take_submitted(&mut self) -> bool {
         core::mem::take(&mut self.submitted)
     }
 
-    /// The claim whose port is owed a strike: the function failed a setup
-    /// request, timed out or lost a run of transfers, and the driver gave up.
+    /// The claim owed a strike: setup failed, timed out, or lost a run of transfers, and the driver gave up.
     pub fn strike_owed(&mut self) -> Option<Claim> {
         self.owed.take()
     }
 
-    /// Whether received buffers wait for the stack to take their frames (as of
-    /// the last [`CdcNet::service`] or [`CdcNet::recv`]): the signal for whoever
-    /// runs the stack's receive pass.
+    /// Received buffers still hold frames (as of the last [`CdcNet::service`] or [`CdcNet::recv`]).
     pub fn rx_pending(&self) -> bool {
         self.fifo_len > 0
     }
 
-    // ---- Binding ----
-
-    /// The claim to open a session for next (the communications claim, then
-    /// the data claim); `None` when there is nothing to open.
+    /// Next claim to open (communications, then data). `None` when there is nothing to open.
     pub fn session_wanted(&self) -> Option<Claim> {
         if self.state == State::Claimed { self.bind.wanted() } else { None }
     }
 
-    /// Open the pipes of the claim [`CdcNet::session_wanted`] named through
-    /// `dev`; after the second session the function starts its setup.
+    /// Open the pipes [`CdcNet::session_wanted`] named. After the second session, setup starts.
     pub fn open(&mut self, dev: &mut dyn UsbDevice) {
         if self.state != State::Claimed {
             return;
@@ -1323,8 +1159,6 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         }
         self.state = State::Failed(f);
     }
-
-    // ---- Setup ----
 
     /// Run `step`: queue its request.
     fn go(&mut self, step: Step) {
@@ -1465,11 +1299,7 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         self.fill_rx();
     }
 
-    // ---- The turn of the machine ----
-
-    /// Advance: take what the core completed, start the next step, post
-    /// receive buffers, clear halts, fail what outlived its deadline, clean
-    /// up after an unplug.
+    /// Take completions, start the next step, post receives, clear halts, fail a deadline, clean up an unplug.
     pub fn service(&mut self) {
         if self.gone {
             return self.cleanup();
@@ -1525,8 +1355,6 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         self.tx16.reset();
         // The counters are the function's life, not the device's.
     }
-
-    // ---- Receive ----
 
     fn rx_off(&self, i: usize) -> usize {
         POOL_OFF + i * self.stride
@@ -1611,8 +1439,7 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         }
     }
 
-    /// The next frame of the buffer at the head of the queue: (offset in the
-    /// region, length), `None` when it has no more.
+    /// Next frame at the head: (offset in the region, length), or `None`.
     fn next_frame(&mut self, i: usize) -> Option<(usize, usize)> {
         let region = self.region?;
         let base = self.rx_off(i);
@@ -1642,9 +1469,7 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         }
     }
 
-    /// Copy the next received frame into `out`; the frame's length, 0 when
-    /// there is none. A frame larger than `out`, or smaller than an Ethernet
-    /// header, is dropped and counted.
+    /// Copy the next frame into `out`. Returns its length, or 0. A frame larger than `out`, or under a header, is dropped.
     pub fn recv(&mut self, out: &mut [u8]) -> usize {
         if self.state != State::Ready {
             return 0;
@@ -1675,8 +1500,6 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         0
     }
 
-    // ---- Transmit ----
-
     fn reap_tx(&mut self) {
         while let Some(c) = self.bind.pop_out() {
             let i = (c.tag & 0xff) as usize;
@@ -1700,8 +1523,7 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         (0..BUFS).find(|&i| !self.tx_busy[i] && self.tx_open != Some(i))
     }
 
-    /// Send the frame (a whole Ethernet frame, header included). `Err` says
-    /// why nothing was queued.
+    /// Send one Ethernet frame, header included. `Err` is why nothing was queued.
     pub fn send(&mut self, frame: &[u8]) -> Result<(), SendError> {
         if self.state != State::Ready {
             return Err(SendError::NotReady);
@@ -1724,8 +1546,7 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         region.write_bytes(off, frame);
         #[cfg_attr(feature = "canary-zlp-pad", allow(unused_mut))]
         let mut n = frame.len();
-        // A frame that ends on a packet boundary needs a short packet after
-        // it, and the core queues no zero-length transfer: one byte of padding.
+        // A frame that ends on a packet boundary needs a short packet. The core queues no ZLP, so one pad byte.
         #[cfg(not(feature = "canary-zlp-pad"))]
         if n % self.bind.mps_out as usize == 0 {
             region.write_bytes(off + n, &[0]);
@@ -1769,8 +1590,7 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         let base = self.tx_off(i);
         let added = self.tx16.add(frame, &mut |off, b| region.write_bytes(base + off, b));
         if !added {
-            // An empty block that cannot take a frame: the parameters were
-            // checked at setup, so this does not happen; refuse, do not spin.
+            // An empty block that cannot take a frame: setup already checked the parameters. Refuse, do not spin.
             self.tx_open = None;
             return Err(SendError::BadLength);
         }
@@ -1791,8 +1611,7 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         #[cfg_attr(feature = "canary-zlp-pad", allow(unused_mut))]
         let mut n = self.tx16.finish(&mut |off, b| region.write_bytes(base + off, b));
         self.tx_open = None;
-        // The block states its own length: the pad that ends it on a packet boundary
-        // is outside it (the builder kept a byte for it).
+        // The block states its own length. The pad that ends it on a packet boundary sits outside it.
         #[cfg(not(feature = "canary-zlp-pad"))]
         if n % self.bind.mps_out as usize == 0 {
             region.write_bytes(base + n, &[0]);
@@ -1894,18 +1713,13 @@ impl<M: Memory, C: Clock> UsbClass for CdcNet<'_, M, C> {
 
     fn detach(&mut self, claim: u64) -> Out<u32> {
         if self.bind.owns(Claim(claim)) {
-            // The core killed the pipes: what was queued completes as
-            // disconnected, and the ring ends are let go of by `service`.
+            // The core killed the pipes: queued work completes as disconnected, and `service` drops the ring ends.
             self.gone = true;
             self.state = State::Failed(Fail::Gone);
         }
         Out::new(OK, 0)
     }
 }
-
-// ============================================================================
-// Serial: CDC-ACM as a Uart
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AcmStep {
@@ -1965,14 +1779,12 @@ pub struct CdcAcm<'q, M: Memory, C: Clock> {
     step: AcmStep,
     step_deadline_us: u64,
     caps: u8,
-    // The Uart side.
     attached: Option<Holder>,
     /// The line the client asked for, and the DTR/RTS state it wants.
     want_line: Option<LineCoding>,
     want_dtr: Option<bool>,
     /// A line request is on the wire.
     line_busy: bool,
-    // Buffers.
     rx_posted: [bool; BUFS],
     tx_busy: [bool; BUFS],
     halts: Halts,
@@ -2036,9 +1848,7 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
         self.stats
     }
 
-    /// The queues the client attached, for the host to resolve to their
-    /// driver ends. `None` while nobody holds the port, and while the kernel
-    /// does ([`CdcAcm::attach_kernel`]).
+    /// Queues the client attached, for the host to resolve. `None` with no holder, including the kernel console.
     pub fn queues(&self) -> Option<(Cap<RxQueue>, Cap<TxQueue>)> {
         match self.attached {
             Some(Holder::Client(rx, tx)) => Some((rx, tx)),
@@ -2046,9 +1856,7 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
         }
     }
 
-    /// The same as `Uart::attach` for a holder that has no queues: the kernel's
-    /// serial console. [`CdcAcm::pump`] then moves chunks to and from whatever
-    /// sink and source its host hands it.
+    /// `Uart::attach` for a holder with no queues: the kernel console. [`CdcAcm::pump`] uses the host's sink and source.
     pub fn attach_kernel(&mut self) -> Out<()> {
         self.take(Holder::Kernel)
     }
@@ -2148,8 +1956,7 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
         self.state = State::Ready;
     }
 
-    /// Advance the setup, the line requests, the halts and the deadlines;
-    /// clean up after an unplug.
+    /// Advance setup, line requests, halts and deadlines; clean up after an unplug.
     pub fn service(&mut self) {
         if self.gone {
             return self.cleanup();
@@ -2257,9 +2064,7 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
         }
     }
 
-    /// Move bytes between the pipes and the client's queues; the number of
-    /// chunks moved. Does nothing while no queues are attached (the device is
-    /// not asked for data then).
+    /// Move bytes between the pipes and the client's queues. Returns chunks moved. No queues: the device is not asked.
     pub fn pump(&mut self, rx: &mut impl ChunkSink, tx: &mut impl ChunkSource) -> usize {
         self.service();
         if self.state != State::Ready || self.attached.is_none() {

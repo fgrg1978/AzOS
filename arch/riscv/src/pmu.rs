@@ -1,39 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The riscv64 counters behind [`azos_arch_api::Pmu`], Kconfig `RV_PMU`.
+//! Counters behind [`azos_arch_api::Pmu`] (Kconfig `RV_PMU`).
 //!
-//! Cycles and instructions are the Zicntr `cycle` and `instret` CSRs, which
-//! S-mode reads while `mcounteren` allows (OpenSBI sets it). The boot runs
-//! them once under a private trap vector ([`select`]): a firmware that
-//! withholds one is not trapped on later, the figure just reads 0. A counter
-//! that does not move is dropped the same way as on the other ISAs
-//! ([`verify`]).
+//! `cycle` and `instret` are readable while `mcounteren` allows. [`select`]
+//! reads each once under a private trap vector: a withheld CSR reads 0 later
+//! instead of trapping. A counter that does not move is dropped ([`verify`]).
 //!
-//! [`Pmu::event`](azos_arch_api::Pmu::event) takes a hardware counter from the
-//! SBI PMU extension: `counter_config_matching` picks an `hpmcounterN` that
-//! can count the SBI event index `sel` and starts it from 0, and the counter
-//! is read as that CSR. QEMU virt has no programmable counter (its OpenSBI
-//! answers the extension with only cycle, time and instret, or not at all):
-//! `events=0` on the boot line.
+//! [`Pmu::event`](azos_arch_api::Pmu::event) takes an `hpmcounterN` from the
+//! SBI PMU extension (`counter_config_matching` for event `sel`, started at
+//! 0). QEMU virt has none (`events=0`).
 //!
-//! Overflow sampling (the profiler, Kconfig `PROFILER_PMU`) takes a second
-//! `hpmcounterN` the same way, for CPU_CYCLES, and needs Sscofpmf (Kconfig
-//! `RV_SSCOFPMF`): the counter's overflow sets its `scountovf` bit and raises
-//! the local counter-overflow interrupt (LCOFI, `scause` 13, `sie.LCOFIE`).
-//! The probe is cpu@0's `riscv,isa` token, then one trap-safe `scountovf`
-//! read ([`sscofpmf_select`]). The firmware owns the counter's event register
-//! and its OF bit: S-mode loads the counter through `counter_start` (which
-//! clears OF, but only while `sip.LCOFIP` is clear: the interrupt is
-//! acknowledged first). QEMU virt has it with `-cpu rv64,sscofpmf=on`.
+//! Overflow sampling (Kconfig `PROFILER_PMU`) needs Sscofpmf: overflow sets
+//! `scountovf` and raises LCOFI (`scause` 13, `sie.LCOFIE`). The probe is
+//! cpu@0's `riscv,isa` token, then one trap-safe `scountovf` read
+//! ([`sscofpmf_select`]). The firmware owns the OF bit; `counter_start`
+//! clears it only while `sip.LCOFIP` is clear, so the interrupt is
+//! acknowledged first. QEMU: `-cpu rv64,sscofpmf=on`.
 //!
-//! Ring 3 reads what Kconfig `PMU_USER` allows through `scounteren`
-//! (`TM` always, `CY`/`IR` for a live counter); `trap_init` leaves the clock
-//! alone and [`start_this_cpu`], on every hart, writes the rest. Before this
-//! file a hart that was not the boot hart left `scounteren` at its reset
-//! value.
+//! Ring 3 reads what `PMU_USER` allows through `scounteren` (`TM` always,
+//! `CY`/`IR` for a live counter). `trap_init` leaves the clock;
+//! [`start_this_cpu`] writes the rest on every hart.
 
 use azos_arch_api::isa::{riscv64 as policy, ExtPolicy};
-// The cross-ISA helpers, under the ISA's own module (`azos_arch::pmu`).
 pub use azos_arch_api::pmu::{advanced, delta, mask, rate_per_us, PmuCaps, Source};
 use azos_arch_api::pmu as api;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -84,10 +72,8 @@ static SAMPLERS: [Sampler; azos_limits::NR_CPUS] = [const {
     Sampler { idx: AtomicU8::new(NO_SAMPLE), bits: AtomicU8::new(0) }
 }; azos_limits::NR_CPUS];
 
-/// Boot, the boot hart, before [`start_this_cpu`]: probe what the firmware
-/// gives, unless Kconfig says `n`. Returns whether a programmable hardware
-/// counter exists (the `[ISA]` line's `pmu` row; `cycle` and `instret` are
-/// baseline and do not count toward `require`).
+/// Boot hart, before [`start_this_cpu`]. `false` when Kconfig is `n` or the
+/// firmware has no programmable counter. `cycle` and `instret` do not count.
 pub fn select() -> bool {
     if matches!(policy::PMU, ExtPolicy::Never) {
         return false;
@@ -109,12 +95,9 @@ pub fn select() -> bool {
     true
 }
 
-/// Boot hart, after [`select`] and before [`verify`]: Sscofpmf when Kconfig
-/// `RV_SSCOFPMF` allows it (`allowed`), cpu@0's `riscv,isa` names it
-/// (`claimed`) and a trap-safe read of `scountovf` succeeds (M-mode may
-/// withhold the CSR). `n` executes nothing. Returns the `[ISA]` line's
-/// `sscofpmf` row; sampling also needs the programmable counter [`select`]
-/// found ([`PmuCaps::sample_bits`]).
+/// Sscofpmf when `allowed`, cpu@0 claims it, and `scountovf` reads without a
+/// trap (M-mode may withhold it). `n` executes nothing. Sampling also needs
+/// the counter [`select`] found.
 pub fn sscofpmf_select(allowed: bool, claimed: bool) -> bool {
     let on = allowed && claimed && scountovf_probe();
     SSCOFPMF.store(on, Ordering::Relaxed);
@@ -126,9 +109,7 @@ pub fn sscofpmf() -> bool {
     SSCOFPMF.load(Ordering::Relaxed)
 }
 
-/// The event selector of "mispredicted branches" for [`Pmu::event`](azos_arch_api::Pmu::event)
-/// on this ISA: the boot self-test counts it over a short loop
-/// (`boot::seams::pmu_report`).
+/// SBI hardware event for mispredicted branches (the boot self-test).
 pub fn branch_miss_event() -> u64 {
     api::SBI_HW_BRANCH_MISSES
 }
@@ -150,10 +131,8 @@ pub fn start_this_cpu() {
     crate::cpu::write_scounteren(api::rv_scounteren(USER_C.load(Ordering::Relaxed), USER_I.load(Ordering::Relaxed)));
 }
 
-/// Boot hart, after [`select`]: keep the counters that are readable and
-/// moving, open to ring 3 the ones Kconfig `PMU_USER` allows (this hart's
-/// `scounteren`; each secondary reads the flags in [`start_this_cpu`]), and
-/// return the final capabilities for the boot line.
+/// Drop a counter that does not move. Open the live ones to ring 3 when
+/// `PMU_USER` allows; each secondary repeats that in [`start_this_cpu`].
 pub fn verify() -> PmuCaps {
     if ON.load(Ordering::Relaxed) {
         let readable = READABLE.load(Ordering::Relaxed);

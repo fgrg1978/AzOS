@@ -61,9 +61,10 @@ pub const SERVED: &[(&[u8], &[OpInfo])] = &[
     (b"endpoint.ext4", &azos_devif::DirIdl::OPS),
 ];
 
-/// The strongest failure contract among `ops`, `None` when none declares one.
+/// The strongest failure contract among the ops of `ops` this build serves,
+/// `None` when none declares one.
 pub fn strongest(ops: &[OpInfo]) -> Option<OnFailure> {
-    ops.iter().filter_map(|o| o.on_failure).max_by_key(|f| crate::tree::severity(*f))
+    ops.iter().filter(|o| o.served()).filter_map(|o| o.on_failure).max_by_key(|f| crate::tree::severity(*f))
 }
 
 /// The failure contract of the interface served on `endpoint`.

@@ -3821,6 +3821,22 @@ mod image_profiles {
         assert_eq!(digests.len(), IMAGE_SHA256.len(), "two shipped ELFs have the same bytes");
     }
 
+    /// The profile table keeps the riscv64 catalogue's order (`IMAGE_ELFS`),
+    /// whatever the .config enabled when the digest table was generated, so a
+    /// configuration that enables any subset of the images binds an ordered
+    /// subset of rows.
+    #[test]
+    fn profile_rows_follow_catalogue_order() {
+        let rows: Vec<&str> = IMAGE_PROFILES.iter().map(|p| p.image).collect();
+        let catalogue = image_elfs_rule();
+        let in_rows: Vec<&str> = catalogue.iter().map(|(n, _)| n.as_str()).filter(|n| rows.contains(n)).collect();
+        let mut rest = rows.iter();
+        assert!(
+            in_rows.iter().all(|n| rest.any(|r| r == n)),
+            "IMAGE_ELFS order {in_rows:?} is not an ordered subset of IMAGE_PROFILES {rows:?}",
+        );
+    }
+
     /// **Not stale.** The digests the kernel is built with are those of the ELFs
     /// in $AZOS_OUT/build/ now, which the next disk image carries. A table generated
     /// before an ELF was rebuilt fails here, instead of refusing that binary at

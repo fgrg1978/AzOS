@@ -25,9 +25,8 @@
 //! * has a number the warrant's op mask can name ([`OP_MASK_BITS`])
 //!
 //! is the tool `<interface>.<op>`. Its arguments are one non-negative integer
-//! per request word after the header, the interface's own wire form. An op that
-//! is `#[once_only]` is irreversible: its tool does not run it, it proposes it
-//! ([`crate::bridge`]).
+//! per request word after the header, the interface's own wire form. The tool of
+//! a [`proposed`] op does not run it, it proposes it ([`crate::bridge`]).
 
 use alloc::format;
 use alloc::string::String;
@@ -109,6 +108,19 @@ pub fn exposed(op: &OpInfo) -> bool {
         && op.op != 0
         && op.op <= OP_MASK_BITS
         && (1..=MSG_WORDS_MAX).contains(&(op.req_words as usize))
+        && op.served()
+}
+
+/// Irreversible, or physical and not toward the safe state; an op that
+/// declares no effect class keeps the `#[once_only]` rule.
+pub fn proposed(op: &OpInfo) -> bool {
+    if cfg!(feature = "proposed-once-only-canary") {
+        return op.once_only();
+    }
+    match op.effect_class() {
+        azos_idl::EFFECT_UNDECLARED => op.once_only(),
+        c => c == azos_idl::EFFECT_IRREVERSIBLE || (op.physical() && c != azos_idl::EFFECT_SAFE),
+    }
 }
 
 /// The tool name of an op: `<interface>.<op>`.
@@ -126,7 +138,7 @@ pub fn find<'a>(exports: &'a [Export], name: &str) -> Option<(&'a Export, &'stat
 
 /// Does any exported op need the propose, confirm and commit steps?
 pub fn has_irreversible(exports: &[Export]) -> bool {
-    exports.iter().any(|e| e.iface.ops.iter().any(|o| exposed(o) && o.once_only()))
+    exports.iter().any(|e| e.iface.ops.iter().any(|o| exposed(o) && proposed(o)))
 }
 
 fn delivery_word(op: &OpInfo) -> &'static str {
@@ -168,9 +180,10 @@ pub fn mcp_tool(iface: &Iface, op: &OpInfo) -> Value {
     if let Some(f) = on_failure_word(op) {
         text.push_str(&format!(" When its service fails: {f}."));
     }
-    if op.once_only() {
+    if proposed(op) {
+        text.push_str(if op.effect_class() == azos_idl::EFFECT_REVERSIBLE { " PHYSICAL:" } else { " IRREVERSIBLE:" });
         text.push_str(
-            " IRREVERSIBLE: calling this tool only proposes the op and runs nothing; a human confirms the proposal \
+            " calling this tool only proposes the op and runs nothing; a human confirms the proposal \
              with azos.confirm and azos.commit then runs it, once.",
         );
     }
@@ -204,7 +217,7 @@ pub fn mcp_tool(iface: &Iface, op: &OpInfo) -> Value {
     if op.idempotent() {
         hints.push((String::from("idempotentHint"), Value::Bool(true)));
     }
-    if op.once_only() {
+    if proposed(op) {
         hints.push((String::from("destructiveHint"), Value::Bool(true)));
         hints.push((String::from("idempotentHint"), Value::Bool(false)));
     }

@@ -1515,7 +1515,12 @@ fn check_tcp_accept_via_ring() {
     // gets the stack's budget, and the client's first data segment is what
     // carries the ACK the listener's connection needs before it can be taken.
     let req = azos_abi::net::ConnectReq::new(at, sys::NO_DEADLINE).to_bytes();
-    // SAFETY: the ring's data buffer is `DATA_SIZE` bytes of this task's mapped ring page.
+    if req.len() > ring.data_len() {
+        expect_true(b"tcp: accept via ring: the request fits the data buffer", false);
+        return;
+    }
+    // SAFETY: the ring's data buffer is `data_len` bytes of this task's mapped
+    // ring page, and the request fits it (checked above).
     unsafe { core::ptr::copy_nonoverlapping(req.as_ptr(), ring.data(), req.len()) };
     expect_true(b"tcp: accept via ring: both entries queued", ring.connect(cr, 0, 0xC0) && ring.accept(lr, 0xAC));
     let start = sys::vdso_now_ns();

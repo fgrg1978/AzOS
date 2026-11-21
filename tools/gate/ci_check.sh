@@ -9358,6 +9358,23 @@ if ci_row_begin "elf: user images, one mapping per page"; then
     ci_row_end
 fi
 
+# The image contract: every user image the build makes is a static PIE whose
+# only dynamic relocations are its ISA's R_*_RELATIVE into writable segments,
+# so the loader may place it at another base (tools/lint/elf_relocs.py --pie;
+# the loader's own refusal is `elf_bounds::check_relocs`, host rows below). The self-test is the
+# canary: each rule finds its crafted image. Not held to it: the kernels and
+# the Linux images (lxhello, linux_rt).
+if ci_row_begin "elf: user images may be relocated"; then
+    printf "  %-26s" "elf: user images may be relocated..."
+    if erl_out="$(python3 "${REPO_ROOT}/tools/lint/elf_relocs.py" --self-test 2>&1)" \
+       && erl_out="$(python3 "${REPO_ROOT}/tools/lint/elf_relocs.py" --pie $(ls $AZOS_OUT/build/*.elf $AZOS_OUT/build/aarch64/*.elf $AZOS_OUT/build/x86_64/*.elf 2>/dev/null | grep -vE '/(size-)?kernel-[^/]*\.elf$|/(lxhello|linux_rt)\.elf$') 2>&1)"; then
+        ok
+    else
+        bad; printf '%s\n' "$erl_out" | sed -n 1,8p | sed 's/^/      /'
+    fi
+    ci_row_end
+fi
+
 # A native x86_64 image enters through libsys's `_azos_entry`, which realigns
 # the stack the kernel hands over (rsp 16-aligned; a Rust `_start` expects the
 # one-word-off alignment of a called function). An image linked without the
@@ -11905,8 +11922,8 @@ a64_kbuild "qemu" >/dev/null
 # so a panic inside the filesystem used to leave no record. The panic handler
 # now also writes the entry, lock-free, into a reserved RAM region at the top
 # of RAM (kernel/src/pstore.rs, Kconfig PSTORE_SIZE_KB, default 4 on QEMU);
-# after /fat mounts, the next boot checks its CRC-32, appends it to CRASH.LOG
-# and clears it. `pstore-smoke` panics with the VFS `FS` lock held on a boot
+# after /fat mounts and the flight recorder is armed, the next boot checks its
+# CRC-32, appends it to CRASH.LOG and clears it. `pstore-smoke` panics with the VFS `FS` lock held on a boot
 # that found no record and sets a 200 ms panic reboot delay, so ONE QEMU
 # process (no -no-reboot) runs boot 1, the guest-initiated reset (SBI SRST /
 # PSCI SYSTEM_RESET) and boot 2. QEMU 11 keeps guest RAM across that reset
@@ -11920,7 +11937,8 @@ a64_kbuild "qemu" >/dev/null
 #             boot 2 must print `record REJECTED ... checksum`, copy none of
 #             the text, and note the discarded record in CRASH.LOG.
 # Both: exactly one panic banner over both boots, boot 1 skipped its own
-# CRASH.LOG write (`FS lock busy`), two `[PSTORE] region reserved` lines.
+# CRASH.LOG write (`FS lock busy`), two `[PSTORE] region reserved` lines, and
+# each boot read the region after its `[LOG] flight recorder` line.
 pstore_row() { # pstore_row <isa: rv|arm> <mode: valid|corrupt>
     local isa="$1" mode="$2"
     local label="pstore: ${mode} record (${isa})"
@@ -11996,6 +12014,17 @@ pstore_row() { # pstore_row <isa: rv|arm> <mode: valid|corrupt>
     if [ "$n" != 1 ]; then
         bad; echo "      $n panic banners over both boots, want 1 (boot 2 found no record and panicked again?):"
         grep -a "PSTORE" "$log" | tr -d '\r' | sed 's/^/        /'
+        echo "      log kept: $log"; return
+    fi
+    # Each boot reads the region only after it started its flight recorder:
+    # a rotation of CRASH.LOG is an irreversible effect, refused with no
+    # recorder to hold its record.
+    if ! awk '/\[PSTORE\] region reserved: /{ boots++; armed = 0 }
+              /\[LOG\] flight recorder (armed|unavailable)/{ armed = 1 }
+              /\[PSTORE\] (no record from|recovered previous|record REJECTED)/{ reads++; if (!armed) early = 1 }
+              END { exit !(boots == 2 && reads == 2 && !early) }' "$log"; then
+        bad; echo "      a boot read the pstore region before it started its flight recorder:"
+        grep -a "PSTORE\|\[LOG\] flight recorder" "$log" | sed 's/^/        /'
         echo "      log kept: $log"; return
     fi
     local crash
@@ -13572,6 +13601,9 @@ host_job host_canary_row "version: ring page of another major canary" libsys-tes
 host_job host_canary_row "version: newer ring page refused canary" libsys-tests version-exact-canary a_newer_ring_page_is_read
 host_job host_canary_row "version: kernel takes another major canary" syscall-tests version-major-ignored-canary a_descriptor_must_be_readable_well_formed_and_carry_no_capability
 host_job host_canary_row "version: kernel refuses a newer minor canary" syscall-tests version-exact-canary a_descriptor_must_be_readable_well_formed_and_carry_no_capability
+# The trace region header (azos_rings::region::trace): another major refused, any minor of its own major read.
+host_job host_canary_row "trace: header of another major taken canary" libsys-tests trace-major-ignored-canary trace_header_refuses_other_major
+host_job host_canary_row "trace: newer header minor refused canary" libsys-tests trace-minor-exact-canary trace_header_takes_newer_minor
 # The launch authority is a Cap<Launch> handle (SYS_SPAWN_EX a0): only a launch grant with EXEC
 # resolves, and the grant a spawn names admits its own image or package only, whatever else the
 # caller holds; AzOS-micro starts the row its handle names. micro-tests read the micro kernel's
@@ -13609,6 +13641,7 @@ host_job host_canary_row "io_ring: accept CQE carries no handle canary" ipc-test
 # An entry names only the flag bits and the fields its opcode reads.
 host_job host_canary_row "io_ring: unknown SQE flag canary" ipc-tests ioring-sqe-flags-unchecked-canary an_entry_with_an_unknown_flag_bit_is_refused_unread
 host_job host_canary_row "io_ring: unread SQE field canary" ipc-tests ioring-sqe-params-unchecked-canary an_entry_with_a_field_its_opcode_does_not_read_is_refused
+host_job host_canary_row "io_ring: SQE param3 unchecked canary" ipc-tests ioring-sqe-params-unchecked-canary param3_is_refused_unread
 host_job host_canary_row "port: stop source open canary" syscall-tests stop-source-open-canary a_typed_bind_refuses_in_its_documented_order
 # A handle word past 32 bits names no handle (the port wait, a bind's source).
 host_job host_canary_row "handles: a word past 32 bits canary" syscall-tests handle-word-truncates-canary a_handle_word_past_32_bits_names_no_handle
@@ -13826,6 +13859,9 @@ host_job host_canary_row "seclog: later minor canary" seclog-tests canary-unknow
 host_job host_canary_row "seclog: unknown trust canary" seclog-tests canary-trust-claim-skipped compat_a_trust_claim_this_verifier_does_not_know_is_refused
 host_job host_canary_row "seclog: later major canary" seclog-tests canary-any-major compat_a_line_of_a_later_major_is_refused_by_name
 host_job host_canary_row "seclog: class 31 canary" seclog-tests canary-classes-known-only compat_class_31_round_trips
+host_job host_canary_row "seclog: reserved classes canary" seclog-tests canary-classes-known-only compat_reserved_classes_are_opaque
+host_job host_canary_row "seclog: backend 3 canary" seclog-tests canary-backend-3-unnamed compat_backend_3_is_named
+host_job host_canary_row "actuation: effect tail canary" actuation-tests canary-effect-tail-compared effect_payload_tail_is_ignored
 host_job host_canary_row "logd: security resume canary" libsys-tests canary-logd-resume-one-file a_security_line_in_an_older_file_is_found
 host_job host_canary_row "logd: stalled record canary" libsys-tests canary-logd-stall-polls-only a_record_the_ring_left_behind_is_given_up_at_once
 host_job host_canary_row "logd: quiet ring stall canary" libsys-tests canary-logd-stall-polls-only a_quiet_rings_stalled_record_does_not_hold_a_busy_ring_to_be_lapped
@@ -13839,6 +13875,7 @@ host_job host_canary_row "libsys: spawned task is its tid canary" libsys-tests s
 host_job host_canary_row "libsys: cqe tag mismatch canary" libsys-tests cqe-tag-mismatch-canary a_completion_carries_the_tag_its_entry_was_queued_with
 host_job host_canary_row "libsys: dma unmapped twice canary" libsys-tests dma-unmapped-twice-canary a_dma_binding_is_unmapped_exactly_once
 host_job host_canary_row "libsys: call slot window canary" libsys-tests call-slot-window-canary a_ring_stub_queues_on_its_slot_and_decodes_the_window
+host_job host_canary_row "libsys: ring geometry constant canary" libsys-tests ring-geometry-constant-canary a_page_geometry_is_obeyed
 # The typed files (libsys fs): a `Cap<Dir>` is never opened as a file. The
 # refusal is the VFS's; the canary skips its directory check.
 host_job host_canary_row "fs: a directory opens as a file canary" fs-tests dir-opens-as-file-canary a_directory_beneath_a_cap_dir_never_opens_as_a_file
@@ -13979,6 +14016,8 @@ host_job host_canary_row "mcp2515: TX priority canary" drivers-tests mcp2515-tx-
 host_job host_canary_row "mcp2515: TX order canary" drivers-tests mcp2515-tx-order-canary frames_of_one_identifier_keep_their_order
 host_job host_canary_row "mcp2515: std data filter canary" drivers-tests mcp2515-std-data-canary receive_passes_what_the_filters_accept_and_the_chip_drops_most_of_the_rest
 host_job host_canary_row "can: exact filter match canary" drivers-tests can-hw-filter-only-canary receive_passes_what_the_filters_accept_and_the_chip_drops_most_of_the_rest
+host_job host_canary_row "can: FD kind refused canary (devif)" devif-tests can-fd-kind-canary fd_frame_is_refused
+host_job host_canary_row "can: RX timestamp canary" drivers-tests can-rx-unstamped-canary lifecycle_send_filter_and_overflow_are_consistent
 host_job host_canary_row "mcp2515: overflow canary" drivers-tests mcp2515-overflow-canary a_full_chip_counts_its_overflow_and_clears_the_flag
 host_job host_canary_row "mcp2515: error counters canary" drivers-tests mcp2515-error-count-canary error_counters_follow_the_chip_and_error_passive_is_seen
 host_job host_canary_row "mcp2515: bus-off held canary" drivers-tests mcp2515-bus-off-canary bus_off_holds_the_chip_off_the_bus_until_recover
@@ -14086,6 +14125,16 @@ host_job host_canary_row "port: calls binder canary" syscall-tests calls-any-bin
 host_job host_canary_row "gpio: badge controller canary (devif)" devif-tests badge-without-controller-canary a_gpio_badge_names_its_controller
 host_job host_canary_row "call task: an idle park on a value of its own time canary (devif)" devif-tests call-slot-park-canary every_park_is_on_the_one_reason_a_wake_names
 host_job host_canary_row "call task: a joiner of a posted call does not wake the task canary" devif-tests call-slot-joiner-canary a_client_that_joins_a_posted_call_wakes_the_task
+# The IDL op table (crates/core/idl): an #[unstable] op is BadOp unless the
+# build serves it (off and on), and the effect word in flags bits 3-5 leaves
+# the delivery flag and refuses two classes on one op.
+host_job host_canary_row "idl: unstable op served by default canary (devif)" devif-tests unstable-served-canary unstable_ops_are_not_served
+host_job host_features_row "idl: unstable ops served (devif)" devif-tests idl-unstable
+host_job host_canary_row "idl: delivery reads the effect word canary (devif)" devif-tests delivery-unmasked-canary effect_word_keeps_delivery
+host_job host_canary_row "idl: two effect classes canary (macro)" crates/core/idl-macros effect-two-classes-canary two_effect_classes_are_refused
+host_job host_features_row "idl: unstable ops served (infsrv)" infsrv-tests idl-unstable
+host_job host_canary_row "infsrv: refused request keeps its objects canary" infsrv-tests refused-caps-kept-canary the_queue_form_is_unsupported_and_gives_its_objects_back
+host_job host_canary_row "mcpd: proposal ignores the effect class canary" mcpd-tests proposed-once-only-canary effect_class_decides_proposal
 # The DeviceHost contract (tests/host/devhost-tests): the buzzer's host under a
 # kernel-shaped and a ring-3-shaped harness; each lifecycle step has its canary.
 host_job host_canary_row "devhost: quiesce keeps the sound canary" devhost-tests quiesce-keeps-sound-canary quiesce_drops_the_pending_steps_under_both_harnesses
@@ -14355,6 +14404,16 @@ host_job host_feature_row "irreversible: no recorder refuses (option on)" actuat
 host_job host_feature_row "irreversible: no recorder runs (option off)" actuation-tests "" no_recorder_still_runs_unlinks
 host_job host_canary_row "irreversible: no recorder runs canary" actuation-tests effect-irreversible-durable,irreversible-inactive-canary no_recorder_refuses_an_unlink
 host_job host_canary_row "irreversible: no recorder, option off canary" actuation-tests irreversible-off-canary no_recorder_still_runs_unlinks
+# The boot reads the pstore region after the flight recorder starts: a
+# CRASH.LOG rotation is an irreversible effect, refused with no recorder.
+host_job host_feature_row "pstore: recovery after the recorder" actuation-tests "" pstore_recovery_follows_the_recorder
+# The RC override takes its record at its ingress, on the stop's admission:
+# recorded when there is room, never refused, never a flush.
+host_job host_feature_row "rc override: recorded past the effect limit" actuation-tests "" override_recorded_past_effect_limit
+host_job host_feature_row "rc override: lost past the stop limit" actuation-tests "" override_lost_past_stop_limit
+host_job host_feature_row "rc override: no recorder" actuation-tests "" no_recorder_leaves_override_unrecorded
+host_job host_feature_row "rc override: recorded at its ingress" actuation-tests "" rc_override_records_at_ingress
+host_job host_canary_row "rc override: refusable record canary" actuation-tests unrefused-refusable-canary override_recorded_past_effect_limit
 # An effect whose data an agent touched is recorded or refused on a `full` row,
 # with the option on and off.
 host_job host_feature_row "effect gate: agent never bare (option off)" actuation-tests "" agent_effects_are_never_bare
@@ -14436,6 +14495,13 @@ host_job host_canary_row "irq: inline lines run beside rt canary" topology-tests
     inline_lines_refuse_rt_boot
 host_job host_canary_row "irq: inline lines unrecorded canary" topology-tests irq-inline-unrecorded-canary \
     inline_lines_are_recorded_elsewhere
+# Boot admission books the IRQ thread's share before the rows: a set that fits
+# with it is admitted, one that does not is refused at admission (irq-inline,
+# cause Booking), in any row order.
+host_job host_canary_row "irq: share not booked canary" topology-tests irq-book-skipped-canary \
+    irq_share_overfull_refused
+host_job host_canary_row "irq: share order canary" topology-tests irq-book-skipped-canary \
+    irq_share_any_row_order
 # The flight recorder's boot replay is bounded by the newest file, not the
 # history: a file opens with the latch, nonce floor and key pin as of its open,
 # the walk ends there, and once the names have wrapped the newest file is found
@@ -14799,6 +14865,19 @@ host_job host_canary_row "fs check: azvol damage passes canary" fs-tests azvol-c
     an_unclean_mount_is_checked_and_damage_makes_the_volume_read_only_or_refused
 host_job host_canary_row "fs check: azvol unclean unchecked canary" fs-tests azvol-unclean-unchecked-canary \
     an_unclean_mount_is_checked_and_damage_makes_the_volume_read_only_or_refused
+# An azvol descriptor names its inode (fs-tests `azvol_mount`): unlink and a new
+# file under the name, a rename, a rename over it, a read after the unlink, and
+# a discarded create leave it Stale or let it follow, never another file or EOF.
+host_job host_canary_row "azvol handle: generation unchecked canary" fs-tests azvol-handle-igen-canary \
+    azvol_mount::unlink_recreate_leaves_old_stale
+host_job host_canary_row "azvol handle: path kept canary" fs-tests azvol-handle-path-canary \
+    azvol_mount::rename_handle_follows_the_file
+host_job host_canary_row "azvol handle: freed inode passes canary" fs-tests azvol-handle-free-canary \
+    azvol_mount::rename_over_target_stales_it
+host_job host_canary_row "azvol handle: read error as EOF canary" fs-tests azvol-read-eof-canary \
+    azvol_mount::read_after_unlink_is_stale
+host_job host_canary_row "azvol handle: aborted generation reissued canary" fs-tests azvol-abort-igen-canary \
+    azvol_mount::aborted_create_never_reissued
 host_job host_canary_row "network: TFTP forged package canary" pkg-tests pkg-verify-skip-canary \
     tftp_source::a_forged_package_fetched_over_tftp_is_refused
 # Updates and advisories (`pkg outdated`, `pkg upgrade`, Kconfig
@@ -15114,11 +15193,14 @@ host_job host_canary_row "fuzz: invoke replay unread fields canary" syscall-test
 # An op the handle's kind does not have answers `Unsupported` (a newer minor's
 # op on an older kernel); the canary answers `Invalid`.
 host_job host_canary_row "invoke: unknown op invalid canary" syscall-tests invoke-unknown-op-invalid-canary unknown_ops_answer_unsupported
+# The reserved debug op class is refused with `Unsupported`; the canary serves it.
+host_job host_canary_row "invoke: debug class live canary" syscall-tests debug-class-live-canary debug_ops_are_refused
 # The other selector spaces answer an unknown value `Unsupported` too: an unassigned
 # syscall number, a SYS_CAP_INFO query, a futex operation, an io_ring opcode.
 host_job host_canary_row "syscall: unknown number -1 canary" syscall-tests syscall-unknown-number-canary unknown_numbers_answer_unsupported
 host_job host_canary_row "cap info: unknown query invalid canary" syscall-tests cap-info-unknown-invalid-canary unknown_queries_answer_unsupported
 host_job host_canary_row "futex: unknown op invalid canary" syscall-tests futex-unknown-op-invalid-canary expected_is_the_low_32_bits_and_the_high_ones_are_the_operation
+host_job host_canary_row "io_ring: ring args ignored canary" syscall-tests ring-args-ignored-canary ring_calls_refuse_unread_registers
 host_job host_canary_row "io_ring: unknown opcode invalid canary" ipc-tests ioring-unknown-op-invalid-canary an_unimplemented_opcode_refuses_instead_of_reporting_success
 # A package of a newer ABI minor, and a program whose kernel is of an older one, are refused.
 host_job host_canary_row "pkg: newer minor package admitted canary" pkg-tests version-newer-served-canary newer_minor_package_refused
@@ -15405,6 +15487,12 @@ host_job host_canary_row "topology: usb port selector canary" topology-tests usb
     a_usb_row_can_name_the_root_port_of_an_on_board_device
 host_job host_canary_row "topology: lx server row caps canary" topology-tests lx-row-caps-canary \
     an_lx_class_row_holds_no_effect_capability
+host_job host_canary_row "topology: reserved keys canary" topology-tests topo-reserved-canary \
+    reserved_keys_are_refused
+host_job host_canary_row "topology: effect lowering canary" topology-tests topo-effect-lower-canary \
+    an_effect_row_only_raises
+host_job host_canary_row "topology: lx usb region canary" topology-tests lx-usb-region-canary \
+    lx_row_holds_usb_region
 host_job host_canary_row "topology: usb default rows canary" topology-tests usb-default-rows-canary \
     the_default_topology_admits_the_on_board_usb_ethernet_and_a_dev_build_everything
 # The CAPS.TOML version (`format` major, `format_minor` minor): one canary per
@@ -15831,6 +15919,17 @@ host_job host_canary_row "pi futex: heir state leak canary" sync-tests pi-state-
     a_heir_with_no_waiter_behind_it_drops_the_state --test=pi_futex_graph
 host_job host_canary_row "pi futex: stale edge canary" sync-tests pi-keep-edge-canary \
     a_word_naming_its_waiter_ends_the_edge --test=pi_futex_graph
+# A wait behind more than PI_MAX_DEPTH owners (sync-tests tests/wait_depth.rs): a PI
+# futex or IPC call is refused with Deadlock, a wait at the bound is admitted, a
+# kernel mutex waits on and records. pi-depth-admit-canary admits the user wait;
+# pi-depth-short-canary refuses at the bound; pi-depth-no-record-canary drops the
+# kernel mutex's record.
+host_job host_canary_row "wait depth: user wait admitted canary" sync-tests pi-depth-admit-canary \
+    deep_user_waits_are_refused --test=wait_depth
+host_job host_canary_row "wait depth: bound one short canary" sync-tests pi-depth-short-canary \
+    waits_at_the_bound_succeed --test=wait_depth
+host_job host_canary_row "wait depth: kernel record canary" sync-tests pi-depth-no-record-canary \
+    deep_kernel_mutex_wait_records --test=wait_depth
 # A PI word's owner name is looked up in the caller's process only (sync-tests
 # tests/pi_owner_names.rs, through pi_names.rs, the PI ops and the wait graph).
 # pi-name-any-process-canary: a native name is looked up in every process, so a
@@ -16721,6 +16820,31 @@ host_job host_canary_row "cap: forward-full per-slot canary" cap-tests forward-f
 # A message cannot carry a Cap<File> (the descriptor owner is not re-stamped).
 host_job host_canary_row "cap: file message transfer canary" cap-tests file-message-transfer-canary \
     a_message_may_not_carry_a_file_descriptor_capability
+# A Cap<Socket> moves in a message with its owner, in one step: not copied, never
+# without TRANSFER, only the owner's socket, refused (nothing consumed) for a full
+# or exiting receiver, the old owner's egress clearance dropped.
+host_job host_canary_row "cap: socket message copy canary" cap-tests socket-dup-message-canary \
+    a_socket_copy_is_refused
+host_job host_canary_row "cap: move without transfer canary" cap-tests move-without-transfer-canary \
+    a_socket_without_transfer_stays
+host_job host_canary_row "net: socket move any owner canary" net-tests socket-move-any-owner-canary \
+    only_owners_hand_sockets_over
+host_job host_canary_row "net: socket move over quota canary" net-tests socket-move-over-quota-canary \
+    full_receiver_takes_no_socket
+host_job host_canary_row "net: socket move egress canary" net-tests socket-move-keeps-egress-canary \
+    moved_socket_asks_new_owner
+host_job host_canary_row "sock: move no restamp (receiver) canary" syscall-tests socket-move-no-restamp-canary \
+    moved_socket_serves_its_receiver
+host_job host_canary_row "sock: move no restamp (sender) canary" syscall-tests socket-move-no-restamp-canary \
+    moved_socket_leaves_its_sender
+host_job host_canary_row "sock: move to exiting receiver canary" syscall-tests socket-move-dead-receiver-canary \
+    exiting_receiver_refuses_the_move
+host_job host_canary_row "sock: move exit recheck canary" syscall-tests socket-move-no-recheck-canary \
+    receiver_exiting_midway_refuses
+host_job host_canary_row "sock: move to full receiver canary" syscall-tests socket-move-quota-lands-canary \
+    full_receiver_refuses_the_move
+host_job host_canary_row "cap: refused socket move consumes canary" cap-tests socket-refusal-consumes-canary \
+    refused_socket_move_keeps_it
 # SYS_CAP_REVOKE keeps the caller's capability when its slot would park.
 host_job host_canary_row "cap: revoke parks canary" cap-tests revoke-parks-loses-cap-canary \
     a_revoke_of_children_keeps_the_callers_capability_when_its_slot_would_park
@@ -17151,6 +17275,13 @@ host_job host_canary_row "elf: mid-page copy canary (host)" sched-wake-tests elf
 # its file bytes.
 host_job host_canary_row "elf: fill without memory canary (host)" sched-wake-tests elf-fill-canary \
     a_segment_without_memory_receives_no_file_bytes
+# The relocation contract (`elf_bounds::check_native_layout`, `check_relocs`):
+# `elf-etype-canary` loads a native image of any e_type,
+# `elf-reloc-type-canary` takes a relocation of any type.
+host_job host_canary_row "elf: native e_type canary (host)" sched-wake-tests elf-etype-canary \
+    other_elf_types_are_refused
+host_job host_canary_row "elf: relocation type canary (host)" sched-wake-tests elf-reloc-type-canary \
+    absolute_relocation_is_refused
 # The ABI note (`elf_bounds::abi_served`): an image built before the ABI froze
 # (note type 1) is refused by name. `abi-pre-v1-loaded-canary` reads its note
 # as one of this ABI's.
@@ -18022,7 +18153,9 @@ fi
 #   newer kit major or minor, a placement the note forbids, a grant the host
 #   lacks), and the module's code run on the host next to the linked-in chip;
 #   the same file through the ring-0 platform (in the kernel's pool, W^X,
-#   direct kit stubs, landing pads, revoke on unload). One canary per
+#   direct kit stubs, landing pads, revoke on unload, a module built weaker
+#   than the kernel refused), the stubs of the module's own kit minor on a
+#   kit grown past it (kit-grown-fixture), the note's hardening byte. One canary per
 #   lifecycle and admission rule and one for the kernel's signature check,
 #   each failing its test alone.
 # * `seccomp-tests (az-modules)`: with Kconfig AZ_MODULES only the module hosts
@@ -18056,10 +18189,27 @@ elif make az MOD=ina219 >/dev/null 2>&1; then
         ring0_text_never_wx
     host_canary_row "az: ring-0 unload keeps grant canary (host)" azmod-tests ring0-unload-keeps-grant-canary \
         ring0_unload_revokes_all
+    host_canary_row "az: kit stubs all canary (host)" azmod-tests kit-stubs-all-canary \
+        older_minor_keeps_its_text
+    host_canary_row "az: hardening ignored canary (host)" azmod-tests hardening-ignored-canary \
+        ring0_refuses_weaker_module
+    host_canary_row "az: hardening bits unchecked canary (host)" azmod-tests hardening-bits-unchecked-canary \
+        unknown_hardening_bit_is_refused
+    host_canary_row "az: far stub bare canary (host)" azmod-tests far-stub-bare-canary \
+        ring0_kit_calls_are_direct
+    host_canary_row "az: import since ignored canary (host)" azmod-tests import-since-ignored-canary \
+        minor_zero_imports_refused
 else
     printf "  %-26s" "azmod-tests..."; bad; echo "      make az MOD=ina219 failed"
 fi
 host_job host_features_row "seccomp-tests (az-modules)" seccomp-tests az-modules
+host_job host_canary_row "az: window moved canary (syscall)" syscall-tests az-window-moved-canary \
+    az_window_is_format_const
+if ci_row_begin "az: native window is its own Kconfig name"; then
+printf "  %-26s" "az: native window is its own Kconfig name..."
+if aw_out="$(python3 "${REPO_ROOT}/tools/build/test_az_module_window.py" 2>&1)"; then ok
+else bad; printf '%s\n' "$aw_out" | grep FAIL | sed -n '1,6p' | sed 's/^/      /'; fi
+fi; ci_row_end
 lx_lint_row() { # <label> <args>
     local label="$1" args="$2" out
     printf "  %-26s" "${label}..."

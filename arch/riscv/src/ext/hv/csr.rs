@@ -8,7 +8,6 @@
 //! target feature `h` is on, which this build's flags do not enable (the same
 //! reason `cpu.rs` writes `stimecmp` as 0x14d).
 
-// ── HS-level hypervisor CSRs ────────────────────────────────────────────
 pub const HSTATUS: u16 = 0x600;
 pub const HEDELEG: u16 = 0x602;
 pub const HIDELEG: u16 = 0x603;
@@ -26,7 +25,6 @@ pub const HTINST: u16 = 0x64A;
 pub const HGATP: u16 = 0x680;
 pub const HGEIP: u16 = 0xE12;
 
-// ── VS-level CSRs: the guest's supervisor registers, as the host sees them ─
 pub const VSSTATUS: u16 = 0x200;
 pub const VSIE: u16 = 0x204;
 pub const VSTVEC: u16 = 0x205;
@@ -43,13 +41,11 @@ pub const VSIREG: u16 = 0x251;
 pub const VSTIMECMP: u16 = 0x24D;
 pub const VSATP: u16 = 0x280;
 
-// ── S-level CSRs the H extension does not bank ──────────────────────────
 // A VS-mode guest reads and writes the hart's real `scounteren` and
 // `senvcfg` (there is no `vs` copy), so the monitor swaps them per vCPU.
 pub const SCOUNTEREN: u16 = 0x106;
 pub const SENVCFG: u16 = 0x10A;
 
-// ── hstatus ─────────────────────────────────────────────────────────────
 /// Guest virtual address: `stval` holds a guest virtual address (set by a trap into HS).
 pub const HSTATUS_GVA: u64 = 1 << 6;
 /// Previous virtualization mode: 1 = the trap came from a guest, and `sret`
@@ -68,7 +64,6 @@ pub const HSTATUS_VTVM: u64 = 1 << 20;
 pub const HSTATUS_VTW: u64 = 1 << 21;
 pub const HSTATUS_VTSR: u64 = 1 << 22;
 
-// ── hgatp (RV64) ────────────────────────────────────────────────────────
 pub const HGATP_MODE_SHIFT: u32 = 60;
 pub const HGATP_MODE_BARE: u64 = 0;
 pub const HGATP_MODE_SV39X4: u64 = 8;
@@ -78,14 +73,12 @@ pub const HGATP_VMID_SHIFT: u32 = 44;
 pub const HGATP_VMID_MASK: u64 = 0x3FFF << HGATP_VMID_SHIFT;
 pub const HGATP_PPN_MASK: u64 = (1 << 44) - 1;
 
-// ── hvip / hip / hie: the VS-level interrupt bits ───────────────────────
 pub const VSSIP: u64 = 1 << 2;
 pub const VSTIP: u64 = 1 << 6;
 pub const VSEIP: u64 = 1 << 10;
 /// Supervisor guest external (hip/hie only; not injectable).
 pub const SGEIP: u64 = 1 << 12;
 
-// ── hstateen0 (Smstateen) ───────────────────────────────────────────────
 // A bit clear makes the guest's access to that state a virtual-instruction
 // exception. The numbers are the Smstateen / AIA tables.
 /// The guest may use `senvcfg`.
@@ -97,15 +90,12 @@ pub const HSTATEEN0_AIA: u64 = 1 << 59;
 /// The guest may use `siselect` and `sireg` (indirect CSR access).
 pub const HSTATEEN0_ISEL: u64 = 1 << 60;
 
-// ── henvcfg ─────────────────────────────────────────────────────────────
 /// Sstc enable for the guest: `vstimecmp` is live and `hip.VSTIP` follows it.
 pub const HENVCFG_STCE: u64 = 1 << 63;
 
-// ── hcounteren ──────────────────────────────────────────────────────────
 /// The guest may read `time`.
 pub const HCOUNTEREN_TM: u64 = 1 << 1;
 
-// ── scause ──────────────────────────────────────────────────────────────
 pub const SCAUSE_INTERRUPT: u64 = 1 << 63;
 pub const EXC_INST_MISALIGNED: u64 = 0;
 pub const EXC_BREAKPOINT: u64 = 3;

@@ -166,7 +166,6 @@ pub fn last_unhandled_trap() -> Option<(u64, u64)> {
     }
 }
 
-// ── the cross-ISA surface ───────────────────────────────────────────────
 use azos_arch_api::{
     Exit as CommonExit, GuestCtx, HvKind, HvStatus, HypercallHost, HypercallOutcome, Hypervisor, MmioAccess, RawExit,
     Stage2Root, StageAccess, StageError, StagePerms, StageTableMem, RAW_ARM_IRQ,

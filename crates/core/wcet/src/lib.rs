@@ -1,159 +1,75 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! WCET (Worst-Case Execution Time) instrumentation — F16.
-//!
-//! Provides lightweight cycle-accurate measurement of function execution time
-//! using the CPU's cycle counter (`Pmu::cycles`: `rdcycle`, `PMCCNTR_EL0`,
-//! the x86 PMU or TSC).  Tracks min, max, and average over N
-//! samples per named measurement point.
-//!
-//! # Usage
-//!
-//! ```ignore
-//! let t = wcet_begin();
-//! // ... critical section ...
-//! wcet_end(WCET_PID_LOOP, t);
-//!
-//! // Periodically:
-//! wcet_report();   // prints table to UART
-//! wcet_check_bounds();  // logs violations
-//! ```
-//!
-//! # Design
-//!
-//! - All measurement points are identified by a `u8` index (named constant).
-//! - Statistics are stored in a fixed-size array (no allocation).
-//! - The counter is read through the arch seam (`azos_arch::ARCH.cycles()`),
-//!   one instruction on every ISA — sub-microsecond resolution.
-//! - On platforms without a counter the read is 0 and figures stay in raw
-//!   timer ticks (`cycles_per_us` is 1).
+//! Worst-case execution time of named points. Min, max and average cycles per measurement point, from the CPU cycle counter. A missing counter reads 0 and figures stay in raw ticks (`cycles_per_us` is 1).
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-// ── Generated per-function WCET points ────────────────────────────
-//
-// `wcet_points_generated.rs` is produced by `build.rs` into
-// `OUT_DIR`, as `crates/core/limits` does with its constants. It emits:
-//   - `pub const POINT_<UPPER_SNAKE>: u8 = N;` for each annotated function
-//   - `pub const WCET_FN_NAMES: &[(u8, &str, u32)]` — (id, name, budget_us)
-//
-// Nothing is generated into the source tree. With no `#[wcet(...)]`
-// annotations the file contains only `WCET_FN_NAMES: &[] = &[];` — this
-// `include!` is always valid.
+// `build.rs` writes `POINT_<FN>` and `WCET_FN_NAMES` here. Empty annotations still emit `WCET_FN_NAMES`, so the include is always valid.
 include!(concat!(env!("OUT_DIR"), "/wcet_points_generated.rs"));
 
-// ── Named measurement point IDs ──────────────────────────────────────────────
-
-/// Maximum number of WCET measurement points.
-///
-/// Sourced from Kconfig option `WCET_MAX_POINTS` via `azos_limits`.
-/// Profile defaults: embedded=32, edge=128, fleet=512.  Must be large
-/// enough to hold the 9 fixed points plus all `#[wcet(...)]` annotations
-/// enumerated by the build script.
+/// Kconfig `WCET_MAX_POINTS`: the 9 fixed points plus every `#[wcet]` annotation.
 pub use azos_limits::WCET_MAX_POINTS;
 
-/// Measurement point: PID flight controller loop.
+/// PID flight-controller loop.
 pub const WCET_PID_LOOP:        u8 = 0;
-/// Measurement point: IMU/sensor read.
+/// IMU or sensor read.
 pub const WCET_SENSOR_READ:     u8 = 1;
-/// Measurement point: context switch (schedule() entry → exit).
+/// Context switch, `schedule` entry to exit.
 pub const WCET_CTX_SWITCH:      u8 = 2;
-/// Measurement point: timer ISR handler.
+/// Timer ISR handler.
 pub const WCET_TIMER_ISR:       u8 = 3;
-/// Measurement point: motor/ESC actuator write.
+/// Motor or ESC actuator write.
 pub const WCET_ACTUATOR_WRITE:  u8 = 4;
-/// Measurement point: TCP send path.
+/// TCP send path.
 pub const WCET_NET_SEND:        u8 = 5;
-/// Measurement point: CNN inference (one frame).
+/// CNN inference, one frame.
 pub const WCET_CNN_INFER:       u8 = 6;
-/// Measurement point: LiDAR scan processing.
+/// LiDAR scan processing.
 pub const WCET_LIDAR_SCAN:      u8 = 7;
-/// Measurement point: A* path planning step.
+/// A* path-planning step.
 pub const WCET_PATH_PLAN:       u8 = 8;
 
-// ── WCET bound constants (microseconds) ─────────────────────────────────────
-
-/// Bound: PID loop must complete within 50 µs (20 kHz max rate).
+/// PID loop bound, microseconds (20 kHz).
 pub const WCET_BOUND_PID_US:        u64 = 50;
-/// Bound: sensor read within 100 µs.
+/// Sensor read bound, microseconds.
 pub const WCET_BOUND_SENSOR_US:     u64 = 100;
-/// Bound: context switch within 5 µs.
+/// Context-switch bound, microseconds.
 pub const WCET_BOUND_CTX_SWITCH_US: u64 = 5;
-/// Bound: timer ISR within 10 µs on real hardware.  WCET enforcement is
-/// **disabled** under QEMU (`feature = "qemu"`) because the measurement is
-/// not meaningful in that environment:
-///
-/// `read_cycles()` reads RV64 `rdcycle`, which under QEMU TCG advances at
-/// the emulated 10 MHz `TIMER_FREQ`.  Under `-smp 4` TCG the emulator
-/// single-threads all four virtual harts on a single host thread, so when
-/// hart 0 is mid-ISR and the emulator yields to harts 1-3, `rdcycle` keeps
-/// advancing — every other hart's work counts against hart 0's
-/// "ISR latency".  We've measured the actual sub-step probes
-/// (`vdso_update`, `wake_expired_timers`) and they total
-/// ~1 ms of work, but the WCET measurement reports 88-245 ms because of
-/// this TCG SMP artefact.
-///
-/// Enforcing a bound here therefore just produces noisy `[WCET] VIOLATION`
-/// spam every tick under QEMU — without indicating any real timing issue.
-/// Real WCET data is collected on VF2 / K1 hardware, where the host
-/// confound does not apply.  Set the bound to `0` (= no enforcement) under
-/// `feature = "qemu"`; the statistics still accumulate so `wcet_report`
-/// can dump them on demand.
+/// Timer ISR bound, microseconds. 0 under `qemu`: TCG `-smp` runs every hart on one host thread, so `rdcycle` keeps moving while this hart is not scheduled and the bound only spams `[WCET] VIOLATION`. Samples still accumulate.
 #[cfg(not(feature = "qemu"))]
 pub const WCET_BOUND_TIMER_ISR_US:  u64 = 10;
 #[cfg(feature = "qemu")]
 pub const WCET_BOUND_TIMER_ISR_US:  u64 = 0;
-/// Bound: actuator write within 10 µs.
+/// Actuator-write bound, microseconds.
 pub const WCET_BOUND_ACTUATOR_US:   u64 = 10;
 
-/// Names for the 9 fixed measurement points (IDs 0-8).
-///
-/// IDs 9+ are generated by `build.rs` and stored in
-/// `WCET_FN_NAMES` (from `wcet_points_generated.rs`).
-///
-/// # Design choice
-///
-/// Rather than extending a hardcoded array to `WCET_MAX_POINTS` entries
-/// (which wastes BSS for profiles with 512 slots), we use `name_of(id)`
-/// which dispatches: id < 9 → fixed table, id >= 9 → linear scan of
-/// `WCET_FN_NAMES`.  The linear scan is O(N_annotated) but is only
-/// called from `wcet_report` / `wcet_check_bounds`, which are not hot paths.
+/// Fixed points 0–8. Ids 9+ are scanned from `WCET_FN_NAMES` in [`name_of`] (report paths only; a 512-slot name table would sit in BSS unused).
 const WCET_FIXED_NAMES: [&str; 9] = [
-    "pid_loop",       // 0
-    "sensor_read",    // 1
-    "ctx_switch",     // 2
-    "timer_isr",      // 3
-    "actuator_write", // 4
-    "net_send",       // 5
-    "cnn_infer",      // 6
-    "lidar_scan",     // 7
-    "path_plan",      // 8
+    "pid_loop",
+    "sensor_read",
+    "ctx_switch",
+    "timer_isr",
+    "actuator_write",
+    "net_send",
+    "cnn_infer",
+    "lidar_scan",
+    "path_plan",
 ];
 
-/// Return the human-readable name for a WCET measurement point.
-///
-/// For IDs 0-8 (fixed points) returns from `WCET_FIXED_NAMES`.
-/// For IDs ≥ 9 (generated points) scans `WCET_FN_NAMES`.
-/// Falls back to `"unknown"` if the ID is unregistered.
+/// Name of point `id`, or `"unknown"`.
 pub fn name_of(id: u8) -> &'static str {
     let idx = id as usize;
     if idx < WCET_FIXED_NAMES.len() {
         return WCET_FIXED_NAMES[idx];
     }
-    // Linear scan of generated table — acceptable because this is only
-    // called from the non-hot `wcet_report` and `wcet_check_bounds` paths.
     for &(gid, gname, _budget) in WCET_FN_NAMES {
         if gid == id { return gname; }
     }
     "unknown"
 }
 
-/// WCET bounds in microseconds (0 = no bound enforced).
-///
-/// Fixed points 0-8 are initialised directly.  Generated points (IDs ≥ 9)
-/// are populated from `WCET_FN_NAMES` using a const `while` loop — stable
-/// since Rust 1.79.  The array is sized to `WCET_MAX_POINTS` from Kconfig.
+/// Bounds in microseconds; 0 means do not enforce. Points 5–8 have none. Generated budgets are 0 under `qemu` for the same TCG reason as [`WCET_BOUND_TIMER_ISR_US`].
 const WCET_BOUNDS_US: [u64; WCET_MAX_POINTS] = {
     let mut a = [0u64; WCET_MAX_POINTS];
     a[0] = WCET_BOUND_PID_US;
@@ -161,19 +77,6 @@ const WCET_BOUNDS_US: [u64; WCET_MAX_POINTS] = {
     a[2] = WCET_BOUND_CTX_SWITCH_US;
     a[3] = WCET_BOUND_TIMER_ISR_US;
     a[4] = WCET_BOUND_ACTUATOR_US;
-    // IDs 5-8 (net_send, cnn_infer, lidar_scan, path_plan) have no bound yet
-    // (left as 0 = enforcement disabled).
-    // Populate generated bounds from the build-script-produced table.
-    //
-    // QEMU TCG SMP gating: same rationale as WCET_BOUND_TIMER_ISR_US (see
-    // line 76 docs).  Under QEMU `rdcycle` is inflated 100-1000× by other-
-    // hart scheduling time on the single-threaded TCG translator, so
-    // enforcing a 30 / 100 µs budget on every annotated function produces
-    // a flood of `[WCET] VIOLATION` spam (7000+ lines per 40s bench run,
-    // saturating UART and starving wcet_report() of bandwidth — empirical
-    // observation).  Set generated bounds to 0 = enforcement
-    // disabled under qemu.  Samples still accumulate; only the violation
-    // logging path is silenced.  Real bound checks happen on VF2 / K1.
     let mut i = 0usize;
     while i < WCET_FN_NAMES.len() {
         let (id, _name, budget) = WCET_FN_NAMES[i];
@@ -186,20 +89,18 @@ const WCET_BOUNDS_US: [u64; WCET_MAX_POINTS] = {
     a
 };
 
-// ── Statistics ────────────────────────────────────────────────────────────────
-
 /// Per-point WCET statistics.
 #[derive(Clone, Copy)]
 pub struct WcetStats {
-    /// Minimum observed cycle count.
+    /// Minimum observed cycles.
     pub min_cycles:    u64,
-    /// Maximum observed cycle count (WCET).
+    /// Maximum observed cycles.
     pub max_cycles:    u64,
-    /// Cumulative sum for average computation.
+    /// Sum of samples, for the average.
     pub total_cycles:  u64,
-    /// Number of samples recorded.
+    /// Samples recorded.
     pub count:         u64,
-    /// Number of bound violations.
+    /// Bound violations.
     pub violations:    u32,
 }
 
@@ -214,13 +115,11 @@ impl WcetStats {
         }
     }
 
-    /// Average cycles (0 if no samples).
+    /// Average cycles, or 0 with no samples.
     pub fn avg_cycles(&self) -> u64 {
         if self.count == 0 { 0 } else { self.total_cycles / self.count }
     }
 }
-
-// ── Global state (lock-free via separate u64 atomics) ─────────────────────────
 
 use azos_arch::Cpu as _;
 use core::sync::atomic::{AtomicU64, AtomicU32, Ordering};
@@ -233,12 +132,7 @@ struct WcetTable {
     violations: [AtomicU32; WCET_MAX_POINTS],
 }
 
-// `AtomicU64`/`AtomicU32` are not Copy, so `[AtomicU64::new(0); N]` does not
-// compile when N is a runtime const.  The `[const { expr }; N]` form (stable
-// since Rust 1.79) evaluates the expression as a const per element, allowing
-// non-Copy types.  This replaces the old `au64_arr!` / `au32_arr!` macros
-// which hard-coded exactly 16 elements.
-
+// `[AtomicU64::new(0); N]` needs `Copy`. `[const { ... }; N]` does not.
 static WCET: WcetTable = WcetTable {
     min:        [const { AtomicU64::new(u64::MAX) }; WCET_MAX_POINTS],
     max:        [const { AtomicU64::new(0) };        WCET_MAX_POINTS],
@@ -247,73 +141,27 @@ static WCET: WcetTable = WcetTable {
     violations: [const { AtomicU32::new(0) };        WCET_MAX_POINTS],
 };
 
-// ── The cycle counter ─────────────────────────────────────────────────────────
-
-/// Read the CPU's cycle counter, the one `Pmu` (`azos_arch::ARCH`) gives on
-/// every ISA: `rdcycle` on riscv64, `PMCCNTR_EL0` on aarch64 (Kconfig
-/// `A64_PMU`), the PMU's cycle counter on x86_64 (Intel fixed counter 1, AMD
-/// counter 0) or, without one, the time-stamp counter. It is 0 where the
-/// platform has no counter (aarch64 without PMUv3, any ISA with its PMU
-/// Kconfig `n`): [`calibrate_cpu_freq`] treats a zero cycle delta as "no
-/// measurement" and falls back to `CYCLES_PER_US = 1`, so WCET figures come
-/// out in raw counts rather than silently-wrong microseconds. Per CPU, not
-/// serialising (the benches bracket whole loops); subtract two reads with
-/// [`cycles_between`], which survives a narrow counter's wrap.
+/// This CPU's cycle counter (`rdcycle`, `PMCCNTR_EL0`, PMU or TSC). 0 where the platform has none: calibration then stores 1, so figures stay raw counts. Not serialising; a narrow counter wraps, so subtract with [`cycles_between`].
 #[inline(always)]
 pub fn read_cycles() -> u64 {
     use azos_arch::Pmu as _;
     azos_arch::ARCH.cycles()
 }
 
-/// Width of the cycle counter in bits, as the boot found it ([`calibrate_cpu_freq`]).
+/// Counter width in bits, from [`calibrate_cpu_freq`].
 static CYCLE_BITS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(64);
 
-/// `end - start` of two [`read_cycles`] on one CPU.
+/// `end - start` of two [`read_cycles`] on one CPU, across a narrow wrap.
 #[inline(always)]
 pub fn cycles_between(start: u64, end: u64) -> u64 {
     azos_arch::pmu::delta(CYCLE_BITS.load(core::sync::atomic::Ordering::Relaxed), start, end)
 }
 
-/// Measured CPU cycles per microsecond. 0 until [`calibrate_cpu_freq`] runs.
-///
-/// **This was `TIMER_FREQ`, which is a different clock.** `read_cycles` reads
-/// `rdcycle` — the core's own cycle counter, running at the CPU clock — and
-/// the conversion divided it by the CLINT's `mtime` timebase: 10 MHz on QEMU,
-/// 4 MHz on the VF2, 24 MHz on the K1. A JH7110 core runs around 1.5 GHz, so
-/// on the VF2 every WCET figure came out roughly 375x too large, and every
-/// annotated budget would read as violated on hardware. The doc comment even
-/// said "1 GHz on K1" while naming a constant that is 24 MHz there.
-///
-/// There is no CPU-frequency constant anywhere in `platform.rs` to switch to —
-/// `TIMER_FREQ` and `WDT_CLK_HZ` are the only clocks the tree knows, and
-/// inventing a third from memory is exactly what this project refuses to do
-/// for register maps. So it is measured instead, which needs no datasheet and
-/// is correct on a board nobody has characterised yet.
+/// Measured cycles per microsecond, 0 until [`calibrate_cpu_freq`]. The cycle counter runs at the CPU clock, not `TIMER_FREQ`, and the tree has no CPU-frequency constant, so the rate is measured.
 static CYCLES_PER_US: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-/// Measure the CPU clock against the CLINT timebase. Call once at boot, before
-/// any WCET figure is read.
-///
-/// Busy-waits one hundredth of a second of `mtime` — a real wall-clock
-/// interval on every board, since `TIMER_FREQ` is a DTS value — and counts
-/// `rdcycle` across it. Bounded by construction: the loop exits on a `mtime`
-/// comparison, so a stopped cycle counter cannot hang it, only produce a low
-/// reading.
-///
-/// A ratio of 0 is stored as 1 rather than left at 0, so `cycles_to_us` never
-/// divides by zero and a broken measurement degrades to "cycles are
-/// microseconds" instead of taking the board down.
-///
-/// **Measured on QEMU: 1000 cycles/us**, against the 10 the old constant used.
-/// So this does not merely fix hardware — every WCET and jitter figure this
-/// tree has ever reported, including under QEMU, was **100x too large**. The
-/// first version of this comment guessed that `rdcycle` would track the timer
-/// under TCG and that nothing would move; booting it showed otherwise, which
-/// is the only reason the number above is a measurement and not a second
-/// guess. No gate scenario asserts an absolute WCET value, so the correction
-/// changes no verdict — but any figure quoted from this path in a document
-/// predates the fix and is wrong by that factor.
+/// Measure the CPU clock against the timebase, once, before any figure is read. Waits `TIMER_FREQ / 100` of `mtime` (a wall-clock hundredth, from the DTS) and counts cycles across it. The loop exits on `mtime`, so a stopped counter cannot hang it. A zero delta leaves the stored rate at 1 (`cycles_to_us` must not divide by zero).
 pub fn calibrate_cpu_freq() {
     use azos_arch::Pmu as _;
     let caps = azos_arch::ARCH.caps();
@@ -329,41 +177,31 @@ pub fn calibrate_cpu_freq() {
     let cycles = cycles_between(c0, read_cycles());
     let ratio = azos_arch::pmu::rate_per_us(cycles, elapsed_us);
     CYCLES_PER_US.store(ratio, core::sync::atomic::Ordering::Release);
-    // Lockdep times SpinLock holds with the same counter once it knows the
-    // rate; a counter that did not run (cycles 0) leaves it on the timer.
+    // Lockdep times spinlock holds with this counter once the rate is known. A counter that did not run (cycles 0) leaves it on the timer.
     if cycles != 0 {
         azos_sync::lockdep::set_cycle_rate(ratio, caps.cycle_bits);
     }
 }
 
-/// Cycles per microsecond as measured, or 1 before calibration.
+/// Cycles per microsecond, or 1 before calibration.
 #[inline]
 pub fn cycles_per_us() -> u64 {
     CYCLES_PER_US.load(core::sync::atomic::Ordering::Acquire).max(1)
 }
 
-/// Convert a cycle delta to microseconds.
+/// Cycle delta in microseconds.
 #[inline]
 pub fn cycles_to_us(cycles: u64) -> u64 {
     cycles / cycles_per_us()
 }
 
-// ── Public API ─────────────────────────────────────────────────────────────────
-
-/// Begin a WCET measurement — returns current cycle count.
-///
-/// Call this immediately before the section to measure.
+/// Cycle count at the start of a measured section.
 #[inline(always)]
 pub fn wcet_begin() -> u64 {
     read_cycles()
 }
 
-/// End a WCET measurement and record the sample.
-///
-/// `point` — one of the `WCET_*` constants.
-/// `start`  — value returned by the matching `wcet_begin()` call.
-///
-/// Returns the elapsed cycles.
+/// Record `point` from `start` ([`wcet_begin`]). Returns elapsed cycles.
 #[inline]
 pub fn wcet_end(point: u8, start: u64) -> u64 {
     let elapsed = cycles_between(start, read_cycles());
@@ -371,7 +209,6 @@ pub fn wcet_end(point: u8, start: u64) -> u64 {
     let idx = point as usize;
     if idx >= WCET_MAX_POINTS { return elapsed; }
 
-    // Update min (atomically).
     let mut cur_min = WCET.min[idx].load(Ordering::Relaxed);
     while elapsed < cur_min {
         match WCET.min[idx].compare_exchange_weak(
@@ -382,7 +219,6 @@ pub fn wcet_end(point: u8, start: u64) -> u64 {
         }
     }
 
-    // Update max (atomically).
     let mut cur_max = WCET.max[idx].load(Ordering::Relaxed);
     while elapsed > cur_max {
         match WCET.max[idx].compare_exchange_weak(
@@ -393,17 +229,16 @@ pub fn wcet_end(point: u8, start: u64) -> u64 {
         }
     }
 
-    // Accumulate total and count (relaxed — statistics, not synchronisation).
+    // Relaxed: these are statistics, not synchronisation.
     WCET.total[idx].fetch_add(elapsed, Ordering::Relaxed);
     WCET.count[idx].fetch_add(1, Ordering::Relaxed);
 
-    // Check bound violation.
     let bound_us = WCET_BOUNDS_US[idx];
     if bound_us > 0 {
         let elapsed_us = cycles_to_us(elapsed);
         if elapsed_us > bound_us {
             WCET.violations[idx].fetch_add(1, Ordering::Relaxed);
-            // Non-blocking: interrupt context must not spin on the console lock.
+            // `try_print`: an interrupt must not spin on the console lock.
             azos_records::log::try_print(format_args!(
                 "[WCET] VIOLATION: {} took {}µs > bound {}µs\n",
                 name_of(point), elapsed_us, bound_us
@@ -414,51 +249,37 @@ pub fn wcet_end(point: u8, start: u64) -> u64 {
     elapsed
 }
 
-// ── Per-function instrumentation ─────────────────────────────────
-//
-// The `#[wcet(...)]` proc-macro emits calls to `wcet_begin_fn`/`wcet_end_fn`
-// (NOT the fixed-point `wcet_begin`/`wcet_end`, which stay always-live for the
-// 5 hand-instrumented points like timer_isr).
-//
-// These per-function wrappers are gated behind the `wcet` Cargo feature, which
-// is OFF by default. Rationale: the per-function WCET CI gate was rejected
-// because under QEMU `-smp 4` TCG, `rdcycle` keeps
-// advancing while the emulator time-slices to other harts, so a function's
-// measured "elapsed" includes unrelated cross-hart work (347%-298,809% spread
-// on a fixed binary). With the feature off, both wrappers are trivial no-ops
-// that the optimiser eliminates — the annotations cost nothing in production.
-// Enable on real hardware (VF2/K1) bring-up where `rdcycle` is trustworthy.
+// `#[wcet]` calls these, not `wcet_begin`/`wcet_end` (those stay live for the hand-instrumented points). Off unless feature `wcet`: under QEMU TCG `-smp` a function's `rdcycle` delta includes other harts' time, so the wrappers are no-ops the optimiser deletes. Turn the feature on where the counter is real.
 
-/// Per-function WCET measurement begin — feature-gated (see module note).
+/// Start of a `#[wcet]` measurement. No-op without feature `wcet`.
 #[cfg(feature = "wcet")]
 #[inline(always)]
 pub fn wcet_begin_fn() -> u64 {
     wcet_begin()
 }
 
-/// No-op when the `wcet` feature is disabled (default). Returns 0; the matching
-/// `wcet_end_fn` ignores the value, and the optimiser strips both calls.
+/// No-op without feature `wcet`. Returns 0; [`wcet_end_fn`] ignores it.
 #[cfg(not(feature = "wcet"))]
 #[inline(always)]
 pub fn wcet_begin_fn() -> u64 {
     0
 }
 
-/// Per-function WCET measurement end — feature-gated (see module note).
+/// End of a `#[wcet]` measurement. No-op without feature `wcet`.
 #[cfg(feature = "wcet")]
 #[inline]
 pub fn wcet_end_fn(point: u8, start: u64) -> u64 {
     wcet_end(point, start)
 }
 
-/// No-op when the `wcet` feature is disabled (default).
+/// No-op without feature `wcet`.
 #[cfg(not(feature = "wcet"))]
 #[inline(always)]
 pub fn wcet_end_fn(_point: u8, _start: u64) -> u64 {
     0
 }
 
-/// Get a snapshot of statistics for one measurement point.
+/// Snapshot of one point. An unknown point is all zeroes (`min` is `u64::MAX`).
 pub fn wcet_stats(point: u8) -> WcetStats {
     let idx = point as usize;
     if idx >= WCET_MAX_POINTS {
@@ -473,7 +294,7 @@ pub fn wcet_stats(point: u8) -> WcetStats {
     }
 }
 
-/// Reset statistics for all measurement points.
+/// Clear every point.
 pub fn wcet_reset_all() {
     for i in 0..WCET_MAX_POINTS {
         WCET.min[i].store(u64::MAX, Ordering::Relaxed);
@@ -484,7 +305,7 @@ pub fn wcet_reset_all() {
     }
 }
 
-/// Print a WCET report table to UART.
+/// Print the report. Points with no samples are skipped.
 pub fn wcet_report() {
     azos_records::kconsoleln!("[WCET] ── Execution Time Report ────────────────────────────────────");
     azos_records::kconsoleln!("[WCET]  {:16} {:>10} {:>10} {:>10} {:>7} {:>6}",
@@ -508,9 +329,7 @@ pub fn wcet_report() {
     azos_records::kconsoleln!("[WCET] ────────────────────────────────────────────────────────────");
 }
 
-/// Check all bounds and log any points that have recorded violations.
-///
-/// Returns the number of points with at least one violation.
+/// Log every point that has a violation. Returns how many such points.
 pub fn wcet_check_bounds() -> usize {
     let mut total_violations = 0usize;
     for i in 0..WCET_MAX_POINTS {
@@ -529,37 +348,19 @@ pub fn wcet_check_bounds() -> usize {
     total_violations
 }
 
-// ── F16.4: Jitter measurement ─────────────────────────────────────────────────
-//
-// Measures the interval between successive events (e.g., timer ISR fires)
-// to characterise scheduling jitter.
-
-/// Maximum number of jitter measurement series.
+/// Interval between successive events of one series.
 pub const JITTER_MAX_SERIES: usize = 4;
 
-/// Jitter series ID: timer ISR interval.
+/// Timer ISR interval.
 pub const JITTER_TIMER_ISR:     u8 = 0;
-/// Jitter series ID: ISR → actuator write latency.
+/// ISR to actuator-write latency.
 pub const JITTER_ISR_TO_ACT:    u8 = 1;
 
-/// Number of harts tracked for per-hart jitter delta computation.
-///
-/// Mirrors the platform's `NUM_CPUS` (riscv64: Kconfig `NR_CPUS`, 4 on the
-/// VF2, 8 on the K1). Sized per-platform rather than hardcoded so `last` never
-/// silently drops samples from a hart the running config actually has.
+/// Harts with their own `last` sample. `NUM_CPUS`, so a hart this config actually has is never dropped.
 const JITTER_MAX_HARTS: usize = azos_drv_base::platform::hw::NUM_CPUS;
 
 struct JitterTable {
-    /// Previous cycle reading, keyed by `[hart_id][series]` — **not** shared
-    /// across harts. `rdcycle` is a per-hart CSR (RISC-V priv spec never
-    /// guarantees it's synchronised between harts, and under QEMU TCG the
-    /// per-hart counters can be offset from one another arbitrarily — see
-    /// `read_cycles` docs above). `jitter_record` runs from the timer ISR on
-    /// every hart; comparing "now" read by one hart against a "last" value
-    /// swapped in by a *different* hart produces a delta that means nothing.
-    /// Keying by hart id keeps every comparison same-hart, where `rdcycle`
-    /// is genuinely monotonic and successive fires are thousands of cycles
-    /// apart — never 0, never backwards.
+    /// Previous reading, `[hart][series]`. `rdcycle` is per-hart and not synchronised across harts (RISC-V priv spec; QEMU TCG offsets them), and the timer ISR records on every hart, so a shared slot would mix two counters.
     last:       [[AtomicU64; JITTER_MAX_SERIES]; JITTER_MAX_HARTS],
     min_delta:  [AtomicU64; JITTER_MAX_SERIES],
     max_delta:  [AtomicU64; JITTER_MAX_SERIES],
@@ -573,23 +374,20 @@ static JITTER: JitterTable = JitterTable {
     count:     [const { AtomicU64::new(0) };        JITTER_MAX_SERIES],
 };
 
-/// Record one jitter observation (call each time the event fires).
-///
-/// `series` — one of the `JITTER_*` constants.
+/// One observation of series `series` (`JITTER_*`).
 pub fn jitter_record(series: u8) {
     let idx = series as usize;
     if idx >= JITTER_MAX_SERIES { return; }
 
-    // See `JitterTable::last` doc comment: comparisons must stay same-hart.
     // percpu-hint: called from the timer interrupt (entry/riscv64/irq.rs): interrupts off
     let hart = azos_arch::ARCH.hart_id();
-    if hart >= JITTER_MAX_HARTS { return; } // defensive: unexpected hart id
+    if hart >= JITTER_MAX_HARTS { return; }
 
     let now = read_cycles();
     let prev = JITTER.last[hart][idx].swap(now, Ordering::Relaxed);
 
-    if prev == 0 { return; } // first sample on this hart/series — no delta yet
-    if now < prev { return; } // non-monotonic same-hart reading — discard, don't clamp
+    if prev == 0 { return; }
+    if now < prev { return; }
 
     let delta = now - prev;
 
@@ -616,9 +414,8 @@ pub fn jitter_record(series: u8) {
     JITTER.count[idx].fetch_add(1, Ordering::Relaxed);
 }
 
-/// Print a jitter report to UART.
+/// Print the jitter report.
 pub fn jitter_report() {
-    /// Nanoseconds per second — used to convert a cycle delta to ns.
     const NS_PER_SEC: u64 = 1_000_000_000;
 
     const NAMES: [&str; JITTER_MAX_SERIES] = [
@@ -629,8 +426,7 @@ pub fn jitter_report() {
     azos_records::kconsoleln!("[JITTER]  {:12} {:>12} {:>12} {:>10}",
         "series", "min_ns", "max_ns", "samples");
 
-    // Cycles per second, from the measurement rather than the timer clock —
-    // the jitter report had the same wrong denominator as `cycles_to_us`.
+    // CPU clock, not `TIMER_FREQ`: same reason as [`cycles_to_us`].
     let freq = cycles_per_us().saturating_mul(1_000_000);
     for i in 0..JITTER_MAX_SERIES {
         let count = JITTER.count[i].load(Ordering::Relaxed);
@@ -639,13 +435,6 @@ pub fn jitter_report() {
         let min_c = JITTER.min_delta[i].load(Ordering::Relaxed);
         let max_c = JITTER.max_delta[i].load(Ordering::Relaxed);
 
-        // Convert cycles → nanoseconds: ns = cycles * NS_PER_SEC / freq.
-        // `jitter_record` now only ever diffs same-hart, monotonic `rdcycle`
-        // readings (see `JitterTable::last` doc comment), so `delta` should
-        // stay small (thousands of cycles). `saturating_mul` is defense in
-        // depth only — it keeps a future regression from panicking on
-        // overflow instead of silently re-introducing the old absurd-max
-        // symptom; it is not expected to trigger in normal operation.
         let min_ns = if freq > 0 { min_c.saturating_mul(NS_PER_SEC) / freq } else { 0 };
         let max_ns = if freq > 0 { max_c.saturating_mul(NS_PER_SEC) / freq } else { 0 };
 

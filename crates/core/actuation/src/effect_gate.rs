@@ -199,7 +199,6 @@ use azos_decision::{Rule, Verdict};
 
 use crate::logger::{self, LOG_PAYLOAD_BYTES};
 use crate::safe_state;
-#[cfg(not(feature = "effect-issue-before-commit-canary"))]
 use crate::logger::EffectCommit;
 
 pub use crate::kind::*;
@@ -343,7 +342,8 @@ pub struct Effect {
 
 impl Effect {
     /// The 20-byte payload of the effect's [`logger::LOG_FLAG_EFFECT`] record:
-    /// kind, class, subject (u16), tid, `a0`, `a1`, four reserved zero bytes.
+    /// kind, class, subject (u16), tid, `a0`, `a1`, then bytes 16..20: written
+    /// zero, ignored when read.
     pub fn payload(&self) -> [u8; LOG_PAYLOAD_BYTES] {
         let mut p = [0u8; LOG_PAYLOAD_BYTES];
         p[0] = self.kind;
@@ -356,7 +356,7 @@ impl Effect {
     }
 
     /// The reader's half of [`Effect::payload`]: `None` for a class byte this
-    /// build does not know.
+    /// build does not know. Bytes 16..20 are not read.
     pub fn from_payload(p: &[u8; LOG_PAYLOAD_BYTES]) -> Option<Effect> {
         let class = match p[1] {
             0 => Class::Safe,
@@ -364,6 +364,9 @@ impl Effect {
             2 => Class::Irreversible,
             _ => return None,
         };
+        if cfg!(feature = "canary-effect-tail-compared") && p[16..20] != [0; 4] {
+            return None;
+        }
         let word = |o: usize| u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
         Some(Effect {
             kind: p[0],
@@ -597,6 +600,24 @@ pub fn level_of(tid: u32, kind: u8) -> u8 {
 /// false for kinds 2..6, and no watch is ever armed for them.
 pub fn record(e: &Effect) -> Result<(), Refusal> {
     issue(e, &Timing::NONE, || ((), true))
+}
+
+/// Commit the record of an effect a human commands, which nothing may refuse
+/// or delay: the operator's RC override, which drives in place of the command
+/// channel (`azos_safety_core::enforce`). The admission of [`Route::Safe`],
+/// whatever `e.class` says: recorded while the queue has room down to the stop
+/// limit, otherwise lost and counted as unrecorded; never a refusal, a
+/// decision record or a flush. The judge's rules are not applied: the loop
+/// that drives from the override holds it to the halt rule, the envelope and a
+/// held wheel on every write. `true`: recorded.
+pub fn record_unrefused(e: &Effect) -> bool {
+    let refusable = cfg!(feature = "unrefused-refusable-canary");
+    let committed = matches!(logger::commit_effect_record(e.payload(), refusable), EffectCommit::Committed(_));
+    #[cfg(not(feature = "effect-issue-before-commit-canary"))]
+    if !committed {
+        unrecorded(e);
+    }
+    committed
 }
 
 // REQ: SC-GATE-001 SC-GATE-002 SC-GATE-003 SC-GATE-005 SC-GATE-006 SC-GATE-007 SC-REC-003

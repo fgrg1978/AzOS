@@ -1,64 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One vCPU's entry: [`super::HvImpl`]'s `Hypervisor::enter`, in two halves.
+//! One vCPU's `Hypervisor::enter`.
 //!
-//! * [`begin`] and [`finish`] are plain code on the vCPU's state. `begin`
-//!   puts the first-entry registers in place, completes the emulated access
-//!   the guest last stopped on, and turns the virtual interrupt lines into
-//!   `hvip`; `finish` decodes the trap and sets the guest up to resume past
-//!   an instruction the monitor served by stopping. They run under the host
-//!   tests with a synthetic frame.
-//! * [`run`] (`riscv64` only) is the CSR part: it loads the VM's control
-//!   registers and the vCPU's `vs*` CSRs on this hart, enters, and takes
-//!   everything the guest owned off the hart again before the host runs.
-//! * [`enter_vcpu`] is the order of the two: the interrupts go off FIRST, then
-//!   the hart id is read, then `begin` decides the flush from it, then `run`.
-//!   A vCPU thread may be unpinned, so with the interrupts on the thread can
-//!   be preempted and migrated between the id and the entry; the flush would
-//!   then be decided for a hart the guest does not run on. The order is a
-//!   [`Hart`] seam so a host test can move the thread.
+//! [`begin`] and [`finish`] are plain code: first-entry registers, the
+//! emulated access the guest stopped on, `hvip` from the lines, then the
+//! trap decode. [`run`] (riscv64) loads the VM control registers and the
+//! vCPU's `vs*` CSRs, enters, and takes them off again. [`enter_vcpu`]
+//! clears interrupts before it reads the hart id: a vCPU thread may migrate
+//! between the id and the entry, and the flush would then name the wrong
+//! hart. That order is a [`Hart`] seam so a host test can move the thread.
 //!
-//! # State
+//! [`VcpuState`] overlays `GuestCtx::frame`: [`super::enter::GuestFrame`]
+//! (the SBI path uses the same words), then the `vs*` CSRs, then the last
+//! hart. The first entry is VS at `entry_pc`, `a0` = vCPU index, `a1` = the
+//! entry argument, `satp` Bare, interrupts off. `hstatus.VTW` makes `wfi`
+//! return as [`CommonExit::Wait`].
 //!
-//! A vCPU's state is [`VcpuState`], laid over `GuestCtx::frame`: the register
-//! frame [`super::enter::GuestFrame`] first (the SBI that reads and answers
-//! the guest's registers works on the same words), then the `vs*` CSRs the
-//! hart gets back when the vCPU runs again, then the hart it last ran on.
-//!
-//! # Entry protocol (the boot protocol the SBI documents)
-//!
-//! The first entry starts the guest in VS-mode at `entry_pc` with `a0` = the
-//! vCPU's index (its hart id) and `a1` = the entry argument (the device tree
-//! address), `satp` Bare, interrupts off. `hstatus.VTW` is set so `wfi`
-//! comes back as [`CommonExit::Wait`] instead of spinning the hart.
-//!
-//! # Interrupts into the guest
-//!
-//! `GuestCtx::irqs` bit `n` below [`inject::MSI_LINE_BASE`] is `hvip` bit `n`.
-//! `VSSIP` is an edge the guest clears itself; `VSTIP` and `VSEIP` are levels
-//! the monitor derives, so a bit absent from `irqs` withdraws the line
-//! ([`super::inject::hvip_level`]). The lines from `MSI_LINE_BASE` up are
-//! IMSIC identities (line `MSI_LINE_BASE + id - 1` is identity `id`,
-//! [`inject::msi_bits`]), set pending in the vCPU's guest file.
-//!
-//! # The guest's interrupt file (AIA)
-//!
-//! A vCPU that uses the IMSIC holds one of its hart's guest interrupt files
-//! ([`super::inject`]): taken when the vCPU first reaches for it (a trapped
-//! `siselect`/`sireg`/`stopei`) or has a message-signalled line raised for
-//! it, cleared and given the raised identities before the guest runs
-//! ([`Hart::file_enter`]), named in the guest's `hstatus.VGEIN`, armed for
-//! the supervisor guest-external interrupt while the vCPU waits
-//! ([`Hart::file_exit`]). The file is the hart's hardware: the vCPU stays on
-//! that hart, and an entry on another is refused with
-//! [`CommonExit::InvalidState`].
-//!
-//! # The guest's floating point
-//!
-//! Not touched: the host's `sstatus.FS` is off while a guest runs, so a guest
-//! that executes a floating-point instruction takes an illegal-instruction
-//! exception, which is not delegated: the vCPU faults with
-//! [`CommonExit::Other`] (2). A soft-float guest kernel never does.
+//! `GuestCtx::irqs` below [`inject::MSI_LINE_BASE`] is `hvip`; above it the
+//! bits are IMSIC identities ([`super::inject`]). A guest file pins the vCPU
+//! to its hart (`InvalidState` elsewhere). Guest floating point is not
+//! touched: `sstatus.FS` stays off, so a guest FP instruction is an
+//! undelegated illegal instruction ([`CommonExit::Other`] (2)).
 
 use core::mem::size_of;
 

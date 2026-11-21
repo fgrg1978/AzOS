@@ -100,6 +100,10 @@ ext-console-hooks-canary = []
 # Pulled in by #[path] from crates/core/actuation/src/effect_gate.rs.
 agent-bare-canary = []
 irreversible-inactive-canary = []
+# Pulled in by #[path] from crates/core/actuation/src/effect_gate.rs.
+canary-effect-tail-compared = []
+# Pulled in by #[path] from crates/core/actuation/src/effect_gate.rs.
+unrefused-refusable-canary = []
 
 [dependencies]
 # The provenance label bits `effect_gate.rs` reads.

@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# azmod: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
+# api_level 1
+binding::const LEN	const LEN: usize = HEAD_LEN + SLOTS * SLOT_LEN
+binding::const MAGIC	const MAGIC: [u8; 4] = *b"AZBD"
+binding::const NAME_MAX	const NAME_MAX: usize = 16
+binding::const SLOTS	const SLOTS: usize = 2
+binding::const Slot::EMPTY	const EMPTY: Slot = Slot { text: 0, text_len: 0, data: 0, digest: [0; 32] }
+binding::const VERSION	const VERSION: u16 = 1
+binding::field Binding.page	u32
+binding::field Binding.slots	[Slot; SLOTS]
+binding::field Slot.data	u64
+binding::field Slot.digest	Digest
+binding::field Slot.text	u64
+binding::field Slot.text_len	u64
+binding::fn Binding::decode	fn decode(b: &[u8]) -> Option<Binding>
+binding::fn Binding::encode	fn encode(&self) -> [u8; LEN]
+binding::fn Binding::name	fn name(&self) -> &[u8]
+binding::fn Binding::new	fn new(name: &[u8], page: u32, slots: [Slot; SLOTS]) -> Option<Binding>
+binding::fn Binding::slot_at	fn slot_at(&self, at: u64, len: u64) -> Option<&Slot>
+binding::fn text_matches	fn text_matches(slot: &Slot, got: &Digest) -> bool
+binding::struct Binding	struct Binding @opaque
+binding::struct Slot	struct Slot
+crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::const SUFFIX	const SUFFIX: &[u8] = b".AZ"
+crate::enum Refusal	enum Refusal
+crate::enum Refusal/BadSignature	
+crate::enum Refusal/Binding	
+crate::enum Refusal/Busy	
+crate::enum Refusal/Entry	
+crate::enum Refusal/FloorsFull	
+crate::enum Refusal/Hardening(u8)	
+crate::enum Refusal/Idle	
+crate::enum Refusal/KernelRefused	
+crate::enum Refusal/KeyRole	
+crate::enum Refusal/KitMajor(u16, u16)	
+crate::enum Refusal/KitMinor(u16, u16)	
+crate::enum Refusal/Map	
+crate::enum Refusal/Name	
+crate::enum Refusal/NotGranted(u32)	
+crate::enum Refusal/Note	
+crate::enum Refusal/Object	
+crate::enum Refusal/Placement(u8, u8)	
+crate::enum Refusal/Rollback(u32, u32)	
+crate::enum Refusal/UndeclaredGrant(u32)	
+crate::enum Refusal/UnknownImport	
+crate::enum Refusal/Unsigned	
+crate::enum Refusal/Window	
+crate::field Trust.modules	&'a K
+crate::field Trust.others	[&'a [u8; KEY_LEN]; 2]
+crate::fn bound	fn bound(payload: &[u8]) -> Result<(binding::Binding, &[u8]), Refusal>
+crate::fn floor_admits	fn floor_admits(floor: u32, epoch: u32) -> bool
+crate::fn is_module_name	fn is_module_name(name: &[u8]) -> bool
+crate::fn kernel_verdict	fn kernel_verdict<K: TrustedKeys + ?Sized>(head: &[u8], len: u64, digest: &Digest, trust: &Trust<'_, K>) -> Result<u32, Refusal>
+crate::fn split	fn split(file: &[u8]) -> Result<(Rsig<'_>, &[u8]), Refusal>
+crate::fn verify	fn verify<'a, K: TrustedKeys + ?Sized>(file: &'a [u8], trust: &Trust<'_, K>) -> Result<(u32, &'a [u8]), Refusal>
+crate::mod binding	
+crate::mod ring0	#[cfg(feature = "host")]
+crate::mod stubs	#[cfg(feature = "host")]
+crate::struct Trust	struct Trust<'a, K: TrustedKeys + ?Sized>
+crate::use admit::{admit, bind_slot, load, place, Admitted}	#[cfg(feature = "host")]
+crate::use azos_lx_loader::Isa	#[cfg(feature = "host")]
+crate::use host::{Host, Platform, Running, GRANTS_MAX, SLOTS}	#[cfg(feature = "host")]
+crate::use placement::auto	#[cfg(feature = "host")]
+ring0::field Ring0.kernel	K
+ring0::fn Ring0::any_sealed	fn any_sealed(&self) -> bool
+ring0::fn Ring0::new	const fn new(kernel: K) -> Self
+ring0::impl impl<K: Kernel> Platform for Ring0<K>	
+ring0::struct Ring0	struct Ring0<K: Kernel> @opaque
+ring0::trait Kernel	trait Kernel
+ring0::trait Kernel/fn bind	fn bind(&mut self, caps: u32, out: &mut [Grant; GRANTS_MAX]) -> Option<usize> @req
+ring0::trait Kernel/fn clear	fn clear(&mut self, at: u64, len: u64) @req
+ring0::trait Kernel/fn enter	fn enter(&mut self, addr: u64, grants: &[Grant]) -> i32 @req
+ring0::trait Kernel/fn hardening	fn hardening(&self) -> u8 @req
+ring0::trait Kernel/fn kit	fn kit(&mut self, name: &[u8]) -> Option<u64> @req
+ring0::trait Kernel/fn raise_floor	fn raise_floor(&mut self, name: &[u8], epoch: u32) -> bool @req
+ring0::trait Kernel/fn regions	fn regions(&mut self, text: (u64, u64), data: (u64, u64)) -> Option<(&mut [u8], &mut [u8])> @req
+ring0::trait Kernel/fn revoke	fn revoke(&mut self, caps: u32) @req
+ring0::trait Kernel/fn seal	fn seal(&mut self, at: u64, len: u64) -> bool @req
+ring0::trait Kernel/fn slot	fn slot(&mut self, slot: usize) -> Option<(u64, u64)> @req
+ring0::trait Kernel/fn unseal	fn unseal(&mut self, at: u64, len: u64) @req
+ring0::trait Kernel/fn verify	fn verify(&mut self, file: &[u8], name: &[u8]) -> Result<u32, Refusal> @req
+stubs::const RETPOLINE_R11	const RETPOLINE_R11: &[u8] = b"__llvm_retpoline_r11"
+stubs::const STUB_LEN	const STUB_LEN: u64 = 16
+stubs::const WORD_LEN	const WORD_LEN: u64 = 8
+stubs::fn branches_indirectly	fn branches_indirectly(isa: Isa, code: &[u8]) -> bool
+stubs::fn direct	fn direct(isa: Isa, at: u64, target: u64, retpoline: Option<u64>) -> Option<[u8; STUB_LEN as usize]>
+stubs::fn landing_pad	fn landing_pad(isa: Isa, code: &[u8]) -> bool
+stubs::fn stub	fn stub(isa: Isa, at: u64, word: u64) -> Option<[u8; STUB_LEN as usize]>
+~admit::field Admitted.layout	Layout
+~admit::field Admitted.module	Module<'a>
+~admit::field Admitted.note	Note
+~admit::fn Admitted::stub_offset	fn stub_offset(&self, i: usize) -> Option<u64>
+~admit::fn Admitted::stubs	fn stubs(&self) -> &'static [az::Symbol]
+~admit::fn admit	fn admit(payload: &[u8], isa: Isa, placement: u8, held: u32) -> Result<Admitted<'_>, Refusal>
+~admit::fn bind_slot	fn bind_slot(obj: &[u8], isa: Isa, window: (u64, u64, u64), slot: usize, text: &mut [u8], data: &mut [u8]) -> Result<Slot, Refusal>
+~admit::fn load	fn load<'a>(adm: &Admitted<'a>, text: &mut [u8], text_base: u64, data: &mut [u8], data_base: u64, ki...#c61dc12192
+~admit::fn place	fn place(adm: &Admitted<'_>, window: (u64, u64, u64), slot: usize) -> Result<((u64, u64), (u64, u64)), Refusal>
+~admit::struct Admitted	struct Admitted<'a> @opaque
+~host::const EXPORTS_MAX	const EXPORTS_MAX: usize = 8
+~host::const GRANTS_MAX	const GRANTS_MAX: usize = 4
+~host::const SLOTS	const SLOTS: usize = crate::binding::SLOTS
+~host::field Host.platform	P
+~host::field Running.data	(u64, u64)
+~host::field Running.entry	u64
+~host::field Running.note	az::Note
+~host::field Running.slot	usize
+~host::field Running.text	(u64, u64)
+~host::fn Host::load	fn load(&mut self, file: &[u8], name: &[u8], exports: &[&[u8]]) -> Result<&Running, Refusal>
+~host::fn Host::new	const fn new(platform: P, isa: Isa, placement: u8, held: u32, base: u64, size: u64, page: u64) -> Self
+~host::fn Host::replace	fn replace(&mut self, file: &[u8], name: &[u8], exports: &[&[u8]]) -> Result<&Running, Refusal>
+~host::fn Host::running	fn running(&self) -> Option<&Running>
+~host::fn Host::unload	fn unload(&mut self) -> Result<(), Refusal>
+~host::fn Running::export	fn export(&self, i: usize) -> Option<u64>
+~host::struct Host	struct Host<P: Platform> @opaque
+~host::struct Running	struct Running @opaque
+~host::trait Platform	trait Platform
+~host::trait Platform/fn base	fn base(&mut self, slot: usize, text: u64, span: u64) -> Option<u64> @dflt
+~host::trait Platform/fn bind	fn bind(&mut self, caps: u32, out: &mut [Grant; GRANTS_MAX]) -> Option<usize> @req
+~host::trait Platform/fn direct	fn direct(&self) -> bool @dflt
+~host::trait Platform/fn enter	fn enter(&mut self, addr: u64, grants: &[Grant]) -> i32 @req
+~host::trait Platform/fn hardening	fn hardening(&self) -> u8 @dflt
+~host::trait Platform/fn kit	fn kit(&mut self, name: &[u8]) -> Option<u64> @req
+~host::trait Platform/fn map	fn map(&mut self, at: u64, len: u64) -> bool @req
+~host::trait Platform/fn map_x	fn map_x(&mut self, token: u64, at: u64, len: u64) -> bool @req
+~host::trait Platform/fn regions	fn regions(&mut self, text: (u64, u64), data: (u64, u64)) -> Option<(&mut [u8], &mut [u8])> @req
+~host::trait Platform/fn revoke	fn revoke(&mut self, caps: u32) @req
+~host::trait Platform/fn unmap	fn unmap(&mut self, at: u64, len: u64) @req
+~host::trait Platform/fn verify	fn verify(&mut self, file: &[u8], name: &[u8]) -> Option<u64> @req
+~placement::fn auto	fn auto(note: &Note, ring3_event_ns: u64, threshold_pct: u32) -> Option<u8>

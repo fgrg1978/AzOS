@@ -1,36 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The core file of a ring-3 task that a fault killed (Kconfig
-//! `CRASHDUMP_CORE_KB`): an ELF64 core a debugger opens next to the task's
-//! image, with the task's writable memory in the segments the byte budget
-//! allows. The minidump (`crashdump.rs`) stays the record `why crash` reads;
-//! this is the file `gdb` and `lldb` read.
+//! ELF64 core of a ring-3 task a fault killed (Kconfig `CRASHDUMP_CORE_KB`):
+//! what `gdb` and `lldb` open beside the task's image. `why crash` reads the
+//! minidump (`crashdump.rs`), not this file.
 //!
 //! ```text
 //!   ELF header (ET_CORE)      64
 //!   program headers          56 each: PT_NOTE, then one PT_LOAD per writable run
-//!   notes                     NT_PRSTATUS (the registers), NT_PRPSINFO (the
-//!                             name), and an "AzOS" note holding the image's
-//!                             SHA-256, the key of its symbol file
-//!   segment bytes             the pages of each run that are resident
+//!   notes                     NT_PRSTATUS (registers), NT_PRPSINFO (name),
+//!                             an "AzOS" note with the image SHA-256 (symbol-file key)
+//!   segment bytes             resident pages of each run
 //! ```
 //!
-//! Only writable runs are dumped: the code and read-only data of the image
-//! are in the file the debugger is given, so a dump of them would be the
-//! same bytes twice. The run holding the stack pointer is dumped first and
-//! from the stack pointer's page up, the rest in address order; what the
-//! budget does not hold is counted in [`Written::dropped`], and a segment
-//! holds only the resident pages from its start (`p_memsz == p_filesz`: a
-//! page nobody touched is absent, not zero).
+//! Only writable runs: the debugger already has the image's code and
+//! read-only data. The run holding `sp` is first, from `sp`'s page up, then
+//! the rest by address. Budget left out is [`Written::dropped`]. A segment
+//! is resident pages only (`p_memsz == p_filesz`: an untouched page is
+//! absent, not zero).
 //!
-//! The kernel fills the register array in the order of the ISA's
-//! `user_regs_struct` (what `NT_PRSTATUS` carries on Linux, which is what the
-//! debuggers decode): riscv64 `pc x1..x31`, aarch64 `x0..x30 sp pc pstate`,
-//! x86_64 `r15 r14 r13 r12 rbp rbx r11 r10 r9 r8 rax rcx rdx rsi rdi orig_rax
+//! Registers follow the ISA `user_regs_struct` (Linux `NT_PRSTATUS`):
+//! riscv64 `pc x1..x31`, aarch64 `x0..x30 sp pc pstate`, x86_64
+//! `r15 r14 r13 r12 rbp rbx r11 r10 r9 r8 rax rcx rdx rsi rdi orig_rax
 //! rip cs eflags rsp ss fs_base gs_base ds es fs gs`.
 //!
-//! Depends on `core` only; the kernel encodes with it and the host tests run
-//! it unchanged.
+//! Depends on `core` only. The kernel encodes with this file; the host tests
+//! run it unchanged.
 
 pub const EM_RISCV: u16 = 243;
 pub const EM_AARCH64: u16 = 183;

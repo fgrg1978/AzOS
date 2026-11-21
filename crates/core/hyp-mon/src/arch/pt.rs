@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel half's page tables (I3). `pt_lock_pool` takes the pool the kernel
-//! built them in, checks every word already there, and makes the pool
-//! read-only for the host; from then on a word changes only through `pt_set`,
-//! which checks it (`ptcheck.rs`), keeps the level each pool page serves, and
-//! refuses any change to a slot that maps the locked image or leads to one.
+//! Kernel-half page tables. `pt_lock_pool` checks every word in the pool and
+//! makes it read-only for the host. After that a word changes only through
+//! `pt_set`, which checks it, keeps the level each pool page serves, and
+//! refuses a change to a slot that maps the locked image or leads to one.
 //! Canaries: `hyp-pt-pool-open-canary` leaves the pool writable,
 //! `hyp-pt-check-skip-canary` writes whatever it is asked.
 
@@ -50,9 +49,8 @@ fn in_pool(pa: u64, base: u64, end: u64, shift: u32) -> bool {
     pa >= base && pa < end && (pa - base) % (1 << shift) == 0
 }
 
-/// Check the table at `pa` (level `level`) and everything below it, tagging
-/// the pages on the way. `Ok(true)`: it maps the image or leads to a table
-/// that does.
+/// Check the table at `pa` and everything below it, tagging pages on the way.
+/// `Ok(true)`: it maps the image, or leads to a table that does.
 fn scan(pa: u64, level: usize, base: u64, end: u64, shift: u32, image: &[[u64; 2]]) -> Result<bool, &'static str> {
     let idx = page_index(pa, base, shift);
     claim_tag(idx, level)?;
@@ -76,8 +74,8 @@ fn scan(pa: u64, level: usize, base: u64, end: u64, shift: u32, image: &[[u64; 2
     Ok(has_image)
 }
 
-/// Is any page of the pool that the scan did not reach not empty? A page with
-/// words in it that nothing checked would go live unchecked when it is linked.
+/// An unscanned pool page that is not empty. Linking it would publish words
+/// nothing checked.
 fn unreached_not_empty(base: u64, pages: u64, shift: u32) -> bool {
     (0..pages as usize).any(|i| {
         let words = (0..1u64 << (shift - 3)).map(|w| {
@@ -97,16 +95,15 @@ pub fn locked_regs() -> Option<Locked> {
     })
 }
 
-/// Why this PE may not run the kernel half: after the pool lock, its
-/// `TTBR1_EL1`, `TCR_EL1` and `SCTLR_EL1` must be the locked ones.
+/// After the pool lock, this PE's `TTBR1_EL1`, `TCR_EL1`, and `SCTLR_EL1` are
+/// not the locked ones.
 pub fn pe_error() -> Option<&'static str> {
     pe_regs_error(pin::walk_regs(), locked_regs()?)
 }
 
-/// A core entering EL1 at the secondary or resume entry, after the pool lock:
-/// it gets the locked `TTBR1_EL1` and `TCR_EL1` and the writes to them are
-/// trapped before it runs, so the kernel's own load of them (writable data) does
-/// not reach the MMU.
+/// Secondary or resume entry after the pool lock: install the locked
+/// `TTBR1_EL1` and `TCR_EL1` and trap writes to them before EL1 runs, so the
+/// kernel's copy in writable data does not reach the MMU.
 pub fn enter_pe() {
     let Some(plan) = entry_plan(locked_regs()) else { return };
     // SAFETY: this PE's EL1 registers, set while it is at EL2 and its MMU is off.
@@ -125,11 +122,11 @@ pub fn lock_pool(pool_pa: u64, packed: u64, root_pa: u64) -> i64 {
     let (pages, shift) = (packed & 0xffff_ffff, packed >> 32);
     let image = s2::image();
     let (shift64, shift) = (shift, shift as u32);
-    // Only read once `pt_pool_error` has bounded the three.
+    // Read only after `pt_pool_error` has bounded the three.
     let end = pool_pa.wrapping_add(pages.wrapping_shl(shift));
     let mut live = None;
-    // Latched once the pool, the live registers and the walk are accepted; a
-    // refusal for what the kernel passed leaves the lock free for a corrected call.
+    // Latched once the pool, the live registers, and the walk are accepted. A
+    // refusal of what the kernel passed leaves the lock free.
     if let Some(e) = latch_after(&ONCE, || {
         if !s2::locked() || crate::PES_UP.load(Ordering::Acquire) > 1 { return Some(DENIED); }
         if s2::with_guard_ram(|guarded, ram, hole, hole_end| {
