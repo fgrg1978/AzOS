@@ -2658,7 +2658,8 @@ pub use azos_abi::families;
 /// FILE bytes `module` against its digest table under the 8.3 `name`.
 /// Returns a one-shot token (`> 0`) for [`module_map_x`], `Refused` when the
 /// bytes or the name are not in the table (the kernel records it), or
-/// `Unsupported` on a kernel built without the `lx-loader` feature.
+/// `Unsupported` on a kernel built without a module loader (`azos_syscall`
+/// feature `module-loader`).
 pub fn module_verify(module: &[u8], name: &[u8]) -> isize {
     domain_op(invoke_abi::DOMAIN_MODULE_VERIFY, [
         module.as_ptr() as u64, module.len() as u64, name.as_ptr() as u64, name.len() as u64,
