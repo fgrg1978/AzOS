@@ -204,6 +204,7 @@ pub mod riscv64 {
     pub const ZKR: ExtPolicy = ext_policy!(RV_ZKR_NEVER, RV_ZKR_REQUIRE);
     pub const H: ExtPolicy = ext_policy!(RV_H_NEVER, RV_H_REQUIRE);
     pub const SSQOSID: ExtPolicy = ext_policy!(RV_SSQOSID_NEVER, RV_SSQOSID_REQUIRE);
+    pub const CBQRI: ExtPolicy = ext_policy!(RV_CBQRI_NEVER, RV_CBQRI_REQUIRE);
     pub const SENVCFG: ExtPolicy = ext_policy!(RV_SENVCFG_NEVER, RV_SENVCFG_REQUIRE);
     pub const PMU: ExtPolicy = ext_policy!(RV_PMU_NEVER, RV_PMU_REQUIRE);
     pub const SSCOFPMF: ExtPolicy = ext_policy!(RV_SSCOFPMF_NEVER, RV_SSCOFPMF_REQUIRE);
@@ -250,6 +251,8 @@ pub mod aarch64 {
     pub const TLBIRANGE: ExtPolicy = ext_policy!(A64_TLBIRANGE_NEVER, A64_TLBIRANGE_REQUIRE);
     pub const HAFDBS: ExtPolicy = ext_policy!(A64_HAFDBS_NEVER, A64_HAFDBS_REQUIRE);
     pub const PMU: ExtPolicy = ext_policy!(A64_PMU_NEVER, A64_PMU_REQUIRE);
+    pub const MPAM: ExtPolicy = ext_policy!(A64_MPAM_NEVER, A64_MPAM_REQUIRE);
+    pub const SPECRES: ExtPolicy = ext_policy!(A64_SPECRES_NEVER, A64_SPECRES_REQUIRE);
 
     // Speculation mitigations (config/axes/Kconfig.security, `A64_MIT_*`).
     pub const MIT_SPECTRE_V2: ExtPolicy = ext_policy!(A64_MIT_SPECTRE_V2_NEVER, A64_MIT_SPECTRE_V2_REQUIRE);
@@ -323,6 +326,9 @@ pub mod x86_64 {
     pub const SVM: ExtPolicy = ext_policy!(X86_SVM_NEVER, X86_SVM_REQUIRE);
     pub const VMX: ExtPolicy = ext_policy!(X86_VMX_NEVER, X86_VMX_REQUIRE);
     pub const PMU: ExtPolicy = ext_policy!(X86_PMU_NEVER, X86_PMU_REQUIRE);
+    pub const RDT: ExtPolicy = ext_policy!(X86_RDT_NEVER, X86_RDT_REQUIRE);
+    pub const IBPB: ExtPolicy = ext_policy!(X86_IBPB_NEVER, X86_IBPB_REQUIRE);
+    pub const L1D_FLUSH: ExtPolicy = ext_policy!(X86_L1D_FLUSH_NEVER, X86_L1D_FLUSH_REQUIRE);
 
     // Speculation mitigations (config/axes/Kconfig.security, `X86_MIT_*`): the
     // same n / probe / require choice, decided by `azos_arch::mitigations`.

@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! Partition allocation and time protection on riscv64 (`azos_arch_api::qos`).
+//!
+//! The tag is Ssqosid's RCID ([`super::ssqosid`]); what apportions by it is a
+//! CBQRI capacity controller (Kconfig `RV_CBQRI`, RISC-V CBQRI 1.0): the
+//! device tree's `riscv,cbqri-capacity` nodes. Each gets the plan's slice of
+//! its first 64 capacity blocks per RCID: `cc_block_mask` (0x20) holds the
+//! mask, `cc_alloc_ctl` (0x18) commits it with `CONFIG_LIMIT` for each access
+//! type (0 data, 1 code; a controller without code/data split refuses access
+//! type 1, which is not an error), `BUSY` (bit 39) clears when done and
+//! `STATUS` (38:32) 1 is success. The number of RCIDs a controller holds is
+//! its node's `riscv,cbqri-rcid` count; without one it holds what the tag can
+//! carry.
+//!
+//! RISC-V architects no branch-predictor or L1 flush, so time protection
+//! here is the partition alone: [`caps`] is empty.
+
+use azos_arch_api::qos::{self, Regs};
+
+/// `cc_capabilities`: VER 7:0, NCBLKS 23:8, FRCID 24.
+pub const CC_CAPABILITIES: usize = 0x00;
+/// `cc_alloc_ctl`: OP 4:0, AT 7:5, RCID 19:8, STATUS 38:32, BUSY 39.
+pub const CC_ALLOC_CTL: usize = 0x18;
+/// `cc_block_mask`: NCBLKS bits, one 64-bit word per 64 blocks.
+pub const CC_BLOCK_MASK: usize = 0x20;
+
+pub const OP_CONFIG_LIMIT: u64 = 1;
+pub const AT_DATA: u64 = 0;
+pub const AT_CODE: u64 = 1;
+const STATUS_SUCCESS: u64 = 1;
+const BUSY: u64 = 1 << 39;
+/// Polls of `BUSY` before a request counts as failed.
+const BUSY_POLLS: usize = 100_000;
+
+/// NCBLKS from `cc_capabilities`.
+pub const fn ncblks(caps: u64) -> u16 {
+    ((caps >> 8) & 0xFFFF) as u16
+}
+
+/// The `cc_alloc_ctl` word of a request.
+pub const fn alloc_word(op: u64, at: u64, rcid: u16) -> u64 {
+    (op & 0x1F) | (at & 0x7) << 5 | ((rcid as u64) & 0xFFF) << 8
+}
+
+/// Commit `mask` as RCID `rcid`'s capacity on the controller `r` of
+/// `ncblks` blocks: every block word written (the ones past the first zero),
+/// then `CONFIG_LIMIT` for data and for code. `false` when the data request
+/// failed or never finished.
+pub fn configure(r: &impl Regs, ncblks: u16, rcid: u16, mask: u64) -> bool {
+    let words = (ncblks as usize).div_ceil(64).max(1);
+    for at in [AT_DATA, AT_CODE] {
+        for w in 0..words {
+            r.write64(CC_BLOCK_MASK + 8 * w, if w == 0 { mask } else { 0 });
+        }
+        r.write64(CC_ALLOC_CTL, alloc_word(OP_CONFIG_LIMIT, at, rcid));
+        let mut done = None;
+        for _ in 0..BUSY_POLLS {
+            let v = r.read64(CC_ALLOC_CTL);
+            if v & BUSY == 0 {
+                done = Some((v >> 32) & 0x7F);
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if at == AT_DATA && done != Some(STATUS_SUCCESS) && !cfg!(feature = "cbqri-status-ignored-canary") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Program every recorded controller with the plan. `false` when one refused
+/// a request: then `ctl` is invalidated and nothing counts as isolated.
+pub fn apply_plan(ctl: &qos::MmioControllers, plan: &qos::Plan) -> bool {
+    if plan.is_empty() {
+        return true;
+    }
+    let mut ok = true;
+    ctl.for_each(|base, width, _| {
+        // SAFETY: the boot recorded `base` after mapping the node's window.
+        let r = unsafe { qos::Mapped::new(base) };
+        let w = width.min(64) as u8;
+        plan.for_each(|id, rank, count| {
+            ok &= qos::cbm(w, rank, count).is_some_and(|m| configure(&r, width, id, m));
+        });
+    });
+    if !ok {
+        ctl.invalidate();
+    }
+    ok
+}
+
+/// The controllers the boot recorded (`kernel/src/entry/riscv64/boot_hooks.rs`).
+pub static CONTROLLERS: qos::MmioControllers = qos::MmioControllers::new();
+
+/// What stands behind the tag on this boot.
+pub fn controller() -> qos::Controller {
+    let tag_max = super::ssqosid::max_partition();
+    let (cbm_width, ids) = if azos_arch_api::isa::riscv64::CBQRI.allowed() { CONTROLLERS.common() } else { (0, 0) };
+    qos::Controller {
+        kind: if cbm_width != 0 { qos::Kind::Cbqri } else { qos::Kind::None },
+        tag_max,
+        alloc_max: ids.min(tag_max),
+        cbm_width,
+    }
+}
+
+/// No flush is architected on RISC-V.
+pub const fn caps() -> u8 {
+    0
+}
