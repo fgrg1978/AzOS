@@ -432,7 +432,12 @@ fn emit(
     } else if is_broadcast {
         [0xffu8; 6]
     } else {
-        match arp::lookup_solicited_verified_on(eg.ifindex, our_mac, our_ip, &eg.next_hop) {
+        let known = if cfg!(feature = "arp-emit-unsolicited-canary") {
+            arp::lookup_on(eg.ifindex, &eg.next_hop)
+        } else {
+            arp::lookup_solicited_verified_on(eg.ifindex, our_mac, our_ip, &eg.next_hop)
+        };
+        match known {
             Some(m) => m,
             None    => {
                 // Unknown MAC: the ARP goes out and the frame waits. The caller

@@ -89,6 +89,18 @@ nat-closing-syn-canary = []
 # Gate canary (host suite `net-tests`): an adjusted checksum of 0x0000 is
 # stored as it is. Never in a real build.
 nat-zero-checksum-canary = []
+# Gate canary (host suite `net-tests`): a datagram leaves for an ARP binding nobody asked about. Never in a real build.
+arp-emit-unsolicited-canary = []
+# Gate canary (host suite `net-tests`): the 63-octet label limit caps the whole hostname. Never in a real build.
+dns-name-cap-63-canary = []
+# Gate canary (host suite `net-tests`): every DNS answer is cached for the maximum, whatever its TTL. Never in a real build.
+dns-ttl-ignored-canary = []
+# Gate canary (host suite `net-tests`): a DNS source port may fall in the NAT range. Never in a real build.
+dns-port-in-nat-canary = []
+# Gate canary (host suite `net-tests`): the NTP poll timeout is a tick count for a 10 MHz clock. Never in a real build.
+ntp-fixed-timeout-canary = []
+# Gate canary (host suite `net-tests`): the IPv6 echo reply is built in 1500 bytes. Never in a real build.
+ipv6-echo-short-buffer-canary = []
 # Canary (host suite `net-tests`): a refresh's valid lifetime over two hours
 # but under what remains is lowered to two hours (RFC 4862 §5.5.3 (e) read
 # wrong). Never in a real build.
