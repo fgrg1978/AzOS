@@ -61,6 +61,7 @@ robust-list-canary = ["azos_sched/robust-list-canary", "linux-abi-test"]
 elf-mixed-page-canary = ["azos_sched/elf-mixed-page-canary"]
 rodata-exec-canary = ["azos_sched/rodata-exec-canary"]
 exec-sig-handover-canary = ["azos_sched/exec-sig-handover-canary"]
+signal-sender-per-slot-canary = ["azos_sched/signal-sender-per-slot-canary"]
 threads-late-start-canary = ["azos_sched/threads-late-start-canary"]
 # Gate canary: a Linux writev makes one write per iovec again,
 # so another writer lands between two segments (the LXTHR writev check FAILs).

@@ -94,6 +94,30 @@ pub mod task;
 #[cfg(test)]
 mod personality_state_tests;
 
+// The signal words (`signal_state.rs`), compiled as they are; `group` is the
+// part of the thread-group table they ask about.
+#[cfg(test)]
+mod signal_host;
+#[cfg(test)]
+mod signal_tests;
+
+/// Stand-in for `crate::group`: a process of threads, set by the test.
+#[cfg(test)]
+pub mod group {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    pub const GROUP_THREADS_MAX: u32 = 8;
+
+    /// Leader TID of the process of slot `i`; 0 for a slot with no process.
+    pub static LEAD: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+    pub fn any_groups() -> bool { false }
+    pub fn lead_of_idx(idx: usize) -> u32 { LEAD[idx].load(Ordering::SeqCst) }
+    pub fn exiting(_leader: u32) -> Option<i32> { None }
+    pub fn proc_tid(tid: u32) -> u32 { tid }
+    pub fn members_of(_lead: u32, _me: u32, _out: &mut [u32]) -> usize { 0 }
+}
+
 
 /// Stub for `crate::smp`. `wait::task_block()` only needs a CPU id; the real
 /// one reads the RISC-V `tp` register.
