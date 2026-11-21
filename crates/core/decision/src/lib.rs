@@ -77,6 +77,7 @@
 mod a64;
 mod deny;
 mod journal;
+pub mod owned;
 mod query;
 pub mod receipt;
 pub mod rederive;
@@ -94,6 +95,7 @@ pub use prov::{
     COMPACT_FORM, COMPACT_MAJOR, COMPACT_MINOR, FULL_FORM, FULL_MAJOR, FULL_MINOR, OFF_VERSION as PROVENANCE_OFF_VERSION, PART_CRITICAL,
 };
 pub use query::{for_each_held, lookup, query, Filter};
+pub use owned::{Owned, OWNED_ROWS, OWNED_SIZE};
 
 #[cfg(feature = "security")]
 mod security;
@@ -110,6 +112,12 @@ pub const ON: bool = cfg!(feature = "on");
 
 /// The durable refusal sink is built in (Kconfig `DECISION_REFUSALS_DURABLE`).
 pub const DURABLE: bool = cfg!(feature = "durable");
+
+/// A refusal that answers ring 3 with a receipt answers with its Domain's own
+/// id ([`owned`]; Kconfig `DECISION_OWN_IDS`); off, or with no record stored
+/// anywhere, it answers 0. The record's own id never leaves the kernel but
+/// to a reader of the records.
+pub const OWN_IDS: bool = azos_limits::DECISION_OWN_IDS && (ON || DURABLE);
 
 /// The authority, signer and site of a decision are captured
 /// (Kconfig `RECEIPT_PROVENANCE`, read from `azos_limits` so the kernel and the

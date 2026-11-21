@@ -54,6 +54,8 @@ mod domain_tests;
 mod domain_death;
 #[cfg(test)]
 mod domain_narrow;
+#[cfg(test)]
+mod domain_receipts;
 
 // The rule a copy helper applies to a task with no user page table: a kernel
 // address is used, a user-range one is refused (pure: no arch).

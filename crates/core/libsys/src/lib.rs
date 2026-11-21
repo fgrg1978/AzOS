@@ -548,7 +548,7 @@ use azos_abi::vdso::{
     VDSO_TASK_MAGIC, VTP_CPU_TIME, VTP_LAST_READY_SITE, VTP_LAST_SAMPLE, VTP_MAGIC,
     VTP_OWNER_TID, VTP_PUBLISHES, VTP_SENSORS, VTP_SENSOR_DATA, VTP_SENSOR_DATA_MAX,
     VTP_SENSOR_MASK, VTP_SENSOR_SLOTS, VTP_SENSOR_STRIDE, VTP_SEQ, VTP_SW_PREEMPTED,
-    VTP_SW_VOLUNTARY, VTP_SENSOR_ACQ_NS, VTP_VERSION,
+    VTP_SW_VOLUNTARY, VTP_SENSOR_ACQ_NS, VTP_VERSION, VTP_LAST_DECISION,
 };
 
 /// Where [`vdso_task_map`] mapped this process's per-task page; 0 = not yet.
@@ -634,6 +634,19 @@ pub fn vdso_task_counters() -> Option<VdsoTaskCounters> {
             publishes: u64_at(VTP_PUBLISHES),
             last_sample: u64_at(VTP_LAST_SAMPLE),
         }
+    })
+}
+
+/// The per-Domain id of this task's last refusal that has a decision record,
+/// with the task id it was handed to: the pair a holder of the record-read
+/// authority resolves (`Decisions::resolve`). `None` before [`vdso_task_map`];
+/// an id of 0 is no refusal yet. No syscall.
+pub fn vdso_last_decision() -> Option<(u32, u64)> {
+    vdso_task_read(|b| unsafe {
+        (
+            core::ptr::read_volatile((b + VTP_OWNER_TID) as *const u32),
+            (*((b + VTP_LAST_DECISION) as *const core::sync::atomic::AtomicU64)).load(core::sync::atomic::Ordering::Acquire),
+        )
     })
 }
 

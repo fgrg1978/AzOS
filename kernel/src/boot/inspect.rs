@@ -279,7 +279,7 @@ pub(crate) fn install_inspect(num_cpus: usize) {
     // The admin tree's shape, once: the task rows, the wake log, the records.
     let mut shape = inspect_tasks::Shape::EMPTY;
     #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
-    let mut records = [NodeId::ROOT; super::inspect_views::DECISION_ROWS];
+    let mut records = super::inspect_views::AdminDecisions::EMPTY;
     let admin = admin.map(|(w, at)| {
         let mut wake = AdminWake::NONE;
         let r = w.rebuild(|b| {
