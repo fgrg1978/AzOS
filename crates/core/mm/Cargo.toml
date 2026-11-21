@@ -19,12 +19,6 @@ azos_bytepipe = { workspace = true }
 azos_decision = { workspace = true }
 
 [features]
-# The sealed runs (`sealed`, `image_frames`), never in a build:
-# `sysimage-writable-canary` lets mprotect add WRITE over a sealed page,
-# `sysimage-captured-canary` keeps the system image's window in the exec image
-# cache's record of a client.
-sysimage-writable-canary = []
-sysimage-captured-canary = []
 # Kconfig AZ_MODULES_KERNEL: the pool `.az` modules are loaded into ring 0 from
 # (src/vmm_kmod.rs), reserved at boot, its text flipped RW <-> RX per module.
 kmod = []

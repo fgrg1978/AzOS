@@ -69,12 +69,8 @@ pub fn seal_with(pages: usize, exec: bool, fill: impl FnOnce(&mut [u8])) -> Opti
     Some(Run { pa, pages, exec })
 }
 
-/// Is `phys` a frame of a sealed run? Canary `sysimage-writable-canary`:
-/// never, so `mprotect` may add WRITE over the shared pages.
+/// Is `phys` a frame of a sealed run?
 pub fn contains(phys: usize) -> bool {
-    if cfg!(feature = "sysimage-writable-canary") {
-        return false;
-    }
     (0..MAX_RUNS).any(|i| {
         let base = BASE[i].load(Ordering::Acquire);
         base != 0 && phys >= base && phys < base + PAGES[i].load(Ordering::Relaxed) * PAGE_SIZE
