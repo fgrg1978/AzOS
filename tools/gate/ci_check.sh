@@ -3790,8 +3790,9 @@ done
 # the volume and wants it refused by its digest and a client refused by name.
 # The host rows (`sysimage:` canaries, sched-wake-tests) hold the checks the
 # canaries break.
-sysimage_row() { # sysimage_row <riscv64|aarch64> <shared|tampered>
-    local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths out
+sysimage_row() { # sysimage_row <riscv64|aarch64> <shared|tampered|unrecorded>
+    local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths out append="" want=0
+    [ "$mode" = unrecorded ] && { mode=tampered; append="canary=sysimage-unrecorded"; want=1; label="sysimage: unrecorded refusal canary ($1)"; }
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     out="$CI_LOG_DIR/sysimage-$isa-$mode.out"
@@ -3799,13 +3800,17 @@ sysimage_row() { # sysimage_row <riscv64|aarch64> <shared|tampered>
         bad; echo "      the $isa system did not build: log kept: $out.build"; return
     fi
     par_ready
-    if ! SYSIMG_LOG_DIR="$CI_LOG_DIR" "$REPO_ROOT/tools/gate/sysimage_boot_row.sh" "$isa" $paths "$mode" >"$out" 2>&1; then
-        bad; sed 's/^/      /' "$out"; return
+    SYSIMG_APPEND="$append" SYSIMG_LOG_DIR="$CI_LOG_DIR" "$REPO_ROOT/tools/gate/sysimage_boot_row.sh" "$isa" $paths "$mode" >"$out" 2>&1
+    local rc=$?
+    if [ "$want" = 0 ] && [ "$rc" != 0 ]; then bad; sed 's/^/      /' "$out"; return; fi
+    if [ "$want" = 1 ] && ! grep -q 'left no decision record' "$out"; then
+        bad; echo "      canary did not bite: a refusal with no record passed"; return
     fi
     ok; rm -f "$out" "$out.build"
 }
 par "sysimage: shared boot (riscv64)" sysimage_row riscv64 shared
 par "sysimage: tampered boot (riscv64)" sysimage_row riscv64 tampered
+par "sysimage: unrecorded refusal canary (riscv64)" sysimage_row riscv64 unrecorded
 par "sysimage: shared boot (aarch64)" sysimage_row aarch64 shared
 par "sysimage: tampered boot (aarch64)" sysimage_row aarch64 tampered
 # ── ramfb on a slid kernel (riscv64, DRV_DISPLAY_RAMFB) ──────────────────
@@ -18306,6 +18311,12 @@ sysimage_pack_row() { # <label> <canary: 0|1>
 }
 ci_row "sysimage: pack compare" sysimage_pack_row "sysimage: pack compare" 0
 ci_row "sysimage: pack nocompare canary" sysimage_pack_row "sysimage: pack nocompare canary" 1
+# Recovery runs without the image: COMPMGR.ELF is always on the static link.
+if ci_row_begin "sysimage: component manager static"; then
+printf "  %-26s" "sysimage: component manager static..."
+if ss_out="$(python3 "${REPO_ROOT}/tools/build/test_sysimage_static.py" 2>&1)"; then ok
+else bad; printf '%s\n' "$ss_out" | grep FAIL | sed -n '1,6p' | sed 's/^/      /'; fi
+fi; ci_row_end
 lx_lint_row() { # <label> <args>
     local label="$1" args="$2" out
     printf "  %-26s" "${label}..."
