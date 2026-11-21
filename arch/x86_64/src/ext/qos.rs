@@ -152,12 +152,17 @@ pub fn caps() -> u8 {
     CAPS.load(Ordering::Relaxed)
 }
 
-/// The MSR writes that put `plan` in one cache domain, through `wr`.
-pub fn plan_writes(plan: &qos::Plan, cbm_len: u8, mba: (u8, u16), mut wr: impl FnMut(u32, u64)) {
+/// The MSR writes that put `plan` in one cache domain, through `wr`. An id
+/// past `cos_max` has no MSR (a write would fault) and is left out; admission
+/// already said it is not isolated.
+pub fn plan_writes(plan: &qos::Plan, cbm_len: u8, cos_max: u16, mba: (u8, u16), mut wr: impl FnMut(u32, u64)) {
     if plan.is_empty() {
         return;
     }
     plan.for_each(|id, rank, count| {
+        if id > cos_max {
+            return;
+        }
         if let Some(m) = qos::cbm(cbm_len, rank, count) {
             wr(MSR_IA32_L3_QOS_MASK_0 + id as u32, m);
         }
@@ -181,7 +186,7 @@ pub fn set_tag(cpu: usize, clos: u16) -> bool {
     if let Some(slot) = PROGRAMMED.get(cpu) {
         if slot.load(Ordering::Relaxed) != gen {
             let mba = (MBA_MAX_DELAY.load(Ordering::Relaxed), MBA_COS_MAX.load(Ordering::Relaxed));
-            plan_writes(&qos::PLAN, CBM_LEN.load(Ordering::Relaxed), mba, wrmsr);
+            plan_writes(&qos::PLAN, CBM_LEN.load(Ordering::Relaxed), max, mba, wrmsr);
             slot.store(gen, Ordering::Relaxed);
         }
     }

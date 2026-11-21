@@ -118,6 +118,9 @@ pub fn apply_plan(ctl: &qos::MmioControllers, plan: &qos::Plan) {
         let m = msc_read(&r);
         let w = m.cpbm_wd.min(64) as u8;
         plan.for_each(|id, rank, count| {
+            if id > m.partid_max {
+                return;
+            }
             if let Some(mask) = qos::cbm(w, rank, count) {
                 msc_configure(&r, m, id, mask, qos::BW_MAX_PCT);
             }
@@ -125,7 +128,25 @@ pub fn apply_plan(ctl: &qos::MmioControllers, plan: &qos::Plan) {
     });
 }
 
-/// The MSCs the boot recorded (`kernel/src/entry/aarch64/boot_hooks.rs`).
+/// The device tree's `arm,mpam-msc` nodes, under A64_MPAM.
+pub fn dt_spec() -> Option<qos::DtSpec> {
+    use azos_arch_api::isa::{aarch64::MPAM, ExtPolicy};
+    MPAM.allowed().then_some(qos::DtSpec {
+        compat: "arm,mpam-msc",
+        into: &CONTROLLERS,
+        read: dt_read,
+        tags: max_partition() != 0,
+        require: MPAM == ExtPolicy::Require,
+    })
+}
+
+fn dt_read(base: usize, _ids: Option<u32>) -> Option<(u16, u16)> {
+    // SAFETY: the boot mapped the node's window at `base` before asking.
+    let m = msc_read(&unsafe { qos::Mapped::new(base) });
+    (m.cpbm_wd != 0).then_some((m.cpbm_wd, m.partid_max))
+}
+
+/// The MSCs the boot recorded (`kernel/src/boot/qos.rs`).
 pub static CONTROLLERS: qos::MmioControllers = qos::MmioControllers::new();
 
 static PARTID_MAX: AtomicU16 = AtomicU16::new(0);

@@ -159,6 +159,10 @@ impl Cpu for Aarch64 {
         crate::ext::qos::controller()
     }
 
+    fn qos_dt_controllers(&self) -> Option<azos_arch_api::qos::DtSpec> {
+        crate::ext::qos::dt_spec()
+    }
+
     fn qos_apply_plan(&self) {
         if azos_arch_api::isa::aarch64::MPAM.allowed() {
             crate::ext::qos::apply_plan(&crate::ext::qos::CONTROLLERS, &azos_arch_api::qos::PLAN);

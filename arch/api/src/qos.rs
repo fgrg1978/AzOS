@@ -342,6 +342,24 @@ impl Default for MmioControllers {
     }
 }
 
+/// One ISA's device-tree cache controllers (`Cpu::qos_dt_controllers`), which
+/// the kernel's boot maps and records before the plan is published.
+#[derive(Clone, Copy)]
+pub struct DtSpec {
+    /// The nodes' `compatible`.
+    pub compat: &'static str,
+    /// Where they are recorded.
+    pub into: &'static MmioControllers,
+    /// `(capacity width, highest id)` of the node mapped at the address,
+    /// from its registers and its `riscv,cbqri-rcid` count; `None`: it
+    /// partitions no cache.
+    pub read: fn(usize, Option<u32>) -> Option<(u16, u16)>,
+    /// The hart can tag for them; without it nothing is read.
+    pub tags: bool,
+    /// The Kconfig choice is `require`: a boot with none usable is refused.
+    pub require: bool,
+}
+
 /// A controller's registers, so the programming sequences are host-tested
 /// against a model and run on hardware through [`Mapped`].
 pub trait Regs {
