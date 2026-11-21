@@ -15753,6 +15753,39 @@ subdir_host_cfg() { # subdir_host_cfg <file> <y|n>
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) \
         && if [ "$2" = y ]; then grep -qxF 'CONFIG_FS_SUBDIR_CAPS=y' "$1"; else grep -qxF '# CONFIG_FS_SUBDIR_CAPS is not set' "$1"; fi
 }
+# System suspend's freezer and wake sets (Kconfig SUSPEND_FREEZER): a generic
+# QEMU cell of <isa> with suspend to idle on, or as the defconfig has it (off).
+suspend_host_cfg() { # suspend_host_cfg <file> <y|n> [isa: riscv64|aarch64]
+    cp "${REPO_ROOT}/config/defconfigs/generic-sbc-${3:-riscv64}-dev+qemu+linux+gui.config" "$1"
+    [ "$2" = y ] && printf 'CONFIG_ENERGY=y\nCONFIG_SYSTEM_SUSPEND=y\nCONFIG_SUSPEND_FREEZER=y\nCONFIG_SUSPEND_TO_IDLE=y\n' >>"$1"
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) \
+        && if [ "$2" = y ]; then grep -qxF 'CONFIG_SUSPEND_FREEZER=y' "$1"; else ! grep -qxF 'CONFIG_SUSPEND_FREEZER=y' "$1"; fi
+}
+suspend_host_row() { # <label> <y|n> <suite> <test filter>
+    local label="$1" out cfg="$AZOS_OUT/build/suspend-host-row-$2-$3.config"
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    suspend_host_cfg "$cfg" "$2" || { bad; echo "      $cfg lost SUSPEND_FREEZER=$2"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$3-suspend-$2" \
+        host_cargo out "${REPO_ROOT}/tests/host/$3" test --release -- "$4"
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+suspend_host_canary_row() { # <label> <y|n> <suite> <feature> <test fn>
+    local cfg="$AZOS_OUT/build/suspend-host-$2-$4.config"
+    ci_tier_skips "$1" && return 0
+    suspend_host_cfg "$cfg" "$2" || { printf "  %-26s" "${1}..."; bad; echo "      $cfg lost SUSPEND_FREEZER=$2"; return; }
+    KCONFIG_CONFIG="$cfg" host_canary_row "$1" "$3" "$4" "$5"
+}
+host_job suspend_host_row "topology: wake sets, freezer on" y topology-tests wake_sets
+host_job suspend_host_row "topology: wake sets, freezer off" n topology-tests wake_sets
+host_job suspend_host_canary_row "topology: wake closure canary" y topology-tests wake-closure-canary wake_closure_follows_the_calls
+host_job suspend_host_canary_row "topology: open wake set canary" y topology-tests wake-open-canary open_wake_set_is_refused
+host_job host_canary_row "sched: freezer widen canary" sched-policy-tests freeze-no-widen-canary a_call_widens_the_set
+host_job host_canary_row "power: suspend effect gate canary" power-tests suspend-effect-gate-canary live_effect_refuses_suspend
+host_job host_canary_row "power: redark effect gate canary" power-tests suspend-effect-gate-canary live_effect_refuses_redark
 # Each row has its own config file and target dir: the rows run in parallel.
 subdir_host_row() { # <label> <y|n> <test filter>
     local label="$1" out cfg="$AZOS_OUT/build/subdir-host-row-$2.config"
@@ -21308,6 +21341,24 @@ PY
     KTEST_QEMU_EXTRA="$SCRATCH_QEMU" par "ktest driver unbind irq canary (rv)" ktest_row "ktest driver unbind irq canary (rv)" rv "" "driver_records_unbind_and_rebind_each_bound_driver" "canary=unbind-leaves-irq"
     KTEST_QEMU_EXTRA="$SCRATCH_QEMU" par "ktest driver quiesce (rv)" ktest_row "ktest driver quiesce (rv)" rv "" "" "" '^\[KTEST\] driver records: [1-9][0-9]* device\(s\) quiesced and brought back, the disk and the NIC among them'
     KTEST_QEMU_EXTRA="$SCRATCH_QEMU" par "ktest driver quiesce canary (rv)" ktest_row "ktest driver quiesce canary (rv)" rv "" "driver_records_quiesce_and_bring_back_every_kernel_device" "canary=suspend-leaves-disk-up"
+    # The freezer of a system suspend on the generic kernel (no robot
+    # extension: SYSTEM_SUSPEND needs !USE_ROBOT) with suspend to idle on: a
+    # timer wake source thaws only its row; the other row stays parked until
+    # the freeze ends. Canary: the freeze point parks nothing. No test is
+    # expected to fail in this cell.
+    SUSPEND_KTEST_KNOWN=""
+    suspend_ktest_row() { # <label> <rv|arm> <extra features> <expected not-ok> [ERE]
+        local KTEST_FEATS="qemu,ktest" cfg
+        mkdir -p "$CI_LOG_DIR"
+        cfg="$(cd "$CI_LOG_DIR" && pwd)/ktest-suspend-$2.config"
+        suspend_host_cfg "$cfg" y "$([ "$2" = arm ] && echo aarch64 || echo riscv64)" \
+            || { printf "  %-26s" "$1..."; bad; echo "      could not make a Kconfig with SUSPEND_FREEZER on ($cfg)"; return; }
+        if [ "$2" = rv ]; then KCONFIG_CONFIG="$cfg" ktest_row "$1" "$2" "$3" "$4" "" "${5:-}"
+        else AARCH64_CONFIG="$cfg" ktest_row "$1" "$2" "$3" "$4" "" "${5:-}"; fi
+    }
+    par "ktest freezer timer row (rv)" suspend_ktest_row "ktest freezer timer row (rv)" rv "" "$SUSPEND_KTEST_KNOWN" '^\[KTEST\] freezer: timer row ran [1-9][0-9]* time\(s\) frozen'
+    par "ktest freezer park canary (rv)" suspend_ktest_row "ktest freezer park canary (rv)" rv ",freezer-no-park-canary" "+freezer_thaws_only_the_timer_row"
+    par "ktest freezer interrupt canary (rv)" suspend_ktest_row "ktest freezer interrupt canary (rv)" rv ",freezer-irq-ignored-canary" "+freezer_thaws_only_the_timer_row"
     # Two GPIO controllers behind one interface: the board's and the soft
     # expander (Kconfig GPIO_SOFT_EXPANDER, on in development QEMU kernels).
     # A capability on controller 1 drives its pin and not controller 0's;
@@ -21326,6 +21377,8 @@ PY
     KTEST_QEMU_EXTRA="$SCRATCH_QEMU" par "ktest driver unbind irq canary (arm)" ktest_row "ktest driver unbind irq canary (arm)" arm "" "driver_records_unbind_and_rebind_each_bound_driver" "canary=unbind-leaves-irq"
     KTEST_QEMU_EXTRA="$SCRATCH_QEMU" par "ktest driver quiesce (arm)" ktest_row "ktest driver quiesce (arm)" arm "" "" "" '^\[KTEST\] driver records: [1-9][0-9]* device\(s\) quiesced and brought back, the disk and the NIC among them'
     KTEST_QEMU_EXTRA="$SCRATCH_QEMU" par "ktest driver quiesce canary (arm)" ktest_row "ktest driver quiesce canary (arm)" arm "" "driver_records_quiesce_and_bring_back_every_kernel_device" "canary=suspend-leaves-disk-up"
+    par "ktest freezer timer row (arm)" suspend_ktest_row "ktest freezer timer row (arm)" arm "" "$SUSPEND_KTEST_KNOWN" '^\[KTEST\] freezer: timer row ran [1-9][0-9]* time\(s\) frozen'
+    par "ktest freezer park canary (arm)" suspend_ktest_row "ktest freezer park canary (arm)" arm ",freezer-no-park-canary" "+freezer_thaws_only_the_timer_row"
     # Two GPIO controllers behind one interface: the board's and the soft
     # expander (Kconfig GPIO_SOFT_EXPANDER, on in development QEMU kernels).
     # A capability on controller 1 drives its pin and not controller 0's;
@@ -31625,8 +31678,8 @@ echo after-spin \$?" 120 \
         # suspend, which this image refuses with reason 1 (not built in): the
         # gate's config is PRESET_ROBOT and Kconfig SYSTEM_SUSPEND is never
         # on a robot image (its safety loop must keep running), so the row
-        # asserts that refusal, not a resume (no build suspends today: the
-        # kernel has no task freezer); an orderly reboot (the rebooted
+        # asserts that refusal, not a resume (a robot build never
+        # suspends); an orderly reboot (the rebooted
         # shell's prompt answers the next line); an orderly power-off ends
         # QEMU.
         USH_FORBID="$RECOVERY_PROMPT_RE|\[AUTHORITY\]" par_row ushell_row "sh: power tool ($ush_isa)" "$ush_isa" "$ush_feat" PASS \

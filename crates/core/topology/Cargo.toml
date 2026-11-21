@@ -40,6 +40,11 @@ topo-minor-exact-canary = []
 topo-minor-unmarked-canary = []
 topo-opt-nonscalar-canary = []
 topo-reserved-canary = []
+# A wake set is only its root's direct calls: the servers of its servers stay
+# frozen (topology-tests `wake_closure_*` must FAIL).
+wake-closure-canary = []
+# An open `wake_closure` is admitted (topology-tests `open_wake_set_is_refused` must FAIL).
+wake-open-canary = []
 topo-effect-lower-canary = []
 lx-usb-region-canary = []
 # Host canaries (tests/host/topology-tests `boot_admission_tests`): a refused IRQ thread never

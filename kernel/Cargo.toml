@@ -1342,6 +1342,10 @@ sched-rt-smoke = ["qemu", "use-robot", "azos_topology/sched-rt-smoke"]
 rt-band-canary = ["sched-rt-smoke", "azos_sched/rt-band-canary"]
 rt-edf-canary = ["sched-rt-smoke", "azos_sched/rt-edf-canary"]
 dispatch-skip-class-canary = ["sched-rt-smoke", "azos_sched/dispatch-skip-class-canary"]
+# The freezer parks nothing (ktest `freezer_thaws_only_the_timer_row` fails).
+freezer-no-park-canary = ["azos_sched/freezer-no-park-canary"]
+# An interrupt on the suspend caller's line is not a full wake (the same ktest fails).
+freezer-irq-ignored-canary = ["azos_sched/freezer-irq-ignored-canary"]
 rt-cbs-canary = ["sched-rt-smoke", "azos_sched/rt-cbs-canary"]
 rt-admit-canary = ["sched-rt-smoke", "azos_sched/rt-admit-canary"]
 rt-exempt-canary = ["sched-rt-smoke", "azos_sched/rt-exempt-canary"]

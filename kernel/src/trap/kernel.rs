@@ -211,6 +211,11 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
         frame.exec_enter(&ctx)
     }
 
+    #[inline(always)]
+    fn freeze_point() {
+        azos_sched::scheduler::freezer::freeze_point();
+    }
+
     #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
     #[inline(always)]
     fn return_work_pending() -> bool {
@@ -576,6 +581,8 @@ impl<F: ArchFrame> IrqServices<F> for Kernel {
         if azos_sched::scheduler::forced_stop_pending() {
             azos_sched::scheduler::exit_if_forced();
         }
+        // A task of a row a system suspend froze stops here until it thaws.
+        azos_sched::scheduler::freezer::freeze_point();
         // A Linux task computing without a syscall takes its signal here.
         #[cfg(feature = "personality-linux")]
         {

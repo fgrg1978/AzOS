@@ -100,6 +100,7 @@ pub fn enter<S: SyscallServices<F>, F: Frame, const FAST: bool>(frame: &mut F) -
             S::return_work(frame);
         }
     }
+    S::freeze_point();
     S::census_exit();
     0
 }

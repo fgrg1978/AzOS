@@ -7,6 +7,9 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
+# Host canary only (tests/host/power-tests, `suspend`): the live-effect gate is
+# skipped at entry and at redark. Never in a build.
+suspend-effect-gate-canary = []
 # Host canary only (tests/host/power-tests, `pm_wdt`): the boot partition of a
 # PM reset is written unspread, so a power-off boots again. Never in a build.
 pm-partition-canary = []
