@@ -1,23 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! Work items: deferred functions run by the loop in FIFO order.
+//! Work items, run FIFO by one worker task of the loop ([`crate::sched`]).
 //!
-//! Linux runs work on worker kernel threads; lxsrv has one thread, so every
-//! work item runs in one worker task of the loop (see [`crate::sched`]), where
-//! it may sleep. All workqueues collapse into one FIFO: with a single executor, separate
-//! queues would only change ordering between unrelated drivers, and one
-//! global order is easier to reason about and to replay.
-//!
-//! A work item is a slot addressed by a generation-checked handle. Its state
-//! is `Idle`, `Queued` (in the FIFO) or `Delayed` (a timer will queue it);
-//! "pending" in the Linux sense is "not idle". The pending state is cleared
-//! *before* the function runs, as in Linux, so a work function may re-queue
-//! itself.
-//!
-//! Delayed work needs a timer from [`crate::timer`]; the glue that owns both
-//! lists lives in [`crate::sched::Env`]. This module only records the state
-//! and the timer handle.
+//! One executor, so every queue is one FIFO. A slot is `Idle`, `Queued` or
+//! `Delayed`; pending means not idle, and that state is cleared before the
+//! function runs so it may re-queue itself. Delayed-work timers live in
+//! [`crate::sched::Env`]; this module stores the state and the timer handle.
 
 use crate::timer::TimerHandle;
 use core::fmt;
@@ -35,8 +24,7 @@ impl WorkHandle {
         self.idx as usize
     }
 
-    /// Pack into one word (for a timer's data word). Not a capability: a
-    /// forged value still has to pass the generation check.
+    /// Pack into one word (a timer's data). Not a capability: the generation check still applies.
     pub fn to_raw(self) -> u32 {
         (self.gen as u32) << 16 | self.idx as u32
     }
@@ -86,8 +74,7 @@ impl<C> Clone for Slot<C> {
 }
 impl<C> Copy for Slot<C> {}
 
-/// Fixed-capacity work FIFO. Every item is in the FIFO at most once, so a
-/// ring of `N` entries can never overflow.
+/// Work FIFO. Each item is queued at most once, so a ring of `N` cannot overflow.
 pub struct WorkQueue<C, const N: usize> {
     slots: [Slot<C>; N],
     ring: [u16; N],
@@ -178,8 +165,7 @@ impl<C, const N: usize> WorkQueue<C, N> {
         Err(WorkError::Full)
     }
 
-    /// Cancel and release the slot. Returns the timer handle attached for
-    /// delayed work so the owner can free it too.
+    /// Cancel and release the slot. Returns the delayed-work timer, if any.
     pub fn free(&mut self, h: WorkHandle) -> Result<Option<TimerHandle>, WorkError> {
         let i = self.check(h)?;
         if self.slots[i].state == WorkState::Queued {
@@ -192,8 +178,7 @@ impl<C, const N: usize> WorkQueue<C, N> {
         Ok(s.timer.take())
     }
 
-    /// `queue_work`: false if the item is already pending (queued or
-    /// delayed), exactly as Linux.
+    /// `queue_work`: false if already pending (queued or delayed).
     pub fn queue(&mut self, h: WorkHandle) -> Result<bool, WorkError> {
         let i = self.check(h)?;
         if self.slots[i].state != WorkState::Idle {
@@ -215,8 +200,7 @@ impl<C, const N: usize> WorkQueue<C, N> {
         self.live(h).and_then(|s| s.timer)
     }
 
-    /// Mark idle work as delayed (its timer is armed by the caller). False
-    /// if already pending.
+    /// Mark idle work delayed (the caller arms the timer). False if already pending.
     pub fn mark_delayed(&mut self, h: WorkHandle) -> Result<bool, WorkError> {
         let i = self.check(h)?;
         if self.slots[i].state != WorkState::Idle {
@@ -226,8 +210,7 @@ impl<C, const N: usize> WorkQueue<C, N> {
         Ok(true)
     }
 
-    /// The delay elapsed: move a delayed item into the FIFO. Returns false
-    /// if it was no longer delayed (cancelled in the meantime).
+    /// Move a delayed item into the FIFO. False if it was cancelled.
     pub fn delay_elapsed(&mut self, h: WorkHandle) -> Result<bool, WorkError> {
         let i = self.check(h)?;
         if self.slots[i].state != WorkState::Delayed {
@@ -238,7 +221,6 @@ impl<C, const N: usize> WorkQueue<C, N> {
     }
 
     /// `cancel_work`: drop a pending item. Returns whether it was pending.
-    /// For delayed work the caller also deletes the timer.
     pub fn cancel(&mut self, h: WorkHandle) -> Result<bool, WorkError> {
         let i = self.check(h)?;
         let was = self.slots[i].state;
@@ -284,8 +266,7 @@ impl<C, const N: usize> WorkQueue<C, N> {
         self.next_seq
     }
 
-    /// Take the FIFO head if it was queued before `mark`; its state becomes
-    /// `Idle` before the caller runs it.
+    /// FIFO head queued before `mark`. State is `Idle` before the caller runs it.
     pub fn pop(&mut self, mark: u64) -> Option<(WorkHandle, WorkFn<C>)> {
         if self.len == 0 {
             return None;
@@ -302,10 +283,7 @@ impl<C, const N: usize> WorkQueue<C, N> {
     }
 }
 
-/// Run every item queued before this call, FIFO (Linux `flush_workqueue`
-/// semantics: work queued while flushing is left for the next pass, which
-/// also keeps a self-requeueing item from livelocking the loop). Returns the
-/// number of items run.
+/// Run items queued before this call. Work queued during the flush waits, so a self-requeue cannot livelock the loop. Returns how many ran.
 pub fn run_pending<C, const N: usize>(ctx: &mut C, get: fn(&mut C) -> &mut WorkQueue<C, N>) -> usize {
     let mark = get(ctx).seq_mark();
     let mut ran = 0;
