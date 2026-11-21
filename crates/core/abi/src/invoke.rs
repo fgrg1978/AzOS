@@ -429,6 +429,66 @@ pub const RETIRED_OPS: [u16; 17] = [
     op(CapKind::Domain, CLASS_CTL, 51),
     op(CapKind::Domain, CLASS_CTL, 54),
 ];
+/// The debug class, set aside and refused by every kernel for now: a holder
+/// stops a descendant task, reads its registers and reads its memory. Like
+/// `reserved_kind::VM` the names are constants no handler serves and no
+/// profile lists. It is `Domain`'s class number 10, the first past
+/// `CLASS_DRIVER`.
+///
+/// What a later kernel serving them must keep:
+/// - the class needs a granted handle (a `Cap<Domain>` to the descendant, with
+///   the permission each op names), never a mode bit, a Kconfig default or a
+///   uid: no mode of the image or the task opens it;
+/// - it is a confidentiality effect: registers and memory are read out of
+///   another task, so every use, attach included, writes `Rule::ThreadControl`
+///   to the decision log, and a refusal is written too;
+/// - the target is a descendant of the caller, the ancestor rule `SYS_ALERT`
+///   already enforces.
+///
+/// Until then `SYS_INVOKE` answers `Unsupported` for every op of the class,
+/// whatever the image's profile lists.
+pub mod reserved_op {
+    use super::{op, CapKind};
+
+    /// Class: debugs a descendant task.
+    pub const CLASS_DEBUG: u8 = 10;
+    /// Attach to the descendant the handle names.
+    pub const DEBUG_ATTACH: u16 = op(CapKind::Domain, CLASS_DEBUG, 1);
+    /// Stop its tasks.
+    pub const DEBUG_STOP: u16 = op(CapKind::Domain, CLASS_DEBUG, 2);
+    /// Let a stopped task run again.
+    pub const DEBUG_RESUME: u16 = op(CapKind::Domain, CLASS_DEBUG, 3);
+    /// Read a stopped task's registers.
+    pub const DEBUG_READ_REGS: u16 = op(CapKind::Domain, CLASS_DEBUG, 4);
+    /// Read a range of its memory.
+    pub const DEBUG_READ_MEM: u16 = op(CapKind::Domain, CLASS_DEBUG, 5);
+    /// End the attachment.
+    pub const DEBUG_DETACH: u16 = op(CapKind::Domain, CLASS_DEBUG, 6);
+    /// The reserved ops, in number order.
+    pub const DEBUG_OPS: [u16; 6] = [DEBUG_ATTACH, DEBUG_STOP, DEBUG_RESUME, DEBUG_READ_REGS, DEBUG_READ_MEM, DEBUG_DETACH];
+
+    /// Whether `o` is in the debug class of `Domain`.
+    pub const fn is_debug(o: u16) -> bool {
+        super::op_kind(o) == CapKind::Domain as u8 && super::op_class(o) == CLASS_DEBUG
+    }
+
+    const _: () = {
+        use super::*;
+        let used = [CLASS_READ, CLASS_WRITE, CLASS_WAIT, CLASS_CTL, CLASS_ADMIN, CLASS_FS_OPEN, CLASS_FS_MUTATE, CLASS_MODULE, CLASS_NET, CLASS_DRIVER];
+        let mut i = 0;
+        while i < used.len() {
+            assert!(used[i] != CLASS_DEBUG, "the debug class is another class's number");
+            i += 1;
+        }
+        assert!(CLASS_DEBUG < CLASSES);
+        let mut i = 0;
+        while i < DEBUG_OPS.len() {
+            assert!(is_debug(DEBUG_OPS[i]));
+            assert!((DEBUG_OPS[i] & 0xFF) as usize == i + 1, "the numbers are 1.. in order");
+            i += 1;
+        }
+    };
+}
 /// The component manager will not restart the row whose task ran in the
 /// Domain `w0` names (a `Cap<Domain>` with `WRITE` to a child it spawned that
 /// died with its named endpoints held, valid after the child ended): the
