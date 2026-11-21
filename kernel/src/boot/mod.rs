@@ -27,6 +27,8 @@ mod boot_disk;
 pub(crate) use boot_disk::install_boot_disk;
 // kernel_main's Phase G2: CONFIG.INI, the OTA slots, the link and operator keys.
 mod persist;
+/// The cache controllers the partition plan programs (device tree).
+pub(crate) mod qos;
 pub(crate) use persist::recover_persistent_state;
 mod entropy;
 pub(crate) use entropy::*;

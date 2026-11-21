@@ -2892,6 +2892,10 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
         return Err(neg(le::EACCES));
     }
     let mem = if cross { Some(crate::topo_sched::resolve_mem(profile.image, None).0) } else { None };
+    if mem.is_some_and(|m| !crate::topo_sched::partition_admissible(m)) {
+        azos_records::kwarn!("[LINUX] tid={} execve REFUSED: row {} declares a partition this machine cannot isolate", me, profile.image);
+        return Err(neg(le::EACCES));
+    }
     let (argv, env) = strs[..al + el].split_at(al);
     let prepared = crate::spawn::with_elf(ops, &img, &path[..plen], &mut buf[..], &mut |elf| {
         azos_sched::process::exec_prepare_image(elf, mem, &mut |user_pt, aux| {

@@ -1110,6 +1110,7 @@ struct TaskExt<'a> {
     principal: Option<PrincipalKind>,
     security_boundary: bool,
     partition_id: u16,
+    time_protection: bool,
     mem_pages_max: u32,
     auditor: bool,
     receives: [MaybeStr<'a>; crate::types::MAX_IMPORTS],
@@ -1126,6 +1127,7 @@ impl Default for TaskExt<'_> {
             principal: None,
             security_boundary: false,
             partition_id: 0,
+            time_protection: false,
             mem_pages_max: 0,
             auditor: false,
             receives: [MaybeStr::from_bytes(&[]); crate::types::MAX_IMPORTS],
@@ -1149,7 +1151,9 @@ impl<'a> TaskExt<'a> {
         topology.set_last_task_auditor(self.auditor);
         // A partition id on a row that is no security boundary is refused
         // here, not when the key is read: the keys come in any order.
-        if !topology.set_last_task_boundary(self.security_boundary, self.partition_id) {
+        if !topology.set_last_task_boundary(self.security_boundary, self.partition_id)
+            || !topology.set_last_task_time_protection(self.time_protection)
+        {
             return Err(ParseError::Admission(AdmissionError::BadRow(crate::RowKind::Task)));
         }
         Ok(())
@@ -1924,9 +1928,11 @@ fn handle_task_kv<'a>(
         // (`TaskSpec::mem_pages_max`, a `u32`, refused rather than truncated;
         // 0 is no growth, said by leaving the key out). Admission checks it
         // against the base and the memory.
-        "security_boundary" | "partition_id" | "mem_pages_max" => {
+        // Time protection (`TaskSpec::time_protection`), only with the boundary.
+        "security_boundary" | "partition_id" | "mem_pages_max" | "time_protection" => {
             match key_str {
                 "security_boundary" => ext.security_boundary = bool_only(after)?,
+                "time_protection" => ext.time_protection = bool_only(after)?,
                 // Once per row: a second one would silently win.
                 "mem_pages_max" => {
                     if ext.mem_pages_max != 0 {

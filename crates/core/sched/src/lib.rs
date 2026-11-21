@@ -30,8 +30,10 @@ pub use task_hooks::{install_task_hooks, view_hook, TaskHooks};
 /// ASIDs with generations; the switch-time TLB keep/flush decision.
 pub mod asid;
 /// The resource-partition tag follows the task: the per-hart cache and the
-/// fit rule of the switch-time write (Ssqosid `srmcfg` and its peers).
+/// tag rule of the switch-time write (Ssqosid `srmcfg`, MPAM, RDT).
 pub mod qos;
+/// Time protection between opted-in Domains: the switch-time flush, pad and record.
+pub mod timeprot;
 pub mod swcensus;
 /// ktest only: the hart-id-then-table reads of the fixed sites are masked.
 #[cfg(feature = "ktest")]

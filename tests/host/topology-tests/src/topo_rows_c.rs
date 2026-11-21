@@ -511,6 +511,17 @@ fn a_task_row_may_be_a_security_boundary_in_a_partition() {
     assert_eq!((t.tasks()[1].security_boundary, t.tasks()[1].partition_id), (false, 0));
 }
 
+#[test]
+fn time_protection_needs_a_boundary() {
+    let row = |keys: &str| format!("[task.A.ELF]\n{keys}caps = []\n");
+    let t = ok(&row("time_protection = true\nsecurity_boundary = true\n"));
+    assert!(t.tasks()[0].time_protection);
+    assert!(!ok(&row("security_boundary = true\n")).tasks()[0].time_protection);
+    assert!(!ok(&row("time_protection = false\n")).tasks()[0].time_protection);
+    assert_eq!(refused(&row("time_protection = true\n")), bad(RowKind::Task), "only a boundary row");
+    assert_eq!(refused(&row("time_protection = 1\nsecurity_boundary = true\n")), ParseError::BadValue);
+}
+
 /// The row's `partition_id` reaches the kernel through `row_mem` (the
 /// `MemSpec` an exec or a spawn installs, `azos_sched::scheduler::set_task_partition`),
 /// 0 on a row that declares none.

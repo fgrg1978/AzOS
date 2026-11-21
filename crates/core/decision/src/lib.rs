@@ -490,6 +490,11 @@ pub enum Rule {
     WaitDepth,
     /// A refused BOOTMETA was rewritten from the signed recovery image, or refused (`azos_ota::ota_repair_boot_meta`).
     BootMetaRepair,
+    /// A topology row that declares a cache partition (`partition_id`) was
+    /// admitted isolated, run in the default partition because the hardware
+    /// cannot isolate it, or refused for that (Kconfig `QOS_PARTITION_REFUSE`,
+    /// `azos_topology::boot_admission::partition_step`).
+    Partition,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -1148,9 +1153,11 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "run it now anyway: waiting would miss its deadline",
     },
     RuleInfo {
-        // The subject is the Domain switched to. `from` is the Domain switched from, `to` the one switched to,
-        // `mechanism` 1 flush, 2 colour partition, 3 flush and pad to a fixed time, 0 none available on this
-        // CPU.
+        // The subject is the Domain switched to (`azos_sched::timeprot`), once per mechanism set. `from` is
+        // the time-protection group the hart last held, `to` the group switched to, `mechanism` the
+        // `azos_arch_api::qos::mech` bits that ran (1 L1D flush, 2 branch predictors, 4 distinct isolated
+        // cache partitions, 8 padded to TIME_PROTECTION_PAD_NS). Admit when some ran; Deny with 0 when
+        // none could.
         name: "time-protection",
         subject: "domain",
         fields: ["from", "to", "mechanism"],
@@ -1723,6 +1730,20 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["fw_floor", "epoch_floor", "key_seq"],
         rejected_if_yes: "-",
         rejected_if_no: "keep BOOTMETA refused: a record written from another slot, or below a floor the boot can still read, would lower the device's rollback floors",
+    },
+    RuleInfo {
+        // Subject: the row's index plus one. `partition` the row's
+        // `partition_id`; `controller` the kind (`azos_arch_api::qos::Kind`:
+        // 0 none, 1 CBQRI, 2 MPAM, 3 RDT) << 16 | the highest id it holds;
+        // `why` 0 isolated, else `azos_arch_api::qos::Refusal` (1 no tag, 2 a
+        // tag with no allocation controller, 3 above the hardware's highest
+        // id, 4 no slice in the plan). Admit: isolated. Place: run in the
+        // default partition, not isolated. Refuse: QOS_PARTITION_REFUSE.
+        name: "partition",
+        subject: "row",
+        fields: ["partition", "controller", "why"],
+        rejected_if_yes: "run it in the default partition: the controller gives it a cache share no other partition holds",
+        rejected_if_no: "claim the partition isolated: the hardware cannot keep another Domain out of its cache share",
     },
 ];
 

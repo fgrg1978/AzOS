@@ -17,6 +17,8 @@ azos_chaos = { path = "../../../crates/core/chaos" }
 # task.rs re-exports MAX_TASKS from this leaf; it has no runtime dependencies
 # of its own, so it compiles for the host unchanged.
 azos_limits = { path = "../../../crates/core/limits" }
+# `qos.rs` and `timeprot.rs` (pulled in) read the partition contract.
+azos_arch_api = { path = "../../../arch/api" }
 azos_sched_core = { path = "../../../crates/core/sched-core" }
 azos_image = { path = "../../../crates/core/image" }
 
@@ -49,6 +51,15 @@ azos_devif = { path = "../../../crates/core/devif" }
 [dev-dependencies]
 
 [features]
+# Mirrors azos_sched's (qos.rs, domain.rs, timeprot.rs are pulled in): an
+# unplanned id is tagged (`effective_tag_refuses_unfit_ids`), a child leaves
+# its creator's group (`child_inherits_protection_group`), a protected switch
+# flushes nothing (`protect_runs_flush_and_pad`) or writes no record
+# (`record_once_per_mechanism_set`).
+qos-unplanned-tag-canary = []
+tp-group-not-inherited-canary = []
+tp-no-flush-canary = []
+tp-no-record-canary = []
 # `wait.rs` `client_waits_on`: a reply does not wake a caller that bounds its wait by a timer (host: sched-wake-tests `a_reply_wakes_timed_caller`).
 call-timed-wake-canary = []
 # Mirrors azos_sched's (domain.rs is pulled in): the pledge refusal bucket is the task's.
