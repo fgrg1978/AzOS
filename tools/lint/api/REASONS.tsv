@@ -33,3 +33,4 @@ topology	2	rows hold their own directory instead of the root (AUDREF_CAPS, KIBI_
 arch_api	2	partition contract (qos module, Cpu qos_controller/qos_apply_plan/time_protect*), the Partition rule, time-protection topology key and boot-admission partition step (+71 -0 ~0)
 topology	2	partition contract (qos module, Cpu qos_controller/qos_apply_plan/time_protect*), the Partition rule, time-protection topology key and boot-admission partition step (+6 -0 ~0)
 arch_api	2	DtSpec and Cpu::qos_dt_controllers: the ISA describes its device-tree cache controllers (+7 -0 ~0)
+topology	3	accel: the ACCEL.ELF row's image name (+1 -0 ~0)

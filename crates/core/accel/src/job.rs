@@ -2,10 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The slots of the two rings and the op set.
 //!
-//! A job names its tensors by offset into the arena its Domain reserved; it
-//! never carries an address. [`Job::check`] is the one place that turns those
-//! offsets into ranges, so every backend runs only jobs that lie inside the
-//! arena, aligned and disjoint.
+//! A job names tensors by offset into its Domain's arena, never by address;
+//! [`Job::check`] is the one place offsets become ranges.
 
 use crate::SLOT_WORDS;
 
@@ -19,7 +17,6 @@ pub mod op {
     pub const CONV1D_I8: u32 = 2;
 }
 
-/// Alignment of an offset in the arena, bytes.
 pub const ALIGN: u64 = 16;
 
 /// Outcome codes, equal to `azos_devif::outcome`.
@@ -35,15 +32,10 @@ pub mod code {
 /// Why a job did not complete.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JobError {
-    /// A dimension, offset or flag is not one the op takes.
     BadArgument,
-    /// No backend runs the op.
     Unsupported,
-    /// The device failed the job.
     Fault,
-    /// The job overran the time it declared and was stopped.
     Timeout,
-    /// The declared time does not fit what is left of the Domain's slice.
     Refused,
 }
 
@@ -59,7 +51,6 @@ impl JobError {
     }
 }
 
-/// One job: a slot of the command ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Job {
     /// The caller's name for the job, echoed in its completion.
@@ -79,21 +70,17 @@ pub struct Job {
     pub wcet_us: u32,
 }
 
-/// The bytes a job reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent {
     pub in_bytes: u64,
     pub out_bytes: u64,
 }
 
-/// One slot of the completion ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Completion {
     pub tag: u64,
     pub code: u32,
-    /// Time the job ran, microseconds.
     pub latency_us: u32,
-    /// Time charged to the Domain's slice, microseconds.
     pub charged_us: u32,
 }
 
@@ -129,7 +116,6 @@ impl Job {
         })
     }
 
-    /// Bytes of input and output the op needs for these dimensions.
     pub fn footprint(&self) -> Result<Extent, JobError> {
         let (m, n, k) = (self.m as u64, self.n as u64, self.k as u64);
         if m == 0 || n == 0 || k == 0 || self.flags != 0 {

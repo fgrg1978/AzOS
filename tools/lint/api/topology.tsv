@@ -114,6 +114,7 @@ builder::const SH_LAUNCHES	const SH_LAUNCHES: &[(&[u8], bool)] = &[(TASK_TOOLBOX
 builder::const SH_LAUNCHES_DROPPED	const SH_LAUNCHES_DROPPED: usize = SH_LAUNCHES.len() - SH_LAUNCHES_KEPT
 builder::const SH_PRIORITY	const SH_PRIORITY: u8 = 26
 builder::const SSHD_ROW	const SSHD_ROW: bool = azos_limits::SSHD
+builder::const TASK_ACCEL_IMAGE	const TASK_ACCEL_IMAGE: &[u8] = b"ACCEL.ELF"
 builder::const TASK_AUDIOD_IMAGE	const TASK_AUDIOD_IMAGE: &[u8] = b"AUDIOD.ELF"
 builder::const TASK_AUDREF_IMAGE	const TASK_AUDREF_IMAGE: &[u8] = b"AUDREF.ELF"
 builder::const TASK_BEHAVIOR_IMAGE	const TASK_BEHAVIOR_IMAGE: &[u8] = b"BEHAVIOR.ELF"

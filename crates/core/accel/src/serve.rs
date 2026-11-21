@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The driver's side of the contract: contexts, and the loop that serves their
-//! rings.
+//! The driver's side: contexts and the loop that serves their rings.
 //!
-//! A context is one client Domain's attachment: its lease, its slice, a command
-//! ring it produces, a completion ring the driver produces, and the arena it
-//! reserved. The Domain is the badge the kernel stamped on its endpoint, never
-//! a number the client names. The driver serves every context in one pass, a
-//! batch per context, and the only system call it makes is the wake of a
+//! A context is one client Domain's lease, slice, command ring, completion
+//! ring and arena. The Domain is the badge the kernel stamped on its endpoint,
+//! never a number the client names. The only system call is the wake of a
 //! client that said it was asleep.
 
 use crate::backend::Backend;
@@ -18,11 +15,9 @@ use crate::SLOT_WORDS;
 use azos_decision::ProvenanceRecord;
 use azos_rings::region::{RingStep, SpscSlots};
 
-/// Jobs taken from one context per pass: a client that keeps its ring full
-/// cannot hold the others off for longer than this.
+/// Jobs taken from one context per pass: bounds how long one holds the rest off.
 pub const BATCH: usize = 8;
 
-/// What a client hands over to attach.
 #[derive(Clone, Copy)]
 pub struct Attach {
     pub domain: u32,
@@ -30,7 +25,6 @@ pub struct Attach {
     pub slice_us: u32,
     pub cmds: SpscSlots<SLOT_WORDS>,
     pub done: SpscSlots<SLOT_WORDS>,
-    /// The arena as the driver has it mapped.
     pub arena_base: usize,
     pub arena_len: usize,
 }
@@ -59,10 +53,12 @@ impl<B: Backend, const N: usize> Server<B, N> {
 
     /// Admit a client. The arena must be exactly what it reserved: a client
     /// cannot reserve little and map much. Returns the context's index.
-    pub fn attach(&mut self, at: Attach, sink: impl FnMut(ProvenanceRecord)) -> Result<usize, Refusal> {
+    pub fn attach(&mut self, at: Attach, mut sink: impl FnMut(ProvenanceRecord)) -> Result<usize, Refusal> {
         let req = Request { domain: at.domain, mem_bytes: at.mem_bytes, slice_us: at.slice_us };
         if !cfg!(feature = "arena-canary") && at.arena_len as u64 != at.mem_bytes {
-            return Err(Refusal { domain: at.domain, reason: reason::DEVICE_MEMORY, need: at.arena_len as u64, free: at.mem_bytes });
+            let r = Refusal { domain: at.domain, reason: reason::ARENA, need: at.arena_len as u64, free: at.mem_bytes };
+            sink(r.record(B::ID));
+            return Err(r);
         }
         let lease = self.ledger.admit_recorded(&req, sink)?;
         let Some(i) = self.ctx.iter().position(|c| c.is_none()) else {

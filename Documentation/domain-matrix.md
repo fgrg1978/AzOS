@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 977. Domains: 11.
+Options and choices: 981. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 940 | 252 | 37 | 0 |
-| robot | 973 | 289 | 4 | 32 |
-| industrial | 941 | 276 | 36 | 0 |
-| automotive | 940 | 278 | 37 | 0 |
-| firmware | 894 | 200 | 83 | 0 |
-| iot-hmi | 940 | 276 | 37 | 0 |
-| wearable | 894 | 212 | 83 | 0 |
-| gateway | 940 | 271 | 37 | 0 |
-| desktop | 940 | 288 | 37 | 0 |
-| server | 940 | 284 | 37 | 0 |
-| microvm | 940 | 236 | 37 | 0 |
+| generic | 944 | 252 | 37 | 0 |
+| robot | 977 | 289 | 4 | 32 |
+| industrial | 945 | 276 | 36 | 0 |
+| automotive | 944 | 278 | 37 | 0 |
+| firmware | 898 | 200 | 83 | 0 |
+| iot-hmi | 944 | 276 | 37 | 0 |
+| wearable | 898 | 212 | 83 | 0 |
+| gateway | 944 | 271 | 37 | 0 |
+| desktop | 944 | 288 | 37 | 0 |
+| server | 944 | 284 | 37 | 0 |
+| microvm | 944 | 236 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -172,6 +172,7 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `USERSPACE_ABICHILD` | ABICHILD.ELF (userspace/tests/abichild) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_ABITEST` | ABITEST.ELF (userspace/tests/abitest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_ACCEL` | ACCEL.ELF (userspace/tests/accel) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_CAPTEST` | CAPTEST.ELF (userspace/tests/captest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_EPSRV` | EPSRV.ELF (userspace/tests/epsrv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_HELLO` | HELLO.ELF (userspace/tests/hello) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1111,6 +1112,16 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `EXEC_REMOVABLE_REHASH` | Hash every image spawned from a removable volume (no digest or kept-frame cache) | ○ | ● | ● | ● | — | ○ | — | ● | ● | ● | ○ |
 | `SDK_TEST_PROGRAMS` | Native SDK: build the SDK's own test and the TLS probe with the system | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## config/subsys/Kconfig.accel
+
+### Accelerators
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ACCEL` | Accelerator contract | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ACCEL_BACKEND_SOFT` | Software backend (CPU) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ACCEL_EXAMPLE` | Start the accelerator example at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.audio
 

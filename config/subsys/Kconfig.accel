@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# config/subsys/Kconfig.accel — Accelerators: GPU, NPU, TPU, DSP
+
+config ACCEL
+    bool "Accelerator contract"
+    default n
+    help
+      The accelerator layer (Documentation/accelerators.md, crates/core/accel):
+      one job-queue, admission and completion contract for every compute
+      device. A client reserves device memory and a share of the device's
+      time, submits jobs over shared rings and sleeps on the completion
+      doorbell. A backend below provides the device.
+
+config ACCEL_BACKEND_SOFT
+    bool "Software backend (CPU)"
+    depends on ACCEL
+    default y
+    help
+      crates/drivers/accel-soft: the contract's matrix-multiply and
+      convolution ops on the CPU, in integers, so the result is the same on
+      every ISA. It needs no hardware, and is the reference every vendor
+      backend is checked against. Off, no accelerator backend is built.
+
+config ACCEL_CONTEXTS
+    int "Accelerator contexts: client Domains attached at once"
+    depends on ACCEL
+    range 1 16
+    default 2 if HWCLASS_EMBEDDED
+    default 4
+    help
+      Each attached client Domain is one context with its own reservation and
+      rings. An attach past this many is refused, never evicting a context
+      that holds one.
+
+config ACCEL_PERIOD_US
+    int "Accelerator accounting period (microseconds)"
+    depends on ACCEL
+    range 100 1000000
+    default 10000
+    help
+      The length of the period a time share is counted in. The device has this
+      many microseconds of time per period to reserve among its contexts.
+
+config ACCEL_DEVICE_KIB
+    int "Accelerator memory the software backend offers (KiB)"
+    depends on ACCEL_BACKEND_SOFT
+    range 4 1048576
+    default 256 if HWCLASS_EMBEDDED
+    default 4096
+    help
+      The room the reservations of all contexts add up to on the software
+      backend. A hardware backend offers its own memory; the device offers the
+      lesser of that and this.
+
+config ACCEL_DOMAIN_KIB
+    int "Accelerator memory one Domain may reserve (KiB)"
+    depends on ACCEL
+    range 4 1048576
+    default 128 if HWCLASS_EMBEDDED
+    default 1024
+    help
+      The cap on what one Domain holds of a device, checked before the
+      device's own room so a Domain at its limit is told that.
+
+config ACCEL_DOMAIN_SLICE_US
+    int "Accelerator time one Domain may reserve per period (microseconds)"
+    depends on ACCEL
+    range 1 1000000
+    default 4000
+    help
+      The cap on the time share one Domain holds per ACCEL_PERIOD_US.
+
+config ACCEL_EXAMPLE
+    bool "Start the accelerator example at boot"
+    depends on ACCEL_BACKEND_SOFT
+    default n
+    help
+      userspace/tests/accel (ACCEL.ELF): the example program. It attaches a
+      context, submits matrix-multiply and convolution jobs over the rings,
+      sleeps on the completion doorbell, and shows the refusals of a
+      reservation over the Domain's cap and of a job over its time share.

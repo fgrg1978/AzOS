@@ -36,6 +36,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_accel"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_decision",
+ "azos_rings",
+]
+
+[[package]]
+name = "azos_accel_soft"
+version = "0.1.0"
+dependencies = [
+ "azos_accel",
+]
+
+[[package]]
 name = "azos_actuation"
 version = "0.1.0"
 dependencies = [

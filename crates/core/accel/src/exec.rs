@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One job from slot to completion, the same for every backend: the bounds,
-//! the deadline, the slice, the run, the overrun.
+//! One job from slot to completion, the same for every backend.
 
 use crate::backend::Backend;
 use crate::job::{code, Completion, Job, JobError};

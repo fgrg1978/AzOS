@@ -49,6 +49,7 @@
 1	azos_time
 1	azos_trace
 2	azos_board
+2	azos_accel
 2	azos_devif
 2	azos_dma
 2	azos_drv_api
