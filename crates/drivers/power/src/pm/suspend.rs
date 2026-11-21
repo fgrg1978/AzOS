@@ -7,7 +7,7 @@
 //! ```text
 //!   gates      the build allows it; the platform can sleep and come back; no
 //!              task holds a system power assertion; no row to freeze holds a
-//!              live effect; one CPU is online; a wake source exists
+//!              live effect; one CPU is online; the caller holds a wake source
 //!   record     Rule::Suspend, Admit, state ENTER
 //!   freeze     user tasks stop at their next return to user mode
 //!   quiesce    devices go down through runtime PM (DevicePower::suspend)
@@ -56,7 +56,7 @@ pub enum Reason {
     /// `CPU_HOTPLUG` the caller does it first (`cpu_online` op, `Rule::CpuHotplug`),
     /// and this gate refuses while any is left.
     CpusOnline = 5,
-    /// No wake source exists: nothing the machine could be woken by.
+    /// The caller holds no wake source: nothing that could end the sleep.
     NoWakeSource = 6,
     /// The user tasks could not be frozen.
     FreezeFailed = 7,
@@ -249,8 +249,8 @@ pub trait Platform {
     /// CPUs online now, the caller's included.
     fn online_cpus(&self) -> u32;
 
-    /// Wake sources there are: the interrupt capabilities `caller` holds, and
-    /// the sources the signed topology names (`thaws`, `wakes`).
+    /// Wake sources that end the sleep: the interrupt capabilities `caller`
+    /// holds. The topology's sources (`thaws`, `wakes`) only thaw their sets.
     fn wake_sources(&self, caller: u32) -> u32;
 
     /// Rows a freeze would stop that hold a live effect (a non-Safe effect in

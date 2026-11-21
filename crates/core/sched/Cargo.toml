@@ -12,6 +12,9 @@ freeze-no-widen-canary = []
 # The freezer (freezer.rs): a frozen task's freeze point parks nothing (ktest
 # `freezer_thaws_only_the_timer_row` must FAIL). Never in a build.
 freezer-no-park-canary = []
+# The freezer: an interrupt on the suspend caller's own line is not a full wake
+# (ktest `freezer_thaws_only_the_timer_row` must FAIL). Never in a build.
+freezer-irq-ignored-canary = []
 # Kconfig DRIVER_SWAP: the supervisor table's swap requests (`supervisor.rs`) and
 # `task_adopt_domain`, the live update's Domain join.
 driver-swap = []
