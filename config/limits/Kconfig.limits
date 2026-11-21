@@ -240,13 +240,16 @@ config MAX_PORTS
       Named port table size.  Ports are used for capability-based
       rendezvous.  Current codebase value: 32 (crates/core/ipc/src/port.rs).
 
-      Cost: 816 B of RAM per port (PORTS, .data), of which 768 B are the two
-      arrays sized by MAX_PORT_SOURCES (48 B x 16 at its default), plus a
-      16-byte waiter slot per task slot that is counted under MAX_TASKS; the
-      same on riscv64 and aarch64.  At the default: edge (32) 27,144 B = 26.5
-      KiB including the waiter slots of 64 tasks; embedded (8) 7,048 B
-      including the waiter slots of 32 tasks; fleet (512) 483,336 B = 472 KiB
-      including the waiter slots of 4096 tasks.  The Cap<Port> handle packs the slot as
+      Cost: 856 B of RAM per port (SLOTS and CREATE, .data): the port (816 B,
+      of which 768 B are the two arrays sized by MAX_PORT_SOURCES, 48 B x 16 at
+      its default), its own lock and the hints a scan of the table reads
+      without it (32 B), and its generation sources (8 B); plus a 16-byte
+      waiter slot per task slot that is counted under MAX_TASKS; the same on
+      riscv64 and aarch64 (a lockdep build adds the lock's class to each lock).
+      At the default: edge (32) 28,424 B = 27.8 KiB including the waiter slots
+      of 64 tasks; embedded (8) 7,368 B including the waiter slots of 32
+      tasks; fleet (512) 503,816 B = 492 KiB including the waiter slots of
+      4096 tasks.  The Cap<Port> handle packs the slot as
       ceil(log2(MAX_PORTS)) index bits and the rest generation (objref.rs,
       asserted at build); 65,536 ports leave 16 generation bits.
 
@@ -264,11 +267,11 @@ config MAX_PORT_SOURCES
       A remove by key lists the removed sources on the syscall stack,
       28 bytes each (1.8 KiB at 64).
 
-      Cost: 48 B of RAM per entry per port (PORTS, .data: both arrays
+      Cost: 48 B of RAM per entry per port (SLOTS, .data: both arrays
       together), i.e. 48 x MAX_PORTS B per unit of this option (1,536 B at
       edge's 32 ports), the same on riscv64 and aarch64.  At the default 16:
       edge (32 ports) 24 KiB; embedded (8) 6 KiB; fleet (512) 384 KiB, all of
-      it inside the PORTS figure of MAX_PORTS.  It is a stack and table size
+      it inside the SLOTS figure of MAX_PORTS.  It is a stack and table size
       only: no frame is taken from the page allocator.
 
 config IPC_MSG_INLINE_WORDS
