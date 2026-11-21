@@ -114,6 +114,13 @@ impl ArchPlatform for X86_64 {
             tlb::shootdown_kernel(0, 0);
         }, "x86_64: icache_sync_all: IPI + serialize on every CPU")
     }
+
+    /// `syscall; jmp r12`, padded with `int3`, which fills the page too;
+    /// `RCX` is past the `syscall`.
+    #[inline]
+    fn vdso_syscall_entry(&self) -> azos_arch_api::VdsoSyscallEntry {
+        azos_arch_api::VdsoSyscallEntry { code: [0x0F, 0x05, 0x41, 0xFF, 0xE4, 0xCC, 0xCC, 0xCC], fill: 0xCC, trap_pc: 2 }
+    }
     /// `invlpg` locally, then an IPI shootdown to every CPU (globals too).
     fn flush_tlb_page_all(&self, _va: usize) {
         on_x86!({ tlb::shootdown_kernel(_va, PAGE_SIZE); }, "x86_64: flush_tlb_page_all: invlpg + IPI shootdown")

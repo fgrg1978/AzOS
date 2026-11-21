@@ -320,7 +320,7 @@ const DENIAL_CLASSES: usize = 3;
 #[inline]
 fn denial_class(kind_code: u8) -> usize {
     match kind_code {
-        DENIAL_KIND_SECCOMP_AUDIT => 1,
+        DENIAL_KIND_SECCOMP_AUDIT | DENIAL_KIND_RAW_SYSCALL => 1,
         DENIAL_KIND_EXEC_REFUSED => 2,
         _ => 0,
     }
@@ -647,6 +647,38 @@ pub fn record_seccomp_audit_for(tid: u32, syscall_nr: u16) {
             f(syscall_nr);
         }
     }
+}
+
+/// The action code of a `SAFETY_CAP_DENIED_SUPPRESSED` record for suppressed
+/// [`refuse_raw_syscall`] records; outside the frozen kind numbering, like
+/// [`DENIAL_KIND_SECCOMP_AUDIT`], whose per-task budget it shares.
+pub const DENIAL_KIND_RAW_SYSCALL: u8 = 0xFC;
+
+/// Kconfig SYSCALL_VDSO_ONLY: may a native trap at `pc` carrying `num` run?
+/// Always with the option off; on, only from `num`'s own vDSO entry. Gate
+/// canary `vdso-entry-check-canary`: every trap may.
+#[inline(always)]
+pub fn native_call_site_ok(num: u64, pc: u64) -> bool {
+    !azos_limits::SYSCALL_VDSO_ONLY
+        || cfg!(feature = "vdso-entry-check-canary")
+        || azos_abi::vdso::is_syscall_entry_trap(pc, num, {
+            use azos_arch::ArchPlatform as _;
+            azos_arch::ARCH.vdso_syscall_entry().trap_pc
+        })
+}
+
+/// A native trap [`native_call_site_ok`] refused: nothing runs, the caller
+/// gets `Denied` and the task goes on. Recorded on the audit records'
+/// per-task bound, so a loop of raw traps cannot flood the log. Out of line
+/// and not `#[cold]`, for the reason [`seccomp_deny_kill`] gives.
+#[inline(never)]
+pub fn refuse_raw_syscall(num: u64, pc: u64) -> i64 {
+    azos_ipc::trace_event(azos_ipc::TRACE_SYSCALL, num as u32, 0xDEAD, 0, 0);
+    let tid = azos_sched::current_task_tid();
+    if admit_denial_record_for(tid, DENIAL_KIND_RAW_SYSCALL) {
+        azos_records::kwarn!("[VDSO] tid={} syscall {} refused: trap at {:#x} is not its vDSO entry", tid, num, pc);
+    }
+    azos_abi::error::Status::Denied.to_syscall_ret()
 }
 
 /// what `dispatch.rs`'s `FilterVerdict::
@@ -3994,6 +4026,9 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
     while va < end {
         if azos_mm::vmm::va_is_kernel_mapped(va) { return -1; }
         va += page_size;
+    }
+    if azos_mm::vdso::code_page_pinned(start, end) {
+        return azos_abi::error::Status::Denied.to_syscall_ret();
     }
     // Release the frames, do not merely forget them.
     //

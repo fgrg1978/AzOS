@@ -187,6 +187,12 @@ pub trait SyscallServices<F: Frame> {
     /// of the task, not of the call's kind, so the hot path keeps nothing
     /// live across the prologue for it.
     fn refused() -> i64;
+    /// Kconfig SYSCALL_VDSO_ONLY: may a native trap at `pc` carrying `num`
+    /// run? `false` only when the option is on and `pc` is not `num`'s vDSO
+    /// entry.
+    fn call_site_ok(num: u64, pc: u64) -> bool;
+    /// The answer to a native trap [`Self::call_site_ok`] refused, recorded.
+    fn call_site_refused(num: u64, pc: u64) -> i64;
     /// The calls answered from the number alone (`getpid`, `yield`); asked
     /// after the prologue, so they are counted like any other.
     fn shortcut(num: u64) -> Option<i64>;

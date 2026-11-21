@@ -1182,21 +1182,20 @@ fn finish_user_space(user_pt: usize, e_entry: u64, brk_va: usize, mut frames: u3
         va += PAGE_SIZE;
     }
 
-    // The riscv64 sigreturn trampoline, read-execute, the page after
-    // the vDSO (`vdso::SIGTRAMP_USER_VA`; the vDSO itself is `map_vdso`'s, once
-    // the address space exists). Shared, never written by a task:
-    // a fork shares the leaf as it is (`cow::fork_cow`) and teardown never
-    // frees it. Absent (0) on aarch64, whose musl passes its own restorer. A
-    // failure is not fatal: a handler without its return path is refused at
-    // delivery and the task ends as the default action would end it.
-    let tramp = vdso::sigtramp_phys();
-    if tramp != 0 && VDSO_FITS_BELOW_USER_CEILING && vdso::SIGTRAMP_USER_VA < USER_STACK_TOP {
-        let _ = vmm::map(
-            user_pt,
-            vdso::SIGTRAMP_USER_VA,
-            tramp,
-            PagePerms { accessed: true, ..PagePerms::USER_RX },
-        );
+    // The vDSO code page, read-execute (`vdso::VDSO_CODE_VA`; the data page
+    // is `map_vdso`'s, once the address space exists): every native syscall
+    // entry and the riscv64 Linux sigreturn trampoline. Shared, never written
+    // by a task: a fork shares the leaf as it is (`cow::fork_cow`), teardown
+    // never frees it, and under SYSCALL_VDSO_ONLY no task can unmap it. An
+    // image without it could not make one native call, so it is refused.
+    let code = vdso::code_page_phys();
+    let code_mapped = code != 0
+        && VDSO_FITS_BELOW_USER_CEILING
+        && vdso::VDSO_CODE_VA + PAGE_SIZE <= USER_STACK_TOP
+        && vmm::map(user_pt, vdso::VDSO_CODE_VA, code, PagePerms { accessed: true, ..PagePerms::USER_RX }).is_ok();
+    if !code_mapped {
+        azos_records::kwarn!("[EXEC] refused: the vDSO code page is not mapped at {:#x}", vdso::VDSO_CODE_VA);
+        return None;
     }
 
     // ── Kernel entries — LAST, and after this point nothing may fail ────────

@@ -847,6 +847,7 @@ Options and choices: 964. Defconfigs: 27.
 | `KASLR_REQUIRE` | require: refuse to boot without a seed | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | n | n | n | n | n | n | n | n | n | n | n | n |
 | `PT_PROTECTION_SOFT` | Page-table pool: software write window where the CPU has no supervisor key | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `SLAB_HARDENED` | Harden the slab and buddy free lists (obfuscated links, safe unlink) | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
+| `SYSCALL_VDSO_ONLY` | Native syscalls only from their vDSO entry (call-site check) | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | n | n | n | n | n | n | n | n | n | n | n | n |
 | `USER_ALLOC_GUARD_PAGES` | Ring-3 allocator: guard pages around blocks and large allocations | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
 | `USER_ALLOC_POISON_FREED` | Ring-3 allocator: poison freed chunks and check the poison | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | n | n | n | n | n | n | n | n | n | n | n | n |
 | `USER_ALLOC_RANDOMIZE` | Ring-3 allocator: randomize chunk placement | n | n | n | n | n | n | n | n | n | n | n | n | y | y | y | n | n | n | n | n | n | n | n | n | n | n | n |

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # arch_api: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 1
+# api_level 2
 aging::const HARVEST_MAX_PAGES	const HARVEST_MAX_PAGES: usize = 64
 clock_scale::const Scale::IDENTITY	const IDENTITY: Scale = Scale { mult: 1 <<32 }
 clock_scale::field Scale.mult	u64
@@ -14,7 +14,7 @@ contig::const A64_HINT	const A64_HINT: bool = azos_limits::A64_CONTIG_HINT
 contig::const MAX_RUN_PAGES	const MAX_RUN_PAGES: usize = 128
 contig::fn is_run	fn is_run(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> bool
 contig::fn step_pages	fn step_pages(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> usize
-crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::const API_LEVEL	const API_LEVEL: u16 = 2
 crate::const GUEST_FRAME_WORDS	const GUEST_FRAME_WORDS: usize = 56
 crate::const PAGE_SHIFT	const PAGE_SHIFT: usize = if cfg!(feature = "page-64k") { 16 } else if cfg!(feature = "page-16k") { 14 } else { 12 }
 crate::const PAGE_SIZE	const PAGE_SIZE: usize = 1 <<PAGE_SHIFT
@@ -258,6 +258,7 @@ crate::trait StageTableMem/fn read	fn read(&self, pa: u64) -> u64 @req
 crate::trait StageTableMem/fn write	fn write(&mut self, pa: u64, word: u64) @req
 crate::trait Vector	trait Vector: Send + Sync
 crate::trait Vector/fn dot_f32	fn dot_f32(&self, a: &[f32], b: &[f32]) -> f32 @req
+crate::use contract::VdsoSyscallEntry	
 crate::use contract::{ArchEntry, ArchPlatform, FirmwareMemory, MsiHooks, ThreadPointer}	
 crate::use ioport::{IoPorts, PortGrant}	
 crate::use lazy_fp::{FpFirstUse, LazyFp, UserFp}	
@@ -803,8 +804,12 @@ tlb_gen::type HartMask	type HartMask = u64
 ~contract::field MsiHooks.free	fn(u32)
 ~contract::field MsiHooks.message	fn(u32, u32) -> Option<(u64, u32)>
 ~contract::field MsiHooks.supported	fn() -> bool
+~contract::field VdsoSyscallEntry.code	[u8; 8]
+~contract::field VdsoSyscallEntry.fill	u8
+~contract::field VdsoSyscallEntry.trap_pc	u64
 ~contract::struct FirmwareMemory	struct FirmwareMemory
 ~contract::struct MsiHooks	struct MsiHooks
+~contract::struct VdsoSyscallEntry	struct VdsoSyscallEntry
 ~contract::trait ArchEntry	trait ArchEntry
 ~contract::trait ArchEntry/const CONSOLE_MMIO	const CONSOLE_MMIO: bool = true @dflt
 ~contract::trait ArchEntry/const PAGE_TABLES	const PAGE_TABLES: &'static str @req
@@ -912,6 +917,7 @@ tlb_gen::type HartMask	type HartMask = u64
 ~contract::trait ArchPlatform/fn user_tp_read	fn user_tp_read(&self) -> u64 @req
 ~contract::trait ArchPlatform/fn user_tp_to_load	fn user_tp_to_load(&self, have: u64, want: u64) -> Option<u64> @req
 ~contract::trait ArchPlatform/fn user_tp_write	fn user_tp_write(&self, v: u64) @req
+~contract::trait ArchPlatform/fn vdso_syscall_entry	fn vdso_syscall_entry(&self) -> VdsoSyscallEntry @req
 ~contract::trait ArchPlatform/fn zero_memory	unsafe fn zero_memory(&self, va: usize, len: usize) @req
 ~contract::trait ArchPlatform/type CalleeSaved	type CalleeSaved: Default @req
 ~contract::trait ArchPlatform/type ForkRegs	type ForkRegs: Copy + Default @req

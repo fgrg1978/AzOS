@@ -124,6 +124,13 @@ impl ArchPlatform for Riscv64 {
         }
     }
 
+    /// `ecall; ret`; zero words are illegal instructions; `sepc` is the
+    /// `ecall` itself.
+    #[inline]
+    fn vdso_syscall_entry(&self) -> azos_arch_api::VdsoSyscallEntry {
+        azos_arch_api::VdsoSyscallEntry { code: [0x73, 0, 0, 0, 0x67, 0x80, 0, 0], fill: 0, trap_pc: 0 }
+    }
+
     /// The SBI remote fence waits in firmware; no other hart takes an interrupt.
     fn tlb_remote_flush_masked_ok(&self) -> bool { true }
 
