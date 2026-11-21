@@ -329,15 +329,23 @@ config MCP_ENROL_TTL_MS
 # ---------------------------------------------------------------------------
 config SSHD
     bool "SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only"
-    default n if MICRO || BUILD_TYPE_CERTIFIABLE || HWCLASS_EMBEDDED
-    default y
+    default n
     help
-      The built-in topology carries a row for SSHD.ELF and the kernel starts it
-      at boot, on every preset but the MCU kernel (MICRO: no TCP stack), a
-      certifiable build (BUILD_TYPE_CERTIFIABLE: no remote door in a certified
-      image) and the embedded profile (its row, 192 pages, does not fit the
-      memory admission of a 16 MiB board beside the rest of the built-in
-      topology; all three default to n): a node can be reached with `ssh`. It
+      Off in every profile, the development one included: a build that wants
+      the remote door says so with this symbol. It is not for the MCU kernel
+      (MICRO: no TCP stack) nor a certifiable build (no remote door in a
+      certified image), and its row (192 pages) does not fit the memory
+      admission of a 16 MiB embedded board.
+
+      A door needs a lock. With this option on, the topology that starts the
+      row must carry at least one `[login.NAME]` row: admission refuses the
+      combination (neverallow rule `ssh-row-needs-login`, applied whatever
+      TOPOLOGY_NEVERALLOW says), so the built-in topology, which enrols
+      nobody, is refused and the node boots a signed topology that enrols
+      users. The server itself also leaves its port closed when it finds no
+      login.
+
+      The built-in topology carries a row for SSHD.ELF: a node can be reached with `ssh`. It
       listens on SSHD_PORT on the native TCP stack (the ring-3 listening
       socket: NODE_LISTEN and NODE_ACCEPT on a Cap<Socket>) and speaks SSH-2
       with nothing downloaded: key exchange curve25519-sha256, host key
@@ -348,9 +356,8 @@ config SSHD
       There are no passwords and no keyboard-interactive login. A login is a
       signature by an ssh-ed25519 key that the signed topology lists in a
       `[login.NAME]` row (the kernel shows the rows to the server in its
-      `inspect.logins` view). With no row nobody can log in; the port is open
-      all the
-      same. The host key is a key of the kernel's keystore (the `keys`
+      `inspect.logins` view). With no row nobody can log in and the port stays
+      closed. The host key is a key of the kernel's keystore (the `keys`
       interface, Documentation/security.md "Keystore"): named, bound to this
       image and derived from the board seed, so the same image on the same board
       has the same host key at every boot and nothing is stored on the volume or

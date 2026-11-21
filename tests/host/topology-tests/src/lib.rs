@@ -1351,9 +1351,9 @@ mod start_flag_tests {
         let rpcquic: &[&str] = if azos_topology::builder::RPCQUIC_ROW { &["RPCQUIC.ELF"] } else { &[] };
         // The MCP bridge has a row, and starts, only with Kconfig `MCP_BRIDGE`.
         let mcp: &[&str] = if azos_topology::builder::MCP_BRIDGE_ROW { &["MCPD.ELF"] } else { &[] };
-        // The SSH server has a row, and starts, with Kconfig `SSHD` (default y; n on MICRO and a certifiable build).
+        // The SSH server has a row, and starts, with Kconfig `SSHD` (default n).
         let sshd: &[&str] = if azos_topology::builder::SSHD_ROW { &["SSHD.ELF"] } else { &[] };
-        // The login service has a row, and starts, with Kconfig `CONSOLE_LOGIN` (default n).
+        // The login service has a row, and starts, with Kconfig `CONSOLE_LOGIN`.
         let logind: &[&str] = if azos_topology::builder::LOGIND_ROW { &["LOGIND.ELF"] } else { &[] };
         // The kernel log's sink starts with the log (Kconfig `KLOG`).
         let klog: &[&str] = if azos_limits::KLOG { &["LOGD.ELF"] } else { &[] };
@@ -5488,6 +5488,10 @@ mod signed_topology_tests {
     fn builtin() -> Box<Topology<'static>> {
         let mut t = Box::new(Topology::empty());
         azos_topology::fill_default_minimal(&mut t);
+        // A signed topology with the SSH server's row enrols a user.
+        if azos_topology::builder::SSHD_ROW {
+            t.push_login(azos_topology::MaybeStr::from_bytes(b"alice"), &[[7u8; 32]]).unwrap();
+        }
         t
     }
 
@@ -6181,7 +6185,35 @@ mod neverallow_tests {
         assert_eq!(refused(b"LOGIND.ELF", LOGIN_OPS), None);
         assert_eq!(refused(b"LOGIND.ELF", 1 << op::LOGIN_GRANT), Some(rule_id));
         assert_eq!(refused(b"SSHD.ELF", 0), Some(rule_id), "the server's grant is masked too");
-        assert_eq!(neverallow::check(&default_minimal(), &Env::BUILD), Ok(()));
+        assert_ne!(neverallow::check(&default_minimal(), &Env::BUILD).err().map(|r| r.rule), Some(rule_id));
+    }
+
+    /// A signed topology starts the SSH server's row only with a login row:
+    /// without one the refusal is at admission (whatever `TOPOLOGY_NEVERALLOW`
+    /// says), with one the row is admitted, and a row that does not start is
+    /// not a door. The built-in topology enrols nobody and is not refused.
+    ///
+    /// **Canary.** `sshd-open-canary`: the rule finds nothing.
+    #[test]
+    fn ssh_starts_only_with_login() {
+        use azos_topology::parse_caps;
+        let rule_id = rule("ssh-row-needs-login");
+        let row = |start: bool, login: bool| -> Option<u8> {
+            let text = format!(
+                "[task.SSHD.ELF]\n{}caps = [ {{ kind = \"node\", target = \"/fat\", perm = \"r\" }} ]\n{}",
+                if start { "start = true\n" } else { "" },
+                if login { "\n[login.alice]\nssh_key = [\"1111111111111111111111111111111111111111111111111111111111111111\"]\n" } else { "" },
+            );
+            let mut t = Box::new(Topology::empty());
+            parse_caps(text.as_bytes(), &mut t).unwrap();
+            assert!(t.parsed());
+            neverallow::check_always(&t, &SERVER).err().map(|r| r.rule)
+        };
+        assert_eq!(row(true, false), Some(rule_id), "started, nobody enrolled");
+        assert_eq!(row(true, true), None, "started, one user enrolled");
+        assert_eq!(row(false, false), None, "present, not started");
+        assert!(!default_minimal().parsed());
+        assert_eq!(neverallow::check(&default_minimal(), &Env::BUILD).err().map(|r| r.rule).filter(|r| *r == rule_id), None);
     }
 
     /// The table is well formed: ids are unique, every rule has a statement,
@@ -7200,7 +7232,7 @@ mod msi_slot_tests {
         assert_eq!(refused(&row(&[slot, nic])), None);
         // The `always` rules are the safety ones.
         let always: Vec<_> = RULES.iter().filter(|r| r.always).map(|r| r.id).collect();
-        assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "safety-read-device-not-ring3", "record-objects-designated-rows"]);
+        assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "safety-read-device-not-ring3", "record-objects-designated-rows", "ssh-row-needs-login"]);
         let bad = two(&[slot, nic], &[slot, dev(b"mmio.pci:1b36:0010")]);
         assert!(neverallow::check_always(&bad, &env).is_err(), "a lint-off admission still refuses it");
         assert!(neverallow::check_always(&row(&[slot, nic]), &env).is_ok());
@@ -8266,4 +8298,4 @@ const _: () = assert!(azos_drv_api::API_LEVEL == 1);
 const _: () = assert!(azos_devif::API_LEVEL == 2);
 const _: () = assert!(azos_hwbus::API_LEVEL == 1);
 const _: () = assert!(azos_idl::API_LEVEL == 1);
-const _: () = assert!(azos_topology::API_LEVEL == 2);
+const _: () = assert!(azos_topology::API_LEVEL == 3);

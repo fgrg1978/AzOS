@@ -12,8 +12,7 @@
 //! seccomp profile). The files are root names of the volume, and the tree is
 //! the whole volume, because the file layer opens no file inside a directory
 //! yet (`SSHD_CAPS` in the topology builder says why). Present when Kconfig
-//! `SSHD` is `y` (every build but the MCU kernel, a certifiable build and the
-//! embedded profile),
+//! `SSHD` is `y` (off by default),
 //! listening on `SSHD_PORT`.
 //!
 //! The protocol is `server.rs` and what it uses (`wire.rs`, `packet.rs`,
@@ -26,8 +25,8 @@
 //!   user name it lists it for (`[login.NAME]` rows, shown by the kernel in
 //!   the `inspect.logins` view and read at every connection). There is nothing on the volume to edit, no
 //!   password and no keyboard-interactive method. With no `[login.NAME]` row
-//!   nobody can log in; the listening port is open all the same, so the
-//!   refusal is a record and not a timeout.
+//!   the server does not open its port and exits (the topology refuses to start
+//!   its row without one, `ssh-row-needs-login`).
 //! * **The host key** is a key of the kernel's keystore (`keys`, the
 //!   `azos_devif::keys` interface), named `sshd.host`, bound to this image and
 //!   derived from the board's seed: the same image on the same board has the same
@@ -969,6 +968,10 @@ fn main() -> ! {
         "[sshd] host key {}\n",
         lossy(&kex::fingerprint(&cfg.host_public))
     ));
+    if !policy::may_listen(cfg.authorized.len()) {
+        put("[sshd] no [login.NAME] row in the signed topology: the port stays closed\n");
+        sys::exit(0);
+    }
     let port = azos_limits::SSHD_PORT as u16;
     let Some(listener) = listen(port) else {
         // No stack, or the port is taken: nothing to serve, and nothing to
@@ -977,9 +980,6 @@ fn main() -> ! {
         sys::exit(0);
     };
     put(&format!("[sshd] listening on port {port}, {} authorized key(s)\n", cfg.authorized.len()));
-    if cfg.authorized.is_empty() {
-        put("[sshd] no key can log in: the signed topology has no [login.NAME] row\n");
-    }
     loop {
         let c = sys::accept_typed(listener);
         if c < 0 {
