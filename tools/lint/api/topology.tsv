@@ -211,6 +211,7 @@ crate::enum AdmissionError/UnknownClass
 crate::enum AdmissionError/UnknownExport	
 crate::enum AdmissionError/UnknownImport	
 crate::enum AdmissionError/UnknownReceive	
+crate::enum AdmissionError/WakeSetOpen	
 crate::enum RowKind	enum RowKind
 crate::enum RowKind/Activity	
 crate::enum RowKind/Audio	
@@ -241,6 +242,7 @@ crate::enum RowKind/Tsn
 crate::enum RowKind/Usb	
 crate::enum RowKind/User	
 crate::enum RowKind/Volume	
+crate::enum RowKind/Wake	
 crate::enum TopologyError	enum TopologyError
 crate::enum TopologyError/Admission(AdmissionError)	
 crate::enum TopologyError/Parse(ParseError)	
@@ -272,6 +274,7 @@ crate::use paths::{CAPS_SIG_PATH, CAPS_TOML_PATH, SCHED_SIG_PATH, SCHED_TOML_PAT
 crate::use state::{get, init, init_with, is_ready, try_init_with, InitError, TryInitError}	
 crate::use types::{ CapSpec, Checkpoint, ClassSpec, DeviceSpec, Envelope, MaybeStr, PolicyKind, Preemption, PrincipalKind, RestartPolicy, SchedConfig, SignerSpec, PersonalityId, foreign_row_may_hold, PipelineSpec, TaskSpec, Topology, MAX_CAPS_TOTAL, MAX_CLASSES, MAX_DEVICE_ROWS, MAX_PIPELINES, MAX_SIGNERS, SIGNER_WARRANTS_TOTAL, MAX_TASKS, MAX_TASK_NAME_LEN, MAX_IMPORTS, IMPORTS_TOTAL, NAMES_ENDPOINT, ExportSpec, PeerSpec, EXPORTS_TOTAL, MAX_PEERS, PEER_NODES, PROXY_PREFIX, RPC_IMAGE, MAX_POLICIES, PolicyScope, PolicySpec, BuildId, LivepatchSpec, PatchIsa, MAX_LIVEPATCHES, DegradeSpec, MAX_DEGRADE_ROWS, ClockSpec, LeapEntry, LEAP_ENTRIES, PTP_DOMAIN_MAX, SwapSpec, VolumeFormat, VolumeSpec, LoginSpec, MAX_LOGINS, LOGIN_KEYS, MAX_SWAPS, MAX_VOLUMES, PARTITION_MAX, GuestSpec, MAX_GUESTS, GUEST_DEVICES, FirewallSpec, FwAction, FwDir, FwProto, IpAddr, IpPrefix, RouteSpec, MAX_FIREWALL_ROWS, MAX_ROUTES}	
 crate::use types::{ dev_name_ok, ActivitySpec, ActivityTrigger, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, LeaseFallback, LeaseRefusal, Axis, lease_fallback_ok, FieldbusKind, FieldbusSpec, GeofenceSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, NicSpec, NumaSpec, GEOFENCE_SOURCE_NAMES, RtcSpec, TsnSpec, UsbAuthorize, UsbSpec, UserSpec, USB_VOLUME_PATH, AUDIO_CHANNELS_MAX, AUDIO_RATE_HZ, GUEST_PASSTHROUGH, GUEST_STATIC_ALIGN, ISLAND_WAKE, MAX_ACTIVITIES, MAX_AUDIO, MAX_BOOT_STAGES, MAX_DISPLAYS, MAX_ENVELOPES, MAX_FIELDBUS, MAX_ISLANDS, MAX_KEYS, MAX_MODELS, MAX_NICS, MAX_NUMA, MAX_TSN, MAX_USB_RULES, MAX_USERS, NIC_MTU_DEFAULT, NIC_MTU_RANGE, NUMA_NODE_MAX, TSN_LINK_BUDGET_MAX, TSN_WINDOW_US_MAX}	
+crate::use types::{ClosureSpec, WakeKind, WakeSet, WakeSpec, MAX_WAKE_SOURCES, WAKE_CLOSURE_MAX, WAKE_SET_WORDS}	
 crate::use verify::{verify_config_sig, verify_signature, ConfigSigError, VerifyError, CONFIG_SIG_LEN, SIDECAR_MAX, TRUSTED_PUBKEY}	
 deadline::const DL_CAP_PPM	const DL_CAP_PPM: u32 = if cfg!(feature = "rt-dl-cap-canary") { PPM } else { azos_limits::RT_DL_CAP_PCT as u32 * (PPM / 100) }
 deadline::const MAX_ADMISSION_CPUS	const MAX_ADMISSION_CPUS: usize = 64
@@ -645,6 +648,7 @@ types::const SchedConfig::DEFAULT	const DEFAULT: Self = Self { partition_window_
 types::const TSN_LINK_BUDGET_MAX	const TSN_LINK_BUDGET_MAX: u32 = 10_000_000
 types::const TSN_WINDOW_US_MAX	const TSN_WINDOW_US_MAX: u32 = 1_000_000
 types::const USB_VOLUME_PATH	const USB_VOLUME_PATH: &[u8] = b"/usb"
+types::const WAKE_SET_WORDS	const WAKE_SET_WORDS: usize = (MAX_TASKS + 1).div_ceil(64)
 types::enum Envelope	#[repr(u8)] enum Envelope
 types::enum Envelope/Cautious = 1	
 types::enum Envelope/Contained = 3	
@@ -695,6 +699,10 @@ types::enum RestartPolicy/OnFailure
 types::enum VolumeFormat	enum VolumeFormat
 types::enum VolumeFormat/Azvol	
 types::enum VolumeFormat/Ext4	
+types::enum WakeKind	enum WakeKind
+types::enum WakeKind/Input	
+types::enum WakeKind/Irq	
+types::enum WakeKind/Timer	
 types::field ActivitySpec.name	MaybeStr<'a>
 types::field ActivitySpec.period_ms	u32
 types::field ActivitySpec.task	MaybeStr<'a>
@@ -725,6 +733,9 @@ types::field ClassSpec.principal	PrincipalKind
 types::field ClassSpec.priority_range	(u8, u8)
 types::field ClassSpec.time_slice_ms	u16
 types::field ClockSpec.ptp_domain	Option<u8>
+types::field ClosureSpec.len	u8
+types::field ClosureSpec.root	MaybeStr<'a>
+types::field ClosureSpec.rows	[MaybeStr<'a>; WAKE_CLOSURE_MAX]
 types::field DegradeSpec.battery_pct	u8
 types::field DegradeSpec.clear_pct	u8
 types::field DegradeSpec.level	Envelope
@@ -895,6 +906,11 @@ types::field VolumeSpec.name	MaybeStr<'a>
 types::field VolumeSpec.partition	u8
 types::field VolumeSpec.read_only	bool
 types::field VolumeSpec.verity_root	Option<[u8; 32]>
+types::field WakeSpec.holder	MaybeStr<'a>
+types::field WakeSpec.kind	WakeKind
+types::field WakeSpec.period_ms	u32
+types::field WakeSpec.root	MaybeStr<'a>
+types::field WakeSpec.target	MaybeStr<'a>
 types::fn ActivitySpec::empty	const fn empty() -> Self
 types::fn AudioSpec::empty	const fn empty() -> Self
 types::fn BootChainSpec::empty	const fn empty() -> Self
@@ -905,6 +921,8 @@ types::fn CapSpec::grant_perms	const fn grant_perms(&self) -> CapPerms
 types::fn ClassSpec::empty	const fn empty() -> Self
 types::fn ClockSpec::is_declared	fn is_declared(&self) -> bool
 types::fn ClockSpec::leaps	fn leaps(&self) -> &[LeapEntry]
+types::fn ClosureSpec::empty	const fn empty() -> Self
+types::fn ClosureSpec::rows	fn rows(&self) -> &[MaybeStr<'a>]
 types::fn DegradeSpec::empty	const fn empty() -> Self
 types::fn DeviceSpec::empty	const fn empty() -> Self
 types::fn DisplaySpec::empty	const fn empty() -> Self
@@ -974,6 +992,7 @@ types::fn Topology::activity_of	fn activity_of(&self, task: &[u8]) -> Option<&Ac
 types::fn Topology::admission_check	fn admission_check(&self) -> Result<(), AdmissionError>
 types::fn Topology::audios	fn audios(&self) -> &[AudioSpec<'a>]
 types::fn Topology::boot_chain	fn boot_chain(&self) -> &[BootChainSpec<'a>]
+types::fn Topology::calls_of	fn calls_of(&self, r: usize, mut out: impl FnMut(usize))
 types::fn Topology::caps_of	fn caps_of(&self, task: &TaskSpec<'a>) -> &[CapSpec<'a>]
 types::fn Topology::caps_pool_len	fn caps_pool_len(&self) -> usize
 types::fn Topology::checkpoint	fn checkpoint(&self) -> Checkpoint
@@ -981,6 +1000,7 @@ types::fn Topology::classes	fn classes(&self) -> &[ClassSpec<'a>]
 types::fn Topology::classes_len	fn classes_len(&self) -> usize
 types::fn Topology::clear	fn clear(&mut self)
 types::fn Topology::clock	fn clock(&self) -> &ClockSpec
+types::fn Topology::closure_of	fn closure_of(&self, root: &[u8]) -> Option<&ClosureSpec<'a>>
 types::fn Topology::companion_noise_pk	fn companion_noise_pk(&self) -> Option<[u8; 32]>
 types::fn Topology::deadline_admission	fn deadline_admission(&self, ncpus: usize, order: crate::deadline::LevelOrder) -> Result<crate::deadline::Report, AdmissionError>
 types::fn Topology::deadline_admission_booked	fn deadline_admission_booked(&self, ncpus: usize, order: crate::deadline::LevelOrder, booking: Optio...#9ea8095495
@@ -1051,6 +1071,7 @@ types::fn Topology::push_tsn	fn push_tsn(&mut self, spec: TsnSpec<'a>) -> Result
 types::fn Topology::push_usb	fn push_usb(&mut self, spec: UsbSpec<'a>) -> Result<(), AdmissionError>
 types::fn Topology::push_user	fn push_user(&mut self, spec: UserSpec<'a>) -> Result<(), AdmissionError>
 types::fn Topology::push_volume	fn push_volume(&mut self, spec: VolumeSpec<'a>) -> Result<(), AdmissionError>
+types::fn Topology::push_wake	fn push_wake(&mut self, spec: WakeSpec<'a>) -> Result<(), AdmissionError>
 types::fn Topology::receives_of	fn receives_of(&self, task: &TaskSpec<'a>) -> &[MaybeStr<'a>]
 types::fn Topology::restart_of	fn restart_of(&self, name: &[u8]) -> RestartPolicy
 types::fn Topology::rollback	fn rollback(&mut self, c: Checkpoint)
@@ -1070,6 +1091,7 @@ types::fn Topology::set_last_signer_auditor	fn set_last_signer_auditor(&mut self
 types::fn Topology::set_last_task_abi	fn set_last_task_abi(&mut self, abi: PersonalityId) -> Result<bool, AdmissionError>
 types::fn Topology::set_last_task_auditor	fn set_last_task_auditor(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_boundary	fn set_last_task_boundary(&mut self, security_boundary: bool, partition_id: u16) -> bool
+types::fn Topology::set_last_task_closure	fn set_last_task_closure(&mut self, rows: &[MaybeStr<'a>]) -> Result<(), AdmissionError>
 types::fn Topology::set_last_task_exports	fn set_last_task_exports(&mut self, entries: &[ExportSpec<'a>]) -> Result<(), AdmissionError>
 types::fn Topology::set_last_task_imports	fn set_last_task_imports(&mut self, names: &[MaybeStr<'a>]) -> Result<(), AdmissionError>
 types::fn Topology::set_last_task_instances	fn set_last_task_instances(&mut self, n: u16) -> bool
@@ -1107,12 +1129,16 @@ types::fn Topology::usb_decision	fn usb_decision(&self, port: u8, vid: u16, pid:
 types::fn Topology::usb_rules	fn usb_rules(&self) -> &[UsbSpec<'a>]
 types::fn Topology::users	fn users(&self) -> &[UserSpec<'a>]
 types::fn Topology::volumes	fn volumes(&self) -> &[VolumeSpec<'a>]
+types::fn Topology::wake_closure	fn wake_closure(&self, root: usize) -> WakeSet
+types::fn Topology::wake_set	fn wake_set(&self, w: &WakeSpec<'a>) -> Option<WakeSet>
+types::fn Topology::wakes	fn wakes(&self) -> &[WakeSpec<'a>]
 types::fn Topology::warrants_of	fn warrants_of(&self, s: &SignerSpec<'a>) -> &[MaybeStr<'a>]
 types::fn TsnSpec::empty	const fn empty() -> Self
 types::fn UsbSpec::empty	const fn empty() -> Self
 types::fn UsbSpec::is_catch_all	const fn is_catch_all(&self) -> bool
 types::fn UserSpec::empty	const fn empty() -> Self
 types::fn VolumeSpec::empty	const fn empty() -> Self
+types::fn WakeSpec::empty	const fn empty() -> Self
 types::fn dev_name_ok	fn dev_name_ok(n: &[u8]) -> bool
 types::fn endpoint_target	fn endpoint_target<'a>(c: &CapSpec<'a>) -> Option<&'a [u8]>
 types::fn foreign_row_may_hold	const fn foreign_row_may_hold(kind: CapKind) -> bool
@@ -1135,6 +1161,7 @@ types::struct CapSpec	struct CapSpec<'a>
 types::struct Checkpoint	struct Checkpoint @opaque
 types::struct ClassSpec	struct ClassSpec<'a>
 types::struct ClockSpec	struct ClockSpec @opaque
+types::struct ClosureSpec	struct ClosureSpec<'a>
 types::struct DegradeSpec	struct DegradeSpec<'a>
 types::struct DeviceSpec	struct DeviceSpec<'a>
 types::struct DisplaySpec	struct DisplaySpec<'a>
@@ -1170,6 +1197,8 @@ types::struct TsnSpec	struct TsnSpec<'a>
 types::struct UsbSpec	struct UsbSpec<'a>
 types::struct UserSpec	struct UserSpec<'a>
 types::struct VolumeSpec	struct VolumeSpec<'a>
+types::struct WakeSpec	struct WakeSpec<'a>
+types::type WakeSet	type WakeSet = [u64; WAKE_SET_WORDS]
 types::use azos_abi::personality::PersonalityId	
 types::use azos_limits::{MAX_TASKS, MAX_CAPS_TOTAL}	
 verify::const CONFIG_SIG_DOMAIN	const CONFIG_SIG_DOMAIN: [u8; 16] = *b"AZOS-CFG-SIG-v02"
