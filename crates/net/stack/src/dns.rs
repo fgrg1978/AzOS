@@ -176,32 +176,47 @@ pub fn active_port() -> u16 {
 /// range "as large as possible and practicable". 53 is left out: it is the
 /// server port, and a query leaving from it looks like a server's answer.
 const DNS_SOURCE_PORT_MIN: u16 = 1024;
-/// The part of the NAT translated range (Kconfig `NAT_PORT_MIN..=NAT_PORT_MAX`)
-/// that lies in `DNS_SOURCE_PORT_MIN..`: a reply to a query from one of its
-/// ports would match a mapping and be forwarded to the LAN host.
-const NAT_HELD_FIRST: u32 = if azos_limits::NAT_PORT_MIN as u32 > DNS_SOURCE_PORT_MIN as u32 {
-    azos_limits::NAT_PORT_MIN as u32
-} else {
-    DNS_SOURCE_PORT_MIN as u32
-};
-const NAT_HELD: u32 = if azos_limits::NAT_PORT_MAX as u32 >= NAT_HELD_FIRST {
-    azos_limits::NAT_PORT_MAX as u32 - NAT_HELD_FIRST + 1
-} else {
-    0
-};
-/// How many ports `DNS_SOURCE_PORT_MIN..=65535` holds outside the NAT range.
-pub(crate) const DNS_SOURCE_PORT_SPAN: u64 = 65536 - DNS_SOURCE_PORT_MIN as u64 - NAT_HELD as u64;
+/// The ports a NAT-translated reply could arrive on, as `(first, count)`
+/// inside `DNS_SOURCE_PORT_MIN..`: a reply to a query from one of them would
+/// match a mapping and be forwarded to the LAN host. None without masquerade
+/// (Kconfig `NET_NAT`), which then costs the resolver no port.
+const fn nat_held(nat: bool, nat_min: u32, nat_max: u32) -> (u32, u32) {
+    let first = if nat_min > DNS_SOURCE_PORT_MIN as u32 { nat_min } else { DNS_SOURCE_PORT_MIN as u32 };
+    if nat && nat_max >= first { (first, nat_max - first + 1) } else { (0, 0) }
+}
+const NAT_HELD: (u32, u32) =
+    nat_held(azos_limits::NET_NAT, azos_limits::NAT_PORT_MIN as u32, azos_limits::NAT_PORT_MAX as u32);
+/// How many ports `DNS_SOURCE_PORT_MIN..=65535` holds outside `held`.
+const fn source_port_span(held: (u32, u32)) -> u64 {
+    65536 - DNS_SOURCE_PORT_MIN as u64 - held.1 as u64
+}
+pub(crate) const DNS_SOURCE_PORT_SPAN: u64 = source_port_span(NAT_HELD);
 const _: () = assert!(
     DNS_SOURCE_PORT_SPAN >= 1024,
     "NAT_PORT_MIN..NAT_PORT_MAX leaves the resolver fewer than 1024 source ports"
 );
 
-/// The `off`th source port, counting from `DNS_SOURCE_PORT_MIN` and skipping
-/// the NAT range.
-pub(crate) fn source_port_at(off: u64) -> u16 {
+/// The `off`th source port outside `held`, counting from `DNS_SOURCE_PORT_MIN`.
+pub(crate) const fn port_at(off: u64, held: (u32, u32)) -> u16 {
     let port = DNS_SOURCE_PORT_MIN as u32 + off as u32;
-    (if NAT_HELD > 0 && port >= NAT_HELD_FIRST { port + NAT_HELD } else { port }) as u16
+    (if held.1 > 0 && port >= held.0 { port + held.1 } else { port }) as u16
 }
+
+/// The `off`th source port this build's resolver may use.
+pub(crate) fn source_port_at(off: u64) -> u16 {
+    port_at(off, NAT_HELD)
+}
+
+/// The held range for a given NAT setting, for the tests.
+pub(crate) const fn held_for(nat: bool, nat_min: u32, nat_max: u32) -> (u32, u32) {
+    nat_held(nat, nat_min, nat_max)
+}
+
+/// The span of source ports left by `held`, for the tests.
+pub(crate) const fn span_for(held: (u32, u32)) -> u64 {
+    source_port_span(held)
+}
+
 /// mDNS (RFC 6762). A query never leaves from this port.
 const MDNS_PORT: u16 = 5353;
 /// Draws before `new_source_port` gives up. At most `UDP_MAX_SOCKETS` + 2 of

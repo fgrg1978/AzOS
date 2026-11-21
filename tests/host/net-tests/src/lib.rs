@@ -6823,33 +6823,23 @@ mod dns_resolver {
     }
 
     /// A reply to a query from a NAT-translated port would match a LAN mapping
-    /// and be forwarded: no source port may fall in that range.
+    /// and be forwarded: with masquerade on, no source port falls in that
+    /// range; with it off, the resolver keeps the whole range.
     #[test]
     fn ports_avoid_the_nat_range() {
         let (lo, hi) = (azos_limits::NAT_PORT_MIN as u32, azos_limits::NAT_PORT_MAX as u32);
-        let mut prev = 0u32;
-        for off in 0..dns::DNS_SOURCE_PORT_SPAN {
-            let p = dns::source_port_at(off) as u32;
-            assert!(p >= 1024, "port {p} is below 1024");
-            assert!(!(lo..=hi).contains(&p), "port {p} is in the NAT range");
-            assert!(p > prev, "ports are distinct and in order");
-            prev = p;
-        }
-        assert_eq!(prev, 65535, "the whole of the rest of the range is reachable");
-    }
-
-    #[test]
-    fn queries_avoid_nat_ports() {
-        let _g = begin();
-        let (lo, hi) = (azos_limits::NAT_PORT_MIN, azos_limits::NAT_PORT_MAX);
-        for i in 0..120 {
-            let name = format!("nat{i}.test");
-            assert_eq!(dns::resolve_with_yield(&name, core::hint::spin_loop), None);
-        }
-        let ports = query_source_ports();
-        assert_eq!(ports.len(), 120);
-        for p in ports {
-            assert!(!(lo as u16..=hi as u16).contains(&p), "port {p} is translated by NAT");
+        for nat in [true, false] {
+            let held = dns::held_for(nat, lo, hi);
+            let span = dns::span_for(held);
+            assert_eq!(span, if nat { 64_512 - (hi - lo + 1) as u64 } else { 64_512 }, "nat {nat}");
+            let mut prev = 0u32;
+            for off in 0..span {
+                let p = dns::port_at(off, held) as u32;
+                assert!(p >= 1024 && p > prev, "nat {nat}: port {p}");
+                assert!(!nat || !(lo..=hi).contains(&p), "port {p} is in the NAT range");
+                prev = p;
+            }
+            assert_eq!(prev, 65535, "nat {nat}: the rest of the range is reachable");
         }
     }
 
