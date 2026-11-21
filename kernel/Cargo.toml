@@ -980,6 +980,8 @@ restore-flip-canary = ["azos_mm/restore-flip-canary"]
 swap-pinned-canary = ["azos_mm/swap-pinned-canary"]
 storm-ignore-locked-canary = ["azos_mm/storm-ignore-locked-canary"]
 table-refusable-canary = ["azos_mm/table-refusable-canary"]
+# Canary of the `compmgr up` boot rows (crates/core/topology/Cargo.toml).
+compmgr-budget-canary = ["azos_topology/compmgr-budget-canary"]
 # aarch64 parity program, task 1 — guard-page fault proof. Each of these
 # deliberately touches ONE of the two guard pages `aarch64::kernel_main`
 # installs right after `enable_paging()` and never returns: the boot is

@@ -158,6 +158,9 @@ decisd-whole-record-region-canary = []
 usb-port-ignored-canary = []
 # Host canary, never in a real build: the default topology carries no `[usb.*]` row.
 usb-default-rows-canary = []
+# Boot row `compmgr up` (tools/gate/compmgr_up_row.py), never in a real build: the manager's budget is the
+# old fixed 32 pages, which cannot hold its image and the components view.
+compmgr-budget-canary = []
 # Gate row `usb: unadmitted stick is refused`, never in a real build: the development
 # topology ends its `[usb.*]` rows with a deny-all instead of an allow-all.
 usb-deny-test = []
