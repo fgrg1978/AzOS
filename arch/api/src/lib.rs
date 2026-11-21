@@ -196,14 +196,8 @@ pub trait Cpu: Send + Sync {
     // monitoring counters group by. The scheduler sets it on a context
     // switch from the incoming task's Domain `partition_id` (its topology
     // task row's `partition_id`; `azos_sched::qos`). One shape for every
-    // ISA; the default bodies answer "no such hardware", so a port that has
-    // none implements nothing:
-    //
-    // | ISA     | mechanism                          | partition id is      | Kconfig      |
-    // |---------|------------------------------------|----------------------|--------------|
-    // | riscv64 | Ssqosid `srmcfg` (RCID and MCID)   | RCID, 12 bits        | RV_SSQOSID   |
-    // | aarch64 | MPAM `MPAM1_EL1` (PARTID)          | PARTID (later)       | (later)      |
-    // | x86_64  | RDT `IA32_PQR_ASSOC` (CLOS)        | CLOS (later)         | (later)      |
+    // ISA ([`qos`] has the per-ISA table); the default bodies answer "no such
+    // hardware", so a port that has none implements nothing.
 
     /// The highest partition id this hart can tag with; `0` when it cannot
     /// tag at all (the ISA has no mechanism, the hart lacks it, or Kconfig
@@ -220,6 +214,34 @@ pub trait Cpu: Send + Sync {
     /// written, when [`Self::qos_max_partition`] is below `partition`.
     fn set_qos_tag(&self, _partition: u16) -> bool {
         false
+    }
+
+    /// The tag and the allocation controller behind it, as the boot probe
+    /// found them ([`qos::Controller::NONE`]: neither).
+    fn qos_controller(&self) -> qos::Controller {
+        qos::Controller::NONE
+    }
+
+    /// The device-tree cache controllers of this ISA, when its Kconfig choice
+    /// allows them; `None` where the controller is not memory-mapped.
+    fn qos_dt_controllers(&self) -> Option<qos::DtSpec> {
+        None
+    }
+
+    /// Program the allocation controllers that are global (MMIO) from
+    /// [`qos::PLAN`]; one programmed per hart (MSRs) is programmed by that
+    /// hart before its next tag. Boot admission, after the plan is published.
+    fn qos_apply_plan(&self) {}
+
+    /// The [`qos::mech`] flush bits this hart can run (Kconfig and hardware).
+    fn time_protect_caps(&self) -> u8 {
+        0
+    }
+
+    /// Run the flushes of `mask` this hart has, on a switch between two
+    /// time-protected Domains; the bits that ran.
+    fn time_protect(&self, _mask: u8) -> u8 {
+        0
     }
 }
 
@@ -1358,6 +1380,8 @@ pub const fn arch_name(id: ArchId) -> &'static str {
 pub mod lat;
 
 pub mod isa;
+
+pub mod qos;
 
 pub mod spin;
 pub use spin::{CasOrder, SpinWait};

@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! CONFIG.INI's `estop_gpio_pin` on an image with no kill switch (Kconfig
-//! `BOARD_IO` off, so `crates/drivers/kill-switch` is not built): the pin is
-//! read by nobody. Said out loud and recorded, as the kill switch itself does
-//! for a pin it cannot arm, so an operator who configured a switch does not
-//! get a machine without one in silence.
+//! `estop_gpio_pin` on an image with no kill switch (Kconfig `BOARD_IO` off):
+//! the pin is read by nobody. Reported and recorded, so a configured switch
+//! is not missing in silence.
 
 use crate::logger;
 

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host tests for `crates/core/sched/src/qos.rs`, the real file: the switch
-//! path's per-hart tag cache (write only on change) and the fit rule of a
-//! row's partition against what the hardware can tag. The hardware write is a
+//! path's per-hart tag cache (write only on change) and the rule of the tag
+//! a row's partition runs under on what the hardware can tag. The hardware write is a
 //! counting closure, the same seam `asid::qos_retag` fills with
 //! `Cpu::set_qos_tag`.
 
-use crate::qos::{fit, HartTags, HARTS};
+use crate::qos::{effective, HartTags, HARTS};
+use azos_arch_api::qos::{Controller, Kind};
 use std::cell::RefCell;
 
 /// A fake hart: records every tag written, accepts ids up to `max`.
@@ -93,15 +94,18 @@ fn a_cpu_past_the_table_writes_every_time() {
 }
 
 #[test]
-fn fit_keeps_a_partition_the_hardware_can_tag_and_refuses_one_it_cannot() {
-    // A machine that tags up to 15.
-    assert_eq!(fit(1, 15), 1);
-    assert_eq!(fit(15, 15), 15, "the last RCID fits");
-    assert_eq!(fit(16, 15), 0, "one past it would alias: the default partition");
-    assert_eq!(fit(65535, 15), 0);
-    assert_eq!(fit(0, 15), 0);
-    // A machine that does not tag (ISA without it, Kconfig n, probe failed):
-    // nothing to alias, the row's id is kept for introspection.
-    assert_eq!(fit(7, 0), 7);
-    assert_eq!(fit(65535, 0), 65535);
+fn effective_tag_refuses_unfit_ids() {
+    let tags = Controller { kind: Kind::None, tag_max: 15, alloc_max: 0, cbm_width: 0 };
+    assert_eq!(effective(1, tags, false), 1, "a tag with no controller still groups the counters");
+    assert_eq!(effective(15, tags, false), 15, "the last RCID fits");
+    assert_eq!(effective(16, tags, false), 0, "one past it would alias: the default partition");
+    assert_eq!(effective(0, tags, false), 0);
+    // No tag at all (ISA without it, Kconfig n, probe failed): refused, not
+    // kept as if the hardware carried it.
+    assert_eq!(effective(7, Controller::NONE, false), 0);
+    // A controller that isolates: only a planned id, else its reset share
+    // would overlap every slice.
+    let rdt = Controller { kind: Kind::Rdt, tag_max: 15, alloc_max: 15, cbm_width: 11 };
+    assert_eq!(effective(3, rdt, true), 3);
+    assert_eq!(effective(3, rdt, false), 0);
 }

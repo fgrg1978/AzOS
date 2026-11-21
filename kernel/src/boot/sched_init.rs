@@ -32,6 +32,9 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
     // Before the rows, whose real-time budgets are admitted against core classes.
     boot::smp::install_topology(num_cpus, dtb_ptr);
 
+    // The cache controllers the topology's partition plan is programmed into.
+    boot::qos::discover(dtb_ptr);
+
     // AZOS Phase 1 W3 — install the static topology before the
     // scheduler so that future task spawns can pull their cap_table +
     // class assignment from the topology's declarations. Shared with aarch64's

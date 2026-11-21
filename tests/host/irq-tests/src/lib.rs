@@ -247,6 +247,73 @@ mod tests {
         assert_eq!(lines::irq_binding_cpu(LINE), Some(1), "the line did not return home");
     }
 
+    /// A chip whose routing is overtaken by the owner's unbind.
+    struct Unbinds;
+    impl IrqChip for Unbinds {
+        fn claim(&self, cpu: u32) -> Option<u32> {
+            CHIP.claim(cpu)
+        }
+        fn complete(&self, cpu: u32, line: u32) {
+            CHIP.complete(cpu, line)
+        }
+        fn mask(&self, line: u32) {
+            CHIP.mask(line)
+        }
+        fn unmask(&self, line: u32) {
+            CHIP.unmask(line)
+        }
+        fn bindable(&self, line: u32) -> bool {
+            CHIP.bindable(line)
+        }
+        fn owned(&self, line: u32) -> bool {
+            CHIP.owned(line)
+        }
+        fn route_user(&self, line: u32, cpu: u32) -> Option<u32> {
+            lines::IRQ_BINDINGS.lock_irqsave().iter_mut().for_each(|b| *b = IrqBinding::empty());
+            CHIP.release_user(line);
+            CHIP.route_user(line, cpu)
+        }
+        fn release_user(&self, line: u32) {
+            CHIP.release_user(line)
+        }
+    }
+
+    /// The owner unbinds while hotplug routes its line: the line is not left
+    /// enabled and ring 3's with no binding behind it.
+    #[test]
+    fn move_racing_unbind_releases_line() {
+        let _g = setup();
+        bind(LINE, OWNER, 1, false);
+        let m = lines::irq_move_cpu(&Unbinds, 1, 2, false);
+        assert_eq!(m.lines, 0, "nothing moved: the binding is gone");
+        assert!(!CHIP.owned(LINE), "the line stays ring 3's with no binding");
+        assert!(fake::is_masked(LINE), "a released line is masked");
+    }
+
+    /// A line bound again meanwhile is left as that bind made it.
+    #[test]
+    fn move_keeps_a_rebound_line() {
+        let _g = setup();
+        struct Rebinds;
+        impl IrqChip for Rebinds {
+            fn claim(&self, cpu: u32) -> Option<u32> { CHIP.claim(cpu) }
+            fn complete(&self, cpu: u32, line: u32) { CHIP.complete(cpu, line) }
+            fn mask(&self, line: u32) { CHIP.mask(line) }
+            fn unmask(&self, line: u32) { CHIP.unmask(line) }
+            fn bindable(&self, line: u32) -> bool { CHIP.bindable(line) }
+            fn owned(&self, line: u32) -> bool { CHIP.owned(line) }
+            fn route_user(&self, line: u32, cpu: u32) -> Option<u32> {
+                lines::IRQ_BINDINGS.lock_irqsave().iter_mut().for_each(|b| *b = IrqBinding::empty());
+                lines::store(binding(line, OTHER, cpu, false)).expect("stored");
+                CHIP.route_user(line, cpu)
+            }
+            fn release_user(&self, line: u32) { CHIP.release_user(line) }
+        }
+        bind(LINE, OWNER, 1, false);
+        lines::irq_move_cpu(&Rebinds, 1, 2, false);
+        assert!(CHIP.owned(LINE), "the new owner's line was handed back");
+    }
+
     /// An MSI vector is enabled on the new CPU through the MSI ops (it has no
     /// controller line), and its owner is told once ([`lines::take_moved`]).
     #[test]

@@ -1960,6 +1960,11 @@ pub fn set_our_ip(ip: [u8; 4]) {
     t.our_ip = ip;
 }
 
+/// Does a connection or listener of ours use local `port`?
+pub(crate) fn port_in_use(port: u16) -> bool {
+    TCP.lock().conns.iter().any(|c| c.state != TcpState::Closed && c.local_port == port)
+}
+
 /// Listen on `port`. Returns the slot index or -1. By slot: for this crate's
 /// host tests; everything else holds a [`TcpHandle`] ([`TcpHandle::listen`]).
 #[allow(dead_code)]
