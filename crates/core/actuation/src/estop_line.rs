@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The UART e-stop line at boot. A robot claims the bridge's line for the
-//! kernel's e-stop reader; the line is read only once the SoC's UART is
-//! initialised, so the claim and the initialisation are one step and its
-//! outcome is said. A build with the bridge whose UART does not answer, or
-//! fails a loopback of a byte, has no e-stop channel: the robot boots, with the
-//! e-stop latched (no motion) until the operator's signed release. What it
-//! does not check is the far side: the ESP32 relay answers no probe.
+//! The UART e-stop line at boot. Claim and UART init are one step. A bridge
+//! whose UART does not answer, or fails a one-byte loopback, boots with the
+//! e-stop latched until the operator's signed release. The far side (the ESP32
+//! relay) is not probed.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 

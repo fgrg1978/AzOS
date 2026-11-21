@@ -227,3 +227,42 @@ fn nothing_panics_on_any_prefix_of_a_chained_answer() {
         assert_eq!(parse(&full[..n]), None, "{n}-octet prefix");
     }
 }
+
+/// `record` with its TTL replaced: the owner, TYPE and CLASS, then the TTL.
+fn with_ttl(mut record: Vec<u8>, owner_len: usize, ttl: u32) -> Vec<u8> {
+    let at = owner_len + 4;
+    record[at..at + 4].copy_from_slice(&ttl.to_be_bytes());
+    record
+}
+
+fn owner_len(dotted: &str) -> usize {
+    name(dotted).len()
+}
+
+#[test]
+fn ttl_is_least_on_chain() {
+    let ttl = |m: &[u8]| dns::parse_answer_ttl(m, ID, 1).map(|(_, t)| t);
+    let direct = [with_ttl(a("host.example", ADDR), owner_len("host.example"), 90)];
+    assert_eq!(ttl(&response("host.example", 1, &direct)), Some(90), "an address alone");
+    let chain = [
+        with_ttl(cname("host.example", "real.example"), owner_len("host.example"), 20),
+        with_ttl(a("real.example", ADDR), owner_len("real.example"), 90),
+    ];
+    assert_eq!(ttl(&response("host.example", 1, &chain)), Some(20), "the alias expires first");
+    let chain = [
+        with_ttl(cname("host.example", "real.example"), owner_len("host.example"), 900),
+        with_ttl(a("real.example", ADDR), owner_len("real.example"), 30),
+    ];
+    assert_eq!(ttl(&response("host.example", 1, &chain)), Some(30), "the address expires first");
+}
+
+#[test]
+fn cache_ticks_clamp_ttl() {
+    let hz = azos_time::TIMER_FREQ;
+    let cap = azos_limits::DNS_CACHE_MAX_TTL as u64;
+    assert_eq!(dns::cache_ticks(0), 0, "TTL 0 is not cached");
+    assert_eq!(dns::cache_ticks(0x8000_0000), 0, "the top bit reads as 0 (RFC 2181)");
+    assert_eq!(dns::cache_ticks(1), hz);
+    assert_eq!(dns::cache_ticks(cap as u32 + 1), cap * hz, "longer is clamped");
+    assert_eq!(dns::cache_ticks(0x7FFF_FFFF), cap * hz);
+}

@@ -8,6 +8,7 @@
 //! (`filter::ND_TYPES` lets it through the inbound default).
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use azos_rings::{Log, Writer};
 use azos_sync::SpinLock;
 
 /// EtherType for IPv6 frames (IEEE 802.3).
@@ -84,7 +85,10 @@ pub const MCAST_ALL_ROUTERS: [u8; 16] = [
 ];
 
 /// Our link-local IPv6 address (FE80::/64 + EUI-64).
-static mut LINK_LOCAL_ADDR: [u8; 16] = [0u8; 16];
+static LINK_LOCAL: Log<[u8; 16], 1> = Log::new([0u8; 16]);
+/// `LINK_LOCAL`'s one writer, taken on the first `ipv6_init`; the lock orders
+/// the writers, so a reader on another hart never sees half an address.
+static LINK_LOCAL_TX: SpinLock<Option<Writer<'static, [u8; 16], 1>>> = SpinLock::new(None);
 /// True once `ipv6_init()` has been called.
 static IPV6_READY: AtomicBool = AtomicBool::new(false);
 
@@ -208,7 +212,10 @@ pub fn eui64_link_local(mac: &[u8; 6]) -> [u8; 16] {
 /// Router Advertisement for SLAAC.
 pub fn ipv6_init(mac: &[u8; 6]) {
     let ll = eui64_link_local(mac);
-    unsafe { LINK_LOCAL_ADDR = ll; }
+    LINK_LOCAL_TX
+        .lock()
+        .get_or_insert_with(|| LINK_LOCAL.writer().expect("LINK_LOCAL: second writer"))
+        .publish(ll);
     *SLAAC.lock() = Slaac::new();
     DAD_DUE.store(0, Ordering::Release);
     IPV6_READY.store(true, Ordering::Release);
@@ -221,7 +228,7 @@ pub fn ipv6_init(mac: &[u8; 6]) {
 /// Our link-local address.  Returns all-zero if not initialized.
 #[inline]
 pub fn ipv6_link_local() -> [u8; 16] {
-    unsafe { LINK_LOCAL_ADDR }
+    LINK_LOCAL.latest().1
 }
 
 /// Returns `true` if the IPv6 stack has been initialized.
@@ -247,7 +254,7 @@ pub fn ipv6_global() -> Option<[u8; 16]> {
 /// Check if `addr` is one of our unicast addresses: link-local or global.
 #[inline]
 pub fn is_our_addr(addr: &[u8; 16]) -> bool {
-    let ll = unsafe { LINK_LOCAL_ADDR };
+    let ll = LINK_LOCAL.latest().1;
     *addr == ll || ipv6_global() == Some(*addr)
 }
 
@@ -476,7 +483,7 @@ fn icmpv6_echo_reply(local: &[u8; 16], dst: &[u8; 16], request: &[u8]) {
     let payload_len = request.len();
     let frame_len   = 14 + IPV6_HDR_SIZE + payload_len;
 
-    let mut frame = [0u8; 1500];
+    let mut frame = [0u8; if cfg!(feature = "ipv6-echo-short-buffer-canary") { 1500 } else { super::ethernet::ETH_FRAME_MAX }];
     if frame_len > frame.len() { return; }
 
     let src = *local;

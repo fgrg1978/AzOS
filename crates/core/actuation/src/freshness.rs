@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Freshness at actuation (Kconfig `EFFECT_FRESHNESS`): the check that a
-//! sample an effect cites is recent and comes from the device's current
-//! generation. It checks freshness, not that the command was computed from
-//! those samples: the issuer says what it cites and the kernel only vouches for
-//! when those samples were published. Design: `Documentation/design/actuation-freshness.md`.
-//!
-//! Everything here is pure: stamps in, verdict out. The effect gate (phase 2)
-//! resolves a citation to its [`Stamp`] and calls [`Bound::admit`].
-//!
-//! Time is the monotonic clock in nanoseconds; `0` is "not running" and ages
-//! nothing, so a stamp or a `now` of 0 is never fresh.
+//! Freshness at actuation (Kconfig `EFFECT_FRESHNESS`): a cited sample must be
+//! recent and of the device's current generation. The issuer says what it
+//! cites; the kernel vouches only for when those samples were published.
+//! Pure: stamps in, verdict out. Time is the monotonic clock in nanoseconds;
+//! `0` is not running and is never fresh.
 
 pub use azos_rings::Stamp;
 

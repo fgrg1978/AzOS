@@ -258,6 +258,10 @@ impl Mem for AzosAbi {
 }
 
 impl Proc for AzosAbi {
+    fn time_protect_self(&self, _on: bool) -> Result<(), i64> {
+        Ok(())
+    }
+
     fn brk_grow(&self, delta: u64) -> Result<u64, i64> {
         // AzOS has no program break: the heap grows by mapping a page.
         self.map(delta)

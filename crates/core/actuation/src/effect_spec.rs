@@ -1,36 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Speculative chains (innovation R6, Kconfig `EFFECT_SPECULATION`): a caller
-//! asks the gate earlier than the effect, and the kernel stays the only
-//! checker.
+//! Speculative chains (Kconfig `EFFECT_SPECULATION`). [`hold`] dry-runs the
+//! gate and keeps a passing effect instead of issuing it. [`commit`] replays
+//! each step through the caller's gate, so a tighter envelope or a latched
+//! e-stop since the hold refuses it. The first refusal ends the chain; a step
+//! that ran stays (not a transaction). [`abort`] and [`sweep`] drop a chain,
+//! the latter past `EFFECT_SPEC_WINDOW_MS`. A [`Class::Safe`] effect is never
+//! held. At most `EFFECT_SPEC_HELD` effects per Domain and `EFFECT_SPEC_DOMAINS`
+//! Domains, static.
 //!
-//! * [`effect_gate::dry_run`] answers "would you admit this?" with the
-//!   receipt the real call would get, and changes nothing.
-//! * [`hold`] runs that same admission and, when the effect would pass, keeps
-//!   it in the Domain's chain instead of issuing it: no device op, no effect
-//!   record, one `Rule::Speculative` decision record.
-//! * [`commit`] issues the chain in order. Each step goes through the caller's
-//!   `replay`, which is the normal gate again, so the world as it is NOW
-//!   decides: an envelope tightened or an e-stop latched since the hold
-//!   refuses the step with a receipt. The first refusal ends the chain and
-//!   drops what is left; it is not a transaction, and a step that went
-//!   stays gone.
-//! * [`abort`] drops the chain; [`sweep`] (the watchdog's pass) drops one that
-//!   has been held longer than `EFFECT_SPEC_WINDOW_MS`, and so does a commit
-//!   that comes late.
-//!
-//! A [`Class::Safe`] effect is never held: [`hold`] sends it back to be
-//! issued now, because the gate never refuses or delays a stop. The chain is
-//! at most `EFFECT_SPEC_HELD` effects per Domain and `EFFECT_SPEC_DOMAINS`
-//! Domains at a time, static, so a caller cannot grow kernel memory.
-//!
-//! Records, all `Rule::Speculative` (numbers `[phase, effect, detail]`,
-//! `effect` is `kind << 8 | class`): a hold (`detail` the step), a commit step
-//! that issued (`detail` the step), a chain dropped by abort or by the
-//! deadline (`detail` the count), a hold refused for the limit (`detail` the
-//! limit), a hold the dry run refused (`detail` the rule's number << 8 | why),
-//! and a step refused because the machine is halted. A step refused by the
-//! gate has the gate's own record as its receipt.
+//! Records are `Rule::Speculative`, numbers `[phase, effect, detail]` with
+//! `effect` = `kind << 8 | class`: hold (step), issued commit step, drop
+//! (count), limit, dry-run refusal (`rule << 8 | why`), and halt. A gate
+//! refusal keeps the gate's own receipt.
 
 use azos_decision::{Rule, Verdict};
 
@@ -276,8 +258,7 @@ pub fn commit(domain: u32, now: u64, mut replay: impl FnMut(&Effect, &Timing) ->
             break;
         }
         step += 1;
-        // Nothing held since the last step: the chain ends in the same lock
-        // that saw it empty, so a hold that lands now is a step, not a loss.
+        // Ends in the lock that saw the chain empty, so a hold that lands now is a step.
         if finish(domain, step) {
             return r;
         }

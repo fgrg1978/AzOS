@@ -652,8 +652,8 @@ pub struct VdsoTaskPage {
     pub switches_preempted: AtomicU64,
     /// `Task::ready_site` at the last publication: why the task last became
     /// runnable — low nibble the site (`sched::task::ready_site`: 1 create,
-    /// 2 preempt, 3 kc24, 4 wake, 5 reap, 6 rebalance), high nibble the hart
-    /// that did it. The scheduler keeps no record of WHICH wait reason the
+    /// 2 preempt, 3 kc24, 4 wake, 5 reap, 6 rebalance), the bits above it the
+    /// hart that did it. The scheduler keeps no record of WHICH wait reason the
     /// last wake satisfied (it resets `wait_reason` on every dispatch), so
     /// this is the finest "last wake reason" the kernel has.
     pub last_ready_site: AtomicU32,
