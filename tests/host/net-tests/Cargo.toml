@@ -51,6 +51,8 @@ udp-dup-bind-canary = []
 nat-closing-syn-canary = []
 # Gate canary (crates/net/stack): an adjusted checksum of 0x0000 is stored as it is.
 nat-zero-checksum-canary = []
+# Gate canary (crates/net/stack): the NAT allocator hands out a port the local stack uses.
+nat-local-port-canary = []
 # Gate canary (crates/net/stack): a datagram leaves for an ARP binding nobody asked about.
 arp-emit-unsolicited-canary = []
 # Gate canary (crates/net/stack): the 63-octet label limit caps the whole hostname.

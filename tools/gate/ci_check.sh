@@ -14286,6 +14286,7 @@ host_job host_canary_row "net: dns ttl ignored canary" net-tests dns-ttl-ignored
 host_job host_canary_row "net: dns port in nat canary" net-tests dns-port-in-nat-canary ports_avoid_the_nat_range
 host_job host_canary_row "net: ntp fixed timeout canary" net-tests ntp-fixed-timeout-canary ntp_timeout_follows_tick_rate
 host_job host_canary_row "net: ipv6 echo short buffer canary" net-tests ipv6-echo-short-buffer-canary full_mtu_echo_is_answered
+host_job host_canary_row "nat: local port canary" net-tests nat-local-port-canary nat_avoids_local_ports
 host_job host_canary_row "nat: closing SYN canary" net-tests nat-closing-syn-canary a_syn_on_a_closing_flow_is_a_new_connection_to_the_forward_hook
 host_job host_canary_row "nat: zero ICMP-quote checksum canary" net-tests nat-zero-checksum-canary an_icmp_error_never_quotes_a_udp_checksum_of_zero
 host_job host_canary_row "nat: all-zero echo canary" net-tests nat-zero-checksum-canary an_all_zero_echo_reply_keeps_a_checksum_that_verifies
