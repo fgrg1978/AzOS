@@ -316,13 +316,31 @@ config MCP_GRANT_MAX_MS
       after the time asked for or this, whichever is shorter, and never after
       the operator's own warrant.
 
+config MCP_OPERATOR_WARRANT_CONSOLE
+    bool "MCP bridge: print the operator's warrant on the console at boot" if MCP_BRIDGE
+    depends on MCP_BRIDGE
+    default y if DEV_RELAXED_ACCESS
+    default n
+    help
+      The operator's warrant is the key to the bridge's grants: with it
+      `azos.grant_agent` issues an agent a warrant for any op of any interface
+      the bridge fronts. The console is read by whoever captures the serial
+      line or the crash log, so a build that is not the development profile
+      (DEV_RELAXED_ACCESS) never prints it.
+
+      n: the bridge mints no operator warrant and says so on the console; its
+      tools answer only to warrants issued some other way (none exists yet:
+      an enrolment sealed to a user's key is the open item), so a release
+      bridge serves no agent until that path exists.
+      y: the warrant is printed once at boot, as before.
+
 config MCP_ENROL_TTL_MS
     int "Life of the operator's warrant printed at boot (ms)"
     range 1000 604800000
     default 900000
     help
-      The warrant the bridge prints on the console when it starts: the console
-      is the operator. After this the bridge must be restarted to print another.
+      The life of the operator's warrant (MCP_OPERATOR_WARRANT_CONSOLE). After
+      this the bridge must be restarted to print another.
 
 # ---------------------------------------------------------------------------
 # SSH server (userspace/services/sshd)

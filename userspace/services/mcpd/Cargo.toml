@@ -40,3 +40,6 @@ start = "MCP_BRIDGE"
 # Canary: `catalog::proposed` ignores the declared effect class and keeps the
 # `#[once_only]` rule (`effect_class_decides_proposal` goes red).
 proposed-once-only-canary = []
+# Canary: the operator's warrant goes to the console whatever Kconfig says
+# (`warrant_stays_off_console` goes red).
+mcpd-console-canary = []
