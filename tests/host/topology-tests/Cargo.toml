@@ -175,6 +175,8 @@ coreutil-write-canary = ["azos_topology/coreutil-write-canary"]
 login-name-width-canary = ["azos_topology/login-name-width-canary"]
 # `SSHD.ELF` may start `COREUTIL.ELF` with SSHD_COREUTIL_EXEC off: the row test must turn red.
 sshd-coreutil-canary = ["azos_topology/sshd-coreutil-canary"]
+# `SSHD.ELF` starts with no login row: the ssh-login test must turn red.
+sshd-open-canary = ["azos_topology/sshd-open-canary"]
 # The family tools without capabilities, and the drivetrain moved to
 # FLIGHT.ELF (gate rows).
 family-cap-canary = ["azos_topology/family-cap-canary"]

@@ -361,9 +361,21 @@ fn safety_read_device_not_ring3(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>, 
         && !cfg!(feature = "safety-read-neverallow-canary")
 }
 
+/// The SSH server listens only where a login can be authenticated: a signed
+/// topology starts its row only when it enrols a user (`[login.NAME]`). The
+/// built-in topology enrols nobody and is not refused; the server itself
+/// leaves its port closed when it finds no login.
+fn ssh_row_starts_without_login(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>, _: &CapSpec<'_>) -> bool {
+    row.name.as_bytes() == crate::builder::TASK_SSHD_IMAGE
+        && t.parsed()
+        && row.start
+        && t.logins().is_empty()
+        && !cfg!(feature = "sshd-open-canary")
+}
+
 /// The rules, in the order they are checked. The index is what a decision
 /// record names.
-pub const RULES: [Rule; 12] = [
+pub const RULES: [Rule; 13] = [
     Rule {
         id: "actuation-outside-actuation-row",
         text: "no ring-3 row holds a motor, a PWM or GPIO write grant, or the buzzer, unless the row is an actuation row",
@@ -542,6 +554,13 @@ pub const RULES: [Rule; 12] = [
             },
         ],
         breaks: record_objects_designated_rows,
+    },
+    Rule {
+        id: "ssh-row-needs-login",
+        text: "a signed topology starts the row of SSHD.ELF only with at least one [login.NAME] row: an open port with nobody to authenticate is not a door",
+        always: true,
+        exceptions: &[],
+        breaks: ssh_row_starts_without_login,
     },
 ];
 

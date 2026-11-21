@@ -37,7 +37,10 @@ fn the_default_topology_limits_the_shells_jobs() {
 /// and the comparison reports the policy count.
 #[test]
 fn the_shell_row_survives_emit_and_parse() {
-    let t = default_minimal();
+    let mut t = default_minimal();
+    if azos_topology::builder::SSHD_ROW {
+        t.push_login(azos_topology::MaybeStr::from_bytes(b"alice"), &[[7u8; 32]]).unwrap();
+    }
     let mut sched = String::new();
     emit_sched(&t, &mut sched).expect("SCHED.TOM");
     let mut caps = String::new();
