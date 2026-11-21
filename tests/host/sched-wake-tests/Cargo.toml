@@ -113,6 +113,10 @@ elf-fill-canary = ["azos_image/elf-fill-canary"]
 elf-etype-canary = ["azos_image/elf-etype-canary"]
 elf-reloc-type-canary = ["azos_image/elf-reloc-type-canary"]
 abi-pre-v1-loaded-canary = ["azos_image/abi-pre-v1-loaded-canary"]
+sysimage-note-ignored-canary = ["azos_image/sysimage-note-ignored-canary"]
+sysimage-digest-unchecked-canary = ["azos_image/sysimage-digest-unchecked-canary"]
+sysimage-overlap-canary = ["azos_image/sysimage-overlap-canary"]
+note-unknown-ignored-canary = ["azos_image/note-unknown-ignored-canary"]
 # `task.rs`'s `sched_word::fast_claim`: the canary build trusts the read
 # before the CAS, and `fast_claim_sees_a_save_begun_after_its_check` must fail.
 state-gen-canary = []

@@ -301,6 +301,113 @@ pub fn abi_served(note: AbiNote, abi: Version) -> Result<(), AbiRefusal> {
     }
 }
 
+/// A sealed system image (`azos_abi::SYSIMAGE_NOTE_TYPE`): its SHA-256 and
+/// the window `[base, base + len)` its read-only frames occupy. What a client
+/// image's note names, and what the kernel says it maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SysImage {
+    pub digest: [u8; 32],
+    pub base: u64,
+    pub len: u32,
+}
+
+impl SysImage {
+    /// The window as `usize` bounds, `None` when it wraps.
+    pub fn window(&self) -> Option<(usize, usize)> {
+        let base = usize::try_from(self.base).ok()?;
+        Some((base, base.checked_add(self.len as usize)?))
+    }
+}
+
+/// Why the walk refused an image that names a system image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysImageRefusal {
+    /// This kernel maps no system image: built without one, or its file was
+    /// missing or refused at boot.
+    NoImage,
+    /// The note names another image: digest, base or length differ.
+    Mismatch,
+    /// The descriptor is not the note's shape, its flags are not zero, or a
+    /// second such note follows.
+    Malformed,
+    /// The note follows a `PT_LOAD` header: every segment must be checked
+    /// against the window, so the window comes first.
+    AfterLoad,
+    /// A segment of the image overlaps the window.
+    Overlap,
+}
+
+impl core::fmt::Display for SysImageRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            SysImageRefusal::NoImage => "it names a system image and this kernel maps none",
+            SysImageRefusal::Mismatch => "it names another system image",
+            SysImageRefusal::Malformed => "its system-image note is malformed",
+            SysImageRefusal::AfterLoad => "its system-image note follows a loaded segment",
+            SysImageRefusal::Overlap => "a segment overlaps the system-image window",
+        })
+    }
+}
+
+/// The system image a note descriptor names, `None` when it is not
+/// [`azos_abi::SYSIMAGE_NOTE_DESC_LEN`] bytes or its flags are not zero.
+pub fn sysimage_note(desc: &[u8]) -> Option<SysImage> {
+    if desc.len() != azos_abi::SYSIMAGE_NOTE_DESC_LEN {
+        return None;
+    }
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&desc[..32]);
+    let base = rd64(desc, 32);
+    let len = rd32(desc, 40);
+    (rd32(desc, 44) == 0).then_some(SysImage { digest, base, len })
+}
+
+/// May an image whose note names `named` run on a kernel that maps `loaded`?
+/// Canaries: `sysimage-note-ignored-canary` lets a client run on a kernel
+/// that maps no image; `sysimage-digest-unchecked-canary` takes the note's
+/// window without comparing the digest.
+pub fn sysimage_served(named: SysImage, loaded: Option<SysImage>) -> Result<SysImage, SysImageRefusal> {
+    let Some(have) = loaded else {
+        return if cfg!(feature = "sysimage-note-ignored-canary") { Ok(named) } else { Err(SysImageRefusal::NoImage) };
+    };
+    let digest_ok = named.digest == have.digest || cfg!(feature = "sysimage-digest-unchecked-canary");
+    if digest_ok && named.base == have.base && named.len == have.len && have.window().is_some() {
+        Ok(have)
+    } else {
+        Err(SysImageRefusal::Mismatch)
+    }
+}
+
+/// Every note named `AZOS` in the `PT_NOTE` program header at byte `ph` of
+/// `elf`, in order, as `(type, descriptor)`. `None` when the segment or a
+/// note in it does not parse; the notes before that point were handed to `f`.
+fn azos_notes(elf: &[u8], ph: usize, f: &mut dyn FnMut(u32, &[u8]) -> Result<(), WalkReject>) -> Option<Result<(), WalkReject>> {
+    let off = usize::try_from(get64(elf, ph.checked_add(8)?)?).ok()?;
+    let len = usize::try_from(get64(elf, ph.checked_add(32)?)?).ok()?;
+    let seg = elf.get(off..off.checked_add(len)?)?;
+    let mut at = 0usize;
+    while at.checked_add(12)? <= seg.len() {
+        let (namesz, descsz, ty) = (rd32(seg, at) as usize, rd32(seg, at + 4) as usize, rd32(seg, at + 8));
+        let name_at = at + 12;
+        let desc_at = name_at.checked_add(namesz.checked_add(3)? & !3)?;
+        let next = desc_at.checked_add(descsz.checked_add(3)? & !3)?;
+        if next > seg.len() {
+            return None;
+        }
+        if seg.get(name_at..name_at + namesz) == Some(azos_abi::ABI_NOTE_NAME.as_slice()) {
+            if let Err(e) = f(ty, &seg[desc_at..desc_at + descsz]) {
+                return Some(Err(e));
+            }
+        }
+        at = next;
+    }
+    Some(Ok(()))
+}
+
+fn get64(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(at..at.checked_add(8)?)?.try_into().ok()?))
+}
+
 /// Verdict for one `PT_LOAD` program header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegCheck {
@@ -427,6 +534,10 @@ pub struct ImageParams {
     pub abi_note_type: u32,
     pub abi_note_type_pre_v1: u32,
     pub abi: Version,
+    /// The system-image note's type, and the system image this kernel maps
+    /// (`None`: it maps none, and refuses every image that names one).
+    pub sysimage_note_type: u32,
+    pub sysimage: Option<SysImage>,
 }
 
 /// The fields of the ELF header the loader reads.
@@ -499,6 +610,12 @@ pub enum WalkReject {
     ProgramTable,
     /// The ABI note names a version this build does not serve.
     Abi(AbiRefusal),
+    /// The image names a system image this kernel does not map, or sits on
+    /// its window.
+    SysImage(SysImageRefusal),
+    /// An `AZOS` note of a critical type (`azos_abi::NOTE_TYPE_OPTIONAL`
+    /// clear) this kernel does not know. Canary `note-unknown-ignored-canary`.
+    UnknownNote(u32),
     Segment(SegReject),
 }
 
@@ -516,6 +633,9 @@ pub struct WalkEnd {
     /// The image carries the ABI note: built for this native ABI, so its stack
     /// request is held to the ceiling instead of clamped.
     pub native: bool,
+    /// The system image the image's note names, as this kernel maps it: the
+    /// loader maps its window.
+    pub sysimage: Option<SysImage>,
 }
 
 /// An iterator over the accepted `PT_LOAD` segments of an image, in the order
@@ -539,6 +659,7 @@ pub struct SegWalk<'a> {
     entry_ok: bool,
     stack_req: usize,
     native: bool,
+    sysimage: Option<SysImage>,
 }
 
 impl<'a> SegWalk<'a> {
@@ -564,6 +685,7 @@ impl<'a> SegWalk<'a> {
             entry_ok: false,
             stack_req: 0,
             native: false,
+            sysimage: None,
         }
     }
 
@@ -573,7 +695,32 @@ impl<'a> SegWalk<'a> {
             entry_ok: self.entry_ok && self.hdr.entry % entry_align(self.p.machine) == 0,
             stack_req: self.stack_req,
             native: self.native,
+            sysimage: self.sysimage,
         }
+    }
+
+    /// One `AZOS` note: the ABI note as before, the system-image note checked
+    /// against what this kernel maps, any other critical type refused.
+    fn note(&mut self, ty: u32, desc: &[u8]) -> Result<(), WalkReject> {
+        let p = self.p;
+        if ty == p.abi_note_type || ty == p.abi_note_type_pre_v1 {
+            return Ok(());
+        }
+        if ty == p.sysimage_note_type {
+            if self.sysimage.is_some() {
+                return Err(WalkReject::SysImage(SysImageRefusal::Malformed));
+            }
+            if self.prev_perms.is_some() {
+                return Err(WalkReject::SysImage(SysImageRefusal::AfterLoad));
+            }
+            let named = sysimage_note(desc).ok_or(WalkReject::SysImage(SysImageRefusal::Malformed))?;
+            self.sysimage = Some(sysimage_served(named, p.sysimage).map_err(WalkReject::SysImage)?);
+            return Ok(());
+        }
+        if ty & azos_abi::NOTE_TYPE_OPTIONAL == 0 && !cfg!(feature = "note-unknown-ignored-canary") {
+            return Err(WalkReject::UnknownNote(ty));
+        }
+        Ok(())
     }
 
     fn advance(&mut self) -> Result<Option<Segment>, WalkReject> {
@@ -600,6 +747,9 @@ impl<'a> SegWalk<'a> {
                     abi_served(n, self.p.abi).map_err(WalkReject::Abi)?;
                     self.native = true;
                 }
+                if let Some(Err(e)) = azos_notes(elf, ph, &mut |ty, desc| self.note(ty, desc)) {
+                    return Err(e);
+                }
                 continue;
             }
             if p_type == PT_GNU_STACK {
@@ -619,6 +769,11 @@ impl<'a> SegWalk<'a> {
                 SegCheck::Reject(r) => return Err(WalkReject::Segment(r)),
                 SegCheck::Load(r) => r,
             };
+            if let Some((lo, hi)) = self.sysimage.and_then(|s| s.window()) {
+                if range.va_start < hi && range.va_end > lo && !cfg!(feature = "sysimage-overlap-canary") {
+                    return Err(WalkReject::SysImage(SysImageRefusal::Overlap));
+                }
+            }
             let perms = seg_perms(flags);
             check_page_sharing(self.prev_seg_end, self.prev_perms, vaddr, perms, self.p.limits.page_size)
                 .map_err(WalkReject::Segment)?;
