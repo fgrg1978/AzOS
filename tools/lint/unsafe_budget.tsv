@@ -139,7 +139,7 @@ crates/lib/bench	0	0	0	0	1	0
 crates/lib/control/ahrs	0	0	0	0	1	0
 crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
-crates/net/stack	20	0	2	0	0	57
+crates/net/stack	17	0	2	0	0	50
 crates/net/tftp	0	0	0	0	1	-
 kernel	422	15	10	52	0	56
 micro	20	4	0	0	0	67
@@ -205,4 +205,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	479
+@unsafe-share	477
