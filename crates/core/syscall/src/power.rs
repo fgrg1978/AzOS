@@ -90,6 +90,20 @@ impl azos_devif::Power for Server {
         }
     }
 
+    fn wake_all(&mut self) -> Out<()> {
+        if let Err(o) = self.gate(CapPerms::WRITE, "pm wake_all") {
+            return o;
+        }
+        if !azos_limits::SUSPEND_FREEZER {
+            return Out::err(outcome::UNSUPPORTED);
+        }
+        if azos_sched::scheduler::freezer::request_full() {
+            Out::ok(())
+        } else {
+            Out::err(outcome::NO_RESOURCE)
+        }
+    }
+
     fn sched_hz(&self) -> Out<u64> {
         if let Err(o) = self.gate(CapPerms::READ, "sched_hz") {
             return o;

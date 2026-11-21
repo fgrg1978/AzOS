@@ -1339,15 +1339,11 @@ pub(crate) fn reconcile() {
     with_rules(|rules| hwbus::Locked.reconcile(rules, &mut kd, &mut Console));
 }
 
-/// The device step of a system suspend. The mounted volumes are made durable
-/// first (FAT32's flush runs on `fs-wb`, so before it is held), then FAT32's
-/// write-back is held so nothing is written while the disk is down, then every
-/// kernel device goes down through its record, newest bind first, all or
-/// nothing (`Access::quiesce`: what each was given finishes first; `Err(n)`
-/// with the ones already down back up). A volume that would not sync keeps its
-/// dirty data in its cache, written after the resume.
+/// Make every mounted volume durable before a sleep, within
+/// `POWER_OFF_STEP_TIMEOUT_MS`. A volume that would not sync keeps its dirty
+/// data in its cache.
 #[cfg(any(feature = "system-suspend", feature = "ktest"))]
-pub(crate) fn quiesce() -> Result<(), u32> {
+pub(crate) fn sync_volumes() {
     use azos_time::{now, TIMER_FREQ};
     let step = azos_limits::POWER_OFF_STEP_TIMEOUT_MS as u64 * TIMER_FREQ / 1000;
     let deadline = now().saturating_add(step);
@@ -1360,6 +1356,18 @@ pub(crate) fn quiesce() -> Result<(), u32> {
         azos_records::kwarn!("[PM] suspend: {} of {} volume(s) did not sync ({} timed out): their dirty data waits in the cache",
             r.failed + r.timed_out, r.volumes, r.timed_out);
     }
+}
+
+/// The device step of a system suspend. The mounted volumes are made durable
+/// first (FAT32's flush runs on `fs-wb`, so before it is held), then FAT32's
+/// write-back is held so nothing is written while the disk is down, then every
+/// kernel device goes down through its record, newest bind first, all or
+/// nothing (`Access::quiesce`: what each was given finishes first; `Err(n)`
+/// with the ones already down back up). A volume that would not sync keeps its
+/// dirty data in its cache, written after the resume.
+#[cfg(any(feature = "system-suspend", feature = "ktest"))]
+pub(crate) fn quiesce() -> Result<(), u32> {
+    sync_volumes();
     if !super::fs_wb_hold(true) {
         azos_records::kwarn!("[PM] suspend: the write-back pass did not end in time: its writes wait for the disk");
     }

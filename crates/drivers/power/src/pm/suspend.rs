@@ -5,15 +5,17 @@
 //! The machine goes to RAM in one sequence, and comes back by its reverse:
 //!
 //! ```text
-//!   gates      the build allows it; the firmware has the call and the kernel a
-//!              resume entry for it; no task holds a system power assertion;
-//!              one CPU is online; the caller holds a wake source
+//!   gates      the build allows it; the platform can sleep and come back; no
+//!              task holds a system power assertion; no row to freeze holds a
+//!              live effect; one CPU is online; a wake source exists
 //!   record     Rule::Suspend, Admit, state ENTER
-//!   freeze     user tasks stop being picked (the stop class holds the CPU)
+//!   freeze     user tasks stop at their next return to user mode
 //!   quiesce    devices go down through runtime PM (DevicePower::suspend)
-//!   save       the CPU and interrupt state the firmware will not keep
-//!   enter      the firmware call; it returns here only on a refusal, or when
-//!              the resume entry hands the CPU back
+//!   save       the CPU and interrupt state the sleep will not keep; a wake
+//!              source that fired by now undoes the steps (WAKE_PENDING)
+//!   enter      the sleep; it returns on a refusal or a wake. A partial wake
+//!              (state WAKE_PARTIAL) thaws one wake set; once it is idle the
+//!              machine goes down again (state REDARK) until a full wake
 //!   restore    reverse of save
 //!   unquiesce  reverse of quiesce
 //!   thaw       reverse of freeze
@@ -54,7 +56,7 @@ pub enum Reason {
     /// `CPU_HOTPLUG` the caller does it first (`cpu_online` op, `Rule::CpuHotplug`),
     /// and this gate refuses while any is left.
     CpusOnline = 5,
-    /// The caller holds no wake source: nothing it could be woken by.
+    /// No wake source exists: nothing the machine could be woken by.
     NoWakeSource = 6,
     /// The user tasks could not be frozen.
     FreezeFailed = 7,
@@ -74,21 +76,14 @@ pub enum Reason {
     /// `azos_energy::assertion`): it asked for the machine to stay awake while
     /// it works. The blockers are the live assertions.
     Asserted = 13,
+    /// A row the suspend would leave frozen holds a live effect: a non-Safe
+    /// effect in flight, or an effect lease it must keep renewing. The
+    /// blockers are those rows.
+    EffectLive = 14,
+    /// A wake source fired while the machine was going down: the steps taken
+    /// are undone and the machine stays up.
+    WakePending = 15,
 }
-
-/// Reason codes of a partial wake: constants until a gate refuses with one, so
-/// [`Reason::of`] answers `None` for them.
-pub mod reserved_reason {
-    /// A row the suspend would leave frozen holds a live effect.
-    pub const EFFECT_LIVE: u8 = 14;
-    /// A wake source fired while the machine was going down.
-    pub const WAKE_PENDING: u8 = 15;
-}
-
-const _: () = assert!(
-    Reason::Asserted as u8 + 1 == reserved_reason::EFFECT_LIVE
-        && reserved_reason::EFFECT_LIVE + 1 == reserved_reason::WAKE_PENDING
-);
 
 impl Reason {
     /// The number the interface and the record carry.
@@ -112,6 +107,8 @@ impl Reason {
             11 => Reason::NoFreezer,
             12 => Reason::InProgress,
             13 => Reason::Asserted,
+            14 => Reason::EffectLive,
+            15 => Reason::WakePending,
             _ => return None,
         })
     }
@@ -132,6 +129,8 @@ impl Reason {
             Reason::NoFreezer => "no task freezer",
             Reason::InProgress => "another suspend is running",
             Reason::Asserted => "a task holds a power assertion",
+            Reason::EffectLive => "a row to freeze holds a live effect",
+            Reason::WakePending => "a wake source fired on the way down",
         }
     }
 }
@@ -191,15 +190,33 @@ pub const STATE_ENTER: u64 = 1;
 /// is in the bits above the low byte.
 pub const STATE_RESUME: u64 = 2;
 
-/// `Record::state` values of a partial wake; no step writes them yet.
-pub mod reserved_state {
-    /// Only the woken row's rows thawed; its topology index above the low byte.
-    pub const WAKE_PARTIAL: u64 = 3;
-    /// Back down without a full resume; the milliseconds up above the low byte.
-    pub const REDARK: u64 = 4;
+/// `Record::state`: a wake source thawed its wake set while every other row
+/// stayed frozen, or a call into a frozen row widened the set. The root row's
+/// topology index is in the bits above the low byte.
+pub const STATE_WAKE_PARTIAL: u64 = 3;
+/// `Record::state`: the woken set went idle and the machine went back down
+/// without a full resume. The time it was up, in milliseconds, is in the bits
+/// above the low byte.
+pub const STATE_REDARK: u64 = 4;
+
+/// How a sleep ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// Every row thaws: the sequence comes back up.
+    Full,
+    /// Only the wake set of the row at topology index `root` thawed.
+    Partial { root: u32 },
 }
 
-const _: () = assert!(STATE_RESUME + 1 == reserved_state::WAKE_PARTIAL && reserved_state::WAKE_PARTIAL + 1 == reserved_state::REDARK);
+/// How a partial wake ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dark {
+    /// A full wake was asked for, or a source that thaws every row fired.
+    Full,
+    /// The woken set went idle with no assertion or wakelock live, `up_ms`
+    /// after the wake, and is frozen again.
+    Idle { up_ms: u64 },
+}
 
 /// One `Rule::Suspend` record, before the recorder gives it a subject (the
 /// caller's domain) and a stamp.
@@ -232,10 +249,16 @@ pub trait Platform {
     /// CPUs online now, the caller's included.
     fn online_cpus(&self) -> u32;
 
-    /// Wake sources `caller` holds: the interrupt capabilities of its table.
-    /// Authority, not a list the kernel keeps: a task that holds none cannot
-    /// have the machine woken by anything it controls.
+    /// Wake sources there are: the interrupt capabilities `caller` holds, and
+    /// the sources the signed topology names (`thaws`, `wakes`).
     fn wake_sources(&self, caller: u32) -> u32;
+
+    /// Rows a freeze would stop that hold a live effect (a non-Safe effect in
+    /// flight, an effect lease to renew).
+    fn live_effects(&self) -> u32;
+
+    /// A wake source fired since the freeze.
+    fn wake_pending(&self) -> bool;
 
     /// Stop user tasks from being picked. The caller, the drivers that
     /// quiesce and the kernel's own tasks are not user tasks for this.
@@ -258,9 +281,14 @@ pub trait Platform {
     /// Reverse of [`save`](Platform::save).
     fn restore(&self);
 
-    /// The firmware call. A suspend that worked returns `Ok` once the machine
-    /// has resumed; `Err(code)` is the firmware refusing, and nothing slept.
-    fn enter(&self) -> Result<(), i32>;
+    /// The sleep (the firmware call, or the deepest idle state). `Ok` once the
+    /// machine is woken, with how; `Err(code)` is the firmware refusing, and
+    /// nothing slept.
+    fn enter(&self) -> Result<Wake, i32>;
+
+    /// After a partial wake: wait until the woken set goes idle (and freeze it
+    /// again) or a full wake is asked for.
+    fn stay_dark(&self) -> Dark;
 
     /// The clocks now.
     fn clocks(&self) -> Clocks;
@@ -302,9 +330,36 @@ fn refuse<P: Platform + ?Sized>(p: &P, subject: u32, r: Refusal) -> Outcome {
     Outcome::Refused(r)
 }
 
+/// Sleep until a full wake. A partial wake is recorded, and once its set is
+/// idle the machine goes down again, unless a row it would leave frozen now
+/// holds a live effect: then the wake becomes a full one.
+fn sleep<P: Platform + ?Sized>(p: &P, subject: u32) -> Result<(), i32> {
+    loop {
+        let root = match p.enter()? {
+            Wake::Full => return Ok(()),
+            Wake::Partial { root } => root,
+        };
+        p.record(subject, Record { verdict: Verdict::Admit, state: STATE_WAKE_PARTIAL | (root as u64) << 8, blockers: 0, reason: 0 });
+        let up_ms = match p.stay_dark() {
+            Dark::Full => return Ok(()),
+            Dark::Idle { up_ms } => up_ms,
+        };
+        let effects = p.live_effects();
+        if effects > 0 && !cfg!(feature = "suspend-effect-gate-canary") {
+            p.record(subject, Record {
+                verdict: Verdict::Refuse,
+                state: STATE_REDARK,
+                blockers: effects as u64,
+                reason: Reason::EffectLive.code() as u64,
+            });
+            return Ok(());
+        }
+        p.record(subject, Record { verdict: Verdict::Admit, state: STATE_REDARK | up_ms << 8, blockers: 0, reason: 0 });
+    }
+}
+
 /// Suspend the machine for the task `caller` and return when it is back, or
-/// say why it did not go. What the caller holds decides the wake sources;
-/// `subject` (its domain) is who the records are about.
+/// say why it did not go. `subject` (its domain) is who the records are about.
 pub fn run<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
     // ── gates: nothing is touched ──
     if !p.enabled() {
@@ -320,6 +375,10 @@ pub fn run<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
     let others = p.online_cpus().saturating_sub(1);
     if others > 0 {
         return refuse(p, subject, Refusal { reason: Reason::CpusOnline, blockers: others, detail: 0 });
+    }
+    let effects = p.live_effects();
+    if effects > 0 && !cfg!(feature = "suspend-effect-gate-canary") {
+        return refuse(p, subject, Refusal { reason: Reason::EffectLive, blockers: effects, detail: 0 });
     }
     if p.wake_sources(caller) == 0 {
         return refuse(p, subject, Refusal { reason: Reason::NoWakeSource, blockers: 1, detail: 0 });
@@ -340,9 +399,16 @@ pub fn run<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
         return refuse(p, subject, Refusal::of(Reason::SaveFailed));
     }
 
-    // ── the sleep ──
+    if p.wake_pending() {
+        p.restore();
+        p.unquiesce();
+        p.thaw();
+        return refuse(p, subject, Refusal { reason: Reason::WakePending, blockers: 0, detail: 0 });
+    }
+
+    // ── the sleep, and its partial wakes ──
     let before = p.clocks();
-    let entered = p.enter();
+    let entered = sleep(p, subject);
 
     // ── up, in reverse ──
     p.restore();
