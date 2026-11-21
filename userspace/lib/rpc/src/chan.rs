@@ -1,25 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The sealed channel of one session, and the Noise IK handshake that makes it.
+//! One session's sealed channel, and the Noise IK handshake that opens it.
 //!
-//! **Every session is authenticated.** A node dials with `Noise_IK_25519_
-//! ChaChaPoly_SHA256`: the dialer knows the answerer's static key (it is the
-//! `noise_pk` of the answerer in the topology's `[peer.NAME]` row), sends its
-//! own, encrypted, in the first message, and the answerer accepts only if that
-//! key is the one its topology pins for the node id the Hello states. Both
-//! static keys are therefore the topology's, which is signed; nothing a
-//! datagram states is believed.
-//!
-//! What binds the rest of a Hello to the keys is the Noise **prologue**: the
-//! two node ids, the dialer's boot epoch and its nonce are mixed into the
-//! transcript hash, so a header edited on the way makes the handshake fail.
-//! The answer's session id and epoch travel in its (encrypted) payload.
-//!
-//! The transport is the pair of Noise `CipherState`s the handshake splits into,
-//! used with an **explicit counter** (the header's `ctr`): the receiver takes
-//! the nonce from the packet, because datagrams are lost, repeated and
-//! reordered, and refuses a counter it has seen (or that fell out of a
-//! 64-packet window) before it decrypts anything.
+//! The dialer sends its static key encrypted to the answerer's pinned `noise_pk`;
+//! the answerer accepts only the key its topology pins for the stated node id.
+//! The prologue mixes both node ids, the dialer's epoch and its nonce into the
+//! transcript, so an edited header fails the handshake. The transport takes the
+//! nonce from the header's `ctr` and refuses a counter it has seen, or that fell
+//! out of a 64-packet window, before it decrypts.
 
 use azos_crypto::chachapoly::TAG_LEN;
 use azos_crypto::ct::{ct_eq, secure_zero};
@@ -32,24 +20,18 @@ use crate::NodeId;
 
 const _: () = assert!(TAG_LEN == TAG_BYTES);
 
-/// The fewest bytes a Noise IK first message has: the ephemeral key, the
-/// dialer's static key sealed, and the empty payload's tag. A shorter Hello
-/// cannot be one, whatever it claims, and costs no key agreement to say so.
+/// Fewest bytes of a Noise IK first message. A shorter Hello cannot be one, and costs no key agreement to say so.
 pub const HELLO_MIN: usize = DH_LEN + DH_LEN + TAG_LEN + TAG_LEN;
 
-/// Bytes of a Noise IK answer around its payload: the ephemeral key and the
-/// payload's tag.
+/// Bytes of a Noise IK answer around its payload: the ephemeral key and the tag.
 pub const ACK_OVERHEAD: usize = DH_LEN + TAG_LEN;
 
-/// The public half of a static key: what the topology's `noise_pk` of the node
-/// lists.
+/// Public half of a static key: the topology's `noise_pk` for the node.
 pub fn static_public_key(sk: &[u8; DH_LEN]) -> [u8; DH_LEN] {
     x25519_pubkey(sk)
 }
 
-/// The prologue of a handshake: the protocol, both node ids, the dialer's
-/// epoch and nonce. The answerer builds it from the Hello's header, so a
-/// header changed after the dialer wrote it fails the handshake.
+/// Prologue: protocol, both node ids, the dialer's epoch and nonce. Built from the Hello header, so a header changed in flight fails the handshake.
 pub fn prologue(dialer: NodeId, answerer: NodeId, epoch: u32, nonce: u64) -> [u8; 30] {
     let mut p = [0u8; 30];
     p[..10].copy_from_slice(b"azos-rpc/2");
@@ -61,9 +43,7 @@ pub fn prologue(dialer: NodeId, answerer: NodeId, epoch: u32, nonce: u64) -> [u8
     p
 }
 
-/// The dialer's side of the handshake, up to its first message. It is a pure
-/// function of its inputs, so the same call rebuilds the state when the answer
-/// arrives: nothing but the ephemeral key has to be kept in between.
+/// Dialer's first message. A pure function of its inputs, so the same call rebuilds the state when the answer arrives.
 pub fn dial(
     sk: &[u8; DH_LEN],
     answerer_pk: &[u8; DH_LEN],
@@ -77,11 +57,8 @@ pub fn dial(
     Some((hs, n))
 }
 
-/// The answerer's side: read the first message, check the static key it
-/// carries is `dialer_pk`, write the answer (whose payload is `reply`) and
-/// split. Returns the channel and the lengths of the answer (in `ack`) and of
-/// the dialer's payload (in `payload`); `None` for anything wrong with the
-/// message or the key.
+/// Read the first message, require static key `dialer_pk`, write the answer and split.
+/// Returns the channel and the lengths of `ack` and of the dialer's `payload`; `None` if the message or the key is wrong.
 pub fn answer(
     sk: &[u8; DH_LEN],
     dialer_pk: &[u8; DH_LEN],
@@ -103,7 +80,7 @@ pub fn answer(
     ct_eq(&t.remote_static, dialer_pk).then(|| (Channel::from_transport(t), len, n))
 }
 
-/// What the answer carried, once opened: read by the dialer.
+/// Open the answer. The dialer reads it.
 pub fn finish_dial(
     mut hs: HandshakeState,
     answerer_pk: &[u8; DH_LEN],
@@ -115,7 +92,7 @@ pub fn finish_dial(
     ct_eq(&t.remote_static, answerer_pk).then(|| (Channel::from_transport(t), n))
 }
 
-/// Which packet counters have been seen: the highest, and the 64 below it.
+/// Packet counters seen: the highest, and the 64 below it.
 #[derive(Clone, Copy)]
 pub struct Window {
     /// Whether any packet has been accepted (counter 0 is valid).
@@ -130,7 +107,6 @@ impl Window {
         Window { any: false, high: 0, seen: 0 }
     }
 
-    /// Is `ctr` new: above everything seen, or inside the window and not in it?
     fn fresh(&self, ctr: u64) -> bool {
         if !self.any || ctr > self.high {
             return true;
@@ -139,7 +115,6 @@ impl Window {
         d < 64 && self.seen & (1 << d) == 0
     }
 
-    /// `ctr` authenticated: record it.
     fn accept(&mut self, ctr: u64) {
         if !self.any {
             *self = Window { any: true, high: ctr, seen: 1 };
@@ -154,20 +129,13 @@ impl Window {
     }
 }
 
-/// The two directions of a session. All zeros until a handshake fills it, so a
-/// `static` of sessions costs no image bytes.
+/// Both directions of a session. All zeros until a handshake fills it, so a `static` costs no image bytes.
 pub struct Channel {
     send: CipherState,
     recv: CipherState,
     win: Window,
-    /// The session's MAC key for what rides inside the sealed frames (the
-    /// warrant chains of `wire::Token`): derived from the handshake's secrets,
-    /// the same on both sides, never on the wire. It lives exactly as long as
-    /// the keys do ([`Channel::mac_key`] is `None` while they are not set).
-    /// **There is no rekey in this channel** (nothing here calls
-    /// `CipherState::rekey`; a session whose counter runs out is broken and a
-    /// new handshake derives a new exporter): a rekey added later must derive
-    /// a new `mac` from the new chaining material in the same step.
+    /// MAC key for warrant chains (`wire::Token`), from the handshake, never on the wire.
+    /// No rekey here: a later one must derive a new `mac` from the new chaining material in the same step.
     mac: [u8; 32],
 }
 
@@ -181,16 +149,13 @@ impl Channel {
         let mut exporter = t.take_exporter();
         let mac = hmac_sha256(&exporter, &[b"azos-rpc session mac key v1"]);
         secure_zero(&mut exporter);
-        // `Transport` wipes its exporter when dropped, so its fields cannot be
-        // moved out by pattern; the cipher states are swapped for empty ones.
+        // `Transport` wipes its exporter on drop, so the cipher states are swapped out rather than moved.
         let send = core::mem::replace(&mut t.send, CipherState::empty());
         let recv = core::mem::replace(&mut t.recv, CipherState::empty());
         Channel { send, recv, win: Window::new(), mac }
     }
 
-    /// Seal `plain` as the frame with header `h` (its `ctr` is set here) into
-    /// `out`: the header, the encrypted body, the tag. Returns the frame's
-    /// length; `None` when `out` is too small or the keys are spent.
+    /// Seal `plain` under header `h` (`ctr` is set here) into `out`. The frame's length, or `None` if `out` is short or the keys are spent.
     pub fn seal(&mut self, h: &mut Header, plain: &[u8], out: &mut [u8]) -> Option<usize> {
         let n = HEADER_BYTES + plain.len();
         if out.len() < n + TAG_BYTES {
@@ -205,10 +170,7 @@ impl Channel {
         Some(n + TAG_BYTES)
     }
 
-    /// Open a sealed `frame` (whose header is `h`) into `out`: the length of
-    /// the body, or `None` for a counter already seen, a tag that does not
-    /// verify (a forged or altered frame) or a buffer too small. The counter
-    /// is recorded only when the frame authenticates.
+    /// Open sealed `frame` into `out`: the body length, or `None` for a seen counter, a bad tag, or a short buffer. The counter is recorded only when the frame authenticates.
     pub fn open(&mut self, h: &Header, frame: &[u8], out: &mut [u8]) -> Option<usize> {
         let sealed = frame.get(HEADER_BYTES..)?;
         let n = sealed.len().checked_sub(TAG_BYTES)?;
@@ -236,8 +198,7 @@ impl Channel {
 }
 
 impl Drop for Channel {
-    /// The cipher states wipe themselves; the MAC key is wiped here, so a
-    /// channel replaced, cleared or dropped leaves none behind.
+    /// Cipher states wipe themselves; the MAC key is wiped here.
     fn drop(&mut self) {
         secure_zero(&mut self.mac);
     }

@@ -648,7 +648,7 @@ pub fn try_wake_task(idx: usize, pred: &dyn Fn(&WaitReason) -> bool) {
         note_unsaved_stamp(idx, saved, wt);
         if wt != WakeTransition::Dispatched { return; }
         task.ready_site.store(
-            crate::task::ready_site::WAKE | ((current_cpu_id() as u8) << 4),
+            crate::task::ready_site::at(crate::task::ready_site::WAKE, current_cpu_id()),
             Ordering::Relaxed,
         );
         #[cfg(feature = "ipc-census")]
@@ -725,7 +725,7 @@ pub fn wq_wake_by_tid(tid: u32) {
             note_unsaved_stamp(i, saved, wt);
             if wt != WakeTransition::Dispatched { return; }
             task.ready_site.store(
-                crate::task::ready_site::WAKE | ((current_cpu_id() as u8) << 4),
+                crate::task::ready_site::at(crate::task::ready_site::WAKE, current_cpu_id()),
                 Ordering::Relaxed,
             );
             #[cfg(feature = "ipc-census")]
@@ -1149,7 +1149,7 @@ pub(super) unsafe fn reap_one(i: usize) -> Reap {
             if crate::task::sched_word::reap_orphaned_stamp(&task.state_word, w) {
                 WAKE_LATE_DISPATCH.fetch_add(1, Ordering::Relaxed);
                 task.ready_site.store(
-                    crate::task::ready_site::REAP | ((current_cpu_id() as u8) << 4),
+                    crate::task::ready_site::at(crate::task::ready_site::REAP, current_cpu_id()),
                     Ordering::Relaxed,
                 );
                 // Same dispatch-ownership contract as `wake_task_by_tid`'s
@@ -1368,7 +1368,7 @@ pub(super) fn wake_by_slot_as(
 pub(super) unsafe fn dispatched(i: usize, task: &mut Task, ipc: bool, claim_cpu: usize, via: attrib::Via) -> WakeOut {
     unsafe {
         task.ready_site.store(
-            crate::task::ready_site::WAKE | ((current_cpu_id() as u8) << 4),
+            crate::task::ready_site::at(crate::task::ready_site::WAKE, current_cpu_id()),
             Ordering::Relaxed,
         );
         #[cfg(feature = "ipc-census")]

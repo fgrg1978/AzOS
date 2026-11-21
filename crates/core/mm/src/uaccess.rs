@@ -1,75 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! User-memory access sections: what keeps the frame a kernel copy is using
-//! from being freed, reissued or read out from under it.
+//! Sections that keep a frame a kernel copy is using from being freed or
+//! reissued under it.
 //!
-//! **Why this is needed.** The kernel never dereferences a user VA.
-//! `copy_to_user` and its siblings resolve each user page in software
-//! (`vmm::translate_user`: `VALID + USER + R/W`, demand commit, COW break)
-//! and copy through the kernel's own map of the frame (`addr::phys_to_virt`).
-//! A TLB shootdown does not stop such a copy, it stops only accesses through
-//! the user's mapping. So when another thread of the process ran `munmap` on
-//! the page between the copy's walk and its last byte, the unmap cleared the
-//! leaf, shot the TLBs down and freed the frame while the copy still wrote it
-//! (or read it): a store into a frame the allocator may already have handed
-//! to another process or to the kernel, or another owner's bytes handed back
-//! to the caller. Proved on the code before this module by the host suite
-//! `syscall-tests` (`uaccess_race.rs`: a copy parked between its walk and its
-//! copy, the real `unmap_user_range_and_free` on another thread, and the
-//! frame reissued by the next `alloc_page`). The same window was open to the
-//! reclaimer taking a page out (`pager`), a copy-on-write break or fork
-//! (`cow`), a superpage promotion or split, and `mprotect`.
+//! The kernel never dereferences a user VA: it resolves the page and copies
+//! through the kernel map, so a TLB shootdown does not stop the copy. A
+//! `munmap`, reclaim, COW break, promotion, or `mprotect` between the walk
+//! and the last byte can free the frame while the copy still uses it.
 //!
-//! **Readers.** Every access to user memory through the kernel's map runs in
-//! a [`Section`] covering the leaf walk and the access, at most one page:
-//! interrupts off (the section is neither preempted nor migrated), this CPU's
-//! sequence word made odd, a full fence; then the walk, which in a section
-//! never faults a page in, allocates or shoots TLBs down
-//! (`vmm::translate_user_{readable,writable}_nofault`); then the access; then
-//! the word even again (release). A walk that misses leaves the section,
-//! faults the page in with `vmm::translate_user` as the copy did before, and
-//! tries again.
+//! A [`Section`] covers one page: interrupts off, this CPU's sequence word
+//! odd, a fence, a walk that does not fault in, the access, then the word
+//! even (release). A miss leaves the section, faults the page in, and retries.
 //!
-//! **Writers.** Whoever takes a user leaf away (clears it, write-protects it,
-//! moves its page to another frame) calls [`wait_readers`] after the leaf
-//! store and its TLB shootdown, before it frees the frame, reuses it, or reads
-//! it to keep a copy: `vmm::user_shootdown` is the shootdown and the wait,
-//! and every user-leaf shootdown in this crate goes through it. So a kernel
-//! copy has the guarantee a ring-3 access has from the shootdown: once it
-//! returns, nothing uses the old translation.
-//!
-//! **Why that is enough (two fences, Dekker).** The writer stores the leaf,
-//! fences, reads each CPU's word; a reader stores its word odd, fences,
-//! reads the leaf. Either the reader's walk sees the new leaf, or the writer
-//! sees the word odd and waits until it moves (the section ended: its
-//! accesses are ordered before the even store, which the writer reads with
-//! acquire). A section started after the writer's read sees the new leaf.
-//! A section never waits for anything, so a writer waiting for one cannot
-//! deadlock: with interrupts off it cannot be preempted by the writer, and it
-//! takes no lock. A writer never runs inside a section (nothing in one
-//! frees or unmaps), so it never waits for itself.
-//!
-//! **Cost, measured** (vsbench `uaccess-*`, QEMU -icount -smp 1,
-//! instructions per op, sections against the same build with them taken
-//! out): a section is about 22 instructions on riscv64, 16 on aarch64 and
-//! 21 on x86_64 (interrupts off and on, two stores and a fence), so the
-//! small lanes pay the most. `uaccess-get-u32` (a futex wait whose word
-//! differs) is one section: the syscall edge answers it from one read
-//! before the futex table or the region table is taken
-//! (`vdso_notify::futex_precheck`). Measured when a read before the table
-//! lock did the same inside `futex_table`, that one section was +1.3% on
-//! riscv64 (1,647 -> 1,669), +1.0% on aarch64 (1,583 -> 1,599) and +1.2%
-//! on x86_64 (1,792 -> 1,813), and no lane was above +1.3% on any ISA (the
-//! most: x86_64 `uaccess-cstr-7`); the word read twice, two sections, was
-//! +2.3% on riscv64 (1,920 -> 1,964). The edge read takes that lane to
-//! about 530 instructions, so its one section is a larger share of it (not
-//! measured again). The alternative the brief named,
-//! pinning the frame through its share count, cost 2,222 on that lane
-//! (`cow_table`: two compare-and-swap loops on the frame's descriptor and a
-//! second walk to re-check the leaf per page; and that count is the
-//! copy-on-write share count, so a pinned private page reads as shared). A
-//! writer pays one load per online CPU per shootdown, and a wait only for a
-//! CPU that is copying at that instant (a page at most).
+//! A writer calls [`wait_readers`] after the leaf store and shootdown, before
+//! it frees, reuses, or reads the frame. The writer stores the leaf, fences,
+//! and reads each CPU's word; the reader stores odd, fences, and reads the
+//! leaf. Either the walk sees the new leaf, or the writer sees the odd word
+//! and waits. A section waits for nothing and takes no lock, so the wait
+//! cannot deadlock, and a writer never runs inside a section.
 //!
 //! Gate canary `uaccess-race-canary`: [`wait_readers`] returns at once, as the
 //! code before this module did (`uaccess_race.rs` must fail).
@@ -226,11 +174,9 @@ fn resident(pt: usize, va: usize, write: bool) -> Option<usize> {
     }
 }
 
-/// This access may fault its page in, whether or not it does this time: the
-/// demand commit allocates, a file page waits for I/O, a COW break shoots TLBs
-/// down. Lockdep reports a caller under a spinlock, with interrupts off or in
-/// an interrupt, resident page or not. It cannot see this otherwise: a fault-in
-/// that spins or polls under the lock is no lock order.
+/// This access may fault in (allocate, wait for I/O, shoot TLBs down), even
+/// when this call does not. Lockdep must see that: a fault-in that spins
+/// under a lock is no lock order.
 #[inline(always)]
 fn might_fault() {
     azos_sync::lockdep::might_sleep("user memory access that may fault");
@@ -256,10 +202,9 @@ fn with_frame<R>(pt: usize, va: usize, write: bool, f: impl FnOnce(usize) -> R) 
                         h(pa);
                     }
                 }
-                // O3.2 (PAN/SUM): the access below goes through the kernel's
-                // map of the frame, which neither PAN nor SUM gates; the
-                // walk above is what makes it safe. The window keeps a
-                // future access through the user's own VA failing outside it.
+                // PAN/SUM do not gate the kernel map of the frame; the walk above
+                // is what makes the access safe. The window keeps a later
+                // access through the user's own VA failing outside it.
                 let _ua = ARCH.user_access();
                 return Some(f(pa));
             }
@@ -274,14 +219,9 @@ fn chunk(va: usize, left: usize) -> usize {
     (PAGE_SIZE - (va & (PAGE_SIZE - 1))).min(left)
 }
 
-/// Copy `n` bytes, at most a page, between the kernel's map of a user frame
-/// and a kernel buffer: what `copy_nonoverlapping` does, cheaper on the sizes
-/// user-memory accesses have. A scalar (1, 2, 4, 8 bytes: an argument, a
-/// futex word, a handle) is one load and one store instead of a call to
-/// `memcpy`; a run of 64 bytes or more between 8-aligned addresses goes eight
-/// words per iteration ([`copy_words`]). Measured on riscv64 (vsbench
-/// `uaccess-*`, QEMU -icount): `compiler_builtins`' `memcpy` spent about 0.6
-/// instructions per byte on a page, a word per five instructions.
+/// Copy `n` bytes, at most a page. A scalar (1, 2, 4, 8) is one load and one
+/// store; 64 bytes or more between 8-aligned addresses goes eight words at a
+/// time ([`copy_words`]).
 ///
 /// # Safety
 ///
@@ -294,18 +234,15 @@ unsafe fn copy_bytes(dst: *mut u8, src: *const u8, n: usize) {
         let aligned = (dst as usize | src as usize) & n.wrapping_sub(1) == 0;
         match n {
             1 => *dst = *src,
-            // Aligned (a futex word, a handle in a kernel struct): one load
-            // and one store. Unaligned: the bytewise sequence the ISA needs
-            // (riscv64 without Zicclsm splits a misaligned access in bytes).
+            // Aligned: one load and one store. Unaligned: the bytewise sequence
+            // a riscv64 without Zicclsm needs.
             2 if aligned => (dst as *mut u16).write((src as *const u16).read()),
             4 if aligned => (dst as *mut u32).write((src as *const u32).read()),
             8 if aligned => (dst as *mut u64).write((src as *const u64).read()),
             2 => wr(dst as *mut u16, rd(src as *const u16)),
             4 => wr(dst as *mut u32, rd(src as *const u32)),
             8 => wr(dst as *mut u64, rd(src as *const u64)),
-            // x86_64's `memcpy` is a string move (`rep movs`), which neither
-            // loop below beats: measured on vsbench `uaccess-read-4k`, the
-            // word loop cost x86_64 6,300 instructions a call more.
+            // x86_64 `memcpy` is `rep movs`, which neither loop below beats.
             _ if n >= 64 && !STRING_MOVE && (dst as usize | src as usize) & 7 == 0 => copy_words(dst, src, n),
             _ if n >= 64 && !STRING_MOVE => copy_shifted(dst, src, n),
             _ => core::ptr::copy_nonoverlapping(src, dst, n),
@@ -313,14 +250,12 @@ unsafe fn copy_bytes(dst: *mut u8, src: *const u8, n: usize) {
     }
 }
 
-/// The ISA's `memcpy` moves a run as one string instruction (x86_64's
-/// `compiler_builtins` uses `rep movs`); elsewhere it is the generic Rust loop
-/// that [`copy_words`] and [`copy_shifted`] beat.
+/// x86_64 `memcpy` is `rep movs`. Elsewhere it is the loop [`copy_words`]
+/// and [`copy_shifted`] beat.
 const STRING_MOVE: bool = cfg!(target_arch = "x86_64");
 
-/// [`copy_bytes`]' run: eight 8-byte words per iteration, the tail by
-/// `copy_nonoverlapping`. Volatile so the compiler cannot turn the loop back
-/// into a call to `memcpy` (its loop-idiom pass would).
+/// Eight words per iteration, tail by `copy_nonoverlapping`. Volatile so the
+/// loop-idiom pass cannot turn it back into `memcpy`.
 ///
 /// # Safety
 ///
@@ -346,19 +281,15 @@ unsafe fn copy_words(dst: *mut u8, src: *const u8, n: usize) {
     }
 }
 
-/// The index of the first NUL in the `n` bytes at `k`: a byte at a time to
-/// the first 8-aligned byte, then a word at a time while no byte of the word
-/// is the NUL (reading past the NUL stays inside the page the caller
-/// validated), then bytes again. Scanning first and copying the found run
-/// with [`copy_bytes`] after is what keeps a string near a byte an
-/// instruction: copying word by word into an unaligned kernel buffer costs a
-/// riscv64 without misaligned stores eight byte stores per word (vsbench
-/// `uaccess-cstr-256`: the byte loop spent nine instructions a byte).
+/// Index of the first NUL in `n` bytes at `k`. Words may be read past the
+/// NUL; those bytes stay inside the page the caller validated. Scan, then
+/// copy the run: a word store into an unaligned buffer is eight byte stores
+/// on a strict-align target.
 ///
 /// # Safety
 ///
-/// `k` is valid for reads of `n` bytes, and of the whole aligned word around
-/// any of them (the bytes are inside one page).
+/// `k` is valid for reads of `n` bytes, and of the aligned word around any
+/// of them (one page).
 #[inline(always)]
 unsafe fn nul_in(k: *const u8, n: usize) -> Option<usize> {
     let mut i = 0;
@@ -384,14 +315,9 @@ unsafe fn nul_in(k: *const u8, n: usize) -> Option<usize> {
     None
 }
 
-/// [`copy_bytes`]' run between addresses of different alignment: bytes up to
-/// an 8-aligned destination, then each destination word built from two
-/// aligned source words by shifts, then the tail by bytes. The kernel builds
-/// for strict alignment (aarch64 `+strict-align`, riscv64 without
-/// misaligned-access support), so `compiler_builtins`' `memcpy` assembles each
-/// such word from eight byte loads: on aarch64 it spent 3.4 instructions a
-/// byte on `uaccess-read-4k`. Every load is of an aligned word all of whose
-/// bytes lie inside `[src, src + n)`: the first one is assembled from bytes.
+/// Copy between differently aligned addresses. The kernel is built
+/// strict-align, so `memcpy` would assemble each word from eight byte loads.
+/// Every word load lies inside `[src, src + n)`; the first is built from bytes.
 ///
 /// # Safety
 ///
@@ -441,11 +367,9 @@ const fn has_zero_byte(w: u64) -> bool {
 /// or a futex word is.
 const SMALL: usize = 16;
 
-/// A copy of at most [`SMALL`] bytes inside one page: one section, one walk,
-/// one scalar copy, in a function small enough to keep its state in a few
-/// registers (the general loop saves thirteen). `None` on a miss, which the
-/// caller hands to the general loop (it faults the page in and retries).
-/// `to_user`: `user` is the destination (`k` the source), else the source.
+/// At most [`SMALL`] bytes inside one page: one section, one walk, one scalar
+/// copy, so the general loop's frame is not paid. `None` on a miss. `to_user`:
+/// `user` is the destination.
 #[inline(never)]
 fn copy_small(pt: usize, user: usize, k: *mut u8, len: usize, to_user: bool) -> Option<()> {
     let _s = enter();

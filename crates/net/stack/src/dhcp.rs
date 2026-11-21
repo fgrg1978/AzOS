@@ -48,7 +48,7 @@ const MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
 
 const DHCP_MSG_SIZE: usize = 300;
 
-// FNV-1a 32-bit constants — used to mix the XID entropy sources.
+// FNV-1a, for mixing the XID's entropy sources.
 const FNV_OFFSET_BASIS: u32 = 0x811C_9DC5;
 const FNV_PRIME:        u32 = 0x0100_0193;
 
@@ -58,18 +58,11 @@ const FNV_PRIME:        u32 = 0x0100_0193;
 /// all-padding 1500-byte frame cannot burn unbounded time in the RX path.
 const MAX_OPTIONS: usize = 64;
 
-/// How long `dhcp_start` waits for an OFFER, and separately for an ACK,
-/// before giving up.
+/// How long `dhcp_start` waits for an OFFER, and again for an ACK.
 ///
-/// this used to be "200 iterations of `yield_fn()`", not a duration —
-/// on an idle hart a yield returns immediately, so both phases together
-/// closed in well under a millisecond of wall time; SLIRP synthesises the
-/// OFFER inside the `send` call, so the gate never exercised the timeout at
-/// all. A real server (ISC dhcpd does a 1 s ping-check before OFFER by
-/// default) would never make that window. RFC 2131 §4.4.1 leaves the retry
-/// interval to the client; 10 s matches the deadline-in-ticks pattern
-/// `dns::resolve_with_yield` and `ntp_sync_with_yield` already use instead of
-/// an iteration count.
+/// A yield count is not a duration: an idle hart returns at once. RFC 2131
+/// §4.4.1 leaves the interval to the client. 10 s covers a server that
+/// ping-checks before the OFFER.
 const DHCP_PHASE_TIMEOUT_TICKS: u64 = 10 * azos_time::TIMER_FREQ;
 
 /// UDP header size (bytes).
@@ -95,15 +88,10 @@ const OFF_OPTS:   usize = 240;
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
-// ---------------------------------------------------------------------------
-// Transaction ID (RFC 2131 §2)
-// ---------------------------------------------------------------------------
-
-/// Transaction ID of the exchange currently in flight, valid only while
-/// `XID_VALID` is set.  Was previously a compile-time constant ("RCOS"),
-/// which let an off-path attacker who had never seen a single one of our
-/// packets craft an OFFER/ACK that passed the XID check — handing the robot
-/// an attacker-chosen IP, gateway and DNS.
+/// XID of the exchange in flight, valid only while `XID_VALID` is set.
+///
+/// A fixed value lets an off-path attacker forge an OFFER or ACK without
+/// seeing a packet, and hand us their address, gateway, and DNS.
 static CUR_XID: AtomicU32 = AtomicU32::new(0);
 
 /// Set once `CUR_XID` holds a real, runtime-generated value.  Before that,
@@ -132,31 +120,18 @@ fn new_xid() -> u32 {
     h
 }
 
-/// The unseeded fallback for [`new_xid`].
+/// Unseeded fallback for [`new_xid`]: `rdcycle`, `mtime`, and a boot counter.
 ///
-/// Entropy honesty: **these are counters, not a TRNG.**  The value is derived from
-/// the RISC-V `rdcycle` CSR (`wcet::read_cycles`), the CLINT `mtime` counter
-/// (`azos_time::now`) and a per-boot sequence counter, avalanched so the few
-/// live bits are spread across all 32.  Both counters advance at runtime, so
-/// the XID is *not* recoverable by reading the binary — which is exactly the
-/// bar that blind off-path forgery has to clear, and the reason the old fixed
-/// constant was a hole.
-///
-/// It is **not** cryptographically random, and nothing here should be treated
-/// as if it were.  `rdcycle` at DHCP time is a fairly narrow function of boot
-/// time and clock rate, and under QEMU TCG it is noisy but far from uniform;
-/// an attacker who can observe our traffic, or who can bound our boot instant
-/// and clock closely enough, can still shrink the search space well below
-/// 2^32.  This raises the cost of blind forgery, it does not make it
-/// infeasible.  [`new_xid`] takes the pool instead whenever one is seeded.
+/// Counters, not a TRNG. Avalanched so the live bits spread across the word,
+/// and not recoverable from the binary, which is the bar for blind forgery.
+/// An observer, or someone who can bound boot time and clock, can still shrink
+/// the search. [`new_xid`] takes the pool whenever one is seeded.
 fn counter_xid() -> u32 {
     let cycles = azos_wcet::read_cycles();
     let mtime  = azos_time::now();
     let seq    = XID_SEQ.fetch_add(1, Ordering::Relaxed);
 
-    // FNV-1a over the three sources.  All arithmetic is explicitly wrapping:
-    // release builds run `overflow-checks = true` and any panic here is a
-    // full board reset.
+    // Wrapping: `overflow-checks = true`, and a panic here resets the board.
     let mut h = FNV_OFFSET_BASIS;
     for b in cycles.to_le_bytes().iter()
         .chain(mtime.to_le_bytes().iter())
@@ -165,9 +140,7 @@ fn counter_xid() -> u32 {
         h ^= *b as u32;
         h = h.wrapping_mul(FNV_PRIME);
     }
-    // Final avalanche — the differing bits between two nearby transactions
-    // live in the low end of both counters; without this they would stay
-    // clustered in the low bits of the XID.
+    // Nearby counter values differ in the low bits; spread them.
     h ^= h >> 16;
     h  = h.wrapping_mul(0x7FEB_352D);
     h ^= h >> 15;
@@ -185,11 +158,7 @@ fn cur_xid() -> Option<u32> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Server identifier binding (RFC 2131 §4.3.2 / option 54)
-// ---------------------------------------------------------------------------
-
-/// Server identifier of the OFFER we accepted, packed big-endian, valid only
+/// Server identifier of the OFFER we accepted, big-endian, valid only
 /// while `SERVER_ID_VALID` is set.  Without this binding a rogue server that
 /// loses the OFFER race can still hijack the exchange by racing an ACK.
 static ACCEPTED_SERVER_ID: AtomicU32 = AtomicU32::new(0);
@@ -417,23 +386,12 @@ fn parse_response(data: &[u8]) -> Option<DhcpInfo> {
     info.offered_ip.copy_from_slice(&data[OFF_YIADDR..OFF_YIADDR + 4]);
     info.server_ip.copy_from_slice(&data[OFF_SIADDR..OFF_SIADDR + 4]);
 
-    // Parse options.  Everything below OFF_OPTS is attacker-controlled TLV
-    // data, so every index is bounds-checked *before* the slice: release
-    // builds are `panic = "abort"`, so one out-of-range slice is a board
-    // reset, not an error.  `len` is a u8 (<= 255) and `o < data.len()` with
-    // `data.len() <= ETH_MTU`, so `o + 2 + len` cannot overflow usize even
-    // with `overflow-checks = true`.
-    //
-    // Re-verified (claims_check audit): `parse_response` is
-    // private (only this file calls it), and its only caller passes
-    // `&buf[..n]` where `buf: [0u8; ip::ETH_MTU]` — so `data.len() <=
-    // ETH_MTU = 1500` holds by construction, not by convention. But the
-    // conclusion is true even without that premise: `usize` is 64 bits on
-    // every target this tree builds for (`riscv64*-unknown-none-elf`; no
-    // RV32 target exists in this tree), so `o + 2 + len` cannot reach
-    // `usize::MAX` for any `data.len()` a real buffer could hold. If a
-    // 32-bit target is ever added, re-derive this bound — it stops being
-    // free.
+    // Options below OFF_OPTS are attacker-controlled TLV. Every index is
+    // bounds-checked before the slice: a panic aborts and resets the board.
+    // `len` is a u8 and `o < data.len()`. The only caller passes a slice of
+    // an `ETH_MTU` buffer, and `usize` is 64 bits on every target this tree
+    // builds, so `o + 2 + len` cannot overflow. A 32-bit target would need
+    // this bound re-derived.
     let mut o = OFF_OPTS;
     let mut seen = 0usize;
     // Which known options have been taken (one bit each). A known option
@@ -644,7 +602,6 @@ pub fn dhcp_handle_ack(data: &[u8]) -> bool {
     }
 
     crate::net_set_ip(info.offered_ip, info.subnet, info.gateway);
-    // F05: Apply DNS server from DHCP lease
     if info.dns != [0, 0, 0, 0] {
         crate::dns::set_dns_server(info.dns);
         azos_records::kprintln!(
@@ -690,11 +647,7 @@ fn dhcp_handle_nak(data: &[u8]) -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The lease (RFC 2131 §4.4.5)
-// ---------------------------------------------------------------------------
-
-/// The lease the last ACK gave, and when what follows it falls due, in ticks.
+/// The lease the last ACK gave (RFC 2131 §4.4.5), and when what follows it falls due, in ticks.
 #[derive(Clone, Copy)]
 struct Lease {
     ip:     [u8; 4],

@@ -2,14 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The kernel side that hosts drivers (`Documentation/contracts/devhost.md`).
 //!
-//! A device interface (`azos_devif`) is served either by the kernel, on the
-//! caller's own stack, or by a ring-3 driver from its endpoint. This crate is
-//! the kernel's half: what an op knows of its caller ([`caller::Caller`]), the
-//! row a hosted interface takes in the kernel's endpoint table
-//! ([`row::Hosted`]), the servers of the interfaces it hosts, and
-//! [`DeviceHost`], the lifecycle a driver's host gives the placement. The table
-//! itself and the call path into it stay with the dispatcher
-//! (`azos_syscall::khost`), which names the non-device interfaces too.
+//! A device interface is served by the kernel, on the caller's stack, or by a
+//! ring-3 driver. This crate is the kernel's half: [`caller::Caller`], the
+//! [`row::Hosted`] row, the servers, and [`DeviceHost`]. The endpoint table
+//! and the call path stay in `azos_syscall::khost`.
 #![no_std]
 extern crate alloc;
 
@@ -36,9 +32,7 @@ pub mod net_host;
 /// The check of a mounted volume, run by hand: the `Volume` interface the kernel hosts.
 pub mod volume_host;
 
-/// D6 part A: the `Gpio`, `I2c`, `Pwm`, `Spi`, `Can` and `Uart` interfaces
-/// the kernel hosts, the client queues, the device pump, and the lines no
-/// device capability reaches (a motor's, the safety core's).
+/// `Gpio`, `I2c`, `Pwm`, `Spi`, `Can` and `Uart`, the queues, the pump, and the lines no capability reaches.
 pub mod devices;
 /// The `Adc` interface the kernel hosts: the board's converter channels.
 #[cfg(feature = "board-io")]
@@ -68,9 +62,7 @@ pub mod motor_commander;
 #[cfg(not(feature = "use-robot"))]
 pub mod no_robot;
 
-/// The features this crate was built with, which the dispatcher's must equal
-/// (asserted there): a host compiled against the other half of a `cfg`
-/// would serve a different machine.
+/// Features this crate was built with. The dispatcher's `cfg` must match, or it serves a different machine.
 pub const USE_ROBOT: bool = cfg!(feature = "use-robot");
 pub const BOARD_IO: bool = cfg!(feature = "board-io");
 pub const VIRTIO_SND: bool = cfg!(feature = "virtio-snd");

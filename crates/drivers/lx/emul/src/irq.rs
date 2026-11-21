@@ -1,55 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! Interrupt lines: `request_irq`, `request_threaded_irq`, `free_irq`,
-//! `enable_irq`, `disable_irq` and the irq threads, over the AzOS
-//! mask-until-ACK delivery of a ring-3 interrupt.
+//! Interrupt lines over AzOS mask-until-ACK delivery.
 //!
-//! # The kernel half
+//! The server binds each line once and passes events to [`Env::deliver_irq`].
+//! This crate makes no system call; the server supplies [`IrqChip`]. A
+//! delivery masks the line and owes an ACK: after the primary handler, unless
+//! the line is `IRQF_ONESHOT` and the primary woke the thread (a NULL primary
+//! always does; then after the thread, so a level device is quiet first), or
+//! at the `enable_irq` that ends a disable if the ACK came due while disabled.
 //!
-//! The server binds each line it serves to its event port once
-//! (`PORT_SRC_IRQ` on the line's `Cap<Irq>`, with the Linux irq number as
-//! the event key). Every interrupt on the line masks it in the kernel and
-//! queues one `PORT_EVENT_IRQ`; the line stays masked until the server's
-//! `DEVICE_IRQ_ACK` (`crates/core/ipc/src/irq_bind.rs`). The server's loop
-//! hands each event to [`Env::deliver_irq`]. This crate never makes a system
-//! call: the server gives it the two operations as an [`IrqChip`], as it
-//! gives the clock a time source.
-//!
-//! # Linux semantics over mask-until-ACK
-//!
-//! The kernel's mask is the only mask, and the layer decides when to lift
-//! it. A delivery masks the line and leaves an ACK owed; the ACK is sent
-//!
-//! * after the primary handler, for a line without a thread, or whose
-//!   primary did not ask for the thread, or that is not `IRQF_ONESHOT`;
-//! * after the thread function, for an `IRQF_ONESHOT` line whose primary
-//!   woke the thread (a NULL primary always does), so a level device is not
-//!   taken again before the thread has quietened it;
-//! * at the `enable_irq` that ends a disable, if the ACK came due while the
-//!   line was disabled.
-//!
-//! `disable_irq` is lazy, as on Linux: it only counts a depth. A delivery
-//! while the depth is above zero runs nothing and keeps the line masked
-//! (the event is *pending*). The `enable_irq` that brings the depth back to
-//! zero ACKs a level line (`IRQF_TRIGGER_HIGH`/`LOW`: the kernel delivers it
-//! again if the device still asserts it) and replays any other line's
-//! handler in the next pass, since an edge is not raised twice; that is
-//! Linux's resend. `IRQF_NO_AUTOEN` starts the depth at 1.
-//!
-//! A threaded action has its own task, Linux's `irq/N-name` thread, started
-//! at the request on a free stack. It runs the thread function in task
-//! context, where it may sleep (an I2C transfer, a mutex). `synchronize_irq`,
-//! `disable_irq` and `free_irq` wait for a running or woken thread function.
-//!
-//! A freed line stays bound (the kernel has no unbind for a live task) and
-//! masked: an event that arrives for it is counted and never ACKed, which is
-//! Linux's shutdown. The next request of the line ACKs it.
-//!
-//! Open: one action per line (`IRQF_SHARED` is accepted only on a free
-//! line), no irq-thread priority (Linux runs them `SCHED_FIFO`), and no
-//! "nobody cared" disable of a line whose handlers keep answering
-//! `IRQ_NONE` (counted in [`IrqStats::unhandled`] instead).
+//! `disable_irq` only counts a depth. A delivery while disabled runs nothing
+//! and stays pending. Returning to depth zero ACKs a level line
+//! (`IRQF_TRIGGER_HIGH`/`LOW`: the kernel redelivers if still asserted) and
+//! replays an edge line on the next pass. `IRQF_NO_AUTOEN` starts at depth 1.
+//! A threaded action is its own task and may sleep; `synchronize_irq`,
+//! `disable_irq` and `free_irq` wait for it. A freed line stays bound and
+//! masked; the next request ACKs it. One action per line. No "nobody cared"
+//! shutdown: `IRQ_NONE` is counted in [`IrqStats::unhandled`].
 
 use crate::errno::{EBUSY, EINVAL, ENODEV, ENOMEM};
 use crate::lock::{LockError, TaskId};
@@ -85,13 +53,10 @@ pub enum IrqReturn {
 /// `irq_handler_t`: `(env, irq, dev_id)`.
 pub type IrqHandler = fn(&mut Env, u32, usize) -> IrqReturn;
 
-/// The server's two operations on a line, given once
-/// ([`Env::set_irq_chip`]). The first argument is [`Env::user`].
+/// The server's two operations on a line ([`Env::set_irq_chip`]). Both take [`Env::user`] first.
 #[derive(Clone, Copy, Debug)]
 pub struct IrqChip {
-    /// Bind the line to the server's port with the irq number as the event
-    /// key (`PORT_SRC_IRQ`): 0, or a negative errno that the request
-    /// returns. Called once per line for the life of the server.
+    /// Bind (`PORT_SRC_IRQ`), irq number as the event key: 0 or a negative errno. Once per line, for the life of the server.
     pub bind: fn(usize, u32) -> i32,
     /// Unmask the line (`DEVICE_IRQ_ACK`).
     pub ack: fn(usize, u32),
@@ -114,9 +79,7 @@ pub struct IrqStats {
     pub spurious: u32,
     /// `IRQ_WAKE_THREAD` from a line without a thread function.
     pub bad_wakes: u32,
-    /// `enable_irq` without a matching disable, or on an unrequested line;
-    /// `disable_irq` on an unrequested line; `free_irq` of a free line or
-    /// with the wrong `dev_id`.
+    /// Unbalanced or unrequested `enable_irq` / `disable_irq`, or a bad `free_irq`.
     pub misuse: u32,
 }
 
@@ -130,8 +93,7 @@ struct Action {
     thread: Option<TaskId>,
 }
 
-/// One line the server bound. Its slot is kept once bound, because the
-/// binding is.
+/// One bound line. The slot stays: the kernel binding does.
 #[derive(Clone, Copy)]
 pub(crate) struct Line {
     irq: u32,
@@ -145,11 +107,9 @@ pub(crate) struct Line {
     pending: bool,
     /// Run the handler at the next pass (an enabled edge line was pending).
     replay: bool,
-    /// The thread function is due (`IRQTF_RUNTHREAD`). The thread parks on
-    /// this field's address.
+    /// Thread function is due (`IRQTF_RUNTHREAD`). The thread parks on this address.
     thread_wake: bool,
-    /// The thread function is running. `synchronize_irq` waits on this
-    /// field's address.
+    /// Thread function is running. `synchronize_irq` waits on this address.
     thread_busy: bool,
 }
 
@@ -233,8 +193,7 @@ fn is_level(flags: u32) -> bool {
     flags & (IRQF_TRIGGER_HIGH | IRQF_TRIGGER_LOW) != 0
 }
 
-/// The irq thread of line slot `slot`: runs the thread function each time
-/// the primary wakes it, until `free_irq` stops it.
+/// Irq thread for slot `slot`: the thread function whenever the primary wakes it.
 fn irq_thread(e: &mut Env, slot: usize) -> i32 {
     loop {
         if e.kthread_should_stop() {
@@ -255,9 +214,7 @@ fn irq_thread(e: &mut Env, slot: usize) -> i32 {
         }
         let l = &mut e.irqs.lines[slot];
         l.thread_busy = false;
-        // irq_finalize_oneshot: the ACK the primary left owed, unless the
-        // line was disabled meanwhile (then the enable sends it) or the
-        // thread is due again.
+        // irq_finalize_oneshot: send the owed ACK unless disabled (the enable sends it) or the thread is due again.
         if l.depth == 0 && !l.thread_wake {
             e.irq_ack(slot);
         }
@@ -266,8 +223,7 @@ fn irq_thread(e: &mut Env, slot: usize) -> i32 {
 }
 
 impl Env {
-    /// Give the layer the server's line operations. Without a chip every
-    /// request fails with `-ENODEV`.
+    /// The server's line operations. Without a chip every request returns `-ENODEV`.
     pub fn set_irq_chip(&mut self, chip: IrqChip) {
         self.irqs.chip = Some(chip);
     }
@@ -277,11 +233,8 @@ impl Env {
         self.request_threaded_irq(irq, Some(handler), None, flags, name, dev_id)
     }
 
-    /// `request_threaded_irq`: 0, or `-EINVAL` (no handler at all; a NULL
-    /// primary without `IRQF_ONESHOT`; `IRQF_SHARED` with a zero `dev_id` or
-    /// with `IRQF_NO_AUTOEN`), `-EBUSY` (the line has an action),
-    /// `-ENODEV` (no chip), `-ENOMEM` (no line slot, or no free stack for
-    /// the thread), or the chip's bind error.
+    /// `request_threaded_irq`: 0, or `-EINVAL` (no handler, NULL primary without `IRQF_ONESHOT`,
+    /// `IRQF_SHARED` with `dev_id` 0 or `IRQF_NO_AUTOEN`), `-EBUSY`, `-ENODEV`, `-ENOMEM`, or the chip's bind error.
     pub fn request_threaded_irq(
         &mut self,
         irq: u32,
@@ -331,9 +284,7 @@ impl Env {
         0
     }
 
-    /// `free_irq`: the action's name, or `None` when the line has no action
-    /// with this `dev_id` (counted). Waits for a running thread function,
-    /// so from a task only when one may run; the line is left masked.
+    /// `free_irq`: the action's name, or `None` (counted) on a `dev_id` miss. Waits for the thread. The line stays masked.
     pub fn free_irq(&mut self, irq: u32, dev_id: usize) -> Option<&'static str> {
         let Some((slot, a)) = self.irqs.requested(irq).filter(|(_, a)| a.dev_id == dev_id) else {
             self.irqs.stats.misuse += 1;
@@ -346,8 +297,7 @@ impl Env {
             return None;
         }
         if let Some(id) = a.thread {
-            // The thread checks the stop request before anything else when
-            // it next runs, and nothing is due: no wait needed.
+            // The thread sees the stop request before anything else, and nothing is due.
             self.tasks.request_stop(id);
         }
         let l = &mut self.irqs.lines[slot];
@@ -367,18 +317,14 @@ impl Env {
         }
     }
 
-    /// `disable_irq`: [`Env::disable_irq_nosync`], then
-    /// [`Env::synchronize_irq`]. It may sleep, so atomic context is refused
-    /// (and counted) before the depth changes.
+    /// `disable_irq`: [`Env::disable_irq_nosync`], then [`Env::synchronize_irq`]. Atomic context is refused before the depth changes.
     pub fn disable_irq(&mut self, irq: u32) -> Result<(), LockError> {
         self.might_sleep()?;
         self.disable_irq_nosync(irq);
         self.synchronize_irq(irq)
     }
 
-    /// `enable_irq`: one level of disable less. At zero the line is live
-    /// again: an ACK owed meanwhile is sent, and a pending edge line's
-    /// handler is replayed in the next pass.
+    /// `enable_irq`: one level less. At zero, ACK if one is owed and replay a pending edge on the next pass.
     pub fn enable_irq(&mut self, irq: u32) {
         let Some((slot, a)) = self.irqs.requested(irq) else {
             self.irqs.stats.misuse += 1;
@@ -402,9 +348,7 @@ impl Env {
         }
     }
 
-    /// `synchronize_irq`: wait until no thread function of the line is
-    /// running or due. Refused from atomic context and from the line's own
-    /// thread (it would wait for itself).
+    /// `synchronize_irq`: wait until no thread function is running or due. Refused in atomic context and from the line's own thread.
     pub fn synchronize_irq(&mut self, irq: u32) -> Result<(), LockError> {
         self.might_sleep()?;
         let Some((slot, a)) = self.irqs.requested(irq) else { return Ok(()) };
@@ -418,10 +362,7 @@ impl Env {
         self.wait_on(chan(&self.irqs.lines[slot].thread_busy), busy)
     }
 
-    /// The server's `PORT_EVENT_IRQ` for `irq` (the event key it bound the
-    /// line with): the kernel has masked the line. Runs the primary handler
-    /// in hard-interrupt context, unless the line is disabled; the thread
-    /// it wakes runs in the next pass.
+    /// `PORT_EVENT_IRQ`: the kernel has masked the line. Runs the primary unless disabled; a woken thread runs next pass.
     ///
     /// # Panics
     ///
@@ -459,13 +400,11 @@ impl Env {
         }
     }
 
-    /// A replay is due.
     pub(crate) fn irq_replay_due(&self) -> bool {
         self.irqs.any_replay()
     }
 
-    /// Run the primary handler of a requested, enabled line; ACK or wake the
-    /// thread.
+    /// Non-oneshot: ACK before the thread runs. Oneshot stays masked until the thread returns.
     fn irq_handle(&mut self, slot: usize) {
         let l = self.irqs.lines[slot];
         let a = l.action.expect("irq_handle on a line without an action");
@@ -495,7 +434,6 @@ impl Env {
         }
     }
 
-    /// Send the owed ACK, if one is owed.
     fn irq_ack(&mut self, slot: usize) {
         let l = &mut self.irqs.lines[slot];
         if !core::mem::replace(&mut l.owed_ack, false) {
@@ -517,7 +455,6 @@ mod tests {
     const MS: u64 = 1_000_000;
     const STACK: usize = 64 * 1024;
 
-    /// What the fake chip saw, per test thread.
     #[derive(Default)]
     struct Chip {
         binds: Vec<u32>,
@@ -578,8 +515,7 @@ mod tests {
         let mut env = Box::new(Env::new());
         let mut v: Vec<Box<[u8]>> = (0..stacks).map(|_| vec![0u8; STACK].into_boxed_slice()).collect();
         for s in v.iter_mut() {
-            // SAFETY: each stack outlives the Env (field order of Fx), and the
-            // Env is boxed, so it does not move.
+            // SAFETY: each stack outlives the Env (`Fx` field order); the boxed Env does not move.
             unsafe { env.add_stack(s.as_mut_ptr(), s.len()) }.unwrap();
         }
         env.set_irq_chip(IrqChip { bind, ack });
@@ -598,8 +534,7 @@ mod tests {
         log("hard");
         IrqReturn::WakeThread
     }
-    /// Logs instead of asserting: a panic on a task's stack aborts the
-    /// whole test binary.
+    /// Logged, not asserted: a panic on a task's stack aborts the test binary.
     fn sleeping_thread(e: &mut Env, _: u32, _: usize) -> IrqReturn {
         log("thread");
         log(if !e.in_atomic() && e.msleep(2).is_ok() { "thread done" } else { "thread could not sleep" });
@@ -732,8 +667,7 @@ mod tests {
             e.disable_irq_nosync(irq);
             IrqReturn::Handled
         }
-        // Checked on the test's stack: a panic on a task's stack aborts the
-        // whole test binary.
+        // Logged, not asserted: a panic on a task's stack aborts the test binary.
         fn thread_syncs(e: &mut Env, irq: u32, _: usize) -> IrqReturn {
             log(if e.synchronize_irq(irq) == Err(LockError::Deadlock) { "deadlock refused" } else { "waited for itself" });
             IrqReturn::Handled
@@ -782,7 +716,6 @@ mod tests {
         e.run_once(2 * MS);
         e.run_once(4 * MS);
         assert_eq!(e.irqs.stats().threads_run, 2);
-        // The second wake was taken while the first run slept.
         assert!(take_log().iter().filter(|s| **s == "thread").count() == 2);
     }
 

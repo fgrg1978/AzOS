@@ -21,7 +21,7 @@ dependencies = [
 name = "azos_chaos"
 version = "0.1.0"
 dependencies = [
- "azos_limits",
+ "azos_limits_core",
 ]
 
 [[package]]
@@ -33,7 +33,7 @@ name = "azos_decision"
 version = "0.1.0"
 dependencies = [
  "azos_common",
- "azos_limits",
+ "azos_limits_core",
 ]
 
 [[package]]
@@ -63,6 +63,9 @@ dependencies = [
 [[package]]
 name = "azos_drvkit"
 version = "0.1.0"
+dependencies = [
+ "azos_dma",
+]
 
 [[package]]
 name = "azos_idl"
@@ -116,12 +119,47 @@ name = "azos_limits"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+ "azos_limits_core",
  "sha2",
+]
+
+[[package]]
+name = "azos_limits_core"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+]
+
+[[package]]
+name = "azos_limits_drivers"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+ "azos_limits_core",
+]
+
+[[package]]
+name = "azos_limits_drivers_sys"
+version = "0.1.0"
+dependencies = [
+ "azos_limits_drivers",
+ "azos_limits_sys",
+]
+
+[[package]]
+name = "azos_limits_sys"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+ "azos_limits_core",
 ]
 
 [[package]]
 name = "azos_rings"
 version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
 
 [[package]]
 name = "azos_scsi"
@@ -141,7 +179,7 @@ dependencies = [
  "azos_drv_api",
  "azos_drvkit",
  "azos_idl",
- "azos_limits",
+ "azos_limits_drivers_sys",
  "azos_rings",
  "azos_scsi",
 ]
@@ -153,7 +191,7 @@ dependencies = [
  "azos_decision",
  "azos_devif",
  "azos_input_wire",
- "azos_limits",
+ "azos_limits_drivers",
  "azos_rings",
  "azos_usb",
 ]

@@ -597,8 +597,7 @@ pub fn try_task_create_init(
                     );
                     // K-C26 provenance — see `Task::ready_site`.
                     task.ready_site.store(
-                        crate::task::ready_site::CREATE
-                            | ((current_cpu_id() as u8) << 4),
+                        crate::task::ready_site::at(crate::task::ready_site::CREATE, current_cpu_id()),
                         Ordering::Relaxed,
                     );
                     task.wait_reason.store(WaitReason::None);
@@ -1926,7 +1925,7 @@ pub fn rebalance_from_offline_cpus(online: usize, _total: usize) -> usize {
                 // K-C26 discriminator 2: the task is already `Ready`; a
                 // refusal here strands it in no queue. Counted, not ignored.
                 task.ready_site.store(
-                    crate::task::ready_site::REBALANCE | ((target_cpu as u8) << 4),
+                    crate::task::ready_site::at(crate::task::ready_site::REBALANCE, target_cpu),
                     Ordering::Relaxed,
                 );
                 if !cpu_enqueue_locked(target_cpu, idx) {
@@ -2066,7 +2065,7 @@ unsafe fn move_ready_task(idx: usize) {
     task.context.tp = target as CtxReg;
     hist_reaccount(idx);
     task.ready_site.store(
-        crate::task::ready_site::REBALANCE | ((target as u8) << 4),
+        crate::task::ready_site::at(crate::task::ready_site::REBALANCE, target),
         Ordering::Relaxed,
     );
     if !cpu_enqueue_locked(target, idx) {

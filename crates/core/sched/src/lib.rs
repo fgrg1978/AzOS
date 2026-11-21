@@ -31,8 +31,10 @@ pub use task_hooks::{install_task_hooks, view_hook, TaskHooks};
 /// ASIDs with generations; the switch-time TLB keep/flush decision.
 pub mod asid;
 /// The resource-partition tag follows the task: the per-hart cache and the
-/// fit rule of the switch-time write (Ssqosid `srmcfg` and its peers).
+/// tag rule of the switch-time write (Ssqosid `srmcfg`, MPAM, RDT).
 pub mod qos;
+/// Time protection between opted-in Domains: the switch-time flush, pad and record.
+pub mod timeprot;
 pub mod swcensus;
 /// ktest only: the hart-id-then-table reads of the fixed sites are masked.
 #[cfg(feature = "ktest")]
@@ -156,7 +158,7 @@ pub fn wakelat_ipi() -> (u32, u32, u32) { scheduler::wakelat::ipi_read() }
 #[cfg(feature = "ipc-census")]
 pub fn wakelat_ipi_recv() { scheduler::wakelat::ipi_recv() }
 
-/// `(tid, ready_site_byte, hart, b1, b2, b4, b8)` — see `scheduler::wakelat`.
+/// `(tid, ready_site_tag, hart, b1, b2, b4, b8)` — see `scheduler::wakelat`.
 #[cfg(feature = "ipc-census")]
 pub fn wakelat_worst() -> (u32, u32, u32, u32, u32, u32, u32) {
     scheduler::wakelat::worst()

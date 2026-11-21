@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The envelope rule of an effect a task asks for on its own account, the
-//! privacy effects: capturing the room's sound (`mic`, `Sound` capture) and
-//! its picture (`cam`, `Frame`). **Default-deny**: a scheduler class has the
-//! effect only when an `[envelope.NAME]` row of that kind names the class at a
-//! level other than `contained`. No row, no topology, or a task seeded from no
-//! row: no effect, and the refusal is a decision record.
+//! The envelope rule for `mic` and `cam`. Default-deny: a class has the effect
+//! only when an `[envelope.NAME]` row names it at a level other than `contained`.
 
 use azos_topology::{EffectKind, EnvelopeSpec, MaybeStr};
 #[cfg(test)]
@@ -60,9 +56,7 @@ pub fn clear_withheld() {
     }
 }
 
-/// Is the effect `kind` admitted for task `tid`'s scheduler class? Without an
-/// installed topology there is no row to grant it, and a task seeded from no
-/// row has no class: no.
+/// Is effect `kind` admitted for `tid`'s class? No topology, or no row, grants nothing.
 pub fn task_has(kind: EffectKind, tid: u32) -> bool {
     #[cfg(test)]
     if WITHHELD.iter().any(|(k, t)| t.load(Ordering::Acquire) == tid && k.load(Ordering::Acquire) == kind as u32) {

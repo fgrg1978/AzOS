@@ -1,57 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The mappings of an address space: which object backs each reserved range,
-//! from which page of it, with which permission.
+//! Which object backs each reserved range of an address space, from which
+//! page, with which permission. Sorted and non-overlapping.
 //!
-//! Plain data: no page table, no lock, no allocator. One set lives in each
-//! address space (`crate::aspace`), and [`crate::pager`] runs the fault path
-//! that consults it; everything here is arithmetic over sorted,
-//! non-overlapping ranges, so the host tests pull this file in with `#[path]`
-//! and exercise the real code.
+//! A mapping is readable, and writable or not. It is never executable
+//! (`PROT_EXEC` is refused before a mapping exists). `PROT_NONE` is not a
+//! mapping.
 //!
-//! A mapping says three things about every page in `[start, end)`: that it is
-//! reserved (and, under the reserve-time charging model, already paid for),
-//! the permission its page gets when it is installed, and which page of which
-//! object it is ([`Backing`], [`Mapping::off`]). What a page holds is the
-//! object's business: an anonymous object's slots (`crate::anon_obj`), a file
-//! window's page cache.
-//!
-//! The permission model is deliberately narrow: a mapping is readable, and
-//! writable or not. It is never executable (W^X: `mmap` and `mprotect` refuse
-//! `PROT_EXEC` before a mapping is made), and a `PROT_NONE` range is not a
-//! mapping at all.
-//!
-//! **Anonymous mappings.** `obj` is the address of the space's own object,
-//! whose pages are numbered by address (`off` is the page number of `start`).
-//! Neighbours fold when they are consecutive pages of one object with one
-//! permission: a cut (`munmap`, `mprotect`) leaves pieces of the same object,
-//! and the pager maps a new range next to an anonymous mapping as more pages
-//! of its object, so a task that only grows its mappings, up or down, holds
-//! one record.
-//!
-//! **File mappings.** A [`Backing::File`] mapping is one piece of a file
-//! mapping: `obj` names the page-cache object (a `MemKind::Paged` MemObj, one
-//! per 64-page window of a file) and `off` is the page within it. One record is
-//! one piece of one `mmap` call, so the records never fold (a neighbour with
-//! the next pages of the same object is still another mapping) and a cut may
-//! only take whole ones ([`MapSet::whole_cut_ok`]): the page cache counts
-//! mappings, and one that split in two would be counted once.
-//!
-//! **Shared-object mappings.** A [`Backing::Obj`] mapping is a named shared
-//! object (`SYS_MO_MAP`) mapped by this space: the object's frames are mapped
-//! as they are, and the object's own list of mappers (its holder table) is the
-//! reverse map reclaim, revoke and teardown reach this space's leaves by. A
-//! shared file mapping is the same thing for a cache object. Like a file
-//! piece, one goes whole or not at all, and the space never owns the frames.
-//!
-//! **Physical ranges.** A [`Backing::Phys`] mapping is a range of physical
-//! memory the allocator does not hand out: a device's registers, a page the
-//! kernel owns and lends (the vDSO, a ring, the notify page), a boot-reserved
-//! run. It has no pages to supply, count or reclaim, so its object is the
-//! record itself: `off` is the first frame number, and `mem` says how the CPU
-//! caches the range. The leaves are made with the mapping and go with it, and
-//! the owner of the range frees it (or nobody does). It is never executable,
-//! never copy-on-write, and not inherited by a fork unless `inherit` says so.
+//! Anonymous neighbours fold when they are consecutive pages of one object
+//! with one permission (`off` is the page number of `start`). File,
+//! shared-object, and physical mappings never fold, and a cut takes them
+//! whole ([`MapSet::whole_cut_ok`]): the page cache counts mappings, so a
+//! split would be counted once. The space does not own those frames. A
+//! physical range's `off` is its first frame number; a fork inherits it
+//! only when `inherit` is set.
 
 use azos_arch_api::{MemType, PAGE_SHIFT};
 
@@ -61,10 +23,8 @@ pub enum Backing {
     /// The address space's own anonymous object, by address
     /// (`crate::anon_obj::AnonObj`): zero-filled on first touch.
     Anon { obj: usize },
-    /// A window of a file, through its page cache: the packed reference of the
-    /// page-cache object, and `MAP_SHARED`. A shared mapping's pages are the
-    /// cache's own frames, written back to the file; a private one holds a
-    /// copy of each page it touched, owned and charged like anonymous memory.
+    /// A file window: packed page-cache reference, and `MAP_SHARED`. Shared
+    /// pages are the cache's frames; a private mapping holds its own copies.
     File { obj: u32, shared: bool },
     /// A named shared object (`SYS_MO_MAP`): its packed reference. The pages
     /// are the object's own frames, mapped when the mapping was made.
@@ -97,9 +57,8 @@ impl Mapping {
         Mapping { start, end, write, backing: Backing::File { obj, shared }, off }
     }
 
-    /// A mapping of a named shared object: pages `off..` of `obj`. Its access
-    /// is the object's booking of it (`MemHolder::map_write`, which a protect
-    /// changes together with the leaves), so `write` is not kept here.
+    /// Pages `off..` of a named shared object. Write permission lives on the
+    /// object's holder (`MemHolder::map_write`), not here.
     pub const fn obj(start: usize, end: usize, obj: u32, off: usize) -> Self {
         Mapping { start, end, write: false, backing: Backing::Obj { obj }, off }
     }
@@ -118,16 +77,14 @@ impl Mapping {
         }
     }
 
-    /// Are the pages the mapping maps another owner's frames, which this space
-    /// maps and never frees (a shared file's cache frames, a shared object's,
-    /// a physical range)?
+    /// Another owner's frames: this space maps them and never frees them.
     #[inline(always)]
     pub const fn maps_shared_frames(&self) -> bool {
         matches!(self.backing, Backing::File { shared: true, .. } | Backing::Obj { .. } | Backing::Phys { .. })
     }
 
-    /// Does a fork give the child this mapping? The task's own memory is cloned
-    /// into it; of the other owners' frames, only a physical range that says so.
+    /// Does a fork give the child this mapping? Own memory is cloned; of other
+    /// owners' frames, only a physical range that says so.
     ///
     /// Canary `phys-inherit-ignored-canary`: a range does the opposite of what it says.
     #[inline(always)]
@@ -139,10 +96,8 @@ impl Mapping {
             }
     }
 
-    /// Does the task pay for this mapping's pages when it reserves them (and
-    /// get the charge back when they go)? A shared mapping maps frames of the
-    /// page cache or of a shared object, memory the task never owns: it is not
-    /// charged, and neither is anything of it discharged.
+    /// Reserve-time charge. Shared mappings are not the task's memory, so they
+    /// are neither charged nor discharged.
     pub const fn charged(&self) -> bool {
         !self.maps_shared_frames()
     }
@@ -160,9 +115,7 @@ impl Mapping {
         self.off + ((va - self.start) >> PAGE_SHIFT)
     }
 
-    /// May `next` (which starts where this one ends) be folded into this one?
-    /// The next pages of the same anonymous object with the same permission. A
-    /// file mapping never folds: it is one piece of one `mmap` (module doc).
+    /// Next pages of the same anonymous object, same permission. Files never fold.
     fn joins(&self, next: &Mapping) -> bool {
         matches!((self.backing, next.backing), (Backing::Anon { obj: a }, Backing::Anon { obj: b }) if a == b)
             && self.end == next.start

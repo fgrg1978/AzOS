@@ -1,22 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// ARP layer — port of net/arp.c
+/// ARP request/reply and a cache per interface.
 ///
-/// ARP request/reply + a 16-entry cache **per interface** (see `ip.rs`,
-/// "Interfaces and routes"): the same address can be a different host on
-/// another link, an answer on one link says nothing about another, and a
-/// flood on one link cannot evict the gateway of another. A function that is
-/// handed the MAC of the link a frame ARRIVED on (`handle`) finds the
-/// interface by it; a question about an address (`send_request`,
-/// `lookup_solicited_verified` — TCP's dial asks with the primary's MAC for a
-/// peer on any link) goes out on the link the route to that address leaves
-/// by, as that link, and only a destination no route covers falls back to the
-/// link that owns the MAC the caller passed; the `_on` functions take the
-/// interface number; and `lookup`/`insert`/`lookup_solicited`, which carry
-/// only an address, ask the route table which link reaches it. Eviction is least-recently-INSERTED,
-/// not LRU: `ArpEntry::age` is a monotonic insertion counter that `get`
-/// (what `lookup` calls) never refreshes, so a busy entry nobody re-inserts
-/// ages out exactly as fast as an idle one.
+/// The same address can be a different host on another link, and a flood on
+/// one link must not evict another's gateway. `handle` uses the arrival MAC.
+/// A question goes out on the route's link; only an unrouted destination falls
+/// back to the caller's MAC. Eviction is least-recently inserted: `age` is an
+/// insertion counter that `get` never refreshes.
 
 use azos_sync::SpinLock;
 use super::ethernet::{self, ETH_TYPE_ARP, MAC_BROADCAST};
@@ -111,21 +101,9 @@ const ARP_REACHABLE_TICKS: u64 = 30 * azos_time::TIMER_FREQ;
 
 /// The ARP cache as a data structure, independent of the machine's live one.
 ///
-/// **Public so it can be measured and exercised without touching
-/// the ARP caches.** `crates/lib/bench/src/net.rs` once benchmarked
-/// `arp::insert` — the global — on every boot: 100 iterations x 5 repeats of
-/// `insert([10, 0, 2, i], TEST_MAC)` into a 16-entry LRU table, which wiped
-/// every real entry several times over and, at `i == 2`, replaced the SLIRP
-/// gateway's MAC (`10.0.2.2`) with a fabricated one. It did that while
-/// `net-poll` was live on another hart.
-///
-/// The visible consequence was three layers away and looked like a transport
-/// bug: ring 3's `companion_client` connected, its first data segment hit
-/// `ip::send` -> `arp::lookup` miss -> `-1`, and `tcp::send_data` reports that
-/// as a fatal error, so a healthy `Established` connection was torn down.
-///
-/// A benchmark must not mutate the machine it measures. The bench now builds
-/// one of these on its own stack, which is the same code and the same layout.
+/// Public so a benchmark can exercise this layout on its own stack. `insert`
+/// into the live table evicts real bindings, including the gateway, while
+/// `net-poll` is running.
 pub struct ArpCache {
     entries: [ArpEntry; ARP_CACHE_SIZE],
     tick:    u32,
@@ -189,12 +167,8 @@ impl ArpCache {
     /// resolution evict the gateway, which was inserted at boot and is
     /// therefore always the oldest entry in the table.
     pub fn insert(&mut self, ip: [u8; 4], mac: [u8; 6]) {
-        // NUD reachable-time: stamped with the REAL clock, not `self.tick`
-        // (an insertion-order counter with no relationship to wall time —
-        // see `age`'s own doc). A test-only cache reset starts this at 0,
-        // which reads as "ancient" against any nonzero clock, the safe
-        // direction: a fresh test cache re-verifies on first use rather
-        // than skipping verification because 0 looked recent.
+        // Wall clock, not `self.tick` (an insertion counter). A reset leaves 0,
+        // which reads as ancient, so a fresh test cache re-verifies.
         let now = azos_time::now();
         if let Some(i) = self.find(&ip) {
             self.entries[i].mac = mac;
@@ -221,26 +195,14 @@ impl ArpCache {
         (0..ARP_CACHE_SIZE).find(|&i| !self.entries[i].valid)
     }
 
-    /// Learn a binding NOBODY ASKED FOR — the sender of a request for our
-    /// address. Never overwrites, never evicts.
+    /// Learn a binding nobody asked for: the sender of a request for us.
+    /// Never overwrites a different MAC, never evicts.
     ///
-    /// **Why both.** This used to be a plain [`insert`], and a request is
-    /// something anyone on the segment can send, with any `spa`:
-    ///
-    /// * **Overwrite** — one 42-byte request with `spa = <gateway>` and
-    ///   `sha = <attacker>` rewrote the gateway's MAC, and `arp_resolved` then
-    ///   flushed every frame queued for that address to the attacker. The whole
-    ///   `ARP_PENDING` defence guarded only the reply arm; this arm walked
-    ///   around it.
-    /// * **Evict** — fifteen requests with distinct `spa`s filled the table and
-    ///   the LRU dropped the entries in constant use, because `get` never
-    ///   refreshes `age` and the gateway is the oldest insert there is.
-    ///
-    /// A learn nobody asked for must not displace one we did. A MAC that
-    /// DIFFERS from the cached one is not simply refused, though: the caller
-    /// asks the question itself (see `handle`), so a peer whose NIC really did
-    /// change proves it through the pending path — and an attacker has to win
-    /// a race against the genuine answer instead of sending one frame.
+    /// Anyone on the segment can send a request with any `spa`. Overwrite would
+    /// retarget the gateway and flush `arp_resolved`'s queue there; eviction
+    /// would drop the entries in constant use, since `get` never refreshes
+    /// `age`. A conflicting MAC is [`UnsolicitedLearn::Conflict`]: `handle`
+    /// asks, so a real NIC change wins the pending race instead of one frame.
     pub fn learn_unsolicited(&mut self, ip: [u8; 4], mac: [u8; 6]) -> UnsolicitedLearn {
         if let Some(i) = self.find(&ip) {
             if self.entries[i].mac != mac {
@@ -307,8 +269,6 @@ fn link_for(ip: &[u8; 4]) -> Option<IfIndex> {
     ip::route(ip).map(|e| e.ifindex)
 }
 
-// ── Outstanding-request table (anti-poisoning) ───────────────────────────────
-
 /// One address we have asked about and not yet had answered.
 #[derive(Clone, Copy)]
 struct PendingArp {
@@ -323,14 +283,11 @@ impl PendingArp {
     }
 }
 
-/// Addresses we have an ARP request outstanding for.
+/// Addresses with an ARP request outstanding.
 ///
-/// This is the state the old "replies for IPs we never queried are ignored"
-/// comment described but that no code kept: without it, `tpa == our_ip` is
-/// true of ANY unsolicited reply sent to us, so a single crafted reply with
-/// `spa = <gateway>` rewrote the gateway entry and redirected every packet we
-/// route off-link.  A reply is now only learned if it answers a question we
-/// actually asked, recently.
+/// `tpa == our_ip` is true of any reply addressed to us. Without this table
+/// one reply with `spa` set to the gateway rewrites that entry. A reply is
+/// learned only if it answers a question we asked, recently.
 static ARP_PENDING: [SpinLock<[PendingArp; ARP_PENDING_SIZE]>; MAX_IFS] =
     [const { SpinLock::new([PendingArp::new(); ARP_PENDING_SIZE]) }; MAX_IFS];
 
@@ -373,29 +330,10 @@ fn record_pending(ifindex: IfIndex, ip: &[u8; 4], now: u64) {
     p[idx] = PendingArp { ip: *ip, sent: now, valid: true };
 }
 
-/// Consume an outstanding request for `ip`.
+/// Whether a question about `ip` is outstanding and fresh.
 ///
-/// Returns true only if we asked about `ip` within `ARP_PENDING_TTL_TICKS`.
-/// The entry is retired on a match so that the answer cannot be replayed
-/// later by a third party — a second, genuine reply for an address already in
-/// the cache is simply redundant.
-///
-/// Re-verified (claims_check audit): the find-and-invalidate
-/// above runs entirely under `ARP_PENDING.lock()`, so a second hart racing
-/// a duplicate reply for the same `ip` cannot observe `valid == true` twice
-/// — there is no window between the freshness check and `p[i].valid =
-/// false` for a second caller to land in. `valid` is cleared unconditionally
-/// (even when `fresh` is false), so a late, non-fresh reply also consumes
-/// the slot rather than leaving it available to a later replay. This does
-/// NOT cover `handle`'s other admission path: an inbound ARP *request*
-/// (`is_request_for_us`) is learned unconditionally without touching
-/// `ARP_PENDING` at all — that path is deliberate (RFC 826 neighbour
-/// discovery) and out of `take_pending`'s scope, not a bypass of it.
-/// Is a question about `ip` already outstanding and fresh?
-///
-/// Rate-limits the verification request `handle` sends on a conflicting
-/// request: without it a peer repeating the same conflict every frame makes
-/// the robot broadcast an ARP request per frame.
+/// Rate-limits the probe `handle` sends on a conflict: a peer repeating it
+/// every frame would otherwise make us broadcast a request per frame.
 fn pending_is_fresh(ifindex: IfIndex, ip: &[u8; 4], now: u64) -> bool {
     let Some(p) = pending(ifindex) else { return false };
     let p = p.lock();
@@ -404,6 +342,11 @@ fn pending_is_fresh(ifindex: IfIndex, ip: &[u8; 4], now: u64) -> bool {
     })
 }
 
+/// Consume the outstanding question for `ip`. True only if it is still fresh.
+///
+/// `valid` is cleared under the lock even when the question has expired, so a
+/// late reply cannot be replayed and a second hart cannot observe it twice.
+/// Inbound requests are a different path (RFC 826): they do not come through here.
 fn take_pending(ifindex: IfIndex, ip: &[u8; 4], now: u64) -> bool {
     let Some(p) = pending(ifindex) else { return false };
     let mut p = p.lock();
@@ -430,50 +373,41 @@ pub fn lookup_on(ifindex: IfIndex, ip: &[u8; 4]) -> Option<[u8; 6]> {
     table(ifindex)?.lock().get(ip)
 }
 
-/// Like [`lookup`], but a binding [`learn_unsolicited`] planted from an
-/// inbound request nobody asked about does not count.
+/// [`lookup`], ignoring a binding [`learn_unsolicited`] planted.
 ///
-/// a dial's first packet used to trust whatever [`lookup`]
-/// returned, including an unsolicited entry — so one crafted request,
-/// claiming to be the peer we are about to dial, sent before that dial,
-/// steered the SYN to the attacker with no race to win at all (the real
-/// answer never even got asked for). `resolve_peer_mac` (`tcp.rs`) uses this
-/// instead, so an unsolicited entry no longer short-circuits resolution: a
-/// fresh, solicited request always goes out, and the attacker now has to
-/// win the same race the reply path already makes them win against a
-/// CONFLICTING entry (`ARP_PENDING`'s `take_pending`) — a real improvement
-/// over "nothing to race against at all", though not a defence against an
-/// on-link attacker who answers every single request faster than the real
-/// host (RFC 826 has no authentication; neither does Linux's ARP).
+/// A dial that trusted [`lookup`] would send its SYN to whoever forged a
+/// request first, with no question asked. This forces a solicited request.
+/// An on-link attacker who answers faster than the real host still wins:
+/// RFC 826 authenticates nothing.
 #[wcet(10_us)]
 pub fn lookup_solicited(ip: &[u8; 4]) -> Option<[u8; 6]> {
     table(link_for(ip)?)?.lock().get_solicited(ip)
 }
 
-/// Like [`lookup_solicited`], but for a caller about to DIAL — open a
-/// fresh connection, or otherwise about to trust this MAC for new traffic
-/// — rather than one merely routing an already-open flow.
+/// [`lookup_solicited`] for a caller about to open a connection.
 ///
-/// NUD reachable-time aging (the coordinator's second ask, alongside M26):
-/// a solicited entry past [`ARP_REACHABLE_TICKS`] is still RETURNED — a
-/// NIC does not usually change mid-session, and refusing it here would
-/// just make every dial after 30 s of idle pay a full round trip again —
-/// but a unicast probe (straight to the cached MAC, not broadcast) goes
-/// out alongside it, so a MAC that DID change (new hardware, a moved DHCP
-/// lease) is caught and corrected by the time the NEXT dial reads this
-/// cache, rather than staying trusted forever once solicited once.
-/// `pending_is_fresh` rate-limits it: a caller that dials the same address
-/// repeatedly while stale does not re-probe on every single call, the same
-/// discipline `handle`'s own conflict-verification already uses.
+/// A solicited entry past [`ARP_REACHABLE_TICKS`] is still returned — refusing
+/// it would make every dial after a quiet stretch pay a round trip — and a
+/// unicast probe goes out with it, so a MAC that changed is corrected before
+/// the next dial. [`pending_is_fresh`] stops a repeat dial from probing every call.
 pub fn lookup_solicited_verified(
     our_mac: &[u8; 6], our_ip: &[u8; 4], ip: &[u8; 4],
 ) -> Option<[u8; 6]> {
     let (ifindex, our_mac, our_ip) = question_link(our_mac, our_ip, ip)?;
+    lookup_solicited_verified_on(ifindex, &our_mac, &our_ip, ip)
+}
+
+/// [`lookup_solicited_verified`] in the cache of link `ifindex`: what
+/// `ip::send` asks, so a datagram never leaves for a MAC nobody was asked
+/// about.
+pub fn lookup_solicited_verified_on(
+    ifindex: IfIndex, our_mac: &[u8; 6], our_ip: &[u8; 4], ip: &[u8; 4],
+) -> Option<[u8; 6]> {
     let now = azos_time::now();
     let found = table(ifindex)?.lock().get_solicited_with_age(ip, now);
     if let Some((mac, stale)) = found {
         if stale && !pending_is_fresh(ifindex, ip, now) {
-            send_request_unicast(ifindex, &our_mac, &our_ip, ip, &mac);
+            send_request_unicast(ifindex, our_mac, our_ip, ip, &mac);
         }
         return Some(mac);
     }
@@ -517,12 +451,8 @@ fn send_request_unicast(
 /// Insert or update an ARP cache entry.
 /// Test-only: forget every learned address and every outstanding question.
 ///
-/// Exists because a host suite that resets only what it thinks it touched is
-/// order-dependent: one test that learns `10.0.0.45` makes the next test's
-/// `ip::send` to that address RESOLVE instead of queueing, and the failure
-/// shows up as a count that is short by one, in whichever test the runner
-/// happened to schedule second. Measured — the same suite gave 5/1 and then
-/// 6/0. A precondition has to be stated, not inherited.
+/// Empty every cache and pending table. A test that leaves an entry makes the
+/// next test's `ip::send` resolve instead of queue, and the counts depend on order.
 pub fn cache_reset_for_test() {
     for t in &ARP_TABLES { *t.lock() = ArpCache::new(); }
     for p in &ARP_PENDING {
@@ -556,17 +486,11 @@ pub fn forget(ip: &[u8; 4]) {
     }
 }
 
-/// Handle an incoming ARP packet (called after stripping ETH header).
-/// `our_mac` and `our_ip` are this host's addresses.
+/// An ARP packet after the Ethernet header.
 ///
-/// Cache-poisoning hardening: only learn (spa→sha) if the packet is
-/// genuinely related to us — either a request asking about our IP
-/// (legitimate neighbour discovery) or a reply to a request WE sent and
-/// have not yet had answered (`ARP_PENDING`).
-///
-/// The `tpa == our_ip` test alone is not that property: every unsolicited
-/// reply an attacker addresses to us satisfies it.  That is the hole this
-/// function's comment used to claim was closed while the code left it open.
+/// Learn `spa → sha` only for a request about our address, or a reply to a
+/// question still in [`ARP_PENDING`]. `tpa == our_ip` is true of any reply
+/// addressed to us.
 pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
     // The packet arrived on the link that owns `our_mac`; every cache and
     // question below is that link's. A MAC no interface holds is not ours.
@@ -615,8 +539,7 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
     //     so we want their MAC to send the reply), OR
     //   - they're answering a question we asked: the reply is addressed to us
     //     AND `spa` matches a live entry in `ARP_PENDING`.
-    // Gratuitous ARPs, and replies for IPs we never queried, are ignored —
-    // and now that is enforced, not merely asserted.
+    // Gratuitous ARPs, and replies for IPs we never queried, are ignored.
     // An unconfigured host (0.0.0.0) holds no address anyone can ask about or
     // answer to, so neither arm may match on `tpa == 0.0.0.0`.
     let configured        = *our_ip != zero_ip;
@@ -724,25 +647,4 @@ fn send_reply(our_mac: &[u8; 6], our_ip: &[u8; 4], dst_mac: &[u8; 6], dst_ip: &[
     let mut frame = [0u8; ethernet::EthHdr::SIZE + ARP_PKT_SIZE];
     ethernet::build(&mut frame, dst_mac, our_mac, ETH_TYPE_ARP, &arp_buf);
     let _ = super::net_raw_send(&frame);
-}
-
-/// Print the ARP caches, one block per interface that has entries.
-pub fn dump() {
-    azos_records::kconsoleln!("[ARP] Cache:");
-    for (n, t) in ARP_TABLES.iter().enumerate() {
-        let t = t.lock();
-        for i in 0..ARP_CACHE_SIZE {
-            if t.entries[i].valid {
-                let ip  = &t.entries[i].ip;
-                let mac = &t.entries[i].mac;
-                let name = ip::iface_name(n as IfIndex + 1);
-                azos_records::kconsoleln!(
-                    "[ARP]   {}{}  {}.{}.{}.{} -> {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                    core::str::from_utf8(&name[..3]).unwrap_or("?"), name[3] as char,
-                    ip[0], ip[1], ip[2], ip[3],
-                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-                );
-            }
-        }
-    }
 }

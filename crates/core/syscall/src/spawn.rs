@@ -367,6 +367,13 @@ pub fn spawn_path_ex(
             );
             return SpawnEx::Failed(azos_abi::error::Status::Denied.to_syscall_ret());
         }
+        if !crate::topo_sched::partition_admissible(mem) {
+            azos_records::kwarn!(
+                "[SPAWN][QOS] REFUSED {}: its row's partition {} cannot be isolated here (QOS_PARTITION_REFUSE)",
+                plan.profile.image, mem.partition,
+            );
+            return SpawnEx::Failed(azos_abi::error::Status::Denied.to_syscall_ret());
+        }
         // The row's personality makes the child one of its tasks, decided
         // here so it is in the slot before the child is runnable. A row naming
         // a personality this build leaves out is refused, never run native.

@@ -1,66 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-CPU magazine cache of fixed size classes: the kernel heap. `kheap.rs`
-//! routes every small `GlobalAlloc` request here and takes the slabs from the
-//! page allocator; requests above the largest class are page runs.
+//! Per-CPU magazine cache of fixed size classes. `kheap` routes small
+//! allocations here; larger requests are page runs.
 //!
-//! Three layers, after Bonwick's magazines (USENIX 2001) and Linux SLUB:
+//! 1. Per-CPU `loaded` and `prev` magazines: a stack of free pointers, no
+//!    lock, interrupts masked ([`Backing::irq_off`]) so a handler on this CPU
+//!    cannot re-enter and the task cannot migrate. That window is the fast
+//!    path plus at most one magazine of slab work, never a heap walk.
+//! 2. Depot, under the class lock. At its cap a full magazine is flushed to
+//!    its slabs instead of growing the depot.
+//! 3. Slabs: power-of-two, size-aligned. `ptr & !(slab_bytes - 1)` finds the
+//!    slab; [`SlabHdr`] sits in the last [`HDR`] bytes. Empty slabs past
+//!    `KEEP_EMPTY` return to the heap.
 //!
-//! 1. **Per-CPU magazines.** Each CPU holds, per class, a `loaded` and a
-//!    `prev` magazine: a stack of free object pointers. Alloc pops `loaded`,
-//!    free pushes it; both are O(1), take no lock, and touch only the
-//!    calling CPU's line. They run with the CPU's interrupts masked
-//!    ([`Backing::irq_off`]), which is what makes them safe against an
-//!    interrupt handler that allocates on the same CPU and keeps the task
-//!    from migrating mid-operation. That masked window is the fast path
-//!    plus, on a miss, at most one magazine's worth of slab work: never a
-//!    heap walk (below).
-//! 2. **Depot.** Per class, under that class's lock: full magazines (at most
-//!    `DEPOT_MAGS`) and empty ones, exchanged with a CPU as in Bonwick: a CPU
-//!    whose two magazines are empty takes a full one, a CPU whose two are
-//!    full takes an empty one. A depot at its cap is not grown: a full
-//!    magazine is flushed back to its slabs instead.
-//! 3. **Slabs.** Power-of-two chunks taken from the backing heap, aligned to
-//!    their size, objects from the base, a [`SlabHdr`] in the last [`HDR`]
-//!    bytes: `ptr & !(slab_bytes - 1)` finds an object's slab on free, with
-//!    no lookup table. A slab whose last object comes back is returned to
-//!    the heap once its class keeps `KEEP_EMPTY` empty slabs, so memory a
-//!    burst of small objects used goes back to the large allocations.
+//! Magazines are objects of [`MAGC`], so the backing only sees slab-sized
+//! blocks. A cross-CPU free pushes the local magazine; slabs move only under
+//! the class lock.
 //!
-//! Magazines themselves are objects of an internal class ([`MAGC`]) with
-//! slabs of their own, so the backing only ever sees slab-sized, slab-aligned
-//! blocks from this layer.
+//! A heap allocation restores the caller's interrupt state first, then starts
+//! over (the task may have moved CPU). A caller that arrived already masked
+//! reaches the heap masked and never returns slabs: the backing refuses
+//! rather than deadlocks on a heap lock this hart holds.
 //!
-//! **Cross-CPU free** needs nothing special: a magazine holds any free object
-//! of its class, and slabs are reached only under the class lock.
-//!
-//! **Heap walks are never made with interrupts masked by this code.** A slab
-//! is allocated from the heap with the caller's interrupt state restored
-//! first, then the operation starts over (the task may have moved CPU). A
-//! caller that arrived with interrupts already masked (an interrupt handler,
-//! an `irqsave` section) reaches the heap masked, as it did before this layer
-//! existed, and never returns slabs to it; the kernel backing refuses rather
-//! than deadlocks when that hart already holds the heap lock.
-//!
-//! **Hardening** (Kconfig `SLAB_HARDENED`, `ALLOC_RANDOM`; [`Params::HARDENED`],
-//! [`Params::RANDOM`]). The link a free object keeps in its first word is
-//! stored as `next ^ key ^ byteswap(its own address)` with a key per slab page;
-//! a pop checks the decoded link names an object of the same slab, a free
-//! checks the pointer is one and is not the one freed last, and the slab list
-//! unlinks only a slab both of whose neighbours link back to it. Each failure
-//! panics with the addresses (release builds too: the panic is the crash-log
-//! record). With `RANDOM`, a new slab hands its never-used objects out from a
-//! random start in a random step coprime with the object count, drawn per
-//! page, so lazy carving stays O(1). The key and the draw come from
-//! [`Backing::entropy`]; where it has none, a counter mixed with the page
-//! address stands in (still defeats a blind overwrite, not a guess).
-//!
-//! **Refusal stays a refusal.** Every path that cannot get memory returns
-//! null; nothing here panics on exhaustion. The debug checks (poison and red
-//! zone, `P::DEBUG`) panic on the corruption they find, which is their purpose.
-//!
-//! The module depends on `core` only and is pulled into `tests/host/mm-tests`
-//! with `#[path]`, so the host suite runs this exact code.
+//! With `SLAB_HARDENED` a free link is `next ^ key ^ byteswap(address)`, one
+//! key per slab page. Pop, free, and unlink check it; a failure panics in
+//! release builds too. `ALLOC_RANDOM` carves from a random coprime step so
+//! carving stays O(1). No entropy: a counter mixed with the page address
+//! (stops a blind overwrite, not a guess). Exhaustion returns null. Poison
+//! and red zones (`P::DEBUG`) panic.
 
 use core::cell::UnsafeCell;
 use core::ptr::null_mut;
@@ -1093,16 +1060,12 @@ impl<P: Params, B: Backing> Slab<P, B> {
         }
     }
 
-    /// Give back to the backing everything this CPU and the depots cache:
-    /// this CPU's magazines and the depots' full ones are flushed into their
-    /// slabs, magazines go back to the magazine slabs, and every empty slab
-    /// is returned (the `KEEP_EMPTY` ones too). Other CPUs' magazines are
-    /// theirs and are not touched. Called by the kernel heap when the heap
-    /// refuses, before its one retry. Returns the bytes given back; 0 with
-    /// interrupts masked by the caller, which flushes but returns nothing.
-    ///
-    /// Each class is done in its own masked window; the heap is written
-    /// only with the caller's interrupt state restored.
+    /// Flush this CPU's magazines and the depots' full ones, return empty
+    /// slabs (the `KEEP_EMPTY` ones too), and give magazines back. Other CPUs'
+    /// magazines are not touched. Returns bytes given back; 0 when the caller
+    /// arrived with interrupts masked (flush, but return nothing). Each class
+    /// is its own masked window; the heap is written with the caller's
+    /// interrupt state restored.
     pub fn reclaim(&self) -> usize {
         let g = &Self::G;
         let mut bytes = 0;

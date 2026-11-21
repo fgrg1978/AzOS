@@ -612,7 +612,7 @@ pub struct VdsoTaskCounters {
     pub switches_voluntary: u64,
     pub switches_preempted: u64,
     /// `ready_site` tag: low nibble 1 create, 2 preempt, 3 kc24, 4 wake,
-    /// 5 reap, 6 rebalance; high nibble the hart that set it.
+    /// 5 reap, 6 rebalance; the bits above the nibble the hart that set it.
     pub last_ready_site: u32,
     pub sensor_mask: u32,
     pub publishes: u64,
