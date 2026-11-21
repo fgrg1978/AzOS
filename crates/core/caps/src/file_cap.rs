@@ -1,61 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `Cap<File>` naming a directory tree: the authority for the calls that
-//! change the tree.
+//! `Cap<File>` naming a directory tree: authority for calls that change it.
 //!
-//! The ops that change the tree (`NODE_MKDIRAT`, `NODE_UNLINKAT`,
-//! `NODE_RENAMEAT`, `NODE_TRUNCATEAT`, and an open that creates or truncates)
-//! name an entry beneath a directory handle; a ring-3 caller also needs a
-//! `Cap<File>` with `WRITE` whose tree covers the path the name joins to:
+//! Create, remove, and rename require the directory strictly under the tree
+//! root (a grant on `/fat` cannot remove `/fat`). Truncate may name the root
+//! itself. `NODE_OPENAT` opens relative to that root and cannot leave it;
+//! a task with no tree opens nothing. [`ROOT_TREE_RESOURCE`] is the root
+//! `Cap<Dir>`. `READ` looks names up; a change needs `WRITE` on a covering tree.
 //!
-//! * create, remove, rename — the DIRECTORY the entry is in: the path must lie
-//!   strictly under the tree's root (the root itself is not an entry of the
-//!   tree, so a grant on `/fat` cannot remove `/fat`);
-//! * truncate — the FILE: the path may be the root itself or lie under it.
+//! A tree is the same kind as an open file, with resource at or above
+//! [`TREE_RESOURCE_BASE`] (an index here, never a descriptor below `MAX_FDS`).
+//! FAT32 keeps no inode the VFS can name, so the tree is an absolute path
+//! interned once; the capability carries the index.
 //!
-//! **The same capability is the `Cap<Dir>` of every open (Storage L12).**
-//! `NODE_OPENAT` on a tree handle opens a name relative to the tree's root
-//! and cannot leave it ([`tree_path`] gives the root; `azos_fs::vfs::
-//! join_beneath` is the join). There is no open by absolute path: a task that
-//! holds no tree opens nothing, and the tree it holds bounds everything it can
-//! open. The tree on `/` ([`ROOT_TREE_RESOURCE`]) is the task's root `Cap<Dir>`.
-//! Naming and writing are separate: a directory handle with `READ` is where
-//! names are looked up, and an open that changes the tree needs a held tree
-//! with `WRITE` covering the file (the directory itself when it has `WRITE`).
-//! A row that grants `/` read-only therefore reads anywhere and writes only
-//! under the write trees it also holds.
-//!
-//! **Why `Cap<File>` and not a new kind.** A `Cap<File>` minted by an open
-//! names a descriptor (resource = the descriptor
-//! number, always below `MAX_FDS`). A tree grant is the same kind
-//! with a resource at or above [`TREE_RESOURCE_BASE`], an index into the
-//! table below. The two ranges cannot meet (checked at compile time), and
-//! every place that turns a `Cap<File>` into a descriptor refuses a tree
-//! resource as the wrong kind of object (`handlers.rs::file_fd_for`,
-//! `sys_close_typed`, `ioring_ops.rs::file_io`).
-//!
-//! **Why a path, and why this table.** A filesystem mounted from a block
-//! device has no inode the VFS keeps (FAT32 directories are not in the
-//! inode table), so a descriptor-based directory handle cannot name one.
-//! The tree is named by its absolute path, interned once here at seed time:
-//! the capability carries the index, not the bytes.
-//!
-//! **The topology mints the trees a row holds** (`cap_seed`, kind `"file"`,
-//! target the absolute path of the tree's root). Targets are refused, not
-//! normalised into something else: relative, containing a `.` or `..`
-//! component, longer than [`TREE_PATH_MAX`] bytes, or asking for anything but
-//! read and/or write (a tree grant carries no `DUP`, so it cannot be handed
-//! on).
-//!
-//! **A task narrows what it holds** (`NODE_SUBDIR`, Kconfig `FS_SUBDIR_CAPS`):
-//! a strict subdirectory of a tree it holds becomes a tree of its own, in a
-//! region of the table reserved for them ([`MINTED_BASE`]..), so minting can
-//! never starve the topology's. The derive is `azos_caps::cap_store::
-//! mint_subtree`'s: rights a subset of the parent's, its warrant a child of
-//! the parent's. A minted tree is interned once per path and counts the
-//! handles that name it ([`tree_delta`], from the capability table's slot
-//! writes): its entry is freed when the last one goes. It carries neither
-//! `DUP` nor `TRANSFER`: it is lent only at spawn (`Role::Dir`).
+//! Topology targets are refused when relative, containing `.` or `..`, longer
+//! than [`TREE_PATH_MAX`], or asking for anything but read and/or write (no
+//! `DUP`). `NODE_SUBDIR` mints a strict subdirectory into [`MINTED_BASE`]..,
+//! rights and warrant narrowed from the parent, freed when the last handle
+//! goes ([`tree_delta`]). A minted tree has neither `DUP` nor `TRANSFER`
+//! (lent only at spawn, `Role::Dir`).
 
 use crate::cap::{targets, Cap, CapPerms};
 use azos_sync::SpinLock;
@@ -127,10 +90,9 @@ pub const fn is_tree_resource(resource: u32) -> bool {
     resource >= TREE_RESOURCE_BASE
 }
 
-/// Split an absolute path into its components, `//` collapsed, `None` when
-/// it is relative or has a `.`/`..` component (neither is resolved here:
-/// the filesystem, not this check, would give them meaning — FAT32
-/// directories carry `..` entries). A trailing `/` is allowed.
+/// Components of an absolute path, `//` collapsed. `None` if relative or if a
+/// component is `.` or `..` (not resolved here: FAT32 directories carry `..`).
+/// A trailing `/` is allowed.
 fn components(path: &[u8]) -> Option<impl Iterator<Item = &[u8]> + Clone> {
     if path.first() != Some(&b'/') { return None; }
     let it = path.split(|&b| b == b'/').filter(|c| !c.is_empty());
@@ -182,9 +144,8 @@ fn normalise(target: &[u8], out: &mut [u8; TREE_PATH_MAX]) -> Option<usize> {
     Some(n)
 }
 
-/// The root path of the tree `resource` names, written to `out`; its length,
-/// or `None` for a resource that is no interned tree. This is how a
-/// `Cap<Dir>` becomes the directory an open is made beneath.
+/// Root path of the tree `resource` names, written to `out`. `None` if it is
+/// not an interned tree. This is the directory an open is made beneath.
 pub fn tree_path(resource: u32, out: &mut [u8; TREE_PATH_MAX]) -> Option<usize> {
     if !is_tree_resource(resource) { return None; }
     let i = (resource - TREE_RESOURCE_BASE) as usize;
@@ -216,12 +177,10 @@ pub fn tree_resource(target: &[u8]) -> Option<u32> {
     Some(TREE_RESOURCE_BASE + i as u32)
 }
 
-/// Intern `path`, a path [`mint_path`] gave, as a minted tree and return its
-/// resource with one reference taken for the caller: the tree the same path
-/// already has, else a new entry of the region reserved for minted trees. The
-/// caller gives its reference back with [`tree_put`] once the handle it mints
-/// holds its own, or the mint failed, so no entry is freed in between. `None`
-/// when the region is full (or has no entry: `FS_SUBDIR_CAPS` is off) or the
+/// Intern `path` as a minted tree and return its resource with one reference
+/// held for the caller (an existing entry, or a new one in the minted region).
+/// Give it back with [`tree_put`] once the minted handle holds its own, or the
+/// mint failed. `None` if the region is full, `FS_SUBDIR_CAPS` is off, or the
 /// path is refused.
 pub fn mint_tree(path: &[u8]) -> Option<u32> {
     let mut norm = [0u8; TREE_PATH_MAX];
@@ -245,13 +204,9 @@ pub fn mint_tree(path: &[u8]) -> Option<u32> {
 }
 
 /// A reference to the minted tree `resource` came (`d = 1`) or went
-/// (`d = -1`); the entry is freed when none is left, and [`mint_tree`] may
-/// then give it to another path. The capability table calls it from the
-/// points that write or clear a slot, so every handle is counted whatever
-/// made or removed it: a mint, a move (the receiver's slot before the
-/// sender's goes), a close, a revoke's sweep, an exec, a table wipe at exit.
-/// O(1) under the lock of the table of trees, the innermost: nothing is taken
-/// while it is held. Any other resource, or a free entry, is ignored. Canary
+/// (`d = -1`). Freed at zero, so [`mint_tree`] may reuse the entry. Called
+/// from every slot write or clear, O(1) under this table's lock (innermost:
+/// nothing else is taken). Other resources are ignored. Canary
 /// `minted-tree-never-freed-canary`: an entry is never freed.
 pub fn tree_delta(resource: u32, d: i32) {
     if !is_minted_resource(resource) {
@@ -302,10 +257,8 @@ pub fn trees_covering(path: &[u8], strict: bool) -> u64 {
 /// pins. The installer's row grants a tree rooted exactly here.
 pub const PKG_STAGE_ROOT: &[u8] = b"/fat/PKG";
 
-/// Are two path components the same name on the FAT volume? The volume names an
-/// entry by its 8.3 key: ASCII-uppercased, and a trailing dot with an empty
-/// extension dropped (`crates/fs/src/fat32.rs` `component_to_83`), so `pkg`,
-/// `Pkg` and `PKG.` are `PKG`.
+/// Same FAT 8.3 name: ASCII-uppercased, trailing dot with an empty extension
+/// dropped (`component_to_83`), so `pkg`, `Pkg` and `PKG.` are `PKG`.
 fn same_fat_name(a: &[u8], b: &[u8]) -> bool {
     let trim = |c: &[u8]| -> usize { if c.last() == Some(&b'.') { c.len() - 1 } else { c.len() } };
     a[..trim(a)].eq_ignore_ascii_case(&b[..trim(b)])
@@ -335,12 +288,10 @@ pub fn mint_may_write(path: &[u8]) -> bool {
         || !fat_tree_covers_path(PKG_STAGE_ROOT, path)
 }
 
-/// [`trees_covering`] for an op that changes the tree. With Kconfig
-/// `FS_PKG_DIR_RESERVED` a change at or beneath [`PKG_STAGE_ROOT`] is covered
-/// only by a tree rooted there or deeper: a wider tree of another row (`/fat`,
-/// the shell's and the file tools') does not cover the installer's state, so
-/// no image but the one whose signed row names that subtree can rewrite it,
-/// whatever it is started by. Reads are not restricted.
+/// [`trees_covering`] for a change. With `FS_PKG_DIR_RESERVED`, a path at or
+/// under [`PKG_STAGE_ROOT`] is covered only by a tree rooted there or deeper,
+/// so a wider tree (`/fat`) cannot rewrite the installer's state. Reads are
+/// not restricted.
 pub fn trees_covering_for_write(path: &[u8], strict: bool) -> u64 {
     let mut mask = trees_covering(path, strict);
     if !reserved_change(path) {
@@ -372,13 +323,11 @@ fn installers(i: usize, root: &[u8]) -> bool {
     fat_tree_covers_path(PKG_STAGE_ROOT, root) && (i < MINTED_BASE || cfg!(feature = "minted-pkg-write-canary"))
 }
 
-/// Does the tree `resource` still cover `path`, as the mask of
-/// [`trees_covering`] (`write`: [`trees_covering_for_write`]) said by index?
-/// A topology tree's entry is never freed, so its bit stands. A minted tree's
-/// entry may have been freed and given to another path since the mask was
-/// taken, so it is asked again, by a caller whose capability table's lock
-/// pins the entry (a handle there names it). Canary `stale-mask-canary`: the
-/// bit stands for a minted tree too.
+/// Does `resource` still cover `path` the way the covering mask said?
+/// A topology entry is never freed, so its bit stands. A minted entry may
+/// have been reused, so it is checked again under the caller's cap-table lock
+/// (a handle there pins it). Canary `stale-mask-canary`: the bit stands for
+/// a minted tree too.
 pub fn still_covers(resource: u32, path: &[u8], strict: bool, write: bool) -> bool {
     if !is_minted_resource(resource) || cfg!(feature = "stale-mask-canary") {
         return true;
