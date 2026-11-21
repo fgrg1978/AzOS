@@ -210,6 +210,7 @@ pub const NSIG: usize = 64;
 /// Longest image path `/proc/self/exe` resolves to (Kconfig `LINUX_EXE_MAX`).
 pub const EXE_MAX: usize = azos_limits::LINUX_EXE_MAX;
 const _: () = assert!(EXE_MAX <= u8::MAX as usize, "State::exe_len holds the length");
+const _: () = assert!(CWD_MAX <= KEEP_PATH_MAX && EXE_MAX <= PATH_MAX, "resolve copies the cwd into a kept-path buffer and the image path into a path buffer");
 /// Size of the native directory-entry name buffer.
 pub const NAME_BYTES: usize = azos_abi::syscall_nr::READDIR_NAME_BYTES;
 
