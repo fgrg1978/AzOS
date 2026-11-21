@@ -116,13 +116,22 @@
 #[cfg(all(feature = "starfive", feature = "thermal", not(feature = "soc")))]
 compile_error!("THERMAL on the VisionFive 2 needs SOC_FRAMEWORKS: the CPU clock it moves is the frameworks'");
 
+#[cfg(feature = "thermal")]
 use azos_abi::sensor_sample::instance;
-use azos_drv_base::sensors::{self as sensor_class, ReadError, Sample, Sensor, SensorChip, Source};
+use azos_drv_base::sensors::{self as sensor_class, ReadError, Sample, Sensor};
+#[cfg(any(
+    feature = "thermal-smoke",
+    all(feature = "thermal", any(feature = "starfive", feature = "soc-k1")),
+    all(target_arch = "aarch64", feature = "rpi-firmware"),
+))]
+use azos_drv_base::sensors::{SensorChip, Source};
 use azos_energy::model::MAX_DOMAINS;
 use azos_energy::thermal::{Event, LOG_LEN};
 use azos_sync::SpinLock;
 use azos_thermal::runtime::{event_name, stance, Inputs, Runtime, Stance};
-use azos_thermal::sensor::{Joined, SensorBank, SensorError};
+#[cfg(any(feature = "thermal-smoke", all(target_arch = "aarch64", feature = "rpi-firmware")))]
+use azos_thermal::sensor::Joined;
+use azos_thermal::sensor::{SensorBank, SensorError};
 
 use crate::kprintln;
 
