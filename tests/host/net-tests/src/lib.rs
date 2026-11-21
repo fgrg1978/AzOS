@@ -6829,8 +6829,8 @@ mod dns_resolver {
     fn ports_avoid_the_nat_range() {
         let (lo, hi) = (azos_limits::NAT_PORT_MIN as u32, azos_limits::NAT_PORT_MAX as u32);
         for nat in [true, false] {
-            let held = dns::held_for(nat, lo, hi);
-            let span = dns::span_for(held);
+            let held = dns::nat_held(nat, lo, hi);
+            let span = dns::source_port_span(held);
             assert_eq!(span, if nat { 64_512 - (hi - lo + 1) as u64 } else { 64_512 }, "nat {nat}");
             let mut prev = 0u32;
             for off in 0..span {
