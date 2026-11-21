@@ -5,15 +5,15 @@ edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = """
-The relocatable-module loader of the Linux driver layer (stage L0b): parses an
-ELF64 ET_REL object (a Linux-style `.ko`), lays its allocated sections out
-into a text region and a data region, resolves undefined symbols through a
-caller-supplied table, and applies the riscv64 and aarch64 relocation subset
-the small-code-model `-fno-pic` modules need. Pure logic, no_std, no
-allocation and no syscalls: the ring-3 server
-(`userspace/services/lxsrv`) owns the memory and asks the kernel to verify the
-bytes and to make the text executable. Contains no Linux code. Host-tested by
-tests/host/lx-loader-tests.
+The relocatable-object loader: parses an ELF64 ET_REL object, lays its
+allocated sections out into a text region and a data region, resolves
+undefined symbols through a caller-supplied table, and applies the riscv64,
+aarch64 and x86_64 relocation subset small-code-model `-fno-pic` objects need.
+An object format adds its section policy and a text pass through hooks. Pure
+logic, no_std, no allocation and no syscalls: the host owns the memory and asks
+the kernel to make the text executable. Used by the native module host
+(azos_azmod) and by the Linux driver layer (crates/drivers/lx/loader).
+Host-tested by tests/host/azmod-tests and tests/host/lx-loader-tests.
 """
 
 [dependencies]

@@ -201,7 +201,7 @@ pub fn load<'a>(
             None => None,
         }
     };
-    let loaded = adm.module.load_native(text, text_base, data, data_base, &mut resolve).map_err(|_| Refusal::Object)?;
+    let loaded = adm.module.load(text, text_base, data, data_base, &mut resolve).map_err(|_| Refusal::Object)?;
     let mut served = true;
     adm.module.for_each_import(|name| served &= az::lookup(name).is_none() || kit(name).is_some()).map_err(|_| Refusal::Object)?;
     if !served {

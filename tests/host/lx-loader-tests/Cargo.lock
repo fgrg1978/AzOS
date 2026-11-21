@@ -71,13 +71,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_lx_loader"
+version = "0.1.0"
+dependencies = [
+ "azos_relobj",
+]
+
+[[package]]
 name = "azos_lx_loader_tests"
 version = "0.1.0"
 dependencies = [
  "azos_crypto",
  "azos_limits",
+ "azos_lx_loader",
  "azos_personality",
- "azos_relobj",
 ]
 
 [[package]]

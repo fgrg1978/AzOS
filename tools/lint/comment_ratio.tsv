@@ -50,7 +50,6 @@ crates/core/limits/robot	8	0	0	2	250
 crates/core/limits/storage	8	0	0	2	250
 crates/core/limits/sys	8	0	0	2	250
 crates/core/linux-abi	2499	471	154	59	274
-crates/core/relobj	1966	298	102	66	237
 crates/core/mm	29992	5074	1014	1480	252
 crates/core/ota	6547	1510	325	393	340
 crates/core/percpu	624	81	6	13	160
@@ -58,6 +57,7 @@ crates/core/personality	395	82	27	4	286
 crates/core/pkg	2960	592	299	59	321
 crates/core/records	424	55	15	20	212
 crates/core/recovery	2369	183	96	112	165
+crates/core/relobj	1575	177	86	60	205
 crates/core/rings	3233	558	316	171	323
 crates/core/safety-list	237	39	7	4	211
 crates/core/sched	40758	9506	1678	3893	370
@@ -109,6 +109,7 @@ crates/drivers/iommu	2839	317	140	113	201
 crates/drivers/kill-switch	231	22	37	33	398
 crates/drivers/kit	1396	208	106	32	248
 crates/drivers/lx/emul	9025	928	407	187	169
+crates/drivers/lx/loader	520	80	71	13	315
 crates/drivers/net	4963	859	280	214	273
 crates/drivers/nvme	509	60	5	13	153
 crates/drivers/pci	2930	540	116	126	267
