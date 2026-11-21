@@ -517,9 +517,7 @@ fn cmd_config(args: &[&[u8]; MAX_ARGS], argc: usize) {
         }
         let key = args[2];
         let val = args[3];
-        if key == b"watchdog_ms"
-            && !authority::check_power_row(authority_policy::CMD_CONFIG_SET_WATCHDOG)
-        {
+        if !authority::check_power_row(authority_policy::CMD_CONFIG_SET) {
             return;
         }
         if families::config_set(key, val) == 0 {

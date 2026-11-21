@@ -197,9 +197,9 @@ config CONSOLE_LOCKDOWN
       The authority table (crates/core/caps/src/authority_policy.rs) is
       unchanged by this option for ring 3: a typed syscall checks the
       calling image's own capability on every build. For the recovery
-      console it names `reboot`, `shutdown`, `config set watchdog_ms` and
-      `ota rollback` (WRITE on the `power`, `config` and `ota` endpoints), all
-      checked on every build; under this option the console is seeded with
+      console it names `reboot`, `shutdown`, `config set`, `ota rollback`,
+      `ota recv` and `ota keys apply` (WRITE on the `power`, `config` and
+      `ota` endpoints), all checked on every build; under this option the console is seeded with
       no capability, so each is refused. The other commands of those
       families are ring-3 forms.
 
@@ -210,9 +210,9 @@ config CONSOLE_LOCKDOWN
       development profile, or by hand) the recovery console exists (it takes
       the console in safe mode, without SH.ELF, or when the user shell is given
       up on) and is seeded with WRITE on the `power`, `config` and `ota`
-      endpoints. `ota rollback` and `config set watchdog_ms` are checked
-      against that WRITE on every build, as `reboot` is, so a console without
-      the grant cannot change them.
+      endpoints. The state-changing commands of the table are checked against
+      that WRITE on every build, as `reboot` is, so a console without the
+      grant cannot change them.
 
       Cost: none on any syscall path; a production image loses the
       in-kernel console as a recovery path.

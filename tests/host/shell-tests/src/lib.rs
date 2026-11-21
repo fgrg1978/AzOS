@@ -22,12 +22,12 @@ mod tests {
 
     /// The commands that were checked only under the lockdown; every row is
     /// checked on every build now.
-    const WATCHED: [&str; 2] = [CMD_CONFIG_SET_WATCHDOG, CMD_OTA_ROLLBACK];
+    const WATCHED: [&str; 4] = [CMD_CONFIG_SET, CMD_OTA_ROLLBACK, CMD_OTA_RECV, CMD_OTA_KEYS_APPLY];
     const ALWAYS: [&str; 3] = [CMD_REBOOT, CMD_SHUTDOWN, CMD_OTA_BOOTMETA_REPAIR];
 
     #[test]
-    fn the_table_names_five_commands_and_each_once() {
-        assert_eq!(AUTHORITY_TABLE.len(), 5);
+    fn the_table_names_seven_commands_and_each_once() {
+        assert_eq!(AUTHORITY_TABLE.len(), 7);
         for cmd in WATCHED.iter().chain(ALWAYS.iter()) {
             assert_eq!(AUTHORITY_TABLE.iter().filter(|r| r.cmd == *cmd).count(), 1, "{cmd}");
         }
@@ -36,8 +36,10 @@ mod tests {
     #[test]
     fn every_row_needs_write_on_its_interfaces_endpoint() {
         for (cmd, iface) in [
-            (CMD_CONFIG_SET_WATCHDOG, key::CONFIG),
+            (CMD_CONFIG_SET, key::CONFIG),
             (CMD_OTA_ROLLBACK, key::OTA),
+            (CMD_OTA_RECV, key::OTA),
+            (CMD_OTA_KEYS_APPLY, key::OTA),
             (CMD_OTA_BOOTMETA_REPAIR, key::OTA),
             (CMD_REBOOT, key::POWER),
             (CMD_SHUTDOWN, key::POWER),
