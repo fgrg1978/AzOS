@@ -1,63 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Relocatable-module loader for the Linux driver layer.
-//!
-//! A Linux `.ko` is an ELF64 `ET_REL` object: sections, a symbol table and
-//! `RELA` relocation tables, nothing linked. This crate turns one into code
-//! and data a ring-3 server can run, in three pure steps:
+//! Relocatable-object loader: an ELF64 `ET_REL` object (sections, a symbol
+//! table and `RELA` relocation tables, nothing linked) turned into code and
+//! data a host can run, in three pure steps:
 //!
 //! 1. [`Module::parse`] checks the header (ELF64, little-endian, `ET_REL`,
 //!    riscv64, aarch64 or x86_64) and every section header against the file
 //!    length.
 //! 2. [`Module::layout`] places every allocated section in one of two
 //!    regions: **text** (`SHF_EXECINSTR`) and **data** (everything else,
-//!    `.rodata` included). The server maps the two regions separately: data
+//!    `.rodata` included). The host maps the two regions separately: data
 //!    stays read-write and never executable; text is read-write only until
 //!    the kernel flips it to read-execute (`DOMAIN_MODULE_MAP_X`), never both.
 //!    `.rodata` goes with data, not text: a constant pool that is executable
 //!    is a gadget source, a writable one is merely writable.
 //!    [`Window`] chooses where the two regions go: page-disjoint, inside
-//!    the module window, which the build checks is within every
-//!    relocation's reach of the server image.
-//! 3. [`Module::load`] copies the bytes, rewrites the privileged
-//!    instructions of the text for ring 3 ([`rewrite_text`]), resolves each
-//!    undefined symbol through the caller's table and applies the
-//!    relocations.
+//!    the host's module window.
+//! 3. [`Module::load`] copies the bytes, resolves each undefined symbol
+//!    through the caller's table and applies the relocations.
 //!
-//! **The ring-3 rewrite.** Module code is built to run in ring 0. The few
-//! privileged instructions the module set executes are rewritten at load
-//! time against the server's own state, as Linux applies its alternatives at
-//! module load: riscv64's inline interrupt save and restore and `SUM` toggles
-//! of `sstatus` (the server's interrupt state is virtual), and aarch64's
-//! `current` (`SP_EL0`, rewritten to `TPIDR_EL0`) and per-CPU base
-//! (`TPIDR_EL1`, 0 in a one-thread server). The rewrite changes only the exact
-//! encodings in [`rewrite::riscv64`] and [`rewrite::aarch64`], decoding each
-//! text section from its start; any other privileged instruction, and a text
-//! section holding data (a `$d` mapping symbol) that a linear decode cannot
-//! tell from code, refuses the module. The kernel's digest covers the file
-//! bytes, and the rewrite is a fixed function of them, as relocation is.
-//! (x86_64 modules carry no privileged instruction in the set: their per-CPU
-//! and `current` accesses are `%gs`-relative memory operands.)
+//! **Hooks.** An object format built on this one names its own sections
+//! with a [`Policy`] ([`Module::parse_with`]: sections it reads and never
+//! places, prefixes it refuses), and may transform the copied text before
+//! any symbol is resolved ([`Module::load_with`]). Both are static: a
+//! `&'static` table and a generic closure, no table of function pointers.
 //!
-//! **Scope by construction.** Modules are compiled with
+//! **Scope by construction.** Objects are compiled with
 //! `-mcmodel=medany -mno-relax` (riscv64), the small code model with
 //! `-mgeneral-regs-only` (aarch64) or `-mcmodel=small`/`kernel` with
 //! `-mno-red-zone -mgeneral-regs-only` (x86_64), `-fno-pic -fno-common`. That rules out a
 //! GOT, a PLT, TLS, IFUNC and the dynamic-linking types; the loader refuses
 //! each of them by name instead of mis-applying it. A branch that does not
-//! reach its target (the region was placed too far from the server's text)
+//! reach its target (the region was placed too far from the host's text)
 //! is refused, never truncated.
 //!
 //! **What the loader does not decide.** Whether these bytes may run at all is
-//! the kernel's call: the server hands the *file* bytes to
-//! `DOMAIN_MODULE_VERIFY`, which checks them against the digest table built into
-//! the kernel image, before any of this runs. [`admit`] adds the two checks a
-//! Linux loader makes on `.modinfo`: a GPL-compatible licence tag and the
-//! exact `vermagic` the server was built for.
+//! the kernel's call (`DOMAIN_MODULE_VERIFY`), before any of this runs.
 //!
 //! The crate allocates nothing and holds no state: every buffer is the
 //! caller's, and every function is deterministic, so the host tests
-//! (`tests/host/lx-loader-tests`) exercise exactly the code the server runs.
+//! (`tests/host/azmod-tests`, `tests/host/lx-loader-tests`) exercise exactly
+//! the code the hosts run.
 
 #![no_std]
 #![deny(missing_docs)]
@@ -69,6 +52,9 @@ mod window;
 mod x86_64;
 
 pub use window::{Placement, Window, WindowError};
+
+/// The level of this crate's public surface (tools/lint/api/relobj.tsv).
+pub const API_LEVEL: u16 = 1;
 
 // ── ELF constants (System V gABI, and the three psABIs) ─────────────────────
 
@@ -84,7 +70,8 @@ const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_RELA: u32 = 4;
 const SHT_NOTE: u32 = 7;
-const SHT_NOBITS: u32 = 8;
+/// `sh_type` of a section with no file bytes (`.bss`).
+pub const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
 const SHT_INIT_ARRAY: u32 = 14;
 const SHT_FINI_ARRAY: u32 = 15;
@@ -94,8 +81,10 @@ const SHF_ALLOC: u64 = 0x2;
 const SHF_EXECINSTR: u64 = 0x4;
 const SHF_TLS: u64 = 0x400;
 
-const SHN_UNDEF: u16 = 0;
-const SHN_LORESERVE: u16 = 0xff00;
+/// `st_shndx` of an undefined symbol.
+pub const SHN_UNDEF: u16 = 0;
+/// The first reserved `st_shndx`: no section index is at or above it.
+pub const SHN_LORESERVE: u16 = 0xff00;
 const SHN_ABS: u16 = 0xfff1;
 const SHN_COMMON: u16 = 0xfff2;
 const SHN_XINDEX: u16 = 0xffff;
@@ -114,23 +103,26 @@ const RELA_LEN: usize = 24;
 /// it would let one section push the layout past any sane region.
 pub const MAX_SECTION_ALIGN: u64 = 4096;
 
-/// Sections that are read by the loader or the server and never placed.
-/// `.modinfo` is the licence/vermagic record; `__versions` carries the
-/// per-symbol CRCs `CONFIG_MODVERSIONS` adds (checked in L1, not mapped).
-const UNPLACED: &[&[u8]] = &[b".modinfo", b"__versions"];
+/// The section names an object format reserves beyond the ELF rules. A
+/// `&'static` table, so classifying a section stays a few slice compares.
+#[derive(Debug)]
+pub struct Policy {
+    /// Allocated sections the caller reads and the layout never places.
+    pub unplaced: &'static [&'static [u8]],
+    /// Section-name prefixes refused outright ([`Error::RefusedSection`]).
+    pub refused_prefixes: &'static [&'static [u8]],
+    /// Exact names placed although a refused prefix matches them.
+    pub placed_despite_prefix: &'static [&'static [u8]],
+}
 
-/// Section-name prefixes refused outright: runtime code patching
-/// (`.altinstructions`, `.alternative`) needs a patcher the layer does not
-/// have, and on these targets a Linux module only carries it for features
-/// the server cannot provide.
-const REFUSED_PREFIXES: &[&[u8]] = &[b".altinstr", b".alternative"];
+impl Policy {
+    /// Plain ELF: no name is special.
+    pub const ELF: Policy = Policy { unplaced: &[], refused_prefixes: &[], placed_despite_prefix: &[] };
 
-/// The one `.altinstr` section that is placed: x86's `.altinstr_aux` is no
-/// patch table but the code an unpatched `static_cpu_has()` jumps to (a
-/// run-time test of the capability bit in `boot_cpu_data`). Kbuild leaves it
-/// in after tools/build/lx_kbuild drops the patch tables, which keeps that
-/// unpatched path.
-const PLACED_ALTINSTR: &[u8] = b".altinstr_aux";
+    fn refuses(&self, name: &[u8]) -> bool {
+        !self.placed_despite_prefix.contains(&name) && self.refused_prefixes.iter().any(|p| name.starts_with(p))
+    }
+}
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 
@@ -152,14 +144,14 @@ pub enum Error<'a> {
     /// No `SHT_SYMTAB` section, or more than one.
     NoSymtab,
     /// A section kind the loader refuses: TLS, `SHT_REL` on an allocated
-    /// section, a name in [`REFUSED_PREFIXES`], or a text section that holds
-    /// data (a `$d` mapping symbol), which the ring-3 rewrite cannot decode.
+    /// section, a name its [`Policy`] refuses, or a section a text pass
+    /// ([`Module::load_with`]) cannot handle.
     RefusedSection(&'a [u8]),
-    /// A privileged instruction the ring-3 rewrite has no stand-in for
-    /// ([`rewrite_text`]): `(text section name, offset in it, encoding)`.
+    /// An instruction a text pass ([`Module::load_with`]) refuses:
+    /// `(text section name, offset in it, encoding)`.
     Privileged(&'a [u8], u64, u32),
     /// A symbol kind the loader refuses (`STT_TLS`, `STT_GNU_IFUNC`,
-    /// `SHN_COMMON`): the module was not built with the flags 6.2 requires.
+    /// `SHN_COMMON`): the object was not built with the flags above.
     RefusedSymbol(&'a [u8]),
     /// An undefined symbol the caller's table does not provide.
     Unresolved(&'a [u8]),
@@ -177,10 +169,6 @@ pub enum Error<'a> {
     /// The caller's text or data buffer is smaller than [`Layout`] asked for,
     /// or a base address is not aligned to the region's alignment.
     RegionTooSmall,
-    /// The `.modinfo` licence tag is missing or not GPL-compatible.
-    License(&'a [u8]),
-    /// The `.modinfo` `vermagic` is missing or differs from the server's.
-    Vermagic(&'a [u8]),
 }
 
 // ── Little-endian readers (bounds-checked) ──────────────────────────────────
@@ -309,8 +297,7 @@ pub struct Module<'a> {
     /// lookup (one or two per relocation) used to re-read both headers.
     symtab_sec: Section,
     strtab_sec: Section,
-    /// Indices of `__ksymtab` and `__ksymtab_gpl` (0: absent), found once.
-    ksymtab: [u16; 2],
+    policy: &'static Policy,
 }
 
 /// A decoded symbol.
@@ -322,10 +309,29 @@ struct Sym {
     value: u64,
 }
 
+/// A symbol table entry, for a caller's own pass over the object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Symbol<'a> {
+    /// Its name.
+    pub name: &'a [u8],
+    /// `st_info`: binding in the high nibble, type in the low one.
+    pub info: u8,
+    /// `st_shndx`: the section it is defined in, or a reserved index.
+    pub shndx: u16,
+    /// `st_value`: its offset in that section.
+    pub value: u64,
+}
+
 impl<'a> Module<'a> {
-    /// Parse and validate `obj`. With `expect = Some(isa)`, a module built
-    /// for the other ISA is refused here rather than at its first relocation.
+    /// Parse and validate `obj` as plain ELF ([`Policy::ELF`]). With
+    /// `expect = Some(isa)`, an object built for another ISA is refused here
+    /// rather than at its first relocation.
     pub fn parse(obj: &'a [u8], expect: Option<Isa>) -> Result<Self, Error<'a>> {
+        Self::parse_with(obj, expect, &Policy::ELF)
+    }
+
+    /// [`Module::parse`] under an object format's section `policy`.
+    pub fn parse_with(obj: &'a [u8], expect: Option<Isa>, policy: &'static Policy) -> Result<Self, Error<'a>> {
         if obj.len() < EHDR_LEN || &obj[0..4] != b"\x7fELF" || obj[4] != 2 || obj[5] != 1 {
             return Err(Error::NotElf64Le);
         }
@@ -367,7 +373,7 @@ impl<'a> Module<'a> {
             offsets: [0; 128],
             symtab_sec: Section { name_off: 0, kind: 0, flags: 0, offset: 0, size: 0, link: 0, info: 0, align: 0, entsize: 0 },
             strtab_sec: Section { name_off: 0, kind: 0, flags: 0, offset: 0, size: 0, link: 0, info: 0, align: 0, entsize: 0 },
-            ksymtab: [0; 2],
+            policy,
         };
         // Every section's bytes (except NOBITS) must lie inside the file, and
         // its alignment must be sane, before anything trusts an offset.
@@ -403,13 +409,6 @@ impl<'a> Module<'a> {
         m.shstr = m.section(shstrndx)?;
         m.symtab_sec = m.section(m.symtab_index)?;
         m.strtab_sec = m.section(m.symtab_sec.link as usize)?;
-        for i in 1..shnum.min(u16::MAX as usize) {
-            match m.section_name(i)? {
-                b"__ksymtab" => m.ksymtab[0] = i as u16,
-                b"__ksymtab_gpl" => m.ksymtab[1] = i as u16,
-                _ => {}
-            }
-        }
         // Second pass now that the symbol table is known: every RELA must
         // name it (the first pass only checked the link is in range).
         for i in 0..shnum {
@@ -536,8 +535,14 @@ impl<'a> Module<'a> {
         self.symtab().map_or(0, |(st, _)| (st.size / SYM_LEN as u64) as usize)
     }
 
+    /// Symbol table entry `i`.
+    pub fn symbol_at(&self, i: usize) -> Result<Symbol<'a>, Error<'a>> {
+        let s = self.sym(i)?;
+        Ok(Symbol { name: self.sym_name(&s)?, info: s.info, shndx: s.shndx, value: s.value })
+    }
+
     /// Calls `f(name)` for every undefined, non-local symbol: the module's
-    /// imports, which the server's export table must provide. The count is
+    /// imports, which the host's export table must provide. The count is
     /// the "undefined symbols" figure tracked per module.
     pub fn for_each_import(&self, mut f: impl FnMut(&'a [u8])) -> Result<usize, Error<'a>> {
         let mut n = 0;
@@ -551,21 +556,6 @@ impl<'a> Module<'a> {
         Ok(n)
     }
 
-    /// Value of `key` in `.modinfo` (`key=value` records, NUL-separated).
-    pub fn modinfo(&self, key: &[u8]) -> Option<&'a [u8]> {
-        for i in 0..self.shnum {
-            if self.section_name(i).ok()? != b".modinfo" {
-                continue;
-            }
-            for rec in self.section_bytes(i).ok()?.split(|&c| c == 0) {
-                if rec.len() > key.len() && rec.starts_with(key) && rec[key.len()] == b'=' {
-                    return Some(&rec[key.len() + 1..]);
-                }
-            }
-        }
-        None
-    }
-
     /// Whether section `i` is placed, and in which region; `Ok(None)` for a
     /// section that is not loaded. Refuses the section kinds the loader does
     /// not support.
@@ -575,18 +565,17 @@ impl<'a> Module<'a> {
             return Ok(None);
         }
         let name = self.section_name(i)?;
-        if s.flags & SHF_TLS != 0 || (name != PLACED_ALTINSTR && REFUSED_PREFIXES.iter().any(|p| name.starts_with(p))) {
+        if s.flags & SHF_TLS != 0 || self.policy.refuses(name) {
             return Err(Error::RefusedSection(name));
         }
-        // Notes (`.note.gnu.build-id`, `.note.Linux`) are metadata Kbuild
-        // marks allocated; no module code refers to them, so they are not
-        // placed (Linux keeps them only for sysfs).
-        if UNPLACED.contains(&name) || s.kind == SHT_NOTE {
+        // Notes (`.note.gnu.build-id`) are metadata a toolchain may mark
+        // allocated; no code refers to them, so they are not placed.
+        if self.policy.unplaced.contains(&name) || s.kind == SHT_NOTE {
             return Ok(None);
         }
         match s.kind {
             SHT_PROGBITS | SHT_NOBITS | SHT_INIT_ARRAY | SHT_FINI_ARRAY | SHT_PREINIT_ARRAY => {}
-            // Any other allocated kind (`SHT_REL`, notes the server cannot
+            // Any other allocated kind (`SHT_REL`, notes the host cannot
             // interpret as code or data) is refused, not silently dropped.
             _ => return Err(Error::RefusedSection(name)),
         }
@@ -650,8 +639,8 @@ impl<'a> Module<'a> {
     /// `text_base`) and `data` (at `data_base`). Both buffers are zeroed
     /// first, so `.bss` and padding are zero. `resolve(name)` returns the
     /// run-time address of an import, or `None` (then the load fails with
-    /// [`Error::Unresolved`]: an unresolved import is a build-time error in
-    /// Never a run-time stub the loader invents).
+    /// [`Error::Unresolved`]: an unresolved import is a build-time error, never
+    /// a run-time stub the loader invents).
     pub fn load(
         &self,
         text: &mut [u8],
@@ -660,33 +649,22 @@ impl<'a> Module<'a> {
         data_base: u64,
         resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
     ) -> Result<Loaded<'a>, Error<'a>> {
-        self.load_with(text, text_base, data, data_base, resolve, true)
+        self.load_with(text, text_base, data, data_base, resolve, |_, _| Ok(())).map(|(l, ())| l)
     }
 
-    /// [`Module::load`] for a module built for ring 3 (a native `.az`): no
-    /// ring-3 rewrite of its text, which holds no ring-0 instruction to
-    /// stand in for. A privileged instruction in it faults like any other
-    /// ring-3 code.
-    pub fn load_native(
+    /// [`Module::load`] with a pass over the text region right after the
+    /// copy, before any symbol is resolved or relocation applied: what
+    /// `pass` returns comes back with the loaded object, and its error
+    /// refuses the load.
+    pub fn load_with<R>(
         &self,
         text: &mut [u8],
         text_base: u64,
         data: &mut [u8],
         data_base: u64,
         resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
-    ) -> Result<Loaded<'a>, Error<'a>> {
-        self.load_with(text, text_base, data, data_base, resolve, false)
-    }
-
-    fn load_with(
-        &self,
-        text: &mut [u8],
-        text_base: u64,
-        data: &mut [u8],
-        data_base: u64,
-        resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
-        ring0_text: bool,
-    ) -> Result<Loaded<'a>, Error<'a>> {
+        pass: impl FnOnce(&Self, &mut [u8]) -> Result<R, Error<'a>>,
+    ) -> Result<(Loaded<'a>, R), Error<'a>> {
         let l = self.layout()?;
         if (text.len() as u64) < l.text_size || (data.len() as u64) < l.data_size
             || text_base % l.text_align != 0 || data_base % l.data_align != 0
@@ -721,10 +699,10 @@ impl<'a> Module<'a> {
             let dst = if r == Region::Text { &mut *text } else { &mut *data };
             dst[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
         }
-        let rewrites = if ring0_text { self.rewrite(text)? } else { Rewrites::default() };
+        let passed = pass(self, text)?;
         // Symbols are refused or resolved before any relocation is applied,
-        // so a module with one bad import changes no byte of the regions
-        // beyond the copy above.
+        // so an object with one bad import changes no byte of the regions
+        // beyond the copy and the pass above.
         for i in 1..self.symbol_count() {
             let s = self.sym(i)?;
             let kind = s.info & 0xf;
@@ -785,35 +763,7 @@ impl<'a> Module<'a> {
                 }
             }
         }
-        Ok(Loaded { module: *self, bases, rewrites })
-    }
-
-    /// The ring-3 rewrite ([`rewrite_text`]) of every placed text section of
-    /// `text`, after the copy. A text section with a `$d` mapping symbol
-    /// (data among the code) is refused first: a linear decode could take
-    /// its bytes for an instruction.
-    fn rewrite(&self, text: &mut [u8]) -> Result<Rewrites, Error<'a>> {
-        for i in 1..self.symbol_count() {
-            let s = self.sym(i)?;
-            if s.shndx != SHN_UNDEF && s.shndx < SHN_LORESERVE && self.sym_name(&s)?.starts_with(b"$d")
-                && matches!(self.placement(s.shndx as usize)?, Some((Region::Text, _)))
-            {
-                return Err(Error::RefusedSection(self.section_name(s.shndx as usize)?));
-            }
-        }
-        let mut counts = Rewrites::default();
-        for i in 0..self.shnum {
-            let Some((Region::Text, at)) = self.placement(i)? else { continue };
-            let sec = self.section(i)?;
-            if sec.kind == SHT_NOBITS {
-                continue;
-            }
-            let code = &mut text[at as usize..(at + sec.size) as usize];
-            if let Err((off, insn)) = rewrite_text(self.isa, code, &mut counts) {
-                return Err(Error::Privileged(self.section_name(i)?, off, insn));
-            }
-        }
-        Ok(counts)
+        Ok((Loaded { module: *self, bases }, passed))
     }
 
     fn check_unplaced_reloc(&self, rtype: u32, target: usize) -> Result<(), Error<'a>> {
@@ -840,7 +790,7 @@ impl<'a> Module<'a> {
             n if n >= SHN_LORESERVE => Err(Error::RefusedSymbol(self.sym_name(&s)?)),
             n => match self.placement(n as usize)? {
                 Some((r, at)) => Ok(bases.of(r).wrapping_add(at).wrapping_add(s.value)),
-                // A symbol in a section that is not loaded (e.g. `.modinfo`)
+                // A symbol in a section that is not loaded (one its policy leaves out)
                 // has no run-time address.
                 None => Err(Error::RefusedSymbol(self.sym_name(&s)?)),
             },
@@ -882,13 +832,17 @@ struct RelocCtx<'m, 'a, 'r> {
 pub struct Loaded<'a> {
     module: Module<'a>,
     bases: Bases,
-    rewrites: Rewrites,
 }
 
 impl<'a> Loaded<'a> {
-    /// What the ring-3 rewrite changed in the module's text.
-    pub fn rewrites(&self) -> Rewrites {
-        self.rewrites
+    /// The object this was loaded from.
+    pub fn module(&self) -> &Module<'a> {
+        &self.module
+    }
+
+    /// The run-time base address of region `r`.
+    pub fn base(&self, r: Region) -> u64 {
+        self.bases.of(r)
     }
 
     /// Run-time address of the defined, non-local symbol `name`
@@ -906,107 +860,6 @@ impl<'a> Loaded<'a> {
             }
         }
         None
-    }
-}
-
-impl<'a> Loaded<'a> {
-    /// Calls `f(name, address)` for every symbol the module exports with
-    /// `EXPORT_SYMBOL`/`EXPORT_SYMBOL_GPL`, read from its relocated
-    /// `__ksymtab` (and `__ksymtab_gpl` when a tree still emits one) in
-    /// `data`, the data region this module was loaded into. Only these are
-    /// visible to a later module, exactly as for the Linux loader; a global
-    /// that is not exported is not. Returns the count, or `None` for a
-    /// malformed table.
-    ///
-    /// Entry shape (`struct kernel_symbol`, `include/linux/export-internal.h`):
-    /// riscv64 has no `HAVE_ARCH_PREL32_RELOCATIONS`, so three absolute
-    /// pointers (value, name, namespace; 24 bytes); aarch64 and x86_64 have
-    /// it, so three `int` offsets from each field's own address (12 bytes).
-    pub fn for_each_export(&self, data: &[u8], mut f: impl FnMut(&'_ [u8], u64)) -> Option<usize> {
-        let m = &self.module;
-        let stride: u64 = match m.isa() {
-            Isa::Riscv64 => 24,
-            Isa::Aarch64 | Isa::X86_64 => 12,
-        };
-        let db = self.bases.data_base;
-        let mut count = 0;
-        for i in m.ksymtab.iter().map(|&i| i as usize).filter(|&i| i != 0) {
-            let s = m.section(i).ok()?;
-            let (Region::Data, at) = m.placement(i).ok()?? else { return None };
-            if s.size % stride != 0 {
-                return None;
-            }
-            for e in 0..s.size / stride {
-                let off = at.checked_add(e * stride)?;
-                let o = usize::try_from(off).ok()?;
-                let (value, name_at) = match m.isa() {
-                    Isa::Riscv64 => (rd_u64(data, o)?, rd_u64(data, o + 8)?),
-                    Isa::Aarch64 | Isa::X86_64 => {
-                        let p = db.wrapping_add(off);
-                        let rel = |k: usize| rd_u32(data, o + k).map(|v| v as i32 as i64 as u64);
-                        (p.wrapping_add(rel(0)?), p.wrapping_add(4).wrapping_add(rel(4)?))
-                    }
-                };
-                let start = usize::try_from(name_at.checked_sub(db)?).ok()?;
-                let tail = data.get(start..)?;
-                let len = tail.iter().position(|&b| b == 0)?;
-                f(&tail[..len], value);
-                count += 1;
-            }
-        }
-        Some(count)
-    }
-
-    /// Run-time address of the exported symbol `name` (see
-    /// [`Loaded::for_each_export`]).
-    pub fn export(&self, data: &[u8], name: &[u8]) -> Option<u64> {
-        let mut hit = None;
-        self.for_each_export(data, |n, v| {
-            if hit.is_none() && n == name {
-                hit = Some(v);
-            }
-        })?;
-        hit
-    }
-}
-
-// ── Admission (.modinfo) ────────────────────────────────────────────────────
-
-/// Licence tags accepted as GPL-compatible: the kernel's own list
-/// (`license_is_gpl_compatible`: "GPL", "GPL v2", "GPL and additional
-/// rights", "Dual BSD/GPL", "Dual MIT/GPL", "Dual MPL/GPL"), plus
-/// "Dual Apache/GPL", the tag of this project's own modules (Apache-2.0 OR
-/// GPL-2.0-only, so GPL-compatible by its GPL branch). "Proprietary" and
-/// anything else are refused: the layer's exports stand in for
-/// `EXPORT_SYMBOL_GPL`, and loading a proprietary module through them is what
-/// Linux forbids.
-pub const GPL_COMPATIBLE: &[&[u8]] = &[
-    b"GPL",
-    b"GPL v2",
-    b"GPL and additional rights",
-    b"Dual BSD/GPL",
-    b"Dual MIT/GPL",
-    b"Dual MPL/GPL",
-    b"Dual Apache/GPL",
-];
-
-/// Whether `tag` is in [`GPL_COMPATIBLE`] (exact match, as Linux does).
-pub fn license_is_gpl_compatible(tag: &[u8]) -> bool {
-    GPL_COMPATIBLE.contains(&tag)
-}
-
-/// The `.modinfo` checks a module must pass before it is laid out: a
-/// GPL-compatible `license` and `vermagic` exactly equal to `vermagic`.
-pub fn admit<'a>(m: &Module<'a>, vermagic: &[u8]) -> Result<(), Error<'a>> {
-    match m.modinfo(b"license") {
-        Some(l) if license_is_gpl_compatible(l) => {}
-        Some(l) => return Err(Error::License(l)),
-        None => return Err(Error::License(b"")),
-    }
-    match m.modinfo(b"vermagic") {
-        Some(v) if v == vermagic => Ok(()),
-        Some(v) => Err(Error::Vermagic(v)),
-        None => Err(Error::Vermagic(b"")),
     }
 }
 
@@ -1050,106 +903,4 @@ fn fits_signed(v: i64, bits: u32) -> bool {
 pub mod encode {
     pub use crate::aarch64::encode as aarch64;
     pub use crate::riscv64::encode as riscv64;
-}
-
-/// The per-ISA tables of the ring-3 rewrite ([`rewrite_text`]), public so the
-/// host tests can check each rule against hand-assembled encodings.
-pub mod rewrite {
-    pub use crate::aarch64::rewrite as aarch64;
-    pub use crate::riscv64::rewrite as riscv64;
-}
-
-// ── The ring-3 rewrite ──────────────────────────────────────────────────────
-
-/// What the ring-3 rewrite does with one instruction of module text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Insn {
-    /// Runs in ring 3 as it is.
-    Keep,
-    /// Becomes this encoding, of the same length.
-    Rewrite(u32, Rewrite),
-    /// Privileged, with no stand-in: the module is refused.
-    Refuse,
-}
-
-/// Which rule rewrote an instruction (the counts are [`Rewrites`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rewrite {
-    /// riscv64 `csrrci rd, sstatus, SIE` (`rd` not `x0`): `addi rd, zero, SIE`.
-    IrqSave,
-    /// riscv64 `csrs`/`csrc sstatus, rs`, `csrci`/`csrsi sstatus, SIE`: `nop`.
-    SstatusWrite,
-    /// aarch64 `mrs xN, SP_EL0`: `mrs xN, TPIDR_EL0`.
-    Current,
-    /// aarch64 `mrs xN, TPIDR_EL1` or `TPIDR_EL2`: `movz xN, #0`.
-    PercpuBase,
-}
-
-/// How many instructions each rule rewrote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Rewrites {
-    /// [`Rewrite::IrqSave`].
-    pub irq_save: u32,
-    /// [`Rewrite::SstatusWrite`].
-    pub sstatus_write: u32,
-    /// [`Rewrite::Current`].
-    pub current: u32,
-    /// [`Rewrite::PercpuBase`].
-    pub percpu_base: u32,
-}
-
-impl Rewrites {
-    fn count(&mut self, r: Rewrite) {
-        let n = match r {
-            Rewrite::IrqSave => &mut self.irq_save,
-            Rewrite::SstatusWrite => &mut self.sstatus_write,
-            Rewrite::Current => &mut self.current,
-            Rewrite::PercpuBase => &mut self.percpu_base,
-        };
-        *n += 1;
-    }
-}
-
-/// Rewrite the privileged instructions of `code`, one text section as
-/// placed, for ring 3, in place, adding to `counts`. The section is decoded
-/// from its start (riscv64 takes each length from the low bits; aarch64 is 4
-/// bytes); a tail shorter than one instruction is not code (aarch64's
-/// one-byte `.plt` and `.text.ftrace_trampoline` placeholders).
-/// `Err((offset, encoding))` at the first instruction refused, or at a
-/// riscv64 encoding longer than 32 bits. x86_64 text is left as it is: the
-/// module set has no inline `cli`/`sti`/`pushf` and reaches per-CPU data and
-/// `current` through `%gs`-relative operands, and a privileged instruction
-/// that is there faults at CPL 3 (`#GP`) instead of running.
-pub fn rewrite_text(isa: Isa, code: &mut [u8], counts: &mut Rewrites) -> Result<(), (u64, u32)> {
-    let mut at = 0usize;
-    while let Some(lo) = rd_u16(code, at) {
-        let n = match isa {
-            Isa::Riscv64 => rewrite::riscv64::len(lo),
-            Isa::Aarch64 => 4,
-            Isa::X86_64 => return Ok(()),
-        };
-        if n == 0 {
-            return Err((at as u64, lo as u32));
-        }
-        if n == 2 {
-            at += 2;
-            continue;
-        }
-        let Some(insn) = rd_u32(code, at) else { break };
-        let verdict = match isa {
-            Isa::Riscv64 => rewrite::riscv64::classify(insn),
-            Isa::Aarch64 => rewrite::aarch64::classify(insn),
-            Isa::X86_64 => Insn::Keep,
-        };
-        match verdict {
-            Insn::Keep => {}
-            Insn::Rewrite(new, why) => {
-                code[at..at + 4].copy_from_slice(&new.to_le_bytes());
-                counts.count(why);
-            }
-            Insn::Refuse => return Err((at as u64, insn)),
-        }
-        at += 4;
-    }
-    Ok(())
 }

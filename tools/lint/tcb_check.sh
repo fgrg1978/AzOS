@@ -199,7 +199,7 @@ kit image hyp-api
 
 PROFILE_CRATES="
 behavior flight flight-math nav robot ahrs baro gps imu degrade-policy safety-core rc-esc sensors domains/robot/bench
-lx-loader
+relobj
 "
 
 # `ktest` joined SCAFFOLD (KTEST): the in-kernel test registry,
