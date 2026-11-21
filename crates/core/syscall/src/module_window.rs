@@ -68,11 +68,11 @@ pub fn contains(start: usize, end: usize) -> bool {
 /// May the calling task place memory in the window? Only with the module
 /// loader, and only while it holds a live module token.
 pub fn caller_may_place() -> bool {
-    #[cfg(any(feature = "lx-loader", feature = "az-modules"))]
+    #[cfg(feature = "module-loader")]
     {
         crate::module_ops::caller_holds_token()
     }
-    #[cfg(not(any(feature = "lx-loader", feature = "az-modules")))]
+    #[cfg(not(feature = "module-loader"))]
     {
         false
     }

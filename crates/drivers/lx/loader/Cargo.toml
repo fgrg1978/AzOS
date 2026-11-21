@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+
+[package]
+name = "azos_lx_loader"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = """
+The Linux driver layer's module loader (stage L0b): a Linux `.ko` through the
+relocatable-object loader (azos_relobj), with the Kbuild section policy, the
+`.modinfo` admission (GPL-compatible licence, exact vermagic), the ring-3
+rewrite of the privileged instructions in ring-0 module text, and the exports
+of `__ksymtab`. Pure logic, no_std, no allocation and no syscalls, and no
+Linux code: the ring-3 server (userspace/services/lxsrv) owns the memory.
+Host-tested by tests/host/lx-loader-tests.
+"""
+
+[dependencies]
+azos_relobj = { path = "../../../core/relobj" }
+
+# Not part of the root workspace: the Linux layer is never a member, so no
+# workspace build can link it into the kernel or a native image.
+[workspace]

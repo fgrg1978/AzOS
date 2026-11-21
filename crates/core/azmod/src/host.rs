@@ -9,7 +9,7 @@
 //! running untouched.
 
 use azos_drvkit::az::{self, Grant};
-use azos_lx_loader::Isa;
+use azos_relobj::Isa;
 
 use crate::binding::text_matches;
 use crate::{admit, load, place, split, stubs, Refusal};

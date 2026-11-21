@@ -217,12 +217,13 @@ task whose topology row says `abi = "linux"` traps with Linux syscall numbers,
 and the kernel translates them to native handlers
 (`crates/core/syscall/src/linux.rs`) or a ring-3 runtime does
 (`userspace/lib/linux_rt`, `userspace/services/lxrt`). The Linux driver layer
-is made of a loader for relocatable Linux driver modules (`lx-loader`), a
+is made of a loader for relocatable Linux driver modules (`crates/drivers/lx/loader`,
+over the native relocatable-object loader `crates/core/relobj`), a
 ring-3 server (`userspace/services/lxsrv`), a Rust reimplementation of the
 kernel APIs such modules call (`crates/drivers/lx/emul`) and a small C base module built
 against a pinned Linux tree (`crates/drivers/lx/glue`).
 
-- Source: `crates/core/linux-abi`, `crates/core/lx-loader`, `crates/drivers/lx/`,
+- Source: `crates/core/linux-abi`, `crates/drivers/lx/`,
   `userspace/services/{lxsrv,lxrt}`, `config/axes/Kconfig.personality`.
 - Doc: [linux.md](Documentation/linux.md).
 
