@@ -46,7 +46,7 @@ pub fn seal(bytes: &[u8], exec: bool) -> Option<Run> {
 
 /// Seal `pages` zeroed frames that `fill` writes once, before any mapping.
 pub fn seal_with(pages: usize, exec: bool, fill: impl FnOnce(&mut [u8])) -> Option<Run> {
-    if pages == 0 {
+    if pages == 0 || !cfg!(feature = "sealed") {
         return None;
     }
     let slot = NEXT.fetch_add(1, Ordering::AcqRel);
@@ -69,8 +69,11 @@ pub fn seal_with(pages: usize, exec: bool, fill: impl FnOnce(&mut [u8])) -> Opti
     Some(Run { pa, pages, exec })
 }
 
-/// Is `phys` a frame of a sealed run?
+/// Is `phys` a frame of a sealed run? Never without the `sealed` feature.
 pub fn contains(phys: usize) -> bool {
+    if !cfg!(feature = "sealed") {
+        return false;
+    }
     (0..MAX_RUNS).any(|i| {
         let base = BASE[i].load(Ordering::Acquire);
         base != 0 && phys >= base && phys < base + PAGES[i].load(Ordering::Relaxed) * PAGE_SIZE
