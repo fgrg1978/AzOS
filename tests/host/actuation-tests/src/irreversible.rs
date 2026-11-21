@@ -76,6 +76,20 @@ fn a_reversible_record_is_in_ram_when_its_op_runs() {
     assert_eq!(logger_ring_len(), 1);
 }
 
+/// The boot reads the pstore region into `/fat/CRASH.LOG` only after the
+/// flight recorder starts: a rotation of the log is an irreversible effect,
+/// which is refused while there is no recorder, and the crash record would
+/// stay in RAM.
+#[test]
+fn pstore_recovery_follows_the_recorder() {
+    let src = include_str!("../../../../kernel/src/boot/devices.rs");
+    let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    let recorder = code.find("install_flight_recorder();").expect("the boot starts the recorder");
+    let recover = code.find("pstore::recover();").expect("the boot recovers the region");
+    assert!(recorder < recover, "pstore::recover runs before install_flight_recorder");
+    assert_eq!(code.matches("pstore::recover();").count(), 1);
+}
+
 #[cfg(feature = "effect-irreversible-durable")]
 mod on {
     use super::*;
