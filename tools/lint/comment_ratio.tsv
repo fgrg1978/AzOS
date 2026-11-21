@@ -10,7 +10,7 @@ arch/facade	97	23	18	17	598
 arch/riscv	9632	1410	390	460	235
 arch/x86_64	20165	3226	1382	1000	278
 crates/core/abi	9054	3451	746	302	497
-crates/core/actuation	10733	2746	539	927	392
+crates/core/actuation	10708	2746	541	902	391
 crates/core/azmod	1159	195	65	30	250
 crates/core/azos-config	689	81	22	39	206
 crates/core/bytepipe	398	36	18	13	168
