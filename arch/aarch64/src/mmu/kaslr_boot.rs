@@ -18,9 +18,7 @@
 //!    `Location` through a pointer the relocations have not fixed yet. The
 //!    shared arithmetic in `azos_arch_api::kaslr` has the same rule.
 //!
-//! The code is position-independent (`adrp`/`add`/`bl`), the same property the
-//! rest of the pre-jump boot already depends on: it runs at a low address
-//! and was linked high.
+//! Position-independent (`adrp`/`add`/`bl`): it runs low and was linked high.
 
 use azos_arch_api::kaslr::{self as shared, Failure, SEED_DT, SEED_HW};
 

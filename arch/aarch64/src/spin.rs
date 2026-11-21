@@ -1,25 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! aarch64 [`SpinWait`]: LSE `CAS`/`CASA`/`CASL`/`CASAL` for the CAS and
-//! `SWP*` for the exchange
-//! (Kconfig A64_LSE), `SEVL`; `WFE`; `LDAXR`; `WFE` for the wait hint
-//! (Armv8.0, every core; the last `WFE` is a `WFET` with a counter deadline
-//! under Kconfig A64_WFXT, `ext/wfxt.rs`), `ISB` for `cpu_relax` (the trait's default,
-//! `core::hint::spin_loop`). The CAS fallback is the trait's provided
-//! body: the compiler's LDAXR/STLXR loop at Armv8.0 (this kernel has no
-//! outlined atomics), CAS itself when A64_LSE is `require` (+lse).
+//! aarch64 [`SpinWait`]: LSE `CAS*` / `SWP*` (Kconfig `A64_LSE`), and
+//! `SEVL`/`WFE`/`LDAXR` for the wait (`WFET` under `A64_WFXT`).
 //!
-//! Probe: ID_AA64ISAR0_EL1.Atomic (`features::read_id_regs`), which the
-//! architecture defines, so there is no execution probe. Each probe CAS is
-//! a boot-once site (Linux's ALTERNATIVE): linked as a `b` to an LDAXR/STXR
-//! loop placed after the function (`.subsection 1`), correct on every core,
-//! and rewritten once by the kernel's boot patcher, on the boot CPU before
-//! any secondary starts, to the `cas*` the assembler encoded with the
-//! site's own registers (B and CAS are both single 32-bit instructions;
-//! the patch runs before any other PE executes the text). After boot a
-//! probe CAS costs what `require` does. A wrong claim (the
-//! `spin-ext-claim` canary on a Cortex-A53) is an Undefined Instruction
-//! exception at the first lock after the patch.
+//! The probe is `ID_AA64ISAR0_EL1.Atomic` (no execution probe). Each probe
+//! CAS is linked as a `b` to an LDAXR/STXR loop and rewritten once, on the
+//! boot CPU before any secondary runs, to the `cas*` encoded with the
+//! site's own registers. Both are one 32-bit instruction. A wrong claim
+//! (the `spin-ext-claim` canary on a Cortex-A53) is Undefined at the first
+//! lock after the patch.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use azos_arch_api::isa::{aarch64 as policy, ExtPolicy};

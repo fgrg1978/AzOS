@@ -1,38 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! GICv3 — ARM Generic Interrupt Controller v3, and the entry point of every
-//! interrupt-controller access on this ISA.
+//! GICv3, and the entry point for every interrupt-controller access.
 //!
-//! When the boot selected a GICv2 ([`super::gicv2::active`]) or the BCM2836
-//! pair ([`super::bcm2836::active`]) each function
-//! that touches the hardware hands over to [`super::gicv2`]; the ring-3 line
-//! ownership below (the bitmaps, the trigger notes) is shared by both.
-//!
-//! Programs the distributor (GICD), the calling CPU's
-//! redistributor (GICR), and the CPU interface (ICC_*
-//! system registers). Sufficient to take interrupts via
-//! `ICC_IAR1_EL1` and acknowledge them via `ICC_EOIR1_EL1`;
-//! actual exception handling (vector table, SP/saved-state)
-//! is a separate follow-up.
-//!
-//! # Address layout (QEMU virt + similar Arm reference designs)
-//!
-//! ```text
-//! 0x0800_0000 ─ GICD (distributor)          ─ 64 KiB
-//! 0x080A_0000 ─ GICR  (redistributor frames) ─ 128 KiB × NUM_CPUS
-//! ```
-//!
-//! Real silicon (e.g. NXP S32G3, Ampere Altra) varies. This module does
-//! NOT parse the device tree for these bases (audit finding): `init_
-//! distributor()` takes no base argument, and `GICD_BASE`/`GICR_BASE`
-//! below are the only values ever used — compile-time QEMU-virt
-//! constants. `crates/drivers/dtb` parses `/cpus` for topology, not the GIC's own
-//! MMIO windows; a third board with different GIC bases needs a new
-//! constant here, not a DTB read.
+//! A selected GICv2 or BCM2836 pair takes the hardware path; the ring-3
+//! line bitmaps below are shared. Distributor, redistributor, and `ICC_*`
+//! system registers. `GICD_BASE` / `GICR_BASE` are the QEMU virt constants
+//! (0x0800_0000, 64 KiB; 0x080A_0000, 128 KiB per PE). This module does not
+//! read those windows from the device tree.
 
-// ──────────────────────────────────────────────────────────────────────────
 // MMIO bases (QEMU virt)
-// ──────────────────────────────────────────────────────────────────────────
 
 /// GIC distributor base for `qemu-system-aarch64 -M virt`.
 #[path = "gic_fmt.rs"]
@@ -54,9 +30,7 @@ pub const GICR_STRIDE: usize = 0x2_0000;
 /// may not model the bit at all (see `init_redistributor`).
 pub const GICR_WAKE_MAX_SPINS: u32 = 1_000_000;
 
-// ──────────────────────────────────────────────────────────────────────────
 // Distributor register offsets (GIC Architecture Specification, §12)
-// ──────────────────────────────────────────────────────────────────────────
 
 const GICD_CTLR:       usize = 0x0000;
 const GICD_TYPER:      usize = 0x0004;
@@ -73,9 +47,7 @@ const GICD_CTLR_ARE_NS: u32 = 1 << 4;
 /// GICD_CTLR.RWP — Register Write Pending (read-only).
 const GICD_CTLR_RWP: u32 = 1 << 31;
 
-// ──────────────────────────────────────────────────────────────────────────
 // Redistributor register offsets
-// ──────────────────────────────────────────────────────────────────────────
 
 /// Within RD_base (first 64 KiB of a PE's frame).
 const GICR_CTLR:  usize = 0x0000;
@@ -108,28 +80,13 @@ const GICR_TYPER_LAST: u64 = 1 << 4;
 /// frame's own stride from its own TYPER avoids that regardless.
 const GICR_TYPER_VLPIS: u64 = 1 << 1;
 
-// ──────────────────────────────────────────────────────────────────────────
-// Pure decode/encode — no `target_arch` gate, no `core::arch::asm!`.
-//
-// Deliberately free of ANY hardware access so they can be exercised from
-// the host test suite (`tests/host/arch-api-tests`) exactly as written. That
-// matters on more than one platform: this project is developed on Apple
-// Silicon, where `cargo test`'s host target is `aarch64-apple-darwin` —
-// `target_arch = "aarch64"` is TRUE there, so a function gated on that
-// alone would still compile its real-hardware body (see
-// `arch-aarch64::cpu::features`'s header comment for the exact bug this
-// project already hit that way: an EL1-only sysreg read that is an
-// illegal instruction at EL0 under macOS). Everything below only ever
-// touches integers, so there is nothing to gate.
-// ──────────────────────────────────────────────────────────────────────────
+// Pure decode/encode: integers only. A `target_arch = "aarch64"` gate is
+// not enough — the host Mac is aarch64 at EL0, where an EL1 `mrs` is illegal.
 
-/// Pack a raw `GICR_TYPER` value's affinity fields into the same `u32`
-/// shape [`crate::cpu::affinity_key`] uses: `Aff3<<24 | Aff2<<16 |
-/// Aff1<<8 | Aff0`. TYPER carries them at `Aff0=[39:32]`, `Aff1=[47:40]`,
-/// `Aff2=[55:48]`, `Aff3=[63:56]` — the same four bytes MPIDR carries,
-/// just shifted up by 32 bits and with Aff1/Aff2 swapped relative to
-/// MPIDR's own layout, which is exactly the kind of transposition a
-/// canary must catch rather than a reader eyeballing the shifts.
+/// `GICR_TYPER` affinity as [`crate::cpu::affinity_key`]. TYPER has
+/// `Aff0=[39:32]`, `Aff1=[47:40]`, `Aff2=[55:48]`, `Aff3=[63:56]`: MPIDR's
+/// four bytes shifted up 32, with Aff1 and Aff2 swapped. A canary catches
+/// that transposition.
 pub const fn typer_affinity_key(typer: u64) -> u32 {
     (((typer >> 32) & 0xFF) as u32)
         | ((((typer >> 40) & 0xFF) as u32) << 8)
@@ -152,26 +109,13 @@ pub const fn typer_frame_stride(typer: u64) -> usize {
     }
 }
 
-/// Encode an `ICC_SGI1R_EL1` value targeting the PE whose affinity is
-/// `target_affinity` (packed via [`crate::cpu::affinity_key`] /
-/// [`typer_affinity_key`]), for SGI `intid` (0..=15, masked if wider).
+/// `ICC_SGI1R_EL1` for affinity `target_affinity` (an [`crate::cpu::affinity_key`])
+/// and SGI `intid` (0..=15).
 ///
-/// Bit layout (GIC architecture spec, `ICC_SGI1R_EL1`):
-///   \[15:0\]  TargetList — bit N = the PE whose Aff0 low nibble is N
-///   \[23:16\] Aff1
-///   \[27:24\] INTID
-///   \[39:32\] Aff2
-///   \[40\]    IRM (0 = TargetList/Aff*, 1 = all-but-self — always 0 here)
-///   \[47:44\] RS  — Range Selector: `TargetList` bit N really means
-///             `Aff0 == RS*16 + N`, i.e. WHICH group of 16 Aff0 values
-///             the list addresses.
-///   \[55:48\] Aff3
-///
-/// **Why this exists alongside [`crate::cpu::Mpidr::sgi_to_self_aff0`]:**
-/// that method omits `RS` — harmless while every caller's Aff0 is < 16 (16
-/// bits of TargetList cover QEMU virt's `-smp 2..4` outright), wrong the
-/// moment a topology puts a target PE at Aff0 >= 16. This is the general
-/// form the redistributor-walk-based SMP path uses.
+/// `[15:0]` TargetList (bit N = Aff0 low nibble), `[23:16]` Aff1,
+/// `[27:24]` INTID, `[39:32]` Aff2, `[40]` IRM (0 here), `[47:44]` RS
+/// (`Aff0 == RS*16 + N`), `[55:48]` Aff3.
+/// [`crate::cpu::Mpidr::sgi_to_self_aff0`] omits RS, so Aff0 >= 16 misses.
 pub const fn sgi1r_encode(target_affinity: u32, intid: u8) -> u64 {
     let aff0 = (target_affinity & 0xFF) as u64;
     let aff1 = ((target_affinity >> 8) & 0xFF) as u64;
@@ -186,10 +130,6 @@ pub const fn sgi1r_encode(target_affinity: u32, intid: u8) -> u64 {
         | (rs << 44)
         | (aff3 << 48)
 }
-
-// ──────────────────────────────────────────────────────────────────────────
-// Helpers
-// ──────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
@@ -215,12 +155,7 @@ fn gicd_wait_rwp() {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Init sequence
-// ──────────────────────────────────────────────────────────────────────────
-
-/// Initialise the distributor. Must be called once during boot,
-/// before any redistributor / CPU-interface init.
+/// Initialise the distributor. Once, before any redistributor or CPU interface.
 #[cfg(target_arch = "aarch64")]
 pub fn init_distributor() {
     if super::bcm2836::active() {
@@ -231,32 +166,22 @@ pub fn init_distributor() {
         return super::gicv2::init_distributor();
     }
     unsafe {
-        // 1. Disable distributor while we configure it.
         mmio_write32(GICD_BASE + GICD_CTLR, 0);
         gicd_wait_rwp();
 
-        // 2. Discover number of SPIs from GICD_TYPER.ITLinesNumber
-        //    (bits [4:0]). N → 32 * (N + 1) interrupt IDs total
-        //    (including SGIs/PPIs).
         let typer = mmio_read32(GICD_BASE + GICD_TYPER);
         let it_lines = (typer & 0x1F) as usize;
-        // The INTIDs this distributor implements, for the ring-3 bind's
-        // refusal of a line past them.
         note_spi_limit(typer);
 
-        // 3. For each SPI (INTID >= 32): default group 1 (NS),
-        //    priority 0xA0, disabled.
         for i in 1..=it_lines {
             let off = i * 4;
             mmio_write32(GICD_BASE + GICD_IGROUPR0 + off, 0xFFFF_FFFF);
             mmio_write32(GICD_BASE + GICD_ICENABLER0 + off, 0xFFFF_FFFF);
         }
-        // 4. Default priority for SPI lines (4 bytes per INTID).
         for i in 8..(8 + it_lines * 8) {
             mmio_write32(GICD_BASE + GICD_IPRIORITYR0 + i * 4, 0xA0A0_A0A0);
         }
 
-        // 5. Enable distributor, Group 1 NS, Affinity Routing.
         mmio_write32(
             GICD_BASE + GICD_CTLR,
             GICD_CTLR_ENABLE_GRP1_NS | GICD_CTLR_ARE_NS,
@@ -265,43 +190,24 @@ pub fn init_distributor() {
     }
 }
 
-/// Initialise the calling PE's redistributor. Pass the CPU's
-/// affinity index (0..NUM_HARTS); the function picks the right
-/// 128 KiB frame.
+/// Redistributor for hart index `cpu_id`: frame `cpu_id` at [`GICR_STRIDE`].
 ///
-/// **Assumes index == frame slot**, which QEMU virt's flat, single-cluster
-/// `-smp N` topology happens to satisfy (frame `i` is always the PE with
-/// `Aff0=i, Aff1=Aff2=Aff3=0`) but real silicon is not required to. Kept
-/// exactly as-is — the boot CPU's caller (`boot_hooks.rs`) passes its hart
-/// index and relies on this. New SMP bring-up
-/// code that cannot assume the topology should call [`find_redistributor`]
-/// (matches `GICR_TYPER`'s own affinity against an MPIDR) and
-/// [`init_redistributor_at`] instead — this function is now a thin
-/// wrapper over that pair for the index-known case.
+/// That is QEMU virt's flat `-smp N` layout (`Aff0 = i`, other affinity
+/// fields 0). Silicon is not required to match it: [`find_redistributor`]
+/// matches `GICR_TYPER` against an MPIDR, then [`init_redistributor_at`].
 #[cfg(target_arch = "aarch64")]
 pub fn init_redistributor(cpu_id: usize) {
     init_redistributor_at(GICR_BASE + cpu_id * GICR_STRIDE);
 }
 
-/// Initialise the redistributor frame whose `RD_base` is `rd_base` —
-/// the address-based primitive [`init_redistributor`] (index-based) and
-/// the affinity-walk SMP path both funnel through.
-///
-/// The wake-up sequence (GICR_WAKER) is GICv3-mandated — without
-/// it the per-CPU SGI/PPI lines stay masked.
+/// Wake and program the redistributor at `rd_base`. Without `GICR_WAKER`
+/// the PE's SGI and PPI lines stay masked.
 #[cfg(target_arch = "aarch64")]
 pub fn init_redistributor_at(rd_base: usize) {
     let sgi_base = rd_base + GICR_SGI_OFFSET;
 
     unsafe {
-        // 1. Clear ProcessorSleep, wait ChildrenAsleep == 0.
-        //
-        // Bounded by `GICR_WAKE_MAX_SPINS` because some
-        // simulations (QEMU virt at the time of writing)
-        // don't model the wake-up handshake — they boot the
-        // PE awake and ChildrenAsleep is stuck at 0 or stuck
-        // at 1 depending on implementation. An infinite wait
-        // would wedge boot.
+        // QEMU virt may leave ChildrenAsleep stuck; an unbounded wait wedges boot.
         let mut waker = mmio_read32(rd_base + GICR_WAKER);
         waker &= !GICR_WAKER_PROCESSOR_SLEEP;
         mmio_write32(rd_base + GICR_WAKER, waker);
@@ -313,7 +219,6 @@ pub fn init_redistributor_at(rd_base: usize) {
             spins += 1;
         }
 
-        // 2. PPI/SGI defaults: group 1 NS, disabled, priority 0xA0.
         mmio_write32(sgi_base + GICR_IGROUPR0, 0xFFFF_FFFF);
         mmio_write32(sgi_base + GICR_ICENABLER0, 0xFFFF_FFFF);
         for i in 0..8 {
@@ -322,13 +227,12 @@ pub fn init_redistributor_at(rd_base: usize) {
                 0xA0A0_A0A0,
             );
         }
-        // GICR_CTLR — leave at reset (we don't use LPIs).
+        // Read only: LPIs are enabled later, not by this reset value.
         let _ = mmio_read32(rd_base + GICR_CTLR);
     }
 }
 
-/// Initialise the per-CPU interface via ICC system registers.
-/// Must run AFTER `init_redistributor` for the calling PE.
+/// CPU interface via `ICC_*`. After [`init_redistributor`] on this PE.
 #[cfg(target_arch = "aarch64")]
 pub fn init_cpu_interface() {
     if super::bcm2836::active() {
@@ -338,9 +242,7 @@ pub fn init_cpu_interface() {
         return super::gicv2::init_cpu_interface();
     }
     unsafe {
-        // ICC_SRE_EL1.SRE = 1 — use the system-register interface
-        // (the MMIO cpu interface, GICC_*, isn't even mapped in
-        // GICv3 by default).
+        // SRE: GICv3 leaves the MMIO CPU interface (GICC_*) unmapped.
         let mut sre: u64;
         core::arch::asm!(
             "mrs {0}, ICC_SRE_EL1",
@@ -355,7 +257,6 @@ pub fn init_cpu_interface() {
             options(nomem, nostack, preserves_flags),
         );
 
-        // ICC_PMR_EL1 = 0xFF — accept any priority.
         core::arch::asm!(
             "msr ICC_PMR_EL1, {0}",
             in(reg) 0xFFu64,
@@ -369,7 +270,6 @@ pub fn init_cpu_interface() {
             options(nomem, nostack, preserves_flags),
         );
 
-        // ICC_IGRPEN1_EL1.Enable = 1 — enable Group 1 NS.
         core::arch::asm!(
             "msr ICC_IGRPEN1_EL1, {0}",
             "isb",
@@ -379,13 +279,7 @@ pub fn init_cpu_interface() {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Per-interrupt control (SPIs only — PPIs/SGIs use redistributor)
-// ──────────────────────────────────────────────────────────────────────────
-
-/// Enable SPI `intid` (must be ≥ 32). PPI/SGI use the
-/// per-PE redistributor SGI_base register and need a separate
-/// helper once we wire those.
+/// Enable SPI `intid` (≥ 32). PPI and SGI use the redistributor.
 #[cfg(target_arch = "aarch64")]
 pub fn enable_spi(intid: u32) {
     debug_assert!(intid >= 32, "use enable_ppi for INTIDs below 32");
@@ -522,15 +416,9 @@ pub fn disable_spi(intid: u32) {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Ring-3 SPI ownership (`PORT_SRC_IRQ`, ACK 305)
-//
-// A line a ring-3 driver bound is delivered mask-until-ACK: `handle_irq`
-// masks it (`GICD_ICENABLER`), EOIs it, then queues/wakes; the driver's
-// `DEVICE_IRQ_ACK` unmasks it (`GICD_ISENABLER`). Two bitmaps, one bit per
-// INTID 0..1023: lines the kernel routed for itself, and lines ring 3 bound.
-// Plain atomics, no lock: `handle_irq` reads `USER_SPI` on every SPI.
-// ──────────────────────────────────────────────────────────────────────────
+// Mask-until-ACK: `handle_irq` masks (`GICD_ICENABLER`), EOIs, then wakes;
+// `DEVICE_IRQ_ACK` unmasks (`GICD_ISENABLER`). Two bitmaps, kernel-routed
+// and ring-3-bound. Atomics: `handle_irq` reads `USER_SPI` on every SPI.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -777,9 +665,7 @@ pub fn disable_ppi_at(rd_base: usize, intid: u32) {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
 // Redistributor-frame discovery + SGI send — the SMP building blocks.
-// ──────────────────────────────────────────────────────────────────────────
 
 /// Safety bound on [`find_redistributor`]'s walk: one frame per CPU this
 /// build can run (Kconfig `NR_CPUS`). Finite because an unbounded walk that
@@ -893,7 +779,6 @@ pub fn eoir1(intid: u32) {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
 // LPIs (Locality-specific Peripheral Interrupts) — the redistributor half
 // of ITS-routed MSI/MSI-X delivery ([`crate::irq::its`]
 // carries the ITS-side half: command queue, device/ITT tables). An LPI is

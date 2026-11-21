@@ -1,24 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Minimal ARMv8-A system-register helpers. Only what the
-//! Phase 2 arch-api trait implementations need today — full
-//! coverage of EL1 sysregs is a follow-up alongside the boot
-//! stub and GIC driver.
+//! ARMv8-A system-register helpers for the arch-api impls.
 
-/// `DAIF` mask bits. Setting these in `DAIF` *masks* (disables)
-/// the corresponding interrupt class — counter-intuitive vs
-/// x86/RISC-V where the bit usually means "enabled".
+/// `DAIF` mask bits. Set means masked, the opposite of x86 and RISC-V.
 pub const DAIF_D: u64 = 1 << 9; // Debug
 pub const DAIF_A: u64 = 1 << 8; // SError
 pub const DAIF_I: u64 = 1 << 7; // IRQ
 pub const DAIF_F: u64 = 1 << 6; // FIQ
 
-/// All interrupt classes masked. Convenience for
-/// `Interrupts::disable_all`.
+/// All four `DAIF` classes masked.
 pub const DAIF_MASK_ALL: u64 = DAIF_D | DAIF_A | DAIF_I | DAIF_F;
 
-/// Read `DAIF`. Returns the current mask bits in the low byte
-/// (bits [9:6]).
+/// `DAIF`. The masks are bits [9:6].
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn read_daif() -> u64 {
@@ -54,10 +47,7 @@ pub fn write_daif(val: u64) {
     }
 }
 
-/// Disable IRQ + FIQ on the calling CPU. Equivalent to `MSR
-/// DAIFSet, #0b1100`. We use the wider [`write_daif`] form so
-/// callers can use the returned `DAIF` value as a token to
-/// restore later.
+/// Mask IRQ and FIQ. Returns the previous `DAIF` for [`write_daif`].
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn disable_irq_fiq() -> u64 {
@@ -80,11 +70,7 @@ pub fn enable_irq() {
     }
 }
 
-// ── Generic timer (used by `Interrupts::set_timer_deadline`) ──
-
-/// Read `CNTFRQ_EL0` — generic-timer frequency in Hz. Set by
-/// firmware at boot (4 MHz on JH7110, 62.5 MHz on QEMU virt
-/// cortex-a72 default).
+/// `CNTFRQ_EL0`: generic-timer frequency in Hz, set by firmware.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn read_cntfrq_el0() -> u64 {
@@ -99,15 +85,9 @@ pub fn read_cntfrq_el0() -> u64 {
     v
 }
 
-/// Read `CNTVCT_EL0` — the VIRTUAL count register, the kernel's one clock.
-/// Tick units are the generic-timer frequency, available in `CNTFRQ_EL0`.
-///
-/// Virtual, not physical (`CNTPCT_EL0`), for the reason Linux uses it at
-/// EL1: `CNTVCT = CNTPCT - CNTVOFF_EL2`, and ring 3's vDSO reads `CNTVCT_EL0`
-/// (`libsys::vdso_now_ns`), so a kernel that stamped with the physical count
-/// would disagree with its own user space by whatever offset firmware or a
-/// hypervisor left in `CNTVOFF_EL2`. Every kernel stamp, every deadline and
-/// the timer comparator below are in this one clock.
+/// `CNTVCT_EL0`, the kernel's one clock (`CNTPCT - CNTVOFF_EL2`).
+/// Ring 3's vDSO reads the same register; a physical stamp would disagree
+/// by whatever offset firmware left in `CNTVOFF_EL2`.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn read_cntvct_el0() -> u64 {
@@ -132,11 +112,9 @@ pub const CNTKCTL_EL0VTEN: u64 = 1 << 8;
 pub const CNTKCTL_EL0PTEN: u64 = 1 << 9;
 
 /// The `CNTKCTL_EL1` this kernel runs with, from the value `v` the PE holds:
-/// of the generic timer, EL0 reads the virtual counter and nothing else.
-/// The four EL0 bits reset to UNKNOWN, and with `EL0VTEN` set ring 3 could
-/// rewrite `CNTV_CTL_EL0` / `CNTV_CVAL_EL0`, the kernel's own tick (Linux's
-/// `arch_counter_set_user_access` clears the same bits). The event-stream
-/// fields (bits 7:2) are left as they are.
+/// EL0 reads the virtual counter and nothing else. Those EL0 bits reset to
+/// UNKNOWN; `EL0VTEN` would let ring 3 rewrite the kernel's tick. Event-stream
+/// bits 7:2 are left as they are.
 pub const fn cntkctl_el0_access(v: u64) -> u64 {
     if cfg!(feature = "el0-state-canary") {
         // Gate canary: the old read-OR-write, which kept the reset value.
@@ -145,27 +123,16 @@ pub const fn cntkctl_el0_access(v: u64) -> u64 {
     (v & !(CNTKCTL_EL0PCTEN | CNTKCTL_EL0VTEN | CNTKCTL_EL0PTEN)) | CNTKCTL_EL0VCTEN
 }
 
-/// This PE's EL0-visible state that belongs to no task, set before ring 3
-/// first runs here. Per PE: the boot CPU calls it before its tick is armed
-/// (`boot_hooks`), each secondary from `secondary_irq_init`. Every value below
-/// resets to UNKNOWN on silicon (QEMU resets them to 0):
-/// - `CNTKCTL_EL1` ([`cntkctl_el0_access`]): `CNTVCT_EL0` reads without a
-///   trap — `crates/core/libsys::read_time_csr`'s `mrs cntvct_el0`
-///   (`vdso_now_ns`, ring 3's zero-call clock, the aarch64 counterpart of the
-///   riscv64 `rdtime` path) took EC=0x18 without it — and no other EL0 timer
-///   access.
-/// - `TPIDRRO_EL0` = 0: EL0 reads it, nothing in this kernel writes it
-///   (no task has a value), so it held whatever firmware left.
-///   (`TPIDR_EL0` is per task, `azos_sched::fp::switch_thread_pointer`.)
-/// - `MDSCR_EL1` = [`MDSCR_EL1_BOOT`]: TDCC traps EL0's access to the debug
-///   communications channel (`MDCCSR_EL0`, `DBGDTR*_EL0`), a register pair
-///   no task owns; single step and the debug exceptions off (Linux's
-///   `__cpu_setup` writes the same word). QEMU resets it to 0, EL0 open.
-/// - `AMUSERENR_EL0` = 0 where FEAT_AMUv1 is ([`amu_present`]; the register
-///   is UNDEFINED without it): EL0 does not read or write the activity
-///   monitors (Linux's `reset_amuserenr_el0`). The write needs
-///   `CPTR_EL2.TAM` clear, which `_azos_drop_to_el1` leaves; entered at EL1,
-///   the boot protocol's EL2 does (as for Linux).
+/// EL0-visible state no task owns, set on each PE before ring 3 runs there.
+/// The values reset to UNKNOWN (QEMU writes 0):
+/// - `CNTKCTL_EL1`: `CNTVCT_EL0` must not trap (ring 3's `mrs` took EC=0x18),
+///   and no other EL0 timer access.
+/// - `TPIDRRO_EL0` = 0: EL0 reads it and this kernel never writes it, so it
+///   held firmware's value. `TPIDR_EL0` is per task.
+/// - `MDSCR_EL1` = [`MDSCR_EL1_BOOT`]: EL0's debug channel traps; single-step
+///   and debug exceptions stay off. QEMU resets the register to 0 (EL0 open).
+/// - `AMUSERENR_EL0` = 0 where FEAT_AMUv1 is ([`amu_present`]; UNDEFINED
+///   otherwise). The write needs `CPTR_EL2.TAM` clear, which the EL2 drop leaves.
 ///
 /// Gate canary `el0-state-canary`: the reset values are kept, and a non-zero
 /// `TPIDRRO_EL0` and the EL0 timer bits stand for firmware's; `MDSCR_EL1`
@@ -252,11 +219,7 @@ pub fn enable_virt_timer() {
     }
 }
 
-// ── MMU control (consumed by Mmu::switch_pt / flush_tlb_*) ──
-
-/// Write `TTBR0_EL1`. The low 16 bits are the ASID (when
-/// `TCR_EL1.AS = 1`); the high 48 bits are the page-table root
-/// physical address.
+/// `TTBR0_EL1`: ASID in [63:48] when `TCR_EL1.AS = 1`, root PA below.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn write_ttbr0_el1(root_phys: usize, asid: u16) {
@@ -270,15 +233,10 @@ pub fn write_ttbr0_el1(root_phys: usize, asid: u16) {
     }
 }
 
-/// Install `root_phys` (ASID 0) in `TTBR0_EL1` and drop every translation
-/// this PE cached under the table it replaces — the same sequence
-/// `context_switch.S` runs on an address-space change (`msr`, `isb`,
-/// `tlbi vmalle1`, `dsb ish`, `isb`), for a caller that must leave a user
-/// table outside a context switch: the exit path, before it frees that table
-/// (`azos_sched`'s `release_address_space_at_exit`). Local `tlbi`: other
-/// PEs may still hold the table's entries under its ASID (Kconfig
-/// `TLB_RETAIN`), but no PE installs that ASID again before an ASID
-/// generation change, which flushes it first (`azos_sched::asid`).
+/// Install `root_phys` (ASID 0) and drop this PE's cached translations
+/// (`msr`, `isb`, `tlbi vmalle1`, `dsb ish`, `isb`), the sequence
+/// `context_switch.S` uses. Local `tlbi`: other PEs may still hold the
+/// ASID (`TLB_RETAIN`) until the next ASID generation flushes it.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn install_ttbr0_flush_local(root_phys: usize) {
@@ -295,15 +253,8 @@ pub fn install_ttbr0_flush_local(root_phys: usize) {
     }
 }
 
-/// Read `TTBR0_EL1` back. `install_device_only_ttbr0`
-/// (`crates/core/mm::vmm`) writes the device-only root straight to the register
-/// via `ARCH.switch_pt` and returns only a page COUNT, not the root's own
-/// physical address — and `crates/core/mm` is out of this migration's file
-/// ownership, so this readback (same idiom `read_tcr_el1`/`read_ttbr1_el1`
-/// already use to recover a value written through a different call) is how
-/// `boot_hooks::arch_hardware_init` (this crate's caller) learns what PA to
-/// re-publish into `AARCH64_KERNEL_TTBR0`/`SECONDARY_TTBR0_PA` once the
-/// low half stops being the full kernel table.
+/// `TTBR0_EL1`. The device-only install returns a page count, not the PA,
+/// so the boot reads the register back to republish it.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn read_ttbr0_el1() -> u64 {
@@ -333,21 +284,16 @@ pub fn tlbi_vmalle1is() {
     }
 }
 
-/// The operand of a by-VA `TLBI`: `VA[55:12]` in bits 43:0 and nothing above.
-/// Bits 47:44 are the TTL hint (a level and granule the entry is promised to
-/// be at; a wrong one lets a core skip the invalidation) and 63:48 an ASID:
-/// a kernel VA shifted without the mask would carry ones into both.
+/// By-VA `TLBI` operand: `VA[55:12]` in bits 43:0. Bits 47:44 are the TTL
+/// hint (a wrong one lets a core skip the invalidation) and 63:48 an ASID;
+/// an unmasked kernel VA plants ones in both.
 pub const fn tlbi_va_operand(va: u64) -> u64 {
     (va >> 12) & ((1 << 44) - 1)
 }
 
-/// Invalidate TLB entries translating `va`, all ASIDs, at EL1 +
-/// inner-shareable DSB. `TLBI VAAE1IS` takes bits `[43:0]` of the operand
-/// as `VA[55:12]` (the page number, not the byte address) — the same
-/// per-page shootdown RISC-V's `sfence.vma va, zero` performs after a
-/// single-PTE rewrite (COW break, demand materialize, permission widening,
-/// unmap). Not `nomem`, as every TLBI and translation-register write here: the
-/// asm is the compiler barrier that keeps the page-table store before it.
+/// `TLBI VAAE1IS` for `va`, all ASIDs. Operand is the page number
+/// ([`tlbi_va_operand`]). Not `nomem`: the asm keeps the page-table store
+/// before the invalidation.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn tlbi_vaae1is(va: usize) {
@@ -364,9 +310,7 @@ pub fn tlbi_vaae1is(va: usize) {
     }
 }
 
-/// Write `MAIR_EL1` (Memory Attribute Indirection Register). Each
-/// 8-bit slot defines a memory type referenced by the AttrIndx
-/// field of a stage-1 page-table descriptor.
+/// `MAIR_EL1`. Each 8-bit slot is a memory type a descriptor's AttrIndx names.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn write_mair_el1(val: u64) {
@@ -392,15 +336,9 @@ pub fn write_tcr_el1(val: u64) {
     }
 }
 
-/// Read `ID_AA64MMFR0_EL1`. `TCR_EL1.IPS`
-/// (the physical-address-range field this crate's `mmu::setup::TCR_VALUE`
-/// left at `0` — 32-bit PAs only, so RAM above 4 GiB could never be
-/// mapped) must be programmed from THIS register's `PARange` field
-/// (bits `[3:0]`), never a value larger than what it reports — the ARM ARM
-/// calls a bigger `IPS` write CONSTRAINED UNPREDICTABLE. Guarded by
-/// `target_os = "none"` too, same reason `features::detect` is: the host
-/// Mac this crate is also compiled on is `target_arch = "aarch64"` but
-/// EL0, and `ID_AA64MMFR0_EL1` is EL1-only.
+/// `ID_AA64MMFR0_EL1`. `TCR_EL1.IPS` must come from `PARange` (bits [3:0]);
+/// a larger write is CONSTRAINED UNPREDICTABLE. `target_os = "none"`: the
+/// host Mac is aarch64 at EL0, where this register is illegal.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[inline]
 pub fn read_id_aa64mmfr0_el1() -> u64 {
@@ -415,19 +353,12 @@ pub fn read_id_aa64mmfr0_el1() -> u64 {
     v
 }
 
-/// Host-build stub — never executed (nothing calls this off bare-metal
-/// aarch64), kept so callers outside a `target_os = "none"` gate still
-/// link. See [`read_id_aa64mmfr0_el1`]'s own doc for why the real body is
-/// gated this way rather than on `target_arch` alone.
+/// Host stub so callers outside `target_os = "none"` still link.
 #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 #[inline]
 pub fn read_id_aa64mmfr0_el1() -> u64 { 0 }
 
-/// Read `TCR_EL1`. Used by the TTBR1 boot marker (aarch64 parity program,
-/// "TTBR1 split") to read back T0SZ/T1SZ from hardware rather than trust
-/// the constant that programmed them — a marker that only replays the
-/// value it wrote could not tell a real config from a build that skipped
-/// the write entirely.
+/// `TCR_EL1`, read back so a boot check sees what the hardware latched.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn read_tcr_el1() -> u64 {
@@ -442,30 +373,8 @@ pub fn read_tcr_el1() -> u64 {
     v
 }
 
-/// Write `TTBR1_EL1` — the upper-half (kernel) translation table base
-/// register. Same field layout as [`write_ttbr0_el1`] (ASID in bits
-/// [63:48], root physical address below).
-///
-/// Part of the aarch64 parity program's TTBR1 migration. Three callers as
-/// of this doc's own check (`grep -rn 'write_ttbr1_el1\|msr TTBR1_EL1'
-/// crates kernel --include='*.rs' --include='*.S'`): `mmu::setup::
-/// enable_ttbr1_alias` installs the early-boot alias that mirrors the
-/// kernel image and RAM at `crate::mmu::KERNEL_VA_OFFSET` — a boot-time
-/// proof that TCR_EL1's T1SZ/TG1/IRGN1/ORGN1/SH1 fields and this register
-/// are wired correctly; `api_impl::Aarch64::switch_kernel_pt`
-/// (`Mmu::switch_kernel_pt`) then replaces that alias with the REAL kernel
-/// page table once `crates/core/mm::vmm::init` has built it
-/// (`azos_mm::vmm::enable_paging`'s call, `kernel_main`); and
-/// `kernel::entry::aarch64::boot.S`'s `_aarch64_secondary_entry` writes it
-/// a third way (`msr TTBR1_EL1, {0}` directly, not through this function)
-/// to attach each secondary to whichever of the two tables the primary has
-/// most recently published — see `kernel::entry::aarch64::
-/// aarch64_secondary_ttbr1_attach` and `SECONDARY_TTBR1_PA`'s own doc
-/// for why a secondary needed a THIRD publish point rather
-/// than reusing the boot-alias one. The kernel DOES execute through this
-/// mapping from `enable_paging` onward — every kernel-mode fetch/access at
-/// a high VA on every PE resolves through whatever this register (or its
-/// per-PE bank) currently holds.
+/// `TTBR1_EL1`, the upper-half root. Same layout as [`write_ttbr0_el1`].
+/// Every high-VA kernel access resolves through whatever this PE has latched.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn write_ttbr1_el1(root_phys: usize, asid: u16) {
@@ -479,8 +388,7 @@ pub fn write_ttbr1_el1(root_phys: usize, asid: u16) {
     }
 }
 
-/// Read `TTBR1_EL1` back. The boot marker's readback of "what did the
-/// hardware actually latch" — see [`write_ttbr1_el1`].
+/// `TTBR1_EL1` as the hardware latched it.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn read_ttbr1_el1() -> u64 {
@@ -510,8 +418,7 @@ pub fn read_sctlr_el1() -> u64 {
     v
 }
 
-/// Write `SCTLR_EL1`. Caller is responsible for an `isb` after if
-/// the change must take effect before the next instruction.
+/// `SCTLR_EL1`, with the `isb` that makes the write visible to the next instruction.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn write_sctlr_el1(val: u64) {
@@ -541,13 +448,9 @@ pub const SCTLR_EL1_BT1: u64 = 1 << 36;
 /// clear, EL0 tag loads read 0 and tag stores are ignored. Gates
 /// `HWCAP_A64_MTE`.
 pub const SCTLR_EL1_ATA0: u64 = 1 << 42;
-/// `SCTLR_EL1.SPAN` (bit 23) — "Set PAN": when 1 (this crate's boot value
-/// until O3.2), `PSTATE.PAN` is NOT changed on an exception to EL1, so it
-/// keeps whatever it was (its architectural reset value, effectively
-/// permanently 0 unless software sets it — which nothing here did). Clear
-/// (0) so every EL0->EL1 exception SETS `PAN`, matching riscv64's `sstatus.
-/// SUM` starting clear: EL1 cannot read/write an EL0-taggeed page
-/// by accident, only inside an explicit [`UserAccess`] window.
+/// `SCTLR_EL1.SPAN` (bit 23). Set: an exception to EL1 leaves `PSTATE.PAN`
+/// alone (reset 0, so PAN stays off). Clear: every EL0→EL1 exception sets
+/// PAN, and an EL0-tagged access faults outside [`UserAccess`].
 pub const SCTLR_EL1_SPAN: u64 = 1 << 23;
 /// `SCTLR_EL1.UMA` (bit 9): EL0 may read and write `DAIF`.
 pub const SCTLR_EL1_UMA: u64 = 1 << 9;
@@ -573,28 +476,14 @@ pub const SCTLR_EL1_UCI: u64 = 1 << 26;
 /// `SCTLR_EL1.EnTP2` (bit 60, FEAT_SME): EL0 may use `TPIDR2_EL0`.
 pub const SCTLR_EL1_ENTP2: u64 = 1 << 60;
 
-/// The `SCTLR_EL1` word every PE starts from, on both entry paths (boot.S
-/// writes it before any compiled code runs; `_azos_drop_to_el1` before its
-/// `eret`): MMU, caches and alignment checks off; little-endian at EL1 and
-/// EL0; the stack-alignment checks on; exception entry and return context
-/// synchronising; the RES1 bits of Armv8.0 (11, 20, 22, 23, 28, 29) set. Of
-/// what EL0 may reach ([`SCTLR_EL1_EL0`]), only `WFI`/`WFE` without a trap:
-/// no `DAIF`, `CTR_EL0`, `DC ZVA`, cache maintenance, `SCXTNUM_EL0` or
-/// `TPIDR2_EL0`. Nothing in ring 3 uses those (relibc, stdrt and the Linux
-/// servers read none; glibc and musl read `DCZID_EL0.DZP` before `DC ZVA`),
-/// so they stay closed where Linux opens UCT, DZE and UCI. `SCXTNUM_EL0`
-/// is closed because no task's value is switched (Linux sets TSCXT too).
-/// SPAN is 1 here; boot.S clears it where PAN is in use
-/// ([`sctlr_el1_boot`]). Later writers set named bits only: the MMU and
-/// cache enables (`mmu::setup`), the pointer-authentication keys
-/// (`cpu::cfi`), DSSBS (`ext::mitigations`).
-///
-/// Before this, a kernel entered at EL1 directly (QEMU without
-/// `virtualization=on`: the gate) ran on the firmware's word, read-OR'd with
-/// M, C and I: QEMU's reset leaves SPAN 1, so an exception from EL0 kept the
-/// PSTATE.PAN of EL0 (0) and the kernel ran without PAN until its first
-/// [`UserAccess`] window closed; and TSCXT 0, so ring 3 read and wrote
-/// `SCXTNUM_EL0`, which follows no task.
+/// The `SCTLR_EL1` every PE starts from (boot.S and `_azos_drop_to_el1`):
+/// MMU, caches and alignment checks off; little-endian; stack-alignment
+/// checks on; exception entry and return synchronising; Armv8.0 RES1 bits
+/// (11, 20, 22, 23, 28, 29) set. Of [`SCTLR_EL1_EL0`], only `WFI`/`WFE` are
+/// open: no `DAIF`, `CTR_EL0`, `DC ZVA`, cache ops, `SCXTNUM_EL0` or
+/// `TPIDR2_EL0`. SPAN is 1; boot.S clears it where PAN is in use
+/// ([`sctlr_el1_boot`]). A firmware word with SPAN 1 keeps EL0's PAN (0)
+/// across the exception, and TSCXT 0 lets ring 3 write `SCXTNUM_EL0`.
 pub const SCTLR_EL1_BOOT: u64 = 0x30D5_0838;
 const _: () = assert!(SCTLR_EL1_BOOT >> 32 == 0, "boot.S builds the word with movz/movk of two halves");
 #[cfg(target_os = "none")]
@@ -630,19 +519,10 @@ pub const fn el1_alignment_fault(esr: u64) -> bool {
     (esr >> 26) & 0x3F == ESR_EC_DATA_ABORT_CUR && esr & 0x3F == ESR_DFSC_ALIGNMENT
 }
 
-/// O3.2 (PAN): RAII guard that clears `PSTATE.PAN` for its
-/// lifetime, restoring it on drop. Construct this immediately before the
-/// ONE instruction that dereferences a validated user-space physical-page
-/// alias or (if ever added) a direct EL0 VA; anything outside its lifetime
-/// that touches EL0-taggeed memory faults instead of silently succeeding —
-/// that fault IS the protection PAN exists for.
-///
-/// `MSR PAN, #0/#1` is the immediate form: no register round trip, no
-/// read-modify-write, unlike `DAIF`. It is FEAT_PAN (Armv8.1) and UNDEFINED
-/// on an Armv8.0 core, so it runs only as Kconfig `A64_PAN` allows:
-/// `require` emits it unconditionally (every level >= 8.1, the Raspberry
-/// Pi 5), `probe` only when the boot found the feature ([`pan_init`]),
-/// `n` never.
+/// Clears `PSTATE.PAN` for its lifetime. Outside it, an EL0-tagged access
+/// faults. `msr PAN, #imm` is FEAT_PAN and UNDEFINED on Armv8.0, so it runs
+/// only as Kconfig `A64_PAN` allows: `require` always, `probe` after
+/// [`pan_init`], `n` never.
 pub struct UserAccess;
 
 /// `A64_PAN=probe` only: the boot's answer (ID_AA64MMFR1_EL1.PAN), stored

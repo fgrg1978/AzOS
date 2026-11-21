@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! FEAT_WFxT (Kconfig `A64_WFXT`): the probe's verdict and the deadline a
-//! `WFET` step carries. The instruction itself is in `spin.rs` (the wait
-//! hint of `SpinWait::wait_while`), the aarch64 counterpart of x86_64's
-//! UMWAIT deadline: a wait step ends at a store to the lock word, an event,
-//! or the counter reaching [`deadline`], whichever is first.
+//! FEAT_WFxT (Kconfig `A64_WFXT`): the probe's verdict and the `WFET`
+//! deadline. The instruction is in `spin.rs`. A wait ends at a store to the
+//! lock word, an event, or [`deadline`], whichever is first.
 //!
-//! The probe is `ID_AA64ISAR2_EL1.WFxT` ([`crate::cpu::features::IdRegs::wfxt`]).
-//! `WFET` is UNDEFINED on a core without it, so the instruction is reached
-//! only when [`wfxt_on`] says so; a wrong claim (the `spin-ext-claim` canary
-//! on a core without FEAT_WFxT) is an Undefined Instruction exception at the
-//! first contended wait.
+//! `WFET` is UNDEFINED without `ID_AA64ISAR2_EL1.WFxT`, so it is reached
+//! only when [`wfxt_on`] says so. A wrong claim (the `spin-ext-claim` canary
+//! on a core without FEAT_WFxT) is Undefined at the first contended wait.
 
 use azos_arch_api::isa::{aarch64 as policy, ExtPolicy};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -55,8 +51,6 @@ mod tests {
         assert!(deadline(5, 1) > 5, "a step always sleeps past now");
     }
 
-    /// `select` keeps the instruction only when the probe found it (under
-    /// the default `probe` policy these tests build with).
     #[test]
     fn select_follows_the_probe_under_probe_policy() {
         if !matches!(policy::WFXT, ExtPolicy::Probe) {
@@ -66,8 +60,6 @@ mod tests {
         assert!(!select(false) && !wfxt_on());
     }
 
-    /// The configured step is a real wait: a zero or tiny tick count would
-    /// make every step time out at once and turn the hint into a spin.
     #[test]
     fn the_configured_step_is_not_a_spin() {
         assert!(policy::WFET_TICKS >= 100);

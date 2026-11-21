@@ -7,8 +7,7 @@
 
 pub const LPI_INTID_BASE: u32 = 8192;
 
-/// `GICR_PROPBASER.IDbits` this driver programs — see the module-section
-/// doc above for why 13 is a floor, not a policy knob.
+/// `GICR_PROPBASER.IDbits`. 13 is the floor the LPI range needs, not a knob.
 pub const LPI_ID_BITS: u8 = 13;
 
 /// Byte size of the LPI configuration table `LPI_ID_BITS` implies:
@@ -47,19 +46,11 @@ pub const fn propbaser_value(phys_base: u64, id_bits: u8) -> u64 {
         | (id_bits as u64 & 0x1f)
 }
 
-/// Encode `GICR_PENDBASER`: the LPI pending-state bitmap, ONE PER
-/// REDISTRIBUTOR (never shared — two redistributors sharing a pending
-/// table would each think the other's LPI delivery is its own). Low 16
-/// bits of `phys_base` are masked off: the architectural address field is
-/// `[51:16]`, i.e. **64 KiB alignment**, stricter than PROPBASER's 4 KiB —
-/// verified against `GICR_PENDBASER_ADDRESS`'s own mask
-/// (`GENMASK_ULL(51,16)` vs PROPBASER's `GENMASK_ULL(51,12)`) rather than
-/// assumed uniform with PROPBASER, which is exactly the kind of
-/// off-by-a-field-width mistake this project's own canary discipline
-/// exists to catch. `ptz`: true if the caller already zeroed the table
-/// (lets the redistributor skip its own zeroing pass) — this driver's
-/// caller always zeroes its `static` before calling, so always passes
-/// `true`.
+/// Encode `GICR_PENDBASER`: one pending bitmap per redistributor. Sharing
+/// one would make each PE treat the other's delivery as its own. Address
+/// field `[51:16]` is 64 KiB, not PROPBASER's 4 KiB `[51:12]` — the canary
+/// for treating the two masks as one. `ptz` skips the redistributor's own
+/// zeroing; this driver zeroes the table and passes `true`.
 pub const fn pendbaser_value(phys_base: u64, ptz: bool) -> u64 {
     const PTZ_BIT: u64 = 1 << 62;
     (phys_base & 0x000f_ffff_ffff_0000)
@@ -84,8 +75,6 @@ pub const fn genmask(hi: u32, lo: u32) -> u64 {
 }
 
 
-// ---- GITS_TYPER decode --------------------------------------------------
-
 pub const fn typer_plpis(typer: u64) -> bool {
     typer & 1 != 0
 }
@@ -97,15 +86,11 @@ pub const fn typer_plpis(typer: u64) -> bool {
 pub const fn typer_pta(typer: u64) -> bool {
     typer & (1 << 19) != 0
 }
-/// `GITS_TYPER.HCC` (bits [31:24]) — Hardware Collection Count, the
-/// number of collections usable WITHOUT a memory-backed Collections
-/// table. See this module's header doc for why stage 1a relies on this
-/// being `>= 1` instead of building that table.
+/// `GITS_TYPER.HCC` (bits [31:24]): collections held in the ITS, with no
+/// memory-backed Collections table. `0` means that table has to be built.
 pub const fn typer_hcc(typer: u64) -> u8 {
     ((typer >> 24) & 0xff) as u8
 }
-
-// ---- ITS command opcodes (GITS_CMD_*) -----------------------------------
 
 pub const GITS_CMD_MOVI: u8 = 0x01;
 pub const GITS_CMD_INT: u8 = 0x03;
@@ -123,13 +108,9 @@ pub const GITS_CMD_DISCARD: u8 = 0x0f;
 /// Every ITS command is 32 bytes: four 64-bit doublewords.
 pub type ItsCommand = [u64; 4];
 
-/// `MAPD` — bind `device_id` to an Interrupt Translation Table at
-/// `itt_addr` (must be 256-byte aligned — the architectural ITT address
-/// field is `[51:8]`, so any nonzero low byte is silently dropped by the
-/// hardware, not rejected). `id_bits_minus1` is the number of EventID
-/// bits this device's ITT covers, minus one (i.e. `log2(event_capacity)
-/// - 1`) — the same "Size" field Linux's `its_build_mapd_cmd` derives
-/// from `ilog2(nr_ites)`.
+/// `MAPD`: bind `device_id` to an ITT at `itt_addr`. The address field is
+/// `[51:8]` (256-byte alignment); a low byte is dropped, not rejected.
+/// `id_bits_minus1` is EventID bits minus one (`log2(event_capacity) - 1`).
 pub const fn cmd_mapd(dev: u32, id_bits_minus1: u8, itt_addr: u64, valid: bool) -> ItsCommand {
     let dw0 = (GITS_CMD_MAPD as u64 & genmask(7, 0)) | (((dev as u64) << 32) & genmask(63, 32));
     let dw1 = (id_bits_minus1 as u64) & genmask(4, 0);
@@ -137,11 +118,9 @@ pub const fn cmd_mapd(dev: u32, id_bits_minus1: u8, itt_addr: u64, valid: bool) 
     [dw0, dw1, dw2, 0]
 }
 
-/// `MAPC` — bind collection `col` to `target` (pre-shifted by
-/// [`collection_target_cpu_number`] or [`collection_target_rdbase`] —
-/// its low 16 bits MUST already be zero, which both of those guarantee;
-/// see their docs for why masking here alone is not equivalent to
-/// Linux's `its_encode_target`'s explicit `>> 16` unless that holds).
+/// `MAPC`: bind collection `col` to `target`. `target`'s low 16 bits must
+/// already be zero ([`collection_target_cpu_number`],
+/// [`collection_target_rdbase`]); masking `[51:16]` does not shift them.
 pub const fn cmd_mapc(col: u16, target: u64, valid: bool) -> ItsCommand {
     let dw0 = GITS_CMD_MAPC as u64 & genmask(7, 0);
     let dw2 = ((col as u64) & genmask(15, 0))
@@ -193,14 +172,9 @@ pub const fn cmd_sync(target: u64) -> ItsCommand {
     [dw0, 0, dw2, 0]
 }
 
-/// A collection `target` when `GITS_TYPER.PTA == 0`: the redistributor's
-/// own linear Processor Number ([`crate::irq::gic::typer_cpu_number`]),
-/// pre-shifted into the position [`cmd_mapc`]/[`cmd_sync`] expect (bits
-/// [51:16] of the raw command — Linux's `its_encode_target` gets there by
-/// right-shifting `target_addr` by 16 first; shifting `cpu_number` LEFT by
-/// 16 up front and masking `[51:16]` directly is the same result exactly
-/// because the low 16 bits are zero either way — see the module doc's
-/// verified-not-recalled note for where this equivalence was checked).
+/// Collection `target` when `GITS_TYPER.PTA == 0`: the redistributor's
+/// Processor Number, shifted into bits `[51:16]`. The low 16 bits are zero,
+/// so a left shift here matches a right shift of an already-aligned address.
 pub const fn collection_target_cpu_number(cpu_number: u16) -> u64 {
     (cpu_number as u64) << 16
 }
@@ -213,16 +187,10 @@ pub const fn collection_target_rdbase(rd_phys_base: u64) -> u64 {
     rd_phys_base
 }
 
-// ---- GITS_CBASER / GITS_BASERn ------------------------------------------
-
-/// `GIC_BASER_CACHE_RaWaWb` (architecture spec naming, value `0b111`) —
-/// Normal Read-allocate/Write-allocate Write-Back. Same choice as
-/// `gic.rs`'s `BASER_CACHE_RAWAWB` and the same reasoning (this module's
-/// doc's memory-attribute note); duplicated here as its own named
-/// constant because `GITS_CBASER`/`GITS_BASERn`'s cacheability field sits
-/// at a DIFFERENT bit shift (59) than `GICR_PROPBASER`/`PENDBASER`'s (7),
-/// so the two crates' constants are not interchangeable even though the
-/// 3-bit code is.
+/// `GIC_BASER_CACHE_RaWaWb` (`0b111`): Normal Read-allocate Write-allocate
+/// Write-Back. The 3-bit code matches `GICR_*BASER`, but `GITS_CBASER` /
+/// `GITS_BASERn` place it at bit 59, not bit 7. The constants are not
+/// interchangeable.
 
 
 /// One LPI Configuration table entry (GICv3 §5.1.1): priority in bits
@@ -279,21 +247,13 @@ pub const fn cbaser_value(phys_base: u64, n_pages_minus1: u8, valid: bool) -> u6
         | if valid { genmask(63, 63) } else { 0 }
 }
 
-/// Absolute address of `GITS_TRANSLATER` — the ONE register a PCI
-/// function's MSI-X address points at. Frame layout (verified against
-/// Linux's `GITS_TRANSLATER == 0x10040` relative to the ITS control
-/// frame's own base): control frame `[GITS_BASE, +0x10000)`, translation
-/// frame `[GITS_BASE+0x10000, +0x20000)`, register at `+0x40` within
-/// that second frame.
+/// `GITS_TRANSLATER`: the MSI-X address. Control frame is 64 KiB; the
+/// translation register is at `+0x40` in the next frame (`base + 0x10040`).
 pub const fn translater_address(its_base: usize) -> usize {
     its_base + 0x1_0000 + 0x0040
 }
 
-/// The MSI address/data pair for `event_id` on the ITS at `its_base` —
-/// exactly what a PCI MSI-X table entry needs (address = where to write,
-/// data = what to write). This is the "arch hook" `A2-pci.diff` wires
-/// `crates/drivers/virtio/src/virtio/pci.rs`'s `msix_vector` doc up to, in place
-/// of the `VIRTIO_PCI_NO_VECTOR` it programs today.
+/// MSI-X address/data for `event_id`: write `event_id` to the translator.
 pub const fn msi_target(its_base: usize, event_id: u32) -> (u64, u32) {
     (translater_address(its_base) as u64, event_id)
 }
