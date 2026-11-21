@@ -14138,6 +14138,7 @@ host_job host_canary_row "port: doorbell canary" ipc-tests port-doorbell-canary 
 host_job host_canary_row "port: doorbell leak canary" ipc-tests port-bell-leak-canary a_freed_doorbell_leaves_the_filter_with_nothing_to_look_up
 host_job host_canary_row "port: shared doorbells canary" ipc-tests port-bells-shared-canary a_full_port_does_not_take_another_tasks_doorbell
 host_job host_canary_row "port: one lock per port canary" ipc-tests port-global-lock-canary a_producer_on_one_port_does_not_wait_for_the_lock_of_another
+host_job host_canary_row "port: slot alignment canary" ipc-tests port-slot-unaligned-canary a_port_slot_owns_its_cache_lines
 host_job host_canary_row "port: scan hints canary" ipc-tests port-hints-stale-canary the_hints_a_scan_reads_name_what_the_port_holds
 host_job host_canary_row "port: doorbell offset canary" syscall-tests doorbell-wrap-canary a_doorbell_offset_outside_its_region_is_refused
 host_job host_canary_row "port: calls binder canary" syscall-tests calls-any-binder-canary only_the_server_binds_an_endpoints_calls
