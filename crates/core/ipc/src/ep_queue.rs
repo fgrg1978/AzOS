@@ -69,6 +69,11 @@ pub const WORDS: usize = 4;
 
 /// "No donation rides on this call" (same value as `fastcall::NO_DONEE`).
 pub const NO_DONEE: u32 = u32::MAX;
+/// A queued call whose donation a live swap could not move: the new server's
+/// wait would close a cycle or run past `PI_MAX_DEPTH`. Never a TID, and never
+/// leaves this file: the next accept answers the call [`DEADLOCK`], and every
+/// other end of the call reads it as [`NO_DONEE`] ([`take_donee`]).
+pub const DONEE_REFUSED: u32 = u32::MAX - 1;
 
 /// An endpoint with no serving task (same value as `endpoint::UNCLAIMED`).
 pub const UNCLAIMED: u32 = u32::MAX;
@@ -215,13 +220,17 @@ struct Queue {
     /// During a live update: the successor's call link, bound before the
     /// rebind, which makes it `link` ([`rebind`]); an abort drops it.
     next_link: PortLink,
+    /// Queued calls a rebind marked [`DONEE_REFUSED`] and no accept has
+    /// answered yet (an upper bound: a call withdrawn first leaves it high
+    /// until the queue empties). Zero is the accept's whole check.
+    refused: u32,
 }
 
 impl Queue {
     const fn closed() -> Self {
         Queue {
             gen: 0, owner: UNCLAIMED, old: UNCLAIMED, new: UNCLAIMED, send_head: NIL, send_tail: NIL,
-            link: PortLink::NONE, next_link: PortLink::NONE,
+            link: PortLink::NONE, next_link: PortLink::NONE, refused: 0,
         }
     }
 
@@ -382,6 +391,15 @@ fn unlink_send(q: &mut Queue, i: usize) {
     }
 }
 
+/// Take record `r`'s donee, leaving none: what the call's end retires.
+#[inline(always)]
+fn take_donee(r: &Rec) -> u32 {
+    match r.donee.swap(NO_DONEE, Ordering::Relaxed) {
+        DONEE_REFUSED => NO_DONEE,
+        d => d,
+    }
+}
+
 /// End record `i`'s call: back to free, one generation on, so every handle
 /// issued for it stops matching. Under the lock of the endpoint its tag
 /// names (or by its caller while it is not on a list).
@@ -519,12 +537,13 @@ pub enum HandoverError {
 /// Test-only canaries (host build): each breaks one check of the handover on
 /// purpose, so a test can show the property it guards turns red.
 #[cfg(test)]
-static BREAK: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
+static BREAK: [AtomicBool; 6] = [const { AtomicBool::new(false) }; 6];
 const BREAK_GEN: usize = 0;
 const BREAK_IN_SERVICE: usize = 1;
 const BREAK_QUIESCE: usize = 2;
 const BREAK_REPRESENT: usize = 3;
 const BREAK_RETARGET: usize = 4;
+const BREAK_REFUSAL: usize = 5;
 
 #[inline(always)]
 fn broken(_k: usize) -> bool {
@@ -660,7 +679,9 @@ pub fn represent(ep: usize, gen: u32, old: u32) -> Result<(usize, usize), Handov
 ///
 /// `retarget(caller_idx, donee)` moves the priority donation of every queued
 /// call whose donee is `old` (a re-presented call included) to the successor:
-/// it returns the call's new donee, [`NO_DONEE`] for none. It runs under the
+/// it returns the call's new donee, [`NO_DONEE`] for none, `None` when the
+/// successor's wait would deadlock: that call is then answered [`DEADLOCK`] by
+/// the successor's next accept, as a call that closed the cycle is refused. It runs under the
 /// endpoint's lock, so no call queues, is answered or is withdrawn meanwhile,
 /// and the flip and the donations change together; it takes the wait graph's
 /// lock (queue lock, then graph lock, as nothing takes them the other way).
@@ -670,7 +691,7 @@ pub fn represent(ep: usize, gen: u32, old: u32) -> Result<(usize, usize), Handov
 /// once the locks are released (their queueing found the old server's link
 /// or none, so nothing told the successor's port).
 pub fn rebind(
-    ep: usize, gen: u32, new: u32, old_idx: usize, new_idx: usize, mut retarget: impl FnMut(usize, u32) -> u32,
+    ep: usize, gen: u32, new: u32, old_idx: usize, new_idx: usize, mut retarget: impl FnMut(usize, u32) -> Option<u32>,
 ) -> Result<PortLink, HandoverError> {
     let l = QUEUES.get(ep).ok_or(HandoverError::Stale)?;
     let mut q = l.lock_irqsave();
@@ -680,7 +701,15 @@ pub fn rebind(
     while p != NIL {
         let r = rec(p as usize);
         if r.donee.load(Ordering::Relaxed) == old && !broken(BREAK_RETARGET) {
-            r.donee.store(retarget(p as usize, old), Ordering::Relaxed);
+            match retarget(p as usize, old) {
+                Some(d) => r.donee.store(d, Ordering::Relaxed),
+                // Canary: the refusal is dropped, the call queues without a donation.
+                None if broken(BREAK_REFUSAL) => r.donee.store(NO_DONEE, Ordering::Relaxed),
+                None => {
+                    r.donee.store(DONEE_REFUSED, Ordering::Relaxed);
+                    q.refused += 1;
+                }
+            }
         }
         p = r.next.load(Ordering::Relaxed);
     }
@@ -858,7 +887,7 @@ fn complete_locked(i: usize, ep: usize, code: i32, server: u32, pending: bool) -
     let r = rec(i);
     let t = r.tag.load(Ordering::Relaxed);
     r.status.store(code, Ordering::Relaxed);
-    let donee = r.donee.swap(NO_DONEE, Ordering::Relaxed);
+    let donee = take_donee(r);
     let moved = if pending { r.moved_cap.swap(0, Ordering::Relaxed) } else { 0 };
     // A queued v2 call's every capability, not only the first (`moved`).
     let (n_v2_caps, v2_caps) = if pending { take_v2_caps(i, tag_gen(t)) } else { (0, [0; V2_CAPS]) };
@@ -876,6 +905,9 @@ fn complete_locked(i: usize, ep: usize, code: i32, server: u32, pending: bool) -
 
 /// `PeerDied`: the serving task died with the call queued or in service.
 pub const PEER_DIED: i32 = azos_abi::error::Status::PeerDied.to_syscall_ret() as i32;
+/// `Deadlock`: a live swap found the call's donation to the successor closing
+/// a cycle, or deeper than `PI_MAX_DEPTH`.
+pub const DEADLOCK: i32 = azos_abi::error::Status::Deadlock.to_syscall_ret() as i32;
 /// `Revoked`: the endpoint was destroyed with the call queued or in
 /// service.
 pub const REVOKED: i32 = azos_abi::error::Status::Revoked.to_syscall_ret() as i32;
@@ -1006,6 +1038,19 @@ fn take_locked<const V1: bool>(
     }
     let r = rec(i);
     let t = r.tag.load(Ordering::Relaxed);
+    if q.refused != 0 {
+        if r.donee.load(Ordering::Relaxed) == DONEE_REFUSED {
+            q.refused -= 1;
+            // As the v1 accept's refusal: the server never saw the call, and
+            // what it moved stays for the caller to take back.
+            r.server.store(server, Ordering::Relaxed);
+            *refused = Some(complete_locked(i, ep, DEADLOCK, server, false));
+            return None;
+        }
+        if q.send_head == NIL {
+            q.refused = 0;
+        }
+    }
     if V1 && v1_refuses(i, t) {
         // `pending = false`: the moved capabilities stay where they are (the
         // server's table) for the caller to take back, not to be revoked.
@@ -1491,7 +1536,7 @@ fn withdraw(handle: u64, caller: u32, keep_answered: bool) -> (bool, Abandoned) 
         S_ACCEPTED | S_REPLIED | S_DONE => {}
         _ => return (false, none),
     }
-    let donee = r.donee.swap(NO_DONEE, Ordering::Relaxed);
+    let donee = take_donee(r);
     free(i, tag_gen(t));
     (false, Abandoned { donee, was_queued: st == S_PENDING })
 }
@@ -1538,7 +1583,7 @@ pub fn release_caller(idx: usize, tid: u32) -> Option<Completed> {
     let c = Completed {
         caller: tid,
         handle: make_handle(idx, tag_gen(t)),
-        donee: r.donee.swap(NO_DONEE, Ordering::Relaxed),
+        donee: take_donee(r),
         server: if pending {
             q.serving()
         } else if refused {
@@ -2354,7 +2399,7 @@ mod tests {
         let queued = call_linked(idx, tid, EP, GEN, SERVER, SERVER_IDX, [1, 0, 0, 0], 0, NO_DONEE).map(|(_, l)| l);
         assert_eq!(queued, Some(LINK), "a call during the handover still tells the old server's port");
         assert_eq!(set_call_link(EP, GEN, NEW, theirs, PortLink::NONE), Ok(LinkSet::Stored { ready: false }));
-        assert_eq!(super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, |_, d| d), Ok(theirs), "the queued call is the successor's to hear");
+        assert_eq!(super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, |_, d| Some(d)), Ok(theirs), "the queued call is the successor's to hear");
         assert!(accept_v2(NEW_IDX, NEW).is_some());
         let (idx, tid) = client(1);
         let got = call_linked(idx, tid, EP, GEN, NEW, NEW_IDX, [1, 0, 0, 0], 0, NO_DONEE).map(|(_, l)| l);
@@ -3476,7 +3521,7 @@ mod tests {
 
     /// The rebind, with the donations left where they are.
     fn rebind(ep: usize, gen: u32, new: u32, old_idx: usize, new_idx: usize) -> Result<(), HandoverError> {
-        super::rebind(ep, gen, new, old_idx, new_idx, |_, d| d).map(|_| ())
+        super::rebind(ep, gen, new, old_idx, new_idx, |_, d| Some(d)).map(|_| ())
     }
 
     /// A call carrying a donation to `donee`, from client `i`.
@@ -3502,7 +3547,7 @@ mod tests {
         let mut seen = Vec::new();
         let r = super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, |caller_idx, d| {
             seen.push((caller_idx, d));
-            NEW
+            Some(NEW)
         });
         assert_eq!(r, Ok(PortLink::NONE), "nothing bound to signal");
         let mut want = vec![(client(0).0, SERVER), (client(1).0, SERVER)];
@@ -3519,13 +3564,59 @@ mod tests {
         assert_eq!(reply(h, NEW, false, RSP), Reply::Woke { caller: client(0).1, rec: client(0).0, donee: NEW });
     }
 
+    /// A queued call whose donation the successor's wait refuses (a cycle, or
+    /// a chain past `PI_MAX_DEPTH`) is answered `Deadlock`, as the call that
+    /// closed the cycle would have been; the calls around it are served.
+    #[test]
+    fn a_refused_donation_answers_deadlock() {
+        let _e = env();
+        handover();
+        let h0 = donating_call_from(0, SERVER);
+        let h1 = donating_call_from(1, SERVER);
+        let refuse_first = |caller_idx: usize, _d: u32| (caller_idx != client(0).0).then_some(NEW);
+        assert_eq!(super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, refuse_first), Ok(PortLink::NONE));
+        let mut seen = Vec::new();
+        let (h, ..) = super::accept::<true>(NEW_IDX, NEW, |c| seen.push(c)).expect("the other call is served");
+        assert_eq!(h, h1);
+        assert_eq!(seen.len(), 1, "one call refused");
+        assert_eq!((seen[0].handle, seen[0].donee, seen[0].caller), (h0, NO_DONEE, client(0).1));
+        assert_eq!(collect(h0, client(0).1), Collected::Done(DEADLOCK, NO_DONEE));
+        assert_eq!(rec(client(1).0).donee.load(Ordering::Relaxed), NEW, "the donation of the rest moved");
+    }
+
+    /// A refused call its caller withdraws before any accept leaves nothing behind.
+    #[test]
+    fn refused_call_can_be_withdrawn() {
+        let _e = env();
+        handover();
+        let h0 = donating_call_from(0, SERVER);
+        assert_eq!(super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, |_, _| None), Ok(PortLink::NONE));
+        assert_eq!(abandon(h0, client(0).1), Abandoned { donee: NO_DONEE, was_queued: true });
+        assert_eq!(super::accept::<true>(NEW_IDX, NEW, |_| panic!("nothing left to refuse")), None);
+        let (idx, tid) = client(0);
+        let h1 = call(idx, tid, EP, GEN, NEW, NEW_IDX, [0, 0, 0, 0], 0, NEW).unwrap();
+        let (h, ..) = super::accept::<true>(NEW_IDX, NEW, |_| panic!("a later call is not refused")).unwrap();
+        assert_eq!(h, h1);
+    }
+
+    #[test]
+    fn canary_refusal_queues_undonated() {
+        let _e = env();
+        handover();
+        let h0 = donating_call_from(0, SERVER);
+        BREAK[BREAK_REFUSAL].store(true, Ordering::Relaxed);
+        assert_eq!(super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, |_, _| None), Ok(PortLink::NONE));
+        let (h, ..) = super::accept::<true>(NEW_IDX, NEW, |_| panic!("refused nothing")).unwrap();
+        assert_eq!(h, h0, "taken like any call, with no donation");
+    }
+
     #[test]
     fn canary_a_rebind_that_leaves_the_donation_pointed_at_the_old_server() {
         let _e = env();
         handover();
         let _ = donating_call_from(0, SERVER);
         BREAK[BREAK_RETARGET].store(true, Ordering::Relaxed);
-        assert_eq!(super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, |_, _| NEW), Ok(PortLink::NONE));
+        assert_eq!(super::rebind(EP, GEN, NEW, SERVER_IDX, NEW_IDX, |_, _| Some(NEW)), Ok(PortLink::NONE));
         assert_eq!(rec(client(0).0).donee.load(Ordering::Relaxed), SERVER, "still lent to the old server");
     }
 

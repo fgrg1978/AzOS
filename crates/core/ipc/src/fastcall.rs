@@ -296,11 +296,13 @@ pub fn more_queued(server_idx: usize) -> bool {
 /// in slot `caller_idx`, lent to `old` (its donee), to the new server `new`
 /// (task slot `new_idx`): the caller's call edge leaves its old server's
 /// node and goes to `new`'s. Returns the call's new donee ([`NO_DONEE`] when
-/// `new` takes none: a cycle). Called by `ep_queue::rebind` under the
-/// endpoint's lock.
-pub fn retarget_donation(caller_idx: usize, new: u32, new_idx: usize) -> u32 {
+/// `new` takes none), or `None` when the edge would close a cycle or put the
+/// caller behind too many owners: a call that closed one is refused
+/// [`NoCall::Deadlock`], and `ep_queue::rebind` has `new`'s next accept answer
+/// this one the same. Called by `ep_queue::rebind` under the endpoint's lock.
+pub fn retarget_donation(caller_idx: usize, new: u32, new_idx: usize) -> Option<u32> {
     Edge::leave(caller_idx);
-    Edge::lend(caller_idx, new_idx, new, true).unwrap_or(NO_DONEE)
+    Edge::lend(caller_idx, new_idx, new, true)
 }
 
 // ── The IPC fast path (Kconfig IPC_FASTPATH, Chain E stage a) ──────────────
