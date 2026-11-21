@@ -58,6 +58,10 @@ pub mod slot_bitmap;
 
 #[path = "../../../../crates/core/sched/src/row_gate.rs"]
 pub mod row_gate;
+#[path = "../../../../crates/core/sched/src/freeze_rule.rs"]
+pub mod freeze_rule;
+#[cfg(test)]
+mod freeze_rule_tests;
 #[cfg(test)]
 mod row_gate_tests;
 

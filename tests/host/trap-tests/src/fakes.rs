@@ -38,6 +38,8 @@ pub struct St {
     pub probe: Option<u64>,
     /// Kconfig SYSCALL_VDSO_ONLY, per test.
     pub vdso_only: bool,
+    /// A system suspend is freezing: the freeze point logs.
+    pub freezing: bool,
     // faults
     pub user_pt: usize,
     pub cow: Vec<Cow>,
@@ -72,6 +74,7 @@ impl St {
             trace: false,
             probe: None,
             vdso_only: false,
+            freezing: false,
             user_pt: 0x8000,
             cow: Vec::new(),
             demand_ok: false,
@@ -231,6 +234,11 @@ impl<F: Frame> SyscallServices<F> for Fake {
             s.dispatches.push((num, false));
             s.dispatch_ret
         })
+    }
+    fn freeze_point() {
+        if with(|s| s.freezing) {
+            log("freeze_point");
+        }
     }
     fn take_exec() -> Option<u64> {
         with(|s| s.exec.take())

@@ -20,6 +20,17 @@ pub mod attrib;
 /// logging is out of line.
 #[inline(always)]
 fn note_wake(task: &Task, reason: attrib::Reason, via: attrib::Via, target_cpu: usize) {
+    // Every Blocked -> Ready transition passes here: the freezer's record of
+    // what woke a task, one load while no suspend freezes.
+    if super::freezer::pending() {
+        super::freezer::note_wake(
+            task.tid,
+            reason == attrib::Reason::Timer,
+            matches!(reason, attrib::Reason::Port | attrib::Reason::Ring),
+            matches!(via, attrib::Via::Ipc) || reason == attrib::Reason::FastIpcServer,
+            super::my_idx(),
+        );
+    }
     if !attrib::ENABLED {
         return;
     }

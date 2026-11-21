@@ -6,6 +6,12 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
+# The freezer (freeze_rule.rs): a call from a thawed row does not widen the
+# set (sched-policy-tests `a_call_widens_the_set` must FAIL). Never in a build.
+freeze-no-widen-canary = []
+# The freezer (freezer.rs): a frozen task's freeze point parks nothing (ktest
+# `freezer_thaws_only_the_timer_row` must FAIL). Never in a build.
+freezer-no-park-canary = []
 # Kconfig DRIVER_SWAP: the supervisor table's swap requests (`supervisor.rs`) and
 # `task_adopt_domain`, the live update's Domain join.
 driver-swap = []
