@@ -44,6 +44,13 @@ stat-unknown-fails-canary = []
 label-remote-unknown-canary = []
 # `CapKind::from_raw` decodes the reserved `ACCEL` tag as a live kind.
 accel-kind-live-canary = []
+# Canaries of the reservations (`abi-tests` enables them): a reserved capability
+# class, mobility class, budget kind or message tail value is served.
+reserved-domain-class-live-canary = []
+mobility-class-served-canary = []
+budget-kind-reserved-live-canary = []
+msg-tail-ignored-canary = []
+ring-tail-ignored-canary = []
 # Canary of the startup roles (`abi-tests`, `libsys-tests` enable it): a role
 # is read from the slot its word indexes, not found by its word.
 role-index-as-fd-canary = []

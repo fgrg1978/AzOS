@@ -255,6 +255,15 @@ fn console_op(c: &mut Call) -> i64 {
     }
 }
 
+/// The words of `DOMAIN_CREATE_PORT` and `DOMAIN_CREATE_ENDPOINT`: `w0` the
+/// mobility class ([`azos_abi::mobility`], only pinned is served) and `w1..w3`
+/// zero, so a later version can give them a meaning. Canary
+/// `creation-words-ignored-canary`: `w1..w3` pass.
+#[inline(always)]
+fn creation_words_ok(w: &[u64]) -> bool {
+    azos_abi::mobility::served(w[0]) && (w[1] | w[2] | w[3] == 0 || cfg!(feature = "creation-words-ignored-canary"))
+}
+
 /// Ops on the caller's own domain. A self handle names no one else's.
 fn domain_self_op(c: &mut Call) -> i64 {
     use azos_abi::syscall_nr::{SUBREAPER_CLEAR, SUBREAPER_GET, SUBREAPER_SET};
@@ -264,6 +273,7 @@ fn domain_self_op(c: &mut Call) -> i64 {
     let w = c.w;
     match c.op {
         DOMAIN_EXIT_STATS => crate::handlers::sys_exit_stats(w[0]),
+        DOMAIN_CREATE_PORT | DOMAIN_CREATE_ENDPOINT if !creation_words_ok(&w[..4]) => Status::Invalid.to_syscall_ret(),
         DOMAIN_CREATE_PORT => crate::ipc_handlers::sys_port_create_typed(),
         DOMAIN_CREATE_ENDPOINT => crate::ipc_handlers::sys_endpoint_create_typed(),
         DOMAIN_SUBREAPER => match w[0] {

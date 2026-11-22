@@ -283,6 +283,7 @@ msi-slot-shared-canary = []
 # Canaries: an msi grant may carry TRANSFER or DUP; the always-on rules find nothing.
 msi-transfer-canary = []
 neverallow-always-canary = []
+linux-innovation-neverallow-canary = []
 # Canary: any row may hold DELEGATE on an endpoint it does not serve.
 endpoint-transfer-canary = []
 # Host canary, never in a real build: any row may hold the kernel's record objects.

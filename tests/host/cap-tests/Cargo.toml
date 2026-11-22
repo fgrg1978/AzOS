@@ -36,6 +36,7 @@ azos_sched = { path = "shims/sched", package = "cap_test_sched" }
 [features]
 # Declared for the pulled file_cap.rs (`trees_covering_for_write`); its canary runs in syscall-tests.
 reserved-subtree-canary = []
+reserved-domain-class-live-canary = ["azos_abi/reserved-domain-class-live-canary"]
 minted-pkg-write-canary = []
 scratch-reach-canary = []
 minted-tree-never-freed-canary = []

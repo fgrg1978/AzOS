@@ -6,18 +6,18 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	2993904
-aarch64-microvm	.rodata	386936
-aarch64-microvm	.data	510472
+aarch64-microvm	.text	3000048
+aarch64-microvm	.rodata	388128
+aarch64-microvm	.data	512008
 aarch64-microvm	.bss	1079376
-aarch64-microvm	reason	next next-b332-b361: accumulated growth of its reviewed fronts
-riscv64-qemu	.text	3069614
-riscv64-qemu	.rodata	543288
-riscv64-qemu	.data	547768
+aarch64-microvm	reason	neverallow rule table (two rules, row-level hook), MsgDesc and ring page tails; x86_64 baseline retaken, it had shrunk with earlier fronts
+riscv64-qemu	.text	3070402
+riscv64-qemu	.rodata	543880
+riscv64-qemu	.data	548024
 riscv64-qemu	.bss	2375552
-riscv64-qemu	reason	integration of f/s2idle, f/sysimg, f/decision-id-domain, f/lx-native-free, f/secure-defaults, f/ipc-port-lock: freezer and wake sets, sealed system image window, decision-id key, lx-free gating, ssh/login rule; .rodata +5336 B, .data +1408 B
-x86_64-microvm	.text	2759049
-x86_64-microvm	.rodata	192304
-x86_64-microvm	.data	682040
-x86_64-microvm	.bss	1071000
-x86_64-microvm	reason	next next-b332-b361: accumulated growth of its reviewed fronts
+riscv64-qemu	reason	neverallow rule table (two rules, row-level hook), MsgDesc and ring page tails
+x86_64-microvm	.text	2734409
+x86_64-microvm	.rodata	171216
+x86_64-microvm	.data	663608
+x86_64-microvm	.bss	1066904
+x86_64-microvm	reason	neverallow rule table (two rules, row-level hook), MsgDesc and ring page tails; x86_64 baseline retaken, it had shrunk with earlier fronts

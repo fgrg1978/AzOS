@@ -17,7 +17,7 @@ crates/core/abi/src/cap.rs	4
 crates/core/abi/src/error.rs	1
 crates/core/actuation/src/logger.rs	3
 crates/core/azos-config/src/lib.rs	6
-crates/core/caps/src/cap.rs	18
+crates/core/caps/src/cap.rs	19
 crates/core/caps/src/objref.rs	6
 crates/core/decision/src/deny.rs	7
 crates/core/decision/src/prov.rs	6
@@ -67,7 +67,7 @@ crates/drivers/net/src/net_queue.rs	5
 crates/drivers/virtio/src/virtio/gpu.rs	7
 crates/drivers/virtio/src/virtio/snd.rs	27
 crates/drivers/virtio/src/virtio/snd_proto.rs	6
-tests/host/abi-tests/src/lib.rs	67
+tests/host/abi-tests/src/lib.rs	71
 tests/host/actuation-tests/src/b4.rs	7
 tests/host/actuation-tests/src/chain_deadline.rs	1
 tests/host/actuation-tests/src/deadline.rs	9
@@ -177,7 +177,7 @@ tests/host/decision-replay-tests/src/lib.rs	9
 tests/host/decisions-tests/src/b3.rs	3
 tests/host/decisions-tests/src/compact.rs	2
 tests/host/decisions-tests/src/compat.rs	4
-tests/host/decisions-tests/src/lib.rs	32
+tests/host/decisions-tests/src/lib.rs	33
 tests/host/decisions-tests/src/receipt.rs	6
 tests/host/decisions-tests/src/seclog.rs	18
 tests/host/devhost-tests/src/lib.rs	9
@@ -618,8 +618,8 @@ tests/host/syscall-tests/src/image_binding.rs	4
 tests/host/syscall-tests/src/image_cache_tests.rs	9
 tests/host/syscall-tests/src/image_frames_tests.rs	5
 tests/host/syscall-tests/src/info_forwarders.rs	3
-tests/host/syscall-tests/src/invoke_guards.rs	16
-tests/host/syscall-tests/src/ioring_ops_guards.rs	46
+tests/host/syscall-tests/src/invoke_guards.rs	19
+tests/host/syscall-tests/src/ioring_ops_guards.rs	47
 tests/host/syscall-tests/src/ipc_deadline_tests.rs	22
 tests/host/syscall-tests/src/irq_route.rs	2
 tests/host/syscall-tests/src/keys_guards.rs	30
@@ -688,7 +688,7 @@ tests/host/topology-tests/src/boot_admission_tests.rs	9
 tests/host/topology-tests/src/format_version.rs	7
 tests/host/topology-tests/src/input_trusted_tests.rs	2
 tests/host/topology-tests/src/launch_grants.rs	6
-tests/host/topology-tests/src/lib.rs	216
+tests/host/topology-tests/src/lib.rs	219
 tests/host/topology-tests/src/placement_tests.rs	10
 tests/host/topology-tests/src/pm_endpoint_tests.rs	3
 tests/host/topology-tests/src/principal_session.rs	5

@@ -49,6 +49,7 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+pub mod budget;
 pub mod cap;
 /// The typed errors of the native calls, one enum per call family.
 pub mod call_error;
@@ -63,6 +64,7 @@ pub mod io_ring;
 pub mod ipc_msg;
 /// The words of the memory calls: protection and map flags.
 pub mod mem;
+pub mod mobility;
 pub mod net;
 pub mod nic_queue;
 pub mod personality;

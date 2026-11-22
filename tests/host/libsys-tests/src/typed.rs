@@ -957,8 +957,9 @@ mod rings_ports_calls {
         drop(r);
         assert_eq!(closed(), vec![w]);
 
+        use azos_abi::io_ring::IO_RING_MIN_SIZE;
         use ring::{IO_RING_MAJOR, RING_LAYOUT_SIZE};
-        for h in [Header::new(IO_RING_MAJOR - 1, 0, RING_LAYOUT_SIZE), Header::new(IO_RING_MAJOR, 0, RING_LAYOUT_SIZE - 8)] {
+        for h in [Header::new(IO_RING_MAJOR - 1, 0, RING_LAYOUT_SIZE), Header::new(IO_RING_MAJOR, 0, IO_RING_MIN_SIZE - 8)] {
             let mut old = page(h);
             kernel(&[w as isize]);
             set(|k| k.ring_va = old.0.as_mut_ptr() as u64);

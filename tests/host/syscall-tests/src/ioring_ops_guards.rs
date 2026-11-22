@@ -283,7 +283,7 @@ fn the_kernel_writes_the_layout_version_at_setup() {
     assert!(azos_sched::copy_from_user(word.as_mut_ptr(), va + azos_abi::io_ring::HEADER, 8));
     let h = azos_abi::version::Header::from_word(u64::from_le_bytes(word));
     assert_eq!(h, azos_abi::io_ring::IO_RING_VERSION);
-    assert_eq!((h.major, h.minor, h.size as usize), (1, 0, azos_abi::io_ring::RING_LAYOUT_SIZE), "1.0: the header at the page's start");
+    assert_eq!((h.major, h.minor, h.size as usize), (1, 1, azos_abi::io_ring::RING_LAYOUT_SIZE), "1.1: the header at the page's start");
     // The kernel's own view of the same page agrees.
     assert_eq!(unsafe { (*ring).header.load(Ordering::Acquire) }, h.to_word());
     assert_eq!(unsafe { (*ring).deadline.load(Ordering::Acquire) }, 0, "no pass deadline until ring 3 writes one");
@@ -295,6 +295,44 @@ fn the_kernel_writes_the_layout_version_at_setup() {
     assert_eq!(words[4..8], [want.cq_head_off, want.cq_tail_off, want.cq_off, want.cq_entries], "the CQ's geometry");
     assert_eq!(words[8..], [want.data_off, want.data_len, want.map_len, 0], "the data buffer and the mapping");
     assert!(want.fits());
+    assert_eq!(sys_ioring_destroy_typed(cap), 0);
+}
+
+/// **A ring page whose reserved tail is set is refused whole**: ring 3 writes
+/// `batch_seq`, `principal_tag` or the replay word, and the enter answers
+/// `Invalid` with the entry not consumed and no completion written, so a later
+/// version can give the fields a meaning. The same page with the tail clear
+/// runs the entry.
+///
+/// **Canary.** `ring-tail-ignored-canary`: the enter runs the entry whatever
+/// the tail holds.
+#[test]
+fn a_ring_page_with_its_reserved_tail_set_is_refused_whole() {
+    let _g = serial();
+    let (_s, pt) = ring3();
+    let (cap, _va, ring) = create(pt);
+    let invalid = Status::Invalid.to_syscall_ret();
+    // SAFETY: `ring` is this test's live ring page, no other user.
+    unsafe {
+        (*ring).sq_entries[0] = sqe(OP_NOP, 0, 0, 0);
+        (*ring).sq_tail.store(1, Ordering::Release);
+        assert_eq!((*ring).tail.batch_seq.load(Ordering::Relaxed), 0, "the kernel leaves the tail clear");
+        let set: [(&str, fn(&azos_abi::io_ring::RingTail)); 3] = [
+            ("batch_seq", |t| t.batch_seq.store(1, Ordering::Relaxed)),
+            ("principal_tag", |t| t.principal_tag.store(1, Ordering::Relaxed)),
+            ("replay", |t| t.replay.store(1, Ordering::Relaxed)),
+        ];
+        for (what, f) in set {
+            f(&(*ring).tail);
+            assert_eq!(sys_ioring_submit_typed(cap, 0, 0), invalid, "{what}");
+            assert_eq!((*ring).sq_head.load(Ordering::Acquire), 0, "{what}: the refused enter consumed the SQ");
+            assert_eq!((*ring).cq_tail.load(Ordering::Acquire), 0, "{what}: a completion was written");
+            (*ring).tail.batch_seq.store(0, Ordering::Relaxed);
+            (*ring).tail.principal_tag.store(0, Ordering::Relaxed);
+            (*ring).tail.replay.store(0, Ordering::Relaxed);
+        }
+    }
+    assert_eq!(sys_ioring_submit_typed(cap, 0, 0), 1, "the control: a clear tail runs the entry");
     assert_eq!(sys_ioring_destroy_typed(cap), 0);
 }
 

@@ -940,6 +940,10 @@ fn cap_spec_from_inline<'a>(
                 InlineValue::Str(_) => return Err(ParseError::BadValue),
                 _ => return Err(ParseError::TypeMismatch),
             },
+            "label" => match v {
+                InlineValue::Str(_) => is_reserved = true,
+                _ => return Err(ParseError::TypeMismatch),
+            },
             "ttl" => match v {
                 InlineValue::Int(n) if *n != 0 => is_reserved = true,
                 InlineValue::Int(_) => return Err(ParseError::BadValue),
@@ -2047,6 +2051,9 @@ fn handle_task_kv<'a>(
             }
             Ok(())
         }
+        // Reserved row keys, whatever the value: the mobility class, the
+        // replay class and the projection endpoint of a row.
+        "mobility" | "replay" | "projection" => reserved(),
         // The auditor role (`TaskSpec::auditor`), which only a
         // kernel built with the auditor contract knows.
         "auditor" => {
