@@ -333,14 +333,16 @@ fn admission_receipt(partition: u8, why: u64) -> u64 {
     )
 }
 
-/// ` (receipt #N)` for a refusal that left a record, nothing for the others.
+/// ` (decision recorded)` for a refusal that left a record, nothing for the
+/// others. The record's id is not printed: it counts every Domain's decisions,
+/// and the console is read from ring 3; `why list -r device-admission` finds it.
 struct ReceiptNote(Option<u64>);
 
 impl core::fmt::Display for ReceiptNote {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.0 {
             Some(0) => f.write_str(" (receipt not stored: decision records are off in this build)"),
-            Some(n) => write!(f, " (receipt #{n})"),
+            Some(_) => f.write_str(" (decision recorded)"),
             None => Ok(()),
         }
     }

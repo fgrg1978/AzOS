@@ -58,7 +58,7 @@
 #![deny(missing_docs)]
 
 /// The contract's API level: bumped with a removed or changed public item (tools/lint/api_surface.py).
-pub const API_LEVEL: u16 = 3;
+pub const API_LEVEL: u16 = 4;
 
 pub mod apply;
 pub mod boot_admission;
@@ -97,6 +97,7 @@ pub use types::{
     MAX_FIELDBUS, MAX_ISLANDS, MAX_KEYS, MAX_MODELS, MAX_NICS, MAX_NUMA, MAX_TSN, MAX_USB_RULES, MAX_USERS,
     NIC_MTU_DEFAULT, NIC_MTU_RANGE, NUMA_NODE_MAX, TSN_LINK_BUDGET_MAX, TSN_WINDOW_US_MAX,
 };
+pub use types::{ClosureSpec, WakeKind, WakeSet, WakeSpec, MAX_WAKE_SOURCES, WAKE_CLOSURE_MAX, WAKE_SET_WORDS};
 pub use deadline::{band_entry, BandEntry, DeadlineRefusal, ProfileFault, SchedProfile, RT_BAND_THRESHOLD};
 pub use paths::{CAPS_SIG_PATH, CAPS_TOML_PATH, SCHED_SIG_PATH, SCHED_TOML_PATH};
 pub use verify::{verify_config_sig, verify_signature, ConfigSigError, VerifyError, CONFIG_SIG_LEN, SIDECAR_MAX, TRUSTED_PUBKEY};
@@ -159,6 +160,7 @@ pub enum AdmissionError {
     ForeignRowHoldsHardware,
     /// A row with `lx_class` (a Linux driver server) holds anything but
     /// directory trees and read-only entropy, sensor or clock endpoints.
+    #[cfg(feature = "foreign-drivers-lx")]
     LinuxServerRowHoldsEffect,
     /// An `imports` name is empty, too long, outside `[A-Za-z0-9_-]`, or listed
     /// twice in one row.
@@ -210,6 +212,9 @@ pub enum AdmissionError {
     /// back is kept for the slot for good, so a slot past the table could
     /// never bind.
     TooManyMsiSlots,
+    /// A `wake_closure` lists a row that calls a row outside it: a partial
+    /// wake of its root would wait on a frozen server.
+    WakeSetOpen,
 }
 
 /// The kinds of row [`AdmissionError::BadRow`] and
@@ -297,6 +302,9 @@ pub enum RowKind {
     /// The `[geofence]` row: at most one, naming at least one known position
     /// source.
     Geofence,
+    /// A wake source (`thaws`, `wakes`) or a `wake_closure`: rows that exist,
+    /// at most `SUSPEND_WAKE_SOURCES`, a closure holding its root.
+    Wake,
 }
 
 impl From<VerifyError> for TopologyError {

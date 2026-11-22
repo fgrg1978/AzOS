@@ -99,8 +99,8 @@ fn tools_list_comes_from_the_op_tables() {
     let mut got = names(&list);
     got.sort();
     let mut want: Vec<String> = [
-        "azos.commit", "azos.confirm", "azos.grant_agent", "azos.grant_confirm", "decisions.get", "decisions.query", "decisions.sealed", "lamp.get",
-        "lamp.set", "lamp.wide", "odd.ok",
+        "azos.commit", "azos.confirm", "azos.grant_agent", "azos.grant_confirm", "decisions.get", "decisions.query", "decisions.resolve",
+        "decisions.sealed", "lamp.get", "lamp.set", "lamp.wide", "odd.ok",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -141,7 +141,7 @@ fn the_control_tools_exist_only_with_an_irreversible_op() {
     let list = s.request("tools/list", "{}");
     let mut got = names(&list);
     got.sort();
-    assert_eq!(got, ["azos.grant_agent", "decisions.get", "decisions.query", "decisions.sealed"]);
+    assert_eq!(got, ["azos.grant_agent", "decisions.get", "decisions.query", "decisions.resolve", "decisions.sealed"]);
     for tool in ["azos.commit", "azos.confirm", "azos.grant_confirm"] {
         let a = s.call(tool, r#"{"proposal":1}"#, None);
         assert_eq!(a.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64), Some(-32602), "{tool}: {a:?}");
@@ -966,4 +966,16 @@ fn effect_class_decides_proposal() {
     assert!(catalog::proposed(&set) && !catalog::proposed(&get), "undeclared: once_only");
     assert!(catalog::exposed(&wipe));
     assert!(!catalog::exposed(&later));
+}
+
+/// The operator's warrant reaches the console only where the build lets it
+/// (the development profile); otherwise nothing is printed.
+///
+/// **Canary.** `mcpd-console-canary`: it is printed whatever Kconfig says.
+#[test]
+fn warrant_stays_off_console() {
+    let k = keys();
+    assert_eq!(warrant::console_enrolment(false, &k, EPOCH, 1, T10), None, "printed with the console off");
+    let hex = warrant::console_enrolment(true, &k, EPOCH, 1, T10).expect("the development profile prints it");
+    assert_eq!(hex, warrant::token_hex(&warrant::mint_admin(&k, EPOCH, 1, T10)));
 }

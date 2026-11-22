@@ -274,6 +274,8 @@ image-forget-noop-canary = []
 image-share-all-canary = ["azos_mm/image-share-all-canary"]
 mprotect-shared-canary = ["azos_mm/mprotect-shared-canary"]
 vdso-write-canary = ["azos_mm/vdso-write-canary"]
+# `receipt_page`: a receipt is written into a page another task owns.
+vdso-receipt-any-owner-canary = ["azos_mm/vdso-receipt-any-owner-canary"]
 uaccess-race-canary = ["azos_mm/uaccess-race-canary"]
 as-stale-root-canary = ["azos_mm/as-stale-root-canary"]
 mm-pte-truth-canary = ["azos_mm/mm-pte-truth-canary"]

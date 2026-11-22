@@ -68,7 +68,7 @@
 //!
 //! A binding stores the port's packed `(index, generation)` reference and the
 //! epoch that generation was taken under. Delivery compares both inside the
-//! `PORTS` hold that queues (`port::port_queue_event_bound`); a mismatch
+//! port lock hold that queues (`port::port_queue_event_bound`); a mismatch
 //! queues and wakes nothing and is counted in [`irq_port_drops`]. The epoch is
 //! needed even though a port's own generation counter is per-slot: that
 //! slot's targeted wrap sweep (`objref::sweep_index`) resets its generation to
@@ -668,16 +668,19 @@ pub fn irq_grant_msi_cap(
 /// A line nobody binds (the delivery raced an unbind) is dropped.
 pub fn irq_dispatch(irq: u32) {
     // The binding is read under the lock and the event queued after it:
-    // `port_queue_event_bound` takes `PORTS`' own lock.
-    let (port, epoch, key, cpu) = {
+    // `port_queue_event_bound` takes the port's own lock.
+    let (port, epoch, key, cpu, owner) = {
         let mut bindings = IRQ_BINDINGS.lock_irqsave();
         let Some(b) = bindings.iter_mut().find(|b| b.active && !b.msi && b.irq == irq) else {
             return;
         };
         b.in_service = true;
-        (b.port, b.epoch, b.key, b.cpu)
+        (b.port, b.epoch, b.key, b.cpu, b.owner_task)
     };
     queue(port, epoch, key, irq, cpu);
+    if azos_sched::scheduler::freezer::pending() {
+        azos_sched::scheduler::freezer::irq_delivered(owner);
+    }
 }
 
 /// A message-signalled interrupt on vector or identity `hw` reached the
@@ -695,17 +698,21 @@ pub fn irq_msi_dispatch(hw: u32) -> bool {
                 lines::msi_drop(b);
                 return false;
             }
-            Some(b) => Some((b.port, b.epoch, b.key, b.irq, b.cpu)),
+            Some(b) => Some((b.port, b.epoch, b.key, b.irq, b.cpu, b.owner_task)),
             None => None,
         }
     };
-    let Some((port, epoch, key, irq, cpu)) = held else {
+    let Some((port, epoch, key, irq, cpu, owner)) = held else {
         if msi_is_kept(hw) && !cfg!(feature = "msi-stray-silent-canary") {
             IRQ_MSI_STRAY.fetch_add(1, Ordering::Relaxed);
         }
         return false;
     };
-    queue(port, epoch, key, irq, cpu)
+    let queued = queue(port, epoch, key, irq, cpu);
+    if azos_sched::scheduler::freezer::pending() {
+        azos_sched::scheduler::freezer::irq_delivered(owner);
+    }
+    queued
 }
 
 /// Is `vector` one a slot keeps?

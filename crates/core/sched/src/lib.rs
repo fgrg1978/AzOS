@@ -20,6 +20,7 @@ pub use azos_sched_core::rt_core;
 pub mod rt_receipt;
 /// Live instances per topology row (host-tested).
 pub mod row_gate;
+pub mod freeze_rule;
 pub mod seed_row;
 pub mod timer_heap;
 pub mod wake_list;
@@ -58,6 +59,7 @@ pub mod group;
 pub mod futex;
 pub mod futex_table;
 pub mod spawn;
+pub mod sysimage;
 // The riscv64 F/D state of Linux tasks.
 pub mod fp;
 /// Ring-3 port I/O: each thread's open ports, loaded on every switch.

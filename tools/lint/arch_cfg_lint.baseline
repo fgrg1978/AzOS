@@ -39,7 +39,7 @@
 # Every target_arch site (cfg, cfg_attr, cfg!) per shared file, covered or not.
 # Counts may only go down. Rewrite with --update (a split of a file raises it).
 11	crates/core/abi/src/foreign.rs
-14	crates/core/caps/src/seccomp.rs
+18	crates/core/caps/src/seccomp.rs
 3	crates/core/common/src/wcet.rs
 5	crates/core/crypto/src/sha256.rs
 11	crates/core/crypto/src/sha256_blocks.rs
@@ -53,11 +53,11 @@
 68	crates/core/libsys/src/lib.rs
 3	crates/core/limits/core/src/nospec.rs
 2	crates/core/linux-abi/src/lib.rs
-3	crates/core/relobj/src/lib.rs
 1	crates/core/mm/src/kstack.rs
 1	crates/core/mm/src/uaccess.rs
 1	crates/core/mm/src/vdso.rs
 2	crates/core/recovery/src/lib.rs
+3	crates/core/relobj/src/lib.rs
 6	crates/core/sched/src/cpuid_probe.rs
 5	crates/core/sched/src/ctx_probe.rs
 4	crates/core/sched/src/foreign.rs

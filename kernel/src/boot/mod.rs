@@ -49,6 +49,10 @@ pub(crate) use config_auth::*;
 pub(crate) mod entropy_pool;
 mod topology;
 pub(crate) use topology::*;
+#[cfg(feature = "sysimage")]
+mod sysimage;
+#[cfg(feature = "sysimage")]
+pub(crate) use sysimage::install_sysimage;
 #[cfg(feature = "energy")]
 mod energy;
 #[cfg(feature = "energy")]
@@ -215,6 +219,8 @@ pub(crate) use seams::*;
 pub(crate) mod chaos;
 #[cfg(feature = "ktest")]
 mod asym_ktests;
+#[cfg(feature = "ktest")]
+mod freezer_ktests;
 #[cfg(feature = "ktest")]
 mod sched_ktests;
 // The instruction count of one block request's submit.

@@ -41,6 +41,9 @@ pub(super) fn cmd_ota(args: &[&[u8]; MAX_ARGS], argc: usize) {
             azos_records::kconsoleln!("[OTA] Invalid port");
             return;
         }
+        if !authority::check_power_row(authority_policy::CMD_OTA_RECV) {
+            return;
+        }
         cmd_ota_recv(port);
     } else {
         azos_records::kconsoleln!("[OTA] Unknown subcommand. Use: recv, status, verify, rollback");

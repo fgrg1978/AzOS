@@ -353,10 +353,10 @@ pub fn client_waits_on(r: &WaitReason, handle: u64) -> bool {
 /// the broadcast [`wake_by_port`].
 ///
 /// `SYS_PORT_WAIT` registers the task as a waiter of the port's packed
-/// `(index, generation)` reference in the same `PORTS` hold as its empty poll
+/// `(index, generation)` reference in the same port lock hold as its empty poll
 /// (`port::port_wait_begin`), then blocks on `WaitReason::Port(port_ref)`.
 /// Queueing an event on the port, or destroying or releasing it, detaches the
-/// registered waiters under `PORTS` and calls this for each after releasing
+/// registered waiters under the port's lock and calls this for each after releasing
 /// it. The addressee is known, so a waiter that registered but has not
 /// committed to `Blocked` yet is stamped and its block consumes the
 /// stamp: the lost wakeup a sweep cannot close (see [`wake_action`]).

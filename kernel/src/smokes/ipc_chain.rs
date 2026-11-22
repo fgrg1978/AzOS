@@ -95,6 +95,8 @@ static CH_INFL_RC: [AtomicI64; HOPS] = [const { AtomicI64::new(NOT_YET) }; HOPS]
 static CH_INFL_KIND: [AtomicU64; HOPS] = [const { AtomicU64::new(0) }; HOPS];
 static CH_INFL_DL: [AtomicU64; HOPS] = [const { AtomicU64::new(0) }; HOPS];
 static CH_INFL_RECEIPT: [AtomicU64; HOPS] = [const { AtomicU64::new(0) }; HOPS];
+/// The task each server ran as: a receipt is resolved for the task it was handed to.
+static CH_TID: [AtomicU64; HOPS] = [const { AtomicU64::new(0) }; HOPS];
 /// What the nested call with no deadline returned, and the answer it read.
 static CH_INH_RC: [AtomicI64; HOPS] = [const { AtomicI64::new(NOT_YET) }; HOPS];
 static CH_INH_ANS: [AtomicU64; HOPS] = [const { AtomicU64::new(0) }; HOPS];
@@ -132,6 +134,7 @@ fn ch_server(k: usize) {
                 CH_INFL_KIND[k].store(n.words[1], Ordering::Relaxed);
                 CH_INFL_DL[k].store(n.deadline, Ordering::Relaxed);
                 CH_INFL_RECEIPT[k].store(n.words[0], Ordering::Relaxed);
+                CH_TID[k].store(azos_sched::current_task_slot().map_or(0, |(_, t)| u64::from(t)), Ordering::Relaxed);
                 CH_INFL_RC[k].store(rc, Ordering::Release);
                 let mut n2 = desc(0xC0DE, 0);
                 let rc2 = dispatch(SYS_IPC_CALL, [ep, &mut n2 as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
@@ -198,15 +201,26 @@ azos_ktest::ktest_late! {
             {
                 return Err("the refusal did not offer the ceiling");
             }
-            let Some(r) = azos_decision::get(CH_INFL_RECEIPT[k].load(Ordering::Relaxed)) else {
-                return Err("the receipt names no record");
-            };
-            if r.rule != azos_decision::Rule::CallAdmission as u8
-                || r.verdict != azos_decision::Verdict::Refuse as u8
-                || r.n[0] != d + INFLATE_NS
-                || r.n[1] != d
-            {
-                return Err("the receipt does not carry the asked deadline and the ceiling");
+            let receipt = CH_INFL_RECEIPT[k].load(Ordering::Relaxed);
+            if azos_decision::OWN_IDS {
+                // The server's Domain is its own, and this is its first
+                // refusal: receipt 1 whatever the other Domains decided first.
+                if receipt != 1 {
+                    return Err("the receipt is not the server's Domain's first");
+                }
+                let tid = CH_TID[k].load(Ordering::Relaxed) as u32;
+                let Some(r) = azos_decision::owned::resolve(tid, receipt).and_then(azos_decision::get) else {
+                    return Err("the receipt names no record");
+                };
+                if r.rule != azos_decision::Rule::CallAdmission as u8
+                    || r.verdict != azos_decision::Verdict::Refuse as u8
+                    || r.n[0] != d + INFLATE_NS
+                    || r.n[1] != d
+                {
+                    return Err("the receipt does not carry the asked deadline and the ceiling");
+                }
+            } else if receipt != 0 {
+                return Err("a receipt was handed out with DECISION_OWN_IDS off");
             }
             if CH_INH_RC[k].load(Ordering::Acquire) != 0 || CH_INH_ANS[k].load(Ordering::Relaxed) != 0x100 + k as u64 + 1 {
                 return Err("the nested call with no deadline was not answered by the next server");
@@ -643,6 +657,7 @@ fn dm_filter(_: usize) {
 /// with the loop: on one hart it outranks the test runner and would starve it.
 fn dm_flood(_: usize) {
     let Some(ep) = client_cap(DM_FILTER) else { return };
+    let me = azos_sched::current_task_slot().map_or(0, |(_, t)| t);
     let mut out = SyscallOut::new();
     while !DM_STOP.load(Ordering::Acquire) && !DM_LOOP_DONE.load(Ordering::Acquire) {
         let asked_at = now_ns();
@@ -650,7 +665,11 @@ fn dm_flood(_: usize) {
         let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
         if rc == Status::Admission.to_syscall_ret() {
             DM_REFUSED.fetch_add(1, Ordering::Relaxed);
-            if azos_decision::get(m.words[0]).is_some_and(|r| r.rule == azos_decision::Rule::CallAdmission as u8) {
+            let held = !azos_decision::OWN_IDS
+                || azos_decision::owned::resolve(me, m.words[0])
+                    .and_then(azos_decision::get)
+                    .is_some_and(|r| r.rule == azos_decision::Rule::CallAdmission as u8);
+            if held {
                 DM_RECEIPTS.fetch_add(1, Ordering::Relaxed);
             }
             // The offer is the deadline the server can meet: its budget past the

@@ -71,12 +71,13 @@ ROLES = {
         "busybox_cc.sh", "defconfig_menu.py", "export_kernel_consts.py", "fetch.py", "gen_config_index.py", "gen_feature_matrix.py",
         "gen_userspace_kconfig.py", "hyp_mon.sh", "kconfig_dropped.py", "kconfig_to_cargo.py", "limits_split.py", "lx_device_table.py", "lx_kbuild/", "lx_module_map.py", "gen_domain_matrix.py", "az_module.py",
         "make_help.txt", "micro_topology.py", "module_hashes.py", "prune_build.py", "relibc_build.sh",
-        "relibc_cc.sh", "sdk_build.py", "sdk_cargo.py", "sdk_std.py", "syscall_defs.py", "test_gen_userspace_kconfig.py", "wcet_points.py",
+        "relibc_cc.sh", "sdk_build.py", "sdk_cargo.py", "sdk_std.py", "syscall_defs.py", "test_gen_userspace_kconfig.py", "test_kernel_canary_refusal.py", "wcet_points.py",
         "test_kconfig_to_cargo.py", "test_az_module_window.py", "test_sdk_build.py", "test_preset_prompt.py", "test_user_isa.py", "third_party_fetch.sh", "user_link_args.py",
+        "sysimage_ld.py", "sysimage_link.py", "test_sysimage_static.py",
     ],
     "gate": [
         "check_fast.py", "check_fast.sh", "ci_cargo.py", "ci_check.sh", "ci_full.sh",
-        "reclaim_row.py", "console_allow.tsv", "console_judge.py", "console_splice_count.sh", "core_check.py", "coverage.sh", "debug_row.py", "estop_inject.py", "fake_companion.py", "fuzz.sh", "gate_needs.tsv",
+        "reclaim_row.py", "compmgr_up_row.py", "sysimage_boot_row.sh", "console_allow.tsv", "console_judge.py", "console_splice_count.sh", "core_check.py", "coverage.sh", "debug_row.py", "estop_inject.py", "fake_companion.py", "fuzz.sh", "gate_needs.tsv",
         "gate_pgroup.sh", "gate_pgroup_selftest.sh", "step_timeout.py", "step_timeout_selftest.sh", "step_timeouts.tsv", "gate_rows.py", "gate_rows.tsv", "gate_tier.sh",
         "asym_dtb.sh", "compile_plan.py", "validate_env.sh", "hyp_refusal_row.py", "image_header.py", "ipv6_tcp_row.sh",
         "kaslr_boot_row.sh", "ktest_registry.py", "land_bisect.sh", "link_peer.py",
@@ -97,6 +98,7 @@ ROLES = {
         "x86_64_direct_calls_check.sh", "x86_64_simd_free_check.sh",
     ],
     "image": [
+        "sysimage_pack.py", "test_sysimage_pack.py", "sysimage_system.sh",
         "azpkg.py", "azpkg_licences.txt", "blklog_crash_image.py", "boot.cmd", "check_board_disk.py",
         "gen_board_manifest.py", "kaslr_image.sh", "make_ext4_fixture.py", "make_gguf.py", "make_mbl.py", "make_parted_disk.py",
         "mkazvol.py", "ota_delta.py", "test_board_manifest.py", "test_user_images.py",

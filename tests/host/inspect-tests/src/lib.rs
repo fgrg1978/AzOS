@@ -243,6 +243,44 @@ mod tests {
         }
     }
 
+    /// **A bytes node set from words reads back as the same bytes set whole**,
+    /// whatever the length and the capacity, and a string or bytes of a length
+    /// that is no multiple of 8 keeps its tail zero-padded.
+    /// **Canary** `bytes-words-len-canary`: the length stored is the word count.
+    #[test]
+    fn bytes_from_words_read_back() {
+        let v = words(1024);
+        let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
+        let (mut by_words, mut by_bytes) = (None, None);
+        w.rebuild(|b| {
+            by_words = Some(b.bytes(NodeId::ROOT, "w", 40, &[])?);
+            by_bytes = Some(b.bytes(NodeId::ROOT, "b", 40, &[])?);
+            Ok(())
+        })
+        .unwrap();
+        let (by_words, by_bytes) = (by_words.unwrap(), by_bytes.unwrap());
+        let r = Reader::open(Region::from_atomics(&v), Class::Public).unwrap();
+        let read = |id| match r.read(id).unwrap() {
+            Value::Bytes(b) => b.as_bytes().to_vec(),
+            _ => panic!("kind"),
+        };
+        for n in [0usize, 1, 3, 4, 5, 6] {
+            let ws: Vec<u64> = (0..n as u64).map(|i| 0x0102_0304_0506_0708u64.wrapping_mul(i + 1)).collect();
+            let bytes: Vec<u8> = ws.iter().flat_map(|x| x.to_le_bytes()).collect();
+            w.set_bytes_words(by_words, &ws).unwrap();
+            w.set_bytes(by_bytes, &bytes).unwrap();
+            assert_eq!(read(by_words), read(by_bytes), "{n} words");
+            assert_eq!(read(by_words), bytes[..bytes.len().min(40)], "{n} words, cut at the capacity");
+        }
+        w.set_bytes(by_bytes, &[1, 2, 3]).unwrap();
+        w.set_bytes_words(by_bytes, &[]).unwrap();
+        assert_eq!(read(by_bytes), Vec::<u8>::new(), "the words before are zeroed, not kept");
+        w.set_bytes(by_bytes, &[9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1]).unwrap();
+        assert_eq!(read(by_bytes), [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1], "a length past one word keeps its tail");
+        assert_eq!(w.set_bytes_words(by_words, &[1]).ok(), Some(()));
+        assert_eq!(w.set_bytes_words(NodeId::ROOT, &[1]).err(), Some(Error::WrongKind));
+    }
+
     /// A directory's children are visited in the order they were added, each
     /// once, and a path below a node is looked up from it.
     #[test]

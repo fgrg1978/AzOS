@@ -191,7 +191,7 @@ impl Drivers for Registry<'_, '_, '_> {
 }
 
 fn rules<'a>(native: &'a [NativeEntry], policy: Policy) -> hw::Rules<'a> {
-    hw::Rules { native, linux: &[], rows: &[], policy, linux_per_device: false }
+    hw::Rules::new(native, &[], policy)
 }
 
 /// Run `f` over a registry on the rig for `blob`.
@@ -291,13 +291,13 @@ fn the_pad_controller_is_the_gpio_not_a_record() {
     let native = native_table();
     let pad = Device::dt("pinctrl@13040000", b"starfive,jh7110-sys-pinctrl\0", 0x1304_0000, 0x1_0000, 86);
     assert_eq!(
-        hw::decide(&pad, &native, &[], &[], Policy::TopologyOnly),
+        hw::decide(&pad, &hw::Rules::new(&native, &[], Policy::TopologyOnly)),
         Verdict::Bind(Choice::Native("gpio")),
         "the window is the board's GPIO; the SoC row for it moved to crates/drivers/gpio"
     );
     // Its neighbour, the AON pad controller, stays the framework's.
     let aon = Device::dt("pinctrl@17020000", b"starfive,jh7110-aon-pinctrl\0", 0x1702_0000, 0x1_0000, 85);
-    assert_eq!(hw::decide(&aon, &native, &[], &[], Policy::Auto), Verdict::Bind(Choice::Native("soc")));
+    assert_eq!(hw::decide(&aon, &hw::Rules::new(&native, &[], Policy::Auto)), Verdict::Bind(Choice::Native("soc")));
 }
 
 #[test]

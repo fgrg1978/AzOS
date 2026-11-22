@@ -47,7 +47,9 @@
 //! `azos_decision::view_slot` gives (empty until one is stored there: with
 //! both kinds built, the durable records keep half the slots to themselves),
 //! Kconfig DECISION_RECORDS_DEV or DECISION_REFUSALS_DURABLE: a record's
-//! subject may be a task.
+//! subject may be a task. With DECISION_OWN_IDS, `decisions/owned/<n>`: the
+//! receipts handed to ring 3 (`azos_decision::Owned::to_bytes`), each with the
+//! record it names, which ring 3 resolves only through this region.
 //!
 //! Shapes are built once, at `install_inspect`, from the topology installed by
 //! then, and never rebuilt. What a reader acts on is written where it changes,
@@ -76,7 +78,7 @@ const ENDPOINTS: usize = 64;
 /// Components the view lists, at most (`compmgr`'s `MAX_COMPONENTS`).
 const COMPONENTS: usize = 24;
 /// Pages a view region may take, at most.
-const VIEW_PAGES_MAX: usize = 16;
+const VIEW_PAGES_MAX: usize = azos_topology::builder::INSPECT_VIEW_PAGES_MAX;
 /// Decision records the admin view holds (`decisd`'s table): Kconfig
 /// `DECISION_VIEW_ROWS`.
 #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
@@ -582,13 +584,49 @@ pub(crate) fn component_unstartable(row: usize) {
 const _: () = assert!(azos_decision::PROVENANCE_SIZE <= azos_inspect::STR_MAX);
 
 #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
-pub(crate) fn build_admin(b: &mut Builder<'_, '_>, out: &mut [NodeId; DECISION_ROWS]) -> Result<(), Error> {
+pub(crate) fn build_admin(b: &mut Builder<'_, '_>, out: &mut AdminDecisions) -> Result<(), Error> {
     let dec = b.dir(NodeId::ROOT, "decisions")?;
     let dir = b.dir(dec, "records")?;
-    for (k, id) in out.iter_mut().enumerate() {
+    for (k, id) in out.records.iter_mut().enumerate() {
+        *id = b.bytes(dir, &Num::name("", k as u64), azos_decision::PROVENANCE_SIZE, &[])?;
+    }
+    if azos_decision::OWN_IDS {
+        let dir = b.dir(dec, "owned")?;
+        for (k, id) in out.owned.iter_mut().enumerate() {
+            *id = b.bytes(dir, &Num::name("", k as u64), azos_decision::OWNED_SIZE, &[])?;
+        }
+    }
+    let dir = b.dir(dec, "export")?;
+    for (k, id) in out.export.iter_mut().enumerate() {
         *id = b.bytes(dir, &Num::name("", k as u64), azos_decision::PROVENANCE_SIZE, &[])?;
     }
     Ok(())
+}
+
+/// Slots of `decisions/export/<n>`: the newest records of the Domains whose
+/// rows say `export_decisions = true`, all the gateways' right reads.
+#[cfg(any(feature = "decisions", feature = "decisions-durable"))]
+pub(crate) const EXPORT_ROWS: usize = DECISION_ROWS / 2;
+
+/// The admin region's decision nodes: the records (`decisions/records/<n>`)
+/// and, with Kconfig `DECISION_OWN_IDS`, the ids handed to ring 3 for them
+/// (`decisions/owned/<n>`, `azos_decision::owned`), which only a reader of
+/// the region turns back into a record.
+#[cfg(any(feature = "decisions", feature = "decisions-durable"))]
+pub(crate) struct AdminDecisions {
+    pub(crate) records: [NodeId; DECISION_ROWS],
+    pub(crate) owned: [NodeId; azos_decision::OWNED_ROWS],
+    pub(crate) export: [NodeId; EXPORT_ROWS],
+}
+
+#[cfg(any(feature = "decisions", feature = "decisions-durable"))]
+impl AdminDecisions {
+    pub(crate) const EMPTY: Self =
+        Self {
+            records: [NodeId::ROOT; DECISION_ROWS],
+            owned: [NodeId::ROOT; azos_decision::OWNED_ROWS],
+            export: [NodeId::ROOT; EXPORT_ROWS],
+        };
 }
 
 /// The admin region's record slots and their writers' state.
@@ -596,6 +634,11 @@ pub(crate) fn build_admin(b: &mut Builder<'_, '_>, out: &mut [NodeId; DECISION_R
 struct Records {
     w: Writer<'static>,
     rows: [NodeId; DECISION_ROWS],
+    owned: [NodeId; azos_decision::OWNED_ROWS],
+    export: [NodeId; EXPORT_ROWS],
+    /// Exported records written so far: the next one's export slot.
+    exported: core::sync::atomic::AtomicU64,
+    export_busy: [core::sync::atomic::AtomicU8; EXPORT_ROWS],
     /// Per slot: the newest id stored for it.
     seq: [core::sync::atomic::AtomicU64; DECISION_ROWS],
     /// Per slot: `inspect_tasks::coalesce`'s flag.
@@ -611,16 +654,26 @@ static RECORDS: AtomicPtr<Records> = AtomicPtr::new(core::ptr::null_mut());
 /// written where each decision is recorded; write those stored already. Boot,
 /// once the admin region is published.
 #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
-pub(crate) fn install_records(w: Writer<'static>, rows: [NodeId; DECISION_ROWS]) {
+pub(crate) fn install_records(w: Writer<'static>, nodes: AdminDecisions) {
     let r = alloc::boxed::Box::new(Records {
         w,
-        rows,
+        rows: nodes.records,
+        owned: nodes.owned,
+        export: nodes.export,
+        exported: core::sync::atomic::AtomicU64::new(0),
+        export_busy: [const { core::sync::atomic::AtomicU8::new(0) }; EXPORT_ROWS],
         seq: [const { core::sync::atomic::AtomicU64::new(0) }; DECISION_ROWS],
         busy: [const { core::sync::atomic::AtomicU8::new(0) }; DECISION_ROWS],
         durable: core::sync::atomic::AtomicU64::new(0),
     });
     RECORDS.store(alloc::boxed::Box::leak(r), Ordering::Release);
     azos_decision::set_view_sink(decision_stored);
+    if azos_decision::OWN_IDS {
+        azos_decision::owned::set_owned_sink(owned_stored);
+        for k in 0..azos_decision::OWNED_ROWS {
+            owned_stored(k);
+        }
+    }
     // Every record still held, oldest first: the durable half takes the
     // journal's, which may be older than the ring's newest.
     let mut ids = [0u64; DECISION_ROWS];
@@ -631,10 +684,17 @@ pub(crate) fn install_records(w: Writer<'static>, rows: [NodeId; DECISION_ROWS])
             break;
         }
         for &id in &ids[..n] {
-            decision_stored(id, azos_decision::durable_held(id));
+            decision_stored(id, azos_decision::durable_held(id), None);
         }
         f.after = ids[n - 1];
     }
+}
+
+/// The records installed by [`install_records`]; `None` before.
+#[cfg(any(feature = "decisions", feature = "decisions-durable"))]
+fn records() -> Option<&'static Records> {
+    // SAFETY: set once, to a leaked allocation that lives for good.
+    unsafe { RECORDS.load(Ordering::Acquire).as_ref() }
 }
 
 /// Decision `seq` is stored: write it into its slot. Where it was recorded,
@@ -642,17 +702,75 @@ pub(crate) fn install_records(w: Writer<'static>, rows: [NodeId; DECISION_ROWS])
 /// another caller is written once more by it ([`super::inspect_tasks::coalesce`]),
 /// with the newest id for the slot.
 #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
-fn decision_stored(seq: u64, durable: bool) {
-    // SAFETY: set once, to a leaked allocation that lives for good.
-    let Some(r) = (unsafe { RECORDS.load(Ordering::Acquire).as_ref() }) else { return };
+fn decision_stored(seq: u64, durable: bool, words: Option<&[u64; azos_decision::PROVENANCE_WORDS]>) {
+    let Some(r) = records() else { return };
     let nth = durable.then(|| r.durable.fetch_add(1, Ordering::Relaxed));
     let k = azos_decision::view_slot(DECISION_ROWS, azos_decision::ON && azos_decision::DURABLE, seq, nth);
     r.seq[k].fetch_max(seq, Ordering::AcqRel);
     super::inspect_tasks::coalesce(&r.busy[k], || {
-        if let Some(p) = azos_decision::lookup(r.seq[k].load(Ordering::Acquire)) {
-            let _ = r.w.set_bytes(r.rows[k], &p.to_bytes());
+        let newest = r.seq[k].load(Ordering::Acquire);
+        match words {
+            Some(w) if newest == seq => {
+                let _ = r.w.set_bytes_words(r.rows[k], w);
+            }
+            _ => {
+                if let Some(p) = azos_decision::lookup(newest) {
+                    let _ = r.w.set_bytes_words(r.rows[k], &p.to_words());
+                }
+            }
         }
     });
+    if let Some(p) = azos_decision::lookup(seq).filter(exportable) {
+        let e = (r.exported.fetch_add(1, Ordering::Relaxed) % EXPORT_ROWS as u64) as usize;
+        super::inspect_tasks::coalesce(&r.export_busy[e], || {
+            let _ = r.w.set_bytes(r.export[e], &p.to_bytes());
+        });
+    }
+}
+
+/// May record `p` leave the machine? Only when its subject is a task or a
+/// Domain whose row says `export_decisions = true`
+/// (`azos_sched::domain::exports_decisions`); a record of no Domain (a
+/// device, a CPU, a row) never does.
+#[cfg(any(feature = "decisions", feature = "decisions-durable"))]
+fn exportable(p: &azos_decision::ProvenanceRecord) -> bool {
+    use azos_decision::owned::{subject_of, Subject};
+    let dom = match subject_of(p.rule, p.subject) {
+        Subject::Task(tid) => azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain),
+        Subject::Domain(key) => key,
+        Subject::None => return false,
+    };
+    azos_sched::domain::exports_decisions(dom)
+}
+
+/// Slot `k` of the ids handed to ring 3 changed: write it. The table's own
+/// stamp keeps a torn read out; a write racing another leaves the newer one,
+/// as the records do.
+#[cfg(any(feature = "decisions", feature = "decisions-durable"))]
+fn owned_stored(k: usize) {
+    // SAFETY: set once, to a leaked allocation that lives for good.
+    let Some(r) = (unsafe { RECORDS.load(Ordering::Acquire).as_ref() }) else { return };
+    if let (Some(node), Some(o)) = (r.owned.get(k), azos_decision::owned::owned_at(k)) {
+        let _ = r.w.set_bytes(*node, &o.to_bytes());
+    }
+}
+
+/// ktest: the bytes the admin region shows in the row decision `seq` took
+/// (a decision only the ring holds), read back as ring 3 reads it; with
+/// `scribble`, the row is overwritten first with zeros, as a view that fell
+/// behind would show.
+#[cfg(all(feature = "ktest", any(feature = "decisions", feature = "decisions-durable")))]
+pub(crate) fn decision_row_bytes(seq: u64, scribble: bool) -> Option<alloc::vec::Vec<u8>> {
+    use azos_inspect::{Class, Reader, Value};
+    let r = records()?;
+    let k = azos_decision::view_slot(DECISION_ROWS, azos_decision::ON && azos_decision::DURABLE, seq, None);
+    if scribble {
+        r.w.set_bytes(r.rows[k], &[0u8; azos_decision::PROVENANCE_SIZE]).ok()?;
+    }
+    match Reader::open(r.w.region(), Class::Admin).ok()?.read(r.rows[k]).ok()? {
+        Value::Bytes(b) => Some(b.as_bytes().to_vec()),
+        _ => None,
+    }
 }
 
 /// A short line built in place: a list of names, the two endpoint columns.

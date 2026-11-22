@@ -21,7 +21,8 @@
 //! The root of the warrants is the image's own DICE key (`LinkKey::node_key`,
 //! the board seed measured with this image), the way `RPCSRV.ELF` gets its
 //! node identity: it never leaves this task, so this task is the only issuer.
-//! At boot it prints an operator's warrant on the console; with it the operator
+//! With Kconfig `MCP_OPERATOR_WARRANT_CONSOLE` (the development profile) it
+//! prints an operator's warrant on the console at boot; with it the operator
 //! issues the others through the bridge itself (`azos.grant_agent`). Without a
 //! board seed the bridge refuses to run: it could sign nothing.
 
@@ -273,13 +274,11 @@ fn main() -> ! {
         me: sys::domain::self_id().map_or(0, |t| t.raw()),
     };
     put(&format!("[mcpd] {} interface(s) fronted, epoch {:#x}\n", view.exports.len(), cfg.epoch));
-    // The operator's warrant, for the console: whoever reads it is the operator.
     let until = sys::vdso_now_ns() + azos_limits::MCP_ENROL_TTL_MS as u64 * 1_000_000;
-    let enrol = warrant::mint_admin(&keys, cfg.epoch, OPERATOR, until);
-    put(&format!(
-        "[mcpd] operator warrant (principal {OPERATOR}, until {until} ns): {}\n",
-        warrant::token_hex(&enrol)
-    ));
+    match warrant::console_enrolment(azos_limits::MCP_OPERATOR_WARRANT_CONSOLE, &keys, cfg.epoch, OPERATOR, until) {
+        Some(hex) => put(&format!("[mcpd] operator warrant (principal {OPERATOR}, until {until} ns): {hex}\n")),
+        None => put("[mcpd] no operator warrant is printed: grants are unavailable\n"),
+    }
     let mut kernel = Kernel { handles: Vec::new(), decisions: decisions as u32 };
     let mut bridge = Bridge::new(cfg, keys, view.exports);
     let mut wait = 250;

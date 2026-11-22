@@ -24,7 +24,7 @@
 //! * `kbench_ipc_one_endpoint`: the same N clients against ONE server.
 //! * `kbench_port_contention`: producers on different CPUs queue events on
 //!   one port, then each on its own port. Equal lines say the cost is not the
-//!   port's: every port is behind the single `PORTS` lock.
+//!   port's: every port has its own lock.
 //! * `kbench_wake_local_remote`: wake of a parked task to its first
 //!   instruction, on the waker's CPU and on another, idle CPU.
 //!

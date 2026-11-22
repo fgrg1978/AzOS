@@ -3146,6 +3146,18 @@ size_microvm_row() {
     fi
 }
 ci_row "size budget: microvm" size_microvm_row
+# The sealed system image (`make size-check-sysimage`: SYSIMG.ELF of the
+# riscv64 development system with SHARED_SYSIMAGE on, label riscv64-sysimage).
+size_sysimage_row() {
+    local out
+    printf "  %-26s" "size budget: sysimage..."
+    if out="$(make size-check-sysimage 2>&1)"; then
+        ok
+    else
+        bad; printf '%s\n' "$out" | grep -E "FAIL|stale|^error|\*\*\*|failed" | sed -n 1,10p | sed 's/^/      /'
+    fi
+}
+ci_row "size budget: sysimage" size_sysimage_row
 # The native kernels carry no personality (`make native-not-unix`: the microvm
 # cells above and riscv64's, against tools/lint/native_not_unix.tsv): no signal
 # tables, no fork copy, no foreign family, no devfs, by symbol and by data
@@ -3769,6 +3781,38 @@ for kaslr_isa in aarch64 riscv64 x86_64; do
     par "kaslr: slid ($kaslr_isa)"  kaslr_row "$kaslr_isa" slid
     par "kaslr: plain ($kaslr_isa)" kaslr_row "$kaslr_isa" plain
 done
+# ── The sealed system image (Kconfig SHARED_SYSIMAGE) ───────────────────
+#
+# tools/image/sysimage_system.sh builds the QEMU development system with the
+# option on; tools/gate/sysimage_boot_row.sh boots it: `shared` wants the image
+# sealed, two clients reading back the same frames at the window, no program
+# fault and the user shell; `tampered` flips a byte of SYSIMG.ELF on a copy of
+# the volume and wants it refused by its digest and a client refused by name.
+# The host rows (`sysimage:` canaries, sched-wake-tests) hold the checks the
+# canaries break.
+sysimage_row() { # sysimage_row <riscv64|aarch64> <shared|tampered|unrecorded>
+    local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths out append="" want=0
+    [ "$mode" = unrecorded ] && { mode=tampered; append="canary=sysimage-unrecorded"; want=1; label="sysimage: unrecorded refusal canary ($1)"; }
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    out="$CI_LOG_DIR/sysimage-$isa-$mode.out"
+    if ! paths="$("$REPO_ROOT/tools/image/sysimage_system.sh" "$isa" 2>"$out.build")"; then
+        bad; echo "      the $isa system did not build: log kept: $out.build"; return
+    fi
+    par_ready
+    SYSIMG_APPEND="$append" SYSIMG_LOG_DIR="$CI_LOG_DIR" "$REPO_ROOT/tools/gate/sysimage_boot_row.sh" "$isa" $paths "$mode" >"$out" 2>&1
+    local rc=$?
+    if [ "$want" = 0 ] && [ "$rc" != 0 ]; then bad; sed 's/^/      /' "$out"; return; fi
+    if [ "$want" = 1 ] && ! grep -q 'left no decision record' "$out"; then
+        bad; echo "      canary did not bite: a refusal with no record passed"; return
+    fi
+    ok; rm -f "$out" "$out.build"
+}
+par "sysimage: shared boot (riscv64)" sysimage_row riscv64 shared
+par "sysimage: tampered boot (riscv64)" sysimage_row riscv64 tampered
+par "sysimage: unrecorded refusal canary (riscv64)" sysimage_row riscv64 unrecorded
+par "sysimage: shared boot (aarch64)" sysimage_row aarch64 shared
+par "sysimage: tampered boot (aarch64)" sysimage_row aarch64 tampered
 # ── ramfb on a slid kernel (riscv64, DRV_DISPLAY_RAMFB) ──────────────────
 #
 # QEMU's ramfb reads guest physical memory: the framebuffer address and the
@@ -13307,6 +13351,100 @@ proof_latch_canary_row() {
     fi
 }
 host_job proof_latch_canary_row "proof: e-stop latch canary"
+host_canary_row() { # <label> <suite: tests/host/<suite>, or a repo path> <feature> <test fn> [extra cargo test flag]
+    local label="$1" suite="$2" feat="$3" test="$4" out dir
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    case "$suite" in */*) dir="${REPO_ROOT}/${suite}" ;; *) dir="${REPO_ROOT}/tests/host/${suite}" ;; esac
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$(printf '%s' "$suite" | tr '/' '-')" \
+        host_cargo out "$dir" test --release ${5:+"$5"} --features "$feat" -- "$test"
+    if echo "$out" | qgrep -qE "(test |::)${test} \.\.\. FAILED" \
+       && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then
+        ok; echo "$out" | grep -m1 -A1 "panicked at" | sed -n 2p | cut -c1-200 | sed 's/^/      canary caught: /'
+    else
+        bad; echo "      $suite --features $feat: $test did not fail alone"
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+
+# The kernel half's page-table pool and its funnel (mm-tests, feature hyp-monitor,
+# which the default run of the suite does not build): words of the armed pool go
+# to the monitor and nothing else does, the pool is sized from the RAM, and a pool
+# page never reaches the allocator. host_feature_row is the pass row of
+# host_canary_row: the named test passes alone with the features.
+host_feature_row() { # <label> <suite> <features> <test fn>
+    local label="$1" suite="$2" feats="$3" test="$4" out
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$suite" \
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feats" -- "$test"
+    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
+    else
+        bad; echo "      $suite --features $feats: $test did not pass alone"
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+
+# A host suite built with one Kconfig symbol at another value than the gate's: the
+# config is the robot cell's with that line changed, so the limit under test is the
+# one set here. With a feature and a test the row is a canary (that test must fail
+# alone), else the whole suite must pass.
+host_value_row() { # <label> <suite> <SYMBOL=value> [<feature> <test>]
+    local label="$1" suite="$2" sym="${3%%=*}" val="${3#*=}" feat="${4:-}" test="${5:-}" out cfg
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    cfg="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}.config"
+    mkdir -p "${cfg%/*}"
+    { grep -v "^CONFIG_${sym}=" "$ROBOT_PRIMARY_CONFIG"; echo "CONFIG_${sym}=${val}"; } >"$cfg"
+    if [ -z "$feat" ]; then
+        CARGO_TARGET_DIR="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}" KCONFIG_CONFIG="$cfg" \
+            host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release
+        if echo "$out" | qgrep -qE "^test result: ok\. [1-9][0-9]* passed" && ! echo "$out" | qgrep -qE "^test result: FAILED"; then ok
+        else
+            bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|^warning|panicked at|FAILED" | sed 's/^/      /'
+        fi
+        return
+    fi
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}-canary" KCONFIG_CONFIG="$cfg" \
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feat" -- "$test"
+    if echo "$out" | qgrep -qE "(test |::)${test} \.\.\. FAILED" \
+       && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then
+        ok; echo "$out" | grep -m1 -A1 "panicked at" | sed -n 2p | cut -c1-200 | sed 's/^/      canary caught: /'
+    else
+        bad; echo "      $suite ${sym}=${val} --features $feat: $test did not fail alone"
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+
+# A host suite's tests that read one Kconfig option, run with the option set to
+# the line given (the suites' robot cell has it at its default). The row fails
+# when the line does not survive `olddefconfig` (a symbol that depends on
+# something the cell does not have), so it never passes on the default.
+opt_host_row() { # <label> <suite> <CONFIG_X=val[+CONFIG_Y=val...]> <test filter> [extra cargo test flag]
+    local label="$1" suite="$2" opt="$3" filt="$4" out name cfg one want wants=()
+    name="${opt%%=*}"
+    cfg="$AZOS_OUT/build/opt-host-${suite}-${name}.config"
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$cfg"
+    for one in ${opt//+/ }; do
+        want="$one"
+        case "$one" in *=n) want="# ${one%%=*} is not set" ;; esac
+        wants[${#wants[@]}]="$want"
+        echo "$want" >>"$cfg"
+    done
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) || { bad; echo "      $cfg did not expand"; return; }
+    for want in "${wants[@]}"; do
+        grep -qxF "$want" "$cfg" || { bad; echo "      $cfg lost $want"; return; }
+    done
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${name}" \
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release ${5:+"$5"} -- "$filt"
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+
 host_job host_canary_row "proof: e-stop latch bounded canary" latch-proof estop-latch-store-canary the_latch_holds_under_every_bounded_interleaving
 host_job host_canary_row "proof: warrant arming bounded canary" latch-proof estop-warrant-arming-canary a_warrant_releases_only_the_arming_it_names_once
 host_job host_canary_row "proof: release past a held source bounded canary" latch-proof estop-release-past-held-canary a_release_never_clears_past_a_held_source
@@ -13366,21 +13504,6 @@ host_cfg_canary_row() {
        && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then ok
     else
         bad; echo "      $suite (RECEIPT_PROVENANCE=$state) --features $feat: $test did not fail alone"
-        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
-    fi
-}
-host_canary_row() { # <label> <suite: tests/host/<suite>, or a repo path> <feature> <test fn> [extra cargo test flag]
-    local label="$1" suite="$2" feat="$3" test="$4" out dir
-    ci_tier_skips "$label" && return 0
-    printf "  %-26s" "${label}..."
-    case "$suite" in */*) dir="${REPO_ROOT}/${suite}" ;; *) dir="${REPO_ROOT}/tests/host/${suite}" ;; esac
-    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$(printf '%s' "$suite" | tr '/' '-')" \
-        host_cargo out "$dir" test --release ${5:+"$5"} --features "$feat" -- "$test"
-    if echo "$out" | qgrep -qE "(test |::)${test} \.\.\. FAILED" \
-       && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then
-        ok; echo "$out" | grep -m1 -A1 "panicked at" | sed -n 2p | cut -c1-200 | sed 's/^/      canary caught: /'
-    else
-        bad; echo "      $suite --features $feat: $test did not fail alone"
         echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
@@ -13517,6 +13640,24 @@ lease_off_row() { # <label>
     fi
 }
 host_job lease_off_row "effect lease: build with it off"
+# Kconfig FOREIGN_DRIVERS_LX off: topology-tests builds without `foreign-drivers-lx`
+# (no `lx_class` field, key or allowlist), and a row naming a Linux class is refused.
+lx_off_row() { # <label>
+    local label="$1" out
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/lx-off-topology" \
+        host_cargo out "${REPO_ROOT}/tests/host/topology-tests" test --release --no-default-features --features dev-key \
+        lx_class_refused_when_off
+    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
+    else
+        bad; echo "      the topology without the lx environment does not refuse lx_class"
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+host_job lx_off_row "topology: lx off refuses lx_class"
+host_job host_canary_row "topology: lx off key ignored canary" topology-tests dev-key,lx-off-ignored-canary \
+    lx_class_refused_when_off --no-default-features
 host_job host_canary_row "effect gate: stop fence canary" actuation-tests effect-wmb-canary a_safe_op_runs_after_the_gate_fenced_its_record
 host_job host_canary_row "esc: halt rule canary" behavior-tests esc-halt-canary a_halted_throttle_is_zero_and_the_envelope_caps_the_rest
 host_job host_canary_row "esc: arm follows flight canary" behavior-tests esc-arm-unconditional-canary arm_under_latch_is_refused
@@ -13680,23 +13821,6 @@ host_job host_canary_row "ext4: an open's badge is its slot canary" ext4-tests b
 host_job host_canary_row "ext4: a late block completion taken canary" ext4-tests stale-completion-canary a_late_completion_is_dropped
 host_job host_canary_row "ext4: the server's row holds one more partition canary" topology-tests ext4d-grant-canary ext4d_holds_its_partition_endpoint_and_region_and_nothing_else
 host_job host_canary_row "coreutils: uniq -c canary" coreutils-tests uniq-count-canary uniq_c_counts_the_run
-# The kernel half's page-table pool and its funnel (mm-tests, feature hyp-monitor,
-# which the default run of the suite does not build): words of the armed pool go
-# to the monitor and nothing else does, the pool is sized from the RAM, and a pool
-# page never reaches the allocator. host_feature_row is the pass row of
-# host_canary_row: the named test passes alone with the features.
-host_feature_row() { # <label> <suite> <features> <test fn>
-    local label="$1" suite="$2" feats="$3" test="$4" out
-    ci_tier_skips "$label" && return 0
-    printf "  %-26s" "${label}..."
-    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$suite" \
-        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feats" -- "$test"
-    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
-    else
-        bad; echo "      $suite --features $feats: $test did not pass alone"
-        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
-    fi
-}
 # host_group_row is the pass row of a group of tests: every test whose path
 # contains <filter> passes (at least one runs), with the suite's default features.
 host_group_row() { # <label> <suite> <filter>
@@ -13708,36 +13832,6 @@ host_group_row() { # <label> <suite> <filter>
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "      $suite: the tests named $filter did not all pass"
-        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
-    fi
-}
-# A host suite built with one Kconfig symbol at another value than the gate's: the
-# config is the robot cell's with that line changed, so the limit under test is the
-# one set here. With a feature and a test the row is a canary (that test must fail
-# alone), else the whole suite must pass.
-host_value_row() { # <label> <suite> <SYMBOL=value> [<feature> <test>]
-    local label="$1" suite="$2" sym="${3%%=*}" val="${3#*=}" feat="${4:-}" test="${5:-}" out cfg
-    ci_tier_skips "$label" && return 0
-    printf "  %-26s" "${label}..."
-    cfg="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}.config"
-    mkdir -p "${cfg%/*}"
-    { grep -v "^CONFIG_${sym}=" "$ROBOT_PRIMARY_CONFIG"; echo "CONFIG_${sym}=${val}"; } >"$cfg"
-    if [ -z "$feat" ]; then
-        CARGO_TARGET_DIR="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}" KCONFIG_CONFIG="$cfg" \
-            host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release
-        if echo "$out" | qgrep -qE "^test result: ok\. [1-9][0-9]* passed" && ! echo "$out" | qgrep -qE "^test result: FAILED"; then ok
-        else
-            bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|^warning|panicked at|FAILED" | sed 's/^/      /'
-        fi
-        return
-    fi
-    CARGO_TARGET_DIR="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}-canary" KCONFIG_CONFIG="$cfg" \
-        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feat" -- "$test"
-    if echo "$out" | qgrep -qE "(test |::)${test} \.\.\. FAILED" \
-       && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then
-        ok; echo "$out" | grep -m1 -A1 "panicked at" | sed -n 2p | cut -c1-200 | sed 's/^/      canary caught: /'
-    else
-        bad; echo "      $suite ${sym}=${val} --features $feat: $test did not fail alone"
         echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
@@ -14137,6 +14231,9 @@ host_job host_canary_row "ipc: delegate to an exiting thread canary" ipc-fast-te
 host_job host_canary_row "port: doorbell canary" ipc-tests port-doorbell-canary a_doorbell_reaches_the_ports_bound_to_its_word
 host_job host_canary_row "port: doorbell leak canary" ipc-tests port-bell-leak-canary a_freed_doorbell_leaves_the_filter_with_nothing_to_look_up
 host_job host_canary_row "port: shared doorbells canary" ipc-tests port-bells-shared-canary a_full_port_does_not_take_another_tasks_doorbell
+host_job host_canary_row "port: one lock per port canary" ipc-tests port-global-lock-canary ports_share_no_lock
+host_job host_canary_row "port: slot alignment canary" ipc-tests port-slot-unaligned-canary slots_own_their_cache_lines
+host_job host_canary_row "port: scan hints canary" ipc-tests port-hints-stale-canary scan_hints_name_the_port
 host_job host_canary_row "port: doorbell offset canary" syscall-tests doorbell-wrap-canary a_doorbell_offset_outside_its_region_is_refused
 host_job host_canary_row "port: calls binder canary" syscall-tests calls-any-binder-canary only_the_server_binds_an_endpoints_calls
 # A gpio badge stamped without its controller: the spelling test and the
@@ -15526,6 +15623,8 @@ host_job host_canary_row "topology: effect lowering canary" topology-tests topo-
     an_effect_row_only_raises
 host_job host_canary_row "topology: lx usb region canary" topology-tests lx-usb-region-canary \
     lx_row_holds_usb_region
+host_job host_canary_row "placement: foreign binding record canary" topology-tests placement-bound-norecord-canary \
+    foreign_binding_is_placement
 host_job host_canary_row "topology: usb default rows canary" topology-tests usb-default-rows-canary \
     the_default_topology_admits_the_on_board_usb_ethernet_and_a_dev_build_everything
 # The CAPS.TOML version (`format` major, `format_minor` minor): one canary per
@@ -15723,9 +15822,22 @@ host_job host_canary_row "sshd: unread replies canary" sshd-tests sshd-backlog-c
     a_client_that_does_not_read_is_not_read_from_without_bound
 # The row of SSHD.ELF: without SSHD_COREUTIL_EXEC (the suite's own cell) a login
 # starts only the read-only tool image; with it, the write one too.
-host_job opt_host_row "sshd: row with COREUTIL launch on" topology-tests CONFIG_SSHD_COREUTIL_EXEC=y the_ssh_row
+host_job opt_host_row "sshd: row with the option on" topology-tests CONFIG_SSHD=y the_ssh_row
+host_job opt_host_row "sshd: row with COREUTIL launch on" topology-tests CONFIG_SSHD=y+CONFIG_SSHD_COREUTIL_EXEC=y the_ssh_row
 host_job host_canary_row "sshd: COREUTIL launch canary" topology-tests sshd-coreutil-canary \
     the_ssh_row_starts_the_write_tools_only_when_the_option_says_so
+# A door needs a lock: the SSH server's row starts only with a login row (admission),
+# and the server opens its port only with one.
+host_job host_canary_row "sshd: row without login canary" topology-tests sshd-open-canary \
+    ssh_starts_only_with_login
+host_job host_canary_row "sshd: port without login canary" sshd-tests sshd-listen-canary \
+    port_opens_only_with_login
+# The MCP operator's warrant stays off the console outside the development profile.
+host_job host_canary_row "mcpd: operator warrant console canary" mcpd-tests mcpd-console-canary \
+    warrant_stays_off_console
+# `ota rollback` and `config set watchdog_ms` are checked on every build, not only under the lockdown.
+host_job host_canary_row "console: authority rows canary" shell-tests console-authority-canary \
+    console_rows_need_grant_always
 # The shell holds no grant to start an image the volume does not carry: the
 # family tools outside the robot domain, and the images opt-in on every domain
 # (TRACECTL, WHY, RG, FD, KIBI) with their USERSPACE_ option off. The suite's
@@ -15753,6 +15865,39 @@ subdir_host_cfg() { # subdir_host_cfg <file> <y|n>
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) \
         && if [ "$2" = y ]; then grep -qxF 'CONFIG_FS_SUBDIR_CAPS=y' "$1"; else grep -qxF '# CONFIG_FS_SUBDIR_CAPS is not set' "$1"; fi
 }
+# System suspend's freezer and wake sets (Kconfig SUSPEND_FREEZER): a generic
+# QEMU cell of <isa> with suspend to idle on, or as the defconfig has it (off).
+suspend_host_cfg() { # suspend_host_cfg <file> <y|n> [isa: riscv64|aarch64]
+    cp "${REPO_ROOT}/config/defconfigs/generic-sbc-${3:-riscv64}-dev+qemu+linux+gui.config" "$1"
+    [ "$2" = y ] && printf 'CONFIG_ENERGY=y\nCONFIG_SYSTEM_SUSPEND=y\nCONFIG_SUSPEND_FREEZER=y\nCONFIG_SUSPEND_TO_IDLE=y\n' >>"$1"
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) \
+        && if [ "$2" = y ]; then grep -qxF 'CONFIG_SUSPEND_FREEZER=y' "$1"; else ! grep -qxF 'CONFIG_SUSPEND_FREEZER=y' "$1"; fi
+}
+suspend_host_row() { # <label> <y|n> <suite> <test filter>
+    local label="$1" out cfg="$AZOS_OUT/build/suspend-host-row-$2-$3.config"
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    suspend_host_cfg "$cfg" "$2" || { bad; echo "      $cfg lost SUSPEND_FREEZER=$2"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$3-suspend-$2" \
+        host_cargo out "${REPO_ROOT}/tests/host/$3" test --release -- "$4"
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+suspend_host_canary_row() { # <label> <y|n> <suite> <feature> <test fn>
+    local cfg="$AZOS_OUT/build/suspend-host-$2-$4.config"
+    ci_tier_skips "$1" && return 0
+    suspend_host_cfg "$cfg" "$2" || { printf "  %-26s" "${1}..."; bad; echo "      $cfg lost SUSPEND_FREEZER=$2"; return; }
+    KCONFIG_CONFIG="$cfg" host_canary_row "$1" "$3" "$4" "$5"
+}
+host_job suspend_host_row "topology: wake sets, freezer on" y topology-tests wake_sets
+host_job suspend_host_row "topology: wake sets, freezer off" n topology-tests wake_sets
+host_job suspend_host_canary_row "topology: wake closure canary" y topology-tests wake-closure-canary wake_closure_follows_the_calls
+host_job suspend_host_canary_row "topology: open wake set canary" y topology-tests wake-open-canary open_wake_set_is_refused
+host_job host_canary_row "sched: freezer widen canary" sched-policy-tests freeze-no-widen-canary a_call_widens_the_set
+host_job host_canary_row "power: suspend effect gate canary" power-tests suspend-effect-gate-canary live_effect_refuses_suspend
+host_job host_canary_row "power: redark effect gate canary" power-tests suspend-effect-gate-canary live_effect_refuses_redark
 # Each row has its own config file and target dir: the rows run in parallel.
 subdir_host_row() { # <label> <y|n> <test filter>
     local label="$1" out cfg="$AZOS_OUT/build/subdir-host-row-$2.config"
@@ -15826,6 +15971,7 @@ host_job lazy_host_canary_row "lazy start: unchecked row canary, off" n lazy-unc
 host_job lazy_host_canary_row "lazy start: once-only list canary" y lazy-once-only-canary lazy_once_only_table
 host_job lazy_host_canary_row "lazy start: no-deadline wake canary" y lazy-nodeadline-canary lazy_call_needs_a_deadline
 host_job host_canary_row "lazy start: call does not wake canary" compmgr-tests compmgr-lazy-nowake-canary lazy_starts_on_first_call
+host_job host_canary_row "compmgr up: fixed budget canary" topology-tests compmgr-budget-canary compmgr_budget
 host_job host_canary_row "lazy start: clean end is final canary" compmgr-tests compmgr-lazy-final-canary clean_end_goes_dormant
 host_job host_canary_row "lazy start: started at load canary" compmgr-tests compmgr-lazy-eager-canary lazy_starts_on_first_call
 host_job lazy_host_canary_row "lazy start: class checked late canary" y lazy-unchecked-canary lazy_class_checked_in_admission
@@ -15950,29 +16096,6 @@ host_job host_canary_row "switch ctx: dead FP words canary" arch-tests switch-fp
 host_job host_canary_row "module map: reclaim held off canary" syscall-tests exec-reclaim-canary module_map_x_waits_out_a_store_in_flight
 host_job host_canary_row "vdso: cpu time of the last CPU canary" syscall-tests vdso-8cpu-canary tick_interval_covers_every_cpu
 host_job host_canary_row "munmap: stack batch canary" syscall-tests unmap-stack-batch-canary a_release_unmaps_a_region_with_one_shootdown_per_batch
-# A host suite's tests that read one Kconfig option, run with the option set to
-# the line given (the suites' robot cell has it at its default). The row fails
-# when the line does not survive `olddefconfig` (a symbol that depends on
-# something the cell does not have), so it never passes on the default.
-opt_host_row() { # <label> <suite> <CONFIG_X=val> <test filter> [extra cargo test flag]
-    local label="$1" suite="$2" opt="$3" filt="$4" out name cfg
-    name="${opt%%=*}"
-    cfg="$AZOS_OUT/build/opt-host-${suite}-${name}.config"
-    ci_tier_skips "$label" && return 0
-    printf "  %-26s" "${label}..."
-    local want="$opt"
-    case "$opt" in *=n) want="# ${name} is not set" ;; esac
-    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$cfg"
-    echo "$want" >>"$cfg"
-    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
-        && grep -qxF "$want" "$cfg" || { bad; echo "      $cfg lost $opt"; return; }
-    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${name}" \
-        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release ${5:+"$5"} -- "$filt"
-    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
-    else
-        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
-    fi
-}
 # The suite's thp_vmm tests pass without testing anything on a cell with MM_THP_RESV off,
 # which the host suites' robot cell is: these rows run them with it on.
 thp_host_cfg() { # thp_host_cfg <file>
@@ -16493,6 +16616,13 @@ host_job zpool_host_canary_row "swap: pinned skip once canary" swap-skip-every-p
     a_skipped_pinned_object_is_recorded_once_per_storm
 host_job host_canary_row "swap: kernel ring refused canary" syscall-tests swappable-ring-allowed-canary \
     a_swappable_object_is_refused_as_a_kernel_ring_and_recorded
+# The word form, the tick scale and the record the view is handed (decisions-tests view.rs).
+host_job host_canary_row "decisions: word form canary" decisions-tests prov-words-swap-canary \
+    words_are_the_byte_form
+host_job host_canary_row "decisions: tick scale canary" decisions-tests ticks-ns-truncate-canary \
+    ticks_scale_exactly
+host_job host_canary_row "decisions: view record canary" decisions-tests ring,view-record-no-clock-canary \
+    the_view_gets_lookups_words
 host_job host_canary_row "decisions: memory kill canary" decisions-tests mem-kill-unrecorded-canary \
     a_memory_kill_is_a_record_of_its_victim
 # The durable receipt keeps every number whole (the first two saturated to 32 bits
@@ -16579,6 +16709,40 @@ host_job host_canary_row "topology: decisd seal mark grant canary" topology-test
 # too (canary record-objects-any-row-canary: a package row's klog.ring is admitted).
 host_job host_canary_row "topology: record objects rows canary" topology-tests record-objects-any-row-canary \
     the_record_objects_go_to_their_designated_rows_only
+# Only the decision server, the named readers and the auditor role may hold a
+# right on endpoint.decisions or its proxy, admission applies it with the option
+# off too (canary decision-readers-any-row-canary: a package row's call right is
+# admitted).
+host_job host_canary_row "topology: decision readers canary" topology-tests decision-readers-any-row-canary \
+    only_readers_call_the_decisions
+# A receipt resolves to its record for the task it was handed to alone
+# (canary-resolve-any-task: the server answers it for any task).
+host_job host_canary_row "decisions: resolve per task canary" decisions-tests canary-resolve-any-task \
+    why_own_resolves_per_task
+# A refusal's receipt is its Domain's own count, never the record's id, which
+# counts every Domain (receipt-global-id-canary: the record's id is handed out).
+host_job host_canary_row "sched: receipts per Domain canary" sched-wake-tests receipt-global-id-canary \
+    receipts_count_one_domain_only
+# The receipt lands in the refused task's own vDSO page and no other task's
+# (vdso-receipt-any-owner-canary: the write ignores the page's owner).
+host_job host_canary_row "mm: receipt page owner canary" syscall-tests vdso-receipt-any-owner-canary \
+    page_holds_its_owners_receipt
+# Every Domain's decision counts are in the admin region only
+# (decision-metrics-public-canary: the public tree carries them).
+host_job host_canary_row "inspect: decision counts admin-only canary" inspect-tests decision-metrics-public-canary \
+    public_tree_has_no_decisions
+# A gateway's export-only call is answered from the exporting Domains' records
+# alone, so a non-exporting Domain's record never reaches a remote peer
+# (canary-export-unfiltered: every record is), and a record of no Domain is never
+# an export (canary-export-any-subject).
+host_job host_canary_row "decisions: export-only gateway canary" decisions-tests canary-export-unfiltered \
+    export_call_sees_exported_only
+host_job host_canary_row "decisions: export subject canary" decisions-tests canary-export-any-subject \
+    export_subject_is_a_domain
+# Every copy of a sticky-badged right keeps the kernel's badge
+# (sticky-badge-dropped-canary: a gateway's copy sheds the export bit).
+host_job host_canary_row "caps: sticky badge canary" cap-tests sticky-badge-dropped-canary \
+    sticky_badge_survives_every_copy
 # The universal receipt's full form is version 2: a decoder that accepts any
 # version byte takes a layout it cannot read (provenance-version-skip-canary).
 host_job host_canary_row "decisions: provenance version canary" decisions-tests provenance-version-skip-canary \
@@ -17390,6 +17554,19 @@ host_job host_canary_row "elf: relocation type canary (host)" sched-wake-tests e
 # as one of this ABI's.
 host_job host_canary_row "elf: pre-freeze image loaded canary (host)" sched-wake-tests abi-pre-v1-loaded-canary \
     pre_freeze_images_are_refused
+# The system-image note (`elf_bounds::sysimage_served`, the walk; tests in
+# sched-wake-tests `sysimage_walk`): a client runs only against the sealed
+# image its note names. Each canary turns its named test red alone.
+host_job host_canary_row "sysimage: note ignored canary (host)" sched-wake-tests sysimage-note-ignored-canary \
+    no_image_refuses_the_client
+host_job host_canary_row "sysimage: digest unchecked canary (host)" sched-wake-tests sysimage-digest-unchecked-canary \
+    another_image_is_refused
+host_job host_canary_row "sysimage: window overlap canary (host)" sched-wake-tests sysimage-overlap-canary \
+    segment_on_window_is_refused
+host_job host_canary_row "elf: unknown critical note canary (host)" sched-wake-tests note-unknown-ignored-canary \
+    unknown_critical_note_is_refused
+host_job host_canary_row "sysimage: boot unverified canary (host)" sched-wake-tests sysimage-boot-unverified-canary \
+    boot_refuses_a_tampered_image
 # QoS timer tolerance: `qos-rt-slack-canary` gives the stop, deadline and
 # real-time classes the fair class's timer slack: the policy test in
 # sched-policy-tests (`sc::timer_slack_us`) must fail. Its in-kernel twin is
@@ -17442,6 +17619,8 @@ host_job host_canary_row "wake: ring exclusion canary (host)" sched-wake-tests w
 # `wake-public-tid-canary` (`inspect_metrics.rs`): the public region's wake row carries
 # the TID of the task woken, so a reader of the region without the admin right sees
 # another Domain's task: the inspect-tests row must fail.
+host_job host_canary_row "inspect: bytes from words canary" inspect-tests bytes-words-len-canary \
+    bytes_from_words_read_back
 host_job host_canary_row "wake: public TID canary (host)" inspect-tests wake-public-tid-canary \
     a_public_reader_never_sees_a_task_id
 
@@ -17500,6 +17679,13 @@ else bad; printf '%s\n' "$kc_out" | grep -E "FAIL|ERROR" | sed 's/^/      /'; fi
 fi; ci_row_end
 # Its canary: the build script reads the safety-read list as empty, and the
 # refusal test must go red.
+# A cargo `*-canary` feature is refused in a build that is not BUILD_TYPE_DEV:
+# kernel/build.rs, run on its own the way cargo runs it.
+if ci_row_begin "kernel: canary refused outside dev"; then
+printf "  %-26s" "kernel: canary refused outside dev..."
+if kc_out="$(python3 "${REPO_ROOT}/tools/build/test_kernel_canary_refusal.py" 2>&1)"; then ok
+else bad; printf '%s\n' "$kc_out" | grep -E "FAIL|error" | sed 's/^/      /'; fi
+fi; ci_row_end
 if ci_row_begin "kconfig_to_cargo: safety-read canary"; then
 printf "  %-26s" "kconfig_to_cargo safety-read canary..."
 if kc_out="$(KCONFIG_TO_CARGO_CANARY=safety-read python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import test_kconfig_to_cargo as t; t.test_a_safety_read_driver_is_never_placed_in_ring3()' "${REPO_ROOT}/tools/build" 2>&1)"; then
@@ -18006,6 +18192,39 @@ else
 fi
 fi; ci_row_end
 
+# Receipts handed to ring 3 (Kconfig DECISION_OWN_IDS), on and off: on, a
+# refusal's receipt is its Domain's own count and the kernel keeps it with its
+# record (sched-wake-tests `domain_receipts::`, decisions-tests `owned::`); off,
+# no receipt is handed out and the server still decodes what it is given.
+if ci_row_begin "decisions(own-ids)"; then
+printf "  %-26s" "decisions(own-ids)..."
+oi_bad=""; mkdir -p "$CI_LOG_DIR"
+for oi_mode in on off; do
+    oi_cfg="$CI_LOG_DIR/own-ids-$oi_mode.config"
+    cp "${KCONFIG_CONFIG:-$REPO_ROOT/.config}" "$oi_cfg" 2>/dev/null
+    printf 'CONFIG_DECISION_REFUSALS_DURABLE=y\n' >>"$oi_cfg"
+    case "$oi_mode" in
+        on) printf 'CONFIG_DECISION_OWN_IDS=y\n' >>"$oi_cfg" ;;
+        off) printf '# CONFIG_DECISION_OWN_IDS is not set\n' >>"$oi_cfg" ;;
+    esac
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$oi_cfg" python3 -m olddefconfig >/dev/null 2>&1)
+    oi_want=0; [ "$oi_mode" = on ] && oi_want=1
+    if [ "$(grep -c '^CONFIG_DECISION_OWN_IDS=y$' "$oi_cfg")" != "$oi_want" ]; then
+        oi_bad="$oi_bad $oi_mode:DECISION_OWN_IDS is not as the mode says"; continue
+    fi
+    oi_t="$AZOS_OUT/target/host-canary/own-ids-$oi_mode"
+    oi_s=$(cd "${REPO_ROOT}/tests/host/sched-wake-tests" && KCONFIG_CONFIG="$oi_cfg" CARGO_TARGET_DIR="$oi_t-sched" "$CARGO" test --release -- domain_receipts:: 2>&1)
+    echo "$oi_s" | qgrep -qE "^test result: ok\. 1 passed" || oi_bad="$oi_bad $oi_mode:sched"
+    oi_d=$(cd "${REPO_ROOT}/tests/host/decisions-tests" && KCONFIG_CONFIG="$oi_cfg" CARGO_TARGET_DIR="$oi_t-dec" "$CARGO" test --release -- owned:: 2>&1)
+    echo "$oi_d" | qgrep -qE "^test result: ok\. 6 passed" || oi_bad="$oi_bad $oi_mode:decisions"
+done
+if [ -z "$oi_bad" ]; then
+    ok
+else
+    bad; echo "      $oi_bad"; { echo "$oi_s"; echo "$oi_d"; } | grep -m5 -E "^error|panicked at|FAILED|^test result" | sed 's/^/      /'
+fi
+fi; ci_row_end
+
 # The auditor contract (Kconfig AUDIT) and its reference auditor
 # (USERSPACE_AUDREF), with SEC_LOG on: both on, the contract without its reference
 # auditor (`role`), and both off: topology-tests
@@ -18314,6 +18533,25 @@ if ci_row_begin "az: native window is its own Kconfig name"; then
 printf "  %-26s" "az: native window is its own Kconfig name..."
 if aw_out="$(python3 "${REPO_ROOT}/tools/build/test_az_module_window.py" 2>&1)"; then ok
 else bad; printf '%s\n' "$aw_out" | grep FAIL | sed -n '1,6p' | sed 's/^/      /'; fi
+fi; ci_row_end
+# The system-image packer (tools/image/sysimage_pack.py): the window compare
+# across clients, SYSIMG.ELF's segments, a packed client's note and relocations.
+# The canary skips the compare and must turn the test red.
+sysimage_pack_row() { # <label> <canary: 0|1>
+    local out
+    printf "  %-26s" "${1}..."
+    out="$(SYSIMAGE_PACK_NOCOMPARE="$2" python3 "${REPO_ROOT}/tools/image/test_sysimage_pack.py" 2>&1)"
+    if [ $? -eq 0 ] && [ "$2" = 0 ]; then ok
+    elif [ "$2" = 1 ] && printf '%s\n' "$out" | grep -q "FAIL 1:"; then ok
+    else bad; printf '%s\n' "$out" | sed -n '1,6p' | sed 's/^/      /'; fi
+}
+ci_row "sysimage: pack compare" sysimage_pack_row "sysimage: pack compare" 0
+ci_row "sysimage: pack nocompare canary" sysimage_pack_row "sysimage: pack nocompare canary" 1
+# Recovery runs without the image: COMPMGR.ELF is always on the static link.
+if ci_row_begin "sysimage: component manager static"; then
+printf "  %-26s" "sysimage: component manager static..."
+if ss_out="$(python3 "${REPO_ROOT}/tools/build/test_sysimage_static.py" 2>&1)"; then ok
+else bad; printf '%s\n' "$ss_out" | grep FAIL | sed -n '1,6p' | sed 's/^/      /'; fi
 fi; ci_row_end
 lx_lint_row() { # <label> <args>
     local label="$1" args="$2" out
@@ -20470,6 +20708,18 @@ PY
         -smp 4 -global virtio-mmio.force-legacy=false \
         -drive file=$AZOS_OUT/build/disk-abitest.img,if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0
+    # A ring-3 task refused twice reads its Domain's own receipts 1 and 2 from
+    # its vDSO task page (abitest `check_own_receipt`, its first check, and
+    # abichild `receipt`). Canary `canary=receipt-global-id`: the receipt is
+    # the record's id, a count over every Domain, and the check prints FAIL.
+    par_row qemu_run "receipts: a refused task reads its own" "ABITEST]   ok   receipt: its own receipts" 120 \
+        -smp 4 -global virtio-mmio.force-legacy=false \
+        -drive file=$AZOS_OUT/build/disk-abitest.img,if=none,format=raw,id=hd0 \
+        -device virtio-blk-device,drive=hd0
+    par_row qemu_run "receipts: a refused task reads its own canary" "ABITEST]  FAIL  receipt: its own receipts" 120 \
+        -smp 4 -global virtio-mmio.force-legacy=false \
+        -drive file=$AZOS_OUT/build/disk-abitest.img,if=none,format=raw,id=hd0 \
+        -device virtio-blk-device,drive=hd0 -append "canary=receipt-global-id"
 
     # The vDSO write is masked. `vdso_update` claims the page
     # by making `seq` odd; every ring-3 clock read retries while it is odd.
@@ -21207,7 +21457,7 @@ PY
     # machine cannot isolate is recorded isolated.
     KTEST_CANARIES=",percpu-oor-canary,commander-exit-nostop-canary,tmpfs-bound-canary,tp-no-record-canary,partition-claims-isolation-canary"
     # F6: the boot-time ones are runtime canaries, armed in the same boot.
-    KTEST_BOOT_CANARIES="canary=wx-skip,nx-skip,ro-seal-skip"
+    KTEST_BOOT_CANARIES="canary=wx-skip,nx-skip,mm-fail-continue,ro-seal-skip"
     KTEST_CANARIED="mm_wx_image mm_nx_outside_image mm_ro_after_init_sealed percpu_areas_and_oor_refusal motor_commander_exit_stops_its_wheels a_dead_engines_drivetrain_command_is_stopped_and_the_loop_runs ram_fs_bound_refuses tp_switch_runs_cpu_flushes qos_partition_not_isolated_here"
     # Both ISAs: `wx-skip` leaves the kernel text writable, so
     # the one text-write path (`text_poke`, W^X kept) refuses NotRx and the
@@ -21307,6 +21557,24 @@ PY
     KTEST_QEMU_EXTRA="$SCRATCH_QEMU" par "ktest driver unbind irq canary (rv)" ktest_row "ktest driver unbind irq canary (rv)" rv "" "driver_records_unbind_and_rebind_each_bound_driver" "canary=unbind-leaves-irq"
     KTEST_QEMU_EXTRA="$SCRATCH_QEMU" par "ktest driver quiesce (rv)" ktest_row "ktest driver quiesce (rv)" rv "" "" "" '^\[KTEST\] driver records: [1-9][0-9]* device\(s\) quiesced and brought back, the disk and the NIC among them'
     KTEST_QEMU_EXTRA="$SCRATCH_QEMU" par "ktest driver quiesce canary (rv)" ktest_row "ktest driver quiesce canary (rv)" rv "" "driver_records_quiesce_and_bring_back_every_kernel_device" "canary=suspend-leaves-disk-up"
+    # The freezer of a system suspend on the generic kernel (no robot
+    # extension: SYSTEM_SUSPEND needs !USE_ROBOT) with suspend to idle on: a
+    # timer wake source thaws only its row; the other row stays parked until
+    # the freeze ends. Canary: the freeze point parks nothing. No test is
+    # expected to fail in this cell.
+    SUSPEND_KTEST_KNOWN=""
+    suspend_ktest_row() { # <label> <rv|arm> <extra features> <expected not-ok> [ERE]
+        local KTEST_FEATS="qemu,ktest" cfg
+        mkdir -p "$CI_LOG_DIR"
+        cfg="$(cd "$CI_LOG_DIR" && pwd)/ktest-suspend-$2.config"
+        suspend_host_cfg "$cfg" y "$([ "$2" = arm ] && echo aarch64 || echo riscv64)" \
+            || { printf "  %-26s" "$1..."; bad; echo "      could not make a Kconfig with SUSPEND_FREEZER on ($cfg)"; return; }
+        if [ "$2" = rv ]; then KCONFIG_CONFIG="$cfg" ktest_row "$1" "$2" "$3" "$4" "" "${5:-}"
+        else AARCH64_CONFIG="$cfg" ktest_row "$1" "$2" "$3" "$4" "" "${5:-}"; fi
+    }
+    par "ktest freezer timer row (rv)" suspend_ktest_row "ktest freezer timer row (rv)" rv "" "$SUSPEND_KTEST_KNOWN" '^\[KTEST\] freezer: timer row ran [1-9][0-9]* time\(s\) frozen'
+    par "ktest freezer park canary (rv)" suspend_ktest_row "ktest freezer park canary (rv)" rv ",freezer-no-park-canary" "+freezer_thaws_only_the_timer_row"
+    par "ktest freezer interrupt canary (rv)" suspend_ktest_row "ktest freezer interrupt canary (rv)" rv ",freezer-irq-ignored-canary" "+freezer_thaws_only_the_timer_row"
     # Two GPIO controllers behind one interface: the board's and the soft
     # expander (Kconfig GPIO_SOFT_EXPANDER, on in development QEMU kernels).
     # A capability on controller 1 drives its pin and not controller 0's;
@@ -21325,6 +21593,8 @@ PY
     KTEST_QEMU_EXTRA="$SCRATCH_QEMU" par "ktest driver unbind irq canary (arm)" ktest_row "ktest driver unbind irq canary (arm)" arm "" "driver_records_unbind_and_rebind_each_bound_driver" "canary=unbind-leaves-irq"
     KTEST_QEMU_EXTRA="$SCRATCH_QEMU" par "ktest driver quiesce (arm)" ktest_row "ktest driver quiesce (arm)" arm "" "" "" '^\[KTEST\] driver records: [1-9][0-9]* device\(s\) quiesced and brought back, the disk and the NIC among them'
     KTEST_QEMU_EXTRA="$SCRATCH_QEMU" par "ktest driver quiesce canary (arm)" ktest_row "ktest driver quiesce canary (arm)" arm "" "driver_records_quiesce_and_bring_back_every_kernel_device" "canary=suspend-leaves-disk-up"
+    par "ktest freezer timer row (arm)" suspend_ktest_row "ktest freezer timer row (arm)" arm "" "$SUSPEND_KTEST_KNOWN" '^\[KTEST\] freezer: timer row ran [1-9][0-9]* time\(s\) frozen'
+    par "ktest freezer park canary (arm)" suspend_ktest_row "ktest freezer park canary (arm)" arm ",freezer-no-park-canary" "+freezer_thaws_only_the_timer_row"
     # Two GPIO controllers behind one interface: the board's and the soft
     # expander (Kconfig GPIO_SOFT_EXPANDER, on in development QEMU kernels).
     # A capability on controller 1 drives its pin and not controller 0's;
@@ -21849,6 +22119,11 @@ CPU 5 lacks hwcap bits"
     # every `chaos_*` test but the parser's reports `not ok` (one boot: the
     # inert registry would also hide `chaos-leak`, which rides above).
     KTEST_CHAOS_INERT="chaos_disk_io_error_recorded chaos_frame_alloc_no_leak chaos_heap_alloc_refused chaos_ipc_send_refused chaos_spurious_irq_tolerated chaos_timer_wake_late_is_not_a_storm chaos_timer_wake_late_not_lost"
+    # `canary=decision-view-stale` overwrites the admin region's row of a decision after the
+    # record (`decision_view_row_is_the_record_lookup_answers`): alone in its boot, because
+    # `decision-skip` leaves the test nothing to compare and it skips.
+    par "ktest decision view canary (rv)" ktest_row "ktest decision view canary (rv)" rv "" "decision_view_row_is_the_record_lookup_answers" "canary=decision-view-stale"
+    par "ktest decision view canary (arm)" ktest_row "ktest decision view canary (arm)" arm "" "decision_view_row_is_the_record_lookup_answers" "canary=decision-view-stale"
     par "ktest chaos-inert canary (rv)" ktest_row "ktest chaos-inert canary (rv)" rv "" "$KTEST_CHAOS_INERT" "canary=chaos-inert"
     par "ktest chaos-inert canary (arm)" ktest_row "ktest chaos-inert canary (arm)" arm "" "$KTEST_CHAOS_INERT" "canary=chaos-inert"
     # `console_rt_lines_only_append` (an RT task's kernel lines
@@ -31624,8 +31899,8 @@ echo after-spin \$?" 120 \
         # suspend, which this image refuses with reason 1 (not built in): the
         # gate's config is PRESET_ROBOT and Kconfig SYSTEM_SUSPEND is never
         # on a robot image (its safety loop must keep running), so the row
-        # asserts that refusal, not a resume (no build suspends today: the
-        # kernel has no task freezer); an orderly reboot (the rebooted
+        # asserts that refusal, not a resume (a robot build never
+        # suspends); an orderly reboot (the rebooted
         # shell's prompt answers the next line); an orderly power-off ends
         # QEMU.
         USH_FORBID="$RECOVERY_PROMPT_RE|\[AUTHORITY\]" par_row ushell_row "sh: power tool ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
@@ -33483,6 +33758,152 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
     kbuild "qemu" >/dev/null 2>&1 || true
     a64_kbuild "qemu" >/dev/null 2>&1 || true
 
+    # ── Secure defaults ─────────────────────────────────────────────
+    #
+    # A development image says so at every boot (DEV_RELAXED_ACCESS).
+    par_row qemu_run "secdef: development banner" "SECURITY] DEVELOPMENT ACCESS" 60 -smp 4
+
+    # The SSH server is off in every profile; a build that asks for it
+    # (CONFIG_SSHD=y) needs a signed topology that enrols a user. `login`
+    # enrols alice in the volume's signed topology (a test key made for the
+    # volume's own board seed, as login_row does) and the server listens;
+    # `nologin` enrols nobody and the admission refuses the topology; `canary`
+    # is `nologin` on a kernel whose rule finds nothing (the refusal must be
+    # gone, so the row that expects it turns red).
+    sshd_cfg() { # sshd_cfg <rv|arm>: a copy of that ISA's gate config with the SSH server on
+        local isa="$1" base cfg
+        if [ "$isa" = rv ]; then base="$PRIMARY_CONFIG"; else base="$AARCH64_CONFIG"; fi
+        mkdir -p "$CI_LOG_DIR"
+        cfg="$(cd "$CI_LOG_DIR" && pwd)/sshd-$isa.config"
+        if [ ! -f "$cfg" ]; then
+            cp "$base" "$cfg.tmp" && printf 'CONFIG_SSHD=y\n' >>"$cfg.tmp" \
+                && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg.tmp" python3 -m olddefconfig >/dev/null 2>&1) \
+                && grep -q '^CONFIG_SSHD=y' "$cfg.tmp" && mv "$cfg.tmp" "$cfg" || { rm -f "$cfg.tmp"; return 1; }
+        fi
+        printf '%s\n' "$cfg"
+    }
+    sshd_row() { # sshd_row <label> <rv|arm> <login|nologin|canary>
+        local label="$1" isa="$2" mode="$3"
+        printf "  %-26s" "${label}..."
+        local slug log img kimg cfg work seed pub tisa pid t0 feats=qemu
+        slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
+        log="$CI_LOG_DIR/sshd-${slug}.log"; img="$CI_LOG_DIR/sshd-${slug}.img"; kimg="$CI_LOG_DIR/sshd-${slug}-kernel"; work="$CI_LOG_DIR/sshd-${slug}.d"
+        rm -rf "${work:?}"; mkdir -p "$CI_LOG_DIR" "$work"; rm -f "$log" "$img" "$kimg"
+        [ "$mode" = canary ] && feats="qemu,azos_topology/sshd-open-canary"
+        if [ "$isa" = rv ]; then
+            tisa=riscv64; cfg="$(sshd_cfg rv)" || { bad; echo "      could not make a config with SSHD on"; return; }
+            KCONFIG_CONFIG="$cfg" kbuild "$feats" || { bad; echo "      riscv64 kernel did not build"; return; }
+            cp "$KERNEL" "$kimg"
+            if [ ! -f "$AZOS_OUT/build/disk-sh.img.pristine" ]; then
+                rm -f $AZOS_OUT/build/disk-drvbase.img "$AZOS_OUT/build/disk-sh.img"; make_disk "$AZOS_OUT/build/disk-sh.img"
+            fi
+            cp "$AZOS_OUT/build/disk-sh.img.pristine" "$img"
+        else
+            tisa=aarch64; cfg="$(sshd_cfg arm)" || { bad; echo "      could not make a config with SSHD on"; return; }
+            AARCH64_CONFIG="$cfg" a64_kbuild "$feats" || { bad; echo "      aarch64 kernel did not build"; return; }
+            cp "$A64_IMG" "$kimg"
+            if [ ! -f "$AZOS_OUT/build/disk-aarch64-sh.img.pristine" ]; then
+                rm -f $AZOS_OUT/build/disk-aarch64-drvbase.img "$AZOS_OUT/build/disk-aarch64-sh.img"; make_disk "$AZOS_OUT/build/disk-aarch64-sh.img"
+            fi
+            cp "$AZOS_OUT/build/disk-aarch64-sh.img.pristine" "$img"
+        fi
+        dd if=/dev/urandom of="$work/seed" bs=32 count=1 2>/dev/null \
+            && python3 tools/sign/link_key_provision.py "$img" "$work/seed" \
+            || { bad; echo "      could not write a board seed into the volume"; return; }
+        seed="$(od -An -tx1 "$work/seed" | tr -d ' \n')"
+        pub="$(login_enroll --seed "$seed" --user alice --owner 1 --passphrase "test passphrase")" \
+            || { bad; echo "      login_enroll failed"; return; }
+        par_shared "make topo-volume" || return 1
+        if ! make topo-volume TOPO_IMAGE="$img" TOPO_ISA="$tisa" TOPO_KCONFIG_RISCV64="$cfg" TOPO_KCONFIG_AARCH64="$cfg" \
+                >"$work/topo.log" 2>&1; then
+            bad; echo "      make topo-volume failed; log kept: $work/topo.log"; return
+        fi
+        if ! mcopy -n -i "$img" ::CAPS.TOM "$work/CAPS.TOM"; then
+            bad; echo "      could not read the volume's topology"; return
+        fi
+        if [ "$mode" = login ] && ! printf '\n[login.alice]\nssh_key = ["%s"]\n' "$pub" >>"$work/CAPS.TOM"; then
+            bad; echo "      could not enrol alice"; return
+        fi
+        if ! python3 tools/sign/gen_config_sig.py "$work/CAPS.TOM" --priv tools/keys/test_priv.bin --out "$work/CAPS.SIG" >/dev/null \
+           || ! mcopy -o -i "$img" "$work/CAPS.TOM" ::CAPS.TOM || ! mcopy -o -i "$img" "$work/CAPS.SIG" ::CAPS.SIG; then
+            bad; echo "      could not sign the volume's topology"; return
+        fi
+        par_ready
+        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        if [ "$isa" = rv ]; then
+            "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
+                -drive file="$img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device </dev/null >"$log" 2>&1 &
+        else
+            "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" \
+                -global virtio-mmio.force-legacy=false -drive file="$img",if=none,format=raw,id=hd0 \
+                -device virtio-blk-device,drive=hd0 -device virtio-rng-device </dev/null >"$log" 2>&1 &
+        fi
+        pid=$!; t0=$(date +%s)
+        while kill -0 "$pid" 2>/dev/null && [ $(( $(date +%s) - t0 )) -lt 150 ]; do
+            grep -aqE "\[sshd\] listening on port|\[sshd\] no \[login.NAME\] row|neverallow rule [0-9]+ \(ssh-row-needs-login\)" "$log" 2>/dev/null && { sleep 3; break; }
+            sleep 0.5
+        done
+        kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        rm -f "$img" "$kimg"
+        local listening=0 refused=0
+        grep -aq "\[sshd\] listening on port 22, 1 authorized key(s)" "$log" && listening=1
+        grep -aq "neverallow rule [0-9]* (ssh-row-needs-login)" "$log" && refused=1
+        case "$mode" in
+            login)   [ "$listening" = 1 ] && [ "$refused" = 0 ] && { ok; rm -f "$log"; return; }
+                     bad; echo "      listening=$listening refused=$refused; log kept: $log" ;;
+            nologin) [ "$listening" = 0 ] && [ "$refused" = 1 ] && { ok; rm -f "$log"; return; }
+                     bad; echo "      listening=$listening refused=$refused; log kept: $log" ;;
+            canary)  [ "$listening" = 0 ] && [ "$refused" = 0 ] && { ok; echo "      canary caught: the admission did not refuse the open row"; rm -f "$log"; return; }
+                     bad; echo "      listening=$listening refused=$refused; log kept: $log" ;;
+        esac
+    }
+    for sshd_isa in rv arm; do
+        par_row sshd_row "sshd: listens with a login ($sshd_isa)" "$sshd_isa" login
+        par_row sshd_row "sshd: row without login refused ($sshd_isa)" "$sshd_isa" nologin
+        par_row sshd_row "sshd: open row canary ($sshd_isa)" "$sshd_isa" canary
+    done
+    kbuild "qemu" >/dev/null 2>&1 || true
+    a64_kbuild "qemu" >/dev/null 2>&1 || true
+
+    # A failed read-back of the page table stops the boot: the kernel text
+    # left writable (`wx-skip`) or RAM left executable (`nx-skip`) halts after
+    # the record. The canary `mm-fail-continue` lets the boot go on, so the
+    # row that expects the halt must turn red.
+    mm_halt_row() { # mm_halt_row <label> <rv|arm> <canaries> <PASS|FAIL>
+        local label="$1" isa="$2" can="$3" expect="$4" log kimg pid i=0
+        printf "  %-26s" "${label}..."
+        mkdir -p "$CI_LOG_DIR"
+        log="$CI_LOG_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-').log"; kimg="$log.kernel"; rm -f "$log"
+        case "$isa" in
+        rv) kbuild "qemu" || { bad; echo "      riscv64 did not build"; return; }; cp "$KERNEL" "$kimg" ;;
+        arm) a64_kbuild "qemu" || { bad; echo "      aarch64 did not build"; return; }; cp "$A64_IMG" "$kimg" ;;
+        esac
+        par_ready
+        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        case "$isa" in
+        rv) "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
+        arm) "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$kimg" -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
+        esac
+        pid=$!
+        while [ "$i" -lt 120 ] && kill -0 "$pid" 2>/dev/null; do
+            grep -aqE "halting the boot|Starting scheduler on boot CPU" "$log" 2>/dev/null && { sleep 3; break; }
+            i=$((i + 1)); sleep 0.5
+        done
+        kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        rm -f "$kimg"
+        local halted=0 went_on=0
+        grep -aq "page-table read-back failed" "$log" && halted=1
+        grep -aq "Starting scheduler on boot CPU" "$log" && went_on=1
+        if [ "$expect" = PASS ] && [ "$halted" = 1 ] && [ "$went_on" = 0 ]; then ok; rm -f "$log"
+        elif [ "$expect" = FAIL ] && [ "$halted" = 0 ] && [ "$went_on" = 1 ]; then ok; echo "      canary caught: the boot went on"; rm -f "$log"
+        else bad; echo "      halted=$halted went_on=$went_on; log kept: $log"; fi
+    }
+    for mm_isa in rv arm; do
+        par_row mm_halt_row "mm: failed W^X read-back halts ($mm_isa)" "$mm_isa" "wx-skip" PASS
+        par_row mm_halt_row "mm: failed NX read-back halts ($mm_isa)" "$mm_isa" "nx-skip" PASS
+        par_row mm_halt_row "mm: read-back halt canary ($mm_isa)" "$mm_isa" "wx-skip,mm-fail-continue" FAIL
+    done
+
     # ── Generic domain: a kernel without the robot crates ─────────
     #
     # Every row above builds the robot worked example: the shipped defconfigs
@@ -34352,11 +34773,13 @@ PY
         why="the kernel crashed"
     else
         case "$mode" in
+        # The server's start is the placement record of its class's binding.
         load)
             if grep -aqE "\[LXSRV\] module lxtest init=.* refused: PASS" "$log" \
                && grep -aqE "\[LX\] module text mapped RX: .* W\^X read back" "$log" \
+               && grep -aqE "\[HWBUS\] lx-test dt:azos,lx-test placed: linux/lxskel serves it from row [0-9]+ \(decision [1-9][0-9]*\)" "$log" \
                && ! grep -aqE "\[LXSRV\] .*FAIL|W\^X VIOLATED" "$log"; then v=PASS
-            else why="no init PASS with a W^X read-back (or a FAIL/VIOLATED line)"; fi ;;
+            else why="no init PASS with a W^X read-back and the class's placement record (or a FAIL/VIOLATED line)"; fi ;;
         # The kernel lists the modules the bus's admitted devices justify, and a
         # module outside the list is refused (Kconfig LX_MODULE_MAP_PER_ID). The
         # skeleton's second test node is absent (canary `lx-skel-xz-absent`) or the
@@ -35228,6 +35651,38 @@ done
 for pb_preset in generic robot; do
     par -s "preset boot: $pb_preset aarch64 (hvf)" preset_boot_row "$pb_preset" aarch64 hvf
 done
+
+# ── The manager is up on a plain development image ───────────────────────────
+#
+# tools/gate/compmgr_up_row.py does `make defconfig-generic-sbc-<isa>-dev+qemu`
+# (no overlay), `make build`, `make qemu` and holds the console to the manager
+# reading its plan and starting a component: no `cannot map the plan`, no spawn
+# refused for its budget. The canary builds the old fixed 32-page budget and must
+# turn the row red.
+compmgr_up_row() { # compmgr_up_row <riscv64|aarch64|x86_64> <pass|budget-canary> <label>
+    local isa="$1" scenario="$2" label="$3" out args=("$1")
+    [ "$scenario" = pass ] || args+=("$scenario")
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    out="$CI_LOG_DIR/compmgr-up-$isa-$scenario.out"
+    par_ready
+    if AZOS_OUT="$AZOS_OUT" CI_LOG_DIR="$CI_LOG_DIR" GATE_PGROUP_DIR="$GATE_PGROUP_DIR" \
+        python3 "$REPO_ROOT/tools/gate/compmgr_up_row.py" "${args[@]}" >"$out" 2>&1; then
+        ok; rm -f "$out"
+    else
+        bad; sed 's/^/      /' "$out"
+    fi
+}
+host_row_compmgr_up_judge() {
+    local label="compmgr up: the row's judge" out
+    printf "  %-26s" "${label}..."
+    if out="$(python3 "$REPO_ROOT/tools/gate/compmgr_up_row.py" --self-test 2>&1)"; then ok; else bad; printf '%s\n' "$out" | sed 's/^/      /'; fi
+}
+par "compmgr up: the row's judge" host_row_compmgr_up_judge
+for cu_isa in riscv64 aarch64 x86_64; do
+    par -s "compmgr up: $cu_isa plain dev+qemu" compmgr_up_row "$cu_isa" pass "compmgr up: $cu_isa plain dev+qemu"
+done
+par -s "compmgr up: riscv64 budget canary" compmgr_up_row riscv64 budget-canary "compmgr up: riscv64 budget canary"
 
 # ── Reclaim under real pressure (config/fragments/overlays/reclaim.frag) ─────
 #

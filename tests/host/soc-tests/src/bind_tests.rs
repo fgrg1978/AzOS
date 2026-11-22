@@ -469,10 +469,10 @@ impl hw::Sink for Quiet {
 
 const NATIVE: &[NativeEntry] = &[NativeEntry { pattern: Pattern::Dt("snps,dw-apb-uart"), driver: "uart-test", boot: false }];
 // A peripheral the masters table lists: a Linux driver is never given a bus master.
-const LINUX: &[hw::LinuxEntry] = &[hw::LinuxEntry { pattern: Pattern::Dt("sony,imx219"), class: "media", module: "imx219" }];
+const LINUX: &[hw::ForeignEntry] = &[hw::ForeignEntry { pattern: Pattern::Dt("sony,imx219"), class: "media", module: "imx219" }];
 
 fn rules<'a>(policy: Policy) -> hw::Rules<'a> {
-    hw::Rules { native: NATIVE, linux: LINUX, rows: &[], policy, linux_per_device: false }
+    hw::Rules::new(NATIVE, &[], policy).with_foreign(LINUX, false)
 }
 
 fn dt_device(fdt: &Fdt<'_>, path: &str, compat: &[u8]) -> Device {
@@ -546,7 +546,7 @@ fn a_node_whose_driver_is_not_a_native_one_is_never_touched() {
     let mut reg = Registry { rig: &mut rig, fdt: &fdt, probe_fails: false, calls: vec![] };
     bus.bind(linux, &rules(Policy::Auto), &mut reg, &mut Quiet);
     bus.bind(free, &rules(Policy::Auto), &mut reg, &mut Quiet);
-    assert!(matches!(bus.get(linux).unwrap().binding, hw::Binding::Linux { .. }));
+    assert!(matches!(bus.get(linux).unwrap().binding, hw::Binding::Foreign { .. }));
     assert_eq!(bus.get(free).unwrap().state, hw::State::Unmatched);
     // Neither is a native bind, and a topology-only image that does not admit
     // a native one leaves it to ring 3 as well.

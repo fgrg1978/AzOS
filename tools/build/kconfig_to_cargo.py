@@ -675,6 +675,10 @@ def select(base: str, tokens: list[str], out: str) -> list[str]:
         raise SelectError(f"{base}: no such configuration")
     feats = cargo_features(KERNEL_CARGO_TOML)
     sym_of = {f: k for k, f in KCONFIG_TO_CARGO_FEATURE.items()}
+    canaries = [t for t in tokens if not _SELECT_LINE_RE.match(t) and t.rsplit("/", 1)[-1].endswith("-canary")]
+    if canaries and cfg.get("CONFIG_BUILD_TYPE_DEV") != "y":
+        raise SelectError(f"`{canaries[0]}` is a canary: it breaks a mechanism on purpose and is built only "
+                          f"under BUILD_TYPE_DEV, never into a release or certifiable image")
     hooks: list[str] = []
     lines: dict[str, str] = {}
     asked: dict[str, str] = {}

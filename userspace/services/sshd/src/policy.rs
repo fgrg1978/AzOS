@@ -7,6 +7,12 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
+/// Does the server open its port? Only when a login can be authenticated: a
+/// listener with no user to log in is an exposed parser with nothing behind it.
+pub const fn may_listen(logins: usize) -> bool {
+    logins != 0 || cfg!(feature = "sshd-listen-canary")
+}
+
 /// Refused connections are counted and written as one record per window, so a
 /// flood of them costs one append per window and not one per connection.
 pub struct Refusals {

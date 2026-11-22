@@ -7,7 +7,7 @@
 //!
 //! The build writes `MODULE_MAP` (`tools/build/module_hashes.py`): per module
 //! its class and its dependencies, dependencies first. The bus knows the leaves
-//! an admitted device of a class matched (`Bus::linux_modules_wanted`). A
+//! an admitted device of a class matched (`Bus::foreign_modules_wanted`). A
 //! class server may make executable a leaf of its class that a device wants,
 //! and the modules those leaves depend on, directly or not; nothing else.
 //!

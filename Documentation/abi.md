@@ -439,8 +439,9 @@ server's scheduling context admits the time left: a server with its own
 reservation must serve within the time left (its relative deadline), a passive
 server (no reservation, its row's `call_budget_us`) must fit its per-call budget
 in the time left and in the budget the caller's reservation lends it. A refusal
-is `Admission` with a counter-offer written back: `words[0]` the receipt (the id of
-the `call-admission` decision record), `words[1]` 1 (deadline) or 2 (budget),
+is `Admission` with a counter-offer written back: `words[0]` the receipt (the
+caller's Domain's own number for the `call-admission` decision record, see
+[Receipts](#receipts)), `words[1]` 1 (deadline) or 2 (budget),
 `words[2]` the offered deadline (ns) or budget (us), and `deadline` the offered
 deadline. A call with a deadline lends the caller to its server: a passive
 server runs on the caller's reservation, in its deadline order and on its
@@ -518,20 +519,35 @@ Unassigned syscall numbers answer `-1`.
 
 ### Receipts
 
-An actuation effect refused by the effect gate (a full record ring, a deadline
-that cannot be met, a device held in its safe state, a provenance envelope) is
-written as a decision record, and the record's id is the refusal's receipt
-(`Refusal::receipt` in `crates/core/actuation/src/effect_gate.rs`;
-`record_receipt` in `crates/core/decision/src/lib.rs`). The id is 0 when
-decision records are off in the build, so 0 is never a valid receipt. Records
-are read by id through the `Decisions` interface
-(`userspace/lib/decisions/src/lib.rs`, served by `userspace/services/decisd`).
+A refusal is written as a decision record. A record's id is one sequence over
+every Domain, so it never reaches ring 3 but through the record-read authority:
+the call right on `endpoint.decisions` (the `Decisions` interface,
+`userspace/lib/decisions/src/lib.rs`, served by `userspace/services/decisd`),
+which the always-on neverallow rule `decision-records-readers` grants only to
+the server, the named readers and the rows of the auditor role, and the admin
+introspection region.
+
+A refusal that answers its caller with a receipt answers with the next number of
+the caller's Domain, from 1, never with the record's id: the `Admission`
+counter-offer of `SYS_IPC_CALL` and of an `OP_CALL` window (`words[0]`), a
+`Motor` `hold_drive` refused by the effect gate (its value) and `spec_end` (its
+second word); a pledge refusal returns `Refused` and has the receipt too. The
+same number is written to the caller's per-task page (`VTP_LAST_DECISION`)
+when the task mapped it. It tells a task nothing of another Domain. A holder of
+the record-read authority resolves it, with the task id it was handed to, to
+the record (`Decisions::resolve`, `why own TID RECEIPT`); the kernel keeps the
+newest `DECISION_VIEW_ROWS / 2` receipts for that. A receipt of 0 is none: decision
+records are off, the record was stored nowhere, or Kconfig `DECISION_OWN_IDS`
+is off. The single `-1` of a capability denial carries no receipt and writes
+none, so it still does not tell which of its causes it was.
 The inverse direction also exists: a `RECEIPT` caveat on a capability makes a
 use valid only while the recorder holds a recent enough receipt of a given
 kind for a device ([ipc.md](ipc.md#derived-capabilities-and-caveats)).
 
 Source: `crates/core/abi/src/error.rs`, `crates/core/abi/src/syscall_nr.rs`,
-`crates/core/actuation/src/effect_gate.rs`, `crates/core/decision/src/lib.rs`.
+`crates/core/actuation/src/effect_gate.rs`, `crates/core/decision/src/lib.rs`,
+`crates/core/decision/src/owned.rs`, `crates/core/sched/src/domain.rs`
+(`hand_out`), `crates/core/topology/src/neverallow.rs`.
 
 ## Clocks
 
@@ -678,14 +694,15 @@ asserts its struct against them with `offset_of!`):
 | 48 | u64 | publications of the page |
 | 56 | u64 | timebase counter at the last publication |
 | 64 | 10 slots of 64 B | sensor slots (`VTP_SENSORS`, stride `VTP_SENSOR_STRIDE`) |
+| 704 | u64 | `VTP_LAST_DECISION`: the receipt of the owner's last refusal answered with one ([Receipts](#receipts)), its Domain's own number (0: none); outside the seqlock |
 
 A sensor slot: `seq` u32, `len` u32, `stamp` u64 (timebase counter at
 publication), `data` up to `VTP_SENSOR_DATA_MAX` (32) bytes at offset 16, and
 `acq_ns` u64 at offset 48 (when the value was acquired on the vDSO clock; 0
 unknown). There are `VTP_SENSOR_SLOTS` (10) slots, sensor types 0 to 9. The
 page's layout version (`VDSO_TASK`, 1.0) is the `u32` at `VTP_VERSION` (4); a
-reader takes any minor of its major. `azos_libsys::vdso_task_counters()` and
-`vdso_sensor_read()` read the page.
+reader takes any minor of its major. `azos_libsys::vdso_task_counters()`,
+`vdso_sensor_read()` and `vdso_last_decision()` read the page.
 
 Source: `crates/core/abi/src/vdso.rs`, `crates/core/mm/src/vdso.rs`,
 `crates/core/abi/src/time.rs` (`ClockWords`), `crates/core/libsys/src/lib.rs`.

@@ -60,5 +60,7 @@ kmem-default-off-canary = []
 futex-look-unlocked-canary = []
 # Pulled in by #[path] from crates/core/caps/src/seccomp.rs.
 az-modules = []
+sysimage = []
 # Pulled in by #[path] from crates/core/sched/src/domain.rs.
 tp-group-not-inherited-canary = []
+receipt-global-id-canary = []
