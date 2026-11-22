@@ -1,26 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The structured kernel log: every `kerr!`/`kwarn!`/`kinfo!`/`kdebug!`/
-//! `kprintln!` line, as a `{ts, level, module, msg}` record in the kernel-log
-//! ring of the record substrate (`azos_records`), which ring 3 maps and reads.
+//! Structured kernel log. Each `kerr!`, `kwarn!`, `kinfo!`, `kdebug!` and
+//! `kprintln!` line is a `{ts, level, module, msg}` record in the
+//! `azos_records` kernel-log ring. Ring 3 maps that ring and reads it.
 //!
-//! The UART mirror is unchanged: [`uart::kernel_log`](crate::uart::kernel_log)
-//! pushes the record, then prints the same bytes it always printed. The
-//! record is what a durable sink reads instead of the console's bytes:
-//! `userspace/services/logd` drains the substrate (this ring, the decision
-//! records', the telemetry's) into a file under its own directory grant
-//! (Kconfig `LOGD_*`), and the toolbox's `log` reads the file. The payload
-//! and the text line: [`wire`]. The early ring and its handover at boot are
-//! the substrate's (`azos_records::attach`).
+//! [`uart::kernel_log`](crate::uart::kernel_log) pushes the record, then
+//! prints the same bytes. A durable sink reads the record instead of the
+//! console bytes. `userspace/services/logd` drains this ring, the decision
+//! ring and the telemetry ring into a file under its directory grant
+//! (Kconfig `LOGD_*`). The toolbox `log` reads the file. Payload and text
+//! layout are [`wire`]. The early ring and the boot handover live in
+//! `azos_records::attach`.
 
 pub mod wire;
 
-/// Does this build keep the log (Kconfig `KLOG`)?
+/// True when Kconfig `KLOG` keeps the log.
 pub const ENABLED: bool = azos_limits::KLOG;
 
 const _: () = assert!(wire::PAYLOAD_BYTES == azos_records::KLOG_PAYLOAD);
 
-/// The CPU tag every record carries: the executing hart, for display only.
+/// Hart id stored on every record. Display only.
 #[inline]
 pub fn cpu_tag() -> u8 {
     use azos_arch::Cpu;
@@ -28,9 +27,9 @@ pub fn cpu_tag() -> u8 {
     azos_arch::ARCH.hart_id() as u8
 }
 
-/// Record one kernel line: `msg` is the formatted line without its newline,
-/// `partial` that it had none (a `kprint!` fragment), `truncated` that
-/// formatting stopped at the console's pre-format buffer.
+/// Record one kernel line. `msg` is the formatted line without its newline.
+/// `partial` means the line had none (a `kprint!` fragment). `truncated`
+/// means formatting stopped at the console's pre-format buffer.
 #[inline]
 pub fn record(level: usize, module: &'static str, msg: &[u8], partial: bool, truncated: bool) {
     if !ENABLED {
@@ -83,8 +82,8 @@ pub fn arm_stale_canary() {
     }
 }
 
-/// The `flags` a record stamped now carries: [`azos_records::FLAG_CLOCK_UNCALIBRATED`]
-/// while [`azos_time::now`] does not yet run at `TIMER_FREQ` (x86_64 before `timer_probe`).
+/// [`azos_records::FLAG_CLOCK_UNCALIBRATED`] while [`azos_time::now`] is not
+/// running at `TIMER_FREQ` (x86_64, before `timer_probe`).
 #[inline]
 pub fn stamp_flags() -> u8 {
     if azos_time::calibrated() { 0 } else { azos_records::FLAG_CLOCK_UNCALIBRATED }
