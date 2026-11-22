@@ -4140,10 +4140,12 @@ mod image_profiles {
         // +1 on each of riscv64 (in `rust_images`), aarch64 and x86_64 with the
         // basic utilities' image (COREUTIL.ELF), and again with the ring-3 ext4
         // server (EXT4D.ELF), and again with the reference auditor (AUDREF.ELF).
+        // +1 on each of riscv64 (in `rust_images`), aarch64 and x86_64 with the
+        // accelerator example (ACCEL.ELF).
         assert_eq!(
             recipes,
-            rust_images + 49 + 1 + 48 + 3,
-            "expected {rust_images} riscv64 + 49 aarch64 + 1 board + 48 x86_64 + 3 runtime $(USPACE_BUILD) recipes",
+            rust_images + 50 + 1 + 49 + 3,
+            "expected {rust_images} riscv64 + 50 aarch64 + 1 board + 49 x86_64 + 3 runtime $(USPACE_BUILD) recipes",
         );
         // The SDK's recipes: WHY.ELF on three ISAs and the SDK's own test, sdktest,
         // on three.
