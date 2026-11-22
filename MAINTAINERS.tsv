@@ -392,7 +392,7 @@ tests/fuzz/estop-ingress-fuzz/**	actuation-domains
 Documentation/effects.md	actuation-domains
 config/kernel/Kconfig.effects	actuation-domains
 tools/gate/{estop_inject.py,fake_companion.py,nocompanion_check.sh}	actuation-domains
-tools/lint/{safety_core*,companion_dep_lint.py,req_trace.py}	actuation-domains
+tools/lint/{safety_core*,companion_dep_lint.py}	actuation-domains
 userspace/services/{companion_client,reflex}/**	actuation-domains
 tests/fuzz/companion-link-fuzz/**	actuation-domains
 # recovery
@@ -481,13 +481,13 @@ formal/**	docs-editor
 *.md	docs-editor
 *.toml	docs-editor
 *.lock	docs-editor
-LICENSE	docs-editor
-NOTICE	docs-editor
-LICENSES/**	docs-editor
+LICENSE	licensing
+NOTICE	licensing
+LICENSES/**	licensing
 .cargo/**	docs-editor
-REUSE.toml	docs-editor
-deny.toml	docs-editor
-CLA.md	docs-editor
+REUSE.toml	licensing
+deny.toml	licensing
+CLA.md	licensing
 .gitignore	docs-editor
 .gitattributes	docs-editor
 kernel/src/boot/caps/**	caps-syscall
@@ -525,3 +525,6 @@ tools/lint/api/arch_api.tsv	arch-hal
 Cargo.toml	build-gate
 Cargo.lock	build-gate
 rust-toolchain.toml	build-gate
+# auditors (owner 22-11)
+tools/lint/spdx_headers.py	licensing
+tools/lint/req_trace.py	certification
