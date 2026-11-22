@@ -11,13 +11,13 @@ use crate::ipc_msg::{
     inherited_principal, principal_bit, send_label, MsgDesc, CapDesc, LABEL_AGENT, LABEL_KNOWN, LABEL_REMOTE, LABEL_SERVICE, LABEL_SYSTEM, LABEL_USER,
 };
 
-/// The reserved word became the label without growing the descriptor: the
-/// size is 232 bytes (the version header took 8) and the label is the last word, at 228.
+/// The label stays at 228 when the descriptor grows by the minor-1 tail: the
+/// size is 248 bytes.
 /// **Canary.** Add a field to `MsgDesc`: the compile-time asserts in
 /// `ipc_msg.rs` (and the size here) go red.
 #[test]
-fn the_label_is_the_reserved_word_and_the_size_is_unchanged() {
-    assert_eq!(core::mem::size_of::<MsgDesc>(), 232);
+fn the_label_keeps_its_offset_and_the_size_is_the_minor_one_size() {
+    assert_eq!(core::mem::size_of::<MsgDesc>(), 248);
     assert_eq!(core::mem::size_of::<CapDesc>(), 16);
     assert_eq!(core::mem::offset_of!(MsgDesc, label), 228);
     assert_eq!(core::mem::offset_of!(MsgDesc, clock_id), 224);

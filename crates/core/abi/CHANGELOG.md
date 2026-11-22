@@ -31,6 +31,14 @@ with its minor raised. The tree-wide changelog is
 
 ### Added
 
+- Reserved room, refused until a mechanism reads it: `MsgDesc` 1.1 (`origin`,
+  `label_wide`, both zero; `MSG_MIN_MINOR` is 1, since the kernel reads the
+  whole struct), the io_ring page 1.1 (`RingTail`, zero), `mobility` (the class
+  field of `SYS_MO_CREATE`, `a1` of `SYS_RING_SETUP`, `w0` of the two creation
+  ops; only pinned), `budget::ResourceKind`, `reserved_kind::{NODE,
+  INPUT_SYNTH, SEALED}` and the spare class of `Domain`
+  (`CapType::is_reserved`).
+
 - `version::Version` (`major.minor`, one word), `FormatError`, `ABI_V1`, and
   `Version::serves`, the provider's rule beside the reader's
   (`VersionError::Newer`). `azos_rings::version` re-exports them.

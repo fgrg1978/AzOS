@@ -730,10 +730,10 @@ next to its struct:
 |---|---:|---:|---:|---|---|
 | `SpawnReq` (`SPAWN_REQ_*`) | 1 | 0 | 192 | the spawner | the kernel (`check_shape`) |
 | `StartupBlock` (`STARTUP_*`) | 1 | 0 | 128 | the kernel | `libsys`, `stdrt` (`validate`) |
-| `MsgDesc` (`MSG_*`) | 1 | 0 | 232 | both | the kernel (`version_ok`), servers |
-| io_ring page (`IO_RING_*`) | 1 | 0 | 3624 | the kernel, as one word at offset 0 | `libsys` (`Ring::adopt`) |
+| `MsgDesc` (`MSG_*`) | 1 | 1 | 248 | both | the kernel (`version_ok`), servers |
+| io_ring page (`IO_RING_*`) | 1 | 1 | 3696 | the kernel, as one word at offset 0 | `libsys` (`Ring::adopt`) |
 
-Every minor taken today is 0, so each check is two compares against
+Every other minor taken today is 0, so each check is two compares against
 constants (the minor's is `>= 0` and folds away).
 
 When the kernel writes a descriptor back (the answer of a call, an accepted

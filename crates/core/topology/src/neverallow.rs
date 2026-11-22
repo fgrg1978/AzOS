@@ -38,6 +38,8 @@
 //! | `record-objects-designated-rows` | a grant on one of the kernel's record objects (`MemObj klog.ring`, `klog.ack`, `klog.sec`) by any row but the one designated for it: the log sink (`LOGD.ELF`) for the record region and its page, the decision server (`DECISD.ELF`) and the rows of the auditor role for the security ring alone |
 //! | `keys-grant-masked` | a `keys` grant with no op mask, or with the session ops outside the SSH server and the login service |
 //! | `safety-read-device-not-ring3` | a ring-3 row holding the registers or the line (`mmio.<selector>`, `irq.<selector>`) of a device whose driver a safety decision reads ([`placement::safety_read_device`](crate::placement::safety_read_device)) |
+//! | `linux-row-native-only` | a row of a non-native class (a personality process, a foreign driver server) that acts as an agent |
+//! | `projection-endpoint-reserved` | a grant on a projection endpoint (`endpoint.proj-*`) |
 //!
 //! # Exceptions
 //!
@@ -85,7 +87,7 @@ pub struct NeverallowRefusal {
     pub row: u16,
     /// [`CapKind::denial_code`] of the grant that matched.
     pub kind: u8,
-    /// Index of the grant in the row.
+    /// Index of the grant in the row; 0 for a refusal about the row itself.
     pub grant: u16,
 }
 
@@ -190,6 +192,10 @@ pub struct Rule {
     pub exceptions: &'static [Exception],
     /// Does grant `c` of `row` break the rule (before exceptions)?
     breaks: fn(&Env, &Topology<'_>, &TaskSpec<'_>, &CapSpec<'_>) -> bool,
+    /// Does `row` break the rule whatever it holds? For a rule about what a row
+    /// is, which a row with no grants would otherwise escape. Exceptions do
+    /// not apply to it.
+    row_breaks: Option<fn(&Env, &Topology<'_>, &TaskSpec<'_>) -> bool>,
 }
 
 /// Is `c` an endpoint grant of the interface whose resources are named
@@ -252,6 +258,47 @@ fn keys_grant_masked(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>, c: &CapSpec
     let sshd = name == crate::builder::TASK_SSHD_IMAGE;
     let logind = name == crate::builder::TASK_LOGIND_IMAGE;
     c.ops == 0 || (c.ops & KEYS_SESSION_OPS != 0 && !sshd) || (c.ops & KEYS_DROP_OP != 0 && !sshd && !logind)
+}
+
+/// A row of a non-native class: a personality process (`abi` other than
+/// native), a foreign driver server (`lx_class`). A guest has no grants and no
+/// row keys of these kinds, so it is covered by the parser's reserved keys.
+fn foreign_class_row(row: &TaskSpec<'_>) -> bool {
+    #[cfg(feature = "foreign-drivers-lx")]
+    if !row.lx_class.is_empty() {
+        return true;
+    }
+    !row.abi.is_native()
+}
+
+/// The principal a row acts as: its own key over its class's.
+fn row_principal(t: &Topology<'_>, row: &TaskSpec<'_>) -> crate::types::PrincipalKind {
+    row.principal.unwrap_or_else(|| t.find_class(&row.class_name).map_or(crate::types::PrincipalKind::System, |c| c.principal))
+}
+
+/// A row of a non-native class acts as no agent. The mobility class, the replay
+/// class and a secrecy label are not expressible in a row today (the parser
+/// refuses their keys as reserved), so a row cannot hold them either; when
+/// they can be, this function is where they are listed.
+/// Canary `linux-innovation-neverallow-canary`: the rule finds nothing.
+fn foreign_row_native_only(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>) -> bool {
+    !cfg!(feature = "linux-innovation-neverallow-canary")
+        && foreign_class_row(row)
+        && row_principal(t, row) == crate::types::PrincipalKind::Agent
+}
+
+fn no_grant_breaks(_: &Env, _: &Topology<'_>, _: &TaskSpec<'_>, _: &CapSpec<'_>) -> bool {
+    false
+}
+
+fn projection_endpoint_held(_: &Env, _: &Topology<'_>, _: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    is_projection(c)
+}
+
+/// Is `c` an endpoint of the projection family (`endpoint.proj-<service>`)?
+fn is_projection(c: &CapSpec<'_>) -> bool {
+    c.kind == CapKind::Endpoint
+        && crate::types::endpoint_target(c).is_some_and(|n| n.starts_with(crate::types::PROJECTION_PREFIX))
 }
 
 /// A grant on a proxy endpoint: the local face of a service on another node
@@ -384,7 +431,7 @@ fn ssh_row_starts_without_login(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>, _
 
 /// The rules, in the order they are checked. The index is what a decision
 /// record names.
-pub const RULES: [Rule; 14] = [
+pub const RULES: [Rule; 16] = [
     Rule {
         id: "actuation-outside-actuation-row",
         text: "no ring-3 row holds a motor, a PWM or GPIO write grant, or the buzzer, unless the row is an actuation row",
@@ -425,6 +472,7 @@ pub const RULES: [Rule; 14] = [
             },
         ],
         breaks: actuation_outside_actuation_row,
+        row_breaks: None,
     },
     Rule {
         id: "desktop-grants-no-motor",
@@ -432,6 +480,7 @@ pub const RULES: [Rule; 14] = [
         always: false,
         exceptions: &[],
         breaks: desktop_grants_no_motor,
+        row_breaks: None,
     },
     Rule {
         id: "names-import-and-service-export",
@@ -439,6 +488,7 @@ pub const RULES: [Rule; 14] = [
         always: false,
         exceptions: &[],
         breaks: names_import_and_service_export,
+        row_breaks: None,
     },
     Rule {
         id: "actuation-grant-not-transferable",
@@ -446,6 +496,7 @@ pub const RULES: [Rule; 14] = [
         always: false,
         exceptions: &[],
         breaks: actuation_grant_not_transferable,
+        row_breaks: None,
     },
     Rule {
         id: "proxy-endpoint-not-realtime",
@@ -453,6 +504,7 @@ pub const RULES: [Rule; 14] = [
         always: false,
         exceptions: &[],
         breaks: proxy_endpoint_not_realtime,
+        row_breaks: None,
     },
     Rule {
         id: "proxy-endpoint-served-by-rpcsrv-only",
@@ -460,6 +512,7 @@ pub const RULES: [Rule; 14] = [
         always: false,
         exceptions: &[],
         breaks: proxy_endpoint_served_by_rpcsrv_only,
+        row_breaks: None,
     },
     Rule {
         id: "msi-slot-one-device",
@@ -467,6 +520,7 @@ pub const RULES: [Rule; 14] = [
         always: true,
         exceptions: &[],
         breaks: msi_slot_one_device,
+        row_breaks: None,
     },
     Rule {
         id: "msi-grant-not-transferable",
@@ -474,6 +528,7 @@ pub const RULES: [Rule; 14] = [
         always: true,
         exceptions: &[],
         breaks: msi_grant_not_transferable,
+        row_breaks: None,
     },
     Rule {
         id: "endpoint-grant-transfer-server-only",
@@ -517,6 +572,7 @@ pub const RULES: [Rule; 14] = [
             },
         ],
         breaks: endpoint_grant_transfer_server_only,
+        row_breaks: None,
     },
     Rule {
         id: "keys-grant-masked",
@@ -524,6 +580,7 @@ pub const RULES: [Rule; 14] = [
         always: false,
         exceptions: &[],
         breaks: keys_grant_masked,
+        row_breaks: None,
     },
     Rule {
         id: "safety-read-device-not-ring3",
@@ -531,6 +588,7 @@ pub const RULES: [Rule; 14] = [
         always: true,
         exceptions: &[],
         breaks: safety_read_device_not_ring3,
+        row_breaks: None,
     },
     Rule {
         id: "record-objects-designated-rows",
@@ -563,6 +621,7 @@ pub const RULES: [Rule; 14] = [
             },
         ],
         breaks: record_objects_designated_rows,
+        row_breaks: None,
     },
     Rule {
         id: "decision-records-readers",
@@ -618,6 +677,7 @@ pub const RULES: [Rule; 14] = [
             },
         ],
         breaks: decision_records_readers,
+        row_breaks: None,
     },
     Rule {
         id: "ssh-row-needs-login",
@@ -625,6 +685,23 @@ pub const RULES: [Rule; 14] = [
         always: true,
         exceptions: &[],
         breaks: ssh_row_starts_without_login,
+        row_breaks: None,
+    },
+    Rule {
+        id: "linux-row-native-only",
+        text: "a row of a non-native class (a personality process, a foreign driver server) acts as no agent and holds no mobility, replay or label attribute (the parser reserves their keys)",
+        always: true,
+        exceptions: &[],
+        breaks: no_grant_breaks,
+        row_breaks: Some(foreign_row_native_only),
+    },
+    Rule {
+        id: "projection-endpoint-reserved",
+        text: "no row holds a grant on a projection endpoint (endpoint.proj-*): the name is reserved",
+        always: true,
+        exceptions: &[],
+        breaks: projection_endpoint_held,
+        row_breaks: None,
     },
 ];
 
@@ -648,6 +725,14 @@ fn check_where(t: &Topology<'_>, env: &Env, wanted: impl Fn(&Rule) -> bool) -> R
     }
     for (ri, rule) in RULES.iter().enumerate().filter(|(_, r)| wanted(r)) {
         for (row_i, row) in t.tasks().iter().enumerate() {
+            if rule.row_breaks.is_some_and(|f| f(env, t, row)) {
+                return Err(NeverallowRefusal {
+                    rule: ri as u8,
+                    row: row_i as u16,
+                    kind: CapKind::Null.denial_code(),
+                    grant: 0,
+                });
+            }
             for (grant, c) in t.caps_of(row).iter().enumerate() {
                 if (rule.breaks)(env, t, row, c) && !rule.exceptions.iter().any(|e| e.excuses(row, c)) {
                     return Err(NeverallowRefusal {

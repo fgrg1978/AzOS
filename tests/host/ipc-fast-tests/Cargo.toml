@@ -53,5 +53,9 @@ msg-write-back-whole-canary = []
 version-newer-served-canary = []
 # Pulled in by #[path] from crates/core/abi/src/cap.rs.
 accel-kind-live-canary = []
+# Pulled in by #[path] from crates/core/abi/src/cap.rs.
+reserved-domain-class-live-canary = []
+# Pulled in by #[path] from crates/core/abi/src/ipc_msg.rs.
+msg-tail-ignored-canary = []
 # Pulled in by #[path] from crates/core/abi/src/ipc_msg.rs.
 label-remote-unknown-canary = []

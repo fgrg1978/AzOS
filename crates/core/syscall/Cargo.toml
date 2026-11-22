@@ -98,6 +98,8 @@ futex-unknown-op-invalid-canary = []
 # Gate canary of the ring calls' register rule: a non-zero `a1`/`a2` of
 # `SYS_RING_SETUP`/`SYS_RING_ENTER` passes.
 ring-args-ignored-canary = []
+# Gate canary: the words `DOMAIN_CREATE_PORT`/`DOMAIN_CREATE_ENDPOINT` do not read, `w1..w3`, pass.
+creation-words-ignored-canary = []
 # Gate canary: a handle word past 32 bits is cut to its low half.
 handle-word-truncates-canary = []
 # Gate canary: `DOMAIN_WAIT` answers -1 for a child that has not ended.

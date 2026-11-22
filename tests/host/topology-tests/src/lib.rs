@@ -6232,6 +6232,60 @@ mod neverallow_tests {
         assert_eq!(neverallow::check(&default_minimal(), &Env::BUILD).err().map(|r| r.rule).filter(|r| *r == rule_id), None);
     }
 
+    /// A row of Linux class acts as no agent, with grants or without, whatever
+    /// `TOPOLOGY_NEVERALLOW` says; a native agent row and a Linux row of
+    /// another principal are admitted.
+    ///
+    /// **Canary.** `linux-innovation-neverallow-canary`: the rule finds nothing.
+    #[test]
+    fn a_linux_class_row_is_native_only() {
+        use azos_topology::parse_caps;
+        let id = rule("linux-row-native-only");
+        let found = |abi: &str, principal: &str, caps: &str| {
+            let text = format!("format = 1\n[task.L.ELF]\nabi = \"{abi}\"\n{principal}{caps}");
+            let mut t = Box::new(Topology::empty());
+            parse_caps(text.as_bytes(), &mut t).unwrap();
+            neverallow::check_always(&t, &SERVER).err().map(|r| (r.rule, r.row))
+        };
+        let node = "caps = [ { kind = \"node\", target = \"/fat\", perm = \"r\" } ]\n";
+        assert_eq!(found("linux", "principal = \"agent\"\n", node), Some((id, 0)));
+        assert_eq!(found("linux", "principal = \"agent\"\n", ""), Some((id, 0)), "a row with no grant is a row");
+        assert_eq!(found("linux", "principal = \"user\"\n", node), None);
+        assert_eq!(found("linux", "", node), None);
+        assert_eq!(found("native", "principal = \"agent\"\n", node), None);
+        assert_eq!(found("native", "principal = \"agent\"\n", ""), None);
+    }
+
+    /// The same for a Linux driver server (`lx_class`).
+    ///
+    /// **Canary.** `linux-innovation-neverallow-canary`.
+    #[cfg(feature = "foreign-drivers-lx")]
+    #[test]
+    fn a_linux_driver_server_row_is_native_only() {
+        use azos_topology::parse_caps;
+        let id = rule("linux-row-native-only");
+        let found = |principal: &str| {
+            let text = format!("format = 1\n[task.LXUSB.ELF]\nlx_class = \"usb\"\n{principal}");
+            let mut t = Box::new(Topology::empty());
+            parse_caps(text.as_bytes(), &mut t).unwrap();
+            neverallow::check_always(&t, &SERVER).err().map(|r| r.rule)
+        };
+        assert_eq!(found("principal = \"agent\"\n"), Some(id));
+        assert_eq!(found(""), None);
+    }
+
+    /// No row holds a projection endpoint: the name is reserved.
+    ///
+    /// **Canary.** `neverallow-canary`: the rules find nothing.
+    #[test]
+    fn a_projection_endpoint_is_held_by_no_row() {
+        let id = rule("projection-endpoint-reserved");
+        let proj = cap(CapKind::Endpoint, CapPerms::RW, b"endpoint.proj-term");
+        assert_eq!(refusal(&one_row(b"N.ELF", &[proj]), &SERVER).map(|r| r.rule), Some(id));
+        let other = cap(CapKind::Endpoint, CapPerms::RW, b"endpoint.rpc-term");
+        assert_ne!(refusal(&one_row(b"N.ELF", &[other]), &SERVER).map(|r| r.rule), Some(id));
+    }
+
     /// The table is well formed: ids are unique, every rule has a statement,
     /// every exception names a row and says why, and a rule's exceptions do
     /// not repeat.
@@ -7286,7 +7340,7 @@ mod msi_slot_tests {
         assert_eq!(refused(&row(&[slot, nic])), None);
         // The `always` rules are the safety ones.
         let always: Vec<_> = RULES.iter().filter(|r| r.always).map(|r| r.id).collect();
-        assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "safety-read-device-not-ring3", "record-objects-designated-rows", "decision-records-readers", "ssh-row-needs-login"]);
+        assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "safety-read-device-not-ring3", "record-objects-designated-rows", "decision-records-readers", "ssh-row-needs-login", "linux-row-native-only", "projection-endpoint-reserved"]);
         let bad = two(&[slot, nic], &[slot, dev(b"mmio.pci:1b36:0010")]);
         assert!(neverallow::check_always(&bad, &env).is_err(), "a lint-off admission still refuses it");
         assert!(neverallow::check_always(&row(&[slot, nic]), &env).is_ok());
@@ -8390,4 +8444,4 @@ const _: () = assert!(azos_drv_api::API_LEVEL == 1);
 const _: () = assert!(azos_devif::API_LEVEL == 3);
 const _: () = assert!(azos_hwbus::API_LEVEL == 2);
 const _: () = assert!(azos_idl::API_LEVEL == 1);
-const _: () = assert!(azos_topology::API_LEVEL == 4);
+const _: () = assert!(azos_topology::API_LEVEL == 5);
