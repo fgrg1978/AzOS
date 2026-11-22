@@ -1,30 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A soft GPIO expander (Kconfig `GPIO_SOFT_EXPANDER`, development builds):
-//! a second controller for the machines that have only the board's, so the
-//! class's second instance is driven end to end on every ISA under QEMU.
+//! Soft expander for dev builds (`GPIO_SOFT_EXPANDER`).
 //!
-//! It models the register file of a 16-line I2C expander of the PCA9555 kind:
-//! an output latch and a configuration word (a set bit is an input, the reset
-//! state); the input port reads the latch for an output and low for an input
-//! (nothing outside drives the lines). One word per register, so every op is
-//! one atomic step and needs no lock.
+//! Boards that only have the on-board controller still need a second `Gpio`
+//! instance. This stands in, so that path runs under QEMU on every ISA.
+//!
+//! The model is a 16-line PCA9555-style part. A set bit in the config word is
+//! an input, and reset is all inputs. Reading an output returns the latch.
+//! Reading an input returns low, because nothing outside drives the lines.
+//! Each register is one word, so an op is a single atomic update and there
+//! is no lock.
 
 use crate::chips::{Fault, GpioChip};
 use crate::gpio::GpioDir;
 use core::sync::atomic::{AtomicU16, Ordering};
 
-/// Lines of the modelled part.
+/// Lines on the fake part.
 pub const PINS: u32 = 16;
 
-/// The expander's registers.
+/// Output latch and config word, kept the way that expander keeps them.
 pub struct SoftExpander {
     output: AtomicU16,
     config: AtomicU16,
 }
 
 impl SoftExpander {
-    /// At reset: every line an input, the latch low.
+    /// Reset. Every line is an input and the latch is low.
     pub const fn new() -> Self {
         SoftExpander { output: AtomicU16::new(0), config: AtomicU16::new(u16::MAX) }
     }
@@ -72,5 +73,5 @@ impl GpioChip for SoftExpander {
     }
 }
 
-/// The one expander a development kernel adds (`boot::hwbus`).
+/// The expander `boot::hwbus` adds on a development kernel.
 pub static EXPANDER: SoftExpander = SoftExpander::new();

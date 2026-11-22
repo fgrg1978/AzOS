@@ -1,26 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Debounce of a switch read on its edges: which samples of the line are a
-//! new press.
+//! Leading-edge debounce for a switch sampled on its edges.
 //!
-//! **Leading-edge debounce.** A press is accepted on the first sample that
-//! reads the line active, with no wait: the e-stop latch it feeds is
-//! fail-safe and never cleared by the switch, so holding the stop back for a
-//! debounce window would only add the window to the stop's latency (Linux's
-//! `gpio-keys` waits its whole `debounce-interval`, 5 ms by default, before
-//! it reports a key). The window is spent on the other side: once pressed,
-//! the line has to read inactive for the whole window, uninterrupted, before
-//! a later active sample counts as a NEW press. So a contact that bounces on
-//! release, or chatters while held, is one press and one record, not one per
-//! bounce.
+//! The first active sample is a press, with no wait. The e-stop latch this
+//! feeds is fail-safe, and the switch cannot clear it, so delaying the press
+//! by a debounce window would only add latency. Linux `gpio-keys` does wait
+//! out `debounce-interval` (5 ms when the tree omits it) before it reports a
+//! key. The window here is on the way back to idle. After a press the line
+//! has to read inactive for the whole window, with no active sample in
+//! between, before a later active sample is a new press. Bounce on release,
+//! or chatter while the button is held, stays one press.
 //!
-//! What filters a glitch is the sample itself: the caller samples the level
-//! when it handles the edge, so a spike that is over by then reads inactive
-//! and is no press. An e-stop button latches mechanically, so a real press is
-//! still active seconds later.
+//! The sample is what kills a glitch. The caller reads the level while
+//! handling the edge, so a spike that is already over looks inactive and is
+//! not a press. An e-stop latches mechanically, and a real press is still
+//! down long after the edge.
 //!
-//! Time is whatever monotonic unit the caller uses (the kernel passes
-//! timebase ticks); the window is in the same unit.
+//! `now` is the caller's monotonic unit. The kernel passes timebase ticks.
+//! The window is in that same unit.
 
 /// Where the switch is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,15 +47,15 @@ pub struct Debounce {
 }
 
 impl Debounce {
-    /// A released line, with `window` (the caller's time unit) of stable
-    /// inactivity between two presses. A line that is already active at the
-    /// first sample is a press: arming a switch that is held is a stop, there
-    /// is no edge to wait for.
+    /// Start released. `window` is how long a release must stay quiet, in the
+    /// caller's unit, before another press counts. Already active on the
+    /// first sample is a press. A switch that is held down has no edge to
+    /// wait for, and arming it should still stop.
     pub const fn new(window: u64) -> Self {
         Self { window, state: State::Released }
     }
 
-    /// The line read `active` at `now`.
+    /// Fold in a sample taken at `now`.
     pub fn observe(&mut self, now: u64, active: bool) -> Step {
         match (self.state, active) {
             (State::Released, true) => {
@@ -66,7 +63,7 @@ impl Debounce {
                 Step::Press
             }
             (State::Released, false) => Step::Quiet,
-            // Held, or a bounce back inside the window: the same press.
+            // Same press. Still held, or it bounced before the window elapsed.
             (State::Pressed, true) | (State::Releasing { .. }, true) => {
                 self.state = State::Pressed;
                 Step::Quiet
@@ -84,9 +81,9 @@ impl Debounce {
         }
     }
 
-    /// When the line has to be sampled again although no edge came: the end
-    /// of a release window (the release only completes on a sample at or
-    /// after it). `None` when nothing is pending.
+    /// When to sample again even though no edge arrived. A release only
+    /// completes on a sample at or after the end of its window. `None` if
+    /// nothing is pending.
     pub fn deadline(&self) -> Option<u64> {
         match self.state {
             State::Releasing { since } => Some(since.wrapping_add(self.window)),
@@ -94,15 +91,14 @@ impl Debounce {
         }
     }
 
-    /// Whether the switch counts as pressed (active, or inside its release
-    /// window).
+    /// Counts as pressed. That includes a release that has not yet stayed
+    /// quiet for the whole window.
     pub fn pressed(&self) -> bool {
         !matches!(self.state, State::Released)
     }
 }
 
-/// A switch on a GPIO line: its polarity, from the tree, and its debounce.
-/// What the kill switch's task feeds each sample through.
+/// Kill-switch line. Polarity comes from the tree. The task feeds samples here.
 #[derive(Clone, Copy, Debug)]
 pub struct Switch {
     active_low: bool,
@@ -110,14 +106,14 @@ pub struct Switch {
 }
 
 impl Switch {
-    /// A released switch, pressed when the line reads low (`active_low`) or
-    /// high, with `window` of stable release between two presses.
+    /// Start released. Low is the press when `active_low` is set, otherwise
+    /// high. `window` is the quiet time required between two presses.
     pub const fn new(active_low: bool, window: u64) -> Self {
         Self { active_low, debounce: Debounce::new(window) }
     }
 
-    /// The line read `level` at `now`: 0 or 1, or a negative value for a read
-    /// the controller refused, which is no sample.
+    /// Level sampled at `now`. `0` or `1` counts. A negative value means the
+    /// controller refused the read, and that is not a sample.
     pub fn sample(&mut self, now: u64, level: i32) -> Step {
         if level < 0 {
             return Step::Quiet;
@@ -125,12 +121,12 @@ impl Switch {
         self.debounce.observe(now, (level == 0) == self.active_low)
     }
 
-    /// See [`Debounce::deadline`].
+    /// End of an in-progress release window. `None` if the line is idle or held.
     pub fn deadline(&self) -> Option<u64> {
         self.debounce.deadline()
     }
 
-    /// See [`Debounce::pressed`].
+    /// Down, or still inside the quiet time after a release.
     pub fn pressed(&self) -> bool {
         self.debounce.pressed()
     }
