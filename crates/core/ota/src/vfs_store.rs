@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The update's files on a mounted volume: the stager's and the switch's
-//! [`Store`], and the BOOTMETA writer. The files go through the VFS, which
-//! keeps its checks on every name (the Domain's delete gate, a read-only
-//! mount, the root overlay); a written file is made durable by the sync of
-//! the volume that holds it, the [`FileSystem`] the caller hands in.
+//! Update files on a mounted volume: the stager's [`Store`], the switch's,
+//! and the BOOTMETA writer.
 //!
-//! Names only `azos_fs::vfs` and this crate's `update` and `pure`, so the host
-//! suite runs it over a tmpfs mount.
+//! Names go through the VFS, so the Domain delete gate, a read-only mount,
+//! and the root overlay still apply. A write is durable only after `sync` on
+//! the [`FileSystem`] the caller passes in.
+//!
+//! Depends only on `azos_fs::vfs`, `update`, and `pure`. The host suite runs
+//! it over a tmpfs mount.
 
 use azos_fs::vfs::{self, DirEnt, FileSystem, FsErr, ScratchFds};
 
@@ -114,14 +115,12 @@ impl update::Store for VfsStore<'_> {
     }
 }
 
-/// Replace the file at `path` with `bytes` (open with `O_CREAT|O_TRUNC`,
-/// write, close) and sync `fs`, the volume that holds it.
+/// Replace `path` with `bytes` and sync `fs`, the volume that holds it.
 ///
-/// Returns the step that failed, for the console. For a proxy backend the
-/// directory entry and the data are written by the CLOSE, so that is the step
-/// a refused create reports. The result is diagnostic only: every caller's
-/// decision rests on reading the record back, because a successful close is
-/// not proof that the record parses.
+/// The error is the step that failed, for the console. A proxy backend writes
+/// the directory entry and the data at close, so a refused create shows up
+/// there. Callers still decide by reading the record back. A close that
+/// returned success is not proof the record parses.
 pub fn replace_file(fs: &dyn FileSystem, path: &[u8], bytes: &[u8]) -> Result<(), &'static str> {
     let mut fds = ScratchFds::new();
     let fd = vfs::vfs_open(&mut fds, path, vfs::O_WRONLY | vfs::O_CREAT | vfs::O_TRUNC);

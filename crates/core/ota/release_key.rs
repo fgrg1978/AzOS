@@ -6,22 +6,19 @@
 
 use std::path::Path;
 
-/// Why `key` may not be the trust anchor of a release image, `None` when it may.
+/// Why `key` may not anchor a release image. `None` when it may.
 ///
-/// * no key, or the all-zero one (the file is missing or empty): the image
-///   would trust nothing and boot anything unverified, or refuse every update,
-///   without a word. Asked only when `require_key`.
-/// * a key whose bytes equal any `*_pub.bin` of `keys_dir` other than the fleet's
-///   `prod_pub.bin`: the test key, the development key, a copy under another
-///   name. `sign_ota.py` signs with `dev_priv.bin` by default, so an image that
-///   trusted `dev_pub.bin` would take anything signed by a default invocation.
+/// An empty or all-zero key is refused only when `require_key` is set. The
+/// image would trust nothing and say nothing about it. A key that matches any
+/// other `*_pub.bin` in `keys_dir` is refused too, including the test key and
+/// a development key copied under another name. `sign_ota.py` signs with
+/// `dev_priv.bin` by default, so trusting that key would accept a default run.
 pub fn release_key_refusal(key: &[u8], keys_dir: &Path, require_key: bool) -> Option<String> {
     release_key_refusal_as(key, keys_dir, require_key, "prod_pub.bin")
 }
 
-/// [`release_key_refusal`] for the anchor whose fleet file is `own` (`prod_pub.bin` for the update
-/// key, `module_pub.bin` for the module key): any other `*_pub.bin` with its bytes refuses it, the
-/// other role's fleet key too.
+/// [`release_key_refusal`] for the anchor whose fleet file is `own`.
+/// Any other `*_pub.bin` with the same bytes is refused, including the other role's fleet key.
 pub fn release_key_refusal_as(key: &[u8], keys_dir: &Path, require_key: bool, own: &str) -> Option<String> {
     if cfg!(feature = "update-canary-release-key") {
         return None;
