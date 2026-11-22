@@ -37,11 +37,11 @@ tests/host/trap-tests/**	arch-hal
 tests/host/kaslr-tests/**	arch-hal
 tests/host/x86-platform-tests/**	arch-x86_64
 tests/host/cfi-tests/**	arch-hal
-sdk/targets/**	arch-hal
 config/arch/**	arch-hal
-config/axes/Kconfig.rt	arch-hal
+config/axes/Kconfig.rt	sched
 Documentation/hal.md	arch-hal
-kernel/src/boot/{early,isa,spin_patch,seams,security,qos,qos_ktests}.rs	arch-hal
+kernel/src/boot/{early,isa,spin_patch,security,qos,qos_ktests}.rs	arch-hal
+kernel/src/boot/seams.rs	caps-syscall
 tools/lint/elf_page_perms.py	arch-hal
 tools/lint/elf_relocs.py	arch-hal
 # platform
@@ -520,3 +520,4 @@ kernel/src/boot/usb_hid.rs	usb-hid
 tests/host/usb-cdc-tests/**	usb-net
 crates/fs/src/fat32.rs	fs-fat
 tools/gate/**	gate
+tools/lint/api/arch_api.tsv	arch-hal
