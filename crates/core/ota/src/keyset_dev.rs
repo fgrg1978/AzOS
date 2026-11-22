@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The device's update key set (Kconfig `KEY_ROTATION`, cargo feature
-//! `key-rotation`): the set the record chain on the volume leads to, what
-//! verifies against it, and the one way a record is applied. The pure side
-//! (replay, apply, the chain's bound) is `trust.rs`; the design is
+//! The device's update key set (Kconfig `KEY_ROTATION`).
+//!
+//! Replay, apply, and the chain bound live in `trust.rs`. The design is
 //! `Documentation/design/key-rotation.md`.
 //!
-//! The chain is the records applied, back to back, in two mirrors at the volume
-//! root, `/KEYSET.A` and `/KEYSET.B`. The boot replays it ([`key_set_load`]) before anything is verified; a
-//! record applied later ([`key_set_apply`]) is checked against the set in force,
-//! written to the mirror of the chain that was not kept, then raises BOOTMETA's `min_key_epoch` and `min_key_seq`, in that order:
-//! a cut leaves the chain ahead of the floor, never the floor ahead of the chain.
-//! Every outcome goes to the caller's `each`, which writes the decision record
-//! (this crate does not link the decision log).
+//! Records sit back to back in two mirrors, `/KEYSET.A` and `/KEYSET.B`.
+//! [`key_set_load`] replays them before anything is verified. [`key_set_apply`]
+//! checks a new record against the set in force, writes it to the mirror that
+//! was not kept, then raises BOOTMETA's `min_key_epoch` and `min_key_seq`.
+//! That order matters. A cut leaves the chain ahead of the floor, never the
+//! floor ahead of the chain. Outcomes go to the caller's `each`. This crate
+//! does not link the decision log.
 
 use crate::secure_boot::{MODULE_PUBKEY, ROOT_PUBKEY, SECURE_BOOT_PUBKEY};
 use crate::trust::{self, InForce, CHAIN_MAX};
@@ -26,8 +25,9 @@ pub const KEY_SET_N: usize = azos_limits::KEY_SET_MAX;
 
 type Set = KeySet<KEY_SET_N>;
 
-/// The two mirrors of the chain as the volume's root names them, and as the VFS does. A record is written
-/// whole to the mirror that was not kept, so no cut can touch the chain the device runs on.
+/// Chain mirrors. Root-relative for `fat32_open`, `/fat`-prefixed for the VFS.
+/// A record is written whole to the mirror that was not kept, so a cut cannot
+/// touch the chain the device is running.
 const CHAIN_PATHS: [&[u8]; 2] = [b"/KEYSET.A", b"/KEYSET.B"];
 const CHAIN_VFS_PATHS: [&[u8]; 2] = [b"/fat/KEYSET.A", b"/fat/KEYSET.B"];
 /// The recovery slot's signature file.
@@ -99,9 +99,12 @@ fn status_of(set: &Set, applied: u32, stopped: Option<(usize, Refusal)>, cut: bo
     KeySetStatus { applied, stopped, floor: set.floor(), verifying: set.verifying(), seq: set.seq(), cut, genesis8 }
 }
 
-/// Both mirrors replayed against BOOTMETA's floors and the recovery slot's rule; `with` gets the replay and the rule.
-/// A refused BOOTMETA holds no floor this build can read: the chain alone says what it reaches, so the
-/// signed recovery image still verifies (and the chain cannot be judged cut until BOOTMETA is repaired).
+/// Replay both mirrors against BOOTMETA's floors and the recovery rule.
+/// `with` gets the replay and the rule.
+///
+/// A refused BOOTMETA has no floor this build can read. The chain alone says
+/// what it reaches, so the signed recovery image still verifies. The chain
+/// cannot be called cut until BOOTMETA is repaired.
 fn replay_both<T>(
     chain: &[[u8; CHAIN_MAX]; 2],
     lens: [usize; 2],
@@ -127,9 +130,10 @@ fn replay_both<T>(
     out
 }
 
-/// Replay the chain from the embedded key and make the result the set in force. Runs at boot before the
-/// first verification; `each` sees every record's outcome. A busy claim leaves the EMPTY set (nothing
-/// verifies), not the embedded key. The floors the chain reaches are held in BOOTMETA.
+/// Replay the chain from the embedded key and store that as the set in force.
+/// Boot calls this before the first verification. `each` sees every outcome.
+/// A busy claim leaves the empty set, so nothing verifies. It does not fall
+/// back to the embedded key. Floors the chain reaches are held in BOOTMETA.
 pub fn key_set_load(each: &mut dyn FnMut(&Judged)) -> KeySetStatus {
     let Some(mut chain) = CHAIN.try_acquire() else {
         *SET.lock() = InForce::Busy;
@@ -165,10 +169,12 @@ pub fn key_set_status() -> KeySetStatus {
     status_of(&held.keys(anchor), 0, None, false)
 }
 
-/// Apply one record to the set in force and make it durable. The outcome says what happened; the set
-/// and the files change only when it is `Ok`. Under the claim: the set is read after it is taken, the
-/// mirrors are replayed and the set in force must be what they lead to (a volume that changed under us is
-/// `Storage`; a boot that could not load the set is `Busy`), a cut chain takes nothing, and the recovery slot's rule judges the record as the replay does.
+/// Apply one record and make it durable. Files change only on `Ok`.
+///
+/// The claim is taken first, then the set is read. The mirrors are replayed
+/// and must still lead to the set in force. A volume that changed underneath
+/// is `Storage`. A boot that could not load the set is `Busy`. A cut chain
+/// takes nothing. The recovery rule judges the record the same way replay does.
 pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Judged)) -> Outcome {
     let refuse = |why: Refusal, set: &Set| Outcome { op: 0, seq: 0, key8: 0, floor: set.floor(), result: Err(why) };
     let Some(mut chain) = CHAIN.try_acquire() else {

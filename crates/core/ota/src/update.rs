@@ -1,68 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Atomic whole-system update: one signed manifest, one slot, one switch.
+//! One signed manifest, one slot, one switch.
 //!
-//! An update is not a kernel: it is a kernel, the userspace images that run on
-//! it, the topology that says what they may hold and the configuration they
-//! read. Installing them one by one leaves a window in which the device runs a
-//! kernel with the wrong topology. This module closes the window by making the
-//! slot, not the file, the unit of installation:
+//! A slot is a kernel plus the userspace, topology, and configuration that
+//! boot with it. Staging those as separate files would let the device run a
+//! kernel against the wrong topology. [`stage`] copies the bundle into the
+//! inactive slot's directory, hashing every byte against the manifest, and
+//! writes the manifest last. That file is the only "staged" signal. A crash
+//! or a forged part leaves no marker, and no marker means not staged.
 //!
-//! ```text
-//!   manifest (signed)            slot A  (running, confirmed)
-//!   ├ sec_epoch   floor         ┌───────────────────────────┐
-//!   ├ fw_version  kernel        │ KERN_A.BIN  /fat/PKG/SYS_A│  the set of A
-//!   ├ platform                  └───────────────────────────┘
-//!   └ parts: kernel, kernel sig  slot B  (inactive: the target)
-//!            CAPS.TOM CAPS.SIG   ┌───────────────────────────┐
-//!            SCHED.TOM           │ KERN_B.BIN  /fat/PKG/SYS_B│  staged here
-//!            CONFIG.INI [.SIG]   └───────────────────────────┘
-//!            *.ELF
-//! ```
+//! The switch runs [`verify_set`] again. The volume can be written by others,
+//! so the stager's verdict is not a trust anchor. It promotes the kernel and
+//! writes one BOOTMETA record (`pure::ota_switch_pure`). That record is the
+//! only step that changes what boots.
 //!
-//! 1. **Stage** ([`stage`]): the bundle (manifest, then the parts in table
-//!    order) is copied into the inactive slot's set directory. Every byte is
-//!    hashed as it is copied and compared with the signed manifest, and the
-//!    manifest is written LAST, as the completion marker; then the whole set is
-//!    read back and verified ([`verify_set`]). The running system is never
-//!    touched: a crash, a full volume or a forged part leaves no marker, and
-//!    "no marker" is what the switch reads as "not staged".
-//! 2. **Switch**: [`verify_set`] again by whoever holds the authority to
-//!    change the boot record (the stager's verdict is not a trust anchor; the
-//!    volume can be written by others), the kernel is promoted to the slot's
-//!    boot path, and ONE BOOTMETA record names the new slot active
-//!    (`pure::ota_switch_pure`). That record is the only step that changes
-//!    what boots, and BOOTMETA's dual-record scheme makes it atomic.
-//! 3. **Boot** ([`boot_set`]): the slot that is running resolves the userspace
-//!    images, the topology and the configuration through its set directory, and
-//!    only when BOOTMETA records a non-zero `sec_epoch` for it and the signed
-//!    marker in the directory carries that epoch. A kernel-only install zeroes
-//!    the epoch, so a slot that took one boots the volume's root files.
-//! 4. **Confirm or roll back**: the existing boot machinery. A boot that is
-//!    marked good moves `last_good` and the floors
-//!    (`pure::ota_mark_boot_good_pure`); one that is not is rolled back after
-//!    `max_attempts` boots (`pure::ota_boot_validate_pure`) to `last_good`,
-//!    whose set was never touched. Kernel, images, topology and config share
-//!    one slot, so they confirm and roll back together by construction.
+//! [`boot_set`] resolves userspace, topology, and configuration through the
+//! set directory only when BOOTMETA records a non-zero `sec_epoch` and the
+//! marker carries that epoch. A kernel-only install zeroes the epoch, so the
+//! slot boots the volume's root files. Confirmation
+//! (`pure::ota_mark_boot_good_pure`) and rollback
+//! (`pure::ota_boot_validate_pure`) then move the whole slot together.
+//! `last_good`'s set was never touched.
 //!
-//! # Anti-rollback
+//! `sec_epoch` is the floor of the set. It advances when a boot is confirmed,
+//! not when a set is installed, so a rolled-back update does not forbid the
+//! next good one. A manifest below the floor is refused whatever its signature.
 //!
-//! `sec_epoch` is the floor of the whole system. A manifest below the floor is
-//! refused whatever its signature: the floor is the epoch of the last set that
-//! booted and was confirmed, not of the last one installed.
-//!
-//! # What the signature covers
-//!
-//! The signature is over a domain tag and the manifest body: the algorithm,
-//! the epoch, the kernel version, the platform and, for each part, its kind,
-//! its 8.3 name, its size and its SHA-256. The algorithm id and the
-//! signature's length are in the head, so any algorithm's signature fits
-//! (`azos_crypto::sig`); the manifest of an algorithm other than the device's
-//! (`SigAlg::CONFIGURED`) is not a manifest this build reads. Nothing
-//! but the head is interpreted before it has verified. The part names are
+//! The signature covers a domain tag and the manifest body: algorithm, epoch,
+//! kernel version, platform, and each part's kind, 8.3 name, size, and
+//! SHA-256. Only the device's algorithm is read. The head is located before
+//! verify. Nothing else is trusted until the signature holds. Part names are
 //! inside the signature, so a part cannot be staged under another name.
-//!
-//! # Wire form
 //!
 //! ```text
 //!   0   4  magic "AZUM"            24 + n*52  sig_len  signature
@@ -77,11 +45,9 @@
 //!  24  .. parts                     20 32  SHA-256
 //! ```
 //!
-//! The bundle is the manifest followed by each part's bytes, in table order.
-//!
-//! This file is dependency-free apart from `azos_crypto` and `crate::pure`, so
-//! the installer service (ring 3) and the host suite `#[path]`-include it
-//! beside `pure.rs`, as the suite has always done for `pure.rs`.
+//! The bundle is the manifest, then each part's bytes, in table order.
+//! Depends only on `azos_crypto` and `crate::pure`, so ring 3 and the host
+//! suite `#[path]`-include it.
 
 #![allow(clippy::indexing_slicing)]
 
@@ -410,7 +376,7 @@ impl<'a> Manifest<'a> {
             return Err(Refusal::Signature);
         }
 
-        // Signed: now the rest of the head.
+        // Signature holds, so the rest of the head can be trusted.
         if bytes[17..20] != [0, 0, 0] {
             return Err(Refusal::Reserved);
         }
@@ -546,8 +512,6 @@ pub fn refusal_of(r: SwitchRefusal) -> Refusal {
         SwitchRefusal::BelowFwFloor { .. } => Refusal::FwFloor,
     }
 }
-
-// ── The volume ──────────────────────────────────────────────────────────────
 
 /// Why an access failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -712,8 +676,6 @@ fn promote<S: Store>(store: &mut S, from: &[u8], to: &[u8], buf: &mut [u8]) -> R
     r.and(closed)
 }
 
-// ── Stage ───────────────────────────────────────────────────────────────────
-
 /// A set that is fully staged and verified: what the switch and the decision
 /// record need of it.
 #[derive(Clone, Copy, Debug)]
@@ -783,8 +745,8 @@ pub fn stage<S: Store, R: Source>(
     w: &mut Work,
     buf: &mut [u8],
 ) -> Result<Verified, Refusal> {
-    // 1. The manifest, copied once: the client can change its own mapping, so
-    // what is verified must be what is used.
+    // Copy the manifest once. The client can change its mapping, so the
+    // bytes that verify have to be the bytes that are used.
     let avail = src.len().min(MANIFEST_MAX as u64) as usize;
     read_full(src, 0, &mut w.mb[..avail]).map_err(io(Io::Bundle))?;
     let mlen = Manifest::wire_len(&w.mb[..avail]).ok_or(Refusal::Format)?;
@@ -805,8 +767,7 @@ pub fn stage<S: Store, R: Source>(
         return Err(Refusal::Envelope);
     }
 
-    // 2. The marker goes first: from here until it is written again, the slot
-    // holds no set.
+    // Marker first. Until it is written again, the slot holds no set.
     store.ensure_dir(dir).map_err(io(Io::Dir))?;
     match store.remove(Path::join(dir, MARKER).bytes()) {
         Ok(()) | Err(IoErr::Missing) => {}
@@ -814,14 +775,14 @@ pub fn stage<S: Store, R: Source>(
     }
     clear_dir(store, dir).map_err(io(Io::Dir))?;
 
-    // 3. The parts, each hashed as it is copied.
+    // Parts, each hashed as it is copied.
     let mut off = mlen as u64;
     for (i, p) in m.parts().enumerate() {
         copy_part(store, src, off, &p, dir, buf, i as u16)?;
         off += u64::from(p.size);
     }
 
-    // 4. The marker last, and the set read back as the switch will read it.
+    // Marker last, then the same read-back the switch will do.
     let marker = Path::join(dir, MARKER);
     let h = store.open_write(marker.bytes()).map_err(io(Io::Write))?;
     let wrote = store.write(h, &mb[..mlen]);

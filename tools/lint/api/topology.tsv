@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 4
+# api_level 5
 apply::enum RowSched	enum RowSched<'a>
 apply::enum RowSched/Apply { class_name: MaybeStr<'a>, declared: u8, priority: u8}	
 apply::enum RowSched/NoRow	
@@ -182,7 +182,7 @@ builder::fn sh_launch_kept	const fn sh_launch_kept(image: &[u8], carried: &[(&[u
 builder::fn sshd_caps	const fn sshd_caps(coreutil_exec: bool) -> &'static [CapSpec<'static>]
 builder::fn term_input_ring	const fn term_input_ring(virtio_input: bool, ps2: bool, usb_hid: bool) -> bool
 builder::fn vmmd_pages	fn vmmd_pages(guests: &[crate::types::GuestSpec<'_>]) -> u64
-crate::const API_LEVEL	const API_LEVEL: u16 = 4
+crate::const API_LEVEL	const API_LEVEL: u16 = 5
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	
@@ -414,7 +414,7 @@ memory::fn units_for	const fn units_for(frames: u64, page_size: u64) -> u64
 memory::struct MemReport	struct MemReport
 memory::struct RowMem	struct RowMem<'a>
 neverallow::const Env::BUILD	const BUILD: Self = Self { desktop: azos_limits::USE_DESKTOP }
-neverallow::const RULES	const RULES: [Rule; 14] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#947839642e
+neverallow::const RULES	const RULES: [Rule; 16] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#145a8e5cf6
 neverallow::enum Holder	enum Holder
 neverallow::enum Holder/Role(Role)	
 neverallow::enum Holder/Row(&'static str)	
@@ -653,6 +653,7 @@ types::const NUMA_NODE_MAX	const NUMA_NODE_MAX: u8 = 63
 types::const ONCE_ONLY_ENDPOINTS	const ONCE_ONLY_ENDPOINTS: &[&[u8]] = if cfg!(feature = "lazy-once-only-canary") { &[] } else { &[b"...#49b34db771
 types::const PARTITION_MAX	const PARTITION_MAX: u8 = 16
 types::const PEER_NODES	const PEER_NODES: usize = azos_limits::TOPOLOGY_PEER_NODES
+types::const PROJECTION_PREFIX	const PROJECTION_PREFIX: &[u8] = b"proj-"
 types::const PROXY_PREFIX	const PROXY_PREFIX: &[u8] = b"rpc-"
 types::const PTP_DOMAIN_MAX	const PTP_DOMAIN_MAX: u8 = 127
 types::const RPC_IMAGE	const RPC_IMAGE: &[u8] = b"RPCSRV.ELF"

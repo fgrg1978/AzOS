@@ -2,33 +2,30 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The kernel's stamp on a published sample (Kconfig `EFFECT_FRESHNESS`).
 //!
-//! A stream's consumer maps its ring read-write (it stores the tail), so
-//! anything written into a slot is the consumer's to forge. The stamp the effect
-//! gate trusts therefore lives in a [`StampBook`] only the kernel holds, one
-//! entry per slot of the stream, written by the stream's one producer before
-//! the slot is published. The slot header is unchanged: a consumer cites a
-//! sample by its stream and `seq`, never by a stamp it copied.
+//! The consumer maps the stream read-write, because it stores the tail, so a
+//! slot can be forged. The stamp the effect gate trusts lives in a [`StampBook`]
+//! only the kernel holds, one entry per stream slot, written by that stream's
+//! one producer before the slot is published. The slot header does not carry
+//! it. A consumer names a sample by stream and `seq`, not by a stamp it copied.
 //!
-//! Time is the monotonic clock in nanoseconds; `0` is "the clock was not
-//! running" and never ages a sample.
+//! `ts_ns` is the monotonic clock in nanoseconds. `0` means the clock was not
+//! running, and that sample does not age.
 
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
-/// What the kernel knew when it published one sample.
+/// Generation, sequence and monotonic time of one published sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
-    /// The device generation at the write (never 0): it moves whenever the
-    /// device is re-initialised, so a sample of an older generation is from a
-    /// sensor that has since been reset.
+    /// Device generation at the write. Never 0. It moves when the device is
+    /// re-initialised, so an older generation is a sensor that has been reset.
     pub gen: u32,
-    /// The stream's sequence number of the sample.
     pub seq: u32,
-    /// The monotonic clock at the write; `0` when it was not running.
+    /// Monotonic time at the write, or `0` if the clock was not running.
     pub ts_ns: u64,
 }
 
-/// One device's generation: starts at 1 and moves, never to 0, each time the
-/// kernel re-initialises the device (a rebind, a reset, a driver restart).
+/// One device's generation. Starts at 1. A rebind, reset or driver restart
+/// advances it, and the counter skips 0.
 pub struct GenCounter(AtomicU32);
 
 impl GenCounter {
@@ -36,7 +33,7 @@ impl GenCounter {
         Self::at(1)
     }
 
-    /// A counter whose current generation is `gen` (0 reads as 1).
+    /// Start at `gen`. A 0 is stored as 1.
     pub const fn at(gen: u32) -> Self {
         GenCounter(AtomicU32::new(if gen == 0 { 1 } else { gen }))
     }
@@ -45,7 +42,7 @@ impl GenCounter {
         self.0.load(Ordering::Acquire)
     }
 
-    /// The device was re-initialised: the new generation.
+    /// Advance for a re-init. Returns the generation just stored.
     pub fn bump(&self) -> u32 {
         let mut next = self.0.load(Ordering::Relaxed).wrapping_add(1);
         if next == 0 {
@@ -62,10 +59,11 @@ impl Default for GenCounter {
     }
 }
 
-/// The stamps of the last `K` samples of one stream (`K` a power of two, the
-/// stream's slot count). One writer: the stream's producer.
+/// The last `K` stamps of one stream. `K` is a power of two, the stream's
+/// slot count. The stream's producer is the only writer.
 pub struct StampBook<const K: usize> {
-    /// `gen << 32 | seq`; 0 for an entry never written (a generation is never 0).
+    /// `gen` in the high half, `seq` in the low. 0 means never written.
+    /// A real generation is never 0, so an empty entry cannot look live.
     meta: [AtomicU64; K],
     ts: [AtomicU64; K],
 }
@@ -76,21 +74,21 @@ impl<const K: usize> StampBook<K> {
         StampBook { meta: [const { AtomicU64::new(0) }; K], ts: [const { AtomicU64::new(0) }; K] }
     }
 
-    /// Stamp sample `s.seq`, overwriting the entry of the sample `K` before it.
-    /// Called before the sample is published, by the stream's one producer.
+    /// Record `s` under `s.seq`, replacing the sample `K` back.
+    /// The producer calls this before it publishes the slot.
     pub fn record(&self, s: Stamp) {
         debug_assert!(s.gen != 0, "generation 0 is no generation");
         let i = s.seq as usize & (K - 1);
-        // The entry is taken out first, so a reader that raced the overwrite
-        // sees it changed and never pairs the old time with the new sequence.
+        // Clear the entry before writing the new time. A reader that races the
+        // overwrite sees the hole and will not pair the old time with the new sequence.
         self.meta[i].store(0, Ordering::Relaxed);
         fence(Ordering::Release);
         self.ts[i].store(s.ts_ns, Ordering::Relaxed);
         self.meta[i].store((s.gen as u64) << 32 | s.seq as u64, Ordering::Release);
     }
 
-    /// The stamp of sample `seq`; `None` when it was never stamped (dropped,
-    /// or the stream is not stamped) or its entry now holds a newer sample.
+    /// Stamp for `seq`. `None` if it was never stamped, the stream is not
+    /// stamped, or a newer sample owns the entry.
     pub fn lookup(&self, seq: u32) -> Option<Stamp> {
         let i = seq as usize & (K - 1);
         let m1 = self.meta[i].load(Ordering::Acquire);

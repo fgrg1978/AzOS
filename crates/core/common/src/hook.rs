@@ -1,38 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Set-once function-pointer hooks that live in `.data.ro_after_init`.
+//! Function-pointer hooks in `.data.ro_after_init`, installed once at boot.
 //!
-//! The kernel wires crates that cannot depend on each other through hook
-//! statics: the scheduler installs `fn` pointers into `ipc`, `mm`, `sync` and
-//! the drivers at boot, and they call back through them. Those used to be
-//! `AtomicUsize` words in writable `.bss`/`.data` at link-time addresses, set
-//! by a plain `store` and `transmute`d back to a `fn` at every call: a single
-//! kernel write anywhere turned one of them into a code-execution primitive
-//! with no information leak needed.
+//! The scheduler installs `fn` pointers that `ipc`, `mm`, `sync`, and the
+//! drivers call back through, because those crates cannot depend on each
+//! other. A hook left writable for the life of the kernel is a call gadget
+//! for any store, with no information leak required.
 //!
-//! [`Hook`] closes that in two steps.
+//! [`Hook::try_set`] is a compare-exchange from null. The first installer
+//! wins, storing the same function again changes nothing, and a different
+//! function is refused. Callers do not transmute. [`Hook::get`] is where a
+//! word becomes a function again.
+//! [`ro_hook!`] places the static in the linker section `.data.ro_after_init`
+//! (page-aligned at both ends in every kernel linker script). After the boot
+//! installers have run, [`seal`] remaps that section read-only
+//! (`azos_mm::vmm::seal_ro_after_init`). A later store faults, and
+//! [`Hook::set`] panics with the hook's name before the store.
 //!
-//!  * **Set once.** [`Hook::try_set`] is a compare-exchange from 0: the first
-//!    installer wins, the same value again is a no-op, a different one is
-//!    refused. The `transmute` is gone from every caller; the one conversion
-//!    lives in [`Hook::get`].
-//!  * **Read-only after boot.** [`ro_hook!`] places the static in the linker
-//!    section `.data.ro_after_init` (page-aligned at both ends in every kernel
-//!    linker script). Once every boot-time installer has run, the kernel calls
-//!    [`seal`] and remaps that section read-only (`azos_mm::vmm::
-//!    seal_ro_after_init`). From then on a store faults, and a [`Hook::set`]
-//!    panics with the hook's name before it gets that far.
+//! A pointer installed after boot is not a [`Hook`]. A driver probed at run
+//! time, a test canary, or a job handed to a worker belongs in an
+//! [`AtomicFn`], which stays writable. `Hook` is that slot plus the set-once
+//! rule and the section. The only function-to-word conversion is
+//! [`AtomicFn`]'s.
 //!
-//! A hook that is installed after boot (a driver probed at run time, a test
-//! canary, a job queued for a worker) is NOT a `Hook`: it belongs in a plain
-//! [`AtomicFn`], writable for the kernel's whole life, and nothing here
-//! pretends otherwise. `Hook` is an `AtomicFn` with the set-once rule and the
-//! section on top; the one conversion between a function and a word is the
-//! `AtomicFn`'s.
-//!
-//! **Hosted builds** (anything that is neither `target_os = "none"` nor `"azos"`: the
-//! host test suites) have no section to protect and reinstall hooks per test, so there
-//! [`Hook::set`] replaces the value. [`Hook::try_set`] is strict everywhere.
+//! Hosted builds (any `target_os` other than `none` and `azos`) have no
+//! section to protect, and the host suites reinstall hooks per test, so
+//! [`Hook::set`] replaces the value there. [`Hook::try_set`] stays strict
+//! on every target.
 
 use core::marker::PhantomData;
 use core::mem::{size_of, transmute_copy};
@@ -48,19 +42,18 @@ pub enum SetError {
     Sealed,
 }
 
-/// Set once the boot has installed every hook ([`seal`]). Lives in the section
-/// it guards, so after the remap it cannot be cleared either.
+/// Set by [`seal`] once every boot hook is installed. It lives in the section
+/// it guards, so the remap also stops a later clear.
 #[cfg_attr(target_os = "none", link_section = ".data.ro_after_init")]
 static SEALED: AtomicBool = AtomicBool::new(false);
 
-/// Refuse every later [`Hook::set`]. Called by the boot immediately BEFORE it
-/// remaps `.data.ro_after_init` read-only (the flag is stored while the page
-/// is still writable).
+/// Refuse every later [`Hook::set`]. Boot stores the flag while
+/// `.data.ro_after_init` is still writable, then remaps the section.
 pub fn seal() {
     SEALED.store(true, Ordering::Release);
 }
 
-/// Has the boot sealed the hooks?
+/// Whether boot has called [`seal`].
 #[inline]
 pub fn is_sealed() -> bool {
     SEALED.load(Ordering::Acquire)
@@ -69,20 +62,19 @@ pub fn is_sealed() -> bool {
 /// What [`AtomicFn::install`] found in the slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Install {
-    /// The slot was empty and now holds the function.
+    /// The slot was empty. It holds the function now.
     Stored,
-    /// The slot already held this same function; nothing changed.
+    /// The slot already held this same function.
     Same,
-    /// The slot holds a different function; nothing changed.
+    /// The slot holds a different function, and still does.
     Taken,
 }
 
-/// An atomic slot holding a plain `fn(..) -> ..` pointer, or nothing.
+/// Atomic slot for one `fn` pointer, or empty.
 ///
-/// `F` must be a function pointer (checked by size; a function's address is
-/// never null, so null is the empty slot). The word only ever holds null or
-/// the bits of an `F` stored by one of the methods below, which is what makes
-/// reading it back as an `F` sound.
+/// `F` has to be pointer-sized. A function address is never null, so null
+/// means empty. The word holds null or bits written by the methods below,
+/// which is what makes reading them back as `F` sound.
 #[repr(transparent)]
 pub struct AtomicFn<F: Copy> {
     raw: AtomicPtr<()>,
@@ -90,7 +82,6 @@ pub struct AtomicFn<F: Copy> {
 }
 
 impl<F: Copy> AtomicFn<F> {
-    /// An empty slot.
     pub const fn new() -> Self {
         Self { raw: AtomicPtr::new(null_mut()), _f: PhantomData }
     }
@@ -115,7 +106,7 @@ impl<F: Copy> AtomicFn<F> {
         }
     }
 
-    /// Store `f` if the slot is empty (a compare-exchange from null).
+    /// Store `f` when the slot is empty. A compare-exchange from null.
     pub fn install(&self, f: F) -> Install {
         let w = Self::word(f);
         match self.raw.compare_exchange(null_mut(), w, Ordering::AcqRel, Ordering::Acquire) {
@@ -125,33 +116,31 @@ impl<F: Copy> AtomicFn<F> {
         }
     }
 
-    /// Replace the slot's content with `f` (`None` empties it).
+    /// Overwrite the slot. `None` clears it.
     #[inline]
     pub fn set(&self, f: Option<F>) {
         self.raw.store(f.map_or(null_mut(), Self::word), Ordering::Release);
     }
 
-    /// Empty the slot and return what it held.
+    /// Clear the slot and hand back what it held.
     #[inline]
     pub fn take(&self) -> Option<F> {
         Self::func(self.raw.swap(null_mut(), Ordering::AcqRel))
     }
 
-    /// The stored function, if any.
     #[inline]
     pub fn get(&self) -> Option<F> {
         Self::func(self.raw.load(Ordering::Acquire))
     }
 
-    /// [`AtomicFn::get`] with a relaxed load. Sound because the pointee is
-    /// code, which needs no publication; use `get` when the function reads
-    /// state the installer wrote.
+    /// [`AtomicFn::get`] with a relaxed load. The pointee is code, so it needs
+    /// no publication. Use [`AtomicFn::get`] when the function reads state the
+    /// installer wrote beside the pointer.
     #[inline]
     pub fn get_relaxed(&self) -> Option<F> {
         Self::func(self.raw.load(Ordering::Relaxed))
     }
 
-    /// Is a function stored?
     #[inline]
     pub fn is_set(&self) -> bool {
         !self.raw.load(Ordering::Acquire).is_null()
@@ -164,9 +153,9 @@ impl<F: Copy> Default for AtomicFn<F> {
     }
 }
 
-/// A function pointer installed once at boot and read-only afterwards.
+/// A `fn` pointer installed once at boot, then read-only.
 ///
-/// `F` must be a plain `fn(..) -> ..` pointer (see [`AtomicFn`]).
+/// `F` is a plain function pointer. See [`AtomicFn`].
 #[repr(C)]
 pub struct Hook<F: Copy> {
     slot: AtomicFn<F>,
@@ -180,9 +169,9 @@ impl<F: Copy> Hook<F> {
         Self { slot: AtomicFn::new(), name }
     }
 
-    /// Install `f` once. Ok for the first installer and for the same `f`
-    /// again; [`SetError::AlreadySet`] for a different one,
-    /// [`SetError::Sealed`] after [`seal`].
+    /// Install `f` once. The first installer, and a repeat of the same `f`,
+    /// succeed. A different `f` is [`SetError::AlreadySet`]. After [`seal`],
+    /// [`SetError::Sealed`].
     pub fn try_set(&self, f: F) -> Result<(), SetError> {
         if is_sealed() {
             return Err(SetError::Sealed);
@@ -193,12 +182,11 @@ impl<F: Copy> Hook<F> {
         }
     }
 
-    /// Install `f`; the boot's call. Panics (the panic record names the hook)
-    /// when it is refused: a second, different installer or an installer that
-    /// runs after the seal is a boot-order bug, not something to carry on
-    /// through with a half-wired kernel.
+    /// Install `f`. Boot calls this. A second, different installer, or any
+    /// call after the seal, panics, and the panic record names the hook.
+    /// That is a boot-order bug. Continuing would leave the kernel half wired.
     ///
-    /// Hosted builds replace the value instead (see the module docs).
+    /// On a hosted build this replaces the value. See the module docs.
     pub fn set(&self, f: F) {
         #[cfg(not(any(target_os = "none", target_os = "azos")))]
         if !is_sealed() {
@@ -216,39 +204,38 @@ impl<F: Copy> Hook<F> {
         }
     }
 
-    /// The installed function, if any.
     #[inline]
     pub fn get(&self) -> Option<F> {
         self.slot.get()
     }
 
-    /// [`Hook::get`] with a relaxed load, for the hottest readers (a per-CPU
-    /// id lookup); see [`AtomicFn::get_relaxed`].
+    /// [`Hook::get`] with a relaxed load, for a hot reader such as a per-CPU
+    /// id lookup. See [`AtomicFn::get_relaxed`].
     #[inline]
     pub fn get_relaxed(&self) -> Option<F> {
         self.slot.get_relaxed()
     }
 
-    /// Forget the installed function: host-test hygiene (hooks are
-    /// process-wide there). Hosted builds only; a bare-metal hook is set once.
+    /// Drop the installed function. Host tests need this because hooks are
+    /// process-wide there. Bare metal sets a hook once, so this build does
+    /// not have it.
     #[cfg(not(any(target_os = "none", target_os = "azos")))]
     pub fn clear_for_tests(&self) {
         self.slot.set(None);
     }
 
-    /// Is a function installed?
     #[inline]
     pub fn is_set(&self) -> bool {
         self.slot.is_set()
     }
 
-    /// The name given at [`Hook::new`].
+    /// Name passed to [`Hook::new`], the one the panic record prints.
     pub fn name(&self) -> &'static str {
         self.name
     }
 }
 
-/// Declare a [`Hook`] static in `.data.ro_after_init`.
+/// A [`Hook`] static in `.data.ro_after_init`.
 ///
 /// ```ignore
 /// azos_common::ro_hook! {

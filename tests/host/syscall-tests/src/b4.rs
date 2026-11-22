@@ -50,16 +50,16 @@ fn a_reserved_label_bit_is_refused_as_malformed() {
     assert_eq!(azos_decision::total(), before, "a malformed label is not a decision");
 }
 
-/// The label is the descriptor's last word: a user copy of the descriptor
-/// covers it.
+/// The label sits at its minor-0 offset, followed by the minor-1 tail: a user
+/// copy of the descriptor covers both.
 #[test]
-fn the_label_sits_in_the_tail_of_the_unchanged_descriptor() {
-    assert_eq!(core::mem::size_of::<MsgDesc>(), 232);
+fn the_label_keeps_its_offset_in_the_descriptor() {
+    assert_eq!(core::mem::size_of::<MsgDesc>(), 248);
     assert_eq!(core::mem::offset_of!(MsgDesc, label), 228);
     let mut d = MsgDesc::default();
     d.label = LABEL_AGENT;
-    // SAFETY: `MsgDesc` is `repr(C)` plain data; the last four bytes are the label.
-    let bytes: [u8; 232] = unsafe { core::mem::transmute(d) };
+    // SAFETY: `MsgDesc` is `repr(C)` plain data; bytes 228..232 are the label.
+    let bytes: [u8; 248] = unsafe { core::mem::transmute(d) };
     assert_eq!(u32::from_ne_bytes([bytes[228], bytes[229], bytes[230], bytes[231]]), LABEL_AGENT);
 }
 

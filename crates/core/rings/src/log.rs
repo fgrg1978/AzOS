@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! [`Log`]: one writer, overwrite-oldest, per-reader cursors.
+//! [`Log`]: one writer, overwrite-oldest, a private cursor per reader.
 //!
-//! Item `s` (1-based; item 0 is the initial value) lives in slot `s % N` and
-//! that slot's stamp is `2s - 1` while the writer is storing it and `2s` once
-//! it is whole. A reader that wants item `c` expects stamp `2c`:
+//! Item `s` is 1-based. Item 0 is the initial value. It lives in slot `s % N`.
+//! The stamp is `2s - 1` while the writer is storing and `2s` once the item is
+//! whole. A reader of item `c` wants stamp `2c`. That value means copy it out
+//! and read the stamp again. Unchanged means the copy did not tear. `2c - 1`
+//! means the writer is mid-store of this item, so spin. Anything smaller is
+//! not published yet. Anything larger means a newer item has the slot, or is
+//! taking it.
 //!
-//! * `2c`     — whole: copy it out, then re-read the stamp; unchanged = no tear.
-//! * `2c - 1` — the writer is mid-store of exactly this item: spin.
-//! * `< 2c-1` — not published yet.
-//! * `> 2c`   — a newer item has taken the slot (or is taking it): overrun.
-//!
-//! The writer never reads a stamp it did not write and never waits.
+//! The writer never reads a stamp it did not write, and it never waits.
 
 use crate::{Doorbell, Pad, CLAIM_PRODUCER};
 use core::cell::UnsafeCell;
@@ -26,27 +25,27 @@ pub struct Log<T: Copy, const N: usize, D: Doorbell = ()> {
     bell: D,
 }
 
-// Safety: the writer is unique (claimed once) and readers only copy out under
-// the stamp protocol.
+// Safety: one writer, claimed once. Readers only copy out under the stamp protocol.
 unsafe impl<T: Copy + Send, const N: usize, D: Doorbell + Sync> Sync for Log<T, N, D> {}
 unsafe impl<T: Copy + Send, const N: usize, D: Doorbell + Send> Send for Log<T, N, D> {}
 
-/// Copy `*src` to `*dst` with volatile reads, one aligned unit at a time: the
-/// writer may be storing into `src`, so the compiler must not read it twice,
-/// widen the read or keep the copy as a view of `src` (a torn copy is
-/// discarded by the stamp re-read, but only if it is a copy). `MaybeUninit`
-/// units, so padding bytes are not read as integers. No temporary: a big `T`
-/// goes from the slot to the caller's storage.
+/// Volatile copy of a `T`, one aligned unit at a time.
+///
+/// The writer may be storing into `src`. The compiler must not reload it,
+/// widen the read, or leave the result as a view of `src`. The stamp re-read
+/// drops a torn copy, which only works if this really copied. Units are
+/// `MaybeUninit`, so padding is not loaded as an integer. There is no
+/// temporary. A large `T` moves from the slot into the caller's storage.
 ///
 /// # Safety
 /// `src` and `dst` are valid for a `T`, do not overlap, and `dst` is writable.
 unsafe fn copy_racing<T>(src: *const T, dst: *mut T) {
     use core::mem::{align_of, size_of, MaybeUninit};
-    // The widest unit `T`'s alignment allows; `size_of::<T>()` is a multiple of
-    // its alignment, hence of the unit.
+    // Widest unit the alignment of `T` allows. `size_of::<T>()` is a multiple
+    // of that alignment, so it divides into whole units.
     unsafe fn units<U>(s: *const u8, d: *mut u8, n: usize) {
         for i in (0..n).step_by(size_of::<U>()) {
-            // Safety: in bounds, aligned for `U` (the caller chose `U` by `T`'s alignment).
+            // Safety: in bounds, and aligned for `U` because the caller picked `U` from `T`'s alignment.
             unsafe {
                 let w = core::ptr::read_volatile(s.add(i) as *const MaybeUninit<U>);
                 core::ptr::write(d.add(i) as *mut MaybeUninit<U>, w);
@@ -76,7 +75,7 @@ enum Try<T> {
 }
 
 impl<T: Copy, const N: usize> Log<T, N, ()> {
-    /// A log whose item 0 is `init` (what `latest` returns before any publish).
+    /// Item 0 is `init`. That is what `latest` returns before the first publish.
     pub const fn new(init: T) -> Self {
         Self::with_bell(init, ())
     }
@@ -94,13 +93,13 @@ impl<T: Copy, const N: usize, D: Doorbell> Log<T, N, D> {
         }
     }
 
-    /// Items published so far (the newest item's sequence number; 0 = none).
+    /// Sequence of the newest published item. 0 means nothing has been published.
     #[inline]
     pub fn head(&self) -> u64 {
         self.head.0.load(Ordering::Acquire)
     }
 
-    /// The one writer. `None` if it is already out.
+    /// The one writer. `None` once it has been handed out.
     pub fn writer(&self) -> Option<Writer<'_, T, N, D>> {
         let old = self.claims.fetch_or(CLAIM_PRODUCER, Ordering::AcqRel);
         if old & CLAIM_PRODUCER != 0 {
@@ -109,26 +108,25 @@ impl<T: Copy, const N: usize, D: Doorbell> Log<T, N, D> {
         Some(Writer { log: self })
     }
 
-    /// A reader that sees items published from now on.
+    /// A reader whose first item is the next one published.
     pub fn reader(&self) -> Reader<'_, T, N, D> {
         Reader { log: self, cursor: self.head() + 1 }
     }
 
-    /// A reader whose next item is number `item` (1-based): the one a consumer
-    /// that took items up to `item - 1` continues with. If `item` is already
-    /// overwritten its first `next` says how many were lost.
+    /// Resume at item `item` (1-based), as a consumer that already took
+    /// everything before it would. If that item is gone, the first `next`
+    /// reports how many were lost.
     pub fn reader_at(&self, item: u64) -> Reader<'_, T, N, D> {
         Reader { log: self, cursor: item.max(1) }
     }
 
-    /// A reader that starts at the oldest item still retained.
     pub fn reader_oldest(&self) -> Reader<'_, T, N, D> {
         let h = self.head();
         Reader { log: self, cursor: (h + 1).saturating_sub(N as u64).max(1) }
     }
 
-    /// The newest item and its sequence number (0 = the initial value).
-    /// Never blocks the writer; retries while the writer is storing.
+    /// Newest item and its sequence (0 is the initial value).
+    /// Does not block the writer. Retries while a store is in progress.
     pub fn latest(&self) -> (u64, T) {
         loop {
             let h = self.head();
@@ -140,10 +138,9 @@ impl<T: Copy, const N: usize, D: Doorbell> Log<T, N, D> {
         }
     }
 
-    /// [`latest`](Self::latest) into the caller's storage: for a big `T` (a
-    /// whole lidar revolution) the copy lands where the caller keeps it,
-    /// not in a frame of this function and again in the caller's. Returns
-    /// the item's sequence number.
+    /// [`latest`](Self::latest) straight into `out`. A large `T` (a whole lidar
+    /// revolution) is copied once, where the caller keeps it, instead of onto
+    /// this frame and then again. Returns the item's sequence.
     pub fn latest_into(&self, out: &mut T) -> u64 {
         loop {
             let h = self.head();
@@ -166,15 +163,15 @@ impl<T: Copy, const N: usize, D: Doorbell> Log<T, N, D> {
         }
     }
 
-    /// Copy item `c` into `*out`. `Got(())` means `*out` holds that whole
-    /// item; any other answer leaves `*out` unspecified.
+    /// Copy item `c` into `*out`. `Got(())` means `*out` holds the whole item.
+    /// Any other answer leaves `*out` unspecified.
     fn try_read_into(&self, c: u64, out: *mut T) -> Try<()> {
         let slot = (c % N as u64) as usize;
         let s1 = self.stamps[slot].load(Ordering::Acquire);
         let want = 2 * c;
         if s1 == want {
-            // Safety: both sides are `T`-sized and non-overlapping; a
-            // concurrent store is caught by the stamp re-read below.
+            // Safety: both sides are a `T` and do not overlap. A store racing
+            // this copy is caught by the stamp re-read below.
             unsafe { copy_racing((self.data.get() as *const T).add(slot), out) };
             #[cfg(not(feature = "canary-no-fence"))]
             fence(Ordering::Acquire);
@@ -182,7 +179,7 @@ impl<T: Copy, const N: usize, D: Doorbell> Log<T, N, D> {
             return Try::Got(());
             #[cfg(not(feature = "canary-no-recheck"))]
             {
-                // A tear means the slot moved to a newer item.
+                // Stamp moved: the slot belongs to a newer item.
                 if self.stamps[slot].load(Ordering::Relaxed) == s1 {
                     Try::Got(())
                 } else {
@@ -199,22 +196,22 @@ impl<T: Copy, const N: usize, D: Doorbell> Log<T, N, D> {
     }
 }
 
-/// The only handle that can publish. Not `Clone`; dropping it lets
+/// The only handle that can publish. Not `Clone`. Dropping it lets
 /// [`Log::writer`] hand out another.
 pub struct Writer<'a, T: Copy, const N: usize, D: Doorbell = ()> {
     log: &'a Log<T, N, D>,
 }
 
 impl<T: Copy, const N: usize, D: Doorbell> Writer<'_, T, N, D> {
-    /// Store the next item, overwriting the oldest when the log is full.
-    /// Never waits. Returns the item's sequence number.
+    /// Store the next item. Overwrites the oldest when the log is full.
+    /// Does not wait. Returns the item's sequence.
     pub fn publish(&mut self, v: T) -> u64 {
         let log = self.log;
         let s = log.head.0.load(Ordering::Relaxed) + 1;
         let slot = (s % N as u64) as usize;
         log.stamps[slot].store(2 * s - 1, Ordering::Relaxed);
         fence(Ordering::Release);
-        // Safety: this is the only writer, and readers tolerate a torn copy.
+        // Safety: the only writer. Readers throw away a torn copy.
         unsafe { core::ptr::write_volatile((log.data.get() as *mut T).add(slot), v) };
         log.stamps[slot].store(2 * s, Ordering::Release);
         log.head.0.store(s, Ordering::Release);
@@ -222,7 +219,6 @@ impl<T: Copy, const N: usize, D: Doorbell> Writer<'_, T, N, D> {
         s
     }
 
-    /// Items published so far.
     pub fn head(&self) -> u64 {
         self.log.head.0.load(Ordering::Relaxed)
     }
@@ -234,18 +230,18 @@ impl<T: Copy, const N: usize, D: Doorbell> Drop for Writer<'_, T, N, D> {
     }
 }
 
-/// What [`Reader::next`] found.
+/// Empty, an item, or how many items the reader missed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next<T> {
     /// Nothing newer than the cursor.
     Empty,
     Item(T),
-    /// The reader fell behind: this many items were overwritten before it saw
-    /// them. The cursor has jumped to the oldest retained item.
+    /// This many items were overwritten before the reader saw them.
+    /// The cursor has moved to the oldest item still kept.
     Overrun(u64),
 }
 
-/// A private cursor into a [`Log`]. Any number may exist; they never affect
+/// A private cursor into a [`Log`]. Any number may exist. They do not affect
 /// the writer or each other.
 pub struct Reader<'a, T: Copy, const N: usize, D: Doorbell = ()> {
     log: &'a Log<T, N, D>,
@@ -253,7 +249,6 @@ pub struct Reader<'a, T: Copy, const N: usize, D: Doorbell = ()> {
 }
 
 impl<T: Copy, const N: usize, D: Doorbell> Reader<'_, T, N, D> {
-    /// The sequence number of the item `next` will return.
     pub fn cursor(&self) -> u64 {
         self.cursor
     }
@@ -271,8 +266,8 @@ impl<T: Copy, const N: usize, D: Doorbell> Reader<'_, T, N, D> {
                     let h = self.log.head();
                     let oldest = (h + 1).saturating_sub(N as u64).max(1);
                     let lost = oldest.saturating_sub(self.cursor);
-                    // Already past `oldest` (the writer is mid-store of the
-                    // head): nothing was lost yet; look again.
+                    // The writer is mid-store of the head, so the cursor is already
+                    // at `oldest`. Nothing has been lost. Look again.
                     if lost == 0 {
                         core::hint::spin_loop();
                         continue;

@@ -57,7 +57,7 @@ unsafe impl Pod for azos_abi::ipc_msg::CapDesc {}
 const _: () = assert!(
     size_of::<azos_abi::ipc_msg::MsgDesc>()
         == 8 + 1 + 1 + 2 + 4 + 8 + 8 * azos_abi::ipc_msg::MSG_WORDS_MAX
-            + size_of::<azos_abi::ipc_msg::CapDesc>() * azos_abi::ipc_msg::MSG_CAPS_MAX + 8 + 4 + 4
+            + size_of::<azos_abi::ipc_msg::CapDesc>() * azos_abi::ipc_msg::MSG_CAPS_MAX + 8 + 4 + 4 + 8 + 8
 );
 // SAFETY: see above.
 unsafe impl Pod for azos_abi::ipc_msg::MsgDesc {}

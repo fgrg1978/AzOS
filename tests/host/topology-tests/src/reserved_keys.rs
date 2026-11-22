@@ -29,6 +29,10 @@ fn reserved_keys_are_refused() {
     assert_eq!(grant(&format!("{node}, tripwire = true")), Err(ParseError::Reserved));
     assert_eq!(grant(&format!("{node}, ttl = 30")), Err(ParseError::Reserved));
     assert_eq!(grant(&format!("{node}, {EFFECT_RAISE_KEY} = \"irreversible\"")), Err(ParseError::Reserved));
+    for key in ["mobility = \"pinned\"", "replay = true", "projection = true"] {
+        assert_eq!(caps(&format!("[task.A.ELF]\n{key}\n")), Err(ParseError::Reserved), "{key}");
+    }
+    assert_eq!(grant(&format!("{node}, label = \"secret\"")), Err(ParseError::Reserved));
     let hex = "ab".repeat(32);
     let top = format!("dtb_sha256 = \"{hex}\"\n[task.A.ELF]\n");
     assert_eq!(caps(&top), Err(ParseError::Reserved));

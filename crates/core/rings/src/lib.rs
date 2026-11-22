@@ -2,50 +2,51 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 
-//! The ring shapes, and the one SPSC protocol under them.
+//! In-process rings, and the shared-memory forms of the same SPSC protocol.
 //!
-//! * [`Queue`] — SPSC and backpressured: every item is consumed exactly once.
-//!   When it is full the producer either gets the item back (`Backpressure`,
-//!   the caller blocks or retries) or the item is dropped and counted
-//!   (`DropNewest`); the choice is one flag, [`Full`]. It is the in-process
-//!   instance of a [`region`] ring (same layout, same index and wake
-//!   functions, called with its own address as the base), with a typed slot
-//!   and a compile-time capacity; the shared-memory forms are the same
-//!   protocol with a runtime capacity and a slot format both address spaces
-//!   compile. The SPSC index protocol exists once, in [`region`].
-//! * [`Log`] — one writer, sequence-numbered slots, overwrite-oldest, any
-//!   number of readers each with a private cursor. A reader that falls behind
-//!   is told how many items it lost and jumps to the oldest retained one.
-//!   `Log<T, 1>` is a latest-value cell: the writer never blocks and a reader
-//!   retries while the writer is mid-store (a seqlock). It is not an SPSC
-//!   ring (no consumer index at all), so it shares nothing with [`region`]'s
-//!   index protocol; [`region::trace`] is the other overwrite ring and differs
-//!   on purpose (one consumer whose tail the producer must read, per-record
-//!   stamps in shared memory, a hostile-reader trust boundary).
-//!   The kernel tracer is not a ring of the record substrate (`region::record`)
-//!   for the same reason: another clock (per-CPU cycle stamps), another full-ring
-//!   policy (drop the newest) and other consumers (`tracectl`, the profiler).
-//! * [`region`] — the SPSC forms over a memory region two address spaces map
-//!   (runtime capacity, a notify doorbell that rings only when the other side
-//!   may be asleep): the rings ring 3 shares with the kernel and the kernel
-//!   tracer's per-CPU record rings.
+//! [`Queue`] is SPSC with backpressure. Every item is consumed once. When the
+//! queue is full the producer either gets the item back ([`Full::Backpressure`],
+//! and the caller blocks or retries) or the item is dropped and counted
+//! ([`Full::DropNewest`]). That choice is the [`Full`] flag. A queue is a
+//! [`region`] ring that lives in the process: same layout, same index and wake
+//! functions, called with the queue's own address as the base, plus a typed
+//! slot and a compile-time capacity. The shared-memory forms are that protocol
+//! with a runtime capacity and a slot format both address spaces compile. The
+//! index protocol is written once, in [`region`].
 //!
-//! [`Queue`] and [`Log`] ring a [`Doorbell`] after the head moves (a `Queue`
-//! only when its consumer announced a sleep). The crate has no kernel
-//! dependency: a caller that must mask preemption around a write (the
-//! kernel's channels do) wraps the writer.
+//! [`Log`] is one writer, sequence-numbered slots, overwrite-oldest, and any
+//! number of readers with private cursors. A reader that falls behind learns
+//! how many items it lost and resumes at the oldest one still kept. `Log<T, 1>`
+//! is a latest-value cell. The writer never blocks, and a reader retries while
+//! a store is in progress (a seqlock). It has no consumer index, so it does
+//! not share [`region`]'s protocol. [`region::trace`] is the other overwrite
+//! ring and is different on purpose: one consumer, whose tail the producer
+//! has to read, per-record stamps in the shared memory, and a reader the
+//! producer does not trust. The kernel tracer is not a `region::record` ring
+//! for the same kind of reason. It stamps with per-CPU cycles, drops the
+//! newest record when full, and is read by `tracectl` and the profiler.
 //!
-//! # One writer is a property of the type
+//! [`region`] is the SPSC form over a mapping two address spaces share.
+//! Capacity is taken from the mapping. The doorbell rings only when the other
+//! side has said it may be asleep. Ring 3 shares these with the kernel, and
+//! the kernel tracer keeps a per-CPU record ring of the same family.
 //!
-//! [`Writer`], [`Producer`] and [`Consumer`] are handed out once per ring
-//! (`Log::writer`, `Queue::producer`, `Queue::consumer` return `None` the
-//! second time) and are neither `Clone` nor `Copy`; `publish`/`push`/`pop`
-//! take `&mut self`. A second handle cannot be made; the compile-fail doctests
-//! in `tests/host/rings-tests` prove it (they cannot live here: this crate
-//! builds only for the bare-metal targets).
+//! [`Queue`] and [`Log`] ring a [`Doorbell`] after the head moves. A `Queue`
+//! rings only when its consumer has announced a sleep. This crate does not
+//! depend on the kernel. A caller that has to mask preemption around a write,
+//! as the kernel's channels do, wraps the writer.
+//!
+//! # One writer, by construction
+//!
+//! [`Writer`], [`Producer`] and [`Consumer`] come out once per ring.
+//! `Log::writer`, `Queue::producer` and `Queue::consumer` return `None` the
+//! second time. They are not `Clone` or `Copy`, and `publish`, `push` and
+//! `pop` take `&mut self`. A second handle cannot be built. The compile-fail
+//! tests in `tests/host/rings-tests` cover that. They live there because this
+//! crate builds only for the bare-metal targets.
 
-// The rings need 64-bit atomics; a target without them (AzOS-micro's rv32)
-// takes only the format versions, which its topology parser reads.
+// 64-bit atomics. AzOS-micro's rv32 has none, and only needs `version`:
+// its topology parser reads the format words.
 #[cfg(target_has_atomic = "64")]
 mod log;
 #[cfg(target_has_atomic = "64")]
@@ -63,19 +64,16 @@ pub use queue::{Consumer, Full, Producer, Push, Queue};
 #[cfg(feature = "stamp")]
 pub use stamp::{GenCounter, Stamp, StampBook};
 
-/// Called after every head advance, with the new head (items published so
-/// far). The hook for "wake the other side"; it must not block.
+/// Wake hook. `head` is how many items have been published. Must not block.
 pub trait Doorbell {
     fn ring(&self, head: u64);
 }
 
-/// No doorbell.
 impl Doorbell for () {
     #[inline]
     fn ring(&self, _head: u64) {}
 }
 
-/// A plain function is a doorbell.
 impl Doorbell for fn(u64) {
     #[inline]
     fn ring(&self, head: u64) {
@@ -83,7 +81,7 @@ impl Doorbell for fn(u64) {
     }
 }
 
-/// A cache line to itself, so the two sides never share one.
+/// Own cache line, so the two sides do not false-share.
 #[repr(C, align(64))]
 pub struct Pad<T>(pub T);
 

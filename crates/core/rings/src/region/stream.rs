@@ -1,27 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The byte ring: one producer, one consumer, a stream of bytes.
+//! One producer, one consumer, a stream of bytes.
 //!
-//! The other region forms move items (a word, a request, a framed payload).
+//! The other region forms move items: a word, a request, a framed payload.
 //! A POSIX pipe moves bytes, and a reader may take any prefix of what a
-//! writer put in, so the indices here count **bytes**: `head - tail`
-//! (wrapping `u32`) is the number of bytes in the ring, the capacity is a
-//! power of two no larger than 2^31, and a side moves its index once per call
-//! by however many bytes it copied. The header, the Dekker handshake and the
-//! wake decisions are the ones of [`super::SpscRing`] (one definition, in
-//! `mod.rs`); only the unit of an index step differs.
+//! writer put in, so the indices here count bytes. `head - tail` (wrapping
+//! `u32`) is how many bytes are in the ring. Capacity is a power of two no
+//! larger than 2^31. A side moves its index once per call, by however many
+//! bytes it copied. The header, the Dekker handshake and the wake decisions
+//! are [`super::SpscRing`]'s, defined once in `mod.rs`. Only the unit of an
+//! index step differs.
 //!
-//! # Layout
-//!
-//! The header of [`super::SpscRing`] (`RING_HEAD`, `RING_TAIL`,
+//! The header is [`super::SpscRing`]'s (`RING_HEAD`, `RING_TAIL`,
 //! `RING_CONS_WAIT`, `RING_PROD_WAIT`, one 64-byte line each, then
-//! `RING_SLOTS`), and `cap` data bytes at [`super::RING_SLOTS`]. Byte `i` of
-//! the stream is at `RING_SLOTS + (i & (cap - 1))`. The words of the header
-//! that no ring protocol uses (the first 64 bytes of each line past the
-//! index) are the owner's: `azos_bytepipe` keeps its end counts and its
-//! sleep events there.
+//! `RING_SLOTS`), with `cap` data bytes at [`super::RING_SLOTS`]. Byte `i` of
+//! the stream is at `RING_SLOTS + (i & (cap - 1))`. Header words the ring
+//! protocol does not use (the rest of each line, past the index) belong to
+//! the owner. `azos_bytepipe` keeps its end counts and its sleep events there.
 //!
-//! No `ecall` here: the side that must enter the kernel is told so
+//! No `ecall` here. The side that has to enter the kernel is told so
 //! ([`RingStep::DoneWake`], [`RingSleep::Wait`]).
 
 use super::{
@@ -31,67 +28,64 @@ use super::{
 };
 use core::sync::atomic::{fence, Ordering};
 
-/// A view of one byte ring at `base` (a mapping at least
-/// [`SpscStream::bytes`] long, 64-byte aligned).
+/// One byte ring at `base`. The mapping is at least [`SpscStream::bytes`]
+/// long and 64-byte aligned.
 #[derive(Clone, Copy, Debug)]
 pub struct SpscStream {
     pub base: usize,
-    /// Data bytes; a power of two.
+    /// Data bytes. A power of two.
     pub cap: u32,
 }
 
 impl SpscStream {
-    /// Bytes a ring of `cap` data bytes occupies.
+    /// Header plus `cap` data bytes.
     pub const fn bytes(cap: u32) -> usize {
         RING_SLOTS + cap as usize
     }
 
-    /// Zero the header. Called once, by the side that creates the region,
-    /// before the other side maps it.
+    /// Zero the header. Once, by the side that creates the region, before the
+    /// other side maps it.
     pub fn init(&self) {
         ring_init(self.base)
     }
 
-    /// Bytes in the ring now (a snapshot).
     pub fn len(&self) -> u32 {
         ring_len(self.base)
     }
 
-    /// Is the ring empty now (a snapshot)?
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Bytes of room now (a snapshot; only the producer can only make it
-    /// smaller, so for the producer it is a lower bound).
+    /// Bytes of room at these loads. Only the producer makes that number
+    /// smaller, so for the producer it is a lower bound.
     pub fn free(&self) -> u32 {
         self.cap.saturating_sub(self.len())
     }
 
-    /// Producer: append as many bytes of `src` as fit (all of them or the
-    /// room left, whichever is less) and publish them with one head store.
-    /// `(0, Blocked)` when the ring is full or `src` is empty.
+    /// Append as much of `src` as fits, all of it or the room left, and publish
+    /// that run with one head store. `(0, Blocked)` when the ring is full or
+    /// `src` is empty.
     pub fn write(&self, src: &[u8]) -> (usize, RingStep) {
-        // SAFETY: `at(pos)` addresses the data area, `len` bytes of it
-        // (`write_by` never passes a span that crosses the end).
+        // SAFETY: `at(pos)` is in the data area, `len` bytes of it.
+        // `write_by` never passes a span that crosses the end.
         self.write_by(src, |pos, s| unsafe {
             core::ptr::copy_nonoverlapping(s.as_ptr(), (self.base + RING_SLOTS + pos) as *mut u8, s.len())
         })
     }
 
-    /// Consumer: take up to `dst.len()` of the oldest bytes and release them
-    /// with one tail store. `(0, Blocked)` when the ring is empty or `dst`
-    /// is empty.
+    /// Take up to `dst.len()` of the oldest bytes and release them with one
+    /// tail store. `(0, Blocked)` when the ring is empty or `dst` is empty.
     pub fn read(&self, dst: &mut [u8]) -> (usize, RingStep) {
-        // SAFETY: as in `write`.
+        // SAFETY: same span rule as `write`.
         self.read_by(dst, |pos, d| unsafe {
             core::ptr::copy_nonoverlapping((self.base + RING_SLOTS + pos) as *const u8, d.as_mut_ptr(), d.len())
         })
     }
 
-    /// [`SpscStream::write`] for a region whose data pages are not one flat
-    /// run (`scatter`: the frames of a region the kernel views through its
-    /// direct map). The header is at `self.base`, the first frame's start.
+    /// [`SpscStream::write`] when the data pages are not one flat run.
+    /// `scatter` is the frames of a region the kernel sees through its direct
+    /// map. The header is at `self.base`, the first frame's start.
     ///
     /// # Safety
     /// `scatter` covers the region this ring lives in (its first frame is at
@@ -101,18 +95,18 @@ impl SpscStream {
         self.write_by(src, |pos, s| unsafe { scatter.put(RING_SLOTS + pos, s) })
     }
 
-    /// [`SpscStream::read`] for a scattered region; see [`SpscStream::write_scattered`].
+    /// [`SpscStream::read`] over the same kind of scattered region.
     ///
     /// # Safety
     /// As [`SpscStream::write_scattered`].
     pub unsafe fn read_scattered(&self, dst: &mut [u8], scatter: &Scatter) -> (usize, RingStep) {
-        // SAFETY: as in `write_scattered`.
+        // SAFETY: same contract as `write_scattered`.
         self.read_by(dst, |pos, d| unsafe { scatter.get(RING_SLOTS + pos, d) })
     }
 
-    /// The producer's step with the copy left to `put(pos, bytes)`: `bytes`
-    /// go to ring positions `[pos, pos + bytes.len())`, never across the end
-    /// of the data area (a wrap is two calls).
+    /// Producer step with the copy left to `put(pos, bytes)`. Those bytes go
+    /// to `[pos, pos + bytes.len())` and do not cross the end of the data
+    /// area. A wrap is two calls.
     #[inline(always)]
     fn write_by(&self, src: &[u8], put: impl Fn(usize, &[u8])) -> (usize, RingStep) {
         let Some(h) = ring_push_reserve(self.base, self.cap) else { return (0, RingStep::Blocked) };
@@ -124,8 +118,8 @@ impl SpscStream {
         }
         let start = (h & (self.cap - 1)) as usize;
         let first = n.min(self.cap as usize - start);
-        // Bytes [h, h + n) are producer-owned until the head store below
-        // publishes them; both spans lie inside the data area.
+        // Bytes `[h, h + n)` belong to the producer until the head store below
+        // publishes them. Both spans stay inside the data area.
         put(start, &src[..first]);
         if n > first {
             put(0, &src[first..n]);
@@ -133,7 +127,7 @@ impl SpscStream {
         (n, ring_push_publish_n(self.base, h, n as u32))
     }
 
-    /// The consumer's step with the copy left to `get(pos, out)`; see
+    /// Consumer step with the copy left to `get(pos, out)`. Same span rule as
     /// [`SpscStream::write_by`].
     #[inline(always)]
     fn read_by(&self, dst: &mut [u8], get: impl Fn(usize, &mut [u8])) -> (usize, RingStep) {
@@ -146,8 +140,8 @@ impl SpscStream {
         }
         let start = (t & (self.cap - 1)) as usize;
         let first = n.min(self.cap as usize - start);
-        // Bytes [t, t + n) were published by the producer's Release on head
-        // and are consumer-owned until the tail store below.
+        // Bytes `[t, t + n)` were published by the producer's Release on head.
+        // They belong to the consumer until the tail store below.
         get(start, &mut dst[..first]);
         if n > first {
             get(0, &mut dst[first..n]);
@@ -155,33 +149,31 @@ impl SpscStream {
         (n, ring_pop_release_n(self.base, t, n as u32))
     }
 
-    /// A consumer that is about to sleep on a condition of its own (not only
-    /// "the ring is empty") says so: set the flag, then the fence. The caller
-    /// re-checks its condition after this call and before it sleeps; the
-    /// waker's half is a publishing
-    /// [`SpscStream::write`] or [`SpscStream::read`]. The flag is **not** withdrawn by a woken
-    /// sleeper: with more than one sleeper it would hide the others from the
-    /// waker, which clears it itself.
+    /// A consumer about to sleep on its own condition, not only an empty ring,
+    /// sets the flag and then fences. The caller re-checks that condition
+    /// after this returns and before it sleeps. The waker's half is a
+    /// publishing [`SpscStream::write`] or [`SpscStream::read`]. A woken
+    /// sleeper does not clear the flag. With more than one sleeper that would
+    /// hide the others, so the waker clears it.
     pub fn announce_consumer(&self) {
         ring_word(self.base, RING_CONS_WAIT).store(1, Ordering::Relaxed);
         fence(Ordering::SeqCst);
     }
 
-    /// The producer's [`SpscStream::announce_consumer`].
+    /// Same announcement on the producer flag.
     pub fn announce_producer(&self) {
         ring_word(self.base, RING_PROD_WAIT).store(1, Ordering::Relaxed);
         fence(Ordering::SeqCst);
     }
 }
 
-/// Most frames a [`Scatter`] holds (the pipe regions the kernel views are a
-/// handful of pages: the default is five).
+/// Frames a [`Scatter`] can hold. The pipe regions the kernel views are a
+/// handful of pages. Five is the usual count.
 pub const SCATTER_MAX: usize = 16;
 
-/// The frames of a region that is not one flat run, as the address of each
-/// page's first byte (the kernel's direct map of a ring-3 region, whose
-/// frames are one per page). Byte `off` of the region is
-/// `frames[off / page] + off % page`.
+/// Frames of a region that is not one flat run, each the address of a page's
+/// first byte. This is the kernel's direct map of a ring-3 region, one frame
+/// per page. Byte `off` is `frames[off / page] + off % page`.
 #[derive(Clone, Copy, Debug)]
 pub struct Scatter {
     page: usize,
@@ -190,9 +182,10 @@ pub struct Scatter {
 }
 
 impl Scatter {
-    /// The frames at `frames` (each the start of `page` bytes, `page` a power
-    /// of two). `None` for no frame, more than [`SCATTER_MAX`], a first frame
-    /// that is not 64-byte aligned or a page size that is not a power of two.
+    /// Frames at `frames`, each the start of `page` bytes, `page` a power of
+    /// two. `None` when there is no frame, more than [`SCATTER_MAX`], a first
+    /// frame that is not 64-byte aligned, or a page size that is not a power
+    /// of two.
     pub fn new(page: usize, frames: &[usize]) -> Option<Scatter> {
         if !page.is_power_of_two() || frames.is_empty() || frames.len() > SCATTER_MAX || frames[0] % 64 != 0 {
             return None;
@@ -202,18 +195,17 @@ impl Scatter {
         Some(Scatter { page, n: frames.len(), frames: f })
     }
 
-    /// The first frame's start: where the header is.
+    /// Start of the first frame, which is where the header sits.
     pub fn first(&self) -> usize {
         self.frames[0]
     }
 
-    /// Bytes the frames hold.
     pub fn bytes(&self) -> usize {
         self.page * self.n
     }
 
     /// Copy `src` to region offset `off`, page by page. Bytes past the last
-    /// frame are not written.
+    /// frame are left unwritten.
     ///
     /// # Safety
     /// Every frame is valid for `page` writable bytes and the span is not
@@ -230,7 +222,7 @@ impl Scatter {
         }
     }
 
-    /// Copy region offset `off` into `dst`, page by page; the mirror of `put`.
+    /// Copy region offset `off` into `dst`, page by page. The read side of `put`.
     ///
     /// # Safety
     /// Every frame is valid for `page` readable bytes.

@@ -1186,3 +1186,24 @@ mod login_lines {
         }
     }
 }
+
+/// The rule numbers set aside for the lines that move, lend, confirm and
+/// forget are a block at the top of the byte: no rule has one, no table row
+/// names one, and the table stays below them.
+///
+/// **Canary.** `reserved-rule-known-canary`: a reserved number names a rule.
+#[test]
+fn reserved_rule_numbers_name_no_rule() {
+    use azos_decision::reserved_rule as r;
+    let all = [
+        r::MOVE, r::RETURN, r::HOME_TRANSFER, r::FENCE, r::LEASE_GRANT, r::LEASE_EXPIRY, r::RELOCATE_ASK, r::RELOCATE_ANSWER,
+        r::IMPORT_ADMIT, r::IMPORT_REFUSE, r::NODE_ADMIT, r::NODE_EVICT, r::FORGOTTEN, r::CONFIRM,
+    ];
+    assert_eq!(all, core::array::from_fn(|i| r::FIRST + i as u8));
+    assert_eq!(r::LAST, 253);
+    for code in all {
+        assert!(azos_decision::rule_info(code).is_none(), "rule {code}");
+    }
+    assert!(azos_decision::RULES.len() < r::FIRST as usize);
+    assert!(azos_decision::rule_info(0).is_some() && azos_decision::rule_info((azos_decision::RULES.len() - 1) as u8).is_some());
+}

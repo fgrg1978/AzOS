@@ -568,6 +568,7 @@ pub const QOS_BACKGROUND: u32 = 3;
 /// | `15:8`  | kind: [`SHM_KIND_ANON`], or [`SHM_KIND_CONTIG`] (one physical run, for memory a device DMAs; Paged and Phys are the kernel's) |
 /// | `23:16` | attributes: [`SHM_ATTR_SWAPPABLE`], [`SHM_ATTR_NO_KERNEL_MAP`], [`SHM_ATTR_VOLATILE`] |
 /// | `24`    | [`SHM_CREATE_CLONE`]: make a copy-on-write snapshot of the object the capability in `63:32` names (`READ`); `a0` must then be 0 or the source's page count |
+/// | `31:28` | mobility class ([`crate::mobility`]): 0 = pinned, any other value is `Invalid` |
 /// | `63:32` | the source capability handle when bit 24 is set, else 0            |
 ///
 /// Any other bit set is `Invalid`.
@@ -856,8 +857,9 @@ pub const SYS_IPC_REPLY_DELEGATE: u64 = 24;
 /// `a0 = out_ptr` (8 bytes, `u64 LE`): ring 3 receives the user address
 /// of the ring page, mapped user RW and never executable, as a physical
 /// range of the task's address space, and unmapped by [`SYS_CAP_CLOSE`]; a kernel
-/// caller receives the physical address. `a1` and `a2` are zero, or the call
-/// answers `Invalid` and allocates nothing.
+/// caller receives the physical address. `a1` is the mobility class
+/// ([`crate::mobility`], 0 = pinned) and `a2` is reserved: both zero, or the
+/// call answers `Invalid` and allocates nothing.
 ///
 /// Returns the raw `CapHandle` as `i64` (positive) on success, or
 /// `-Status` (`NoMemory`, also when the page cannot be mapped; `TableFull`,

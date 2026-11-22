@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The record substrate: one region holding one overwrite ring per record
-//! source, every record behind the same [`Envelope`], and one reader,
-//! [`Merge`], that takes them all in time order.
+//! One region, one overwrite ring per record source, the same [`Envelope`] on
+//! every record, and one reader ([`Merge`]) that returns them in time order.
 //!
 //! The kernel log, the decision records, the actuation telemetry and the
-//! security records each have a ring here (`azos_records` places them); the kernel writes, a
-//! ring-3 sink (`logd`) maps the region read-only and reads. Both sides
+//! security records each have a ring here (`azos_records` places them). The
+//! kernel writes. A ring-3 sink (`logd`) maps the region read-only. Both sides
 //! compile this file, so the layout is the contract.
 //!
-//! # Layout (little endian)
+//! Little endian:
 //!
 //! ```text
 //! region  [0..4)      magic "REC1"           [4..8)    version
@@ -35,74 +34,68 @@
 //!         [32..)      payload
 //! ```
 //!
-//! The rings follow the header back to back, except the last ones of a
-//! [`Layout`] with a segment: those start on the segment's boundary, behind a
-//! header of the segment's own, so the segment alone is a region too.
+//! Rings sit back to back after the header. In a [`Layout`] with a segment the
+//! tail rings start on the segment's alignment, behind a header of their own,
+//! so the segment alone opens as a region.
 //!
-//! # Protocol
+//! The stamp protocol is [`Log`](crate::Log)'s, over bytes, with a claim many
+//! CPUs can take. A producer claims index `s` with one `fetch_add` on the
+//! head. An interrupt that logs over a producer it interrupted gets the next
+//! index, so the path takes no lock and masks nothing. It stores the record
+//! between the two stamps and does not wait. A full ring overwrites the oldest
+//! record.
 //!
-//! [`Log`](crate::Log)'s, over bytes, with the claim of a ring many CPUs
-//! write: a producer takes index `s` with one `fetch_add` on the ring's head
-//! (an interrupt handler that logs over a producer it interrupted gets the
-//! next index, so nothing is masked or locked), stores the record between the
-//! two stamps, and never waits: a full ring overwrites its oldest record.
-//! A reader writes nothing to the region (the grant is `READ|MAP`; a hostile
-//! reader cannot touch the kernel's words) and keeps a cursor per ring: it
-//! takes slot `c` when its stamp is `2c+2`, re-reading the stamp after its
-//! copy. A stamp that moved, or a cursor behind the oldest record, is a lap:
-//! the reader jumps to the oldest record still there and is told how many it
-//! lost ([`Read::Lost`]). A stamp below `2c+2` with the head past `c` is a
-//! producer that claimed the slot and has not finished ([`Read::Pending`]).
-//! A whole slot whose envelope names another sequence than the stamp's is not
-//! the record `c` was: it is dropped and counted ([`Read::Stale`]), never
-//! handed on as `c`.
+//! The reader has `READ|MAP` and writes nothing, so it cannot touch the
+//! kernel's words. It keeps a cursor per ring and takes slot `c` when the
+//! stamp is `2c+2`, then reads the stamp again after the copy. A stamp that
+//! moved, or a cursor behind the oldest record, is a lap. The reader jumps to
+//! the oldest record still present and reports how many it lost
+//! ([`Read::Lost`]). A stamp below `2c+2` while the head is past `c` means the
+//! producer claimed the slot and has not finished ([`Read::Pending`]). A whole
+//! slot whose envelope names a different sequence than the stamp is not record
+//! `c`. It is counted and dropped ([`Read::Stale`]), and never returned as `c`.
 //!
-//! **A lapped producer.** A producer stalled mid-store (a descheduled vCPU, a
-//! long interrupt) while the ring laps it shares its slot with the lapper.
-//! Its final stamp is a compare-and-swap from its own odd stamp, so it never
-//! lands over the lapper's: the slot's stamp never goes backward, and the
-//! producer counts its record lost in the ring's `lapped` word
-//! ([`Ring::lapped`]). What this does not close: if the lapper has already
-//! finished, the stalled producer's late payload stores land under the
-//! lapper's even stamp, and a reader copying in that window hands on mixed
-//! bytes. Every such record is one the `lapped` word counts, so a sink can
-//! say how many records may be torn; preventing it needs a claim that can
-//! refuse (per-slot descriptor states, as Linux's printk ring has).
+//! A producer stalled mid-store (a descheduled vCPU, a long interrupt) can
+//! share its slot with the producer that lapped it. It publishes with a
+//! compare-and-swap from its own odd stamp, so it never covers the lapper's.
+//! The stamp does not go backwards, and the stalled record is counted in
+//! [`Ring::lapped`]. That does not cover a late payload store after the lapper
+//! has already published. Those bytes sit under the lapper's even stamp, and a
+//! reader in that window copies a mix. Every such record is in the `lapped`
+//! count, so a sink can say how many may be torn. Closing the window needs a
+//! claim that can fail, the way Linux's printk ring does with per-slot
+//! descriptor states.
 //!
-//! The payload copies race the producer's stores (a seqlock's copy): the
-//! stamp re-check discards a copy that raced, and on riscv64, aarch64 and
-//! x86_64 a racing byte copy only ever yields bytes some store wrote.
+//! Payload copies race the producer, as in a seqlock. The stamp re-check drops
+//! a copy that raced. On riscv64, aarch64 and x86_64 a racing byte copy only
+//! returns bytes some store wrote.
 //!
-//! # One reader
-//!
-//! [`Merge`] holds one cursor per ring and the next record of each, and hands
-//! out the oldest by timestamp (ties by ring), so a sink sees the kernel log,
-//! the decisions and the telemetry as one sequence of events, in order. A
-//! ring with a producer mid-store holds the merge back ([`Step::Pending`]): a
-//! newer record of another ring is not handed out ahead of it.
+//! [`Merge`] keeps a cursor and the next record of each ring, and returns the
+//! oldest timestamp. A tie goes to the lower ring index. A producer still
+//! storing holds the merge ([`Step::Pending`]). A newer record from another
+//! ring is not returned ahead of it.
 
 use crate::version::{FormatError, Version};
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 
-/// `"REC1"`.
+/// `"REC1"`, as a little-endian word.
 pub const MAGIC: u32 = u32::from_le_bytes(*b"REC1");
-/// The layout's version ([`crate::version`]): the header word at byte 4
-/// holds the major in its low half and the minor in its high half, so the
-/// word 1 of the first layout is 1.0.
+/// Layout version ([`crate::version`]). The header word at byte 4 holds the
+/// major in its low half and the minor in its high half, so the first layout's
+/// word is 1.0.
 pub const VERSION_OF: Version = Version::new(1, 0);
-/// The header's version word.
+/// [`VERSION_OF`] packed into the header word.
 pub const VERSION: u32 = VERSION_OF.major as u32 | (VERSION_OF.minor as u32) << 16;
-/// The surface a [`FormatError`] of the region names.
+/// Surface name a [`FormatError`] for this region carries.
 pub const SURFACE: &str = "records";
-/// Rings a region can describe. Eight is the whole budget: a ring a later
-/// source adds beyond the sources below is a region of its own, not a ninth
-/// ring of this one.
+/// Eight rings per region. A source beyond the ones below gets a region of
+/// its own, not a ninth ring of this one.
 pub const MAX_RINGS: usize = 8;
-/// Bytes of the region header, the ring table included.
+/// Region header, ring table included.
 pub const HDR_BYTES: usize = 192;
-/// Bytes before a ring's first slot: its head, on a line of its own.
+/// Bytes before a ring's first slot. The head sits on a line of its own.
 pub const RING_HDR_BYTES: usize = 64;
-/// Bytes of a slot's stamp and envelope; the payload follows.
+/// Stamp plus envelope at the front of a slot. The payload follows.
 pub const ENV_BYTES: usize = 32;
 
 const OFF_VERSION: usize = 4;
@@ -114,30 +107,30 @@ const DESC_BYTES: usize = 16;
 const S_STAMP: usize = 0;
 const S_SEQ: usize = 8;
 const S_TS: usize = 16;
-/// The word of clock, source, kind, len, cpu and flags (little endian, so
-/// their byte offsets are the layout's 24..32).
+/// Clock, source, kind, len, cpu and flags in one little-endian word, so
+/// their bytes are the layout's 24..32.
 const S_META: usize = 24;
 
 const _: () = assert!(OFF_TABLE + MAX_RINGS * DESC_BYTES <= HDR_BYTES && HDR_BYTES % 64 == 0);
 
-/// The monotonic timebase every producer stamps with (`ts_hz` ticks a second).
+/// Monotonic timebase every producer stamps with. `ts_hz` is ticks per second.
 pub const CLOCK_TIMEBASE: u8 = 0;
 
-/// `flags` bit of a record stamped before the timebase was calibrated (x86_64
-/// until `timer_probe`): its `ts` runs fast, only its order is good.
+/// Set on a record stamped before the timebase was calibrated (x86_64, until
+/// `timer_probe`). Its `ts` runs fast. Only the order is meaningful.
 pub const FLAG_CLOCK_UNCALIBRATED: u8 = 0x80;
 
-/// The kernel log: every `kerr!` .. `kprintln!` line.
+/// Kernel log. Every line from `kerr!` through `kprintln!`.
 pub const SOURCE_KLOG: u8 = 1;
-/// The explainable decision records (`azos_decision`).
+/// Decision records (`azos_decision`).
 pub const SOURCE_DECISION: u8 = 2;
-/// The actuation telemetry (`azos_actuation::logger`'s ordinary events).
+/// Actuation telemetry. The ordinary events from `azos_actuation::logger`.
 pub const SOURCE_TELEMETRY: u8 = 3;
-/// The security records, hash-chained and sealed (`azos_seclog`).
+/// Security records, hash-chained and sealed (`azos_seclog`).
 pub const SOURCE_SECURITY: u8 = 4;
-/// The number reserved for the security telemetry ring (`MemObj klog.tel`):
-/// no producer and no ring in this layout. Not [`SOURCE_TELEMETRY`], which is
-/// the actuation telemetry.
+/// Reserved for the security telemetry ring (`MemObj klog.tel`). This layout
+/// has no producer and no ring for it. Not [`SOURCE_TELEMETRY`], which is the
+/// actuation telemetry.
 pub const SOURCE_SECTEL: u8 = 5;
 
 const _: () = {
@@ -155,37 +148,37 @@ const _: () = {
     assert!(SOURCE_SECTEL == 5);
 };
 
-/// What every record carries, whatever its source.
+/// Fields every record carries, whichever source wrote it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Envelope {
-    /// The record's index in its ring since boot.
+    /// Index of this record in its ring since boot.
     pub seq: u64,
     pub ts: u64,
     pub clock: u8,
     pub source: u8,
     pub kind: u16,
-    /// Payload bytes.
+    /// Payload length. Not the slot size.
     pub len: u16,
     pub cpu: u8,
     pub flags: u8,
 }
 
-/// One ring of a region, as the producer lays it out.
+/// One ring, as the producer lays it out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingSpec {
     pub source: u8,
-    /// The major of the source's record format (0: the source has none),
-    /// in the ring's descriptor: a reader that maps the ring alone learns it
-    /// before it reads a record.
+    /// Major of the source's record format. 0 means the source has none.
+    /// It lives in the ring descriptor, so a reader that maps the ring alone
+    /// learns it before the first record.
     pub format: u8,
-    /// Bytes of a slot: [`ENV_BYTES`] plus the payload, a multiple of 8.
+    /// Slot size. [`ENV_BYTES`] plus the payload, a multiple of 8.
     pub slot_bytes: u32,
-    /// Slots, a power of two.
+    /// Slot count. A power of two.
     pub entries: u32,
 }
 
 impl RingSpec {
-    /// Payload bytes a slot holds.
+    /// Payload room in one slot.
     pub const fn payload(&self) -> usize {
         self.slot_bytes as usize - ENV_BYTES
     }
@@ -197,12 +190,11 @@ impl RingSpec {
     }
 }
 
-/// Where the rings of a region lie: in order behind the region's header,
-/// except that the rings from `tail` on, when there are any, form a segment
-/// of their own. The segment starts on an `align` boundary with a header of
-/// its own that describes only its rings, so a mapping of the segment alone
-/// opens as a region of those rings ([`Region::open`]), while the region's
-/// header describes every ring where it is.
+/// Where a region's rings lie. In order after the header, except the rings
+/// from `tail` on, which form a segment of their own when there are any. The
+/// segment starts on an `align` boundary with a header that describes only its
+/// rings, so a mapping of the segment alone opens as a region
+/// ([`Region::open`]). The region's own header still describes every ring.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout<'a> {
     pub rings: &'a [RingSpec],
@@ -211,7 +203,7 @@ pub struct Layout<'a> {
 }
 
 impl<'a> Layout<'a> {
-    /// Every ring in order, no segment.
+    /// Every ring in order. No segment.
     pub const fn flat(rings: &'a [RingSpec]) -> Layout<'a> {
         Layout { rings, tail: rings.len(), align: 64 }
     }
@@ -224,18 +216,18 @@ impl<'a> Layout<'a> {
         self.rings.split_at(self.tail).0
     }
 
-    /// The segment's rings (none without one).
+    /// Rings that belong to the segment. Empty when there is no segment.
     pub const fn tail_rings(&self) -> &'a [RingSpec] {
         self.rings.split_at(self.tail).1
     }
 
-    /// The byte offset of the segment: a multiple of `align`.
+    /// Where the segment starts. A multiple of `align`.
     pub const fn tail_offset(&self) -> usize {
         let end = sequential_bytes(self.head_rings());
         if cfg!(feature = "canary-record-segment-unaligned") { end } else { end.next_multiple_of(self.align) }
     }
 
-    /// Bytes of the region.
+    /// How long the region is, segment included when there is one.
     pub const fn bytes(&self) -> usize {
         if self.split() {
             self.tail_offset() + sequential_bytes(self.tail_rings())
@@ -244,7 +236,7 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// The byte offset of ring `i`.
+    /// Byte offset of ring `i`, counting a segment when `i` falls in it.
     pub const fn offset(&self, i: usize) -> usize {
         if i < self.tail {
             sequential_offset(self.rings, i)
@@ -253,8 +245,8 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// The region's header, as bytes. Rings past [`MAX_RINGS`] or not
-    /// [`RingSpec::valid`] make the build fail.
+    /// The region's header, as bytes. More than [`MAX_RINGS`] rings, or a ring
+    /// that is not [`RingSpec::valid`], fails the build.
     pub const fn header(&self, ts_hz: u64) -> [u8; HDR_BYTES] {
         assert!(self.rings.len() <= MAX_RINGS && self.tail <= self.rings.len());
         let mut h = [0u8; HDR_BYTES];
@@ -277,8 +269,8 @@ impl<'a> Layout<'a> {
         h
     }
 
-    /// Format `base` as this region, every ring empty: its header, and the
-    /// segment's own.
+    /// Format `base` as this region, every ring empty. Writes this header and,
+    /// when there is a segment, the segment's own.
     ///
     /// # Safety
     /// `base` is 64-aligned, writable, zeroed, [`Layout::bytes`] long, and no
@@ -310,18 +302,18 @@ const fn sequential_offset(rings: &[RingSpec], i: usize) -> usize {
     n
 }
 
-/// Bytes of a region holding `rings`, in order.
+/// Length of a region that holds `rings` in order, with no segment.
 pub const fn region_bytes(rings: &[RingSpec]) -> usize {
     Layout::flat(rings).bytes()
 }
 
-/// The byte offset of ring `i` of a region holding `rings`, in order.
+/// Byte offset of ring `i` when `rings` sit in order, with no segment.
 pub const fn ring_offset(rings: &[RingSpec], i: usize) -> usize {
     Layout::flat(rings).offset(i)
 }
 
-/// The header of a region holding `rings`, in order, as bytes: the const
-/// form a region in `.bss` is built from.
+/// Header bytes for `rings` in order. The const form a region in `.bss` is
+/// built from.
 pub const fn header(rings: &[RingSpec], ts_hz: u64) -> [u8; HDR_BYTES] {
     Layout::flat(rings).header(ts_hz)
 }
@@ -334,7 +326,7 @@ const fn put(h: &mut [u8; HDR_BYTES], at: usize, b: &[u8]) {
     }
 }
 
-/// Format `base` as a region of `rings`, in order, every ring empty.
+/// Format `base` as a region of `rings` in order, every ring empty.
 ///
 /// # Safety
 /// As [`Layout::format`], for [`region_bytes`]`(rings)` bytes.
@@ -355,7 +347,7 @@ unsafe fn read_u32(base: *const u8, off: usize) -> u32 {
     unsafe { core::ptr::read_volatile(base.add(off) as *const u32) }
 }
 
-/// One ring's geometry: where its head and slots are.
+/// Where one ring's head and slots sit.
 #[derive(Clone, Copy)]
 struct Geom {
     ring: *mut u8,
@@ -392,16 +384,16 @@ impl Geom {
     }
 }
 
-/// Why [`Region::open`] refused a region.
+/// Why [`Region::open`] rejected a mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenError {
-    /// Not a region, or one whose rings do not fit the mapping.
+    /// Magic is wrong, or a ring does not fit in the mapping.
     NotARegion,
-    /// A region of another major.
+    /// The major is not one this reader accepts.
     Format(FormatError),
 }
 
-/// A region, its header validated once: the rings it holds.
+/// A region whose header has been checked. The rings it holds.
 #[derive(Clone, Copy)]
 pub struct Region {
     base: *mut u8,
@@ -415,10 +407,10 @@ unsafe impl Send for Region {}
 unsafe impl Sync for Region {}
 
 impl Region {
-    /// Open the region at `base`, `len` bytes. A later minor opens: what it
-    /// adds lies in bytes this layout reserves (zero here, ignored), and a
-    /// ring of a source this reader does not know is a ring like the others.
-    /// Another major is refused before the ring table is read.
+    /// Open `len` bytes at `base`. A later minor is accepted. Anything it adds
+    /// sits in bytes this layout already reserves (zero here, ignored), and an
+    /// unknown source is still just a ring. A different major is refused
+    /// before the ring table is read.
     ///
     /// # Safety
     /// `base` is 64-aligned and readable for `len` bytes for as long as the
@@ -473,52 +465,51 @@ impl Region {
         Some(Geom { ring: unsafe { self.base.add(off as usize) }, slot_bytes: slot as usize, entries: entries as u64, source, format })
     }
 
-    /// Rings in the region.
     pub fn rings(&self) -> usize {
         self.rings
     }
-    /// Ticks per second of [`CLOCK_TIMEBASE`].
+    /// Ticks per second of [`CLOCK_TIMEBASE`], from the header.
     pub fn ts_hz(&self) -> u64 {
         self.ts_hz
     }
-    /// Ring `i`, to read.
+    /// Ring `i`, for reading.
     pub fn ring(&self, i: usize) -> Option<Ring> {
         self.geom(i).map(|g| Ring { g })
     }
-    /// The ring of `source`, to read.
+    /// The ring whose source is `source`, for reading.
     pub fn ring_of(&self, source: u8) -> Option<Ring> {
         (0..self.rings).find_map(|i| self.ring(i).filter(|r| r.source() == source))
     }
 
-    /// Ring `i`, to write.
+    /// Ring `i`, for writing.
     ///
     /// # Safety
-    /// The caller owns the region (it formatted it, or built it from
-    /// [`header`]), so the geometry it reads back is its own.
+    /// The caller owns the region. It formatted it, or built it from
+    /// [`header`], so the geometry it reads back is its own.
     pub unsafe fn writer(&self, i: usize) -> Option<Writer> {
         self.geom(i).map(|g| Writer { g })
     }
 }
 
-/// What one [`Ring::read`] found.
+/// A copied record, a wait, a lap, or a sequence that did not match the slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Read {
-    /// The record at the cursor, copied out; the cursor moved past it.
+    /// The record at the cursor, copied out. The cursor moved past it.
     Record,
     /// Nothing newer than the cursor.
     Empty,
-    /// A producer has claimed the record at the cursor and not finished
-    /// storing it. Retry; a reader that sees it for good may [`Ring::skip`].
+    /// A producer has claimed the record at the cursor and has not finished
+    /// storing it. Retry. A reader that keeps seeing this may [`Ring::skip`].
     Pending,
-    /// The producer lapped the reader: this many records are gone, and the
-    /// cursor now stands at the oldest one left.
+    /// The producer lapped the reader. This many records are gone. The cursor
+    /// stands at the oldest one left.
     Lost(u64),
-    /// The slot was whole but held a record of another sequence: dropped, and
-    /// the cursor moved past it.
+    /// The slot was whole, but its envelope named another sequence. Dropped.
+    /// The cursor moved past it.
     Stale,
 }
 
-/// A ring, to read. Holds no cursor: the reader keeps its own.
+/// A ring, for reading. It holds no cursor. The reader keeps its own.
 #[derive(Clone, Copy)]
 pub struct Ring {
     g: Geom,
@@ -530,8 +521,8 @@ unsafe impl Send for Ring {}
 unsafe impl Sync for Ring {}
 
 impl Ring {
-    /// The ring at `ring` laid out as `spec` (a producer reading its own
-    /// region, whose geometry it knows at build time).
+    /// The ring at `ring`, laid out as `spec`. For a producer reading a region
+    /// whose geometry it already knows.
     ///
     /// # Safety
     /// `ring` is the start of a ring of `spec` inside a live region.
@@ -544,34 +535,29 @@ impl Ring {
     pub fn source(&self) -> u8 {
         self.g.source
     }
-    /// The major of the source's record format, as the region says.
     pub fn format(&self) -> u8 {
         self.g.format
     }
-    /// Slots in the ring.
     pub fn entries(&self) -> u64 {
         self.g.entries
     }
-    /// Payload bytes a slot holds.
     pub fn payload(&self) -> usize {
         self.g.slot_bytes - ENV_BYTES
     }
-    /// Records claimed so far.
     pub fn head(&self) -> u64 {
         self.g.head().load(Ordering::Acquire)
     }
-    /// The oldest record still in the ring.
     pub fn oldest(&self) -> u64 {
         self.g.oldest(self.head())
     }
-    /// Records whose producer the ring lapped mid-store (lost, and possibly
-    /// read torn: see the module's protocol notes).
+    /// Records whose producer was lapped mid-store. Lost, and possibly read
+    /// torn. The module notes describe that window.
     pub fn lapped(&self) -> u64 {
         self.g.lapped().load(Ordering::Relaxed)
     }
 
-    /// The record at `*cursor`: its envelope into `env`, its payload into
-    /// `payload` (cut at the slot's payload or at `payload.len()`).
+    /// The record at `*cursor`. Envelope into `env`, payload into `payload`,
+    /// cut at the slot's payload or at `payload.len()`.
     pub fn read(&self, cursor: &mut u64, env: &mut Envelope, payload: &mut [u8]) -> Read {
         let head = self.head();
         let c = *cursor;
@@ -637,13 +623,13 @@ impl Ring {
         Read::Lost(n)
     }
 
-    /// Give up on the record at `*cursor` (a producer that never finished it).
+    /// Leave the record at `*cursor` behind. For a producer that never finished it.
     pub fn skip(&self, cursor: &mut u64) {
         *cursor += 1;
     }
 }
 
-/// A ring, to write: any number of producers at once.
+/// A ring, for writing. Any number of producers may publish at once.
 #[derive(Clone, Copy)]
 pub struct Writer {
     g: Geom,
@@ -653,14 +639,14 @@ pub struct Writer {
 unsafe impl Send for Writer {}
 unsafe impl Sync for Writer {}
 
-/// The payload of a record being stored: stores clamped to the slot.
+/// Payload of a record being stored. Stores stop at the end of the slot.
 pub struct Payload {
     at: *mut u8,
     cap: usize,
 }
 
 impl Payload {
-    /// Store `b` at payload offset `off` (cut at the slot).
+    /// Store `b` at payload offset `off`. Cut at the end of the slot.
     #[inline]
     pub fn bytes(&mut self, off: usize, b: &[u8]) {
         if off >= self.cap {
@@ -670,7 +656,8 @@ impl Payload {
         // SAFETY: inside the claimed slot.
         unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), self.at.add(off), n) };
     }
-    /// Store `v` at payload offset `off`, 8-aligned (dropped past the slot).
+    /// Store `v` at payload offset `off`. `off` must be 8-aligned. A word that
+    /// would pass the end of the slot is not stored.
     #[inline]
     pub fn word(&mut self, off: usize, v: u64) {
         if off % 8 == 0 && off + 8 <= self.cap {
@@ -678,7 +665,7 @@ impl Payload {
             unsafe { word(self.at, off).store(v, Ordering::Relaxed) };
         }
     }
-    /// Store `v` at payload offset `off`.
+    /// Store one byte at payload offset `off`. Past the slot, this does nothing.
     #[inline]
     pub fn byte(&mut self, off: usize, v: u8) {
         if off < self.cap {
@@ -686,14 +673,12 @@ impl Payload {
             unsafe { core::ptr::write_volatile(self.at.add(off), v) };
         }
     }
-    /// Payload bytes the slot holds.
     pub fn cap(&self) -> usize {
         self.cap
     }
 }
 
-/// The envelope fields a producer chooses; the sequence and the source are
-/// the ring's.
+/// Envelope fields the producer chooses. Sequence and source belong to the ring.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Head {
     pub ts: u64,
@@ -705,7 +690,7 @@ pub struct Head {
 }
 
 impl Writer {
-    /// The ring at `ring` laid out as `spec`, to write.
+    /// The ring at `ring`, laid out as `spec`, for writing.
     ///
     /// # Safety
     /// `ring` is the start of a ring of `spec` inside a live region the
@@ -717,17 +702,15 @@ impl Writer {
     pub fn source(&self) -> u8 {
         self.g.source
     }
-    /// Payload bytes a slot holds.
     pub fn payload(&self) -> usize {
         self.g.slot_bytes - ENV_BYTES
     }
-    /// Records claimed so far.
     pub fn head(&self) -> u64 {
         self.g.head().load(Ordering::Relaxed)
     }
 
-    /// Store one record: `fill` writes the payload. Never waits. Returns the
-    /// record's sequence number.
+    /// Store one record. `fill` writes the payload. Does not wait. Returns the
+    /// record's sequence.
     #[inline]
     pub fn publish(&self, h: &Head, fill: impl FnOnce(&mut Payload)) -> u64 {
         let s = self.g.head().fetch_add(1, Ordering::Relaxed);
@@ -735,7 +718,7 @@ impl Writer {
         s
     }
 
-    /// The store under a claimed index `s`, its envelope naming `seq`.
+    /// Store under claimed index `s`, with the envelope naming `seq`.
     #[inline]
     fn store(&self, s: u64, seq: u64, h: &Head, fill: impl FnOnce(&mut Payload)) {
         let slot = self.g.slot(s);
@@ -745,7 +728,7 @@ impl Writer {
         stamp.store(odd, Ordering::Relaxed);
         #[cfg(not(feature = "canary-no-fence"))]
         fence(Ordering::Release);
-        // The clock, source, kind, length, CPU and flags are one word: one store.
+        // Clock, source, kind, length, CPU and flags go out as one store.
         let meta = h.clock as u64
             | (self.g.source as u64) << 8
             | (h.kind as u64) << 16
@@ -759,7 +742,7 @@ impl Writer {
         }
         // SAFETY: the payload area of the claimed slot.
         fill(&mut Payload { at: unsafe { slot.add(ENV_BYTES) }, cap: self.payload() });
-        // A lapper owns the slot now: its stamp stays, this record is lost.
+        // A lapper owns the slot. Its stamp stays, and this record is lost.
         if stamp.compare_exchange(odd, odd.wrapping_add(1), Ordering::Release, Ordering::Relaxed).is_err() {
             self.g.lapped().fetch_add(1, Ordering::Relaxed);
         }
@@ -774,13 +757,12 @@ impl Writer {
         s
     }
 
-    /// Copy every record `from` still holds into this ring under its own
-    /// sequence number, so an id handed out before the copy names the same
-    /// record after it; a record of a stale sequence is copied as it is. The
-    /// records `from` no longer holds are skipped (this ring's head starts
-    /// past them). A record still being stored would be a gap, which the
-    /// caller rules out (nothing writes `from` meanwhile). Returns how many it
-    /// skipped.
+    /// Copy every record `from` still holds, under the sequence it already has,
+    /// so an id handed out before the copy names the same record after it. A
+    /// stale sequence is copied as it is. Records `from` no longer holds are
+    /// skipped, and this ring's head starts past them. A record still being
+    /// stored would leave a gap. The caller rules that out: nothing writes
+    /// `from` during the copy. Returns how many were skipped.
     ///
     /// # Safety
     /// This ring is empty and nobody else writes it, and nobody writes `from`,
@@ -807,8 +789,8 @@ impl Writer {
             let got = from.read(&mut c, &mut env, &mut buf);
             debug_assert!(got != Read::Pending, "nothing writes the ring being copied");
             if got == Read::Record || got == Read::Stale {
-                // A stale record stays stale: copied under the sequence it
-                // named, so the readers of this ring drop and count it too.
+                // A stale record stays stale. It is copied under the sequence it
+                // named, so readers of this ring drop and count it too.
                 let h = Head { ts: env.ts, clock: env.clock, kind: env.kind, len: env.len, cpu: env.cpu, flags: env.flags };
                 let n = (env.len as usize).min(buf.len());
                 let seq = if got == Read::Record { at } else { env.seq };
@@ -824,21 +806,21 @@ impl Writer {
     }
 }
 
-/// Payload bytes [`Writer::replay`] carries over: a ring whose slots hold more
-/// cannot be handed over (its producer asserts it at build time).
+/// Payload bytes [`Writer::replay`] will carry. A ring whose slots hold more
+/// cannot be handed over. Its producer asserts that at build time.
 pub const REPLAY_PAYLOAD_MAX: usize = 512;
 
-/// A test's hook between a reader's copy and its stamp re-check, where a
-/// racing producer would land (`tests/host/rings-tests` only). It is for one
-/// region: a read of another region, by another test of the same process, leaves
-/// it alone.
+/// A test hook between a reader's copy and its stamp re-check, the window a
+/// racing producer would land in. Host tests only (`tests/host/rings-tests`).
+/// It applies to one region. A read of another region, by another test in the
+/// same process, leaves the hook alone.
 #[cfg(feature = "test-hook")]
 pub mod test_hook {
     use core::sync::atomic::{AtomicUsize, Ordering};
     static HOOK: AtomicUsize = AtomicUsize::new(0);
     static FROM: AtomicUsize = AtomicUsize::new(0);
     static TO: AtomicUsize = AtomicUsize::new(0);
-    /// Call `f` (once) at the next read's window of a slot in `base..base + len`.
+    /// Call `f` once, on the next read of a slot in `base..base + len`.
     pub fn set(base: usize, len: usize, f: fn()) {
         FROM.store(base, Ordering::SeqCst);
         TO.store(base + len, Ordering::SeqCst);
@@ -859,25 +841,25 @@ pub mod test_hook {
     }
 }
 
-/// What one [`Merge::next`] found.
+/// The next merged record, or why the merge did not return one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
-    /// The oldest record of all the rings, from ring `ring`.
+    /// The oldest record across the rings, taken from ring `ring`.
     Record { ring: usize },
-    /// Every ring is drained.
+    /// Nothing left in any ring.
     Empty,
-    /// Ring `ring` has a producer mid-store at its cursor: nothing is handed
-    /// out until it finishes (or the reader [`Merge::skip`]s it).
+    /// Ring `ring` has a producer mid-store at its cursor. Nothing comes out
+    /// until that store finishes, or the reader [`Merge::skip`]s it.
     Pending { ring: usize },
-    /// Ring `ring` lapped the reader: `n` records lost.
+    /// Ring `ring` lapped the reader. `n` records are gone.
     Lost { ring: usize, n: u64 },
-    /// Ring `ring` held a record of a stale sequence: dropped.
+    /// Ring `ring` held a record of a stale sequence. It was dropped.
     Stale { ring: usize },
 }
 
-/// The one reader of a region: a cursor per ring and the next record of
-/// each, handed out oldest first. `P` is the payload bytes kept per ring (the
-/// largest slot's payload the reader cares for; a longer payload is cut).
+/// The one reader of a region. One cursor per ring, and the next record of
+/// each, returned oldest first. `P` is how many payload bytes are kept per
+/// ring, the largest slot the reader cares about. A longer payload is cut.
 #[derive(Clone, Copy)]
 pub struct Merge<const P: usize> {
     region: Region,
@@ -890,7 +872,7 @@ pub struct Merge<const P: usize> {
 }
 
 impl<const P: usize> Merge<P> {
-    /// A reader of `region` that starts at each ring's oldest record.
+    /// A reader of `region` that starts at the oldest record of each ring.
     pub fn oldest(region: Region) -> Self {
         let mut m = Merge {
             region,
@@ -911,8 +893,7 @@ impl<const P: usize> Merge<P> {
         &self.region
     }
 
-    /// The next record ring `ring` will hand out (its cursor, the buffered
-    /// record included).
+    /// Sequence ring `ring` will hand out next, counting a record already buffered.
     pub fn cursor(&self, ring: usize) -> u64 {
         if ring >= MAX_RINGS {
             return 0;
@@ -920,8 +901,8 @@ impl<const P: usize> Merge<P> {
         if self.have[ring] { self.env[ring].seq } else { self.cursor[ring] }
     }
 
-    /// Move ring `ring`'s cursor to `seq` (a sink resuming where its files
-    /// end), dropping a record it had buffered.
+    /// Move ring `ring`'s cursor to `seq`, as a sink resuming where its files
+    /// end. Drops a record that was already buffered.
     pub fn seek(&mut self, ring: usize, seq: u64) {
         if ring < self.region.rings() {
             self.cursor[ring] = seq;
@@ -929,24 +910,24 @@ impl<const P: usize> Merge<P> {
         }
     }
 
-    /// Records ring `ring` lost to laps, since this reader began.
+    /// Records ring `ring` lost to laps after this reader started.
     pub fn lost(&self, ring: usize) -> u64 {
         self.lost.get(ring).copied().unwrap_or(0)
     }
-    /// Records of ring `ring` dropped for a stale sequence, since this reader began.
+    /// Records of ring `ring` dropped for a stale sequence after this reader started.
     pub fn stale(&self, ring: usize) -> u64 {
         self.stale.get(ring).copied().unwrap_or(0)
     }
 
-    /// Give up on the record ring `ring` is pending on.
+    /// Leave behind the record ring `ring` is stuck on.
     pub fn skip(&mut self, ring: usize) {
         if ring < self.region.rings() && !self.have[ring] {
             self.cursor[ring] += 1;
         }
     }
 
-    /// The oldest record not yet handed out: its envelope into `env`, its
-    /// payload into `payload` (cut at `P` and at `payload.len()`).
+    /// The oldest record not yet returned. Envelope into `env`, payload into
+    /// `payload`, cut at `P` and at `payload.len()`.
     pub fn next(&mut self, env: &mut Envelope, payload: &mut [u8]) -> Step {
         for i in 0..self.region.rings() {
             if self.have[i] {

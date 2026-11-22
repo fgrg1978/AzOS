@@ -96,7 +96,7 @@ SURFACES = [
     ("vdso", ["const VDSO_LAYOUT", "const VDSO_TASK"], [Src(A + "vdso.rs")]),
     ("abi_types", [ABI], [Src(A + f) for f in ("time.rs", "types.rs", "foreign.rs", "nic_queue.rs",
                                                 "power.rs", "sensor_sample.rs", "trace.rs", "rt_levels.rs",
-                                                "version.rs", "fs.rs", "mem.rs", "net.rs", "personality.rs")]),
+                                                "version.rs", "fs.rs", "mem.rs", "net.rs", "personality.rs", "mobility.rs", "budget.rs")]),
     ("libsys", [ABI], [Src("crates/core/libsys/src", kinds="fn,use,const,struct,enum")]),
     ("idl", [ABI, "iface"], [Src("crates/core/idl/src/lib.rs", kinds="const"),
                         Src("", kinds="iface", grep="#[azos_interface(", roots=("crates", "userspace"),

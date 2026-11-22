@@ -30,6 +30,7 @@ azos_rings = { path = "../../../crates/core/rings", optional = true }
 # records make the durable ids sparse.
 ring = ["azos_decision/on", "dep:azos_records"]
 mem-kill-unrecorded-canary = ["azos_decision/mem-kill-unrecorded-canary"]
+reserved-rule-known-canary = ["azos_decision/reserved-rule-known-canary"]
 # The security ring's copies (gate row `decisions(seclog)`, run with a
 # configuration with SEC_LOG on): the `seclog_` tests.
 seclog = ["dep:azos_records", "dep:azos_limits"]
