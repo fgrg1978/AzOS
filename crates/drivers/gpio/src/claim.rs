@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Pins of the board's controller a kernel service holds for itself: a fan's
-//! supply switch and its tachometer input, which the thermal framework drives
-//! and reads. A `Gpio` endpoint's acting op never reaches a claimed pin,
-//! whatever capability its holder has.
+//! Pins the board controller keeps for the kernel. Thermal drives the fan
+//! supply and reads the tachometer. A `Gpio` endpoint never reaches a claimed
+//! pin, whatever capability its holder has.
 //!
-//! A claim is made once, at probe, and never released.
+//! Claimed once, at probe, and not given back.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static CLAIMED: AtomicU64 = AtomicU64::new(0);
 
-/// Claim pin `pin`. `false` when it is past the mask or claimed already.
+/// Take `pin`. `false` if it does not fit in the mask, or someone already has it.
 pub fn claim(pin: u32) -> bool {
     let Some(bit) = 1u64.checked_shl(pin) else {
         return false;
@@ -19,7 +18,7 @@ pub fn claim(pin: u32) -> bool {
     CLAIMED.fetch_or(bit, Ordering::AcqRel) & bit == 0
 }
 
-/// Is pin `pin` claimed?
+/// Whether a kernel service already holds `pin`.
 pub fn claimed(pin: u32) -> bool {
     1u64.checked_shl(pin).is_some_and(|bit| CLAIMED.load(Ordering::Acquire) & bit != 0)
 }
