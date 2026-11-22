@@ -686,6 +686,15 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_MEMINFO, DOMAIN_CREATE_PORT, PORT_BIND, PORT_POLL],
         ifaces: &[azos_devif::key::MEMCTL],
     },
+    // The accelerator example: a driver thread beside the client, doorbells
+    // on futexes over its own rings, the clock, nothing else.
+    ImageProfile {
+        image: "ACCEL.ELF",
+        syscalls: sys_nrs![SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_CAP_CLOSE],
+        audit: false,
+        ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_UPTIME],
+        ifaces: NO_IFACES,
+    },
     // The `--features azos` build (the image never carries the Linux one).
     ImageProfile {
         image: "VSBENCH.ELF",

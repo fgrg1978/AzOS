@@ -452,6 +452,9 @@ members = [
     "crates/core/sched-core",
     # Utilisation tracking, energy model, scheduler energy seams.
     "crates/core/energy",
+    # The accelerator contract and its software backend.
+    "crates/core/accel",
+    "crates/drivers/accel-soft",
     "crates/core/syscall",
     "crates/core/devhost",
     "crates/core/devhost-api",
@@ -625,6 +628,8 @@ azos_mm = { path = "crates/core/mm" }
 azos_sched = { path = "crates/core/sched" }
 azos_sched_core = { path = "crates/core/sched-core" }
 azos_energy = { path = "crates/core/energy" }
+azos_accel = { path = "crates/core/accel" }
+azos_accel_soft = { path = "crates/drivers/accel-soft" }
 azos_syscall = { path = "crates/core/syscall" }
 azos_devhost = { path = "crates/core/devhost" }
 azos_devhost_api = { path = "crates/core/devhost-api" }
