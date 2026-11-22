@@ -221,7 +221,7 @@ pub(crate) fn note_typed_denial_for(tid: u32, kind: azos_abi::cap::CapType, e: a
     let _ = note_typed_denial_recorded(tid, kind, e);
 }
 
-pub(crate) use azos_devhost::denial::durable_bucket;
+pub(crate) use azos_devhost::denial::{durable_bucket, receipt};
 
 /// [`note_typed_denial_for`], answering whether a record was handed to the
 /// recorder: `false` for a non-denial, no recorder installed, or a record

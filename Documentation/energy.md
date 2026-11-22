@@ -202,7 +202,8 @@ Policy lives in user space; the kernel enforces limits. The `Power` interface (`
 | Op | Effect |
 |---|---|
 | `shutdown`, `reboot` | orderly power-off or reboot; `once_only`, never retried |
-| `suspend` | suspend to RAM ([System suspend](#system-suspend)) |
+| `suspend` | system suspend ([System suspend](#system-suspend)) |
+| `wake_all` | end a partial wake: every frozen row thaws and `suspend` answers; `NO_RESOURCE` with no suspend running, `UNSUPPORTED` without `SUSPEND_FREEZER` |
 | `sched_hz`, `set_sched_hz` | read or set the tick rate (`POWER_SCHED_HZ_MIN`..`POWER_SCHED_HZ_MAX`, 10..10000 Hz; `BAD_ARGUMENT` outside) |
 | `set_governor` | `POLICY_GOV_FIXED` or `POLICY_GOV_DEADLINE_FLOOR` |
 | `set_opp_range` | restrict a domain to OPP indices `min..=max` |
@@ -312,24 +313,26 @@ Source: `crates/core/sched/src/smp.rs` (`cpu_offline`, `cpu_online`), `crates/co
 
 ## System suspend
 
-With Kconfig `SYSTEM_SUSPEND` (depends on `ENERGY`; unavailable on the robot, industrial and automotive presets), the `suspend` op puts the machine to RAM and returns after the resume with 0, or with a `Reason` code. The sequence is `azos_drv_power::pm::suspend::run`; the kernel supplies the steps through the `Platform` trait.
+With Kconfig `SYSTEM_SUSPEND` (depends on `ENERGY`; unavailable on the robot, industrial and automotive presets), the `suspend` op puts the machine to sleep and returns after the resume with 0, or with a `Reason` code. The sequence is `azos_drv_power::pm::suspend::run`; the kernel supplies the steps through the `Platform` trait.
 
 ```text
-gates      enabled; firmware call and resume entry present; no system power
-           assertion live; one CPU online; the caller holds a wake source
+gates      enabled; the platform can sleep and come back; no system power
+           assertion live; no row to freeze holds a live effect; one CPU
+           online; the caller holds a wake source
 record     Rule::Suspend, Admit, state ENTER
-freeze     user tasks stop being picked
-quiesce    devices go down through runtime PM
-save       CPU and interrupt state the firmware will not keep
-enter      the firmware call (PSCI SYSTEM_SUSPEND, SBI SUSP)
+freeze     user tasks stop at their next return to user mode
+quiesce    devices go down (suspend to idle: the volumes are synced only)
+save       CPU and interrupt state the sleep will not keep; a wake source
+           that fired by now undoes the steps (WakePending)
+enter      the sleep; a partial wake is recorded (state WAKE_PARTIAL), its
+           set runs, and once it is idle the machine goes down again (state
+           REDARK), until a full wake
 restore, unquiesce, thaw    in reverse
 boot clock the slept time is added to the boot offset
 record     Rule::Suspend, Admit, state RESUME
 ```
 
 A step that fails undoes the steps before it, newest first, and the suspend is refused with a `Rule::Suspend` `Refuse` record. A refusal at a gate does nothing.
-
-In this kernel every suspend is refused at the gates: riscv64 and aarch64 have no resume entry (`RESUME_ENTRY` is `None` in both `firmware.rs`), x86_64 cannot read `\_S3`, and `KernelSuspend::HAS_FREEZER` is `false`. The boot prints `[ENERGY] system suspend: not available (reason)`.
 
 | `Reason` | Code | Cause |
 |---|---|---|
@@ -338,33 +341,49 @@ In this kernel every suspend is refused at the gates: riscv64 and aarch64 have n
 | `NoResumeEntry` | 3 | the kernel has no entry point for the firmware to resume at |
 | `NoAcpiS3` | 4 | x86_64: S3 needs the DSDT's `\_S3` object, which only an AML interpreter reads |
 | `CpusOnline` | 5 | a CPU other than the caller's is online (with `CPU_HOTPLUG`, take them off first) |
-| `NoWakeSource` | 6 | the caller holds no interrupt capability |
+| `NoWakeSource` | 6 | the caller holds no interrupt capability: nothing could end the sleep |
 | `FreezeFailed` | 7 | the user tasks could not be frozen |
 | `DeviceBusy` | 8 | a device refused to go down (a live wakelock, or a failing callback) |
 | `SaveFailed` | 9 | the CPU or interrupt state could not be saved |
 | `EnterFailed` | 10 | the firmware answered with an error |
-| `NoFreezer` | 11 | the scheduler cannot hold user tasks off the CPU |
+| `NoFreezer` | 11 | the build has no freezer (Kconfig `SUSPEND_FREEZER`) |
 | `InProgress` | 12 | another suspend is running |
 | `Asserted` | 13 | a task holds a system power assertion (blockers: the live ones) |
+| `EffectLive` | 14 | a row the freeze would hold has a live effect: its Domain holds effects in the effect gate's speculation (blockers: those tasks); also refuses a redark |
+| `WakePending` | 15 | a wake source fired while the machine was going down |
 
-Codes 14 and 15 and record states 3 and 4 are reserved for a partial wake, in which a wake source thaws only the rows it names while the rest of the machine stays frozen. They are constants, not `Reason` variants: `Reason::of` answers `None` for 14 and 15, and no step writes states 3 or 4.
+The record states are `ENTER` (1), `RESUME` (2, the milliseconds slept above the low byte), `WAKE_PARTIAL` (3, the woken root row's topology index plus one above the low byte; also written for each widen, with the widened row) and `REDARK` (4, the milliseconds the set was up above the low byte). A redark refused by a live effect is a `Refuse` record of state `REDARK`, reason 14, and the machine comes up in full.
 
-| Reserved | Value | Meaning once used |
-|---|---|---|
-| `reserved_reason::EFFECT_LIVE` | 14 | a row the suspend would leave frozen holds a live effect (a non-Safe effect in flight, or an effect lease it must renew) |
-| `reserved_reason::WAKE_PENDING` | 15 | a wake source fired while the machine was going down; the steps taken are undone |
-| `reserved_state::WAKE_PARTIAL` | 3 | a wake source thawed its rows while the rest stayed frozen; the woken row's topology index above the low byte |
-| `reserved_state::REDARK` | 4 | the woken rows went idle and the machine went back down without a full resume; the time up, in milliseconds, above the low byte |
+### The freezer
 
-The topology keys that will name what a wake source thaws are reserved too: `thaws` on an interrupt or input-stream grant and `wakes` on a timer activity ([static-topology.md](design/static-topology.md#reserved-keys)).
+Kconfig `SUSPEND_FREEZER` (`azos_sched::scheduler::freezer`, the rule in `crates/core/sched/src/freeze_rule.rs`). While a freeze is on, a user task whose topology row is not thawed stops at its next return to user mode, after a syscall or an interrupt taken from user mode (a safe point: no kernel lock held), and waits there until its row thaws. Kernel tasks never return to user mode and are never stopped. Off, every freeze point is one load of a constant.
 
-**System power assertions** (`azos_energy::assertion`, the `powerassert` endpoint, `azos_devif::power_assert::PowerAssert`): the machine-wide form of a device wakelock. `hold(reason, ttl_ms)` (`WRITE`) keeps the machine out of system suspend; the owner is the calling task, the reason the holder's code (recorded, never interpreted), the timeout at most `POWER_ASSERTION_TTL_MAX_MS`, and each task holds at most `POWER_ASSERTIONS_PER_TASK` (16 in all). `release(id)` (`WRITE`) gives it back, its owner only; `stats(sel)` (`READ`) reads the counters. A refusal and a lapse (released by the kernel at the timeout, the holder silent) are `power-assertion` decision records. A separate endpoint from `power`, whose `WRITE` is the shutdown. User: `PKGD.ELF` holds one around every request it serves (reason `REASON_PACKAGE`).
+A task woken while frozen runs when its wake is a wake source of the signed topology: its own timer for the task of a `wakes` timer activity, an event on a port or ring for the holder of a `thaws` grant. That source's wake set thaws (its root's signed `wake_closure`, the holder added) and the suspend sequence records a partial wake. A task called over fast IPC by a task of a thawed row thaws its own row (the set widens, recorded the same way). Anything else parks; the holder of a timer source parks on its period, so its timer still wakes the machine.
 
-In the kernel's platform (`KernelSuspend`), wake sources are the interrupt capabilities of the caller's table; `quiesce` takes every device a kernel driver is bound to down through its driver record, newest bind first, all or nothing, and a bound driver without power ops refuses the suspend (see [drivers.md](drivers.md#driver-records); the ring-3 half is the power service's, before it asks). Before the devices, every mounted volume is synced and FAT32's write-back (`fs-wb`) is held until the resume. Only virtio-blk, virtio-rng and virtio-net have power ops today, so a machine with any other kernel driver bound (the VisionFive 2's and the K1's GPIO, I2C, watchdog and microSD, the Raspberry Pis' PM watchdog, mailbox and DWC2, NVMe, AHCI, the Intel NICs, xHCI, virtio-input, -gpu and -snd) refuses with `DeviceBusy`; the pinned records (interrupt controllers, console, PCI host) are stateless only while `enter` cannot succeed, since a real suspend to RAM loses the interrupt controllers' distributor state; `clocks` has no persistent clock, so a sleep the counter did not count is not known and is not invented. The associated constant `KernelSuspend::HAS_FREEZER` (`false`: no dispatch path skips a frozen task) selects the freeze step: `support()` returns `Reason::NoFreezer` after the firmware and resume-entry checks, and `freeze` returns an error. A refusal at that gate leaves a record like any other.
+Two things end the sleep in full (every row thaws and `suspend` answers): an interrupt on a line the caller of `suspend` binds (its interrupt capabilities are the wake sources the `NoWakeSource` gate counts), and the `Power` op `wake_all` (`WRITE`), which a woken row calls when the user wants the whole machine. The topology's sources only thaw their sets.
+
+### Suspend to idle
+
+Kconfig `SUSPEND_TO_IDLE` (depends on `SUSPEND_FREEZER`; on for the desktop, IoT-HMI and wearable presets with suspend). The sleep is the last CPU's idle: the caller of `suspend` waits in the kernel, every user row is frozen, and the idle governor takes the CPU to its deepest enterable state until an interrupt. No resume entry and no ACPI are needed, so it is the one sleep all three ISAs enter. `quiesce` only makes the mounted volumes durable: every kernel device stays up, so a woken row's I/O is served, and `save` masks nothing, so the wake lines stay armed. A partial wake runs until every task of its set has been blocked for `WAKE_REDARK_IDLE_MS` with no system power assertion live; then the set is frozen again (redark).
+
+Without `SUSPEND_TO_IDLE` the sleep is the firmware call (PSCI `SYSTEM_SUSPEND`, SBI `SUSP`), refused today: riscv64 and aarch64 have no resume entry (`RESUME_ENTRY` is `None` in both `firmware.rs`) and x86_64 cannot read `\_S3`. The boot prints `[ENERGY] system suspend: available` or `not available (reason)`.
+
+Not covered yet:
+
+- kernel devices do not go down in suspend to idle (a per-record resume on first use needs a hook in each driver's submit path);
+- effect leases have no runtime table in the kernel, so `EffectLive` counts the effect gate's held effects only (Kconfig `EFFECT_SPECULATION`);
+- a device wakelock of a ring-3 driver is not seen by the kernel, so it does not hold a redark;
+- a widen reaches a server woken from its receive by a fast-IPC call; a call over a slow endpoint (a port wake), a call to a server already parked at its freeze point, and a kernel call into a ring-3 driver (no row) do not widen;
+- any timer wake of a timer source's holder thaws its set, so `period_ms` does not bound how often the machine wakes;
+- the volumes are synced after the freeze, so a ring-3 driver the sync needs must be in no frozen row.
+
+**System power assertions** (`azos_energy::assertion`, the `powerassert` endpoint, `azos_devif::power_assert::PowerAssert`): the machine-wide form of a device wakelock. `hold(reason, ttl_ms)` (`WRITE`) keeps the machine out of system suspend, and a woken set up (no redark while one is live); the owner is the calling task, the reason the holder's code (recorded, never interpreted), the timeout at most `POWER_ASSERTION_TTL_MAX_MS`, and each task holds at most `POWER_ASSERTIONS_PER_TASK` (16 in all). `release(id)` (`WRITE`) gives it back, its owner only; `stats(sel)` (`READ`) reads the counters. A refusal and a lapse (released by the kernel at the timeout, the holder silent) are `power-assertion` decision records. A separate endpoint from `power`, whose `WRITE` is the shutdown. User: `PKGD.ELF` holds one around every request it serves (reason `REASON_PACKAGE`).
+
+In the kernel's platform (`KernelSuspend`), wake sources are the interrupt capabilities of the caller's table and the topology's `thaws` and `wakes` sources. The firmware sleep's `quiesce` takes every device a kernel driver is bound to down through its driver record, newest bind first, all or nothing, and a bound driver without power ops refuses the suspend (see [drivers.md](drivers.md#driver-records); the ring-3 half is the power service's, before it asks). Before the devices, every mounted volume is synced and FAT32's write-back (`fs-wb`) is held until the resume. Only virtio-blk, virtio-rng and virtio-net have power ops today, so a machine with any other kernel driver bound (the VisionFive 2's and the K1's GPIO, I2C, watchdog and microSD, the Raspberry Pis' PM watchdog, mailbox and DWC2, NVMe, AHCI, the Intel NICs, xHCI, virtio-input, -gpu and -snd) refuses with `DeviceBusy`; the pinned records (interrupt controllers, console, PCI host) are stateless only while the firmware sleep cannot succeed, since a real suspend to RAM loses the interrupt controllers' distributor state; `clocks` has no persistent clock, so a sleep the counter did not count is not known and is not invented.
 
 On a resume where the monotonic counter stopped, `slept_ns` (the persistent clock's advance minus the monotonic clock's) is added to the boot offset with `vdso_add_suspended`, so `CLOCK_BOOTTIME` includes the sleep ([time.md](time.md)).
 
-Source: `crates/drivers/power/src/pm/suspend.rs`, `crates/drivers/power/src/pm.rs`, `kernel/src/boot/energy.rs` (`KernelSuspend`, `install_suspend`, `enter_firmware`), `arch/x86_64/src/firmware/suspend.rs`, `config/arch/Kconfig.platform` (`SYSTEM_SUSPEND`), `crates/core/devif/src/power.rs` (`Power::suspend`).
+Source: `crates/drivers/power/src/pm/suspend.rs`, `crates/drivers/power/src/pm.rs`, `kernel/src/boot/energy.rs` (`KernelSuspend`, `install_suspend`, `install_wake_sources`, `enter_firmware`), `crates/core/sched/src/freezer.rs`, `crates/core/sched/src/freeze_rule.rs`, `kernel/src/trap/syscall.rs` and `kernel/src/trap/kernel.rs` (the freeze points), `arch/x86_64/src/firmware/suspend.rs`, `config/arch/Kconfig.platform` (`SYSTEM_SUSPEND`, `SUSPEND_FREEZER`, `SUSPEND_TO_IDLE`, `SUSPEND_WAKE_SOURCES`, `SUSPEND_WAKE_CLOSURE`, `WAKE_REDARK_IDLE_MS`), `crates/core/devif/src/power.rs` (`Power::suspend`, `Power::wake_all`).
 
 ## Battery
 

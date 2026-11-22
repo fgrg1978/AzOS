@@ -4001,7 +4001,7 @@ mod image_profiles {
         const WRAPPER: &str = include_str!("../../../../userspace/rustc_stable_metadata.py");
         let def = MAKEFILE
             .lines()
-            .find(|l| l.starts_with("USPACE_BUILD :="))
+            .find(|l| l.starts_with("USPACE_BUILD :=") || l.starts_with("USPACE_BUILD ="))
             .expect("the Makefile defines no USPACE_BUILD");
         assert!(
             def.contains("RUSTC_WRAPPER='$(CURDIR)/userspace/rustc_stable_metadata.py' $(BUILDQ_BIN) $(CARGO) +$(RUST_CHANNEL) build --release"),

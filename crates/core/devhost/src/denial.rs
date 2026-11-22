@@ -67,6 +67,12 @@ pub fn durable_bucket(tid: u32) -> u32 {
     if dom != 0 { dom } else { tid }
 }
 
+/// The receipt of `tid` for its refusal `seq` (`azos_sched::domain::hand_out`).
+pub fn receipt(tid: u32, seq: u64) -> u64 {
+    let dom = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
+    azos_sched::domain::hand_out(dom, tid, seq)
+}
+
 /// [`recorded`], for a caller that does not report whether it was.
 #[inline(never)]
 pub fn note(tid: u32, kind: CapType, e: CapError) {

@@ -260,3 +260,26 @@ config DECISION_VIEW_ROWS
       into; its frame budget follows this number). Raise it to keep more
       decisions listable from ring 3; `why <id>` in the recovery console and
       the kernel's query read the ring and the journal, not this view.
+
+config DECISION_OWN_IDS
+    bool "Explainable decision records: a refusal hands back its Domain's own id"
+    depends on DECISION_RECORDS_DEV || DECISION_REFUSALS_DURABLE
+    # Wherever records are kept a refused task gets a receipt to quote.
+    default y if DECISION_REFUSALS_DURABLE || DECISION_RECORDS_DEV
+    help
+      A refusal that answers its caller with a receipt (the counter-offer of
+      a call refused at admission, in words[0] of SYS_IPC_CALL's descriptor
+      and of an OP_CALL window; a held or committed motor effect refused by
+      the effect gate; a pledge refusal) answers with the next number of the
+      caller's Domain, from 1, and writes it to the caller's per-task vDSO
+      page (VTP_LAST_DECISION) when the task mapped it. The kernel keeps the
+      pair (the Domain's number, the record) for the newest
+      DECISION_VIEW_ROWS / 2 of them (azos_decision::owned) and publishes them
+      in the admin introspection region (`decisions/owned/<n>`), where the
+      decision server finds the record for a holder of the call right on
+      endpoint.decisions (`why own TID ID`).
+
+      Off: those refusals answer 0 and the page keeps 0. In neither case is
+      a record's own id handed to the task. Costs one atomic add on the Domain, five stores into the table and one
+      into the page per receipt handed back, and DECISION_VIEW_ROWS x 16
+      bytes of table and as many in the admin region.

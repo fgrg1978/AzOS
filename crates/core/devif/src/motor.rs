@@ -166,7 +166,8 @@ pub trait Motor {
     /// stands now, and the effect kept in the caller's Domain until
     /// [`Motor::spec_end`]. Answers the number held; `REFUSED` when the gate
     /// would refuse it now, `NO_RESOURCE` at the Domain's limit, each with
-    /// the decision record id of the refusal as the value. A stop
+    /// the caller's receipt for the refusal as the value (its Domain's own
+    /// id, as `VTP_LAST_DECISION` of the vDSO task page carries it). A stop
     /// (brake, coast, duty 0) is never held: it is carried out at once, as
     /// `drive` does. Needs `WRITE`; `UNSUPPORTED` without Kconfig
     /// `EFFECT_SPECULATION`.
@@ -184,7 +185,7 @@ pub trait Motor {
     /// `[issued << 48 | dropped << 32 | step << 16 | flags, receipt]`, each
     /// count 16 bits: `step` is the one the chain stopped at (`0xFFFF` if
     /// none), `flags` bit 0 the chain's deadline had passed, `receipt` the
-    /// refusal's decision record id. Needs
+    /// caller's receipt for the refusal (its Domain's own id). Needs
     /// `WRITE`; `UNSUPPORTED` without Kconfig `EFFECT_SPECULATION`.
     // Sized for up to 32 held drives (Kconfig EFFECT_SPEC_HELD's range), each
     // replayed at the `drive` bound (2 ms, 200 us); the kernel build asserts it.

@@ -28,7 +28,11 @@ board (`config/axes/Kconfig.build`):
 |----------------|---------|----------|
 | `SECURE_BOOT_ENFORCED` | `y` unless `BUILD_TYPE_DEV`; forced on `BUILD_TYPE_CERTIFIABLE` | Refusing an unverified kernel image at boot and at OTA install |
 | `LINK_PROVISIONING_ENFORCED` | `y` unless `BUILD_TYPE_DEV` (robot domain only; forced on in certifiable builds) | No boot without a link key, no handshake on an unseeded pool; on a robot the kernel initialises the UART line itself (whether or not the network is built), latches the e-stop when the SoC UART does not answer, and takes only e-stop frames from it |
-| `CONSOLE_LOCKDOWN` | `n` | No recovery console; every authority-table row checked |
+| `CONSOLE_LOCKDOWN` | `y` unless `DEV_RELAXED_ACCESS`, `MICRO` or `CONSOLE_PROGRAM_NONE` (the kernel shell is then the console by choice) | No recovery console; the user shell is unprivileged |
+| `CONSOLE_LOGIN` | `y` unless `DEV_RELAXED_ACCESS`, where the native shell is the console program | The shell starts only after a secure-attention login once the signed topology enrols a user |
+| `SSHD` | `n` in every profile | The SSH server. With it on, admission refuses a topology that starts its row with no `[login.NAME]` row |
+| `MCP_OPERATOR_WARRANT_CONSOLE` | `n`; `y` in the development profile | The MCP operator's warrant printed on the console at boot |
+| `DEV_RELAXED_ACCESS` | `y` on `BUILD_TYPE_DEV` with the general posture; not available otherwise | The development profile of the four rows above, announced by a `[SECURITY] DEVELOPMENT ACCESS` banner at every boot |
 | `TOPOLOGY_SOURCE` | signed required unless `BOARD_QEMU`, where a missing set boots the built-in topology | Where task grants come from |
 | `TOPOLOGY_NEVERALLOW`, `TOPOLOGY_BIND_DEVICE`, `TOPOLOGY_COUNTER_FLOOR` | `y` | The topology admission checks named below |
 | `KASLR` | `probe`; `require` on `SECURITY_HARDENED` and certifiable builds | Kernel image randomization |
@@ -39,8 +43,25 @@ board (`config/axes/Kconfig.build`):
 and confidential postures) implies the first three `y`. The gate's canary
 builds (cargo features named `*-canary`, and on a development build with
 Kconfig `CANARY_RUNTIME` a `canary=` kernel argument) switch single checks off
-on purpose, `topo-verify-skip-canary` the topology signature among them; no
-build script refuses a canary feature in a release build.
+on purpose, `topo-verify-skip-canary` the topology signature among them. A
+cargo canary feature is refused at build time outside `BUILD_TYPE_DEV`:
+`tools/build/kconfig_to_cargo.py --select` rejects the hook and
+`kernel/build.rs` stops a kernel built with one, so a release or certifiable
+image cannot carry it.
+
+**Secure by default.** The doors an automated attacker tries first start shut.
+A release image has no kernel console (`CONSOLE_LOCKDOWN`), puts the shell
+behind a login (`CONSOLE_LOGIN`), has no SSH server unless a profile asks for
+it, and prints no MCP operator warrant on the console. Where the SSH server is
+on, its row starts only in a topology with at least one `[login.NAME]` row:
+admission refuses the combination (`ssh-row-needs-login`, an `always` rule; so
+a build with `SSHD` on boots a signed topology that enrols a user, not the
+built-in one), and the server leaves its port closed when it finds no login.
+The development profile (`DEV_RELAXED_ACCESS`) turns the console, login and
+warrant defaults the other way, so a QEMU row can drive the node; it
+exists only on a `BUILD_TYPE_DEV` image with the general posture, never in
+Hardened or above, and every boot of it prints a `[SECURITY] DEVELOPMENT ACCESS`
+banner.
 
 ## Isolation model
 
@@ -171,10 +192,12 @@ the table in the kernel image; a topology file cannot add one. A refusal is
 shutdown, `ota rollback` and `config set` to `WRITE` on the `power`, `ota` or
 `config` endpoint. Ring-3 tools are checked per op against the calling image's
 own capability. The recovery console is seeded with `WRITE` on the `power`,
-`config` and `ota` endpoints; its `reboot` and `shutdown` are checked against
-that on every build, while `ota rollback` and `config set watchdog_ms` are
-checked only under Kconfig `CONSOLE_LOCKDOWN` (default `n`), which also leaves
-the recovery console out entirely.
+`config` and `ota` endpoints; its `reboot`, `shutdown`, `config set` (any key),
+`ota rollback`, `ota recv` and `ota keys apply` are all checked against that on
+every build. The console's `crash clear`, `swap` and `dhcp` have no endpoint to
+be checked against yet. Under
+Kconfig `CONSOLE_LOCKDOWN` (default `y` outside the development profile) the
+recovery console is left out entirely.
 
 **Refusals leave records.** A refused typed call is recorded as
 `Rule::CapDenial` (verdict `deny`). It also reaches the durable flight recorder,

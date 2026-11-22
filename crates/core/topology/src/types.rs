@@ -458,8 +458,10 @@ pub struct TaskSpec<'a> {
     /// `lx_class = "<class>"` in the row: the row is the
     /// server of a Linux driver class (`lxsrv-<class>`), and the kernel starts
     /// it only once the hardware bus has bound a device one of that class's
-    /// ids matched (`azos_hwbus::Bus::linux_class_wanted`). Empty unless
-    /// declared: every other row starts as `start` says.
+    /// ids matched (`azos_hwbus::Bus::foreign_class_bound`). Empty unless
+    /// declared: every other row starts as `start` says. Only with the lx
+    /// environment (feature `foreign-drivers-lx`); without it the key is refused.
+    #[cfg(feature = "foreign-drivers-lx")]
     pub lx_class: MaybeStr<'a>,
     /// Start of this row's names in the imports pool.
     pub imports_start: u32,
@@ -564,6 +566,12 @@ pub struct TaskSpec<'a> {
     /// signer whose ceiling has [`SignerSpec::auditor`]. `false` unless
     /// declared.
     pub auditor: bool,
+    /// `export_decisions = true` in the row: the decision records of the
+    /// row's Domain may leave the machine through a gateway (`RPCSRV.ELF`,
+    /// `ZENOHD.ELF`, `MCPD.ELF`, which read through an export-only right). A
+    /// Domain that does not say so keeps its records on the machine. `false`
+    /// unless declared.
+    pub export_decisions: bool,
     /// `start = "lazy"` in the row (Kconfig `LAZY_START`): `start` is `true`
     /// too, but the component manager spawns the row only when a call arrives
     /// on an endpoint it serves, not at boot. Only a best-effort row that
@@ -629,26 +637,16 @@ pub const fn foreign_row_may_hold(kind: CapKind) -> bool {
     matches!(kind, CapKind::Node)
 }
 
-/// The sensor types a `sensor.<n>` target names (`azos_devif::sensor::TYPES`).
-pub const LX_SERVER_SENSOR_TYPES: u32 = 10;
+/// The registry's interfaces an `lx_class` row may be granted without `WRITE`:
+/// those read the world and move nothing.
+#[cfg(feature = "foreign-drivers-lx")]
+pub const LX_SERVER_READS: &[&str] = &["entropy", "sensor", "clock", "time"];
 
-/// Is `target` an interface of the registry an `lx_class` row may be granted
-/// without `WRITE`, spelled as the registry spells it? Those read the world and
-/// move nothing: `entropy`, `sensor.<n>`, `clock` and `time`. Restated from
-/// `azos_devif` (`IFACES`, `parse_target`), which this crate does not depend
-/// on: its shared-region words need 64-bit atomics and AzOS-micro links this
-/// crate. `tests/host/topology-tests` holds it to `azos_devif::parse_target`.
+/// Is `target` one of [`LX_SERVER_READS`], spelled as the registry spells it
+/// (`azos_devif::parse_target`: `sensor.<n>` below `azos_devif::sensor::TYPES`)?
+#[cfg(feature = "foreign-drivers-lx")]
 pub fn lx_server_reads(target: &str) -> bool {
-    let (name, rest) = target.split_once('.').unwrap_or((target, ""));
-    match name {
-        "entropy" | "clock" | "time" => rest.is_empty(),
-        "sensor" => match rest.strip_prefix("0x") {
-            Some(h) => u32::from_str_radix(h, 16),
-            None => rest.parse(),
-        }
-        .is_ok_and(|n| n < LX_SERVER_SENSOR_TYPES),
-        _ => false,
-    }
+    azos_devif::parse_target(target).is_some_and(|(i, _)| LX_SERVER_READS.contains(&i.name))
 }
 
 /// May a Linux driver server's row hold `c`? An allowlist: a directory tree
@@ -659,6 +657,7 @@ pub fn lx_server_reads(target: &str) -> bool {
 /// else is an effect or an authority the server, which hosts third-party
 /// module code, must not hold: any other interface or task endpoint, a launch
 /// grant, a device register or line, a queue, a port or any other memory object.
+#[cfg(feature = "foreign-drivers-lx")]
 fn lx_server_may_hold(c: &CapSpec<'_>) -> bool {
     match c.kind {
         CapKind::Node => c.target.as_bytes().starts_with(b"/"),
@@ -675,6 +674,7 @@ fn lx_server_may_hold(c: &CapSpec<'_>) -> bool {
 /// Is `target` the shared region of one USB class, `usb.<class>` (`usb.serial`,
 /// `usb.hid`), spelled as `azos_ipc::kregion::TARGET_USB_HID` spells the
 /// first? The class is a driver-class word, as `lx_class` takes.
+#[cfg(feature = "foreign-drivers-lx")]
 fn lx_server_usb_region(target: &str) -> bool {
     target.strip_prefix("usb.").is_some_and(|class| {
         !class.is_empty()
@@ -740,6 +740,7 @@ impl<'a> TaskSpec<'a> {
             restart: RestartPolicy::OnFailure,
             abi: PersonalityId::NATIVE,
             timer_slack: false,
+            #[cfg(feature = "foreign-drivers-lx")]
             lx_class: MaybeStr::from_bytes(&[]),
             imports_start: 0,
             imports_count: 0,
@@ -758,6 +759,7 @@ impl<'a> TaskSpec<'a> {
             time_protection: false,
             mem_pages_max: 0,
             auditor: false,
+            export_decisions: false,
             lazy: false,
         }
     }
@@ -881,6 +883,8 @@ pub struct Topology<'a> {
     /// `[login.NAME]` rows of `CAPS.TOML`.
     logins: [LoginSpec<'a>; MAX_LOGINS],
     logins_len: u8,
+    /// Read from a `CAPS.TOM` (a signed file), not built in.
+    pub(crate) parsed: bool,
     /// `[volume.NAME]` rows of `CAPS.TOML`.
     volumes: [VolumeSpec<'a>; MAX_VOLUMES],
     volumes_len: u8,
@@ -915,6 +919,10 @@ pub struct Topology<'a> {
     islands: Table<IslandSpec<'a>, MAX_ISLANDS>,
     /// `[activity.NAME]` rows.
     activities: Table<ActivitySpec<'a>, MAX_ACTIVITIES>,
+    /// The wake sources: `thaws` grants and `wakes` activities.
+    wakes: Table<WakeSpec<'a>, MAX_WAKE_SOURCES>,
+    /// The `wake_closure` of each root row that carries one.
+    closures: Table<ClosureSpec<'a>, MAX_WAKE_SOURCES>,
     /// `[numa.NAME]` rows.
     numas: Table<NumaSpec<'a>, MAX_NUMA>,
     /// `[envelope.NAME]` rows.
@@ -2365,6 +2373,10 @@ table_limits! {
     ISLAND_WAKE = TOPOLOGY_ISLAND_WAKE;
     /// `[activity.NAME]` rows (Kconfig `TOPOLOGY_MAX_ACTIVITIES`).
     MAX_ACTIVITIES = TOPOLOGY_MAX_ACTIVITIES;
+    /// Wake sources one topology names (Kconfig `SUSPEND_WAKE_SOURCES`).
+    MAX_WAKE_SOURCES = SUSPEND_WAKE_SOURCES;
+    /// Rows one `wake_closure` lists (Kconfig `SUSPEND_WAKE_CLOSURE`).
+    WAKE_CLOSURE_MAX = SUSPEND_WAKE_CLOSURE;
     /// `[numa.NAME]` rows (Kconfig `TOPOLOGY_MAX_NUMA`).
     MAX_NUMA = TOPOLOGY_MAX_NUMA;
     /// `[envelope.NAME]` rows (Kconfig `TOPOLOGY_MAX_ENVELOPES`).
@@ -2678,6 +2690,79 @@ impl<'a> ActivitySpec<'a> {
         Self { name: MaybeStr::from_bytes(&[]), task: MaybeStr::from_bytes(&[]), trigger: ActivityTrigger::Idle, period_ms: 0 }
     }
 }
+
+/// What a wake source is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WakeKind {
+    /// An interrupt grant (`irq.<N>`, `msi.<k>`) with `thaws`.
+    Irq,
+    /// The `input.events` grant with `thaws`.
+    Input,
+    /// A timer `[activity.NAME]` with `wakes = true`.
+    Timer,
+}
+
+/// One wake source: the row that takes it, the row it thaws, the grant it
+/// sits on (empty for a timer) and a timer's period.
+///
+/// Consumed by the freezer of a system suspend (`azos_sched::scheduler::freezer`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WakeSpec<'a> {
+    /// What the source is.
+    pub kind: WakeKind,
+    /// The row that takes the source: the grant's row, the activity's task.
+    pub holder: MaybeStr<'a>,
+    /// The row it thaws: `thaws`, or the activity's task.
+    pub root: MaybeStr<'a>,
+    /// The grant's target; empty for a timer.
+    pub target: MaybeStr<'a>,
+    /// A timer's period; 0 for the others.
+    pub period_ms: u32,
+}
+
+impl<'a> WakeSpec<'a> {
+    /// An empty placeholder.
+    pub const fn empty() -> Self {
+        Self {
+            kind: WakeKind::Timer,
+            holder: MaybeStr::from_bytes(&[]),
+            root: MaybeStr::from_bytes(&[]),
+            target: MaybeStr::from_bytes(&[]),
+            period_ms: 0,
+        }
+    }
+}
+
+/// A root row's `wake_closure`: the rows a partial wake of it thaws, as the
+/// signing tool computed them, the root first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ClosureSpec<'a> {
+    /// The row that carries it.
+    pub root: MaybeStr<'a>,
+    /// The rows, in `rows[..len]`.
+    pub rows: [MaybeStr<'a>; WAKE_CLOSURE_MAX],
+    /// Entries of `rows` in use.
+    pub len: u8,
+}
+
+impl<'a> ClosureSpec<'a> {
+    /// An empty placeholder.
+    pub const fn empty() -> Self {
+        Self { root: MaybeStr::from_bytes(&[]), rows: [MaybeStr::from_bytes(&[]); WAKE_CLOSURE_MAX], len: 0 }
+    }
+
+    /// The rows listed.
+    pub fn rows(&self) -> &[MaybeStr<'a>] {
+        &self.rows[..self.len as usize]
+    }
+}
+
+/// Words of a [`WakeSet`]: one bit per row, rows numbered from 1 as the
+/// kernel numbers them (topology index + 1).
+pub const WAKE_SET_WORDS: usize = (MAX_TASKS + 1).div_ceil(64);
+
+/// A set of rows, bit `i + 1` for the task row at index `i`.
+pub type WakeSet = [u64; WAKE_SET_WORDS];
 
 /// One `[numa.NAME]` row: a memory node and the CPUs
 /// attached to it. Where firmware describes the nodes (SRAT, devicetree) the
@@ -3093,6 +3178,169 @@ impl<'a> Topology<'a> {
         self.activities.as_slice()
     }
 
+    /// The wake sources, in file order.
+    pub fn wakes(&self) -> &[WakeSpec<'a>] {
+        self.wakes.as_slice()
+    }
+
+    /// The declared `wake_closure` of root row `root`.
+    pub fn closure_of(&self, root: &[u8]) -> Option<&ClosureSpec<'a>> {
+        self.closures.as_slice().iter().find(|c| c.root.as_bytes() == root)
+    }
+
+    /// Add a wake source. `Err(DuplicateRow(Wake))` past `MAX_WAKE_SOURCES`
+    /// or for a holder that names the same grant twice; `BadRow(Wake)` for an
+    /// empty or too long name.
+    pub fn push_wake(&mut self, spec: WakeSpec<'a>) -> Result<(), AdmissionError> {
+        let name_ok = |n: &MaybeStr<'a>| !n.is_empty() && n.as_bytes().len() <= MAX_TASK_NAME_LEN;
+        if !name_ok(&spec.holder) || !name_ok(&spec.root) {
+            return Err(AdmissionError::BadRow(RowKind::Wake));
+        }
+        if self.wakes().iter().any(|w| w.holder == spec.holder && w.kind == spec.kind && w.target == spec.target)
+            || !self.wakes.push(spec)
+        {
+            return Err(AdmissionError::DuplicateRow(RowKind::Wake));
+        }
+        Ok(())
+    }
+
+    /// Set the `wake_closure` of the task pushed last.
+    pub fn set_last_task_closure(&mut self, rows: &[MaybeStr<'a>]) -> Result<(), AdmissionError> {
+        let Some(root) = self.tasks().last().map(|t| t.name) else { return Err(AdmissionError::BadRow(RowKind::Wake)) };
+        if rows.is_empty() || rows.len() > WAKE_CLOSURE_MAX || self.closure_of(root.as_bytes()).is_some() {
+            return Err(AdmissionError::BadRow(RowKind::Wake));
+        }
+        let mut c = ClosureSpec { root, ..ClosureSpec::empty() };
+        c.rows[..rows.len()].copy_from_slice(rows);
+        c.len = rows.len() as u8;
+        if !self.closures.push(c) {
+            return Err(AdmissionError::DuplicateRow(RowKind::Wake));
+        }
+        Ok(())
+    }
+
+    /// The index of task row `name`.
+    fn task_index(&self, name: &[u8]) -> Option<usize> {
+        self.tasks().iter().position(|t| t.name.as_bytes() == name)
+    }
+
+    /// The rows task row `r` calls: the servers of its endpoint grants, of
+    /// its imports and receives, and the writers of the streams it reads.
+    pub fn calls_of(&self, r: usize, mut out: impl FnMut(usize)) {
+        let Some(task) = self.tasks().get(r) else { return };
+        let serves = |want: &[u8]| {
+            self.tasks().iter().position(|t| {
+                self.caps_of(t).iter().any(|c| {
+                    c.kind == CapKind::Endpoint && c.perms.contains(CapPerms::READ) && endpoint_target(c) == Some(want)
+                })
+            })
+        };
+        for c in self.caps_of(task) {
+            if c.kind == CapKind::Endpoint && !c.perms.contains(CapPerms::READ) {
+                if let Some(s) = endpoint_target(c).and_then(serves) {
+                    out(s);
+                }
+            }
+            if c.kind == CapKind::MemObj && c.target.as_bytes().starts_with(b"stream.") && c.perms.contains(CapPerms::READ) {
+                let writer = self.tasks().iter().position(|t| {
+                    self.caps_of(t).iter().any(|w| {
+                        w.kind == CapKind::MemObj && w.target == c.target && w.perms.contains(CapPerms::WRITE)
+                    })
+                });
+                if let Some(w) = writer {
+                    out(w);
+                }
+            }
+        }
+        for n in self.imports_of(task).iter().chain(self.receives_of(task)) {
+            if let Some(s) = serves(n.as_bytes()) {
+                out(s);
+            }
+        }
+    }
+
+    /// The closure of task row `root` over [`Topology::calls_of`].
+    pub fn wake_closure(&self, root: usize) -> WakeSet {
+        let mut set = [0u64; WAKE_SET_WORDS];
+        let n = self.tasks().len();
+        if root >= n {
+            return set;
+        }
+        let bit = |r: usize| ((r + 1) / 64, 1u64 << ((r + 1) % 64));
+        let (w, b) = bit(root);
+        set[w] |= b;
+        // To a fixed point: no stack of rows, so a server topology's
+        // admission does not need one on the kernel stack.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for r in 0..n {
+                let (w, b) = bit(r);
+                if set[w] & b == 0 || (cfg!(feature = "wake-closure-canary") && r != root) {
+                    continue;
+                }
+                self.calls_of(r, |s| {
+                    let (w, b) = bit(s);
+                    if set[w] & b == 0 {
+                        set[w] |= b;
+                        changed = true;
+                    }
+                });
+            }
+        }
+        set
+    }
+
+    /// The set a wake source thaws: its root's declared closure (the
+    /// computed one for a topology that declares none), with the holder.
+    /// `None` for a source whose rows do not exist.
+    pub fn wake_set(&self, w: &WakeSpec<'a>) -> Option<WakeSet> {
+        let holder = self.task_index(w.holder.as_bytes())?;
+        let root = self.task_index(w.root.as_bytes())?;
+        let mut set = match self.closure_of(w.root.as_bytes()) {
+            Some(c) => {
+                let mut s = [0u64; WAKE_SET_WORDS];
+                for n in c.rows() {
+                    let b = self.task_index(n.as_bytes())? + 1;
+                    s[b / 64] |= 1 << (b % 64);
+                }
+                s
+            }
+            None => self.wake_closure(root),
+        };
+        let b = holder + 1;
+        set[b / 64] |= 1 << (b % 64);
+        Some(set)
+    }
+
+    /// The wake checks: every source's rows exist, every declared closure
+    /// holds its root and names rows that exist, and is closed: a row in it
+    /// calls no row outside it (`WakeSetOpen`).
+    fn wake_admission(&self) -> Result<(), AdmissionError> {
+        for w in self.wakes() {
+            if self.task_index(w.holder.as_bytes()).is_none() || self.task_index(w.root.as_bytes()).is_none() {
+                return Err(AdmissionError::BadRow(RowKind::Wake));
+            }
+        }
+        for c in self.closures.as_slice() {
+            let has = |b: usize| c.rows().iter().any(|n| self.task_index(n.as_bytes()) == Some(b));
+            let root = self.task_index(c.root.as_bytes()).ok_or(AdmissionError::BadRow(RowKind::Wake))?;
+            if !has(root) || c.rows().iter().any(|n| self.task_index(n.as_bytes()).is_none()) {
+                return Err(AdmissionError::BadRow(RowKind::Wake));
+            }
+            let mut open = false;
+            for n in c.rows() {
+                if let Some(r) = self.task_index(n.as_bytes()) {
+                    self.calls_of(r, |s| open |= !has(s));
+                }
+            }
+            if open && !cfg!(feature = "wake-open-canary") {
+                return Err(AdmissionError::WakeSetOpen);
+            }
+        }
+        Ok(())
+    }
+
     /// The activity of task row `task`.
     pub fn activity_of(&self, task: &[u8]) -> Option<&ActivitySpec<'a>> {
         self.activities().iter().find(|a| a.task.as_bytes() == task)
@@ -3277,6 +3525,7 @@ impl<'a> Topology<'a> {
         if self.activities().iter().any(|a| self.find_task(&a.task).is_none()) {
             return Err(AdmissionError::BadRow(RowKind::Activity));
         }
+        self.wake_admission()?;
         if self.keys().iter().any(|k| k.user.is_some_and(|u| self.find_user(u.as_bytes()).is_none())) {
             return Err(AdmissionError::BadRow(RowKind::Key));
         }
@@ -3335,6 +3584,7 @@ impl<'a> Topology<'a> {
             swaps_len: 0,
             logins: [LoginSpec::empty(); MAX_LOGINS],
             logins_len: 0,
+            parsed: false,
             volumes: [VolumeSpec::empty(); MAX_VOLUMES],
             volumes_len: 0,
             guests: [GuestSpec::empty(); MAX_GUESTS],
@@ -3354,6 +3604,8 @@ impl<'a> Topology<'a> {
             boot_chain: Table::new(BootChainSpec::empty()),
             islands: Table::new(IslandSpec::empty()),
             activities: Table::new(ActivitySpec::empty()),
+            wakes: Table::new(WakeSpec::empty()),
+            closures: Table::new(ClosureSpec::empty()),
             numas: Table::new(NumaSpec::empty()),
             envelopes: Table::new(EnvelopeSpec::empty()),
             rtc: None,
@@ -3390,6 +3642,7 @@ impl<'a> Topology<'a> {
         self.clock.leaps_len = 0;
         self.swaps_len = 0;
         self.logins_len = 0;
+        self.parsed = false;
         self.volumes_len = 0;
         self.guests_len = 0;
         self.routes_len = 0;
@@ -3404,6 +3657,8 @@ impl<'a> Topology<'a> {
         self.boot_chain.clear();
         self.islands.clear();
         self.activities.clear();
+        self.wakes.clear();
+        self.closures.clear();
         self.numas.clear();
         self.envelopes.clear();
         self.rtc = None;
@@ -3766,6 +4021,11 @@ impl<'a> Topology<'a> {
     /// Borrow the declared `[login.NAME]` rows, in file order.
     pub fn logins(&self) -> &[LoginSpec<'a>] {
         &self.logins[..self.logins_len as usize]
+    }
+
+    /// Was this topology read from a `CAPS.TOM` (a signed file), as against built in?
+    pub fn parsed(&self) -> bool {
+        self.parsed
     }
 
     /// Append a `[login.NAME]` row. `Err(BadRow(Login))` and nothing recorded
@@ -4373,6 +4633,7 @@ impl<'a> Topology<'a> {
             principal: None,
             // No Linux class unless the row declares one
             // (`set_last_task_lx_class`).
+            #[cfg(feature = "foreign-drivers-lx")]
             lx_class: MaybeStr::from_bytes(&[]),
             // No imports unless the row declares them
             // (`set_last_task_imports`).
@@ -4410,6 +4671,8 @@ impl<'a> Topology<'a> {
             // No role unless the row says `auditor = true`
             // (`set_last_task_auditor`).
             auditor: false,
+            // No record leaves the machine unless the row says so.
+            export_decisions: false,
             // Started at boot as `start` says, unless the row says
             // `start = "lazy"` (`set_last_task_lazy`).
             lazy: false,
@@ -4604,6 +4867,7 @@ impl<'a> Topology<'a> {
     /// holds no effect. The row is complete when this runs (the parser calls it
     /// at the row's close, the builder after `push_task`), whatever order the
     /// row's keys were written in. `Ok(false)` when no task has been pushed.
+    #[cfg(feature = "foreign-drivers-lx")]
     pub fn set_last_task_lx_class(&mut self, class: MaybeStr<'a>) -> Result<bool, AdmissionError> {
         let ok = !class.is_empty()
             && class.len() <= DEVICE_DRIVER_MAX
@@ -4694,10 +4958,11 @@ impl<'a> Topology<'a> {
         if !t.start {
             return Some(LazyRefusal::NotStarted);
         }
-        if t.name.as_bytes() == crate::builder::TASK_COMPMGR_IMAGE
-            || !t.lx_class.is_empty()
-            || t.place.host != crate::placement::Host::Ring3
-        {
+        #[cfg(feature = "foreign-drivers-lx")]
+        let lx_row = !t.lx_class.is_empty();
+        #[cfg(not(feature = "foreign-drivers-lx"))]
+        let lx_row = false;
+        if t.name.as_bytes() == crate::builder::TASK_COMPMGR_IMAGE || lx_row || t.place.host != crate::placement::Host::Ring3 {
             return Some(LazyRefusal::NotStartable);
         }
         let fair = self.find_class(&t.class_name).is_none_or(|c| c.policy == PolicyKind::Fair);
@@ -4769,6 +5034,17 @@ impl<'a> Topology<'a> {
             return false;
         }
         self.tasks[self.tasks_len as usize - 1].auditor = on;
+        true
+    }
+
+    /// Let the decision records of the most recently pushed task's Domain be
+    /// exported ([`TaskSpec::export_decisions`]). `false` when no task has
+    /// been pushed.
+    pub fn set_last_task_export_decisions(&mut self, on: bool) -> bool {
+        if self.tasks_len == 0 {
+            return false;
+        }
+        self.tasks[self.tasks_len as usize - 1].export_decisions = on;
         true
     }
 

@@ -30,6 +30,11 @@
 //!   cost fits the budget and the kernel host has not faulted within the
 //!   hold-off. A refusal is a record too, with the cost the budget would have
 //!   had to cover.
+//!
+//! A foreign driver environment's class server is placed by the hardware
+//! bus, not by its row: the server starts because the bus bound a device of
+//! its class, and [`record_bound`] writes that binding's record, which `why`
+//! reads like a move's.
 
 pub use azos_safety_list::{safety_read, DriverRow, Host, PlaceSpec, BUZZER, SAFETY_READ, SAFETY_READ_IDS};
 
@@ -358,4 +363,45 @@ impl Elastic {
 
 fn record_move(row: u32, v: azos_decision::Verdict, word: u64, measured_ns: u64, limit_ns: u64) {
     azos_decision::record(azos_decision::Rule::Placement, v, row, [word, measured_ns, limit_ns]);
+}
+
+// ── Bindings ────────────────────────────────────────────────────────────
+
+/// The `move` word's host code of a foreign driver environment's class
+/// server: after the native hosts (1 kernel, 2 ring 3) and 3, kept for a
+/// module host. Only a record names it; a row's `place` never does.
+pub const FOREIGN_HOST: u8 = 4;
+/// The `move` word's reason of a binding: the hardware bus bound one of
+/// the row's devices to the row's host by its match table.
+pub const BOUND: u8 = azos_decision::PLACEMENT_BOUND;
+
+/// The `move` word of a binding to `host`: `BOUND << 16 | host << 8 | host`.
+pub const fn bound_word(host: u8) -> u64 {
+    (BOUND as u64) << 16 | (host as u64) << 8 | host as u64
+}
+
+/// The host of a binding's `move` word, or `None` for a move's.
+pub const fn bound_host(w: u64) -> Option<u8> {
+    if (w >> 16) as u8 == BOUND && (w >> 24) as u8 == 0 && w as u8 == (w >> 8) as u8 {
+        Some(w as u8)
+    } else {
+        None
+    }
+}
+
+/// Row `row`'s server holds device `device` (its bus handle; `id` as a
+/// `device-admission` record names the device) on a foreign driver
+/// environment's host: the `Rule::Placement` record of that binding, as a
+/// native driver's move has one. The decision id (0 when nothing keeps
+/// records).
+pub fn record_bound(row: u32, device: u32, id: u64) -> u64 {
+    if cfg!(feature = "placement-bound-norecord-canary") {
+        return 0;
+    }
+    azos_decision::record_receipt(
+        azos_decision::Rule::Placement,
+        azos_decision::Verdict::Place,
+        row,
+        [bound_word(FOREIGN_HOST), device as u64, id],
+    )
 }

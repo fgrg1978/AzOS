@@ -42,6 +42,10 @@ struct Script {
     unquiesce_failed: u32,
     save: Result<(), ()>,
     enter: Result<(), i32>,
+    effects: Mutex<VecDeque<u32>>,
+    wake_pending: bool,
+    wakes: Mutex<VecDeque<Wake>>,
+    darks: Mutex<VecDeque<Dark>>,
     clocks: Mutex<VecDeque<Clocks>>,
     boot_added: Mutex<Vec<u64>>,
     records: Mutex<Vec<(u32, Record)>>,
@@ -69,6 +73,10 @@ impl Script {
             unquiesce_failed: 0,
             save: Ok(()),
             enter: Ok(()),
+            effects: Mutex::new(VecDeque::new()),
+            wake_pending: false,
+            wakes: Mutex::new(VecDeque::new()),
+            darks: Mutex::new(VecDeque::new()),
             clocks: Mutex::new(VecDeque::from([clocks(100, Some(5_000)), clocks(1_100, Some(6_000))])),
             boot_added: Mutex::new(Vec::new()),
             records: Mutex::new(Vec::new()),
@@ -109,6 +117,16 @@ impl Platform for Script {
     fn wake_sources(&self, _caller: u32) -> u32 {
         self.wake
     }
+    fn live_effects(&self) -> u32 {
+        self.effects.lock().unwrap().pop_front().unwrap_or(0)
+    }
+    fn wake_pending(&self) -> bool {
+        self.wake_pending
+    }
+    fn stay_dark(&self) -> Dark {
+        self.step("dark");
+        self.darks.lock().unwrap().pop_front().unwrap_or(Dark::Full)
+    }
     fn freeze(&self) -> Result<(), ()> {
         self.step("freeze");
         self.freeze
@@ -131,9 +149,10 @@ impl Platform for Script {
     fn restore(&self) {
         self.step("restore");
     }
-    fn enter(&self) -> Result<(), i32> {
+    fn enter(&self) -> Result<Wake, i32> {
         self.step("enter");
-        self.enter
+        self.enter?;
+        Ok(self.wakes.lock().unwrap().pop_front().unwrap_or(Wake::Full))
     }
     fn clocks(&self) -> Clocks {
         self.clocks.lock().unwrap().pop_front().expect("the sequence read the clocks more than twice")
@@ -268,6 +287,71 @@ mod order {
     }
 }
 
+mod partial {
+    use super::*;
+
+    /// A wake source that fired on the way down undoes every step: nothing
+    /// slept.
+    #[test]
+    fn pending_wake_undoes_the_steps() {
+        let s = Script { wake_pending: true, ..Script::working() };
+        assert_eq!(run_script(&s), Outcome::Refused(Refusal { reason: Reason::WakePending, blockers: 0, detail: 0 }));
+        assert_eq!(s.log(), [
+            "record admit state=0x1 blockers=0 reason=0x0",
+            "freeze", "quiesce", "save", "restore", "unquiesce", "thaw",
+            "record refuse state=0x1 blockers=0 reason=0xf",
+        ]);
+    }
+
+    /// A partial wake is recorded with its root row, the idle set goes back
+    /// down (REDARK, the time up), and a later full wake comes back up.
+    #[test]
+    fn partial_wake_goes_back_down() {
+        let s = Script {
+            wakes: Mutex::new(VecDeque::from([Wake::Partial { root: 5 }, Wake::Full])),
+            darks: Mutex::new(VecDeque::from([Dark::Idle { up_ms: 40 }])),
+            ..Script::working()
+        };
+        assert!(matches!(run_script(&s), Outcome::Resumed { .. }));
+        assert_eq!(s.log(), [
+            "record admit state=0x1 blockers=0 reason=0x0",
+            "freeze", "quiesce", "save",
+            "enter", "record admit state=0x503 blockers=0 reason=0x0", "dark",
+            "record admit state=0x2804 blockers=0 reason=0x0",
+            "enter", "restore", "unquiesce", "thaw",
+            "record admit state=0x2 blockers=0 reason=0x0",
+        ]);
+    }
+
+    /// A partial wake that ends in a full one comes up without a redark.
+    #[test]
+    fn partial_wake_can_become_full() {
+        let s = Script { wakes: Mutex::new(VecDeque::from([Wake::Partial { root: 1 }])), ..Script::working() };
+        assert!(matches!(run_script(&s), Outcome::Resumed { .. }));
+        let states: Vec<u64> = s.records().iter().map(|(_, r)| r.state).collect();
+        assert_eq!(states, [STATE_ENTER, STATE_WAKE_PARTIAL | 1 << 8, STATE_RESUME]);
+    }
+
+    /// The set went idle but a row it would leave frozen now holds a live
+    /// effect: the redark is refused and recorded, and the machine comes up.
+    ///
+    /// **Canary** `suspend-effect-gate-canary`: the machine goes back down, red.
+    #[test]
+    fn live_effect_refuses_redark() {
+        let s = Script {
+            wakes: Mutex::new(VecDeque::from([Wake::Partial { root: 2 }])),
+            darks: Mutex::new(VecDeque::from([Dark::Idle { up_ms: 9 }])),
+            effects: Mutex::new(VecDeque::from([0, 1])),
+            ..Script::working()
+        };
+        assert!(matches!(run_script(&s), Outcome::Resumed { .. }));
+        let enters = s.log().iter().filter(|l| *l == "enter").count();
+        assert_eq!(enters, 1, "the machine did not go back down");
+        let r = s.records()[2].1;
+        assert_eq!((r.verdict, r.state, r.blockers, r.reason), (Verdict::Refuse, STATE_REDARK, 1, Reason::EffectLive.code() as u64));
+    }
+}
+
 mod gates {
     use super::*;
 
@@ -341,23 +425,29 @@ mod gates {
 
     #[test]
     fn the_reason_codes_are_the_record_format() {
-        for code in 1..=13u8 {
+        for code in 1..=15u8 {
             let r = Reason::of(code).unwrap_or_else(|| panic!("code {code} has no reason"));
             assert_eq!(r.code(), code as u32);
             assert!(!r.name().is_empty());
         }
         assert_eq!(Reason::of(0), None);
-        assert_eq!(Reason::of(14), None);
+        assert_eq!(Reason::of(16), None);
     }
 
-    /// The codes a partial wake sets aside follow the live ones and decode
-    /// to no reason yet.
     #[test]
-    fn partial_wake_codes_are_reserved() {
-        assert_eq!((reserved_reason::EFFECT_LIVE, reserved_reason::WAKE_PENDING), (14, 15));
-        assert_eq!(Reason::of(reserved_reason::EFFECT_LIVE), None);
-        assert_eq!(Reason::of(reserved_reason::WAKE_PENDING), None);
-        assert_eq!((STATE_ENTER, STATE_RESUME, reserved_state::WAKE_PARTIAL, reserved_state::REDARK), (1, 2, 3, 4));
+    fn partial_wake_states_follow_resume() {
+        assert_eq!((STATE_ENTER, STATE_RESUME, STATE_WAKE_PARTIAL, STATE_REDARK), (1, 2, 3, 4));
+    }
+
+    /// A row the freeze would stop holds a live effect: refused before
+    /// anything is touched, with those rows as the blockers.
+    ///
+    /// **Canary** `suspend-effect-gate-canary`: the gate is skipped, red.
+    #[test]
+    fn live_effect_refuses_suspend() {
+        let s = Script { effects: Mutex::new(VecDeque::from([2])), ..Script::working() };
+        refused(&s, Reason::EffectLive, 2);
+        assert_eq!(s.log(), ["record refuse state=0x1 blockers=2 reason=0xe"]);
     }
 }
 
@@ -445,6 +535,15 @@ mod records {
         fn wake_sources(&self, _caller: u32) -> u32 {
             1
         }
+        fn live_effects(&self) -> u32 {
+            0
+        }
+        fn wake_pending(&self) -> bool {
+            false
+        }
+        fn stay_dark(&self) -> Dark {
+            Dark::Full
+        }
         fn freeze(&self) -> Result<(), ()> {
             Ok(())
         }
@@ -464,8 +563,8 @@ mod records {
             Ok(())
         }
         fn restore(&self) {}
-        fn enter(&self) -> Result<(), i32> {
-            Ok(())
+        fn enter(&self) -> Result<Wake, i32> {
+            Ok(Wake::Full)
         }
         fn clocks(&self) -> Clocks {
             clocks(0, None)

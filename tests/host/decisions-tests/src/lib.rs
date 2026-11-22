@@ -34,7 +34,11 @@ impl azos_decisions::SecRing for Ring {
 #[cfg(test)]
 mod compact;
 #[cfg(test)]
+mod owned;
+#[cfg(test)]
 mod compat;
+#[cfg(test)]
+mod view;
 
 #[cfg(test)]
 mod tests {
@@ -55,14 +59,14 @@ mod tests {
         GUARD.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn rec(seq: u64, rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -> ProvenanceRecord {
+    pub(crate) fn rec(seq: u64, rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -> ProvenanceRecord {
         let mut p = ProvenanceRecord::new(rule as u8, verdict as u8, subject, n);
         p.seq = seq;
         p.clock_ns = seq * 1_000_000;
         p
     }
 
-    fn bytes(rs: &[ProvenanceRecord]) -> Vec<u8> {
+    pub(crate) fn bytes(rs: &[ProvenanceRecord]) -> Vec<u8> {
         rs.iter().flat_map(|p| p.to_bytes()).collect()
     }
 
@@ -87,7 +91,7 @@ mod tests {
 
     /// The loopback: the request goes through the wire form to the server's
     /// dispatcher, as the kernel would carry it.
-    struct Loop<'a, S: Source>(&'a RefCell<Service<S>>);
+    pub(crate) struct Loop<'a, S: Source>(pub(crate) &'a RefCell<Service<S>>);
 
     impl<S: Source> Transport for Loop<'_, S> {
         fn call(&self, msg: &mut MsgDesc) -> azos_idl::Result {
@@ -98,7 +102,7 @@ mod tests {
     }
 
     /// The server's source with the sealed log's ring the tests hand it.
-    type Bin = BinSource<crate::Ring>;
+    pub(crate) type Bin = BinSource<crate::Ring>;
 
     fn served(rs: &[ProvenanceRecord]) -> RefCell<Service<Bin>> {
         let mut s = Bin::new();
@@ -249,6 +253,9 @@ mod tests {
             fn sealed(&self, _id: u64) -> azos_idl::Result<[u64; REPLY_WORDS]> {
                 Ok([0; REPLY_WORDS])
             }
+            fn resolve(&self, _tid: u32, _id: u64) -> azos_idl::Result<[u64; REPLY_WORDS]> {
+                Ok([0; REPLY_WORDS])
+            }
         }
         let c = Flaky(vec![rec(5, Rule::CapDenial, Verdict::Deny, 1, [1, 1, 1]), rec(6, Rule::CapDenial, Verdict::Deny, 2, [2, 2, 2])], Default::default());
         assert_eq!(fetch(&c, 5).unwrap(), None);
@@ -268,6 +275,9 @@ mod tests {
                 Ok(pack_part(&self.0[(part == 2) as usize], part).unwrap())
             }
             fn sealed(&self, _id: u64) -> azos_idl::Result<[u64; REPLY_WORDS]> {
+                Ok([0; REPLY_WORDS])
+            }
+            fn resolve(&self, _tid: u32, _id: u64) -> azos_idl::Result<[u64; REPLY_WORDS]> {
                 Ok([0; REPLY_WORDS])
             }
         }

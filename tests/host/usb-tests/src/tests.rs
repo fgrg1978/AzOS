@@ -31,20 +31,20 @@ fn ids(rig: &Rig, dev: &DevRef) -> (u16, u16) {
 
 #[test]
 fn the_hardware_bus_binds_xhci_functions_and_device_tree_nodes_to_the_driver() {
-    use azos_hwbus::{natural, Choice, Device, PciId, LINUX, NATIVE};
+    use azos_hwbus::{natural, Choice, Device, PciId, Policy, Rules, NATIVE};
     // Any PCI function of class 0C:03:30, whoever made it.
     for (vendor, device) in [(0x1b36, 0x000d), (0x8086, 0x1e31), (0x1033, 0x0194)] {
         let d = Device::pci(PciId { bus: 0, device: 3, function: 0, vendor, device_id: device, class: 0x0c0330 });
-        assert!(matches!(natural(&d, NATIVE, LINUX), Some(Choice::Native("xhci"))), "{vendor:x}:{device:x}");
+        assert!(matches!(natural(&d, &Rules::new(NATIVE, &[], Policy::Auto)), Some(Choice::Native("xhci"))), "{vendor:x}:{device:x}");
     }
     // USB 2 controllers (EHCI, class 0C0320) and USB 1 ones are not this driver's.
     for class in [0x0c0320, 0x0c0300, 0x0c0310] {
         let d = Device::pci(PciId { bus: 0, device: 4, function: 0, vendor: 0x8086, device_id: 1, class });
-        assert!(!matches!(natural(&d, NATIVE, LINUX), Some(Choice::Native("xhci"))), "class {class:x}");
+        assert!(!matches!(natural(&d, &Rules::new(NATIVE, &[], Policy::Auto)), Some(Choice::Native("xhci"))), "class {class:x}");
     }
     for compat in [&b"generic-xhci\0"[..], b"snps,dwc3\0"] {
         let d = Device::dt("usb", compat, 0x1000_0000, 0x10000, 5);
-        assert!(matches!(natural(&d, NATIVE, LINUX), Some(Choice::Native("xhci"))), "{compat:?}");
+        assert!(matches!(natural(&d, &Rules::new(NATIVE, &[], Policy::Auto)), Some(Choice::Native("xhci"))), "{compat:?}");
     }
 }
 

@@ -632,7 +632,7 @@ pub struct VdsoSensorSlot {
     _pad: [u64; 1],
 }
 
-/// Layout of the per-task page (first 704 bytes; the rest is zero).
+/// Layout of the per-task page (first 712 bytes; the rest is zero).
 #[repr(C, align(64))]
 pub struct VdsoTaskPage {
     pub magic: AtomicU32,
@@ -664,6 +664,11 @@ pub struct VdsoTaskPage {
     /// Timebase counter at the last publication.
     pub last_sample: AtomicU64,
     pub sensors: [VdsoSensorSlot; VDSO_SENSOR_SLOTS],
+    /// The receipt of the owner's last refusal answered with one
+    /// ([`task_page_set_last_decision`]); outside the seqlock like
+    /// `sensor_mask`, since the refusal may be recorded for the owner by
+    /// another task (a ring's poller).
+    pub last_decision: AtomicU64,
 }
 
 // libsys reads the page by the offsets in `azos_abi::vdso` (`VTP_*`),
@@ -686,6 +691,7 @@ const _: () = {
     assert!(offset_of!(VdsoSensorSlot, data) == a::VTP_SENSOR_DATA);
     assert!(offset_of!(VdsoSensorSlot, acq_ns) == a::VTP_SENSOR_ACQ_NS);
     assert!(offset_of!(VdsoTaskPage, version) == a::VTP_VERSION);
+    assert!(offset_of!(VdsoTaskPage, last_decision) == a::VTP_LAST_DECISION);
     assert!(VDSO_SENSOR_SLOTS == a::VTP_SENSOR_SLOTS);
     assert!(VDSO_SENSOR_DATA_MAX == a::VTP_SENSOR_DATA_MAX);
     assert!(VDSO_TASK_MAGIC == a::VDSO_TASK_MAGIC);
@@ -786,6 +792,16 @@ pub fn task_page_bind_sensor(idx: usize, tid: u32, sensor_type: u32) -> bool {
     if phys == 0 { return false; }
     task_page(phys).sensor_mask.fetch_or(1 << sensor_type, Ordering::AcqRel);
     true
+}
+
+/// Publish `id` as the last refusal of `tid`, slot `idx`'s owner. Nothing when
+/// `tid` has no page there (the page is mapped on request).
+pub fn task_page_set_last_decision(idx: usize, tid: u32, id: u64) {
+    let Some(slot) = TASK_PAGES.get(idx) else { return };
+    let phys = slot.phys.load(Ordering::Acquire);
+    if phys != 0 && (slot.owner.load(Ordering::Acquire) == tid || cfg!(feature = "vdso-receipt-any-owner-canary")) {
+        task_page(phys).last_decision.store(id, Ordering::Release);
+    }
 }
 
 /// The facts the publisher copies, sampled by the caller from the scheduler.

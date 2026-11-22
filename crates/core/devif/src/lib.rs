@@ -25,7 +25,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 2;
+pub const API_LEVEL: u16 = 3;
 
 pub use azos_idl::{Cap, IdlError, Lent, MsgDesc, Reader, Result as IdlResult, Transport, Wire, Writer};
 
@@ -101,6 +101,7 @@ pub mod infer;
 pub use infer::{Infer, InferCall, InferClient, InferIdl, INFER_ID};
 
 pub mod compositor;
+pub mod decisions;
 
 pub mod input;
 pub use input::{Input, InputCall, InputClient, InputIdl, INPUT_ID};

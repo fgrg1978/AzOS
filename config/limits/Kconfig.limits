@@ -240,13 +240,16 @@ config MAX_PORTS
       Named port table size.  Ports are used for capability-based
       rendezvous.  Current codebase value: 32 (crates/core/ipc/src/port.rs).
 
-      Cost: 816 B of RAM per port (PORTS, .data), of which 768 B are the two
-      arrays sized by MAX_PORT_SOURCES (48 B x 16 at its default), plus a
-      16-byte waiter slot per task slot that is counted under MAX_TASKS; the
-      same on riscv64 and aarch64.  At the default: edge (32) 27,144 B = 26.5
-      KiB including the waiter slots of 64 tasks; embedded (8) 7,048 B
-      including the waiter slots of 32 tasks; fleet (512) 483,336 B = 472 KiB
-      including the waiter slots of 4096 tasks.  The Cap<Port> handle packs the slot as
+      Cost: 904 B of RAM per port (SLOTS and CREATE, .data): the port (816 B,
+      of which 768 B are the two arrays sized by MAX_PORT_SOURCES, 48 B x 16 at
+      its default), its own lock and the hints a scan of the table reads
+      without it, padded to a whole number of 64-byte cache lines (80 B), and
+      its generation sources (8 B); plus a 16-byte waiter slot per task slot
+      that is counted under MAX_TASKS; the same on riscv64 and aarch64 (a
+      lockdep build adds the lock's class to each lock).  At the default: edge
+      (32) 29,960 B = 29.3 KiB including the waiter slots of 64 tasks;
+      embedded (8) 7,752 B including the waiter slots of 32 tasks; fleet (512)
+      528,392 B = 516 KiB including the waiter slots of 4096 tasks.  The Cap<Port> handle packs the slot as
       ceil(log2(MAX_PORTS)) index bits and the rest generation (objref.rs,
       asserted at build); 65,536 ports leave 16 generation bits.
 
@@ -264,11 +267,11 @@ config MAX_PORT_SOURCES
       A remove by key lists the removed sources on the syscall stack,
       28 bytes each (1.8 KiB at 64).
 
-      Cost: 48 B of RAM per entry per port (PORTS, .data: both arrays
+      Cost: 48 B of RAM per entry per port (SLOTS, .data: both arrays
       together), i.e. 48 x MAX_PORTS B per unit of this option (1,536 B at
       edge's 32 ports), the same on riscv64 and aarch64.  At the default 16:
       edge (32 ports) 24 KiB; embedded (8) 6 KiB; fleet (512) 384 KiB, all of
-      it inside the PORTS figure of MAX_PORTS.  It is a stack and table size
+      it inside the SLOTS figure of MAX_PORTS.  It is a stack and table size
       only: no frame is taken from the page allocator.
 
 config IPC_MSG_INLINE_WORDS
@@ -2033,6 +2036,89 @@ config EXEC_IMAGE_CACHE_KB
       images spawned at least once: one frame per image page plus one per
       image. A task that maps a kept image is charged every page of it, as
       if it had loaded it.
+
+config SHARED_SYSIMAGE
+    # cargo-feature: sysimage
+    bool "Sealed shared system image: one read-only copy of the leaf crates"
+    depends on !MICRO
+    default y if (PRESET_DESKTOP || PRESET_SERVER) && !HWCLASS_EMBEDDED
+    default y if FOREIGN_DRIVERS_LX && LX_SERVER_SKELETON && LX_MODULE_TOKENS > 1 && !HWCLASS_EMBEDDED && !PRESET_ROBOT && !PRESET_IOT_HMI && !PRESET_WEARABLE
+    default n
+    help
+      tools/build/sysimage_link.py, tools/image/sysimage_pack.py,
+      crates/core/sched/src/sysimage.rs: the native system programs of one
+      build share one physical, read-only copy of the leaf crates they all
+      link (core, alloc, libsys, ualloc, crypto, inspect, srv), mapped into
+      each process at the window below its data; each process keeps its own
+      address space and holds only its own code and data. The copy is
+      SYSIMG.ELF on the volume (and in the OTA set); every client carries a
+      note with its SHA-256, the kernel hashes the file at boot against the
+      digest the build compiled in and maps exactly that image, or refuses
+      every client. Programs the Rust link does not drive (std SDK programs,
+      relibc, assembly) stay static.
+
+      Off: every program is a static, LTO-linked ELF, as before; the kernel
+      maps no window, refuses an image that names one, and links none of
+      the image's code (feature `sysimage`).
+
+      Default y where many processes run the same leaf code: the desktop
+      and server profiles, and a build whose lx environment starts more
+      than one driver server (LX_MODULE_TOKENS > 1 servers at once, each a
+      spawn of LXSRV.ELF). Default n on the small profiles (MCU, micro, IoT,
+      wearable, robot): few processes, and the image's resident pages and
+      the clients' lost LTO cost more there than the sharing returns.
+
+      Cost: the image's pages stay resident while the system runs, and the
+      clients are linked without LTO across the boundary (each call into the
+      image is a direct call; the allocator shims and the panic handler are
+      reached through one indirect jump). Off on the MCU profile: tasks there
+      are functions of one image already.
+
+config SYSIMAGE_WINDOW_KIB
+    int "System image window (KiB)"
+    depends on SHARED_SYSIMAGE
+    range 256 1024
+    default 1024
+    help
+      The VA window of the system image, ending where the program's first
+      2 MiB leaf span ends (image base + 2 MiB - window): no page-table page
+      is added, and a client's own text and read-only data must fit below it
+      (one that does not stays static). The build fails when the image
+      outgrows it.
+
+config SYSIMAGE_STATIC
+    string "Programs that stay static (comma-separated FAT names)"
+    depends on SHARED_SYSIMAGE
+    default ""
+    help
+      More programs of the selection that never depend on the system
+      image: they are shipped static, LTO-linked, even with SHARED_SYSIMAGE
+      on. COMPMGR.ELF is always static, whatever this says: the component
+      manager starts the system, and it must run when SYSIMG.ELF is missing
+      or refused. Empty: every other native program the Rust link drives
+      is a client.
+
+config SYSIMAGE_CRYPTO
+    bool "Crypto crates in the system image"
+    depends on SHARED_SYSIMAGE
+    default y if !SECURITY_SEPARATION_STATIC && !SECURITY_CONFIDENTIAL
+    default n
+    help
+      azos_crypto and the crates it reaches go into the shared image. Off,
+      each program keeps its own copy: read-only pages shared across trust
+      domains let one process probe which image code another executes
+      (flush and reload), so the strict postures keep crypto out.
+
+config SYSIMAGE_LX_CORE
+    bool "The lx core (lx_emul, the lx loader) in the system image"
+    depends on SHARED_SYSIMAGE && FOREIGN_DRIVERS_LX
+    default y
+    help
+      The Linux driver emulation every lx server runs (crates/drivers/lx/emul
+      and the lx module loader) goes into the shared image, so every lx class
+      server maps one physical copy of it and holds only its .ko and its own
+      data. Off, each lxsrv carries its own copy (shared between spawns only
+      by the exec image cache).
 
 config EXEC_REMOVABLE_REHASH
     bool "Hash every image spawned from a removable volume (no digest or kept-frame cache)"

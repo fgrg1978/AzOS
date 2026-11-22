@@ -614,17 +614,20 @@ def test_threat_profile_implies_never_forces() -> None:
         t = Path(td)
         base = _expand([], t, "a.config")
         assert "CONFIG_SECURITY_GENERAL=y" in base
-        assert "# CONFIG_CONSOLE_LOCKDOWN is not set" in base
+        assert "CONFIG_CONSOLE_LOCKDOWN=y" in base, "a release image has the console lockdown by default"
         assert "CONFIG_MITIGATION_SPECTRE_V1_INDEX=y" in base
         phys = _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_SECURITY_SEPARATION_STATIC=y"], t, "b.config")
         for sym in ("CONSOLE_LOCKDOWN", "SECURE_BOOT_ENFORCED", "OTA_SIG_MANDATORY",
                     "LINK_PROVISIONING_ENFORCED", "MITIGATION_SPECTRE_V1_INDEX"):
             assert f"CONFIG_{sym}=y" in phys, f"SECURITY_SEPARATION_STATIC did not imply {sym}"
-        conf = _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_SECURITY_CONFIDENTIAL=y"], t, "k.config")
+        conf = _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_SECURITY_CONFIDENTIAL=y", "CONFIG_BUILD_TYPE_DEV=y"], t, "k.config")
         assert "CONFIG_SECURITY_CONFIDENTIAL=y" not in conf, "confidential was selectable without a monitor"
         assert "CONFIG_CONSOLE_LOCKDOWN=y" not in conf, "a refused posture implied the lockdown"
         hard = _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_SECURITY_HARDENED=y"], t, "h.config")
-        assert "# CONFIG_CONSOLE_LOCKDOWN is not set" in hard, "hardened implied the physical-access set"
+        assert "# CONFIG_SECURE_BOOT_ENFORCED is not set" in _expand(
+            ["CONFIG_PRESET_ROBOT=y", "CONFIG_SECURITY_HARDENED=y", "CONFIG_BUILD_TYPE_DEV=y"], t, "h2.config"
+        ), "hardened implied the physical-access set"
+        assert "CONFIG_DEV_RELAXED_ACCESS=y" not in hard
         # The companion-link switch exists only in the Robot domain.
         gen = _expand(["CONFIG_SECURITY_SEPARATION_STATIC=y"], t, "g.config")
         assert not any(l.startswith("CONFIG_LINK_PROVISIONING_ENFORCED") for l in gen), (
@@ -635,6 +638,60 @@ def test_threat_profile_implies_never_forces() -> None:
         assert "# CONFIG_CONSOLE_LOCKDOWN is not set" in off, (
             "a security posture forced a mitigation the user turned off"
         )
+
+
+def test_access_defaults_are_secure_and_dev_relaxes_them() -> None:
+    """A release image meets an attacker with the doors shut: the console
+    lockdown and login on, the SSH server off, no operator warrant on the
+    console. The development profile (BUILD_TYPE_DEV with the general posture)
+    opens them, with a banner; Hardened and above, and a release or certifiable
+    image, never have it. Canary: drop `!DEV_RELAXED_ACCESS` from a default and
+    the release lines below go red."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        rel = _expand(["CONFIG_PRESET_ROBOT=y"], t, "rel.config")
+        assert "CONFIG_CONSOLE_LOCKDOWN=y" in rel and "CONFIG_CONSOLE_LOGIN=y" in rel, "a release console is open"
+        assert "CONFIG_DEV_RELAXED_ACCESS=y" not in rel, "a release image carries the development profile"
+        assert "CONFIG_SSHD=y" not in rel, "the SSH server is on in a release image nobody asked it of"
+        assert "CONFIG_SSHD=y" not in _expand(["CONFIG_PRESET_SERVER=y"], t, "srv.config"), "a preset turned the SSH server on"
+        assert "CONFIG_MCP_OPERATOR_WARRANT_CONSOLE=y" not in _expand(["CONFIG_MCP_BRIDGE=y"], t, "mcp.config")
+        dev = _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_BUILD_TYPE_DEV=y"], t, "dev.config")
+        assert "CONFIG_DEV_RELAXED_ACCESS=y" in dev and "# CONFIG_CONSOLE_LOCKDOWN is not set" in dev
+        assert "# CONFIG_CONSOLE_LOGIN is not set" in dev and "CONFIG_SSHD=y" not in dev, "the development profile opened the SSH door"
+        assert "CONFIG_MCP_OPERATOR_WARRANT_CONSOLE=y" in _expand(
+            ["CONFIG_MCP_BRIDGE=y", "CONFIG_BUILD_TYPE_DEV=y"], t, "mcpd.config")
+        hard = _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_BUILD_TYPE_DEV=y", "CONFIG_SECURITY_HARDENED=y"], t, "hd.config")
+        assert "CONFIG_DEV_RELAXED_ACCESS=y" not in hard and "CONFIG_CONSOLE_LOCKDOWN=y" in hard, "Hardened got the dev profile"
+        cert = _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_BUILD_TYPE_CERTIFIABLE=y"], t, "cert.config")
+        assert "CONFIG_DEV_RELAXED_ACCESS=y" not in cert and "CONFIG_CONSOLE_LOCKDOWN=y" in cert
+
+
+def test_a_canary_is_refused_outside_a_dev_build() -> None:
+    """`--select` builds a cargo canary feature only into a BUILD_TYPE_DEV
+    configuration. Canary: drop the check in `select` and the release line
+    below stops refusing."""
+    import tempfile
+
+    script = REPO_ROOT / "tools/build/kconfig_to_cargo.py"
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+
+        def sel(base: Path, tokens: str) -> subprocess.CompletedProcess:
+            return subprocess.run([sys.executable, str(script), "--select", tokens,
+                                   "--out", str(t / "s.config"), str(base)], capture_output=True, text=True)
+
+        _expand(["CONFIG_BOARD_QEMU=y", "CONFIG_BUILD_TYPE_DEV=y"], t, "d.config")
+        r = sel(t / "d.config", "nvme-prp-canary")
+        assert r.returncode == 0, r
+        _expand(["CONFIG_BOARD_QEMU=y", "CONFIG_BUILD_TYPE_RELEASE=y"], t, "r.config")
+        r = sel(t / "r.config", "nvme-prp-canary")
+        assert r.returncode == 1 and "BUILD_TYPE_DEV" in r.stderr, r
+        r = sel(t / "r.config", "azos_pci/msix-enable-canary")
+        assert r.returncode == 1 and "BUILD_TYPE_DEV" in r.stderr, r
+        r = sel(t / "r.config", "reflex-smoke")
+        assert "BUILD_TYPE_DEV" not in r.stderr, "a non-canary hook was refused for its type"
 
 
 def test_companion_link_fails_closed_outside_dev() -> None:
@@ -1400,7 +1457,7 @@ def test_industrial_preset_starts_with_the_physical_access_threat_model() -> Non
             assert f"CONFIG_{sym}=y" in i, f"Industrial did not get {sym}"
         feats = _bridge_args(t / "i.config")
         assert "secure-boot-enforced" in feats, f"Industrial: {feats}"
-        back = _expand(["CONFIG_PRESET_INDUSTRIAL=y", "CONFIG_SECURITY_GENERAL=y"], t, "b.config")
+        back = _expand(["CONFIG_PRESET_INDUSTRIAL=y", "CONFIG_SECURITY_GENERAL=y", "CONFIG_BUILD_TYPE_DEV=y"], t, "b.config")
         assert "CONFIG_SECURITY_GENERAL=y" in back, "the domain forced the security posture"
         assert "# CONFIG_CONSOLE_LOCKDOWN is not set" in back, "the general posture kept the lockdown"
         g = _expand([], t, "g.config")
@@ -1774,6 +1831,8 @@ def _run_all_tests() -> int:
         test_default_target_is_riscv64,
         test_domain_defaults_to_generic_and_robot_type_is_wired,
         test_threat_profile_implies_never_forces,
+        test_access_defaults_are_secure_and_dev_relaxes_them,
+        test_a_canary_is_refused_outside_a_dev_build,
         test_companion_link_fails_closed_outside_dev,
         test_driver_switches_follow_their_board,
         test_the_vf2_drives_no_iommu,

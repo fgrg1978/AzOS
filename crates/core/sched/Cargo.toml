@@ -6,6 +6,15 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
+# The freezer (freeze_rule.rs): a call from a thawed row does not widen the
+# set (sched-policy-tests `a_call_widens_the_set` must FAIL). Never in a build.
+freeze-no-widen-canary = []
+# The freezer (freezer.rs): a frozen task's freeze point parks nothing (ktest
+# `freezer_thaws_only_the_timer_row` must FAIL). Never in a build.
+freezer-no-park-canary = []
+# The freezer: an interrupt on the suspend caller's own line is not a full wake
+# (ktest `freezer_thaws_only_the_timer_row` must FAIL). Never in a build.
+freezer-irq-ignored-canary = []
 # Gate canary (host suite `sched-wake-tests`): a ready_site tag holds the hart in 4 bits. Never in a real build.
 ready-site-narrow-canary = []
 # Canaries of the partition tag and time protection (tests/host/sched-wake-tests
@@ -50,6 +59,8 @@ narrow-cap-not-inherited-canary = []
 task-cross-type-canary = []
 # Gate canary (trap-tests `pledge`): the pledge refusal bucket is the task, not the Domain.
 pledge-per-tid-canary = []
+# Gate canary (sched-wake-tests `domain_receipts`): a refusal's receipt is the record's own id, a count over every Domain.
+receipt-global-id-canary = []
 # Print per-phase means of fork, exit and wait (`prof.rs`); for
 # QEMU `-icount` profiling only. Never in a real build.
 fork-profile = []
@@ -264,7 +275,9 @@ personality-state-read-by-sched = []
 # A personality hosted by a ring-3 runtime is built (with the kernel's
 # personality-linux-runtime): a spawn maps the runtime into a child whose
 # personality's `runtime` hook asks for it. Off, the mapping is not compiled.
-personality-runtime = ["personality-foreign"]
+personality-runtime = ["personality-foreign", "azos_mm/sealed"]
+# Kconfig SHARED_SYSIMAGE: the system image's window (`sysimage`).
+sysimage = ["azos_mm/sealed"]
 # Gate canary (sched-wake-tests `personality_state`): a hosted task's
 # refused call answers the native word in its program too, so a hosted Linux
 # program reads an unrelated errno. Never in a real build.

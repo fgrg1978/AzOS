@@ -77,6 +77,9 @@ pub(crate) const NAMES: &[&str] = &[
     // `decision_admission_recorded`, `decision_cap_denial_recorded`,
     // `why_resolves_a_refused_reservation`).
     "decision-skip",
+    // boot/chaos.rs: the admin region's row of a decision is overwritten after
+    // the record (ktest `decision_view_row_is_the_record_lookup_answers`).
+    "decision-view-stale",
     // boot/chaos.rs: the first kernel log line after the record handover is
     // written under a stale sequence; `logd` must drop it and count it (gate
     // row `records logd drops a stale sequence`).
@@ -500,6 +503,10 @@ pub(crate) const NAMES: &[&str] = &[
     // dispatch.rs `fast_ipc_reply_words`: the register reply answers a call with a
     // ceiling (ktest `ipc_chain_register_reply_of_a_deadline_call_is_refused`).
     "ipc-reg-reply-canary",
+    // sched/domain.rs `hand_out`: a refusal's receipt is the record's id, a
+    // count over every Domain (gate row `receipts: a refused task's own
+    // receipt canary`, abitest `check_own_receipt`).
+    "receipt-global-id",
     // crates/core/ipc/src/fastcall.rs `post_canceled`: a withdrawn call's server is not told
     // (ktest `ipc_chain_cancel_notice_reaches_the_server`).
     "ipc-cancel-notice-canary",
@@ -672,6 +679,10 @@ pub(crate) const NAMES: &[&str] = &[
     // image stays executable): ktests `mm_wx_image`, `mm_nx_outside_image`.
     "wx-skip",
     "nx-skip",
+    // boot/early.rs `mm_readback_failed`: a failed page-table read-back does
+    // not stop the boot (gate row `mm: failed read-back halts`; the ktest
+    // canary rows set it so their tests can read the broken mapping).
+    "mm-fail-continue",
     // kernel_main: the boot never seals the hooks and leaves
     // `.data.ro_after_init` writable (ktest `mm_ro_after_init_sealed`).
     "ro-seal-skip",
@@ -740,6 +751,9 @@ pub(crate) const NAMES: &[&str] = &[
     // entry/aarch64/boot_hooks.rs: the raw counter is taken for the clock, as if
     // CNTFRQ_EL0 were TIMER_FREQ (ktest `clock_timeout_holds_against_counter`).
     "clock-scale-skip",
+    // boot/sysimage.rs: a refused SYSIMG.ELF leaves no decision record (gate
+    // row `sysimage: unrecorded refusal canary`).
+    "sysimage-unrecorded",
 ];
 const _: () = assert!(NAMES.len() <= azos_limits::CANARY_RUNTIME_MAX as usize);
 

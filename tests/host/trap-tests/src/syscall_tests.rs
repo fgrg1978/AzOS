@@ -184,6 +184,20 @@ fn signal_and_foreign_work_runs_at_the_return_when_pending() {
     assert!(at("return_work").unwrap() < logged().iter().rposition(|l| l == "census_exit").unwrap());
 }
 
+/// A frozen task stops after its result is written, before the census
+/// closes; an exec returns into its new image first.
+#[test]
+fn freeze_point_ends_the_return() {
+    reset();
+    with(|s| s.freezing = true);
+    let mut f = rv_call(SYS_CAP_INFO, [0, 0]);
+    enter::<_, false>(&mut f);
+    let log = logged();
+    let fp = log.iter().position(|l| l == "freeze_point").expect("the freeze point ran");
+    assert_eq!(log[fp + 1], "census_exit");
+    assert!(log.iter().position(|l| l.starts_with("dispatch")).unwrap() < fp);
+}
+
 // ── Kconfig SYSCALL_VDSO_ONLY: the call site ────────────────────────────────
 
 /// A frame of each ISA whose trap sits at `pc` (the ISA's own PC meaning).

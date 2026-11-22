@@ -443,6 +443,7 @@ mod wire {
         fn stats(&self, sel: u32) -> Out<u64> { word(self.0.stats(sel)) }
         fn cpu_online(&mut self, _cpu: u32, _on: u32) -> Out<u32> { Out::err(outcome::UNSUPPORTED) }
         fn sync(&mut self) -> Out<u32> { Out::err(outcome::UNSUPPORTED) }
+        fn wake_all(&mut self) -> Out<()> { Out::err(outcome::UNSUPPORTED) }
     }
 
     /// The request goes through the wire form to the server's dispatcher.
@@ -484,11 +485,12 @@ mod wire {
     #[test]
     fn the_op_table_marks_the_readers_idempotent_only() {
         let ops = PowerIdl::OPS;
-        assert_eq!(ops.len(), 18);
+        assert_eq!(ops.len(), 19);
         for o in ops {
             // `sync` changes nothing a second ask would undo: the second
-            // writes back what the first did not, if anything.
-            let reader = o.name == "state" || o.name == "stats" || o.name == "sched_hz" || o.name == "sync";
+            // writes back what the first did not, if anything; nor does a
+            // second `wake_all`.
+            let reader = ["state", "stats", "sched_hz", "sync", "wake_all"].contains(&o.name);
             assert_eq!(o.idempotent(), reader, "{}", o.name);
         }
     }

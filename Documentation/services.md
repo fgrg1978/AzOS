@@ -96,13 +96,13 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `WHY.ELF` | `userspace/services/why` | by the shell | nothing | `endpoint.decisions`, `endpoint.rpc-decisions` | W both, R `entropy`, R `/fat` (its own directory: the crash dumps on the volume), R+M `MemObj inspect.public` (Kconfig `INSPECT`, not under `CONSOLE_LOCKDOWN`) |
 | `PKGD.ELF` | `userspace/services/pkgd` | every hardware class but embedded | `endpoint.packages` (`Packages`) | `ota`, a pinned HTTPS source (a TCP socket, by its seccomp profile) | R `endpoint.packages`, RW `/fat/PKG`, R `ota`, R `entropy`, R `/fat` (its own directory: the signed topology it judges a package against; `/fat/PKG` beneath it is its write tree) |
 | `PKG.ELF` | `userspace/services/pkg` | by the shell | nothing | `endpoint.packages` | W `endpoint.packages`, `ROOT_RO` (it opens the package file the user names) |
-| `RPCSRV.ELF` | `userspace/services/rpcsrv` | with Kconfig `RPC_PEER_NODE` set | `endpoint.rpc-*` proxies | the real endpoints it exports | R `endpoint.rpc-decisions`, W+transfer `endpoint.decisions`, R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.rpc` |
+| `RPCSRV.ELF` | `userspace/services/rpcsrv` | with Kconfig `RPC_PEER_NODE` set | `endpoint.rpc-*` proxies | the real endpoints it exports | R `endpoint.rpc-decisions`, W+transfer `endpoint.decisions` (export-only: the kernel's sticky badge), R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.rpc` |
 | `RPCQUIC.ELF` | `userspace/services/rpcquic` | with Kconfig `RPC_QUIC` | nothing | UDP to `rpcsrv`, QUIC to the peer | R `entropy` |
-| `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions`, R `entropy` |
-| `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions`, R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.mcp` |
+| `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions` (export-only), R `entropy`; `export_decisions = true` |
+| `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions` (export-only), R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.mcp`; `export_decisions = true` |
 | `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock`, R+M `MemObj inspect.clock` |
-| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default y but on `MICRO`, certifiable and embedded-profile builds) | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), RW `/fat` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
-| `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default n) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
+| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default n in every profile); admitted only in a topology with a `[login.NAME]` row | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), RW `/fat` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
+| `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default y outside the development profile, where the native shell is the console program) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
 | `AUDIOD.ELF` | `userspace/services/audiod` | Kconfig `AUDIOD` | `endpoint.audio` (`Sound`) | `sound.0` | R `endpoint.audio`, RW `sound.0`, W `time` (the mixer thread's own deadline reservation, Kconfig `AUDIOD_PUMP_*`); the row itself is best effort, its calls served on `azos_srv` |
 | `VMMD.ELF` | `userspace/services/vmmd` | wherever the hypervisor core is built (Kconfig `HV`) | `endpoint.vmctl` (`VmCtl`) | `Vm`, `Vcpu` | RX `vm.0`, RWX `vcpu.0.k`, R `endpoint.vmctl`, RW `/fat/VM` (its own directory: the disk, the guest kernels, the command line) |
 | `LXSRV.ELF` | `userspace/services/lxsrv` | `lx-server` builds | nothing | | R `entropy`, R `/fat` (its own directory: the modules it loads) |
@@ -116,7 +116,7 @@ The interfaces the services share, from `userspace/lib/`:
 |---|---|---|---|
 | `Names` | `0x4E41_4D45` | `userspace/lib/names` | `lookup`, `who_serves` |
 | `Terminal` | `0x5445_524D` | `userspace/lib/term` | `size`, `set_size`, `set_mode`, `set_echo`, `set_foreground`, `set_prompt`, `begin_line`, `redraw`, `read_event`, `line_chunk`, `history`, `hangup` |
-| `Decisions` | `0x4445_4349` | `userspace/lib/decisions` | `query`, `get` |
+| `Decisions` | `0x4445_4349` | `userspace/lib/decisions` | `query`, `get`, `sealed`, `resolve` |
 | `Login` | `0x4C4F_474E` | `userspace/lib/login` | `state`, `login`, `end` |
 | `Packages` | `0x504B_4753` | `userspace/lib/packages` | `admit`, `install`, `remove`, `installed`, `update`, `fetch`, `fetch_update` |
 | `Input` | `0x494E_5054` | `crates/core/devif/src/input.rs` | `take_focus`, `release`, `trusted`, `status` |
@@ -261,7 +261,7 @@ Source: `userspace/services/logind/src/main.rs`, `userspace/services/logind/src/
 `userspace/lib/login/src/lib.rs`, `userspace/services/termd/src/secure.rs`; the check is
 `Keys::login` in `crates/core/syscall/src/keys.rs`. Host tests `tests/host/logind-tests`.
 
-The console's way in (Kconfig `CONSOLE_LOGIN`, default n; the row needs the image too,
+The console's way in (Kconfig `CONSOLE_LOGIN`, default y outside the development profile; the row needs the image too,
 `USERSPACE_LOGIND`). The accounts are the signed topology's `[login.NAME]` rows; with none
 the console is the system's, the service asks the kernel once with no name (an `Admit`
 record) and the component manager starts the shell as before. With users enrolled the
@@ -558,13 +558,22 @@ against. For each request it waits for the refresh that began after it and reads
 records again, so a request sees the decisions of the moment it is made. `query` returns the ids that pass
 a filter, `get` returns one part of one record, `sealed` whether the record is in the sealed security
 log and which seal of the boot covers it (Kconfig `DECISD_SEAL_MARK`: its row also maps `MemObj
-klog.sec` read-only, the security ring alone, and none of the kernel's other records).
+klog.sec` read-only, the security ring alone, and none of the kernel's other records),
+and `resolve` the record a task's receipt names (`decisions/owned/<n>`, Kconfig
+`DECISION_OWN_IDS`), for the task it was handed to only. A caller reads every Domain's
+records, so the neverallow rule `decision-records-readers` names who may hold the call right. A
+call through a gateway's export-only right (the sticky badge `DECISIONS_EXPORT_BADGE` the kernel
+stamps on the lend right of `endpoint.decisions`, kept by every copy) is answered from
+`decisions/export/<n>` alone: the records of the Domains whose rows say `export_decisions = true`.
+RPCSRV, ZENOHD and MCPD therefore forward no other Domain's record; ZENOHD's and MCPD's own rows
+export, since their receipts are their own decisions.
 
 **why** is the client: a std program. It holds the call right
 on `endpoint.decisions` and prints the chain a record holds: rule, verdict, subject, the
 numbers the rule compared, the capability slot, the topology row, the image hash prefix and
 the clock, then `sealed`: the seal of this boot that holds it, not yet, never or unknown. `why --remote` asks the decision server of the peer node through the proxy
-`endpoint.rpc-decisions`. `why crash [TID]` reads the minidump of a task a fault killed
+`endpoint.rpc-decisions`. `why own TID RECEIPT` prints the chain behind the receipt a
+refused task was handed (`VTP_LAST_DECISION` of its vDSO task page). `why crash [TID]` reads the minidump of a task a fault killed
 from the dump files on the volume, beneath `/fat` read-only, its own directory; a dump in a
 row's private scratch is not its to read.
 
@@ -857,7 +866,7 @@ bridge refuses to run.
 | `<interface>.<op>` | an agent holding a warrant naming the op |
 | `azos.confirm` | a human, with the one-shot confirmation warrant |
 | `azos.commit` | the agent, to run a confirmed proposal |
-| `azos.grant_agent`, `azos.grant_confirm` | the operator, whose warrant is printed on the console at boot |
+| `azos.grant_agent`, `azos.grant_confirm` | the operator, whose warrant is printed on the console at boot only in the development profile (`MCP_OPERATOR_WARRANT_CONSOLE`); no other build prints or mints one |
 
 Its view region (`MemObj inspect.mcp`) lists the endpoints its row holds with the call
 and the lend right; the bridge keeps those its own table holds so.
@@ -867,8 +876,11 @@ and the lend right; the bridge keeps those its own table holds so.
 Source: `userspace/services/sshd/src/main.rs`, `server.rs`, `auth.rs`, `kex.rs`,
 `session.rs`; host tests `tests/host/sshd-tests`.
 
-The SSH-2 server (Kconfig `SSHD`, on but for `MICRO`, certifiable and embedded-profile
-builds), listening on TCP `SSHD_PORT` (22). Its row is its whole authority (see the table);
+The SSH-2 server (Kconfig `SSHD`, off in every profile), listening on TCP `SSHD_PORT` (22) only
+when the signed topology has a `[login.NAME]` row: a topology that starts its row with no login
+is refused at admission (`ssh-row-needs-login`; the built-in topology enrols nobody, so a build
+with `SSHD` boots a signed topology that enrols a user), and the server exits without binding
+when it finds none. Its row is its whole authority (see the table);
 the socket is its seccomp profile's. The row's principal is `user`, inherited by the images
 it starts, so a login is held to a human session's envelope.
 
@@ -879,7 +891,7 @@ it starts, so a login is held to a human session's envelope.
   request by a key a `[login.NAME]` row of the signed topology lists for that user name
   (read from `MemObj inspect.logins` at every connection). There is no password or
   keyboard-interactive method and no key file on the volume. With no `[login.NAME]` row
-  nobody can log in. Six failed attempts or 24 requests end the connection.
+  the port is not opened. Six failed attempts or 24 requests end the connection.
 * **The host key** is the keystore's `sshd.host`, derived by the kernel from the board seed
   for this image, so it is stable across boots of the same image; the task gets its public
   part and has the kernel sign each exchange hash (`keys` masked to `generate`, `public`,

@@ -29,6 +29,8 @@ sshd-user-canary = []
 # `sshd-flush-canary`: held-back refusals are recorded at the end of every connection.
 sshd-admit-canary = []
 sshd-flush-canary = []
+# policy.rs: the server listens with no login row (tests/host/sshd-tests); never in a build.
+sshd-listen-canary = []
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
@@ -51,7 +53,7 @@ panic = "abort"
 # The FAT32 image(s) this crate builds and their board-volume defaults
 # (tools/build/gen_userspace_kconfig.py -> make config, "Userspace programs"). The
 # built-in topology has a row for it, and the kernel starts it at boot, only
-# when Kconfig SSHD is on (default y; n on the MCU kernel and a certifiable build).
+# when Kconfig SSHD is on (default n).
 [package.metadata.azos]
 default = "SSHD"
 start = "SSHD"
