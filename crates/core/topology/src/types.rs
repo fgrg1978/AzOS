@@ -1035,6 +1035,11 @@ pub const RPC_IMAGE: &[u8] = b"RPCSRV.ELF";
 /// it creates it, and a real-time caller is refused on it.
 pub const PROXY_PREFIX: &[u8] = b"rpc-";
 
+/// The prefix of a projection endpoint's name (`endpoint.proj-<service>`):
+/// the face of a terminal or a display shown on another node. Reserved: no
+/// row serves or holds one yet; `neverallow` keeps Linux-class rows from it.
+pub const PROJECTION_PREFIX: &[u8] = b"proj-";
+
 /// The endpoint the name server serves (`READ`) and every importing row calls
 /// (`WRITE`). The kernel grants an importing row its half at spawn.
 pub const NAMES_ENDPOINT: &[u8] = b"names";

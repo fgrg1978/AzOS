@@ -1763,9 +1763,61 @@ pub struct Record {
     pub ts: u64,
 }
 
+/// Rule numbers set aside, from [`reserved_rule::FIRST`], for the rules of the
+/// lines that move, lend, confirm and forget (`Declassify` has its number
+/// already). No [`Rule`] variant, no row in [`RULES`] and no record carries
+/// one yet, so [`rule_info`] answers `None`. The block sits at the top of the
+/// byte, away from where [`Rule`] grows by position.
+pub mod reserved_rule {
+    /// The first number of the block.
+    pub const FIRST: u8 = 240;
+    /// An object moved to another node.
+    pub const MOVE: u8 = FIRST;
+    /// An object returned to the node it came from.
+    pub const RETURN: u8 = FIRST + 1;
+    /// An object's home moved.
+    pub const HOME_TRANSFER: u8 = FIRST + 2;
+    /// A node was fenced off.
+    pub const FENCE: u8 = FIRST + 3;
+    /// A lease was granted.
+    pub const LEASE_GRANT: u8 = FIRST + 4;
+    /// A lease ended.
+    pub const LEASE_EXPIRY: u8 = FIRST + 5;
+    /// A node was asked to relocate something.
+    pub const RELOCATE_ASK: u8 = FIRST + 6;
+    /// The answer to a relocation request.
+    pub const RELOCATE_ANSWER: u8 = FIRST + 7;
+    /// An import was admitted.
+    pub const IMPORT_ADMIT: u8 = FIRST + 8;
+    /// An import was refused.
+    pub const IMPORT_REFUSE: u8 = FIRST + 9;
+    /// A node was admitted to the cluster.
+    pub const NODE_ADMIT: u8 = FIRST + 10;
+    /// A node was evicted from the cluster.
+    pub const NODE_EVICT: u8 = FIRST + 11;
+    /// Data was forgotten: its key destroyed, the record chain kept.
+    pub const FORGOTTEN: u8 = FIRST + 12;
+    /// A person confirmed an irreversible effect.
+    pub const CONFIRM: u8 = FIRST + 13;
+    /// The last number of the block.
+    pub const LAST: u8 = CONFIRM;
+}
+
+const _: () = assert!(RULES.len() < reserved_rule::FIRST as usize);
+
+/// The names of rule number `code`; `None` for a number no rule has, the
+/// reserved block included. Canary `reserved-rule-known-canary`: a reserved
+/// number names the first rule.
+pub fn rule_info(code: u8) -> Option<&'static RuleInfo> {
+    if cfg!(feature = "reserved-rule-known-canary") && code >= reserved_rule::FIRST && code <= reserved_rule::LAST {
+        return RULES.first();
+    }
+    RULES.get(code as usize)
+}
+
 impl Record {
     pub fn rule_info(&self) -> Option<&'static RuleInfo> {
-        RULES.get(self.rule as usize)
+        rule_info(self.rule)
     }
     pub fn verdict_name(&self) -> &'static str {
         VERDICTS.get(self.verdict as usize).copied().unwrap_or("?")

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The pure side of the update key set (Kconfig `KEY_ROTATION`, cargo feature
-//! `key-rotation`): what a chain of records leads to, and how one more is
-//! applied, with rotation built in or not. The device's set, its file and its
-//! decision records are `keyset_dev.rs`; the design is
-//! `Documentation/design/key-rotation.md`.
+//! Pure half of the update key set (Kconfig `KEY_ROTATION`).
 //!
-//! Off, the embedded key is the whole trust: a chain is never read and a
-//! record is refused (`Refusal::Disabled`), whatever the volume holds.
+//! What a chain of records leads to, and how one more is applied, whether or
+//! not rotation is built in. The device's set and its files are
+//! `keyset_dev.rs`. The design is `Documentation/design/key-rotation.md`.
+//!
+//! With rotation off, the embedded key is the whole trust. A chain is never
+//! read, and a record is `Refusal::Disabled`, whatever the volume holds.
 
 use azos_crypto::keyset::{KeySet, Outcome, Refusal, Replay};
 
@@ -72,10 +72,11 @@ pub struct Mirrors<const N: usize> {
     pub cut: bool,
 }
 
-/// Replay both mirrors and keep the one that reaches the higher sequence number (the first on a tie). A
-/// write that was cut leaves the other mirror whole, so a cut loses at most the record being written.
-/// `each` sees the outcomes of the mirror kept, as their decision records hold them. `stored_seq` is BOOTMETA's
-/// raise-only `min_key_seq`.
+/// Replay both mirrors and keep the higher sequence. The first wins a tie.
+///
+/// A cut write leaves the other mirror whole, so at most the record being
+/// written is lost. `each` sees that mirror's outcomes, as the decision
+/// records hold them. `stored_seq` is BOOTMETA's raise-only `min_key_seq`.
 pub fn replay_mirrors<const N: usize>(
     start: &KeySet<N>,
     files: [&[u8]; 2],
@@ -162,13 +163,15 @@ pub fn floors_to_hold<const N: usize>(set: &KeySet<N>) -> (u32, u32) {
     if cfg!(feature = "trust-canary-load-floors") { (0, 0) } else { (set.floor(), set.seq()) }
 }
 
-/// The recovery slot's rule: a record that would retire the key `KERN_R.SIG` is signed with is refused
-/// (`Refusal::RecoverySlot`), at the boot's replay as at the console. Recovery is signed at the factory, and
-/// a set with nothing that verifies it leaves no way back; a chain provisioned by copying the file is
-/// judged at its first boot. A record after which the file's signer verifies passes. When the file is
-/// missing, does not parse or names a key the set trusts neither before nor after the record, a record that
-/// retires no key still passes; one that retires any is refused in a build that enforces secure boot and
-/// passes, said, in one that does not.
+/// Recovery slot's rule, at boot replay and at the console.
+///
+/// A record that would retire the key `KERN_R.SIG` is signed with is
+/// `Refusal::RecoverySlot`. Recovery is signed at the factory. A set that can
+/// no longer verify it has no way back. A chain copied onto the card is judged
+/// on its first boot. If the signer still verifies after the record, it passes.
+/// A missing, unreadable, or unknown signature still lets a record through when
+/// it retires nothing. One that retires any key is refused when secure boot is
+/// enforced, and admitted (and said so) when it is not.
 pub struct RecoveryRule<'a> {
     r_sig: &'a [u8],
     admitted_seq: u32,

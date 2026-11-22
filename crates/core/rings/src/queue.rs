@@ -2,13 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! [`Queue`]: SPSC, backpressured, every item consumed exactly once.
 //!
-//! A `Queue` is the in-process instance of the [`crate::region`] ring: its
-//! fields are laid out exactly like a region ring (one index per 64-byte line,
-//! the slots at [`RING_SLOTS`]) and every index and wake decision is the
-//! region's own (`ring_push_reserve`/`ring_push_publish`/`ring_pop_reserve`/
-//! `ring_pop_commit`), called with the queue's address as the ring base. There
-//! is no second SPSC protocol in this crate: a change to the Dekker handshake
-//! lands in `region` and both forms follow. What a `Queue` adds is a typed slot
+//! A `Queue` is the in-process form of the [`crate::region`] ring. The fields
+//! sit where a region ring's fields sit (one index per 64-byte line, slots at
+//! [`RING_SLOTS`]), and every index and wake decision is the region's
+//! (`ring_push_reserve`, `ring_push_publish`, `ring_pop_reserve`,
+//! `ring_pop_commit`), called with the queue's address as the base. There is
+//! no second SPSC protocol in this crate. A change to the Dekker handshake
+//! lands in `region` and both forms follow. A queue adds a typed slot
 //! (`T: Copy`, capacity a const generic), the full policy and the claim flags.
 
 use crate::region::{
@@ -20,28 +20,27 @@ use core::cell::UnsafeCell;
 use core::mem::{offset_of, MaybeUninit};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// What the producer meets when the queue is full.
+/// What happens to an item the queue cannot take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Full {
-    /// The item comes back to the caller, who blocks or retries.
+    /// The caller gets the item back, and blocks or retries.
     Backpressure,
-    /// The item is dropped and counted ([`Queue::dropped`]).
+    /// The item is dropped. [`Queue::dropped`] counts it.
     DropNewest,
 }
 
-/// What [`Producer::push`] did.
+/// Result of one [`Producer::push`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Push<T> {
     Pushed,
-    /// `Backpressure` and no room: the item is handed back.
+    /// [`Full::Backpressure`] and no room. The item comes back.
     Full(T),
-    /// `DropNewest` and no room: the item was dropped.
+    /// [`Full::DropNewest`] and no room. The item is gone.
     Dropped,
 }
 
-/// `N` slots (a power of two, like a region ring's `cap`), laid out as a
-/// region ring: the four index words each on a line of their own, then the
-/// slots.
+/// `N` slots, a power of two like a region ring's `cap`. Laid out as a region
+/// ring: four index words, each on its own line, then the slots.
 #[repr(C, align(64))]
 pub struct Queue<T: Copy, const N: usize, D: Doorbell = ()> {
     head: Pad<AtomicU32>,
@@ -65,10 +64,10 @@ impl<T: Copy, const N: usize> Queue<T, N, ()> {
 }
 
 impl<T: Copy, const N: usize, D: Doorbell> Queue<T, N, D> {
-    /// `bell` rings after a push, but only when the consumer announced
-    /// ([`Consumer::sleep`]) that it may be asleep: the region's rule.
+    /// `bell` rings after a push only when the consumer has announced, through
+    /// [`Consumer::sleep`], that it may be asleep. Same rule as a region ring.
     pub const fn with_bell(full: Full, bell: D) -> Self {
-        // The region contract, checked where the fields are declared.
+        // Same byte offsets as a region ring. A mismatch fails the build.
         const {
             assert!(offset_of!(Queue<T, N, D>, head) == RING_HEAD);
             assert!(offset_of!(Queue<T, N, D>, tail) == RING_TAIL);
@@ -90,7 +89,7 @@ impl<T: Copy, const N: usize, D: Doorbell> Queue<T, N, D> {
         }
     }
 
-    /// The ring base the region protocol works from.
+    /// Address the region protocol treats as the ring base.
     #[inline(always)]
     fn base(&self) -> usize {
         self as *const Self as usize
@@ -109,7 +108,6 @@ impl<T: Copy, const N: usize, D: Doorbell> Queue<T, N, D> {
         }
     }
 
-    /// Items waiting.
     pub fn len(&self) -> usize {
         ring_len(self.base()) as usize
     }
@@ -118,12 +116,12 @@ impl<T: Copy, const N: usize, D: Doorbell> Queue<T, N, D> {
         self.len() == 0
     }
 
-    /// Items `DropNewest` discarded.
+    /// Items discarded under [`Full::DropNewest`].
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// The one producer. `None` if it is already out.
+    /// The one producer. `None` once it has been handed out.
     pub fn producer(&self) -> Option<Producer<'_, T, N, D>> {
         let old = self.claims.fetch_or(CLAIM_PRODUCER, Ordering::AcqRel);
         if old & CLAIM_PRODUCER != 0 {
@@ -132,7 +130,7 @@ impl<T: Copy, const N: usize, D: Doorbell> Queue<T, N, D> {
         Some(Producer { q: self })
     }
 
-    /// The one consumer. `None` if it is already out.
+    /// The one consumer. `None` once it has been handed out.
     pub fn consumer(&self) -> Option<Consumer<'_, T, N, D>> {
         let old = self.claims.fetch_or(CLAIM_CONSUMER, Ordering::AcqRel);
         if old & CLAIM_CONSUMER != 0 {
@@ -142,7 +140,7 @@ impl<T: Copy, const N: usize, D: Doorbell> Queue<T, N, D> {
     }
 }
 
-/// The only handle that can push. Not `Clone`.
+/// The only handle that can push. Not `Clone`. Drop clears the producer claim.
 pub struct Producer<'a, T: Copy, const N: usize, D: Doorbell = ()> {
     q: &'a Queue<T, N, D>,
 }
@@ -165,8 +163,8 @@ impl<T: Copy, const N: usize, D: Doorbell> Producer<'_, T, N, D> {
                 }
             };
         };
-        // Safety: slot `h` is not visible to the consumer until the head
-        // store in `ring_push_publish`, and only this producer writes it.
+        // Safety: the consumer cannot see slot `h` until `ring_push_publish`
+        // stores the head, and only this producer writes the slot.
         unsafe { q.slot(h).write(MaybeUninit::new(v)) };
         if let RingStep::DoneWake { .. } = ring_push_publish(base, h) {
             q.bell.ring(h.wrapping_add(1) as u64);
@@ -174,8 +172,8 @@ impl<T: Copy, const N: usize, D: Doorbell> Producer<'_, T, N, D> {
         Push::Pushed
     }
 
-    /// `push`, calling `wait` and retrying while a `Backpressure` queue is
-    /// full: the producer that blocks. Under `DropNewest` this never waits.
+    /// [`Producer::push`], calling `wait` and retrying while a backpressured
+    /// queue is full. Under [`Full::DropNewest`] this does not wait.
     pub fn push_wait(&mut self, mut v: T, mut wait: impl FnMut()) -> Push<T> {
         loop {
             match self.push(v) {
@@ -195,7 +193,7 @@ impl<T: Copy, const N: usize, D: Doorbell> Drop for Producer<'_, T, N, D> {
     }
 }
 
-/// The only handle that can pop. Not `Clone`.
+/// The only handle that can pop. Not `Clone`. Drop clears the consumer claim.
 pub struct Consumer<'a, T: Copy, const N: usize, D: Doorbell = ()> {
     q: &'a Queue<T, N, D>,
 }
@@ -205,22 +203,22 @@ impl<T: Copy, const N: usize, D: Doorbell> Consumer<'_, T, N, D> {
         let q = self.q;
         let base = q.base();
         let t = ring_pop_reserve(base)?;
-        // Safety: the head load in `ring_pop_reserve` made the producer's slot
-        // write visible, and the producer will not reuse the slot before the
-        // tail store in `ring_pop_commit`.
+        // Safety: `ring_pop_reserve` acquired the producer's slot write, and
+        // the producer does not reuse the slot before `ring_pop_commit` stores
+        // the tail.
         let v = unsafe { q.slot(t).read().assume_init() };
         ring_pop_commit(base, t);
         Some(v)
     }
 
-    /// The queue is empty and this consumer is about to sleep: announce it
-    /// (so the next push rings the bell), re-check, and say whether to sleep
-    /// or retry. See [`crate::region::RingSleep`].
+    /// The queue is empty and this consumer is about to sleep. Announce that,
+    /// so the next push rings the bell, then re-check. The answer says whether
+    /// to sleep or to retry. See [`crate::region::RingSleep`].
     pub fn sleep(&mut self) -> RingSleep {
         ring_consumer_sleep(self.q.base())
     }
 
-    /// Awake again, for whatever reason: withdraw the announcement.
+    /// Clear the sleep announcement. The producer then skips the wake.
     pub fn woke(&mut self) {
         ring_word(self.q.base(), RING_CONS_WAIT).store(0, Ordering::Relaxed);
     }

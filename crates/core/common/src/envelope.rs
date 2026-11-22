@@ -3,12 +3,11 @@
 //! What an `[envelope.NAME]` row of kind `delete`, `egress`, `config`, `ota` or
 //! `rt_time` lets a Domain do.
 //!
-//! The filesystem, the network stack, the configuration store, the updater and
-//! the scheduler sit below the effect gate (`azos_actuation::effect_gate`) in
-//! the dependency order, and the gate sits below none of them: they all name the
-//! same operations and destination classes, so the numbers and the ceiling
-//! tables live here, once. The last three kinds are asked through one hook
-//! ([`set_ask_gate`], [`asked`]).
+//! The filesystem, the network stack, the configuration store, the updater,
+//! and the scheduler all sit below the effect gate
+//! (`azos_actuation::effect_gate`) and cannot depend on it. They share the
+//! operation numbers and the ceiling tables, so those live here. `config`,
+//! `ota`, and `rt_time` go through one hook ([`set_ask_gate`], [`asked`]).
 //!
 //! A row's `level` is a ceiling (`full`, `cautious`, `slow`, `contained`, the
 //! numbers 0 to 3 below, the order of `azos_topology::Envelope`):
@@ -48,7 +47,7 @@ pub enum DeleteOp {
 }
 
 impl DeleteOp {
-    /// The op for a record's number, if it is one.
+    /// `1` through `4` are the delete ops. Any other record byte is `None`.
     pub const fn from_u8(n: u8) -> Option<DeleteOp> {
         match n {
             1 => Some(DeleteOp::Truncate),
@@ -59,10 +58,9 @@ impl DeleteOp {
         }
     }
 
-    /// Does an envelope at `level` let this op through? The most destructive
-    /// op each level allows: `full` all four, `cautious` up to an unlink,
-    /// `slow` a truncate, `contained` none. A level past `contained` is
-    /// `contained`.
+    /// Whether `level` allows this delete. `full` allows all four, `cautious`
+    /// stops at an unlink, `slow` allows a truncate, `contained` allows none.
+    /// A level above `contained` is treated as `contained`.
     pub const fn permitted(self, level: u8) -> bool {
         let ceiling = match level {
             0 => DeleteOp::SnapshotDrop as u8,
@@ -85,12 +83,12 @@ pub enum DestClass {
     /// A private network, reached through a router: RFC 1918, the shared
     /// address space (100.64.0.0/10), IPv6 unique-local addresses.
     Private = 2,
-    /// Anything else.
+    /// Past the private ranges. A packet to this class would leave the site.
     Public = 3,
 }
 
 impl DestClass {
-    /// The class for a record's number, if it is one.
+    /// `1` through `3` are the destination classes. `0` is not a class.
     pub const fn from_u8(n: u8) -> Option<DestClass> {
         match n {
             1 => Some(DestClass::Link),
@@ -100,9 +98,9 @@ impl DestClass {
         }
     }
 
-    /// Does an envelope at `level` let a first packet to this class out?
-    /// `full` every class, `cautious` up to a private network, `slow` the
-    /// local link, `contained` none. A level past `contained` is `contained`.
+    /// Whether `level` lets a first packet to this class leave. `full` reaches
+    /// every class, `cautious` stops at a private network, `slow` stays on the
+    /// local link, and `contained` sends nothing. So does any higher level.
     pub const fn permitted(self, level: u8) -> bool {
         let reach = match level {
             0 => DestClass::Public as u8,
@@ -166,10 +164,8 @@ pub const fn classify_v6(a: [u8; 16]) -> Option<DestClass> {
     Some(DestClass::Public)
 }
 
-// ── Config, OTA and real-time time ──────────────────────────────────────────
-
-/// What a write of one configuration key changes, by how much it can hurt. The
-/// number is the op word of the effect gate's record.
+/// What writing one configuration key can change, ordered by how much it can
+/// hurt. The number is the op word of the effect gate's record.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum ConfigOp {
@@ -179,13 +175,13 @@ pub enum ConfigOp {
     /// panic reboot.
     Arm = 2,
     /// A key that opens a way in or changes what boots: the OTA listener, the
-    /// bench halt, the autorun image, the companion's address. These are the keys a signed `CONFIG.INI`
-    /// protects first (`azos_config::signed`).
+    /// bench halt, the autorun image, the companion's address. A signed
+    /// `CONFIG.INI` protects these first (`azos_config::signed`).
     Open = 3,
 }
 
 impl ConfigOp {
-    /// The op for a record's number, if it is one.
+    /// `1` through `3` are the config ops. A byte this enum does not use is `None`.
     pub const fn from_u8(n: u8) -> Option<ConfigOp> {
         match n {
             1 => Some(ConfigOp::Tune),
@@ -195,7 +191,7 @@ impl ConfigOp {
         }
     }
 
-    /// The op a write of `key` is. A key this table does not name tunes.
+    /// Which op writing `key` is. A key this match does not name tunes.
     pub fn of_key(key: &[u8]) -> ConfigOp {
         match key {
             b"ota_auto_recv_port" | b"bench_boot" | b"autorun" => ConfigOp::Open,
@@ -207,10 +203,9 @@ impl ConfigOp {
         }
     }
 
-    /// Does an envelope at `level` let this write through? The most dangerous
-    /// op each level allows: `full` all three, `cautious` up to arming a
-    /// guard, `slow` tuning, `contained` none. A level past `contained` is
-    /// `contained`.
+    /// Whether `level` allows this write. `full` allows all three, `cautious`
+    /// stops at arming a guard, `slow` allows tuning, `contained` allows none.
+    /// Out-of-range levels behave as `contained`.
     pub const fn permitted(self, level: u8) -> bool {
         let ceiling = match level {
             0 => ConfigOp::Open as u8,
@@ -245,7 +240,7 @@ pub enum OtaOp {
 }
 
 impl OtaOp {
-    /// The op for a record's number, if it is one.
+    /// `1` is stage and `2` is switch. Anything else is not a step.
     pub const fn from_u8(n: u8) -> Option<OtaOp> {
         match n {
             1 => Some(OtaOp::Stage),
@@ -254,9 +249,9 @@ impl OtaOp {
         }
     }
 
-    /// Does an envelope at `level` let this step through? `full` both,
-    /// `cautious` staging only (a Domain may prepare an update that another
-    /// switches), `slow` and `contained` neither. A level past `contained` is
+    /// Whether `level` allows this step. `full` allows both. `cautious` allows
+    /// staging only, so a Domain can prepare an update that another Domain
+    /// switches. `slow` and `contained` allow neither. A higher level matches
     /// `contained`.
     pub const fn permitted(self, level: u8) -> bool {
         let ceiling = match level {
@@ -303,13 +298,12 @@ pub const RT_PPM: u32 = 1_000_000;
 /// the limit), `cautious` half, `slow` a tenth, `contained` none.
 pub const RT_CEILING_PPM: [u32; LEVELS as usize] = [RT_PPM, RT_PPM / 2, RT_PPM / 10, 0];
 
-/// The ceiling of `level` ([`RT_CEILING_PPM`]); a level past `contained` is
-/// `contained`.
+/// [`RT_CEILING_PPM`] for `level`. A level past the last one uses the last entry.
 pub const fn rt_ceiling_ppm(level: u8) -> u32 {
     RT_CEILING_PPM[if level < LEVELS { level as usize } else { LEVELS as usize - 1 }]
 }
 
-/// Does an envelope at `level` let a reservation of `density_ppm` through?
+/// Whether `level` allows a reservation of `density_ppm` of a hart.
 pub const fn rt_permitted(level: u8, density_ppm: u32) -> bool {
     density_ppm <= rt_ceiling_ppm(level)
 }

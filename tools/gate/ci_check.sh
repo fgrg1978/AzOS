@@ -15811,6 +15811,20 @@ host_job host_canary_row "cap: stamped badge move canary" cap-tests stamped-move
 # label-remote-unknown-canary / accel-kind-live-canary: the remote label bit and the accelerator kind tag.
 host_job host_canary_row "abi: remote label bit canary" abi-tests label-remote-unknown-canary the_remote_label_is_known
 host_job host_canary_row "abi: accelerator kind tag canary" abi-tests accel-kind-live-canary reserved_kind_tags_are_distinct
+# The room reserved for the innovation lines: each reserved value is refused, and its canary serves it.
+host_job host_canary_row "abi: spare domain class canary" abi-tests reserved-domain-class-live-canary reserved_kinds_and_the_spare_domain_class_are_refused
+host_job host_canary_row "cap: reserved type grant canary" cap-tests reserved-domain-class-live-canary a_reserved_type_is_never_granted
+host_job host_canary_row "abi: mobility class canary" abi-tests mobility-class-served-canary only_the_pinned_mobility_class_is_served
+host_job host_canary_row "invoke: mobility class canary" syscall-tests mobility-class-served-canary a_mobility_class_other_than_pinned_is_refused_everywhere
+host_job host_canary_row "invoke: creation words canary" syscall-tests creation-words-ignored-canary port_and_endpoint_creation_refuse_reserved_words
+host_job host_canary_row "abi: budget kind canary" abi-tests budget-kind-reserved-live-canary reserved_budget_kinds_are_refused
+host_job host_canary_row "abi: descriptor tail canary" abi-tests msg-tail-ignored-canary a_descriptor_tail_must_be_zero
+host_job host_canary_row "ipc: descriptor tail canary" syscall-tests msg-tail-ignored-canary a_descriptor_tail_is_refused_until_it_has_a_meaning
+host_job host_canary_row "abi: ring tail canary" abi-tests ring-tail-ignored-canary the_ring_tail_is_reserved_and_the_old_layout_is_unchanged
+host_job host_canary_row "io_ring: reserved tail canary" syscall-tests ring-tail-ignored-canary a_ring_page_with_its_reserved_tail_set_is_refused_whole
+host_job host_canary_row "decisions: reserved rule canary" decisions-tests reserved-rule-known-canary reserved_rule_numbers_name_no_rule
+host_job host_canary_row "topology: linux row native-only canary" topology-tests linux-innovation-neverallow-canary a_linux_class_row_is_native_only
+host_job host_canary_row "topology: projection endpoint canary" topology-tests neverallow-canary a_projection_endpoint_is_held_by_no_row
 # confirm-evaluated-canary: the resolve passes a CONFIRM caveat nothing evaluates.
 host_job host_canary_row "cap: confirm caveat unevaluated canary" cap-tests confirm-evaluated-canary a_reserved_kind_is_carried_but_never_discharged
 # fork-revoke-canary: a fork copy made across a revoke of its ancestor is kept

@@ -1,24 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Rate limit for a console report: a burst, then silence until the
-//! interval ends, then a count of what was not printed. The shape of Linux's
-//! `printk_ratelimit` (`___ratelimit`, lib/ratelimit.c).
+//! Burst of console reports, then silence until the interval ends, then a
+//! count of what was held back. Same shape as Linux `printk_ratelimit`
+//! (`___ratelimit` in `lib/ratelimit.c`).
 //!
-//! Only the console line is limited. A caller that also records the event
+//! Only the printed line is limited. A caller that also records the event
 //! (flight recorder, exit statistics) records it every time, before asking.
 //!
-//! No hardware in it: the caller passes the time and the tick rate, so the
-//! arithmetic is host-tested (`tests/host/drivers-tests`).
+//! The caller passes the time and the tick rate. No hardware, so
+//! `tests/host/drivers-tests` runs the arithmetic on the host.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// `burst` reports per `interval_s` seconds. Shared by every hart: a lost
+/// `burst` reports per `interval_s` seconds. Shared by every hart. A lost
 /// race on the window or the count costs at most one report printed or
-/// dropped, never a missed count of suppressed ones.
+/// dropped, and never loses count of the ones held back.
 pub struct RateLimit {
     burst: u32,
     interval_s: u64,
-    /// Tick the current window opened at; 0 = no window yet.
+    /// Tick the current window opened on. 0 means no window yet.
     window_start: AtomicU64,
     /// Reports printed in the current window.
     printed: AtomicU32,
@@ -38,10 +38,10 @@ impl RateLimit {
         }
     }
 
-    /// One report at tick `now` (`ticks_per_s` ticks a second): `Some(k)`
-    /// when it may print, `k` being how many were suppressed before it (the
-    /// caller prints that count first when `k > 0`); `None` when it is
-    /// suppressed (and counted).
+    /// One report at tick `now` (`ticks_per_s` ticks make a second). `Some(k)`
+    /// means print, and `k` is how many were held back before this one (the
+    /// caller prints that count first when `k > 0`). `None` means this one
+    /// is held back, and counted.
     pub fn check_at(&self, now: u64, ticks_per_s: u64) -> Option<u32> {
         let start = self.window_start.load(Ordering::Relaxed);
         let len = self.interval_s.saturating_mul(ticks_per_s);
