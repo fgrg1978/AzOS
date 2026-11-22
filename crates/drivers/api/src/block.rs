@@ -1,38 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The block device class: the one request every block role speaks, and the
-//! device that takes it.
+//! The one request every block role submits, and the device that runs it.
 
-/// Why [`BlockDev::flush`] could not confirm durability.
+/// [`BlockDev::flush`] could not confirm the writes are durable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlushError {
-    /// The backend cannot flush: the device offered no flush command, or
-    /// the driver cannot issue or verify one. Writes are as durable as the
-    /// device makes them when it completes them, which this kernel cannot
-    /// confirm.
+    /// Nothing to flush with. The device has no flush command, or the driver
+    /// cannot send one and check it. A completed write is only as durable as
+    /// the device left it, and this kernel cannot tell.
     Unsupported,
-    /// A flush was issued and did not complete successfully, or the device
-    /// is not usable.
+    /// The flush did not finish, or the device is not usable.
     Io,
 }
 
-/// What a record that must survive a power cut came to: its write, then the
-/// device's flush.
+/// Where a record that has to survive a power cut landed, after its write
+/// and the flush that followed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Durability {
     /// Written, and the device confirmed the flush.
     Durable,
-    /// Written, but the device has no cache control ([`FlushError::Unsupported`]):
-    /// the kernel cannot confirm the record survives a power cut, so it does
-    /// not claim it did. Fails closed: a caller treats it as not committed.
+    /// Written, but the device has no cache control
+    /// ([`FlushError::Unsupported`]). The kernel cannot tell whether the
+    /// record survives a power cut, so it does not say that it does. Callers
+    /// treat this as not committed.
     Unconfirmed,
     /// The write or the flush failed.
     Failed,
 }
 
 impl Durability {
-    /// The verdict for a write that `wrote` (or did not) followed by `flush`.
-    /// Only a confirmed flush is durable.
+    /// A write that did or did not land, followed by `flush`. Durable only
+    /// when that flush was confirmed.
     pub fn of(wrote: bool, flush: Result<(), FlushError>) -> Durability {
         match (wrote, flush) {
             (false, _) | (true, Err(FlushError::Io)) => Durability::Failed,
@@ -42,37 +40,39 @@ impl Durability {
     }
 }
 
-// ── The one block request ───────────────────────────────────────────────
+// The FAT32 cache, azvol, the SCSI target, a partition stacked on a device,
+// and the device itself all submit this one request. The caller builds it
+// and `submit` returns when the device is done with it.
 //
-// Every role speaks this: the consumers above the device (the FAT32 cache,
-// azvol, the SCSI target), a partition stacked on a device, and the device
-// itself. A request is made for a caller and answered when it is done.
-
-// The flag bits and op codes are the wire definitions of `azos_devif::block`:
-// `FLAG_FUA`: the write is stable on the medium when it completes (force unit
-// access), not only accepted by a volatile cache; writes only, and it orders
-// nothing before it. `FLAG_PREFLUSH`: every write that completed before the
-// request is made durable before it starts (a flush ahead of it); writes only;
-// the epoch rule of a write-back cache rides on it. If the flush ahead
-// answers [`BlockError::Unsupported`] the device declares it has no volatile
-// cache to flush and the write proceeds; any other flush failure fails the
-// request with [`BlockError::PreFlush`] and the write is not made. A device
-// with a volatile cache and no flush command must answer `PreFlush`, never
-// skip the order. (A plain [`BlockDev::flush`] does not tolerate
-// `Unsupported`: it is an `Err`, and its caller fails closed.)
+// `FLAG_FUA` and `FLAG_PREFLUSH` are the wire bits from `azos_devif::block`,
+// and they apply to writes only. FUA means the write is on stable media when
+// the command completes, not merely sitting in a volatile cache, and it does
+// not order writes that came before it. PREFLUSH makes every write that
+// already completed durable before this one starts. That is the barrier a
+// write-back cache uses between epochs.
+//
+// If the flush ahead returns [`BlockError::Unsupported`], the device has no
+// volatile cache and the write still goes out. Any other flush failure fails
+// the request with [`BlockError::PreFlush`] and the write is not issued. A
+// device that has a volatile cache and no flush command has to return
+// `PreFlush`. It must not skip the barrier. A plain [`BlockDev::flush`] is
+// stricter. `Unsupported` is an error there, and the caller treats the data
+// as not committed.
 pub use azos_devif::block::{FLAGS_ALL, FLAG_FUA, FLAG_PREFLUSH};
 use azos_devif::block::{REQ_DISCARD, REQ_FLUSH, REQ_READ, REQ_WRITE};
 
-/// The partition a `block` endpoint's badge names: badge `n + 1` is partition
-/// `n` of the table the kernel publishes; badge 0, the whole medium, names
-/// none. The block host serves by it and the capability seeding mints by it.
+/// Partition named by a `block` endpoint badge. Badge `n + 1` is partition
+/// `n` of the table the kernel publishes. Badge 0 is the whole medium and
+/// names no partition. The block host serves by this, and capability seeding
+/// mints by it.
 #[inline]
 pub const fn partition_of_badge(badge: u32) -> Option<u32> {
     if badge >= 1 && badge <= azos_devif::block::PARTS { Some(badge - 1) } else { None }
 }
 
-/// What a [`BlockReq`] does. The numbers are the wire codes of
-/// `azos_devif::block` (`REQ_READ`..`REQ_DISCARD`), the one definition.
+/// What a [`BlockReq`] does. The discriminants are the wire codes from
+/// `azos_devif::block` (`REQ_READ` through `REQ_DISCARD`), which is the only
+/// place those numbers are defined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum BlockOp {
@@ -80,34 +80,35 @@ pub enum BlockOp {
     Write = REQ_WRITE,
     /// Make every write that completed before this request durable.
     Flush = REQ_FLUSH,
-    /// Tell the device the sectors hold nothing worth keeping (a hint).
+    /// The sectors hold nothing worth keeping. A hint, not a guarantee.
     Discard = REQ_DISCARD,
 }
 
-/// The memory a request moves, matching its op.
+/// Bytes the request moves. Which variant is legal depends on the op.
 pub enum BlockData<'a> {
-    /// A flush.
+    /// A flush carries no buffer.
     None,
-    /// A read's destination: `count * 512` bytes.
+    /// Where a read lands. `count * 512` bytes.
     Read(&'a mut [u8]),
-    /// A write's source: `count * 512` bytes.
+    /// Bytes a write sends. `count * 512` bytes.
     Write(&'a [u8]),
-    /// A discard's runs, `(first sector, sectors)` relative to
-    /// [`BlockReq::sector`], handed to the device together.
+    /// Discard runs, `(first sector, sectors)`, relative to
+    /// [`BlockReq::sector`]. The device sees the whole list at once.
     Runs(&'a [(u64, u32)]),
 }
 
-/// One request: an op over sector runs, its ordering flags, and the buffers.
-/// Sectors are 512 bytes. The answer is the `Result` of [`BlockDev::submit`],
-/// which returns once the request is done.
+/// One op over a run of sectors, with its ordering flags and buffers.
+/// Sectors are 512 bytes. [`BlockDev::submit`] returns the outcome, and it
+/// does not return until the request is finished.
 pub struct BlockReq<'a> {
     pub op: BlockOp,
-    /// [`FLAG_FUA`] | [`FLAG_PREFLUSH`]; writes only.
+    /// [`FLAG_FUA`] and [`FLAG_PREFLUSH`]. Writes only. Anything else is zero.
     pub flags: u32,
-    /// First sector of a read or write; the base a discard's runs are
-    /// relative to; 0 for a flush.
+    /// First sector of a read or write. The base a discard's runs are
+    /// relative to. Zero for a flush.
     pub sector: u64,
-    /// Sectors of a read or write; the sum of a discard's runs; 0 for a flush.
+    /// Sector count of a read or write. The sum of a discard's runs. Zero
+    /// for a flush.
     pub count: u32,
     pub data: BlockData<'a>,
 }
@@ -125,7 +126,7 @@ impl<'a> BlockReq<'a> {
         BlockReq { op: BlockOp::Flush, flags: 0, sector: 0, count: 0, data: BlockData::None }
     }
 
-    /// A discard of `runs`, relative to `sector 0` of the device it is made to.
+    /// Discard `runs`, each relative to sector 0 of the device it is sent to.
     pub fn discard(runs: &'a [(u64, u32)]) -> Self {
         let count = runs.iter().fold(0u64, |a, r| a.saturating_add(r.1 as u64)).min(u32::MAX as u64) as u32;
         BlockReq { op: BlockOp::Discard, flags: 0, sector: 0, count, data: BlockData::Runs(runs) }
@@ -136,10 +137,10 @@ impl<'a> BlockReq<'a> {
         self
     }
 
-    /// Is the request well formed for a device of `sectors`? Buffers match
-    /// the count, the flags only ride on a write, the range lies inside the
-    /// device. [`BlockError::Invalid`] for a shape that means nothing,
-    /// [`BlockError::Range`] for one that leaves the device.
+    /// Well formed for a device of `sectors` sectors. The buffer length matches
+    /// the count, flags ride only on a write, and the range stays inside the
+    /// device. [`BlockError::Invalid`] is a shape that means nothing.
+    /// [`BlockError::Range`] is a shape that leaves the device.
     pub fn check(&self, sectors: u64) -> Result<(), BlockError> {
         if self.flags & !FLAGS_ALL != 0 || (self.flags != 0 && self.op != BlockOp::Write) {
             return Err(BlockError::Invalid);
@@ -171,32 +172,33 @@ impl<'a> BlockReq<'a> {
     }
 }
 
-/// Bytes per sector: every block device in the tree speaks 512 B.
+/// Bytes in a sector. Every block device in the tree speaks 512.
 pub const SECTOR: usize = 512;
 
-/// Why a request did not complete.
+/// Why a request came back unfinished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockError {
-    /// The device does not implement the op (a flush it cannot confirm, a
-    /// discard it lacks, FUA without native support). Never an `Ok`: a
-    /// caller that claims durability passes it on.
+    /// The device does not implement the op. A flush it cannot confirm, a
+    /// discard it lacks, or FUA with no native support. Never `Ok`. A caller
+    /// that claims durability has to pass this on.
     Unsupported,
     /// The device failed the request, or is not usable.
     Io,
     /// The flush ahead of a [`FLAG_PREFLUSH`] write failed, and the write was
-    /// not made. A device that cannot tell which half failed says `Io`.
+    /// not issued. A device that cannot tell which half failed says `Io`.
     PreFlush,
     /// The run leaves the device.
     Range,
-    /// The request means nothing (unknown flag, buffer not `count` sectors).
+    /// The request means nothing. An unknown flag, or a buffer that is not
+    /// `count` sectors.
     Invalid,
 }
 
-/// Why a discard did not discard.
+/// Why the sectors were not discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiscardError {
-    /// No device behind the request layer, or one without the command: the
-    /// caller stops asking.
+    /// No device behind the request layer, or one without the command.
+    /// The caller should stop asking.
     Unsupported,
     /// The device failed the command.
     Io,
@@ -211,26 +213,26 @@ impl From<BlockError> for FlushError {
     }
 }
 
-/// What a device is.
+/// Size of a block device, and whether a native FUA can be trusted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
-    /// Sectors on the device.
+    /// How many 512-byte sectors the device has.
     pub sectors: u64,
-    /// A [`FLAG_FUA`] write is stable when it completes, natively, and the
-    /// build allows relying on it (Kconfig `BLK_FUA`).
+    /// A [`FLAG_FUA`] write is stable when it completes, and the build allows
+    /// relying on that (Kconfig `BLK_FUA`).
     pub fua: bool,
 }
 
-/// A block device: the boot disk, a stick, a partition of either, a verity
-/// view. Requests complete before `submit` returns.
+/// A boot disk, a stick, a partition of either, or a verity view over one.
+/// `submit` returns only after the request has finished.
 pub trait BlockDev {
     fn geometry(&self) -> Geometry;
 
     fn submit(&mut self, req: BlockReq<'_>) -> Result<(), BlockError>;
 
-    /// The sector of the medium where sector 0 of this device lies, when the
-    /// device is a plain window onto it (the bytes written are the bytes on
-    /// the sectors). A device that transforms them says `None`.
+    /// Medium sector where this device's sector 0 lies, when the device is a
+    /// plain window and the bytes written are the bytes on those sectors.
+    /// A device that transforms them returns `None`.
     fn medium_start(&self) -> Option<u64> {
         None
     }
@@ -245,16 +247,16 @@ pub trait BlockDev {
         self.submit(BlockReq::write(sector, buf))
     }
 
-    /// A write with `flags`: [`FLAG_PREFLUSH`] makes every completed write
-    /// durable before it starts; [`FLAG_FUA`] makes this one durable when it
-    /// completes. Together they commit without a flush behind.
+    /// Write with `flags`. [`FLAG_PREFLUSH`] makes every completed write
+    /// durable before this one starts. [`FLAG_FUA`] makes this one durable
+    /// when it completes. Together they commit with no flush afterwards.
     #[inline]
     fn write_flagged(&mut self, sector: u64, buf: &[u8], flags: u32) -> Result<(), BlockError> {
         self.submit(BlockReq::write(sector, buf).with_flags(flags))
     }
 
-    /// Make every write that completed so far durable. `Err(Unsupported)`
-    /// where the device cannot confirm it, never `Ok`.
+    /// Make every write that has completed so far durable. A device that
+    /// cannot confirm that returns `Err(Unsupported)`, never `Ok`.
     #[inline]
     fn flush(&mut self) -> Result<(), BlockError> {
         self.submit(BlockReq::flush())
@@ -266,43 +268,42 @@ pub trait BlockDev {
     }
 }
 
-// ── The durability table ────────────────────────────────────────────────
-//
-// What a filesystem asks of the device so that an operation of its is durable
-// when it returns, as data: one row per op, by what the device offers. A
-// filesystem reads the row instead of choosing flags itself, so a device
-// without native FUA is never sent a FUA write it would refuse or ignore, and
-// no op that must survive a power cut ends without a FUA write or a flush.
+// What a filesystem needs from the device so an operation is durable by the
+// time it returns. One row per op, picked from what the device can actually
+// do. The filesystem reads that row instead of choosing flags itself, so a
+// device without native FUA is never sent a FUA write it would refuse or
+// quietly ignore, and an op that has to survive a power cut always ends in
+// a FUA write or a flush.
 
-/// A filesystem operation, as the durability table knows it.
+/// A filesystem operation, as far as durability is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsOp {
-    /// Make every completed write durable (`fsync`, a volume sync): the last
-    /// write-back run of the sync, if it has one, is the write the row is for.
+    /// Make every completed write durable (`fsync`, a volume sync). If the
+    /// sync still has a write-back run, the row is for that last write.
     Sync,
-    /// The write that commits a transaction (a superblock, a journal record),
-    /// once the caller's barrier has ordered what it commits.
+    /// The write that commits a transaction, a superblock or a journal
+    /// record, after the caller's own barrier has ordered what it commits.
     MetaCommit,
-    /// A data write that commits nothing; ordered by the caller's epochs.
+    /// A data write that commits nothing. The caller's epochs order it.
     DataWrite,
 }
 
-/// What [`required_flags`] answers.
+/// How [`required_flags`] says to make the op durable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Required {
-    /// The write with these flags is the whole op: durable when it completes.
+    /// The write carrying these flags is the whole op. Durable when it completes.
     Flags(u32),
-    /// The write with these flags, then a device flush: durable when the
+    /// The write carrying these flags, then a device flush. Durable when the
     /// flush completes.
     FlushAfter(u32),
-    /// Nothing can make the op durable on this device (it has no medium):
-    /// refused before anything is written.
+    /// This device cannot make the op durable. It has no medium. Refused
+    /// before anything is written.
     Refuse,
 }
 
-/// The durability table: what `op` needs from a device of geometry `geo`.
-/// `geo.fua` is set only for a native FUA the build relies on (Kconfig
-/// `BLK_FUA`); everywhere else the row ends with a flush.
+/// The row for `op` on a device of geometry `geo`. `geo.fua` is set only
+/// when native FUA is something the build will trust (Kconfig `BLK_FUA`).
+/// Everywhere else the row ends with a flush.
 pub const fn required_flags(op: FsOp, geo: Geometry) -> Required {
     if geo.sectors == 0 {
         return Required::Refuse;
@@ -323,9 +324,9 @@ pub const fn required_flags(op: FsOp, geo: Geometry) -> Required {
     }
 }
 
-/// The write that ends `op`: `buf` at `sector`, made durable as the table's
-/// row for `dev` says. `Unsupported` for a row that refuses, before anything
-/// is written.
+/// The write that finishes `op`: `buf` at `sector`, made durable the way the
+/// row for `dev` says. A row that refuses returns `Unsupported` before any
+/// byte is written.
 #[inline]
 pub fn write_durable<D: BlockDev + ?Sized>(dev: &mut D, op: FsOp, sector: u64, buf: &[u8]) -> Result<(), BlockError> {
     match required_flags(op, dev.geometry()) {
@@ -338,8 +339,8 @@ pub fn write_durable<D: BlockDev + ?Sized>(dev: &mut D, op: FsOp, sector: u64, b
     }
 }
 
-/// A window onto `[start, start + sectors)` of the device under it: the
-/// stacked device a partition is. Everything it forwards is shifted by
+/// A window on `[start, start + sectors)` of the device under it. This is
+/// the stacked device a partition is. Everything forwarded is shifted by
 /// `start`, and a request that leaves the window is refused before the
 /// device sees it.
 pub struct Part<D: BlockDev> {
@@ -349,7 +350,7 @@ pub struct Part<D: BlockDev> {
 }
 
 impl<D: BlockDev> Part<D> {
-    /// `None` when the window leaves `inner`.
+    /// `None` when the window runs past `inner`.
     pub fn new(inner: D, start: u64, sectors: u64) -> Option<Self> {
         if start.checked_add(sectors)? > inner.geometry().sectors {
             return None;
@@ -357,7 +358,6 @@ impl<D: BlockDev> Part<D> {
         Some(Part { inner, start, sectors })
     }
 
-    /// The device under the window.
     pub fn device(&self) -> &D {
         &self.inner
     }
@@ -382,187 +382,185 @@ impl<D: BlockDev> BlockDev for Part<D> {
     }
 }
 
-// ── What a queued device offers ─────────────────────────────────────────
-//
 // The request layer (`azos_drv_block::queue`) drives a device through
-// [`HwQueue`]. The types are here, not in that crate, because the drivers
-// that implement it live on both sides of it: NVMe in the block crate and
-// virtio-blk in the virtio crate, which the block crate depends on.
+// [`HwQueue`]. The types live here because the drivers sit on both sides of
+// that crate. NVMe is in the block crate, virtio-blk is in the virtio crate,
+// and the block crate already depends on virtio.
 
-/// Most commands a device may hold at once through [`HwQueue`]: 32, the
-/// tags of SATA native command queuing (the AHCI driver's Kconfig
-/// `AHCI_NCQ_DEPTH`); NVMe and virtio-blk use fewer.
+/// Commands a device may hold at once through [`HwQueue`]. 32 is the tag
+/// count of SATA native command queuing, the AHCI driver's Kconfig
+/// `AHCI_NCQ_DEPTH`. NVMe and virtio-blk use fewer.
 pub const HW_TAGS_MAX: usize = 32;
 
-/// What a [`HwQueue`] command does.
+/// Read, write, flush, or discard, as the hardware queue sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HwOp {
     Read,
     Write,
     /// Make every completed write durable.
     Flush,
-    /// Deallocate (TRIM) the sectors.
+    /// Deallocate the sectors. TRIM, where the device has it.
     Discard,
 }
 
-/// One command for the device. The sectors of a read or write are the
-/// concatenation of `segs`, in order; a flush or a discard has none.
+/// One command for the device. A read or write covers the concatenation of
+/// `segs`, in order. A flush or a discard has no segments.
 pub struct HwCmd<'a> {
     pub op: HwOp,
     pub lba: u64,
     pub sectors: u32,
-    /// Force unit access: the data is on stable media when the command
-    /// completes. Writes only; the layer sends it only to a device whose
+    /// Force unit access. The data is on stable media when the command
+    /// completes. Writes only, and the layer sends it only to a device whose
     /// [`HwCaps::fua`] is set.
     pub fua: bool,
-    /// Where a write's data is read from (the lender is blocked until the
-    /// command is done, so the slices stay valid and unchanged).
+    /// Where a write's bytes are copied from. The lender stays blocked until
+    /// the command finishes, so the slices remain valid and unchanged.
     pub segs: &'a [&'a [u8]],
 }
 
-/// How the device finished a command.
+/// How the device finished one command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HwStatus {
     Ok,
-    /// The device does not implement the command (a flush with no volatile
-    /// cache to flush, a discard it cannot do).
+    /// The device does not implement the command. A flush when there is no
+    /// volatile cache, or a discard the device cannot do.
     Unsupported,
     /// The command failed, or the device is dead.
     Io,
-    /// The command did not complete within the driver's budget for it (the
+    /// The command did not finish inside the driver's budget for it. The
     /// driver then reset the device, or latched it dead once its resets were
-    /// spent: [`crate::recovery`]). Only the commands whose own budget ran
-    /// out say this; the others a reset abandoned are [`HwStatus::Reset`],
-    /// those a dead device held [`HwStatus::Io`]. The request layer fails
-    /// the request like `Io` and reports the timeout
+    /// spent ([`crate::recovery`]). Only the commands whose own budget ran
+    /// out say this. Ones a reset abandoned are [`HwStatus::Reset`]. Ones a
+    /// dead device still held are [`HwStatus::Io`]. The request layer fails
+    /// the request the way it fails `Io`, and reports the timeout
     /// (`azos_drv_block::queue::set_timeout_sink`).
     Timeout,
-    /// The device was reset (another command's budget ran out) with this
-    /// command in it: not done, and whether a write reached the medium is
-    /// unknown. Not retried: the request layer fails the request like `Io`.
+    /// The device was reset, because some other command ran out of budget,
+    /// while this command was still in it. It did not finish, and a write
+    /// may or may not have reached the medium. The request layer does not
+    /// retry it. The request fails the way an `Io` does.
     Reset,
 }
 
-/// One finished command.
+/// A command the device has finished, named by the tag it was started with.
 #[derive(Clone, Copy, Debug)]
 pub struct HwDone {
     pub tag: u8,
     pub status: HwStatus,
 }
 
-/// The answer of [`HwQueue::claim`].
+/// What [`HwQueue::claim`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Claim {
-    /// A free command slot, `< HW_TAGS_MAX`; the claimer must `start` it or
-    /// `release` it.
+    /// A free command slot, below [`HW_TAGS_MAX`]. The claimer has to `start`
+    /// it or `release` it.
     Tag(u8),
-    /// Every slot is in use, or the device is being reset: try again after
+    /// Every slot is in use, or the device is being reset. Try again after
     /// a completion.
     Busy,
-    /// The device is gone for good: nothing will ever be started.
+    /// The device is gone for good. Nothing will be started.
     Dead,
 }
 
-/// What the device is, once.
+/// Limits probed from the device. They do not change.
 #[derive(Clone, Copy, Debug)]
 pub struct HwCaps {
     /// Sectors on the medium.
     pub sectors: u64,
-    /// Sectors one read or write command carries at most.
+    /// Most sectors one read or write command may carry.
     pub max_sectors: u32,
-    /// Sectors one [`HwOp::Discard`] command covers at most; 0: the device
-    /// has no discard and the layer refuses the request.
+    /// Most sectors one [`HwOp::Discard`] covers. Zero means the device has
+    /// no discard, and the layer refuses the request.
     pub max_discard_sectors: u32,
-    /// The device honours [`HwCmd::fua`] natively: the write is stable when
-    /// it completes, with no flush behind it. A device without it (virtio-blk
-    /// has no per-request FUA) sets `false` and the layer refuses a request
-    /// that asks for it.
+    /// The device honours [`HwCmd::fua`] itself. The write is stable when it
+    /// completes, with no flush after it. virtio-blk has no per-request FUA
+    /// and sets this false. The layer then refuses a request that asks for it.
     pub fua: bool,
 }
 
-/// A device's hardware queue, as the request layer drives it. Implemented by
-/// the NVMe driver and by virtio-blk.
+/// A device's hardware queue, driven by the request layer. The NVMe driver
+/// and virtio-blk both implement it.
 ///
-/// A command is `claim`ed (a slot with its staging memory), `start`ed, and
-/// later reported by `reap`; the data of a read is then `copy_out`, and the
-/// slot `release`d. The device never sees a caller's memory: `start` copies a
-/// write's data into memory the device may DMA from, and `copy_out` copies a
-/// read's out of it.
+/// A command is `claim`ed, which reserves a slot and its staging memory, then
+/// `start`ed, and later reported by `reap`. A read's bytes come out through
+/// `copy_out`, and the slot is `release`d. The device never sees the caller's
+/// memory. `start` copies a write into memory the device may DMA from, and
+/// `copy_out` copies a read back out of that memory.
 ///
-/// A device that has failed reports every command it holds as
-/// [`HwStatus::Io`] (or [`HwStatus::Timeout`], for one whose budget ran out)
-/// from `reap` (without touching their data), answers
-/// [`Claim::Dead`], and keeps the staging memory of those commands for good:
-/// a command it could not recall may still be writing to it. A device being
-/// reset ([`crate::recovery`]) answers [`Claim::Busy`], never `Dead`; once
-/// its stop is confirmed it reports the commands it held as
-/// [`HwStatus::Reset`] (the one whose budget ran out as `Timeout`), and their
-/// slots are reused: the stopped device writes to none of them.
+/// A device that has failed reports every command it still holds as
+/// [`HwStatus::Io`], or [`HwStatus::Timeout`] for the one whose budget ran
+/// out, from `reap`, and it does not touch their data. It answers
+/// [`Claim::Dead`] and keeps that staging memory for good. A command it could
+/// not recall may still be writing there. While a reset is in progress
+/// ([`crate::recovery`]) the answer is [`Claim::Busy`]. `Dead` means it will
+/// not come back. Once the stop is confirmed, commands it held are reported
+/// as [`HwStatus::Reset`], the one whose budget ran out as `Timeout`, and
+/// those slots are reused. The stopped device writes to none of them.
 pub trait HwQueue: Sync {
     fn caps(&self) -> HwCaps;
-    /// Which per-hart queue the calling task submits to (its CPU).
+    /// Which per-hart queue the calling task submits on. That is its CPU.
     fn cpu(&self) -> usize;
     fn claim(&self) -> Claim;
-    /// Start the command on a claimed slot. `Err` only when the device died
-    /// meanwhile; the slot is then the caller's to `release`.
+    /// Start the command on a claimed slot. `Err` only if the device died
+    /// between the claim and here. The slot is then the caller's to `release`.
     fn start(&self, tag: u8, cmd: &HwCmd<'_>) -> Result<(), ()>;
-    /// Move the commands the device finished since the last call into `out`;
-    /// returns how many. Never blocks.
+    /// Move commands finished since the last call into `out`, and return how
+    /// many. This does not block.
     fn reap(&self, out: &mut [HwDone; HW_TAGS_MAX]) -> usize;
-    /// Copy `dst.len()` bytes of a finished read's data, from byte `off` of
-    /// the command's data.
+    /// Copy `dst.len()` bytes out of a finished read, starting at byte `off`
+    /// of the command's data.
     fn copy_out(&self, tag: u8, off: usize, dst: &mut [u8]);
-    /// The command is retired: its slot is free again.
+    /// Retired. The slot can be claimed again.
     fn release(&self, tag: u8);
-    /// The device is out of service for a while (a suspend or an unbind in
-    /// progress): a `start` it refuses is given back to the queue, not failed.
+    /// Out of service for a while. A suspend, or an unbind in progress.
+    /// A `start` it refuses goes back on the queue, still pending.
     fn parked(&self) -> bool {
         false
     }
-    /// Sleep until the device may have completed something or `until_ns` on
-    /// the monotonic clock; `false` when it cannot sleep (polled, or no
-    /// scheduler yet) and the caller should spin. At most one task is ever in
-    /// here.
+    /// Sleep until the device may have finished something, or until `until_ns`
+    /// on the monotonic clock. `false` means it cannot sleep (it is polled, or
+    /// there is no scheduler yet) and the caller should spin. At most one
+    /// task is in here.
     fn wait(&self, until_ns: u64) -> bool;
 }
 
-// ── Command budgets that survive a guest that did not run ───────────────
-
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
-/// Two looks at a device further apart than this are a guest that did not run
-/// in between (a hypervisor paused it, a host starved it), not a device that
-/// is slow. A task waiting for the disk looks at least once per millisecond
-/// (the request layer's slice); 50 ms is far past any scheduling delay a
-/// running guest sees and far below a command budget (500 ms).
+/// Two looks at a device further apart than this mean the guest did not run
+/// in between. A hypervisor paused it, or the host starved it. The device
+/// is not being slow. A task waiting on the disk looks at least once a
+/// millisecond (the request layer's slice). 50 ms is well past any
+/// scheduling delay a running guest sees, and well under a command budget
+/// (500 ms).
 pub const STALL_GAP_US: u64 = 50_000;
 
-/// A driver says it credited a stall at most this often; the others are
-/// counted ([`StallNote::held`]).
+/// A driver logs a credited stall at most this often. The ones it holds back
+/// are counted in [`StallNote::held`].
 pub const STALL_SAY_EVERY_US: u64 = 10_000_000;
 
 /// What a block driver's command budget is measured in: time the guest ran.
 ///
-/// A command's budget (`virtio::blk_proto::BLK_TIMEOUT_US`, NVMe's `IO_TIMEOUT_US`)
-/// is wall-clock, and it exists to catch a DEAD device. A guest whose host
-/// stopped it for a second wakes up with the clock a second ahead and every
-/// command in flight out of budget, though the device never had a chance to
-/// answer: the driver then reset it, or latched it dead for good.
+/// The budget itself (`virtio::blk_proto::BLK_TIMEOUT_US`, NVMe's
+/// `IO_TIMEOUT_US`) is wall-clock, and it exists to catch a dead device. A
+/// guest whose host stopped it for a second wakes to a clock a second ahead,
+/// with every command in flight already out of budget, even though the device
+/// never had a chance to answer. The driver would then reset it, or latch it
+/// dead.
 ///
-/// So the driver tells this clock each time it looks at the device (a submit,
-/// a reap). A gap between two looks above [`STALL_GAP_US`] is time the device
-/// was not asked and could not be heard: it is added to a credit, and a
-/// command is out of budget only when its deadline plus the credit gained
-/// since it was submitted has passed. A device that really died is still found:
-/// the credit is the unwatched time, once, and the next look sees a short gap.
+/// The driver tells this clock each time it looks (a submit, a reap). A gap
+/// between two looks above [`STALL_GAP_US`] is time the device was not asked
+/// and could not be heard. That gap is added to a credit, and a command is
+/// out of budget only once its deadline plus the credit gained since submit
+/// has passed. A device that really died is still found. The credit is the
+/// unwatched stretch, once, and the next look sees a short gap.
 ///
-/// Rejected: "retry once before latching" (a second budget after the first
-/// expiry): it forgives one stall of any length but only one, and a guest
-/// stopped twice during one command still killed its disk; the credit asks
-/// the question that matters, how long the device was left to answer.
+/// Giving the command a second budget after the first expiry would forgive
+/// one stall of any length, and only one. A guest stopped twice during one
+/// command would still lose its disk. The credit asks the question that
+/// matters, which is how long the device was left to answer.
 ///
-/// Lock-free. Two harts that observe the same gap both credit it, which only
-/// ever delays the verdict (by at most the gap, once per observing hart).
+/// Lock-free. Two harts that see the same gap both credit it, which only
+/// delays the verdict, by at most that gap, once per hart that saw it.
 pub struct StallClock {
     last: AtomicU64,
     credit: AtomicU64,
@@ -570,12 +568,12 @@ pub struct StallClock {
     held: AtomicU32,
 }
 
-/// What [`StallClock::look`] asks its driver to say.
+/// A stall [`StallClock::look`] wants the driver to log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StallNote {
     /// The stall this look credited, in timebase ticks.
     pub ticks: u64,
-    /// Stalls credited since the last line and not said.
+    /// Stalls credited since the last log line and not yet said.
     pub held: u32,
 }
 
@@ -584,12 +582,12 @@ impl StallClock {
         StallClock { last: AtomicU64::new(0), credit: AtomicU64::new(0), said: AtomicU64::new(0), held: AtomicU32::new(0) }
     }
 
-    /// The driver looks at the device at timebase tick `now`; gaps above
-    /// `stall_ticks` are credited. Returns the ticks credited by this look
-    /// (0: the guest ran).
+    /// The driver looks at the device at timebase tick `now`. A gap above
+    /// `stall_ticks` is credited. Returns the ticks this look credited, or 0
+    /// when the guest was running the whole time.
     ///
-    /// The credit is published before the look is, so a hart that sees this
-    /// look as the previous one also sees its credit.
+    /// The credit is published before the look is, so a hart that takes this
+    /// look as the previous one also sees the credit that came with it.
     pub fn observe(&self, now: u64, stall_ticks: u64) -> u64 {
         let prev = self.last.load(Ordering::Acquire);
         let gap = if prev == 0 { 0 } else { now.saturating_sub(prev) };
@@ -603,22 +601,22 @@ impl StallClock {
         credited
     }
 
-    /// The driver looks at an idle device at `now`: nothing was waiting on
-    /// it, so the gap since the last look is no stall, whatever its length (a
-    /// tickless idle guest looks once per client I/O, seconds apart). Only
-    /// the look is recorded; the next [`observe`](Self::observe) measures from
-    /// here.
+    /// The driver looks at an idle device at `now`. Nothing was waiting, so
+    /// the gap since the last look is not a stall, however long it is. A
+    /// tickless idle guest looks once per client I/O, seconds apart. Only the
+    /// look is recorded. The next [`observe`](Self::observe) measures from here.
     pub fn touch(&self, now: u64) {
         self.last.fetch_max(now, Ordering::AcqRel);
     }
 
     /// The driver's look at the device at `now`. A gap is credited only when
-    /// `busy` (a command is in the device and its budget runs): an idle disk
-    /// looked at seconds apart is no stall, and saying so fed the log sink a
-    /// line per period, whose write was the next look.
+    /// `busy`, meaning a command is in the device and its budget is running.
+    /// An idle disk looked at seconds apart is not a stall. Logging those
+    /// gaps fed the log sink a line per period, and writing that line was
+    /// itself the next look.
     ///
-    /// Answers what the driver says, at most once per `say_every` ticks:
-    /// `None` when nothing was credited or the line is held back.
+    /// Returns what the driver should log, at most once per `say_every` ticks.
+    /// `None` when nothing was credited, or the line is being held back.
     pub fn look(&self, now: u64, stall_ticks: u64, say_every: u64, busy: bool) -> Option<StallNote> {
         if !busy {
             self.touch(now);
@@ -637,27 +635,25 @@ impl StallClock {
         Some(StallNote { ticks, held: self.held.swap(0, Ordering::Relaxed) })
     }
 
-    /// The credit so far: record it when a command is submitted
-    /// (`credit_at_submit` of [`expired`](Self::expired)).
+    /// Credit so far. Record it when a command is submitted, and pass that
+    /// value as `credit_at_submit` to [`expired`](Self::expired).
     pub fn credit(&self) -> u64 {
         self.credit.load(Ordering::Acquire)
     }
 
-    /// Has the command, due at `deadline` and submitted when the credit was
-    /// `credit_at_submit`, run out of budget at tick `now`? Call
-    /// [`observe`](Self::observe) with the same `now` first.
+    /// The command due at `deadline`, submitted when the credit was
+    /// `credit_at_submit`, is out of budget at tick `now`. Call
+    /// [`observe`](Self::observe) with this same `now` first.
     pub fn expired(&self, now: u64, deadline: u64, credit_at_submit: u64) -> bool {
         now >= deadline.saturating_add(self.credit().saturating_sub(credit_at_submit))
     }
 }
 
-// ── The task asleep in the device ───────────────────────────────────────
-
-/// The task asleep in [`HwQueue::wait`], and the handshake with the interrupt
-/// (or the task) that wakes it: a wake sent before the sleeper listed itself
-/// reaches nobody, so the sleeper looks again after it is listed.
+/// The task asleep in [`HwQueue::wait`], and the handshake with whatever
+/// wakes it, an interrupt or another task. A wake sent before the sleeper
+/// has listed itself reaches nobody, so the sleeper looks again after listing.
 ///
-/// **The two halves are a pair of store-then-load, and need a full fence.**
+/// The two halves are a store then a load, and each needs a full fence.
 ///
 /// ```text
 ///   sleeper                          waker
@@ -667,15 +663,14 @@ impl StallClock {
 ///   else { block }                   tid.load()  -> wake it if listed
 /// ```
 ///
-/// Each side stores and then loads what the other stored. With no fence
-/// between a side's store and its load, both loads may read the old value (a
-/// store sits in the store buffer past a later load): the waker sees nobody
-/// listed, the sleeper sees no event, and the sleeper blocks until its
-/// deadline with its event already posted. With the fences one of the two
-/// loads sees the other side's store, so the sleeper either skips the sleep or
-/// is found by the waker. Virtio-blk and NVMe had the store/load pair without
-/// the fence; the USB disk had no `ready` at all: a wake that came between the
-/// reaper's last look and its listing was lost for the whole slice.
+/// Each side stores, then loads what the other stored. With no fence between
+/// a side's store and its load, both loads can see the old value. A store
+/// sits in the store buffer past a later load. The waker sees nobody listed,
+/// the sleeper sees no event, and the sleeper blocks until its deadline with
+/// the event already posted. With the fences, one of the two loads sees the
+/// other side's store, so the sleeper skips the sleep or the waker finds it.
+/// Without `ready`, a wake that arrives between the last look and the listing
+/// is lost for the whole slice.
 pub struct DeviceWait {
     tid: AtomicU32,
 }
@@ -685,10 +680,10 @@ impl DeviceWait {
         DeviceWait { tid: AtomicU32::new(0) }
     }
 
-    /// The sleeping half of [`HwQueue::wait`]: list `tid`, then ask `ready`
-    /// whether the event has already happened, and only if it has not call
-    /// `block`. Answers what `block` answered (`true` when `ready` held: the
-    /// caller looks again at once, as after any sleep).
+    /// Sleeping half of [`HwQueue::wait`]. List `tid`, then ask `ready` whether
+    /// the event has already happened, and call `block` only when it has not.
+    /// Returns `true` when `ready` already held, so the caller looks again at
+    /// once, the same as after a sleep. Otherwise it returns what `block` did.
     pub fn park(&self, tid: u32, ready: impl FnOnce() -> bool, block: impl FnOnce() -> bool) -> bool {
         self.tid.store(tid, Ordering::SeqCst);
         fence(Ordering::SeqCst);
@@ -697,8 +692,8 @@ impl DeviceWait {
         slept
     }
 
-    /// The waking half: the task to wake, `0` when none is listed. Call it
-    /// after the event is visible (the completion posted, the flag set).
+    /// Waking half. The task to wake, or 0 when nobody is listed. Call it
+    /// after the event is visible, the completion posted or the flag set.
     pub fn sleeper(&self) -> u32 {
         fence(Ordering::SeqCst);
         self.tid.load(Ordering::SeqCst)

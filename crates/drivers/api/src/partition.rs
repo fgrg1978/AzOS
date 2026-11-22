@@ -1,64 +1,62 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The partition table decoder (MBR and GPT): what a volume on a medium
-//! needs to find its partitions, and what the block layer publishes from.
-//! The rules it checks are `azos_drv_block::partition`'s module notes.
+//! MBR and GPT partition tables. A volume finds its partitions here, and the
+//! block layer publishes from the same parse. What the checks accept is
+//! written up in `azos_drv_block::partition`.
 //!
-//! Names only `core`, so the host test crates pull it with `#[path]`.
+//! It uses nothing but `core`, so a host test can pull it in with `#[path]`.
 
 
 pub const SECTOR: usize = 512;
 
-/// Most partitions the kernel publishes (and so the most a topology can name).
+/// Partitions the kernel will publish. A topology cannot name more than this.
 pub const MAX_PARTS: usize = 16;
 
-/// Most GPT entries read. The UEFI minimum array is 128 entries of 128 B.
+/// GPT entries read at most. UEFI's minimum array is 128 entries of 128 bytes.
 pub const GPT_MAX_ENTRIES: u32 = 128;
 
-/// The MBR type byte of a Linux swap partition.
+/// MBR type byte for a Linux swap partition.
 pub const MBR_SWAP: u8 = 0x82;
 
-/// The GPT type GUID of a Linux swap partition,
-/// 0657FD6D-A4AB-43C4-84E5-0933C86F1BC8, as it lies in an entry (the first
-/// three fields little-endian).
+/// Linux swap GPT type, 0657FD6D-A4AB-43C4-84E5-0933C86F1BC8, in the order an
+/// entry stores it (the first three fields are little-endian).
 pub const GPT_SWAP_GUID: [u8; 16] =
     [0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x6F, 0x1B, 0xC8];
 
-/// The GPT type GUID of the AzOS records partition,
-/// 653ED7AA-51CA-43D8-9AF7-54775962C612, as it lies in an entry (the first
-/// three fields little-endian).
+/// AzOS records GPT type, 653ED7AA-51CA-43D8-9AF7-54775962C612, in on-disk
+/// order (the first three fields are little-endian).
 pub const GPT_RECORDS_GUID: [u8; 16] =
     [0xAA, 0xD7, 0x3E, 0x65, 0xCA, 0x51, 0xD8, 0x43, 0x9A, 0xF7, 0x54, 0x77, 0x59, 0x62, 0xC6, 0x12];
 
-/// The `mbr_type` a GPT entry of type [`GPT_RECORDS_GUID`] carries. `0xEE` is
-/// the protective-MBR type: an MBR holding such an entry is parsed as GPT, so
-/// no MBR-scheme partition can carry it.
+/// `mbr_type` written for a [`GPT_RECORDS_GUID`] entry. `0xEE` is the
+/// protective MBR type, and an MBR that contains it is parsed as GPT, so a
+/// real MBR partition never carries this value.
 pub const MBR_RECORDS: u8 = 0xEE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scheme {
-    /// No partition table: a bare filesystem or an empty medium.
+    /// No table. A bare filesystem, or a medium with nothing on it.
     None,
     Mbr,
     Gpt,
 }
 
-/// One partition: `sectors` 512-byte sectors starting at LBA `start`.
+/// `sectors` sectors of 512 bytes, starting at LBA `start`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Partition {
     pub start: u64,
     pub sectors: u64,
-    /// The MBR type byte; for a GPT entry 0, [`MBR_SWAP`] when its type
-    /// GUID is the swap one, or [`MBR_RECORDS`] for the records one.
+    /// MBR type byte. A GPT entry stores 0, or [`MBR_SWAP`] / [`MBR_RECORDS`]
+    /// when its type GUID is the swap or records GUID.
     pub mbr_type: u8,
 }
 
 impl Partition {
-    /// Is this a swap partition (either scheme)?
+    /// Swap, from either an MBR type byte or a GPT type GUID.
     pub const fn is_swap(&self) -> bool {
         self.mbr_type == MBR_SWAP
     }
-    /// Is this the AzOS records partition (GPT only)?
+    /// AzOS records partition. GPT only. An MBR parse never sets [`MBR_RECORDS`].
     pub const fn is_records(&self) -> bool {
         self.mbr_type == MBR_RECORDS
     }
@@ -80,11 +78,9 @@ impl Table {
     pub fn get(&self, i: usize) -> Option<Partition> {
         if i < self.count { Some(self.parts[i]) } else { None }
     }
-    /// The index of the first swap partition.
     pub fn swap_index(&self) -> Option<usize> {
         self.parts[..self.count].iter().position(Partition::is_swap)
     }
-    /// The index of the records partition.
     pub fn records_index(&self) -> Option<usize> {
         self.parts[..self.count].iter().position(Partition::is_records)
     }
@@ -98,27 +94,27 @@ impl Table {
     }
 }
 
-/// Why a present table was refused.
+/// Why a table that was actually present was rejected. No table at all is [`Scheme::None`], not an error.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PartError {
-    /// The device read failed.
+    /// The sector read failed.
     Io,
-    /// An entry reaches past the medium, starts at LBA 0, or is empty.
+    /// An entry runs past the medium, starts at LBA 0, or is empty.
     OutOfRange,
-    /// Two entries share a sector.
+    /// Two entries cover the same sector.
     Overlap,
-    /// More than `MAX_PARTS` used entries.
+    /// More used entries than [`MAX_PARTS`].
     TooMany,
-    /// A protective MBR whose GPT header is missing or malformed.
+    /// Protective MBR, but the GPT header is missing or malformed.
     BadGptHeader,
-    /// The GPT header CRC32 does not match.
+    /// Header CRC32 does not match the bytes on the sector.
     BadHeaderCrc,
-    /// The GPT entry array CRC32 does not match.
+    /// Entry-array CRC32 does not match.
     BadEntriesCrc,
-    /// Two entries of the records type ([`GPT_RECORDS_GUID`]).
+    /// A second entry of type [`GPT_RECORDS_GUID`].
     TwoRecords,
-    /// The backup GPT header is not on the last sector, or it or its entry
-    /// array does not match the primary ones ([`verify_backup`]).
+    /// The backup header is not on the last sector, or it disagrees with the
+    /// primary. See [`verify_backup`].
     BadBackup,
 }
 
@@ -130,8 +126,9 @@ fn le64(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
-/// CRC-32 (IEEE 802.3, reflected, as UEFI uses), bitwise: it runs once at
-/// boot over at most 32 KiB, so a 1 KiB table is not worth its bytes.
+/// CRC-32 with the IEEE 802.3 polynomial, reflected, which is the UEFI one.
+/// Bitwise on purpose. It runs once at boot over at most 32 KiB, and a 1 KiB
+/// lookup table would cost more than it saves.
 pub fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     crc = !crc;
     for &b in data {
@@ -143,13 +140,12 @@ pub fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     !crc
 }
 
-/// Is LBA 0 a FAT (12/16/32) boot sector rather than a partition table?
+/// LBA 0 looks like a FAT12/16/32 boot sector, so it is not a partition table.
 ///
-/// The same tests a FAT driver makes before trusting a BPB: a jump
-/// instruction, 512..4096 bytes per sector as a power of two, a non-zero
-/// power-of-two cluster size, and the "FAT" file-system type string at the
-/// FAT12/16 (54) or FAT32 (82) offset. A real MBR's boot code does not carry
-/// all four.
+/// Same checks a FAT driver makes before trusting a BPB. A jump, a power-of-two
+/// sector size from 512 to 4096, a non-zero power-of-two cluster size, and the
+/// bytes `FAT` at the FAT12/16 offset (54) or the FAT32 offset (82). MBR boot
+/// code does not pass all four.
 fn is_fat_boot_sector(s: &[u8; SECTOR]) -> bool {
     let jump = s[0] == 0xE9 || (s[0] == 0xEB && s[2] == 0x90);
     let bps = le16(s, 11);
@@ -160,14 +156,13 @@ fn is_fat_boot_sector(s: &[u8; SECTOR]) -> bool {
     jump && bps_ok && spc_ok && fat_str
 }
 
-/// Check `p` against the medium and the partitions already accepted.
 fn accept(t: &mut Table, p: Partition, lo: u64, hi_excl: u64) -> Result<(), PartError> {
     let end = p.start.checked_add(p.sectors).ok_or(PartError::OutOfRange)?;
     if p.sectors == 0 || p.start < lo || end > hi_excl {
         return Err(PartError::OutOfRange);
     }
     for q in &t.parts[..t.count] {
-        // Both ends already proven not to overflow.
+        // `end` was checked just above, and each earlier entry was checked the same way, so neither add overflows.
         if p.start < q.start + q.sectors && q.start < end {
             return Err(PartError::Overlap);
         }
@@ -175,8 +170,11 @@ fn accept(t: &mut Table, p: Partition, lo: u64, hi_excl: u64) -> Result<(), Part
     t.push(p)
 }
 
-/// Parse the table of a medium of `capacity` sectors, reading sectors
-/// through `read`.
+/// Parse the table on a medium of `capacity` sectors. `read` fetches one.
+///
+/// A bad signature, a FAT boot sector, or a partition status other than
+/// `0x00` or `0x80` comes back as [`Scheme::None`]. A table that is present
+/// but broken is an error.
 pub fn parse<F>(capacity: u64, read: &mut F) -> Result<Table, PartError>
 where
     F: FnMut(u64, &mut [u8; SECTOR]) -> Result<(), ()>,
@@ -186,7 +184,7 @@ where
     if s0[510] != 0x55 || s0[511] != 0xAA || is_fat_boot_sector(&s0) {
         return Ok(Table::empty(Scheme::None));
     }
-    // Four 16-byte entries at 446.
+    // MBR partition entries start at byte 446.
     for i in 0..4 {
         let st = s0[446 + 16 * i];
         if st != 0x00 && st != 0x80 {
@@ -206,7 +204,7 @@ where
             continue;
         }
         if ty == 0 {
-            // A type-0 entry with a range is not "unused"; it is malformed.
+            // Type 0 means unused only when the range is empty too. A range with type 0 is malformed.
             return Err(PartError::OutOfRange);
         }
         accept(&mut t, Partition { start, sectors, mbr_type: ty }, 1, capacity)?;
@@ -214,7 +212,6 @@ where
     Ok(t)
 }
 
-/// The fields of a GPT header that the parser and [`verify_backup`] use.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GptHeader {
     my_lba: u64,
@@ -228,9 +225,9 @@ struct GptHeader {
     entries_crc: u32,
 }
 
-/// Read the GPT header at `lba` and check it: signature, size, CRC32, its own
-/// LBA, the usable range and the entry array inside the medium, and the
-/// array's CRC32 over exactly `n_entries * esize` bytes.
+/// Load the GPT header at `lba` and check signature, size, CRC, own LBA, and
+/// the usable range. The entry-array CRC covers exactly `n_entries * esize`
+/// bytes, not the padded sectors those entries sit in.
 fn read_gpt_header<F>(lba: u64, capacity: u64, read: &mut F) -> Result<GptHeader, PartError>
 where
     F: FnMut(u64, &mut [u8; SECTOR]) -> Result<(), ()>,
@@ -274,7 +271,7 @@ where
     {
         return Err(PartError::BadGptHeader);
     }
-    let bytes = (g.n_entries as u64) * (g.esize as u64); // <= 128 * 512
+    let bytes = (g.n_entries as u64) * (g.esize as u64); // capped above, at most 128 entries times 512 bytes
     let n_sectors = bytes.div_ceil(SECTOR as u64);
     let array_end = g.entries_lba.checked_add(n_sectors).ok_or(PartError::BadGptHeader)?;
     if array_end > capacity {
@@ -302,17 +299,16 @@ where
     let GptHeader { first_usable, last_usable, entries_lba, n_entries, esize, .. } =
         read_gpt_header(1, capacity, read)?;
     let mut buf = [0u8; SECTOR];
-    // The entries, their CRC checked by `read_gpt_header`. An entry may
-    // straddle sectors (esize is a multiple of 8, not of 512), so it is
-    // assembled byte by byte.
+    // `read_gpt_header` already checked the array CRC. `esize` is a multiple
+    // of 8, not of 512, so an entry can straddle two sectors and is gathered
+    // a byte at a time.
     let mut t = Table::empty(Scheme::Gpt);
     let mut ent = [0u8; 512];
     let mut have_sector = u64::MAX;
     for i in 0..n_entries as u64 {
         let off = i * esize as u64;
         for j in 0..48u64 {
-            // Only the first 48 bytes are read: type GUID, unique GUID,
-            // first and last LBA.
+            // Type GUID, unique GUID, first LBA, last LBA. Nothing past byte 48 matters here.
             let byte = off + j;
             let sec = entries_lba + byte / SECTOR as u64;
             if sec != have_sector {
@@ -346,15 +342,16 @@ where
     Ok(t)
 }
 
-/// Check the backup GPT of a medium of `capacity` sectors against its
-/// primary one: the primary header's `AlternateLBA` is the last sector (where
-/// UEFI puts the backup), the header there passes every check the primary
-/// passes (its own LBA, CRC32, its entry array's CRC32) and points back at
-/// LBA 1, its array lies past the usable range, and it describes the same
-/// disk, usable range and array (size and CRC32) as the primary. Any
-/// difference is [`PartError::BadBackup`] (a failing check of the backup
-/// itself keeps its own error): one of the two copies was changed, and
-/// nothing says which one is right.
+/// Compare the backup GPT with the primary on a medium of `capacity` sectors.
+///
+/// UEFI puts the backup header on the last sector, and the primary's
+/// `AlternateLBA` has to name that sector. The backup must pass the same
+/// header checks, point its alternate back at LBA 1, keep its entry array
+/// past the usable range, and describe the same disk, usable range, and
+/// array (count, entry size, CRC) as the primary. A mismatch is
+/// [`PartError::BadBackup`]. One of the two copies changed, and this will
+/// not guess which. A backup that fails its own header or CRC check keeps
+/// that error.
 pub fn verify_backup<F>(capacity: u64, read: &mut F) -> Result<(), PartError>
 where
     F: FnMut(u64, &mut [u8; SECTOR]) -> Result<(), ()>,
