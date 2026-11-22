@@ -6,30 +6,28 @@ use super::*;
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("uart: no console UART for this ISA");
 
-// ============================================================
-// NS16550A UART (QEMU / VF2 / K1)
-// ============================================================
+// NS16550A on riscv64: QEMU virt, the VisionFive 2, and the K1.
 
 #[cfg(target_arch = "riscv64")]
 pub(super) mod ns16550a {
     use azos_drvkit::Mmio;
     use super::*;
 
-    /// Kconfig `UART_CONSOLE_DIVISOR`: the baud-rate divisor `init` programs;
-    /// 0 keeps the firmware's line settings.
+    /// Baud-rate divisor `init` programs (Kconfig `UART_CONSOLE_DIVISOR`).
+    /// 0 leaves the firmware's line settings alone.
     const UART_DIVISOR: u8 = azos_limits::UART_CONSOLE_DIVISOR as u8;
 
-    /// The console's window and register model ([`super::select_console`]),
-    /// one word so a register access is one load: the window (8-aligned) with
-    /// `reg-shift` in bits 0-1 and the 32-bit access flag in bit 2.
+    /// The console window and register model ([`super::select_console`]),
+    /// packed so a register access is one load. The window is 8-aligned.
+    /// `reg-shift` is in bits 0-1 and the 32-bit access flag is bit 2.
     pub(super) static PORT: AtomicUsize = AtomicUsize::new(UART_BASE);
     pub(super) const SHIFT: usize = 0b011;
     pub(super) const WIDE: usize = 0b100;
-    /// The DesignWare LCR retry (`snps,dw-apb-uart`), read on an LCR write only.
+    /// DesignWare LCR retry (`snps,dw-apb-uart`). Read only when writing LCR.
     pub(super) static DW: AtomicBool = AtomicBool::new(false);
 
-    /// [`super::select_no_console`]'s registers: byte-addressed, the line
-    /// status (register 5) "transmitter empty, no data"; the writes land in
+    /// [`super::select_no_console`]'s stand-in registers, byte-addressed. Line
+    /// status (register 5) reads "transmitter empty, no data". Writes land in
     /// the other bytes.
     #[repr(C, align(8))]
     pub(super) struct Sink([core::sync::atomic::AtomicU8; 8]);
@@ -44,14 +42,13 @@ pub(super) mod ns16550a {
         const { core::sync::atomic::AtomicU8::new(0) },
     ]);
 
-    /// The register `reg`'s address and whether it takes 32-bit accesses.
+    /// Address of register `reg`, and whether that register wants 32-bit accesses.
     #[inline(always)]
     fn reg_addr(reg: usize) -> (usize, bool) {
         let p = PORT.load(Ordering::Relaxed);
         ((p & !(SHIFT | WIDE)).wrapping_add(reg << (p & SHIFT)), p & WIDE != 0)
     }
 
-    // Register offsets
     const REG_THR: usize = 0;
     const REG_RBR: usize = 0;
     const REG_IER: usize = 1;
@@ -62,7 +59,7 @@ pub(super) mod ns16550a {
 
     const LSR_DATA_READY: u8 = 1 << 0;
     const LSR_THR_EMPTY: u8 = 1 << 5;
-    /// Transmitter empty: FIFO and shift register both drained.
+    /// FIFO and shift register both drained.
     const LSR_TEMT: u8 = 1 << 6;
 
     const LCR_8BITS: u8 = 0x03;
@@ -73,19 +70,16 @@ pub(super) mod ns16550a {
     const FCR_CLEAR_TX: u8 = 0x04;
 
     const IER_RX_AVAIL: u8 = 1 << 0;
-    /// ETBEI: interrupt while the transmit holding register (with FIFOs on:
-    /// the TX FIFO) is empty.
+    /// ETBEI. Interrupt while the transmit holding register is empty. With
+    /// FIFOs on, that register is the TX FIFO.
     const IER_THR_EMPTY: u8 = 1 << 1;
 
-    // ---- Register access ----
-    //
-    // QEMU's `hw/char/serial.c` 16550 is byte-addressed (`reg-shift = 0`, 8-bit
-    // accesses). The JH7110's DesignWare UART and the K1's xscale UART put
+    // QEMU's `hw/char/serial.c` 16550 is byte-addressed (`reg-shift = 0`,
+    // 8-bit accesses). The JH7110 DesignWare UART and the K1 xscale UART put
     // register N at `base + N*4` and need 32-bit accesses (`reg-shift = 2`,
-    // `reg-io-width = 4`): a byte read there polls the wrong register. The low
-    // byte carries the 16550 register.
-    /// The register `reg`, as a window of its own, and whether it takes
-    /// 32-bit accesses.
+    // `reg-io-width = 4`). A byte read there polls the wrong register. The
+    // low byte carries the 16550 register.
+    /// Register `reg` as a window of its own, and whether it takes 32-bit accesses.
     #[inline(always)]
     fn reg_window(reg: usize) -> (azos_drvkit::Window, bool) {
         let (addr, wide) = reg_addr(reg);
@@ -110,23 +104,17 @@ pub(super) mod ns16550a {
         }
     }
 
-    // ---- LCR write, busy-detect-safe on real DW-APB-UART silicon ----
-    //
-    // On a real DesignWare APB UART core (unlike QEMU's generic 16550
-    // model), a write to LCR while the core is mid-transaction (e.g. a
-    // frame still shifting out from U-Boot's own console use of this same
-    // UART, moments before jumping to this kernel) is silently DISCARDED —
-    // no fault, no indication, the register just keeps its old value. This
-    // is a documented DW8250 erratum-class quirk, not specific to JH7110.
-    // Faithful port of Linux's `dw8250_check_lcr` / `dw8250_idle_enter`
-    // (`drivers/tty/serial/8250/8250_dw.c`, `8250_dwlib.h`): write LCR,
-    // read it back (masking the stick-parity bit, irrelevant here), and if
-    // it didn't take, clear the FIFOs and poll the DW-specific "UART
-    // Status Register" busy bit before retrying the write once.
-    // `DW_UART_USR` = register index `0x1f` (byte offset `0x7C` at this
-    // IP's `reg-shift = 2`), `DW_UART_USR_BUSY = BIT(0)` — both confirmed
-    // against Linux mainline `drivers/tty/serial/8250/8250_dwlib.h`:
-    // <https://raw.githubusercontent.com/torvalds/linux/master/drivers/tty/serial/8250/8250_dwlib.h>
+    // A real DesignWare APB UART, unlike QEMU's generic 16550, silently
+    // drops a write to LCR while the core is mid-transaction. No fault, and
+    // the register keeps its old value. U-Boot can still be shifting a frame
+    // out of this same UART when it jumps here. DW8250 erratum, not specific
+    // to the JH7110. Same sequence as Linux `dw8250_check_lcr` /
+    // `dw8250_idle_enter` (`drivers/tty/serial/8250/8250_dw.c`,
+    // `8250_dwlib.h`): write LCR, read it back (the stick-parity bit is
+    // masked off, it is irrelevant here), and if the write did not take,
+    // clear the FIFOs and poll the DesignWare UART Status Register busy bit
+    // before retrying the write once. `DW_UART_USR` is register index `0x1f`
+    // (byte offset `0x7C` at `reg-shift = 2`). `DW_UART_USR_BUSY` is bit 0.
     const REG_USR: usize = 0x1f;
     const USR_BUSY: u8 = 1 << 0;
     const LCR_SPAR: u8 = 1 << 5;
@@ -134,12 +122,11 @@ pub(super) mod ns16550a {
     fn set_lcr(value: u8) {
         write_reg(REG_LCR, value);
         if !DW.load(Ordering::Relaxed) || (read_reg(REG_LCR) & !LCR_SPAR) == (value & !LCR_SPAR) {
-            return; // write took immediately — the common case
+            return; // the write took, which is the common case
         }
-        // Write was dropped: the core was busy. Mirror dw8250_idle_enter's
-        // clear-FIFO-then-poll-USR loop (4 retries, "always enough in
-        // tests" per the Linux comment this is ported from) before
-        // retrying the LCR write once.
+        // The write was dropped. The core was busy. Linux `dw8250_idle_enter`
+        // clears the FIFOs and polls USR, four tries, which its comment calls
+        // enough. Then the LCR write is retried once.
         let mut retries: u8 = 4;
         loop {
             write_reg(REG_FCR, FCR_ENABLE_FIFO | FCR_CLEAR_RX | FCR_CLEAR_TX);
@@ -148,7 +135,7 @@ pub(super) mod ns16550a {
             }
             retries -= 1;
             if retries == 0 {
-                break; // give up quietly, same as Linux's write_err path
+                break; // Linux's write_err path gives up the same way, with no error out
             }
             for _ in 0..256 {
                 core::hint::spin_loop();
@@ -186,31 +173,28 @@ pub(super) mod ns16550a {
         write_reg(REG_THR, c);
     }
 
-    /// Size of the 16550A transmit FIFO, enabled in [`init`] via
-    /// `FCR_ENABLE_FIFO`. Kconfig `UART_16550_TX_FIFO_DEPTH` (default 16).
+    /// 16550A transmit FIFO, turned on in [`init`] by `FCR_ENABLE_FIFO`.
+    /// Kconfig `UART_16550_TX_FIFO_DEPTH` (default 16).
     const TX_FIFO_DEPTH: usize = azos_limits::UART_16550_TX_FIFO_DEPTH;
 
     /// Write a whole slice, polling the line-status register once per FIFO
     /// load instead of once per byte.
     ///
-    /// `LSR_THR_EMPTY` with the FIFO on means "the transmit FIFO can accept
-    /// data", not "one byte fits" — so after a single successful poll it is
-    /// safe to push up to [`TX_FIFO_DEPTH`] bytes. Doing it a byte at a time
-    /// costs one MMIO read per byte for no reason, and MMIO is exactly what
-    /// is expensive here: under QEMU TCG every access traps to the device
-    /// model, and on real hardware the poll spins until the shift register
-    /// drains at the line rate.
+    /// `LSR_THR_EMPTY` with the FIFO on means the transmit FIFO can accept
+    /// data, not that one byte fits. After one successful poll it is safe to
+    /// push up to [`TX_FIFO_DEPTH`] bytes. A byte loop costs one MMIO read
+    /// per byte. Under QEMU TCG every access traps to the device model, and
+    /// on hardware the poll spins until the shift register drains at the
+    /// line rate.
     ///
-    /// Measured from ring 3 before this existed (`userspace/bench/latbench`):
-    /// `write(fd, 64 bytes)` cost 241 us against a 2.3 us syscall floor —
-    /// about 3.7 us per byte, all of it MMIO polling. At 115200 baud on real
-    /// hardware the same line is ~5.6 ms, against reflex's 25 ms control
-    /// period.
+    /// `userspace/bench/latbench` measured `write(fd, 64 bytes)` at 241 us
+    /// against a 2.3 us syscall floor, about 3.7 us per byte, all of it MMIO
+    /// polling. At 115200 baud the same line is about 5.6 ms, against
+    /// reflex's 25 ms control period.
     ///
-    /// This does not make console output asynchronous — a full FIFO still
-    /// blocks the caller. Fixing that properly means a TX ring drained by the
-    /// THR-empty interrupt, which trades away the guarantee that a panic
-    /// message reaches the wire before the board resets.
+    /// A full FIFO still blocks the caller. A TX ring drained by the
+    /// THR-empty interrupt is what removes that wait, and it gives up the
+    /// guarantee that a panic message reaches the wire before the board resets.
     pub fn write_bytes(bytes: &[u8]) {
         let mut i = 0;
         while i < bytes.len() {
@@ -234,9 +218,9 @@ pub(super) mod ns16550a {
         write_reg(REG_IER, ier | IER_RX_AVAIL);
     }
 
-    /// RX half of the interrupt. Returns whether it moved a byte. Only once
-    /// [`enable_irq`] has switched readers to the ring: the same line now
-    /// also carries the TX interrupt, and a polled console's bytes must stay
+    /// RX half of the interrupt. True when it moved a byte. Only after
+    /// [`enable_irq`] has switched readers to the ring. The same line also
+    /// carries the TX interrupt, and a polled console's bytes have to stay
     /// in the FIFO for `getc_raw`.
     pub fn irq_handler() -> bool {
         if !IRQ_MODE.load(Ordering::Relaxed) {
@@ -254,9 +238,9 @@ pub(super) mod ns16550a {
         any
     }
 
-    /// One FIFO load from `src`, never waiting: THRE with the FIFOs on means
-    /// the whole TX FIFO is empty, so up to [`TX_FIFO_DEPTH`] bytes fit;
-    /// otherwise nothing is written. Returns how many bytes went.
+    /// One FIFO load from `src`, never waiting. THRE with the FIFOs on means
+    /// the whole TX FIFO is empty, so up to [`TX_FIFO_DEPTH`] bytes fit.
+    /// Otherwise nothing is written. Returns how many bytes went.
     pub fn tx_fill(src: &[u8]) -> usize {
         if read_reg(REG_LSR) & LSR_THR_EMPTY == 0 {
             return 0;
@@ -268,21 +252,21 @@ pub(super) mod ns16550a {
         n
     }
 
-    /// Unmask/mask the TX-empty interrupt (ETBEI). With THRE already set,
-    /// unmasking raises it at once (16550 behaviour, and QEMU's model).
+    /// Unmask or mask the TX-empty interrupt (ETBEI). With THRE already set,
+    /// unmasking raises it at once. That is 16550 behaviour, and QEMU's model.
     pub fn tx_irq_set(on: bool) {
         let ier = read_reg(REG_IER);
         write_reg(REG_IER, if on { ier | IER_THR_EMPTY } else { ier & !IER_THR_EMPTY });
     }
 
-    /// Wait until the last byte has left the shift register (a reset right
-    /// after would cut it on a real board).
+    /// Wait until the last byte has left the shift register. A reset before
+    /// that cuts the byte on a real board.
     pub fn tx_wait_idle() {
         while read_reg(REG_LSR) & LSR_TEMT == 0 {}
     }
 
-    /// Zero-sized [`super::Console`] adapter over the free functions above —
-    /// same pattern as `VirtioNetQueue` in `virtio/net.rs`.
+    /// Zero-sized [`super::Console`] over the free functions above. Same
+    /// shape as `VirtioNetQueue` in `virtio/net.rs`.
     pub struct Ns16550aConsole;
 
     impl super::Console for Ns16550aConsole {
@@ -290,58 +274,49 @@ pub(super) mod ns16550a {
     }
 }
 
-// ============================================================
-// PL011 UART (aarch64 — QEMU `virt` machine)
-// ============================================================
-//
-// The 16550 register model above has no aarch64 equivalent: QEMU's `virt`
-// machine (and every real Arm SoC this tree might target later) wires a PL011
-// at the platform UART base instead — a different register layout, not just
-// a different address. Same public shape as `ns16550a` (`init`/`can_write`/
-// `can_read_hw`/`putc_raw`/`write_bytes`/`getc_raw`/`enable_irq`/
-// `irq_handler`) so the dispatch below (`use pl011 as hw` /
-// `use ns16550a as hw`) stays a single, zero-cost `hw::` call site instead of
-// a second copy of every function in "Public API".
+// PL011, the aarch64 console UART. QEMU `virt` wires one at the platform
+// UART base, and so does every real Arm SoC this tree targets. Different
+// register layout from the 16550, not just a different address. Same public
+// shape as `ns16550a` (`init`, `can_write`, `can_read_hw`, `putc_raw`,
+// `write_bytes`, `getc_raw`, `enable_irq`, `irq_handler`) so `hw::` stays
+// one direct call per target.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub(super) mod pl011 {
     use azos_drvkit::Mmio;
     use super::*;
 
     // Register offsets (PrimeCell PL011 TRM, ARM DDI 0183).
-    const REG_DR:    usize = 0x000; // Data register (RX/TX)
-    const REG_FR:    usize = 0x018; // Flag register
-    const REG_LCR_H: usize = 0x02C; // Line control
-    const REG_CR:    usize = 0x030; // Control
-    const REG_IMSC:  usize = 0x038; // Interrupt mask set/clear
-    const REG_MIS:   usize = 0x040; // Masked interrupt status
-    const REG_ICR:   usize = 0x044; // Interrupt clear
+    const REG_DR:    usize = 0x000; // data (RX/TX)
+    const REG_FR:    usize = 0x018; // flags
+    const REG_LCR_H: usize = 0x02C; // line control
+    const REG_CR:    usize = 0x030; // control
+    const REG_IMSC:  usize = 0x038; // interrupt mask
+    const REG_MIS:   usize = 0x040; // masked interrupt status
+    const REG_ICR:   usize = 0x044; // interrupt clear
 
     // Flag register bits.
-    const FR_RXFE: u32 = 1 << 4; // Receive FIFO empty
-    const FR_TXFF: u32 = 1 << 5; // Transmit FIFO full — "one more byte fits"
-                                  // is `!TXFF`, NOT the same test as the
-                                  // 16550's THR-empty bit above: THRE means
-                                  // "FIFO accepts data", TXFF alone means
-                                  // "FIFO is full". `can_write` below is
-                                  // deliberately `!TXFF`, and the FIFO-batch
-                                  // write path uses TXFE (below), not TXFF,
-                                  // for exactly that reason.
-    const FR_TXFE: u32 = 1 << 7; // Transmit FIFO completely empty
-    const FR_BUSY: u32 = 1 << 3; // Transmitting (FIFO or shift register)
+    const FR_RXFE: u32 = 1 << 4; // receive FIFO empty
+    // Transmit FIFO full. "One more byte fits" is `!TXFF`. That is not the
+    // 16550 THR-empty test. THRE means the FIFO accepts a burst. TXFF means
+    // the FIFO is full. `can_write` is `!TXFF` on purpose, and the batch
+    // write uses TXFE below, not TXFF.
+    const FR_TXFF: u32 = 1 << 5;
+    const FR_TXFE: u32 = 1 << 7; // transmit FIFO completely empty
+    const FR_BUSY: u32 = 1 << 3; // FIFO or shift register still sending
 
-    // Line control bits.
-    const LCRH_FEN:     u32 = 1 << 4;      // Enable FIFOs
+    // Line control.
+    const LCRH_FEN:     u32 = 1 << 4;      // FIFOs on
     const LCRH_WLEN_8:  u32 = 0b11 << 5;   // 8 data bits
 
-    // Control register bits.
+    // Control.
     const CR_UARTEN: u32 = 1 << 0;
     const CR_TXE:    u32 = 1 << 8;
     const CR_RXE:    u32 = 1 << 9;
 
-    // Interrupt bits (same positions in IMSC/RIS/MIS/ICR).
-    const INT_RX:  u32 = 1 << 4; // RXIM — receive FIFO
-    const INT_RT:  u32 = 1 << 6; // RTIM — receive timeout (partial FIFO)
-    const INT_TX:  u32 = 1 << 5; // TXIM — transmit FIFO at/below its level
+    // Same bit positions in IMSC, RIS, MIS and ICR.
+    const INT_RX:  u32 = 1 << 4; // RXIM, receive FIFO
+    const INT_RT:  u32 = 1 << 6; // RTIM, receive timeout on a partial FIFO
+    const INT_TX:  u32 = 1 << 5; // TXIM, transmit FIFO at or below its level
 
     #[inline(always)]
     fn read_reg(reg: usize) -> u32 {
@@ -353,18 +328,17 @@ pub(super) mod pl011 {
         super::console_regs().write32(reg, val)
     }
 
-    /// Baud-rate divisor (`IBRD`/`FBRD`) is deliberately left unprogrammed:
-    /// QEMU's PL011 model isn't timing-accurate and works at its power-on
-    /// default regardless, and this tree has no confirmed input-clock
-    /// frequency for a real PL011 instance to compute a divisor from —
-    /// inventing one would be exactly the kind of unverified register value
-    /// this project refuses to guess (see `platform::hw`'s `WDT_CLK_HZ`
-    /// caveat for the same discipline applied to a different register).
+    /// The baud divisor (`IBRD` / `FBRD`) is left unprogrammed. QEMU's PL011
+    /// is not timing-accurate and runs at its power-on default anyway, and
+    /// this tree has no confirmed input-clock frequency for a real PL011 to
+    /// compute a divisor from. Inventing one would be an unverified register
+    /// value. `platform::hw`'s `WDT_CLK_HZ` is the same refusal on another
+    /// register.
     pub fn init() {
-        write_reg(REG_CR, 0); // Disable while configuring.
-        write_reg(REG_IMSC, 0); // All interrupts masked.
-        write_reg(REG_ICR, 0x7FF); // Clear anything latched.
-        write_reg(REG_LCR_H, LCRH_WLEN_8 | LCRH_FEN); // 8N1, FIFOs on.
+        write_reg(REG_CR, 0); // off while the line control is programmed
+        write_reg(REG_IMSC, 0); // every interrupt masked
+        write_reg(REG_ICR, 0x7FF); // clear anything latched
+        write_reg(REG_LCR_H, LCRH_WLEN_8 | LCRH_FEN); // 8N1, FIFOs on
         write_reg(REG_CR, CR_UARTEN | CR_TXE | CR_RXE);
     }
 
@@ -383,12 +357,11 @@ pub(super) mod pl011 {
         write_reg(REG_DR, c as u32);
     }
 
-    /// Same FIFO depth (16 bytes) and same "poll once, push a batch"
-    /// strategy as `ns16550a::write_bytes` — but gated on `FR_TXFE`
-    /// (FIFO *completely* empty), not `FR_TXFF` (FIFO *not full*): "not
-    /// full" only promises room for one more byte, and treating it as
-    /// license to push sixteen would drop the tail of every line longer
-    /// than however many slots were actually free.
+    /// Same 16-byte FIFO and the same poll-once batch as
+    /// `ns16550a::write_bytes`, but gated on `FR_TXFE` (FIFO completely
+    /// empty), not `FR_TXFF` (FIFO not full). "Not full" only promises room
+    /// for one more byte. Pushing sixteen on that test would drop the tail
+    /// of every line longer than the slots that were actually free.
     const TX_FIFO_DEPTH: usize = 16;
 
     pub fn write_bytes(bytes: &[u8]) {
@@ -433,9 +406,8 @@ pub(super) mod pl011 {
             }
             super::rx_ring_push(c);
         }
-        // Clear whatever RX-side status is latched (RXIM + the receive
-        // timeout that fires for a partial, below-trigger-level FIFO) —
-        // matches what was actually drained above.
+        // ICR drops the latches for the sources just drained: RX, and the
+        // receive timeout that fires when the FIFO sits below its trigger.
         write_reg(REG_ICR, INT_RX | INT_RT);
         any
     }
@@ -501,7 +473,6 @@ pub(super) mod bcm2835_aux {
     const LSR_TXE: u32 = 1 << 5;  // the TX FIFO takes at least one more byte
     const LSR_IDLE: u32 = 1 << 6; // TX FIFO empty and the shifter idle
 
-    /// TX FIFO depth.
     const TX_FIFO_DEPTH: usize = 8;
 
     #[inline(always)]
@@ -620,8 +591,8 @@ pub(super) mod arm_uart {
     pub fn tx_irq_set(on: bool) { if aux() { aux::tx_irq_set(on) } else { pl011::tx_irq_set(on) } }
     pub fn tx_wait_idle() { if aux() { aux::tx_wait_idle() } else { pl011::tx_wait_idle() } }
 
-    /// Zero-sized [`super::Console`] adapter over the free functions above —
-    /// same pattern as `Ns16550aConsole`.
+    /// Zero-sized [`super::Console`] over the free functions above, the same
+    /// shape as `Ns16550aConsole`.
     pub struct ArmConsole;
 
     impl super::Console for ArmConsole {
@@ -664,7 +635,6 @@ pub fn select_console(base: usize, kind: ConsoleUart) {
 pub fn mmio_base() -> usize {
     CONSOLE_BASE.load(Ordering::Relaxed)
 }
-/// The console UART's registers.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[inline(always)]
 fn console_regs() -> azos_drvkit::Window {
@@ -726,11 +696,9 @@ pub fn mmio_base() -> usize {
     azos_drv_base::platform::hw::UART_BASE
 }
 
-// ============================================================
-// x86_64: the PC's COM1 is a 16550 too, but behind PORT I/O (0x3F8,
-// `in`/`out` through `azos_arch::cpu::outb`/`inb`), not MMIO, with its IRQ on
-// IOAPIC GSI 4 (ISA IRQ 4 or its MADT override).
-// ============================================================
+// x86_64: COM1 is a 16550 behind port I/O at 0x3F8 (`in`/`out` through
+// `azos_arch::cpu::outb`/`inb`), not MMIO. Its IRQ is IOAPIC GSI 4
+// (ISA IRQ 4, or that line's MADT override).
 
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub(super) mod com16550_pio {
@@ -836,15 +804,15 @@ pub(super) mod com16550_pio {
         let ier = inb(REG_IER);
         outb(REG_IER, if on { ier | IER_THR_EMPTY } else { ier & !IER_THR_EMPTY });
     }
-    /// End of the COM1 interrupt, UART lock held. ISA IRQ 4 is EDGE-triggered
-    /// at the IOAPIC, and one 16550 output carries RX and THR-empty: if a
-    /// cause is still pending here (a byte arrived after the RX drain while
-    /// THR-empty held the line up, or the reverse), the line never dropped
-    /// since the edge that was taken and no new one will come — the console
-    /// would go deaf and its TX ring would stall. Masking every cause and
-    /// restoring them makes the 16550 drop the output and raise it again for
-    /// whatever is still pending: a fresh edge, taken after the EOI. Nothing
-    /// pending: no write. (A level-triggered PLIC/GIC line needs none of this.)
+    /// End of the COM1 interrupt, UART lock held. ISA IRQ 4 is edge-triggered
+    /// at the IOAPIC, and one 16550 output carries both RX and THR-empty. If
+    /// a cause is still pending (a byte arrived after the RX drain while
+    /// THR-empty held the line up, or the reverse), the line never fell after
+    /// the edge that was taken, so no new edge will come. The console would
+    /// go deaf and its TX ring would stall. Masking every cause and restoring
+    /// them makes the 16550 drop the output and raise it again for whatever
+    /// is still pending: a fresh edge, taken after the EOI. Nothing pending
+    /// means no write. A level-triggered PLIC or GIC line does not need this.
     pub fn irq_rearm() {
         let ier = inb(REG_IER);
         let lsr = inb(REG_LSR);

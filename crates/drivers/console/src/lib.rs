@@ -1,42 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel console: the UART driver, the line path every `kprintln!` and
-//! `kconsole!` takes, the lines deferred while ring 3 owns the console,
-//! console input, and the structured kernel-log record each log line leaves.
-//! Contract: one writer at a time per line (the console lock), formatting
-//! before the lock, and a log line is a record first and console bytes second.
-//! It reads the clock from `azos_time` and publishes the one fact the idle tick
-//! needs (a stranded residual) there, so nothing below calls up into it.
-//! Cost: a line is one direct call, one format into a stack buffer and one
-//! lock hold that copies at most the pre-formatted bytes.
+//! Kernel console: the UART, the path `kprintln!` and `kconsole!` take, lines
+//! deferred while ring 3 owns the console, console input, and the structured
+//! record each log line leaves.
+//!
+//! One writer at a time per line, and the line is formatted before the lock.
+//! A log line is a record first and console bytes second. The clock comes
+//! from `azos_time`, and the stranded-residual flag the idle tick needs is
+//! published there, so this crate does not call up into the scheduler. A line
+//! is one direct call: format into a stack buffer, then one lock hold that
+//! copies those bytes.
 
 #![no_std]
 
 pub mod uart;
 
-/// The structured kernel log: the ring `uart::kernel_log` pushes into and ring
-/// 3 reads (`userspace/services/logd`, the toolbox's `log`).
+/// Structured kernel log. `uart::kernel_log` pushes the record. Ring 3 reads
+/// it (`userspace/services/logd`, the toolbox `log`).
 pub mod klog;
 
-/// Ring-3 console ownership and deferred kernel lines; see
-/// `uart::console_write_ring3`.
+/// Ring 3's hold on the console, and the kernel lines parked while it has it.
 pub mod console_defer;
 
 // The one owner of console input.
 pub mod console_rx;
 
-/// Rate limit for a console report (`printk_ratelimit`'s shape), with no
-/// hardware in it (host-tested in `tests/host/drivers-tests`).
+/// Rate limit for a console report, Linux `printk_ratelimit`'s shape. No
+/// hardware, so `tests/host/drivers-tests` can run it.
 pub mod ratelimit;
 
 impl ratelimit::RateLimit {
-    /// [`check_at`](ratelimit::RateLimit::check_at) now, on this board's
-    /// timebase.
+    /// [`check_at`](ratelimit::RateLimit::check_at) at this board's `azos_time::now`.
     pub fn check(&self) -> Option<u32> {
         self.check_at(azos_time::now(), azos_time::TIMER_FREQ)
     }
 }
 
-// Re-export Uart at crate root: `azos_wcet`'s interrupt-context report writes
-// through it.
+// `azos_wcet`'s interrupt-context report writes through this.
 pub use uart::Uart;
