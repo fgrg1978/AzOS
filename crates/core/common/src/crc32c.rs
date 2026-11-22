@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! CRC-32C (Castagnoli, reflected, polynomial 0x82F63B78), the checksum of
-//! every azvol block and of ext4's `metadata_csum` structures. Not the IEEE CRC-32 that `pstore.rs` and the partition
-//! parser carry: Castagnoli is the one with hardware support on all three
-//! ISAs (SSE4.2 `crc32`, ARMv8 `crc32c*`, Zbc on RISC-V), so the kernel mount
-//! can swap the table loop for the instruction without a format change.
+//! CRC-32C (Castagnoli, reflected, polynomial 0x82F63B78). azvol blocks and
+//! ext4 `metadata_csum` both use it. `pstore.rs` and the partition parser
+//! carry IEEE CRC-32 instead. Castagnoli is the polynomial with a hardware
+//! instruction on all three ISAs (SSE4.2 `crc32`, ARMv8 `crc32c*`, Zbc on
+//! RISC-V), so the mount path can swap this table for the instruction without
+//! a format change.
 //!
-//! Table-driven (1 KiB in `.rodata`, built at compile time): the checksum is
-//! on the path of every block read, unlike the boot-time bitwise IEEE copies.
+//! The table is 1 KiB of `.rodata`, built at compile time. Every block read
+//! pays for this checksum, so a bitwise loop is the wrong trade. The boot-time
+//! IEEE copies can stay bitwise. They run once.
 
 const fn make_table() -> [u32; 256] {
     let mut t = [0u32; 256];

@@ -5,7 +5,7 @@
 //! the authority the result needs before it asks the filesystem).
 //!
 //! Two layers that each joined a root and a name on their own would be two
-//! definitions of "beneath"; a name the check read as `/tmp/x` and the
+//! definitions of "beneath". A name the check read as `/tmp/x` and the
 //! filesystem opened as `/fat/y` would be an escape. There is one join.
 
 /// The root of the namespace: the directory the kernel opens its own files
@@ -25,19 +25,19 @@ pub enum JoinError {
     TooLong,
 }
 
-/// Join `rel` onto the directory `root` into `out` without leaving `root`.
+/// Join `rel` onto the directory `root` into `out`, without leaving `root`.
 ///
-/// * `root` is absolute (`/`, `/fat`, `/fat/LOGS`); `.` and `..` components in
-///   it are refused (a directory is named once, canonically).
-/// * `rel` is relative and non-empty. A leading `/` is refused (an absolute
-///   path names no directory to be beneath), as is a NUL byte. `//` collapses
-///   and `.` is skipped; `..` pops the component before it and is refused when
-///   there is none, so `a/../..` and `..` escape and `a/../b` does not.
-/// * The result is `root` plus the normalised components (`/` alone for the
-///   root itself, which `a/..` names), and fits `out` or the join is
-///   [`JoinError::TooLong`].
+/// `root` is absolute (`/`, `/fat`, `/fat/LOGS`). `.` and `..` in it are
+/// refused, because a directory is named once, canonically. `rel` is relative
+/// and non-empty. A leading `/` is refused (an absolute path is not beneath a
+/// directory), and so is a NUL byte. `//` collapses and `.` is skipped. `..`
+/// pops the component before it and is refused when there is none, so
+/// `a/../..` and `..` escape and `a/../b` does not. The result is `root` plus
+/// the normalised components, or `/` alone when the name is the root itself
+/// (`a/..` produces that). It has to fit `out`, or the join is
+/// [`JoinError::TooLong`].
 ///
-/// Returns the length written. `Invalid` for every escape and malformed input.
+/// Returns the length written. Every escape and malformed input is `Invalid`.
 pub fn join_beneath(root: &[u8], rel: &[u8], out: &mut [u8; MAX_PATH]) -> Result<usize, JoinError> {
     if root.first() != Some(&b'/') || rel.is_empty() || rel[0] == b'/' || rel.contains(&0) {
         return Err(JoinError::Invalid);
@@ -62,7 +62,7 @@ pub fn join_beneath(root: &[u8], rel: &[u8], out: &mut [u8; MAX_PATH]) -> Result
             b"" | b"." => {}
             b".." => {
                 if n == floor { return Err(JoinError::Invalid); }
-                // Components above the floor are `/name` runs: drop the last.
+                // Above `floor` the bytes are `/name` runs. Drop the last one.
                 n = floor + out[floor..n].iter().rposition(|&b| b == b'/').unwrap_or(0);
             }
             _ => push(out, &mut n, c)?,

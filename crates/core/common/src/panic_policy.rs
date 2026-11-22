@@ -1,63 +1,55 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kernel panic policy by profile: which panics may be
-//! *contained* — the culprit task is parked and the machine keeps running —
-//! and which must take the reset path.
+//! Which panics may be contained, and which take the reset path. Containing
+//! a panic parks the culprit task and leaves the machine running.
 //!
-//! # Two policies, chosen at build time
+//! Kconfig `PANIC_POLICY_CONTAIN` picks the policy. This module only decides,
+//! so [`decide`] is a pure function of the captured context.
+//! `tests/host/panic-policy-tests` pins the verdicts.
 //!
-//! * [`Policy::Reset`] — every panic takes the reset path: actuators to the
-//!   safe state (lock-free), the global panic flag, the crash record, then halt
-//!   or reboot. The ground-robot behaviour, and the only one before RT7.
-//! * [`Policy::Contain`] — "warn, don't kill" (flying profile, armed ESCs): a
-//!   kernel panic in a non-safety kernel task whose context passes the
-//!   containment predicate parks that task only. The global panic flag is not
-//!   set, the actuator stop does not run, the other harts keep going, and the
-//!   flight controller reacts to the containment with its own `Land` then
-//!   `Disarm` (`azos_safety_core::flight_ctrl`). Anything that fails the
-//!   predicate takes the reset path, exactly as under `Reset`.
+//! [`Policy::Reset`] is the ground-robot default. Every panic takes the reset
+//! path: actuators to the safe state (lock-free), the global panic flag, the
+//! crash record, then halt or reboot.
 //!
-//! The kernel reads the choice from Kconfig `PANIC_POLICY_CONTAIN`; this
-//! module only decides, so the decision is a pure function of captured state
-//! and `tests/host/panic-policy-tests` pins it.
+//! [`Policy::Contain`] is the flying profile, with ESCs armed. A kernel panic
+//! in a non-safety kernel task whose context passes the predicate parks that
+//! task only. The global flag stays clear, the actuator stop does not run,
+//! the other harts keep going, and the flight controller answers with `Land`
+//! then `Disarm` (`azos_safety_core::flight_ctrl`). Anything the predicate
+//! rejects takes the same reset path as [`Policy::Reset`].
 //!
-//! # The containment predicate
+//! The handler reads the predicate before it masks interrupts. Masking would
+//! wipe the evidence that interrupts were enabled. Under [`Policy::Contain`],
+//! [`decide`] walks the checks in this order, and the first failure is the
+//! [`Reason`] the reset path prints. Contain only when all of them hold. No
+//! hart has already taken the reset path. The hart is not in an interrupt
+//! (`isr_depth == 0`). It holds no `SpinLock` (`preempt::depth() == 0`,
+//! because every guard raises the depth, and abandoning the task must not
+//! leak a lock). Interrupts were enabled on entry, so this is not an IRQ-save
+//! section or a trap that runs with them masked. The culprit holds no `Mutex`
+//! (`held::held_by`). The culprit is a kernel task, and not idle, not a
+//! ring-3 task inside a system call, and not a registered safety task.
+//! A safety task is a control loop.
+//! If one faults, nothing left in the kernel can keep flying. The external
+//! ESC failsafe is the backstop, because the reset path stops feeding the
+//! watchdog.
 //!
-//! Evaluated at the top of the panic handler, before it masks interrupts
-//! (masking destroys check 3's evidence). Contain iff ALL hold:
-//!
-//! 1. not in an interrupt handler (`isr_depth == 0`);
-//! 2. no `SpinLock` is held by this hart (`preempt::depth() == 0`: every
-//!    guard raises the depth), so abandoning the task leaks no lock;
-//! 3. interrupts were enabled on entry (not inside an IRQ-save section or a
-//!    trap handler that runs with them masked);
-//! 4. the culprit holds no `Mutex` (`held::held_by`);
-//! 5. no hart has taken the reset path already (the global flag is clear);
-//! 6. the culprit is a kernel task that is neither an idle task, nor a ring-3
-//!    task inside a system call, nor a registered safety task (the control
-//!    loops: when one of them faults there is nothing left in the kernel to
-//!    keep flying, and the external ESC/FC failsafe is the backstop — the
-//!    reset path stops feeding the watchdog).
-//!
-//! The order of the checks is the order of [`Reason`]: the first failing
-//! check names the reason the reset path prints.
-//!
-//! A panic inside the panic handler never reaches the predicate: the handler
-//! marks the hart before anything else and halts such a panic with one line
-//! (kernel/src/panic.rs `nested`).
+//! A panic inside the panic handler never reaches the predicate. The handler
+//! marks the hart first and halts that case with one line (`kernel/src/panic.rs`,
+//! `nested`).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// The build-time panic policy.
+/// Panic policy chosen when the kernel is built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
-    /// Every panic takes the reset path (ground profile; the default).
+    /// Every panic takes the reset path. Ground profile, and the default.
     Reset,
-    /// Contain what the predicate allows; reset the rest (flying profile).
+    /// Park a task the predicate accepts. Everything else resets. Flying profile.
     Contain,
 }
 
-/// What kind of task was running when the panic hit.
+/// Which kind of task was current when the panic hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Culprit {
     /// No task is current on this hart (boot code, before the scheduler).
@@ -89,34 +81,34 @@ pub struct PanicContext {
     pub culprit: Culprit,
 }
 
-/// Why a panic takes the reset path. `as_str` is what the panic handler
-/// prints (`[PANIC] policy=... verdict=reset reason=<as_str>`).
+/// Why a panic takes the reset path. [`Reason::as_str`] is the token in
+/// `[PANIC] policy=... verdict=reset reason=<as_str>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    /// The build's policy is `Reset`.
+    /// The build's policy is [`Policy::Reset`].
     PolicyReset,
-    /// Check 5: another hart already took the reset path.
+    /// Another hart already took the reset path.
     AlreadyPanicked,
-    /// Check 1.
+    /// The panic hit inside an interrupt handler.
     InIsr,
-    /// Check 2.
+    /// This hart holds a `SpinLock`.
     SpinLockHeld,
-    /// Check 3.
+    /// Interrupts were masked when the handler was entered.
     IrqsOff,
-    /// Check 4.
+    /// The culprit still holds a `Mutex`.
     MutexHeld,
-    /// Check 6: no task.
+    /// No task is current on this hart.
     NoTask,
-    /// Check 6: an idle task.
+    /// The current task is the per-hart idle task.
     IdleTask,
-    /// Check 6: a ring-3 task in a system call.
+    /// A ring-3 task panicked inside a system call.
     UserTask,
-    /// Check 6: a safety task (the control loop itself).
+    /// A registered safety task panicked.
     SafetyTask,
 }
 
 impl Reason {
-    /// The token the panic handler prints; the gate rows anchor on it.
+    /// Token the panic handler prints. The gate rows match this string.
     pub const fn as_str(self) -> &'static str {
         match self {
             Reason::PolicyReset => "policy-reset",
@@ -133,7 +125,7 @@ impl Reason {
     }
 }
 
-/// The policy's verdict for one panic.
+/// What the policy wants done with this panic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Park the culprit; the machine keeps running.
@@ -142,9 +134,8 @@ pub enum Verdict {
     Reset(Reason),
 }
 
-/// The decision. Pure: the same context always gives the same verdict.
-/// Under `Reset` the verdict is the reset path whatever the context; under
-/// `Contain` the first failing check names the reason.
+/// Same context, same verdict. [`Policy::Reset`] ignores the context.
+/// [`Policy::Contain`] names the first check that fails.
 pub const fn decide(policy: Policy, ctx: &PanicContext) -> Verdict {
     if let Policy::Reset = policy {
         return Verdict::Reset(Reason::PolicyReset);
@@ -173,18 +164,15 @@ pub const fn decide(policy: Policy, ctx: &PanicContext) -> Verdict {
     }
 }
 
-// ── Safety-task registry ────────────────────────────────────────────────────
-
-/// Capacity of the safety-task registry. Two are registered today
-/// (rt-motor and flight-ctrl); a full registry refuses the next one, and
-/// [`register_safety_task`] says so.
+/// Room for eight safety tasks. rt-motor and flight-ctrl are the ones that
+/// register. A full table makes [`register_safety_task`] return false.
 pub const MAX_SAFETY_TASKS: usize = 8;
 
-/// TIDs of the safety tasks; 0 = empty slot (TID 0 is "no task").
+/// TIDs of the safety tasks. An empty slot is 0, and TID 0 is not a task.
 static SAFETY_TIDS: [AtomicU32; MAX_SAFETY_TASKS] = [const { AtomicU32::new(0) }; MAX_SAFETY_TASKS];
 
-/// Register `tid` as a safety task: a panic in it is never contained.
-/// Returns false if `tid` is 0 or the registry is full.
+/// Remember `tid` as a safety task. A panic in it is never contained.
+/// False when `tid` is 0 or the registry is full.
 pub fn register_safety_task(tid: u32) -> bool {
     if tid == 0 {
         return false;
@@ -200,36 +188,34 @@ pub fn register_safety_task(tid: u32) -> bool {
     false
 }
 
-/// Is `tid` a registered safety task?
+/// Whether `tid` was passed to [`register_safety_task`]. `0` is never one.
 pub fn is_safety_task(tid: u32) -> bool {
     tid != 0 && SAFETY_TIDS.iter().any(|s| s.load(Ordering::Acquire) == tid)
 }
 
-// ── Isolation record (the scoped quarantine) ────────────────────────────────
-
-/// Panics contained since boot. Counted separately from the crash counter
-/// (`wdt::crash_counter_*`, boot-loop detection), which only the reset path
-/// raises.
+/// Panics contained since boot. Separate from `wdt::crash_counter_*`, the
+/// boot-loop counter, which only the reset path increments.
 static CONTAINED: AtomicU32 = AtomicU32::new(0);
-/// TID of the last task parked by a contained panic (0 = none yet).
+/// TID of the last task a contained panic parked. 0 means none yet.
 static LAST_CONTAINED_TID: AtomicU32 = AtomicU32::new(0);
 
-/// Record one contained panic of `tid`; returns the new count. Published
-/// before the culprit is parked, so a reader that sees the new count may
-/// still see the culprit for a moment, never the other way round.
+/// Count one contained panic of `tid` and return the new total. The count is
+/// stored before the culprit is parked. A reader can observe the new count
+/// while that task is still running, and cannot observe the parked task
+/// under the old count.
 pub fn note_contained(tid: u32) -> u32 {
     LAST_CONTAINED_TID.store(tid, Ordering::Release);
     CONTAINED.fetch_add(1, Ordering::AcqRel).saturating_add(1)
 }
 
-/// Panics contained since boot. The flight controller polls it every tick
-/// and starts its `Land` → `Disarm` sequence when it grows.
+/// How many panics have been contained since boot. The flight controller
+/// polls this every tick and starts `Land`, then `Disarm`, when it grows.
 #[inline]
 pub fn contained_count() -> u32 {
     CONTAINED.load(Ordering::Acquire)
 }
 
-/// TID of the last task parked by a contained panic (0 = none yet).
+/// Last task a contained panic parked, or 0 if that has not happened.
 #[inline]
 pub fn last_contained_tid() -> u32 {
     LAST_CONTAINED_TID.load(Ordering::Acquire)
