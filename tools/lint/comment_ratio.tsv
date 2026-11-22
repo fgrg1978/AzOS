@@ -17,7 +17,7 @@ crates/core/bytepipe	398	36	18	13	168
 crates/core/caps	10093	1999	239	1445	365
 crates/core/channel	171	58	34	6	573
 crates/core/chaos	327	56	16	4	232
-crates/core/common	1514	325	162	54	357
+crates/core/common	1424	281	142	35	322
 crates/core/config	1022	235	108	78	412
 crates/core/crypto	5039	827	463	233	302
 crates/core/decision	5101	817	227	434	290
@@ -51,7 +51,7 @@ crates/core/limits/storage	8	0	0	2	250
 crates/core/limits/sys	8	0	0	2	250
 crates/core/linux-abi	2499	471	154	59	274
 crates/core/mm	29490	4786	718	1459	236
-crates/core/ota	6547	1510	325	393	340
+crates/core/ota	5884	1205	189	203	271
 crates/core/percpu	624	81	6	13	160
 crates/core/personality	395	82	27	4	286
 crates/core/pkg	2831	580	183	59	290
@@ -82,7 +82,7 @@ crates/domains/robot/sensors	129	17	6	4	209
 crates/domains/robot/telemetry	369	53	30	12	257
 crates/drivers	73	1	0	15	219
 crates/drivers/actuator	1795	369	114	157	357
-crates/drivers/api	1533	453	70	57	378
+crates/drivers/api	1502	447	55	51	368
 crates/drivers/baro	296	43	12	9	216
 crates/drivers/base	1140	234	80	96	360
 crates/drivers/block	8616	1257	176	493	224
@@ -91,13 +91,13 @@ crates/drivers/bus	5643	686	109	136	165
 crates/drivers/buzzer	231	33	17	4	234
 crates/drivers/cam-ring	553	35	17	31	150
 crates/drivers/camera	183	21	18	34	399
-crates/drivers/console	4585	1062	149	356	342
+crates/drivers/console	4382	977	121	273	313
 crates/drivers/display	750	139	75	77	388
 crates/drivers/dma	1489	326	160	44	356
 crates/drivers/dtb	5176	1013	8	343	264
 crates/drivers/fb	1769	195	128	75	225
 crates/drivers/firmware	630	163	48	15	359
-crates/drivers/gpio	1943	360	147	112	319
+crates/drivers/gpio	1841	295	154	71	282
 crates/drivers/gps	563	74	11	54	247
 crates/drivers/hwbus	2171	384	159	53	275
 crates/drivers/imu	274	51	11	6	248
