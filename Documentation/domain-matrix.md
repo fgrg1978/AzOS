@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 985. Domains: 11.
+Options and choices: 989. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 948 | 249 | 37 | 0 |
-| robot | 981 | 286 | 4 | 32 |
-| industrial | 949 | 273 | 36 | 0 |
-| automotive | 948 | 275 | 37 | 0 |
-| firmware | 901 | 201 | 84 | 0 |
-| iot-hmi | 948 | 275 | 37 | 0 |
-| wearable | 901 | 215 | 84 | 0 |
-| gateway | 948 | 268 | 37 | 0 |
-| desktop | 948 | 289 | 37 | 0 |
-| server | 948 | 283 | 37 | 0 |
-| microvm | 948 | 233 | 37 | 0 |
+| generic | 952 | 249 | 37 | 0 |
+| robot | 985 | 286 | 4 | 32 |
+| industrial | 953 | 273 | 36 | 0 |
+| automotive | 952 | 275 | 37 | 0 |
+| firmware | 905 | 201 | 84 | 0 |
+| iot-hmi | 952 | 275 | 37 | 0 |
+| wearable | 905 | 215 | 84 | 0 |
+| gateway | 952 | 268 | 37 | 0 |
+| desktop | 952 | 289 | 37 | 0 |
+| server | 952 | 283 | 37 | 0 |
+| microvm | 952 | 233 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -172,6 +172,7 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `USERSPACE_ABICHILD` | ABICHILD.ELF (userspace/tests/abichild) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_ABITEST` | ABITEST.ELF (userspace/tests/abitest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_ACCEL` | ACCEL.ELF (userspace/tests/accel) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_CAPTEST` | CAPTEST.ELF (userspace/tests/captest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_EPSRV` | EPSRV.ELF (userspace/tests/epsrv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_HELLO` | HELLO.ELF (userspace/tests/hello) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1118,6 +1119,16 @@ On by default in exactly one domain, available in others:
 | `SHARED_SYSIMAGE` | Sealed shared system image: one read-only copy of the leaf crates | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `SYSIMAGE_CRYPTO` | Crypto crates in the system image | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `SYSIMAGE_LX_CORE` | The lx core (lx_emul, the lx loader) in the system image | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+
+## config/subsys/Kconfig.accel
+
+### Accelerators
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ACCEL` | Accelerator contract | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ACCEL_BACKEND_SOFT` | Software backend (CPU) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ACCEL_EXAMPLE` | Start the accelerator example at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.audio
 
