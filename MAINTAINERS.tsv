@@ -198,7 +198,7 @@ Documentation/drivers.md	devhost
 crates/drivers/chip_source.rs	devhost
 kernel/src/boot/dma.rs	devhost
 config/subsys/Kconfig.drivers	devhost
-tools/lint/domain_scope*	devhost
+tools/lint/domain_scope*	domains
 userspace/lib/power/**	devhost
 userspace/services/power/**	devhost
 # drivers-bus
@@ -452,7 +452,7 @@ crates/domains/**	domains-robot
 crates/lib/**	domains-robot
 userspace/services/infsrv/**	accel-ai
 userspace/lib/ml/**	accel-ai
-config/axes/Kconfig.use	domains-robot
+config/axes/Kconfig.use	domains
 tests/host/flight-tests/**	domains-robot
 tests/host/flight-math-tests/**	domains-robot
 tests/host/gguf-tests/**	accel-ai
@@ -460,9 +460,9 @@ tests/host/infsrv-tests/**	accel-ai
 tests/host/flight-sim/**	domains-robot
 tests/fuzz/gguf-fuzz/**	accel-ai
 tools/image/make_gguf.py	accel-ai
-Documentation/domain-matrix.md	domains-robot
-tools/lint/domain_scope.tsv	domains-robot
-tools/build/gen_domain_matrix.py	domains-robot
+Documentation/domain-matrix.md	domains
+tools/lint/domain_scope.tsv	domains
+tools/build/gen_domain_matrix.py	domains
 # hv
 crates/core/{hv,hyp-api,hyp-mon}/**	hv
 kernel/src/boot/hv.rs	hv
