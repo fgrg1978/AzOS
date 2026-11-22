@@ -9,7 +9,7 @@ arch/api	6622	2209	412	191	425
 arch/facade	97	23	18	17	598
 arch/riscv	9789	1428	405	465	235
 arch/x86_64	20440	3261	1397	1002	277
-crates/core/abi	9180	3511	746	302	497
+crates/core/abi	9269	3528	772	306	497
 crates/core/actuation	10554	2728	433	874	382
 crates/core/azmod	1159	195	65	30	250
 crates/core/azos-config	689	81	22	39	206
