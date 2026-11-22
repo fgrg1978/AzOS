@@ -1,51 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// GPIO driver — port of kernel/drivers/gpio.c + kernel/include/gpio.h
-///
-/// QEMU:  in-memory simulation (no hardware on QEMU virt).
-/// VF2:   StarFive JH7110 sys_iomux GPIO controller — real MMIO.
-/// K1:    SpacemiT `spacemit,k1-gpio` — real MMIO, register-level core in
-///        [`crate::gpio_k1`].
-///
-/// Every module also takes the edges of ONE input line by interrupt, the
-/// kill switch's (`azos_kill_switch`): [`gpio_edge_arm`] and
-/// [`gpio_edge_rearm`] from its task, [`gpio_edge_irq`] from the interrupt
-/// handler. The handler acknowledges and masks the pin, stamps the edge and
-/// wakes the task ([`set_edge_waker`]); the task samples the level, debounces
-/// it (`crate::debounce`) and unmasks the pin again. The simulation takes its
-/// edges from [`gpio_inject`], the circuit QEMU does not model.
-///
-/// A few more input lines have their edges COUNTED in the same handler,
-/// with no task to wake (a fan's tachometer, hundreds of edges a second):
-/// [`gpio_count_arm`] once, [`gpio_count_take`] for the pulses since the
-/// last take. Such a pin is acknowledged and stays unmasked.
+//! Board GPIO.
+//!
+//! QEMU virt has no controller, so those builds keep the pins in atomics.
+//! The VF2 talks to the JH7110 sys iomux. The K1 talks to `spacemit,k1-gpio`,
+//! and the register core for that part is [`crate::gpio_k1`].
+//!
+//! Every build also takes both edges of one input, the kill switch
+//! (`azos_kill_switch`). The task calls [`gpio_edge_arm`] and
+//! [`gpio_edge_rearm`]. [`gpio_edge_irq`], in the handler, acks and masks
+//! the pin, stamps the edge and wakes the task ([`set_edge_waker`]). The
+//! task samples, debounces (`crate::debounce`) and unmasks. On the sim,
+//! [`gpio_inject`] is the switch QEMU does not model.
+//!
+//! A few other inputs are only counted in that handler, with nobody to wake.
+//! A fan tachometer is hundreds of edges a second. [`gpio_count_arm`] once,
+//! then [`gpio_count_take`] for the pulses since the last read. A counted
+//! pin is acked and left unmasked.
+
 pub const GPIO_MAX_PINS: usize = azos_devif::gpio::BOARD_PINS as usize;
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering as EdgeOrdering};
 
-/// What the device tree says about an input pin: a `gpio-keys` child whose
-/// `gpios` names this controller (the Linux binding,
-/// `Documentation/devicetree/bindings/input/gpio-keys.yaml`). Recorded by the
-/// kernel when it binds the controller ([`gpio_describe_key`]).
+/// What the tree records for one input. A `gpio-keys` child whose `gpios`
+/// name this controller (Linux `Documentation/devicetree/bindings/input/gpio-keys.yaml`).
+/// [`gpio_describe_key`] fills it in when the controller is bound.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct KeyLine {
-    /// The specifier's `GPIO_ACTIVE_LOW` flag (`dt-bindings/gpio/gpio.h`).
+    /// `GPIO_ACTIVE_LOW` from the specifier (`dt-bindings/gpio/gpio.h`).
     pub active_low: bool,
-    /// `debounce-interval`, in ms (the binding's default, 5, when absent).
+    /// `debounce-interval`, in ms. The binding's 5 when the property is absent.
     pub debounce_ms: u32,
 }
 
-/// The specifier flag `GPIO_ACTIVE_LOW` (`include/dt-bindings/gpio/gpio.h`).
+/// Specifier flag `GPIO_ACTIVE_LOW` (`include/dt-bindings/gpio/gpio.h`).
 pub const GPIO_ACTIVE_LOW: u32 = 1;
-/// `gpio-keys`' `debounce-interval` when the child has none.
+/// `debounce-interval` used when a `gpio-keys` child omits one.
 pub const GPIO_KEYS_DEBOUNCE_MS_DEFAULT: u32 = 5;
 
 static KEY_DESCRIBED: AtomicU64 = AtomicU64::new(0);
 static KEY_ACTIVE_LOW: AtomicU64 = AtomicU64::new(0);
 static KEY_DEBOUNCE_MS: [AtomicU32; GPIO_MAX_PINS] = [const { AtomicU32::new(0) }; GPIO_MAX_PINS];
 
-/// Record the tree's description of `pin`. `false` for a pin the kernel does
-/// not expose.
+/// Store the tree's description of `pin`. `false` when `pin` is outside the
+/// pins this kernel exposes.
 pub fn gpio_describe_key(pin: u32, key: KeyLine) -> bool {
     if pin as usize >= GPIO_MAX_PINS {
         return false;
@@ -61,7 +59,7 @@ pub fn gpio_describe_key(pin: u32, key: KeyLine) -> bool {
     true
 }
 
-/// The tree's description of `pin`, `None` when the tree has none.
+/// Description recorded for `pin`. `None` if the tree had nothing for it.
 pub fn gpio_key(pin: u32) -> Option<KeyLine> {
     if pin as usize >= GPIO_MAX_PINS || KEY_DESCRIBED.load(EdgeOrdering::Acquire) & (1u64 << pin) == 0 {
         return None;
@@ -72,50 +70,50 @@ pub fn gpio_key(pin: u32) -> Option<KeyLine> {
     })
 }
 
-/// How the armed line's edges arrive ([`gpio_edge_arm`]).
+/// How the armed line delivers edges. [`gpio_edge_arm`] returns this.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EdgeMode {
-    /// By interrupt (on the simulation: by [`gpio_inject`]).
+    /// The controller's line. On the sim, [`gpio_inject`] plays that part.
     Interrupt,
-    /// Not at all: no controller line is routed, so the caller samples on its
-    /// own period only.
+    /// Nothing was routed. The caller only has its own sample period.
     Polled,
 }
 
 azos_common::ro_hook! {
-    /// Wakes the task that armed the line (interrupt context); `true` when a
-    /// task was made ready. Installed once by the kernel at boot.
+    /// Wake the task that armed the line. Runs in interrupt context.
+    /// `true` when a task was made ready. The kernel installs this once, at boot.
     static EDGE_WAKER: fn() -> bool;
 }
 
-/// Install the edge's wake (the kernel, at boot, with the kill switch's).
+/// Install the wake. Done at boot, with the kill switch's callback.
 pub fn set_edge_waker(wake: fn() -> bool) {
     EDGE_WAKER.set(wake);
 }
 
-/// No pin armed.
+/// Sentinel for [`EDGE_PIN`]. No line is armed.
 const NO_PIN: u32 = u32::MAX;
-/// The armed pin, [`NO_PIN`] while none is.
+/// The armed pin. [`NO_PIN`] while there isn't one.
 static EDGE_PIN: AtomicU32 = AtomicU32::new(NO_PIN);
-/// When the last edge was taken (timebase ticks), and how many were.
+/// Timebase tick of the latest edge.
 static EDGE_STAMP: AtomicU64 = AtomicU64::new(0);
+/// Edges taken so far.
 static EDGE_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// An edge of the armed pin was taken (acknowledged and masked): stamp it and
-/// wake its task. Interrupt context, or the simulation's injector.
+/// Stamp the armed edge and wake its task. The handler calls this, and so
+/// does the sim injector, after the pin has been acked and masked.
 fn edge_taken() -> bool {
     EDGE_STAMP.store(azos_time::now(), EdgeOrdering::Relaxed);
     EDGE_COUNT.fetch_add(1, EdgeOrdering::Release);
     EDGE_WAKER.get().is_some_and(|wake| wake())
 }
 
-/// The last edge taken: (`timebase::now()` when it was, edges taken so far).
+/// Latest edge. The tick is `timebase::now()` from when it was taken, then
+/// the count of edges so far.
 pub fn gpio_edge_stamp() -> (u64, u32) {
     let n = EDGE_COUNT.load(EdgeOrdering::Acquire);
     (EDGE_STAMP.load(EdgeOrdering::Relaxed), n)
 }
 
-/// The armed pin, if any.
 #[inline(always)]
 fn edge_pin() -> Option<u32> {
     match EDGE_PIN.load(EdgeOrdering::Acquire) {
@@ -124,17 +122,16 @@ fn edge_pin() -> Option<u32> {
     }
 }
 
-/// Pins whose edges are counted, at most this many.
+/// How many inputs can have their edges counted at once.
 pub const COUNTED_PINS: usize = 4;
 static COUNT_PIN: [AtomicU32; COUNTED_PINS] = [const { AtomicU32::new(NO_PIN) }; COUNTED_PINS];
 static COUNT_EDGES: [AtomicU32; COUNTED_PINS] = [const { AtomicU32::new(0) }; COUNTED_PINS];
 
-/// The slot counting `pin`'s edges.
 fn count_slot(pin: u32) -> Option<usize> {
     COUNT_PIN.iter().position(|p| p.load(EdgeOrdering::Acquire) == pin)
 }
 
-/// `pin`'s counting slot: its own, or a free one. `None`: all are taken.
+/// Slot already counting `pin`, or a free one. `None` when all four are busy.
 fn count_slot_new(pin: u32) -> Option<usize> {
     count_slot(pin).or_else(|| {
         COUNT_PIN.iter().position(|p| {
@@ -143,8 +140,7 @@ fn count_slot_new(pin: u32) -> Option<usize> {
     })
 }
 
-/// The counted pins and their slots, for the interrupt handler (the
-/// simulation counts in its injector instead).
+/// Counting slots the handler should walk. The sim counts inside its injector.
 #[cfg_attr(not(any(feature = "starfive", feature = "spacemit")), allow(dead_code))]
 fn counted() -> impl Iterator<Item = (usize, u32)> {
     COUNT_PIN.iter().enumerate().filter_map(|(i, p)| match p.load(EdgeOrdering::Acquire) {
@@ -153,24 +149,23 @@ fn counted() -> impl Iterator<Item = (usize, u32)> {
     })
 }
 
-/// Pulses (pairs of edges: the line is counted on both) on `pin` since the
-/// last take; an odd edge is kept for the next. `None`: `pin` is not counted.
+/// Pulses on `pin` since the last take. Both edges count, so a pulse is a
+/// pair, and a leftover odd edge stays for next time. `None` if `pin` is
+/// not being counted.
 pub fn gpio_count_take(pin: u32) -> Option<u32> {
     let slot = count_slot(pin)?;
     let edges = COUNT_EDGES[slot].load(EdgeOrdering::Acquire);
     let pulses = edges / 2;
     COUNT_EDGES[slot].fetch_sub(pulses * 2, EdgeOrdering::AcqRel);
+    // gpio-count-canary: the host test reads every edge back, not pulse pairs.
     Some(if cfg!(feature = "gpio-count-canary") { edges } else { pulses })
 }
 
-/// GPIO pin direction.
 #[derive(Clone, Copy, PartialEq)]
 pub enum GpioDir {
     Input  = 0,
     Output = 1,
 }
-
-// ── QEMU: in-memory simulation ────────────────────────────────────────────────
 
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 mod sim {
@@ -178,22 +173,21 @@ mod sim {
     use crate::hold::PinHold;
     use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-    // One atomic per pin and per field: a write is one store, so the kernel's
-    // own stop (`gpio_write_panic`, used by the panic handler and by the
-    // motor layer's safe-state entry) needs no lock and cannot tear a
-    // concurrent writer's update of the same pin or of its neighbours.
+    // One atomic per pin, per field. A write is a single store, so
+    // `gpio_write_panic` (panic handler, and the motor safe-state path)
+    // takes no lock. It cannot tear this pin or a neighbour.
     static VALUE: [AtomicU8; GPIO_MAX_PINS] = [const { AtomicU8::new(0) }; GPIO_MAX_PINS];
     static OUTPUT: [AtomicBool; GPIO_MAX_PINS] = [const { AtomicBool::new(false) }; GPIO_MAX_PINS];
     static VALID: [AtomicBool; GPIO_MAX_PINS] = [const { AtomicBool::new(false) }; GPIO_MAX_PINS];
 
-    /// The pins the kernel's stop holds (`crate::hold`).
+    /// Stop-hold for this backend. The protocol lives in `crate::hold`.
     static HOLD: PinHold = PinHold::new();
 
     fn put(pin: u32, val: u32) {
         VALUE[pin as usize].store((val & 1) as u8, Ordering::Release);
     }
 
-    /// A held pin stays an output: the hold refuses to float it.
+    /// A held pin stays an output. Floating it would drop the stop's drive.
     pub fn gpio_set_direction(pin: u32, dir: GpioDir) -> i32 {
         if pin as usize >= GPIO_MAX_PINS { return -1; }
         let input = dir == GpioDir::Input;
@@ -213,8 +207,7 @@ mod sim {
         VALUE[pin as usize].load(Ordering::Acquire) as i32
     }
 
-    /// -1 for a pin that is not an output, or one the kernel's stop holds at
-    /// the other level (`crate::hold`).
+    /// -1 when `pin` is not an output, or the stop holds it at the other level.
     pub fn gpio_write(pin: u32, val: u32) -> i32 {
         if pin as usize >= GPIO_MAX_PINS { return -1; }
         if !OUTPUT[pin as usize].load(Ordering::Acquire) { return -1; }
@@ -223,7 +216,7 @@ mod sim {
         if HOLD.after_write(pin, val, put) { 0 } else { -1 }
     }
 
-    /// A toggle always changes the level: refused on a held pin.
+    /// A toggle moves the pin, so a hold refuses it.
     pub fn gpio_toggle(pin: u32) -> i32 {
         if pin as usize >= GPIO_MAX_PINS { return -1; }
         if !OUTPUT[pin as usize].load(Ordering::Acquire) { return -1; }
@@ -232,10 +225,9 @@ mod sim {
         if HOLD.after_write(pin, now, put) { 0 } else { -1 }
     }
 
-    /// The kernel's stop, for the panic handler and the safe-state drive: one
-    /// store to the pin's own atomic, no lock, so it never waits on a writer
-    /// that is stalled and never tears another pin's state. The pin is HELD
-    /// at `val` from here until [`gpio_release`].
+    /// Panic and safe-state write. One store to this pin's atomic, so it
+    /// never waits on a stalled writer and never tears another pin. `pin`
+    /// stays at `val` until [`gpio_release`].
     pub fn gpio_write_panic(pin: u32, val: u32) -> i32 {
         if pin as usize >= GPIO_MAX_PINS { return -1; }
         if !OUTPUT[pin as usize].load(Ordering::Acquire) { return -1; }
@@ -244,29 +236,29 @@ mod sim {
         0
     }
 
-    /// Lift the hold [`gpio_write_panic`] put on `pin`.
+    /// Clear the hold [`gpio_write_panic`] left on `pin`.
     pub fn gpio_release(pin: u32) -> i32 {
         if pin as usize >= GPIO_MAX_PINS { return -1; }
         HOLD.release(pin);
         0
     }
 
-    /// The level the kernel's stop holds `pin` at; `None` when it is not held.
+    /// Level the stop is holding, or `None` when `pin` is free.
     pub fn gpio_held(pin: u32) -> Option<u32> {
         if pin as usize >= GPIO_MAX_PINS { return None; }
         HOLD.held(pin)
     }
 
-    // The edge model: the controller's both-edge detection on the armed pin,
-    // its latch and its mask, as the boards' blocks have them (an edge while
-    // masked stays latched and is taken on the unmask). One lock, interrupts
-    // off, for the three words together; the wake runs after it.
+    // Both-edge detect, latch and mask for the armed pin, same shape as the
+    // board blocks. An edge that arrives while masked stays latched and is
+    // taken on unmask. One lock, with interrupts off, covers the three words.
+    // The wake runs after it drops.
     static EDGE_LOCK: azos_sync::SpinLock<()> = azos_sync::SpinLock::new(());
     static EDGE_DETECT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     static EDGE_LATCHED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     static EDGE_UNMASKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-    /// Under `EDGE_LOCK`: take `pin`'s latched edge if it is unmasked.
+    /// `EDGE_LOCK` is held. If `bit` is latched and unmasked, clear both.
     fn edge_claim(bit: u64) -> bool {
         if EDGE_LATCHED.load(Ordering::Relaxed) & EDGE_UNMASKED.load(Ordering::Relaxed) & bit == 0 {
             return false;
@@ -276,10 +268,10 @@ mod sim {
         true
     }
 
-    /// The outside drives input `pin` to `high`: the circuit QEMU does not
-    /// model (a switch and its pull-up). An edge on the armed pin is taken as
-    /// the boards' interrupt handler takes it. -1 for an output pin (this
-    /// side drives it) or a pin the kernel does not expose.
+    /// Drive input `pin` from outside. QEMU has no switch and no pull-up, so
+    /// this is that circuit. An edge on the armed pin is taken the way the
+    /// board handlers take one. -1 if `pin` is an output (this side drives
+    /// it) or outside the pins we expose.
     pub fn gpio_inject(pin: u32, high: bool) -> i32 {
         if pin as usize >= GPIO_MAX_PINS || OUTPUT[pin as usize].load(Ordering::Acquire) {
             return -1;
@@ -304,18 +296,18 @@ mod sim {
         0
     }
 
-    /// No controller line to route: the model delivers its edges itself.
+    /// No line to hand the kernel. The model delivers edges itself.
     pub fn gpio_irq_route(_enable: impl FnOnce(u32) -> bool) -> Option<u32> {
         None
     }
 
-    /// No controller line, so never one of its interrupts.
+    /// The sim never owns a controller interrupt.
     pub fn gpio_edge_irq(_line: u32) -> Option<bool> {
         None
     }
 
-    /// Make `pin` the armed input: both edges detected, nothing latched,
-    /// unmasked. Any previously armed pin is disarmed.
+    /// Arm `pin` for both edges, with the latch clear and the pin unmasked.
+    /// Whatever was armed before is dropped.
     pub fn gpio_edge_arm(pin: u32) -> Option<EdgeMode> {
         if pin as usize >= GPIO_MAX_PINS || gpio_set_direction(pin, GpioDir::Input) != 0 {
             return None;
@@ -329,8 +321,8 @@ mod sim {
         Some(EdgeMode::Interrupt)
     }
 
-    /// Unmask the armed pin after its task sampled it; an edge latched while
-    /// it was masked is taken now.
+    /// Unmask `pin` once the task has sampled. An edge that landed while it
+    /// was masked is taken here.
     pub fn gpio_edge_rearm(pin: u32) {
         if super::edge_pin() != Some(pin) {
             return;
@@ -346,7 +338,7 @@ mod sim {
         }
     }
 
-    /// Stop taking `pin`'s edges.
+    /// Drop detection, the latch and the mask for `pin`.
     pub fn gpio_edge_disarm(pin: u32) {
         if super::EDGE_PIN.compare_exchange(pin, super::NO_PIN, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return;
@@ -357,16 +349,16 @@ mod sim {
         EDGE_UNMASKED.store(0, Ordering::Relaxed);
     }
 
-    /// Count `pin`'s edges (an input from now on). The model delivers them
-    /// from [`gpio_inject`]. `false` for a pin it does not expose, an output,
-    /// or no free counting slot.
+    /// Count both edges of `pin` (it is an input from here). They arrive
+    /// through [`gpio_inject`]. `false` if `pin` is out of range, direction
+    /// would not stick, or every counting slot is taken.
     pub fn gpio_count_arm(pin: u32) -> bool {
         pin < GPIO_MAX_PINS as u32
             && gpio_set_direction(pin, GpioDir::Input) == 0
             && super::count_slot_new(pin).is_some()
     }
 
-    /// The simulation has no device-tree specifier.
+    /// The sim has no device-tree specifier.
     pub fn gpio_specifier(_cells: &[u32]) -> Option<(u32, u32)> {
         None
     }
@@ -375,36 +367,15 @@ mod sim {
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub use sim::*;
 
-// ── VisionFive 2 / JH7110: real MMIO GPIO ────────────────────────────────────
-//
-// JH7110 `sysgpio: pinctrl@13040000`
-// (`compatible = "starfive,jh7110-sys-pinctrl"`) is NOT a bit-per-pin GPIO
-// controller — the model this module used to implement (`GPIOOUT0`/
-// `GPIOOEN0`/`GPIOIN0`, one bit per pin, two 32-bit banks). It is a pin
-// MULTIPLEXER: `DOUT`/`DOEN` are byte-per-pin arrays that each select which
-// of the SoC's internal output/output-enable *signal sources* drives a
-// given physical pin (7 and 6 significant bits respectively — far more
-// signal sources than 64 pins), and reading a pin's live level is a
-// SEPARATE bit-per-pin array (`GPIOIN`). Confirmed against Linux mainline
-// `drivers/pinctrl/starfive/pinctrl-starfive-jh7110-sys.c` (register
-// offsets: `JH7110_SYS_DOEN 0x000`, `JH7110_SYS_DOUT 0x040`, `JH7110_SYS_GPI
-// 0x080`, `JH7110_SYS_GPIOIN 0x118`) and `pinctrl-starfive-jh7110.c`'s
-// `jh7110_gpio_set`/`jh7110_gpio_get`/`jh7110_gpio_direction_output` (byte
-// offset `4*(pin/4)`, bit-shift `8*(pin%4)` within that word for
-// DOUT/DOEN; word `4*(pin/32)`, bit `pin%32` for GPIOIN). The two fixed
-// "signal" values used for plain GPIO output are `GPOUT_LOW = 0` /
-// `GPOUT_HIGH = 1`; the two fixed output-enable selections are
-// `GPOEN_ENABLE = 0` (output) / `GPOEN_DISABLE = 1` (input) — from
+// JH7110 `sysgpio` (`starfive,jh7110-sys-pinctrl`, `pinctrl@13040000`) is a
+// pin mux, not a bit-per-pin GPIO. `DOUT` and `DOEN` are byte-per-pin
+// selectors for internal output and output-enable sources (7 and 6 live
+// bits). The level is a separate array, `GPIOIN`. Field layout matches
+// Linux `pinctrl-starfive-jh7110.c` (`jh7110_gpio_set`, `jh7110_gpio_get`,
+// `jh7110_gpio_direction_output`) and the offsets in
+// `pinctrl-starfive-jh7110-sys.c`. Plain GPIO uses `GPOUT_LOW` / `GPOUT_HIGH`
+// and `GPOEN_ENABLE` / `GPOEN_DISABLE` from
 // `include/dt-bindings/pinctrl/starfive,jh7110-pinctrl.h`.
-//
-// The previous model's `GPIO_OEN0`/`GPIO_DIN0` constants
-// (`platform::hw::GPIO_OEN0 = 0x044`, `GPIO_DIN0 = 0x050`) pointed at
-// neither real register: `gpio_init` wrote `0xFFFF_FFFF` into bytes 4-7 and
-// 12-15 of the `DOUT` array (selecting output-signal-source 127 on four
-// pins, not "set to input"), and every `gpio_write`/`gpio_read` flipped one
-// mux-selection bit rather than the pin's actual output value or reading
-// its actual input level. The `DOUT` offset (0x040) was, by coincidence,
-// already the right register.
 
 #[cfg(feature = "starfive")]
 pub mod mmio {
@@ -416,19 +387,19 @@ pub mod mmio {
     use azos_sync::SpinLock;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    /// Register offsets in the pad controller's window (`pinctrl-starfive-
-    /// jh7110-sys.c`: `JH7110_SYS_DOEN`, `JH7110_SYS_DOUT`, `JH7110_SYS_GPIOIN`).
+    /// Offsets in the pad window. `pinctrl-starfive-jh7110-sys.c`:
+    /// `JH7110_SYS_DOEN`, `JH7110_SYS_DOUT`, `JH7110_SYS_GPIOIN`.
     const DOEN:   usize = 0x000;
     const DOUT:   usize = 0x040;
     const GPIOIN: usize = 0x118;
 
-    /// The `starfive,jh7110-sys-pinctrl` window, attached when the hardware
-    /// bus binds the node (`gpio_attach`). Unbound: no GPIO, every entry point
-    /// answers -1 and the panic-time drive touches nothing.
+    /// Pad-controller window. `gpio_attach` fills it when the bus binds the
+    /// node. Empty means every call returns -1, and the panic path does not
+    /// touch memory.
     static WINDOW: Window = Window::new();
 
-    /// `dout_mask`/`doen_mask` fixed signal-source selections for plain
-    /// GPIO use (`include/dt-bindings/pinctrl/starfive,jh7110-pinctrl.h`).
+    /// Fixed signal-source values for plain GPIO
+    /// (`include/dt-bindings/pinctrl/starfive,jh7110-pinctrl.h`).
     const GPOUT_LOW:     u32 = 0;
     const GPOUT_HIGH:    u32 = 1;
     const GPOEN_ENABLE:  u32 = 0; // output
@@ -438,31 +409,29 @@ pub mod mmio {
     /// `doen_mask = GENMASK(5,0)`.
     const DOEN_FIELD_MASK: u32 = 0x3F;
 
-    // `DOUT`/`DOEN` are byte-per-pin read-modify-write words (4 pins per
-    // 32-bit register): set_direction/write/toggle all read-modify-write
-    // one byte of a word up to three other pins also live in. Bank 0 (pins
-    // 0-31) is shared by motors, the payload actuator and the camera, so
-    // two harts touching different pins in the same word can race. Mirrors
-    // the lock already used by the QEMU `sim` path above.
+    // Four pins share each `DOUT`/`DOEN` word, one byte each. A direction
+    // change or a level write rewrites that word, so it races another hart
+    // on any of the other three pins. Bank 0 is motors, the payload actuator
+    // and the camera.
     static GPIO_MMIO_LOCK: SpinLock<()> = SpinLock::new(());
 
-    /// Pins the kernel's stop ([`gpio_write_panic`]: the panic handler and the
-    /// safe-state drive) holds (`crate::hold`). The stop is a read-modify-write
-    /// of a word shared with three other pins, done without the lock, so a
-    /// locked writer that read the word before it and writes it back after
-    /// would restore the old byte and lose the stop. Every locked writer
-    /// therefore re-asserts the held pins after its own write, still under the
-    /// lock, and a command that would change a held pin is refused: only
-    /// [`gpio_release`] lifts the hold.
+    /// Pins the stop holds ([`gpio_write_panic`], panic handler and the
+    /// safe-state drive). See `crate::hold`.
+    ///
+    /// That store is a read-modify-write of a word shared with three other
+    /// pins, and it does not take the lock. A locked writer that sampled the
+    /// word earlier and writes it back later would restore the old byte and
+    /// lose the stop. Locked writers put the held pins back after their own
+    /// update, still under the lock. A command that would change a held pin
+    /// is refused. [`gpio_release`] is what clears the hold.
     static HOLD: PinHold = PinHold::new();
 
-    /// Callers have checked [`WINDOW`] is bound (`bound()`); an unbound read
-    /// is 0 and an unbound write goes nowhere, so a path that missed the
-    /// check still cannot reach an address that is not the controller's.
+    /// Callers should have checked [`bound`]. A miss still cannot land off
+    /// the controller. An unbound read is 0 and an unbound write is dropped.
     #[inline(always)]
     fn regs() -> Option<azos_drvkit::Window> {
-        // SAFETY: the base the bus bound and the kernel mapped; every offset
-        // used is a word register of the pad controller's window.
+        // SAFETY: the bus bound this base and the kernel mapped it. Every
+        // offset used here is a word register in the pad controller window.
         WINDOW.base().map(|b| unsafe { azos_drvkit::Window::new(b) })
     }
 
@@ -483,33 +452,27 @@ pub mod mmio {
         WINDOW.base().is_some()
     }
 
-    /// Whether a controller is attached: the tree had the pad controller's
-    /// node and the bus bound it. Without it there is no e-stop line to drive.
+    /// Whether the bus bound the pad controller. No window, no e-stop line.
     pub fn gpio_has_hardware() -> bool {
         bound()
     }
 
-    /// Byte-per-pin word offset and bit-shift for the `DOUT`/`DOEN` arrays.
-    /// Pure, host-tested — see `dout_doen_word_and_shift` calls in
-    /// `tests/host/drivers-tests` (or the scratch harness this pass used where
-    /// that crate could not be edited). Confirmed against
-    /// `pinctrl-starfive-jh7110.c`'s `jh7110_gpio_set`
-    /// (`offset = 4 * (gpio / 4); shift = 8 * (gpio % 4);`).
+    /// Word and shift of `pin` in the byte-packed `DOUT`/`DOEN` arrays.
+    /// `jh7110_gpio_set` uses `4 * (gpio / 4)` and `8 * (gpio % 4)`.
     #[inline(always)]
     pub const fn dout_doen_word_and_shift(pin: u32) -> (usize, u32) {
         (4 * (pin as usize / 4), 8 * (pin % 4))
     }
 
-    /// Word offset and bit for the bit-per-pin `GPIOIN` array. Confirmed
-    /// against `jh7110_gpio_get` (`sfp->base + info->gpioin_reg_base + 4 *
-    /// (gpio / 32)`, `BIT(gpio % 32)`).
+    /// Word and bit of `pin` in `GPIOIN`. `jh7110_gpio_get` uses
+    /// `gpioin_reg_base + 4 * (gpio / 32)` and `BIT(gpio % 32)`.
     #[inline(always)]
     pub const fn gpioin_word_and_bit(pin: u32) -> (usize, u32) {
         ((pin as usize / 32) * 4, pin % 32)
     }
 
-    /// Read-modify-write the `DOUT` byte of `pin` to the plain level `val`.
-    /// The caller holds `GPIO_MMIO_LOCK`, or is `gpio_write_panic`.
+    /// Point `pin`'s `DOUT` byte at the plain high or low source.
+    /// Caller holds `GPIO_MMIO_LOCK`, unless this is `gpio_write_panic`.
     fn dout_write(pin: u32, val: u32) {
         let (word, shift) = dout_doen_word_and_shift(pin);
         let mask = DOUT_FIELD_MASK << shift;
@@ -518,61 +481,55 @@ pub mod mmio {
         reg_write32(DOUT + word, (cur & !mask) | ((sel << shift) & mask));
     }
 
-    /// Re-assert every held pin (see [`HOLD`]) after a locked write of `pin`
-    /// to `val`. Under the lock. `true` when the write stands.
+    /// Put held pins back after a locked store of `val` to `pin`. Under the
+    /// lock. `true` when `val` is the level that remains.
     fn reassert_stops(pin: u32, val: u32) -> bool {
         HOLD.reassert_all(dout_write);
         !HOLD.refuses(pin, val)
     }
 
-    /// Hand the driver the controller the hardware bus bound at `base`, and
-    /// the node's interrupt `line` (0: the node names none). `Err` when a
-    /// controller is already attached.
+    /// Hand over the controller the bus bound at `base`, and the node's
+    /// interrupt `line` (0 if the node names none). `Err` if one is already
+    /// attached.
     ///
-    /// **Nothing is written.** This used to set every pad's `DOEN` byte to
-    /// "input", and the window is the whole pad multiplexer, not a bank of
-    /// spare GPIOs: the pads the firmware routed to a peripheral (UART0's TX,
-    /// the I2C and PWM pads) had their output enable taken away, so the
-    /// console went silent at the GPIO bind. A pin is now an input or an
-    /// output when its user says so (`gpio_set_direction`: the motors, the
-    /// payload, the camera power, the kill switch's [`gpio_edge_arm`]), and
-    /// every other pad keeps what the firmware gave it, as the K1 module
-    /// already did.
+    /// Writes nothing. The window is the whole pad mux, not a spare GPIO
+    /// bank. Forcing every `DOEN` byte to input would take output-enable off
+    /// pads the firmware already routed (UART0 TX, I2C, PWM) and the console
+    /// would go dead at bind. Direction changes when a user asks
+    /// (`gpio_set_direction`, the motors, the payload, camera power,
+    /// [`gpio_edge_arm`]). Every other pad keeps what the firmware left.
     pub fn gpio_attach(base: usize, line: u32) -> Result<(), Taken> {
         WINDOW.attach(base)?;
         LINE.store(line, Ordering::Release);
         Ok(())
     }
 
-    // ── The edge interrupt (`crate::gpio_jh7110_irq`) ───────────────────────
-
-    /// The node's interrupt line, 0 while none is known.
+    /// Line number from the node. 0 until we know it.
     static LINE: AtomicU32 = AtomicU32::new(0);
-    /// The kernel routed [`LINE`] to a CPU ([`gpio_irq_route`]).
+    /// Set once [`gpio_irq_route`] has handed [`LINE`] to a CPU.
     static ROUTED: AtomicBool = AtomicBool::new(false);
-    /// Serialises the interrupt registers' read-modify-writes (each word is
-    /// shared by 32 pins), between the kill switch's task and the interrupt
-    /// handler: taken with interrupts off everywhere. Not `GPIO_MMIO_LOCK`:
-    /// the words are not the level path's, and the handler must not wait on a
-    /// level writer.
+    /// Serializes read-modify-write of the interrupt words. Each word covers
+    /// 32 pins. Taken with interrupts off, from the kill-switch task and
+    /// from the handler. Not `GPIO_MMIO_LOCK`. These are not the level
+    /// registers, and the handler must not wait on a level writer.
     static IRQ_LOCK: SpinLock<()> = SpinLock::new(());
 
-    /// The interrupt registers, `None` while no controller is bound.
+    /// Interrupt registers. `None` while the window is unbound.
     #[inline(always)]
     fn irq() -> Option<Jh7110Irq<azos_drvkit::Window>> {
         regs().map(Jh7110Irq::new)
     }
 
-    /// Mask every pin's interrupt and clear what the firmware left latched,
-    /// then have the kernel route the controller's line (`enable`). The line
-    /// when it was routed (by this call or an earlier one).
+    /// Mask every pin, clear what the firmware left latched, then ask the
+    /// kernel to route our line (`enable`). Returns that line once it is
+    /// routed, including when an earlier call already did it.
     pub fn gpio_irq_route(enable: impl FnOnce(u32) -> bool) -> Option<u32> {
         let line = LINE.load(Ordering::Acquire);
         if !bound() || line == 0 {
             return None;
         }
-        // Routed once (the kill switch and a fan's tachometer both ask): a
-        // second init would mask the pins the first one armed.
+        // The kill switch and a tachometer both ask. A second init would
+        // mask pins the first caller already armed.
         if ROUTED.load(Ordering::Acquire) {
             return Some(line);
         }
@@ -589,10 +546,9 @@ pub mod mmio {
         Some(line)
     }
 
-    /// The interrupt handler's arm for `line` (interrupt context): `None` when
-    /// it is not the controller's; otherwise take the armed pin's edge
-    /// (acknowledge, mask, stamp, wake its task), `Some(true)` when a task was
-    /// made ready.
+    /// Handler entry for `line`. `None` if this is not our line. Otherwise
+    /// ack and mask the armed pin, stamp, and wake. `Some(true)` when that
+    /// wake readied a task.
     pub fn gpio_edge_irq(line: u32) -> Option<bool> {
         if !ROUTED.load(Ordering::Acquire) || line != LINE.load(Ordering::Relaxed) {
             return None;
@@ -611,9 +567,9 @@ pub mod mmio {
         Some(taken && edge_taken())
     }
 
-    /// Count `pin`'s edges in the handler: an input, both edges detected,
-    /// unmasked. `false` when the controller's line is not routed (nothing
-    /// would count), for a pin it does not have, or no free counting slot.
+    /// Count `pin` in the handler. Input, both edges, unmasked. `false` when
+    /// the line is not routed (nothing would arrive), `pin` is out of range,
+    /// direction did not stick, or no counting slot is free.
     pub fn gpio_count_arm(pin: u32) -> bool {
         if pin as usize >= GPIO_MAX_PINS || !ROUTED.load(Ordering::Acquire) {
             return false;
@@ -626,9 +582,9 @@ pub mod mmio {
         c.set_both_edges(pin) && c.ack(pin) && c.set_unmasked(pin, true)
     }
 
-    /// Make `pin` the armed input: an input, both edges detected, its stale
-    /// edge cleared, unmasked; any previously armed pin masked. `Polled` when
-    /// the line is not routed (the caller then samples on its own period).
+    /// Arm `pin`. It becomes an input, both edges are enabled, a stale edge
+    /// is cleared, then it is unmasked. The previous pin is masked. `Polled`
+    /// if the line was never routed, and the caller samples on its own.
     pub fn gpio_edge_arm(pin: u32) -> Option<EdgeMode> {
         if pin as usize >= GPIO_MAX_PINS || gpio_set_direction(pin, GpioDir::Input) != 0 {
             return None;
@@ -649,8 +605,8 @@ pub mod mmio {
         Some(EdgeMode::Interrupt)
     }
 
-    /// Unmask the armed pin after its task sampled it; an edge latched while
-    /// it was masked raises the line now.
+    /// Unmask after the task has sampled. A latch from the masked stretch
+    /// raises the line.
     pub fn gpio_edge_rearm(pin: u32) {
         if edge_pin() != Some(pin) || !ROUTED.load(Ordering::Acquire) {
             return;
@@ -661,7 +617,7 @@ pub mod mmio {
         }
     }
 
-    /// Stop taking `pin`'s edges.
+    /// Mask `pin` and forget that it was armed.
     pub fn gpio_edge_disarm(pin: u32) {
         if super::EDGE_PIN.compare_exchange(pin, super::NO_PIN, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return;
@@ -674,8 +630,7 @@ pub mod mmio {
         }
     }
 
-    /// A `gpios` specifier of this controller (`#gpio-cells = <2>`: the pin,
-    /// then the flags) as (pin, flags).
+    /// One `gpios` pair for this controller (`#gpio-cells = <2>`). Pin, then flags.
     pub fn gpio_specifier(cells: &[u32]) -> Option<(u32, u32)> {
         match *cells {
             [pin, flags] if (pin as usize) < GPIO_MAX_PINS => Some((pin, flags)),
@@ -693,7 +648,7 @@ pub mod mmio {
         };
         let input = dir == GpioDir::Input;
         let _guard = GPIO_MMIO_LOCK.lock();
-        // A held pin stays an output: the hold refuses to float it.
+        // The stop is driving this pin. Do not tri-state it.
         if input && HOLD.held(pin).is_some() { return -1; }
         let cur = reg_read32(DOEN + word);
         reg_write32(DOEN + word, (cur & !mask) | ((sel << shift) & mask));
@@ -711,7 +666,7 @@ pub mod mmio {
         ((reg_read32(GPIOIN + word) >> bit) & 1) as i32
     }
 
-    /// -1 also for a pin the kernel's stop holds at the other level.
+    /// -1 when the stop holds `pin` at the other level.
     pub fn gpio_write(pin: u32, val: u32) -> i32 {
         if pin as usize >= GPIO_MAX_PINS || !bound() { return -1; }
         let _guard = GPIO_MMIO_LOCK.lock();
@@ -725,7 +680,7 @@ pub mod mmio {
         let (word, shift) = dout_doen_word_and_shift(pin);
         let mask = DOUT_FIELD_MASK << shift;
         let _guard = GPIO_MMIO_LOCK.lock();
-        // A toggle always changes the level: refused on a held pin.
+        // Held pins cannot toggle. The stop's level would not survive it.
         if HOLD.held(pin).is_some() { return -1; }
         let cur = reg_read32(DOUT + word);
         let now_high = (cur >> shift) & DOUT_FIELD_MASK == GPOUT_HIGH;
@@ -734,15 +689,13 @@ pub mod mmio {
         if reassert_stops(pin, (sel == GPOUT_HIGH) as u32) { 0 } else { -1 }
     }
 
-    /// Emergency GPIO write for the panic handler and the kernel's safe-state
-    /// drive: it does not take `GPIO_MMIO_LOCK`, because a stalled holder (or
-    /// a panic on another hart) would make it spin forever.
+    /// Panic and safe-state path. Does not take `GPIO_MMIO_LOCK`. A stuck
+    /// holder, or a panic on another hart, would spin forever.
     ///
-    /// The pin is held first ([`HOLD`]), then written; a locked writer that
-    /// was inside its read-modify-write re-asserts it when it is done, and the
-    /// write is read back and repeated (bounded) in case another lock-free
-    /// writer clobbered it with a stale word. So the stop is not lost to a
-    /// neighbour pin's write, whichever order they land in, and it stays
+    /// The hold is published before the store. A locked writer still inside
+    /// its read-modify-write puts the held level back when it finishes. The
+    /// byte is read back and tried again, a bounded number of times, in case
+    /// another lock-free writer laid a stale word over it. The pin stays put
     /// until [`gpio_release`].
     pub fn gpio_write_panic(pin: u32, val: u32) -> i32 {
         if pin as usize >= GPIO_MAX_PINS || !bound() { return -1; }
@@ -756,14 +709,14 @@ pub mod mmio {
         0
     }
 
-    /// Lift the hold [`gpio_write_panic`] put on `pin`.
+    /// Take [`gpio_write_panic`]'s hold off `pin`. The level is left alone.
     pub fn gpio_release(pin: u32) -> i32 {
         if pin as usize >= GPIO_MAX_PINS { return -1; }
         HOLD.release(pin);
         0
     }
 
-    /// The level the kernel's stop holds `pin` at; `None` when it is not held.
+    /// Level the stop wants on `pin`. `None` if the pin is not held.
     pub fn gpio_held(pin: u32) -> Option<u32> {
         if pin as usize >= GPIO_MAX_PINS { return None; }
         HOLD.held(pin)
@@ -774,31 +727,19 @@ pub mod mmio {
 #[cfg(all(feature = "starfive", not(feature = "spacemit")))]
 pub use mmio::*;
 
-// ── SpacemiT K1: `spacemit,k1-gpio` ──────────────────────────────────────────
+// Registers and offsets live in `gpio_k1.rs` (Linux `gpio-spacemit-k1.c`).
+// This module owns the window the bus bound and the same `gpio_*` entry
+// points the VF2 module has.
 //
-// The registers and their offsets are `gpio_k1.rs`'s (from Linux
-// `drivers/gpio/gpio-spacemit-k1.c`); this module is the part only the kernel
-// can do: hold the window the hardware bus bound, give the core its bus, and
-// keep the `gpio_*` entry points the VF2 module has.
-//
-// Differences from the VF2 module, all of them the hardware's:
-//
-// * a level write is ONE store to a set or a clear register (`GPSR`/`GPCR`),
-//   so there is no software lock on the level path, and a neighbour pin's
-//   write cannot undo the kernel's stop: the hold (`crate::hold`) is all
-//   `gpio_write_panic` adds to `gpio_write`;
-// * only a direction change is a read-modify-write (`GPDR`), under
-//   `DIR_LOCK`;
-// * attach writes nothing: the pins keep the firmware's direction and level
-//   (the board's reset and power-enable lines are driven by U-Boot; the VF2
-//   module's attach writes nothing either, since it stopped tri-stating the
-//   pads);
-// * the edge interrupt's mask is per bank and its detect enables are set and
-//   clear registers, so arming takes one store per edge and only the mask is
-//   a read-modify-write (under `IRQ_LOCK`);
-// * the controller has 128 pins, the kernel's pin space is `GPIO_MAX_PINS`
-//   (64): pins 64..127 (bank 2 and 3, among them the
-//   BPI-F3's user LED, GPIO 96) are not reachable until that constant moves.
+// A level write is one store to `GPSR` or `GPCR`, so the level path has no
+// lock and a neighbour cannot undo the stop. `gpio_write_panic` only adds
+// the hold from `crate::hold`. Direction is the read-modify-write of
+// `GPDR`, under `DIR_LOCK`. Attach programs nothing, so reset and
+// power-enable lines keep the level and direction U-Boot left. Edge detect
+// is a pair of set and clear registers. Only `GAPMASK` is a
+// read-modify-write, under `IRQ_LOCK`. The block has 128 pins and the kernel
+// numbers `GPIO_MAX_PINS` (64). Pins 64..127, including the BPI-F3 user LED
+// on GPIO 96, stay unreachable until that constant grows.
 
 #[cfg(feature = "spacemit")]
 pub mod k1 {
@@ -812,41 +753,38 @@ pub mod k1 {
     // The kernel's pin space must fit in the controller's.
     const _: () = assert!(GPIO_MAX_PINS as u32 <= PINS, "GPIO_MAX_PINS exceeds the pins of the K1 controller");
 
-    /// The `spacemit,k1-gpio` window, attached when the hardware bus binds
-    /// the node (`gpio_attach`). Unbound: no GPIO, every entry point answers
-    /// -1 and the panic-time drive touches nothing.
+    /// `spacemit,k1-gpio` window, filled by `gpio_attach` at bind. Empty
+    /// means there is no controller. Calls return -1 and the panic write
+    /// does not touch the bus.
     static WINDOW: Window = Window::new();
 
-    /// Serialises the read-modify-write of `GPDR` (a direction change). The
-    /// level path takes no lock.
+    /// Covers the `GPDR` read-modify-write. Levels take no lock.
     static DIR_LOCK: SpinLock<()> = SpinLock::new(());
 
-    /// The pins the kernel's stop holds (`crate::hold`).
+    /// Stop holds on this controller (`crate::hold`).
     static HOLD: PinHold = PinHold::new();
 
-    /// The controller, `None` while no node is bound.
+    /// Bound controller, or `None` before attach.
     #[inline(always)]
     fn controller() -> Option<K1Gpio<azos_drvkit::Window>> {
-        // SAFETY: the base the bus bound and the kernel mapped; `gpio_k1`
-        // touches only its register offsets (below 0x200).
+        // SAFETY: the bus bound this base and the kernel mapped it. `gpio_k1`
+        // only uses its own register offsets, all below 0x200.
         WINDOW.base().map(|b| K1Gpio::new(unsafe { azos_drvkit::Window::new(b) }))
     }
 
-    /// The pin as the controller's index, if the kernel exposes it.
+    /// `pin` is one of the pins this kernel exposes. The K1 block is larger.
     #[inline(always)]
     fn exposed(pin: u32) -> bool {
         (pin as usize) < GPIO_MAX_PINS
     }
 
-    /// Whether a controller is attached: the tree had the node and the bus
-    /// bound it. Without it there is no e-stop line to drive.
+    /// Whether attach has run. No window means there is no e-stop output.
     pub fn gpio_has_hardware() -> bool {
         WINDOW.base().is_some()
     }
 
-    /// Hand the driver the controller the hardware bus bound at `base`, and
-    /// the node's interrupt `line` (0: the node names none). `Err` when a
-    /// controller is already attached.
+    /// Controller the bus bound at `base`, and the node's interrupt `line`
+    /// (0 if the node names none). `Err` when a controller is already attached.
     pub fn gpio_attach(base: usize, line: u32) -> Result<(), Taken> {
         WINDOW.attach(base)?;
         LINE.store(line, Ordering::Release);
@@ -855,28 +793,24 @@ pub mod k1 {
         Ok(())
     }
 
-    // ── The edge interrupt (`crate::gpio_k1`'s edge registers) ──────────────
-
-    /// The node's interrupt line, the one all four banks share; 0 while none
-    /// is known.
+    /// The line all four banks share. 0 until the node tells us.
     static LINE: AtomicU32 = AtomicU32::new(0);
-    /// The kernel routed [`LINE`] to a CPU ([`gpio_irq_route`]).
+    /// [`gpio_irq_route`] has pointed [`LINE`] at a CPU.
     static ROUTED: AtomicBool = AtomicBool::new(false);
-    /// Serialises the `GAPMASK` read-modify-write between the kill switch's
-    /// task and the interrupt handler: taken with interrupts off everywhere.
+    /// `GAPMASK` is a read-modify-write. This lock, taken with interrupts
+    /// off, keeps the kill-switch task and the handler off the same word.
     static IRQ_LOCK: SpinLock<()> = SpinLock::new(());
 
-    /// Mask every pin's interrupt, turn edge detection off and clear what the
-    /// firmware left latched, then have the kernel route the controller's
-    /// line (`enable`). The line when it was routed.
+    /// Mask every pin, turn edge detect off, clear firmware latches, then
+    /// ask the kernel to route the line (`enable`). The line, once routed.
     pub fn gpio_irq_route(enable: impl FnOnce(u32) -> bool) -> Option<u32> {
         let line = LINE.load(Ordering::Acquire);
         let c = controller()?;
         if line == 0 {
             return None;
         }
-        // Routed once (the kill switch and a fan's tachometer both ask): a
-        // second init would mask the pins the first one armed.
+        // Init runs once. Doing it again would mask whatever the first
+        // caller, kill switch or tachometer, had armed.
         if ROUTED.load(Ordering::Acquire) {
             return Some(line);
         }
@@ -891,10 +825,9 @@ pub mod k1 {
         Some(line)
     }
 
-    /// The interrupt handler's arm for `line` (interrupt context): `None` when
-    /// it is not the controller's; otherwise take the armed pin's edge
-    /// (acknowledge, mask, stamp, wake its task), `Some(true)` when a task was
-    /// made ready.
+    /// `line` from interrupt context. `None` when it is not ours. On our
+    /// line, take the armed edge (ack, mask, stamp, wake). `Some(true)`
+    /// means a task is ready.
     pub fn gpio_edge_irq(line: u32) -> Option<bool> {
         if !ROUTED.load(Ordering::Acquire) || line != LINE.load(Ordering::Relaxed) {
             return None;
@@ -912,9 +845,9 @@ pub mod k1 {
         Some(taken && edge_taken())
     }
 
-    /// Count `pin`'s edges in the handler: an input, both edges detected,
-    /// unmasked. `false` when the controller's line is not routed (nothing
-    /// would count), for a pin it does not expose, or no free counting slot.
+    /// Count `pin` from the handler and leave it unmasked. `false` if we do
+    /// not expose `pin`, the line is not routed, direction did not stick, or
+    /// the four slots are full.
     pub fn gpio_count_arm(pin: u32) -> bool {
         if !exposed(pin) || !ROUTED.load(Ordering::Acquire) {
             return false;
@@ -927,9 +860,9 @@ pub mod k1 {
         c.set_both_edges(pin, true) && c.ack(pin) && c.set_unmasked(pin, true)
     }
 
-    /// Make `pin` the armed input: an input, both edges detected, its stale
-    /// edge cleared, unmasked; any previously armed pin masked. `Polled` when
-    /// the line is not routed (the caller then samples on its own period).
+    /// Arm `pin` for both edges and unmask it. Anything armed earlier is
+    /// disarmed first. `Polled` when the shared line is not routed, and the
+    /// task samples on its own period.
     pub fn gpio_edge_arm(pin: u32) -> Option<EdgeMode> {
         if !exposed(pin) || gpio_set_direction(pin, GpioDir::Input) != 0 {
             return None;
@@ -944,16 +877,16 @@ pub mod k1 {
         }
         let _g = IRQ_LOCK.lock_irqsave();
         c.set_both_edges(pin, true);
-        // An edge latched before the arm is not this arm's: the caller
-        // samples the level next.
+        // Anything latched before this arm is not this arm's edge. The
+        // caller reads the level next.
         c.ack(pin);
         super::EDGE_PIN.store(pin, Ordering::Release);
         c.set_unmasked(pin, true);
         Some(EdgeMode::Interrupt)
     }
 
-    /// Unmask the armed pin after its task sampled it; an edge latched while
-    /// it was masked raises the line now.
+    /// Unmask `pin` after the sample. Edges that latched while it was masked
+    /// are still in `GEDR` and raise the line from here.
     pub fn gpio_edge_rearm(pin: u32) {
         if edge_pin() != Some(pin) || !ROUTED.load(Ordering::Acquire) {
             return;
@@ -964,7 +897,7 @@ pub mod k1 {
         }
     }
 
-    /// Stop taking `pin`'s edges: masked, detection off.
+    /// Mask `pin` and turn its edge detect off.
     pub fn gpio_edge_disarm(pin: u32) {
         if super::EDGE_PIN.compare_exchange(pin, super::NO_PIN, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return;
@@ -976,9 +909,8 @@ pub mod k1 {
         }
     }
 
-    /// A `gpios` specifier of this controller (`#gpio-cells = <3>`, binding
-    /// `spacemit,k1-gpio.yaml`: the bank, the pin in the bank, the flags) as
-    /// (pin, flags).
+    /// A `gpios` specifier (`#gpio-cells = <3>`, `spacemit,k1-gpio.yaml`).
+    /// Bank, pin in the bank, flags, returned as `(pin, flags)`.
     pub fn gpio_specifier(cells: &[u32]) -> Option<(u32, u32)> {
         match *cells {
             [bank, off, flags] if off < PINS_PER_BANK => {
@@ -989,7 +921,7 @@ pub mod k1 {
         }
     }
 
-    /// A held pin stays an output: the hold refuses to float it.
+    /// Input is refused while the stop holds `pin`. The pin has to keep driving.
     pub fn gpio_set_direction(pin: u32, dir: GpioDir) -> i32 {
         if !exposed(pin) { return -1; }
         let Some(c) = controller() else { return -1 };
@@ -1012,7 +944,7 @@ pub mod k1 {
         }
     }
 
-    /// -1 also for a pin the kernel's stop holds at the other level.
+    /// -1 when a hold is set and `val` is not the held level.
     pub fn gpio_write(pin: u32, val: u32) -> i32 {
         if !exposed(pin) { return -1; }
         let Some(c) = controller() else { return -1 };
@@ -1022,7 +954,7 @@ pub mod k1 {
         if ok && stands { 0 } else { -1 }
     }
 
-    /// A toggle always changes the level: refused on a held pin.
+    /// The toggle would leave the stop's level, so a hold rejects it.
     pub fn gpio_toggle(pin: u32) -> i32 {
         if !exposed(pin) { return -1; }
         let Some(c) = controller() else { return -1 };
@@ -1035,10 +967,9 @@ pub mod k1 {
         if ok { 0 } else { -1 }
     }
 
-    /// Emergency GPIO write for the panic handler and the kernel's safe-state
-    /// drive: one store to a clear/set register, with no lock to wait on and
-    /// no word shared with another pin to tear. The pin is HELD at `val` from
-    /// here until [`gpio_release`].
+    /// Panic and safe-state write. One store to a set or clear register.
+    /// No lock, and the word is not shared with another pin. The hold lasts
+    /// until [`gpio_release`].
     pub fn gpio_write_panic(pin: u32, val: u32) -> i32 {
         if !exposed(pin) { return -1; }
         let Some(c) = controller() else { return -1 };
@@ -1046,14 +977,14 @@ pub mod k1 {
         if c.set_level(pin, val & 1 != 0) { 0 } else { -1 }
     }
 
-    /// Lift the hold [`gpio_write_panic`] put on `pin`.
+    /// The stop gives `pin` back. The level stays until some later write.
     pub fn gpio_release(pin: u32) -> i32 {
         if !exposed(pin) { return -1; }
         HOLD.release(pin);
         0
     }
 
-    /// The level the kernel's stop holds `pin` at; `None` when it is not held.
+    /// `Some(level)` while the stop holds `pin`.
     pub fn gpio_held(pin: u32) -> Option<u32> {
         if !exposed(pin) { return None; }
         HOLD.held(pin)
@@ -1063,13 +994,10 @@ pub mod k1 {
 #[cfg(all(feature = "spacemit", not(feature = "starfive")))]
 pub use k1::*;
 
-// ── Both SoC driver sets in one image ───────────────────────────────────────
-//
-// The kernel attaches the controller its node's `compatible` names
-// (`jh7110::gpio_attach` or `k1::gpio_attach`); every other entry point goes
-// to the JH7110's when it is attached, else to the K1's, which answers -1 /
-// `None` while unbound. One load and a branch more than a single-set image,
-// which reaches its backend directly.
+// Both controllers in one image. Attach follows the node's `compatible`
+// (`jh7110::gpio_attach` or `k1::gpio_attach`). Other entry points use the
+// JH7110 when that window is bound, otherwise the K1, which answers -1 or
+// `None` while it is unbound.
 #[cfg(all(feature = "starfive", feature = "spacemit"))]
 pub use mmio as jh7110;
 #[cfg(all(feature = "starfive", feature = "spacemit"))]
@@ -1114,4 +1042,3 @@ mod either {
 
 #[cfg(all(feature = "starfive", feature = "spacemit"))]
 pub use either::*;
-

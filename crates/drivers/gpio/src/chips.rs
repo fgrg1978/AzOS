@@ -1,47 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The GPIO controllers the `Gpio` interface serves, by controller number
-//! (the badge's `ctrl`, `azos_devif::gpio::badge`).
+//! Controllers behind the `Gpio` interface, keyed by the badge `ctrl`
+//! (`azos_devif::gpio::badge`).
 //!
-//! Controller 0 is the board's ([`crate::gpio`]): the e-stop's and the
-//! motors' pins are on it, and the kernel drives those through its free
-//! functions, lock-free, never through this table. A second controller (an
-//! expander, a companion chip's bank) registers here from its driver's probe
-//! and withdraws from its unbind. How many the kernel keeps is Kconfig
-//! `GPIO_CONTROLLERS`.
+//! Number 0 is the board ([`crate::gpio`]). The e-stop and the motor pins sit
+//! on it, and the kernel drives those through free functions, lock-free, never
+//! through this table. Anything else (an expander, another chip's bank)
+//! registers from its driver's probe and leaves on unbind. `GPIO_CONTROLLERS`
+//! is how many slots exist.
 
 use crate::gpio::{self, GpioDir};
 use crate::instances::Instances;
 pub use crate::instances::{DeviceId, Lease, RegisterError, UnregisterError};
 
-/// A controller's op failed: the pin is not usable as asked (not an output,
-/// held by the kernel's stop, unread), or the controller is not bound.
+/// The op did not take. The pin is not an output, the stop holds it, the
+/// read was refused, or the controller is not bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fault;
 
 /// One GPIO controller.
 ///
-/// An op runs on a [`Lease`] with no lock held, so the controller may be
-/// called from several harts at once. Its driver's unbind withdraws it with
-/// [`unregister`], which returns only when no op is inside it: after that
-/// the driver may power the device down, and no op reaches it again.
+/// Ops run on a [`Lease`] and hold no lock of ours, so two harts can be in
+/// the driver at once. [`unregister`] returns only after those ops have left.
+/// The driver may power the device down then. No later op sees it.
 pub trait GpioChip: Sync {
-    /// Its pins, `0..pins()`.
+    /// How many pins. They are numbered `0..pins()`.
     fn pins(&self) -> u32;
-    /// The level of `pin`, 0 or 1.
+    /// Level of `pin`, 0 or 1.
     fn read(&self, pin: u32) -> Result<u32, Fault>;
-    /// Drive output `pin` to `level` (the low bit).
+    /// Drive output `pin` to the low bit of `level`.
     fn write(&self, pin: u32, level: u32) -> Result<(), Fault>;
-    /// Make `pin` an input or an output.
+    /// Point `pin` in or out.
     fn set_dir(&self, pin: u32, dir: GpioDir) -> Result<(), Fault>;
-    /// May an op of this controller sleep (a transfer on a bus that waits for
-    /// its completion)? `false` only for a controller whose every op is a
-    /// bounded register access: an io_ring pass serves its pins
-    /// (`OP_CALL`), and a controller that may sleep is the typed call's.
+    /// `true` when an op may block, such as a bus transfer that waits.
+    ///
+    /// `false` means every op is a bounded register access, so an io_ring
+    /// pass can serve the pins (`OP_CALL`). A controller that sleeps is
+    /// reached through the typed call instead.
     fn may_sleep(&self) -> bool;
 }
 
-/// The board's controller, through the backend the board selects.
+/// Board controller, whichever backend this build selected.
 struct Board;
 
 fn done(rc: i32) -> Result<(), Fault> {
@@ -70,24 +69,23 @@ static BOARD: Board = Board;
 
 static CHIPS: Instances<dyn GpioChip, { azos_limits::GPIO_CONTROLLERS as usize }> = Instances::with_board(&BOARD);
 
-/// Controller `ctrl`, if one is registered: held for the op while the lease
-/// lives.
+/// Lease on controller `ctrl`, if one is registered. It keeps the controller
+/// alive for the op.
 pub fn chip(ctrl: u32) -> Option<Lease<'static, dyn GpioChip>> {
     CHIPS.get(ctrl)
 }
 
-/// Register bound device `dev`'s controller; its controller number.
+/// Register `dev`'s controller. Returns its number.
 pub fn register(dev: DeviceId, ctrl: &'static dyn GpioChip) -> Result<u32, RegisterError> {
     CHIPS.register(dev, ctrl)
 }
 
-/// Withdraw device `dev`'s controller once no op is inside it; the number it
-/// had. `patience` says how long to wait for the ops in flight.
+/// Drop `dev`'s controller once in-flight ops finish, and return the number
+/// it had. `patience` is how long to wait for them.
 pub fn unregister(dev: DeviceId, patience: &mut dyn FnMut() -> bool) -> Result<u32, UnregisterError> {
     CHIPS.unregister(dev, patience)
 }
 
-/// How many controllers are registered.
 pub fn count() -> usize {
     CHIPS.count()
 }

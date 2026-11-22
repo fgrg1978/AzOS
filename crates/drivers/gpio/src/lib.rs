@@ -1,40 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! GPIO: the pin controller and its `Driver` registration.
+//! Pin controller, and the `Driver` that registers it.
 
 #![no_std]
 
 pub mod gpio;
 
-/// The controllers the `Gpio` interface serves, by controller number.
+/// Controllers the `Gpio` interface serves, by controller number.
 pub mod chips;
 
 pub(crate) use azos_drv_base::instances;
 
-/// A soft second controller for development kernels (Kconfig
-/// `GPIO_SOFT_EXPANDER`).
+/// Second controller for development kernels (Kconfig `GPIO_SOFT_EXPANDER`).
 #[cfg(feature = "soft-expander")]
 pub mod expander;
 
-/// The kill switch's debounce: which samples of an input line are a new
-/// press. Pure; the host suite pulls the file in with `#[path]`.
+/// Which samples of the kill-switch line count as a new press.
+///
+/// Pure logic, so the host suite includes this file with `#[path]`.
 pub mod debounce;
 
-/// The JH7110 sys pin controller's GPIO interrupt registers over a trait
-/// (`gpio.rs`'s `mmio` module is the kernel half). Compiled for the VF2 only;
-/// the host suite pulls the file in with `#[path]`.
+/// JH7110 sys pin-controller interrupt block. Kernel wiring is `gpio`'s
+/// `mmio` module. Host tests include the file with `#[path]`.
 #[cfg(feature = "starfive")]
 pub mod gpio_jh7110_irq;
 
-/// The pins a kernel service holds for itself (a fan's supply and
-/// tachometer): no `Gpio` endpoint acts on them.
+/// Pins a kernel service reserves (fan supply, tachometer). `Gpio` ops skip them.
 pub mod claim;
 
-/// The pins the kernel's stop holds, shared by every `gpio` backend.
+/// Pins the kernel stop holds. Every `gpio` backend shares this.
 pub mod hold;
 
-/// The SpacemiT K1 controller's registers over a trait (`gpio.rs`'s `k1`
-/// module is the kernel half). Compiled for the K1 only; the host suite pulls
-/// the file in with `#[path]`.
+/// K1 register block. `gpio`'s `k1` module is the kernel side. The host
+/// suite pulls the file in through `#[path]`.
 #[cfg(feature = "spacemit")]
 pub mod gpio_k1;
