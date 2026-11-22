@@ -1869,6 +1869,8 @@ pub fn io_ring_submit_ref(caller_tid: u32, r: u32) -> Result<u32, IoRingCapError
         Ok(n as u32)
     } else if n == IO_ERR_CQ_FULL {
         Err(IoRingCapError::CqFull)
+    } else if n == IO_ERR_INVALID_PARAM {
+        Err(IoRingCapError::ReservedTail)
     } else {
         Err(IoRingCapError::SubmitError(n))
     }
@@ -1901,7 +1903,7 @@ fn submit_claimed(
 
 /// What a pass did, for its caller.
 struct PassOut {
-    /// Completions written, or [`IO_ERR_CQ_FULL`].
+    /// Completions written, [`IO_ERR_CQ_FULL`], or [`IO_ERR_INVALID_PARAM`] for a page whose reserved tail is set.
     n: i32,
     /// `(poller TID, idle ms)` when this pass started an SQ poller.
     started: Option<(u32, u32)>,
@@ -1989,6 +1991,18 @@ unsafe fn run_pass(
         // The deadline of the pass, read once: ring 3 rewriting it during the
         // pass cannot change what the entries were checked against.
         let pass_deadline = if cfg!(feature = "ring-deadline-canary") { 0 } else { (*ring).deadline.load(Ordering::Acquire) };
+        // The reserved tail is zero until a version gives it a meaning: a page
+        // that sets it is refused whole, before anything runs or is consumed.
+        if !(*ring).tail.is_zero() {
+            return PassOut {
+                n: IO_ERR_INVALID_PARAM,
+                started: None,
+                next_deadline_ns: u64::MAX,
+                words: false,
+                handoff: false,
+                blocks: false,
+            };
+        }
         if via_poller {
             // The poller is awake and polling: ring 3 need not wake it.
             (*ring).sq_flags.fetch_and(!SQ_F_NEED_WAKEUP, Ordering::SeqCst);
@@ -3168,6 +3182,9 @@ pub enum IoRingCapError {
     /// The submit executed nothing: an entry was pending and the completion
     /// queue had no room for its completion. Drain the CQ and submit again.
     CqFull,
+    /// The page's reserved tail ([`azos_abi::io_ring::RingTail`]) is set: the
+    /// submit consumed nothing.
+    ReservedTail,
 }
 
 impl From<crate::cap::CapError> for IoRingCapError {

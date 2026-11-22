@@ -402,6 +402,19 @@ pub mod reserved_kind {
     pub const VCPU: u8 = 11;
     /// A compute accelerator (GPU, NPU).
     pub const ACCEL: u8 = 12;
+    /// A node of the cluster.
+    pub const NODE: u8 = 13;
+    /// The right to synthesise input on behalf of a person.
+    pub const INPUT_SYNTH: u8 = 14;
+    /// A sealed data object.
+    pub const SEALED: u8 = 15;
+}
+
+/// Classes of a kind set aside like [`reserved_kind`]: [`CapType::is_reserved`]
+/// is true for them and no table grants one.
+pub mod reserved_class {
+    /// Class 3 of `Domain` (class 1 is the caller's own Domain, 2 a child's).
+    pub const DOMAIN_SPARE: u8 = 3;
 }
 
 /// A kind and its class: the identity a capability slot stores and a typed
@@ -442,6 +455,13 @@ impl CapType {
     #[inline]
     pub const fn raw(self) -> u8 {
         self.0
+    }
+
+    /// Is this a type set aside ([`reserved_class`])? No table grants one.
+    /// Canary `reserved-domain-class-live-canary`: none is.
+    #[inline]
+    pub const fn is_reserved(self) -> bool {
+        self.0 == CapKind::Domain as u8 | (reserved_class::DOMAIN_SPARE << 4) && !cfg!(feature = "reserved-domain-class-live-canary")
     }
 
     /// The kind.

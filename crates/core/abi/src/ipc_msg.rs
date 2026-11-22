@@ -38,9 +38,10 @@ use crate::version::{check, Header};
 /// The descriptor's major ([`crate::version`]).
 pub const MSG_MAJOR: u16 = 1;
 /// The descriptor's minor.
-pub const MSG_MINOR: u16 = 0;
-/// The oldest minor a reader of this ABI takes.
-pub const MSG_MIN_MINOR: u16 = 0;
+pub const MSG_MINOR: u16 = 1;
+/// The oldest minor a reader of this ABI takes: the kernel reads the whole
+/// struct, so a writer of minor 0 (shorter) is refused.
+pub const MSG_MIN_MINOR: u16 = 1;
 /// The bytes of the fields of [`MSG_MIN_MINOR`]: a shorter descriptor is refused.
 pub const MSG_MIN_SIZE: usize = core::mem::size_of::<MsgDesc>();
 /// The header a writer of this ABI fills in [`MsgDesc::version`].
@@ -197,13 +198,21 @@ pub struct MsgDesc {
     /// principal. The receiver reads the union, and so does the caller in the
     /// answer.
     pub label: u32,
+    /// Minor 1. Kernel-set on receive: the principal the message acts for.
+    /// Zero today, and a descriptor a task sends with it set is refused.
+    pub origin: u64,
+    /// Minor 1. The label word widened with an integrity component. Zero
+    /// today, and a descriptor that sets it is refused.
+    pub label_wide: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<CapDesc>() == 16);
 const _: () = assert!(core::mem::offset_of!(MsgDesc, n_words) == 8);
 const _: () = assert!(core::mem::offset_of!(MsgDesc, badge) == 16);
 const _: () = assert!(core::mem::offset_of!(MsgDesc, label) == 228);
-const _: () = assert!(core::mem::size_of::<MsgDesc>() == 24 + 8 * MSG_WORDS_MAX + core::mem::size_of::<CapDesc>() * MSG_CAPS_MAX + 16);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, origin) == 232);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, label_wide) == 240);
+const _: () = assert!(core::mem::size_of::<MsgDesc>() == 24 + 8 * MSG_WORDS_MAX + core::mem::size_of::<CapDesc>() * MSG_CAPS_MAX + 16 + 16);
 const _: () = assert!(core::mem::align_of::<MsgDesc>() == 8);
 
 impl MsgDesc {
@@ -216,6 +225,15 @@ impl MsgDesc {
             && (self.n_words as usize) <= MSG_WORDS_MAX
             && (self.n_caps as usize) <= MSG_CAPS_MAX
             && self.label & !(if cfg!(feature = "label-remote-unknown-canary") { LABEL_KNOWN & !LABEL_REMOTE } else { LABEL_KNOWN }) == 0
+            && self.tail_zero()
+    }
+
+    /// The fields of minor 1 are zero: [`origin`](Self::origin) and
+    /// [`label_wide`](Self::label_wide) mean nothing yet. Canary
+    /// `msg-tail-ignored-canary`: any value passes.
+    #[inline(always)]
+    pub const fn tail_zero(&self) -> bool {
+        (self.origin | self.label_wide) == 0 || cfg!(feature = "msg-tail-ignored-canary")
     }
 
     /// The bytes the kernel writes back into a descriptor whose header is

@@ -669,3 +669,82 @@ fn an_irq_bind_needs_the_lines_op_class() {
     assert_eq!(bind(), Status::CapStale.to_syscall_ret(), "and the bind checks the line handle");
     azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
 }
+
+/// **The creation ops read `w0..w3` and refuse what they do not give a meaning
+/// to**: `w1..w3` of `DOMAIN_CREATE_PORT` and `DOMAIN_CREATE_ENDPOINT` are
+/// zero or `Invalid`, and nothing is created by the refusal. The call with
+/// every word zero is the control.
+///
+/// **Canary.** `creation-words-ignored-canary`: `w1..w3` pass and a port is
+/// made.
+#[test]
+fn port_and_endpoint_creation_refuse_reserved_words() {
+    use azos_abi::invoke::{DOMAIN_CREATE_ENDPOINT, DOMAIN_CREATE_PORT};
+    let _g = serial();
+    ring3();
+    let einval = Status::Invalid.to_syscall_ret();
+    for op in [DOMAIN_CREATE_PORT, DOMAIN_CREATE_ENDPOINT] {
+        let regs = INVOKE_REGS | op as u64;
+        assert!(invoke(SELF, regs, 0, 0, 0, 0) > 0, "{op}: the control call");
+        for (w1, w2, w3) in [(1, 0, 0), (0, 1, 0), (0, 0, 1), (u64::MAX, u64::MAX, u64::MAX)] {
+            assert_eq!(invoke(SELF, regs, 0, w1, w2, w3), einval, "{op}: w1..w3 = {w1} {w2} {w3}");
+        }
+    }
+}
+
+/// **A mobility class other than pinned is refused by every call that
+/// carries one**, and nothing is created: `w0` of the two creation ops, the
+/// class field of the `SYS_MO_CREATE` word and `a1` of `SYS_RING_SETUP`. Pinned
+/// (0) is the control.
+///
+/// **Canary.** `mobility-class-served-canary`: any class is served.
+#[test]
+fn a_mobility_class_other_than_pinned_is_refused_everywhere() {
+    use azos_abi::invoke::{DOMAIN_CREATE_ENDPOINT, DOMAIN_CREATE_PORT};
+    use azos_abi::mobility::{MO_CREATE_MASK, MO_CREATE_SHIFT};
+    let _g = serial();
+    ring3();
+    let einval = Status::Invalid.to_syscall_ret();
+    for op in [DOMAIN_CREATE_PORT, DOMAIN_CREATE_ENDPOINT] {
+        assert!(invoke(SELF, INVOKE_REGS | op as u64, 0, 0, 0, 0) > 0, "{op}: the control call");
+        for class in [1, 2, 0xFF, u64::MAX] {
+            assert_eq!(invoke(SELF, INVOKE_REGS | op as u64, class, 0, 0, 0), einval, "{op}: class {class}");
+        }
+    }
+    let create = crate::ipc_handlers::sys_shm_create_typed;
+    let made = create(1, 1);
+    assert!(made > 0, "the control call");
+    assert_eq!(crate::ipc_handlers::sys_shm_release_typed(made as u64), 0);
+    for bit in 0..4 {
+        let word = 1 | (1u64 << (MO_CREATE_SHIFT + bit));
+        assert_ne!(word & MO_CREATE_MASK, 0);
+        assert_eq!(create(1, word), einval, "creation word {word:#x}");
+    }
+    for class in [1, 0x10, u64::MAX] {
+        assert_eq!(crate::ipc_handlers::sys_ioring_create_typed(SCRATCH as u64, class, 0), einval, "ring setup a1 = {class}");
+    }
+}
+
+/// **A descriptor's minor-1 tail is zero**: `origin` and `label_wide` mean
+/// nothing yet, so a descriptor that sets one is `Invalid` in the descriptor
+/// form of `SYS_INVOKE` and on an IPC send (`sent_desc_kernel_words_clear`).
+///
+/// **Canary.** `msg-tail-ignored-canary`: a set tail passes.
+#[test]
+fn a_descriptor_tail_is_refused_until_it_has_a_meaning() {
+    let _g = serial();
+    let (_, page) = ring3();
+    let einval = Status::Invalid.to_syscall_ret();
+    let a2 = SCRATCH as u64;
+    put_desc(page, &desc(1, 0));
+    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "the control call");
+    assert!(crate::ipc_handlers::sent_desc_kernel_words_clear(&desc(1, 0)));
+    let set: [(&str, fn(&mut MsgDesc)); 2] = [("origin", |d| d.origin = 1), ("label_wide", |d| d.label_wide = 1)];
+    for (what, f) in set {
+        let mut d = desc(1, 0);
+        f(&mut d);
+        put_desc(page, &d);
+        assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "{what} on an invoke");
+        assert!(!crate::ipc_handlers::sent_desc_kernel_words_clear(&d), "{what} on a send");
+    }
+}

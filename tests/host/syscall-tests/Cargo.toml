@@ -31,6 +31,10 @@ syscall-unknown-number-canary = []
 cap-info-unknown-invalid-canary = []
 futex-unknown-op-invalid-canary = []
 ring-args-ignored-canary = []
+creation-words-ignored-canary = []
+mobility-class-served-canary = ["azos_abi/mobility-class-served-canary"]
+msg-tail-ignored-canary = ["azos_abi/msg-tail-ignored-canary"]
+ring-tail-ignored-canary = ["azos_abi/ring-tail-ignored-canary"]
 ipc-send-badge-canary = []
 # `azos_abi::version::check` as the descriptor entry reads it: another major
 # is served, a newer minor is refused.

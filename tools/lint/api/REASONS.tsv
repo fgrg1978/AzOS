@@ -42,3 +42,4 @@ topology	2	partition contract (qos module, Cpu qos_controller/qos_apply_plan/tim
 arch_api	2	DtSpec and Cpu::qos_dt_controllers: the ISA describes its device-tree cache controllers (+7 -0 ~0)
 topology	3	neverallow rule ssh-row-needs-login (RULES holds thirteen rules) and Topology::parsed (+1 -0 ~2)
 topology	4	one bump for the merged fronts: neverallow RULES (ssh-row-needs-login with decision-records-readers, 14 rules), the decision-id key, closures and wake sets, lx rows behind foreign-drivers-lx; main stood at 3
+topology	5	neverallow RULES grows to sixteen rules (linux-row-native-only, projection-endpoint-reserved) and the reserved projection endpoint prefix (+1 -0 ~1) (+0 -0 ~1)
