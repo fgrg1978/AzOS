@@ -27,6 +27,9 @@ pw-levels-canary = []
 # by path): the boot partition is not spread over the even bits, so a
 # power-off boots again (the `pm_wdt` halt tests must FAIL).
 pm-partition-canary = []
+# The suspend sequence (crates/drivers/power/src/pm/suspend.rs, pulled in by
+# path): the live-effect gate is skipped (`live_effect_refuses_` tests must FAIL).
+suspend-effect-gate-canary = []
 
 [dependencies]
 # The PM block's registers (pm_wdt) are reached through the driver kit.

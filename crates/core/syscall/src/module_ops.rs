@@ -45,7 +45,7 @@
 //!
 //! 4. With Kconfig `LX_MODULE_MAP_PER_ID` VERIFY also asks what the hardware
 //!    present justifies. A class server may verify a leaf of its class that
-//!    an admitted device of that class matched (`Bus::linux_modules_wanted`),
+//!    an admitted device of that class matched (`Bus::foreign_modules_wanted`),
 //!    and what those leaves depend on (`MODULE_MAP`, `module_map.rs`); any
 //!    other module, listed or not, is refused with a recorded refusal. The
 //!    caller's class is its topology row's `lx_class`: a task with none
@@ -261,7 +261,7 @@ fn device_justifies(tid: u32, name: &[u8]) -> Result<(), module_map::PinRefusal>
 #[cfg(feature = "lx-map-per-id")]
 fn with_wanted<R>(class: &str, f: impl FnOnce(&[&str]) -> R) -> R {
     let mut wanted = [azos_drv_bus::hwbus::Name::EMPTY; MAX_LEAVES];
-    let n = azos_drv_bus::hwbus::with(|b| b.linux_modules_wanted(class, &mut wanted));
+    let n = azos_drv_bus::hwbus::with(|b| b.foreign_modules_wanted(class, &mut wanted));
     let mut leaves = [""; MAX_LEAVES];
     for (l, w) in leaves.iter_mut().zip(&wanted[..n]) {
         *l = w.as_str();
@@ -474,10 +474,13 @@ fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
     // (and, with LX_MODULE_POSTRELOC_DIGEST, by its relocated digest): it
     // hosts no native module, whose text is bound by its file alone.
     let tid = azos_sched::current_task_tid();
+    #[cfg(feature = "lx-loader")]
     let lx_server = crate::seed_row::row_of(tid)
         .zip(azos_topology::get())
         .and_then(|(r, t)| t.tasks().get(r))
         .is_some_and(|t| !t.lx_class.is_empty());
+    #[cfg(not(feature = "lx-loader"))]
+    let lx_server = false;
     if lx_server {
         let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
         crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleUnlisted, 0);

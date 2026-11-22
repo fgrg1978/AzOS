@@ -416,6 +416,30 @@ mod cap_store_tests {
         assert!(matches!(cap_store::revoke_derived(srv.tid, ep.raw()), Err(CapError::Stale | CapError::Revoked)));
     }
 
+    /// **A sticky badge is kept by every copy** (`CapExt::STICKY`, the
+    /// decision server's export-only right): its holder derives copies with
+    /// badges of its own, each with the source's bits beside them, and a copy of
+    /// a copy keeps them too; a source badged without the flag is still not
+    /// derived from. **Canary** `sticky-badge-dropped-canary`: the copy loses the
+    /// source's bits.
+    #[test]
+    fn sticky_badge_survives_every_copy() {
+        let _g = guard();
+        if !crate::cap::SLOT_EXT {
+            return;
+        }
+        const STICKY: u32 = 1 << 30;
+        let srv = fresh_task();
+        let ep: Cap<Endpoint> = cap_store::grant_badged_sticky(srv.tid, CapPerms::RW_DELEGATE, 3, STICKY).unwrap();
+        let ext = |h: CapHandle| cap_store::with_table(srv.tid, |t| t.ext_of(h)).flatten().unwrap();
+        let a = cap_store::mint_badged(srv.tid, ep.raw(), 5, CapPerms::RW_DELEGATE).expect("a sticky source is derived from");
+        assert_eq!(ext(a).badge, STICKY | 5);
+        let b = cap_store::mint_badged(srv.tid, a, 9, CapPerms::WRITE).expect("and so is its copy");
+        assert_eq!(ext(b).badge, STICKY | 9 | 5);
+        let plain: Cap<Endpoint> = cap_store::grant_badged(srv.tid, CapPerms::RW_DELEGATE, 4, 7).unwrap();
+        assert_eq!(cap_store::mint_badged(srv.tid, plain.raw(), 5, CapPerms::WRITE).err(), Some(CapError::MissingPerms));
+    }
+
     /// A copy derived with a deadline lapses at it, and never later than its
     /// source's.
     #[test]

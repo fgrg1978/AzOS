@@ -101,13 +101,16 @@ pub enum ParseError {
     /// domain than `azos_energy`'s fixed pools hold.
     TooManyEnergyEntries,
     /// A key this format reserves (`telemetry`, `tripwire`, `ttl`,
-    /// `dtb_sha256`, `raise_effect`, `thaws`, `wakes`), well formed, that no
-    /// kernel reads yet:
+    /// `dtb_sha256`, `raise_effect`), well formed, that no kernel reads yet:
     /// refused, so a file never asks for something it would not get.
     Reserved,
     /// `raise_effect` names a class below the one the IDL declares for the
     /// op ([`check_effect_raise`]).
     EffectLowered,
+    /// `lx_class` in a build without the lx driver environment (Kconfig
+    /// `FOREIGN_DRIVERS_LX`): no server of the row's class could ever start,
+    /// so the file is refused instead.
+    ForeignDriversOff,
 }
 
 impl ParseError {
@@ -140,6 +143,7 @@ impl ParseError {
             ParseError::OptNotScalar => (23, 0),
             ParseError::Reserved => (24, 0),
             ParseError::EffectLowered => (25, 0),
+            ParseError::ForeignDriversOff => (26, 0),
         };
         error << 16 | value
     }
@@ -910,7 +914,7 @@ fn parse_inline_table<'a>(
 /// Convert a parsed inline table into a `CapSpec`.
 fn cap_spec_from_inline<'a>(
     fields: &[(MaybeStr<'a>, InlineValue<'a>)],
-) -> Result<CapSpec<'a>, ParseError> {
+) -> Result<(CapSpec<'a>, Option<(crate::types::WakeKind, MaybeStr<'a>)>), ParseError> {
     let mut kind: Option<CapKind> = None;
     let mut perms: Option<CapPerms> = None;
     let mut target: Option<MaybeStr<'a>> = None;
@@ -923,7 +927,7 @@ fn cap_spec_from_inline<'a>(
     let mut ops: Option<u64> = None;
     // Reserved keys, well formed: refused once the whole grant is known.
     let mut tripwire = false;
-    let mut thaws = false;
+    let mut thaws: Option<&'a [u8]> = None;
     let mut is_reserved = false;
     for (k, v) in fields {
         match k.as_str() {
@@ -932,7 +936,7 @@ fn cap_spec_from_inline<'a>(
                 _ => return Err(ParseError::TypeMismatch),
             },
             "thaws" => match v {
-                InlineValue::Str(row) if !row.is_empty() && row.len() <= crate::types::MAX_TASK_NAME_LEN => thaws = true,
+                InlineValue::Str(row) if !row.is_empty() && row.len() <= crate::types::MAX_TASK_NAME_LEN => thaws = Some(row),
                 InlineValue::Str(_) => return Err(ParseError::BadValue),
                 _ => return Err(ParseError::TypeMismatch),
             },
@@ -999,18 +1003,21 @@ fn cap_spec_from_inline<'a>(
     // The row a wake source thaws out of a system suspend. A wake source is
     // an interrupt the row is granted, or the kernel input drivers' stream,
     // whose interrupts the kernel takes.
-    if thaws {
-        let t = target.as_bytes();
-        let source = match kind {
-            CapKind::Device => t.starts_with(b"irq.") || t.starts_with(b"msi."),
-            CapKind::MemObj => t == b"input.events",
-            _ => false,
-        };
-        if !source {
-            return Err(ParseError::BadValue);
+    let wake = match thaws {
+        None => None,
+        Some(root) => {
+            let t = target.as_bytes();
+            let source = match kind {
+                CapKind::Device if t.starts_with(b"irq.") || t.starts_with(b"msi.") => crate::types::WakeKind::Irq,
+                CapKind::MemObj if t == b"input.events" => crate::types::WakeKind::Input,
+                _ => return Err(ParseError::BadValue),
+            };
+            if !azos_limits::SUSPEND_FREEZER {
+                return Err(ParseError::Unsupported);
+            }
+            Some((source, MaybeStr::from_bytes(root)))
         }
-        is_reserved = true;
-    }
+    };
     // the drivetrain's endpoints (`motor.<wheel>`)
     // exist only in a build with the actuation profile. The seeder refuses
     // them too, but a refusal at parse time tells the OPERATOR that this
@@ -1040,7 +1047,7 @@ fn cap_spec_from_inline<'a>(
     if is_reserved {
         reserved()?;
     }
-    Ok(CapSpec { kind, perms, target, transfer, ops })
+    Ok((CapSpec { kind, perms, target, transfer, ops }, wake))
 }
 
 pub(crate) fn parse_cap_kind(s: &[u8]) -> Result<CapKind, ParseError> {
@@ -1135,11 +1142,21 @@ struct TaskExt<'a> {
     time_protection: bool,
     mem_pages_max: u32,
     auditor: bool,
+    /// `export_decisions`, once per row.
+    export_decisions: Option<bool>,
     lazy: bool,
     receives: [MaybeStr<'a>; crate::types::MAX_IMPORTS],
     receives_len: usize,
     receives_dir: bool,
+    /// The row's `thaws` grants: kind, the row named, the grant's target.
+    thaws: [(crate::types::WakeKind, MaybeStr<'a>, MaybeStr<'a>); THAWS_PER_ROW],
+    thaws_len: usize,
+    closure: [MaybeStr<'a>; crate::types::WAKE_CLOSURE_MAX],
+    closure_len: usize,
 }
+
+/// `thaws` grants one row may carry.
+const THAWS_PER_ROW: usize = 4;
 
 impl Default for TaskExt<'_> {
     fn default() -> Self {
@@ -1153,10 +1170,15 @@ impl Default for TaskExt<'_> {
             time_protection: false,
             mem_pages_max: 0,
             auditor: false,
+            export_decisions: None,
             lazy: false,
             receives: [MaybeStr::from_bytes(&[]); crate::types::MAX_IMPORTS],
             receives_len: 0,
             receives_dir: false,
+            thaws: [(crate::types::WakeKind::Irq, MaybeStr::from_bytes(&[]), MaybeStr::from_bytes(&[])); THAWS_PER_ROW],
+            thaws_len: 0,
+            closure: [MaybeStr::from_bytes(&[]); crate::types::WAKE_CLOSURE_MAX],
+            closure_len: 0,
         }
     }
 }
@@ -1173,6 +1195,7 @@ impl<'a> TaskExt<'a> {
         topology.set_last_task_principal(self.principal);
         topology.set_last_task_mem_pages_max(self.mem_pages_max);
         topology.set_last_task_auditor(self.auditor);
+        topology.set_last_task_export_decisions(self.export_decisions == Some(true));
         if self.lazy {
             topology.set_last_task_lazy().map_err(ParseError::Admission)?;
         }
@@ -1182,6 +1205,15 @@ impl<'a> TaskExt<'a> {
             || !topology.set_last_task_time_protection(self.time_protection)
         {
             return Err(ParseError::Admission(AdmissionError::BadRow(crate::RowKind::Task)));
+        }
+        let holder = topology.tasks().last().map(|t| t.name).unwrap_or(MaybeStr::from_bytes(&[]));
+        for &(kind, root, target) in &self.thaws[..self.thaws_len] {
+            topology
+                .push_wake(crate::types::WakeSpec { kind, holder, root, target, period_ms: 0 })
+                .map_err(ParseError::Admission)?;
+        }
+        if self.closure_len != 0 {
+            topology.set_last_task_closure(&self.closure[..self.closure_len]).map_err(ParseError::Admission)?;
         }
         Ok(())
     }
@@ -1195,6 +1227,7 @@ pub fn parse_caps<'a>(
     input: &'a [u8],
     topology: &mut Topology<'a>,
 ) -> Result<(), ParseError> {
+    topology.parsed = true;
     let mut current_section: Option<Section<'_>> = None;
     let mut current_task_caps: [CapSpec<'a>; MAX_CAPS_PER_TASK_BUF] =
         [CapSpec::empty(); MAX_CAPS_PER_TASK_BUF];
@@ -1275,6 +1308,7 @@ pub fn parse_caps<'a>(
                 topology.set_last_task_restart(current_task_restart);
                 topology.set_last_task_abi(current_task_abi).map_err(ParseError::Admission)?;
                 topology.set_last_task_timer_slack(current_task_timer_slack);
+                #[cfg(feature = "foreign-drivers-lx")]
                 if !current_task_lx_class.is_empty() {
                     topology.set_last_task_lx_class(current_task_lx_class).map_err(ParseError::Admission)?;
                 }
@@ -1479,6 +1513,7 @@ pub fn parse_caps<'a>(
         topology.set_last_task_restart(current_task_restart);
         topology.set_last_task_abi(current_task_abi).map_err(ParseError::Admission)?;
         topology.set_last_task_timer_slack(current_task_timer_slack);
+        #[cfg(feature = "foreign-drivers-lx")]
         if !current_task_lx_class.is_empty() {
             topology.set_last_task_lx_class(current_task_lx_class).map_err(ParseError::Admission)?;
         }
@@ -1659,7 +1694,7 @@ fn handle_task_kv<'a>(
             // until `]`.
             let mut r = body_after_bracket;
             // First, try to parse any inline tables already on this line.
-            r = consume_inline_tables_on_line(r, caps, caps_len)?;
+            r = consume_inline_tables_on_line(r, caps, caps_len, ext)?;
             // r now points at the trailing portion of the first line
             // after the inline tables we read; if it's still in array,
             // continue reading subsequent lines.
@@ -1701,7 +1736,7 @@ fn handle_task_kv<'a>(
                     if nl.starts_with(b"]") {
                         return Ok(());
                     }
-                    r = consume_inline_tables_on_line(nl, caps, caps_len)?;
+                    r = consume_inline_tables_on_line(nl, caps, caps_len, ext)?;
                     continue;
                 }
                 // Otherwise the line had stray characters.
@@ -1840,6 +1875,15 @@ fn handle_task_kv<'a>(
         // This row serves a Linux driver class; the kernel starts it
         // only when an id of that class matched a device the hardware bus
         // admitted. A quoted word, nothing after it.
+        #[cfg(not(feature = "foreign-drivers-lx"))]
+        "lx_class" => {
+            let _ = lx_class;
+            if cfg!(feature = "lx-off-ignored-canary") {
+                return Ok(());
+            }
+            Err(ParseError::ForeignDriversOff)
+        }
+        #[cfg(feature = "foreign-drivers-lx")]
         "lx_class" => {
             let (v, tail) = parse_quoted_string(after, crate::types::DEVICE_DRIVER_MAX)?;
             if !skip_inline_ws(tail).is_empty() {
@@ -2012,11 +2056,41 @@ fn handle_task_kv<'a>(
             ext.auditor = bool_only(after)?;
             Ok(())
         }
+        // The row's Domain lets its decision records leave the machine
+        // (`TaskSpec::export_decisions`). Once per row: a second one would
+        // silently win, and the answer decides what a peer reads.
+        "export_decisions" => {
+            if ext.export_decisions.is_some() {
+                return Err(ParseError::BadValue);
+            }
+            ext.export_decisions = Some(bool_only(after)?);
+            Ok(())
+        }
         // The endpoint names the row may be handed a call
         // capability on by its spawner (`receives = ["term"]`, the
         // `TaskSpec::receives_count` list). Once per row; the names' shape is
         // checked when the row is committed, that a row serves each one at
         // admission.
+        // The rows a partial wake of this row thaws, as the signing tool
+        // computed them (`Topology::wake_closure`).
+        "wake_closure" => {
+            if !azos_limits::SUSPEND_FREEZER {
+                return Err(ParseError::Unsupported);
+            }
+            if ext.closure_len != 0 {
+                return Err(ParseError::BadValue);
+            }
+            ext.closure_len = parse_string_array(
+                after,
+                crate::types::MAX_TASK_NAME_LEN,
+                &mut ext.closure,
+                ParseError::Admission(AdmissionError::BadRow(crate::RowKind::Wake)),
+            )?;
+            if ext.closure_len == 0 {
+                return Err(ParseError::BadValue);
+            }
+            Ok(())
+        }
         "receives" => {
             if ext.receives_len != 0 {
                 return Err(ParseError::BadValue);
@@ -2756,8 +2830,8 @@ impl<'a> IslandStage<'a> {
 }
 
 /// An `[activity.NAME]` section: `task` and `trigger` (required),
-/// `period_ms`, and `wakes` (reserved: a timer row that wakes its task out of
-/// a system suspend).
+/// `period_ms`, and `wakes`: a timer row whose period wakes its task out of a
+/// system suspend.
 struct ActivityStage<'a> {
     spec: ActivitySpec<'a>,
     seen: u16,
@@ -2799,9 +2873,22 @@ impl<'a> ActivityStage<'a> {
             if self.spec.trigger != ActivityTrigger::Timer {
                 return Err(ParseError::BadValue);
             }
-            reserved()?;
+            if !azos_limits::SUSPEND_FREEZER {
+                return Err(ParseError::Unsupported);
+            }
         }
-        topology.push_activity(self.spec).map_err(ParseError::Admission)
+        topology.push_activity(self.spec).map_err(ParseError::Admission)?;
+        if self.wakes {
+            let wake = crate::types::WakeSpec {
+                kind: crate::types::WakeKind::Timer,
+                holder: self.spec.task,
+                root: self.spec.task,
+                target: MaybeStr::from_bytes(&[]),
+                period_ms: self.spec.period_ms,
+            };
+            topology.push_wake(wake).map_err(ParseError::Admission)?;
+        }
+        Ok(())
     }
 }
 
@@ -3765,6 +3852,7 @@ fn consume_inline_tables_on_line<'a>(
     mut input: &'a [u8],
     caps: &mut [CapSpec<'a>; MAX_CAPS_PER_TASK_BUF],
     caps_len: &mut usize,
+    ext: &mut TaskExt<'a>,
 ) -> Result<&'a [u8], ParseError> {
     loop {
         let r = skip_inline_ws(input);
@@ -3772,9 +3860,16 @@ fn consume_inline_tables_on_line<'a>(
             return Ok(r);
         }
         let (fields, n_fields, after) = parse_inline_table(r)?;
-        let cap = cap_spec_from_inline(&fields[..n_fields])?;
+        let (cap, wake) = cap_spec_from_inline(&fields[..n_fields])?;
         if *caps_len >= MAX_CAPS_PER_TASK_BUF {
             return Err(ParseError::TooManyCapsPerTask);
+        }
+        if let Some((kind, root)) = wake {
+            if ext.thaws_len >= THAWS_PER_ROW {
+                return Err(ParseError::Admission(AdmissionError::DuplicateRow(crate::RowKind::Wake)));
+            }
+            ext.thaws[ext.thaws_len] = (kind, root, cap.target);
+            ext.thaws_len += 1;
         }
         caps[*caps_len] = cap;
         *caps_len += 1;

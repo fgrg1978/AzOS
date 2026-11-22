@@ -21,6 +21,9 @@ pub fn key_rotation_record(d: &azos_ota::KeySetDecision) {
 
 pub(crate) fn cmd_ota_keys(args: &[&[u8]; MAX_ARGS], argc: usize) {
     if argc >= 4 && args[2] == b"apply" {
+        if !crate::authority::check_power_row(azos_caps::authority_policy::CMD_OTA_KEYS_APPLY) {
+            return;
+        }
         let mut fd_table = azos_fs::ScratchFds::new();
         let fd = azos_fs::vfs_open(&mut fd_table, args[3], azos_fs::O_RDONLY);
         if fd < 0 {

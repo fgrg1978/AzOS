@@ -42,6 +42,8 @@ scan-shapes-narrow-canary = []
 personality-state = []
 # Pulled in by #[path] from crates/core/caps/src/seccomp.rs.
 az-modules = []
+# Pulled in by #[path] from crates/core/caps/src/seccomp.rs (the system image's digest); never on here.
+sysimage = []
 
 # Reproduce the kernel's release profile: a suite that does not is testing a
 # different program.

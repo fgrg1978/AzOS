@@ -70,6 +70,7 @@ pub mod memobj;
 pub mod uaccess;
 /// A verified image's frames, kept for its next spawn.
 pub mod image_frames;
+pub mod sealed;
 pub mod kheap;
 pub mod kstack;
 /// Kconfig `KHEAP_GUARD_*`: red zones, poison and quarantine around every heap block.

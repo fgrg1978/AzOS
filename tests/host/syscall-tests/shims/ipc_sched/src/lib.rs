@@ -24,6 +24,16 @@ pub use cap_test_sched::*;
 pub fn wake_irq_enter(_line: u32) {}
 pub fn wake_irq_leave() {}
 
+/// `irq_bind.rs` tells the freezer an interrupt reached a row: never frozen here.
+pub mod scheduler {
+    pub mod freezer {
+        pub fn pending() -> bool {
+            false
+        }
+        pub fn irq_delivered(_owner: u32) {}
+    }
+}
+
 pub fn current_task_tid() -> u32 {
     syscall_test_sched::current_task_tid()
 }

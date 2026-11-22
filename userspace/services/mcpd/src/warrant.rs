@@ -275,6 +275,11 @@ pub fn mint_admin(keys: &Keys, epoch: u32, principal: u32, expiry_ns: u64) -> To
     with_caveats(Token::mint(&keys.admin(principal), epoch, principal, crate::catalog::CONTROL_ID), &cs)
 }
 
+/// The operator's warrant for the console, only with `MCP_OPERATOR_WARRANT_CONSOLE`.
+pub fn console_enrolment(on_console: bool, keys: &Keys, epoch: u32, principal: u32, expiry_ns: u64) -> Option<alloc::string::String> {
+    (on_console || cfg!(feature = "mcpd-console-canary")).then(|| token_hex(&mint_admin(keys, epoch, principal, expiry_ns)))
+}
+
 /// The hex of a token's wire form.
 pub fn token_hex(t: &Token) -> alloc::string::String {
     let mut b = [0u8; TOKEN_MAX];

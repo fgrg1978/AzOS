@@ -17,6 +17,13 @@ azos_hwbus_match = { workspace = true }
 azos-config = { path = "../../core/azos-config" }
 
 [features]
+# A foreign driver environment binds devices to its ring-3 class servers: the
+# binding, the choice, the refusals of foreign drivers (no bus master, one
+# server per device, a refused module list) and the table entry the
+# environment fills in (`Rules::with_foreign`). Off, the bus knows native
+# drivers only. Turned on only by the environment's kernel feature (lx: Kconfig
+# FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON).
+foreign = []
 # Gate canary only: the bind policy ignores the topology-only setting and
 # admits everything the tables match. The host rows that pin the policy must
 # fail with this on. Never enabled in a shipping build.
@@ -34,9 +41,9 @@ dt-bare-token-canary = []
 dt-fallback-canary = []
 # Canary: a window overlapping RAM, the kernel image, an interrupt controller or an IOMMU is still ring 3's.
 window-overlap-canary = []
-# Gate canary only: the set of modules a Linux class may load is every bound Linux
-# module on the bus, not the class's own.
-module-set-canary = []
+# Gate canary only: the set of modules a foreign class may load is every bound
+# foreign module on the bus, not the class's own.
+module-set-canary = ["foreign"]
 # Canary: a cut or non-UTF-8 compatible string is ignored, so the kept strings alone classify the node.
 dt-lossy-compatible-canary = []
 # Canary: a dma-coherent inherited from a bus above the node makes it a bus master.
@@ -44,12 +51,12 @@ dt-inherited-coherent-canary = []
 # Gate canary only: opening a bus master's I/O ports books nothing, so a native driver can
 # still bind it. The host row that pins the booking must fail.
 ports-claim-canary = []
-# Gate canary only: a Linux binding is admitted for a device that may master the
-# bus. The host rows that pin the no-DMA rule for Linux drivers must fail.
-linux-dma-master-canary = []
-# Gate canary only: with one Linux server per device, a second device of a class is
+# Gate canary only: a foreign binding is admitted for a device that may master the
+# bus. The host rows that pin the no-DMA rule for foreign drivers must fail.
+linux-dma-master-canary = ["foreign"]
+# Gate canary only: with one foreign server per device, a second device of a class is
 # bound anyway (to a server that never drives it). The row that pins the refusal must fail.
-linux-class-served-canary = []
-# Gate canary only: a Linux class whose module list the kernel refused keeps its
+linux-class-served-canary = ["foreign"]
+# Gate canary only: a foreign class whose module list the kernel refused keeps its
 # devices shown bound, with nothing recorded. The row that pins the take-back must fail.
-module-list-refusal-canary = []
+module-list-refusal-canary = ["foreign"]

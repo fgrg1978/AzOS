@@ -199,14 +199,14 @@ fn notes_of_one_slot_from_two_threads_leave_its_last_state() {
     }
 }
 
-/// The admin tree's whole shape (the task rows, the default wake ring and the
-/// decision records, as `install_inspect` builds it) fits Kconfig's default
-/// INSPECT_ADMIN_PAGES (16), for the default MAX_TASKS and the embedded
+/// The admin tree's whole shape (the task rows, the default wake ring, the
+/// decision records and their receipts, as `install_inspect` builds it) fits Kconfig's default
+/// INSPECT_ADMIN_PAGES (20), for the default MAX_TASKS and the embedded
 /// profile's (32), with the configured DECISION_VIEW_ROWS and the top of its
 /// range (config/kernel/Kconfig.decisions).
 #[test]
 fn the_admin_tree_fits_its_region_on_every_profile() {
-    const ADMIN_PAGES: usize = 16;
+    const ADMIN_PAGES: usize = 20;
     const WAKE_RING_ENTRIES: usize = 32;
     let kconfig = include_str!("../../../../config/kernel/Kconfig.decisions");
     let block = &kconfig[kconfig.find("config DECISION_VIEW_ROWS").expect("DECISION_VIEW_ROWS is declared")..];
@@ -224,9 +224,21 @@ fn the_admin_tree_fits_its_region_on_every_profile() {
             let r = w.rebuild(|b| {
                 kt::build(b, max_tasks, &mut shape)?;
                 crate::metrics::km::build_admin_wake(b, WAKE_RING_ENTRIES)?;
+                let metrics = b.dir(azos_inspect::NodeId::ROOT, "metrics")?;
+                crate::metrics::km::DecisionIds::build(b, metrics, azos_decision::RULES.len(), |i| azos_decision::RULES[i].name)?;
                 let dec = b.dir(azos_inspect::NodeId::ROOT, "decisions")?;
                 let dir = b.dir(dec, "records")?;
                 for k in 0..decision_rows {
+                    b.bytes(dir, &k.to_string(), azos_decision::PROVENANCE_SIZE, &[])?;
+                }
+                // The receipts handed to ring 3 (`azos_decision::OWNED_ROWS`).
+                let dir = b.dir(dec, "owned")?;
+                for k in 0..decision_rows / 2 {
+                    b.bytes(dir, &k.to_string(), azos_decision::OWNED_SIZE, &[])?;
+                }
+                // The exporting Domains' records (`inspect_views::EXPORT_ROWS`).
+                let dir = b.dir(dec, "export")?;
+                for k in 0..decision_rows / 2 {
                     b.bytes(dir, &k.to_string(), azos_decision::PROVENANCE_SIZE, &[])?;
                 }
                 Ok(())

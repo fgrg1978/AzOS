@@ -39,7 +39,7 @@ REPO = azos_tools.ROOT
 BOARD_DEFAULT = {
     "GPIODRV", "CONFIG", "OTA",
     "MLSRV", "NAMESD", "POWER", "SH", "TERMD", "TOOLBOX", "COREUTIL", "TRACECTL", "DECISD", "LOGD", "WHY", "PKGD", "PKG", "RPCSRV",
-    "COMPMGR", "SSHD", "AUDIOD",
+    "COMPMGR", "AUDIOD",
 }
 # FLIGHT, BEHAVIOR, REFLEX, COMPCLI: the robot domain's (`depends = "USE_ROBOT"`), so
 # a preset other than robot has neither the image nor its topology row.
@@ -49,11 +49,10 @@ ROBOT_ONLY = {"FLIGHT", "BEHAVIOR", "REFLEX", "COMPCLI"}
 # AUDIOD: the audio server's row is in the topology where Kconfig AUDIOD is y
 # (needs DRV_VIRTIO_SND; n on embedded, robot and industrial), and its image
 # default is that symbol (`default = "AUDIOD"` in its metadata).
-# On every preset but MCU and certifiable: the component manager supervises
-# every ring-3 row, and SSHD is on (public keys only) except on the embedded
-# profile (Kconfig SSHD: default n if HWCLASS_EMBEDDED, so its image is off too).
-ALWAYS = {"COMPMGR", "SSHD"}
-ALWAYS_EMBEDDED = ALWAYS - {"SSHD"}
+# The component manager supervises every ring-3 row. SSHD is off in every
+# profile (Kconfig SSHD: default n), so its image is off too.
+ALWAYS = {"COMPMGR"}
+ALWAYS_EMBEDDED = ALWAYS
 FAILS = []
 
 

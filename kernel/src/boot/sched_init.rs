@@ -40,6 +40,9 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
     // class assignment from the topology's declarations. Shared with aarch64's
     // kernel_main — see `install_topology`'s own doc.
     install_topology(num_cpus);
+    // Kconfig SHARED_SYSIMAGE: the sealed system image, before any client spawns.
+    #[cfg(feature = "sysimage")]
+    boot::install_sysimage();
     // Kconfig VIRT: admit the topology's `[guest.NAME]` rows (the monitor's VMs).
     #[cfg(feature = "hv")]
     install_hv(num_cpus);

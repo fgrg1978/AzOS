@@ -96,7 +96,12 @@ fn run(args: Args) -> Result<(), String> {
         .map_err(|e| format!("SCHED.TOM does not parse back: {e:?}"))?;
     azos_topology::parse_caps(caps.as_bytes(), &mut parsed)
         .map_err(|e| format!("CAPS.TOM does not parse back: {e:?}"))?;
-    parsed.admission_check().map_err(|e| format!("the parsed topology is not admitted: {e:?}"))?;
+    match parsed.admission_check() {
+        Err(azos_topology::AdmissionError::Neverallow(r)) if r.rule().id == "ssh-row-needs-login" => {
+            println!("topo_emit: no [login.NAME] row: the kernel refuses this file until one is added and the file is signed again");
+        }
+        other => other.map_err(|e| format!("the parsed topology is not admitted: {e:?}"))?,
+    }
     if let Some(field) = emit::first_difference(&built, &parsed) {
         return Err(format!("the parsed topology differs from the built-in one: {field}"));
     }

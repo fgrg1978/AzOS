@@ -424,7 +424,7 @@ pub fn flush_notices() {
 /// out): one `PORT_EVENT_CALL_NOTICE` on the port the endpoint's notices are
 /// bound to (`source_id` the handle's low 32 bits). Nothing when the endpoint
 /// is gone or unbound, or with Kconfig `IPC_PORT_NOTICES` n. No lock held;
-/// takes `ENDPOINTS`, then `PORTS` (`port::port_post_notice`).
+/// takes `ENDPOINTS`, then the port's lock (`port::port_post_notice`).
 pub fn post_call_notice(i: usize, handle: u64, code: u16) {
     if !azos_limits::IPC_PORT_NOTICES {
         return;
@@ -1209,7 +1209,7 @@ pub fn endpoint_named_cap(
     perms: CapPerms,
     name: &[u8],
 ) -> Option<crate::cap::Cap<crate::cap::targets::Endpoint>> {
-    named_cap_core(tid, perms, name, 0)
+    named_cap_core(tid, perms, name, 0, false)
 }
 
 /// [`endpoint_named_cap`] with a badge: every call made through the granted
@@ -1227,7 +1227,22 @@ pub fn endpoint_named_cap_badged(
     if badge == 0 || perms.contains(CapPerms::READ) {
         return None;
     }
-    named_cap_core(tid, perms, name, badge)
+    named_cap_core(tid, perms, name, badge, false)
+}
+
+/// [`endpoint_named_cap_badged`] with a sticky badge (`CapExt::STICKY`): every
+/// copy the holder derives keeps `badge`, so the server can tell every call
+/// that came through this grant, however it was lent on.
+pub fn endpoint_named_cap_sticky(
+    tid: u32,
+    perms: CapPerms,
+    name: &[u8],
+    badge: u32,
+) -> Option<crate::cap::Cap<crate::cap::targets::Endpoint>> {
+    if badge == 0 || perms.contains(CapPerms::READ) {
+        return None;
+    }
+    named_cap_core(tid, perms, name, badge, true)
 }
 
 fn named_cap_core(
@@ -1235,6 +1250,7 @@ fn named_cap_core(
     perms: CapPerms,
     name: &[u8],
     badge: u32,
+    sticky: bool,
 ) -> Option<crate::cap::Cap<crate::cap::targets::Endpoint>> {
     if name.is_empty() || name.len() > ENDPOINT_NAME_MAX {
         return None;
@@ -1298,6 +1314,8 @@ fn named_cap_core(
 
     let granted = if badge == 0 {
         objref::grant_packed::<crate::cap::targets::Endpoint>(tid, perms, r)
+    } else if sticky {
+        crate::cap_store::grant_badged_sticky::<crate::cap::targets::Endpoint>(tid, perms, r, badge)
     } else {
         crate::cap_store::grant_badged::<crate::cap::targets::Endpoint>(tid, perms, r, badge)
     };

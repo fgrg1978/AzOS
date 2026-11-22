@@ -316,28 +316,54 @@ config MCP_GRANT_MAX_MS
       after the time asked for or this, whichever is shorter, and never after
       the operator's own warrant.
 
+config MCP_OPERATOR_WARRANT_CONSOLE
+    bool "MCP bridge: print the operator's warrant on the console at boot" if MCP_BRIDGE
+    depends on MCP_BRIDGE
+    default y if DEV_RELAXED_ACCESS
+    default n
+    help
+      The operator's warrant is the key to the bridge's grants: with it
+      `azos.grant_agent` issues an agent a warrant for any op of any interface
+      the bridge fronts. The console is read by whoever captures the serial
+      line or the crash log, so a build that is not the development profile
+      (DEV_RELAXED_ACCESS) never prints it.
+
+      n: the bridge mints no operator warrant and says so on the console; its
+      tools answer only to warrants issued some other way (none exists yet:
+      an enrolment sealed to a user's key is the open item), so a release
+      bridge serves no agent until that path exists.
+      y: the warrant is printed once at boot, as before.
+
 config MCP_ENROL_TTL_MS
     int "Life of the operator's warrant printed at boot (ms)"
     range 1000 604800000
     default 900000
     help
-      The warrant the bridge prints on the console when it starts: the console
-      is the operator. After this the bridge must be restarted to print another.
+      The life of the operator's warrant (MCP_OPERATOR_WARRANT_CONSOLE). After
+      this the bridge must be restarted to print another.
 
 # ---------------------------------------------------------------------------
 # SSH server (userspace/services/sshd)
 # ---------------------------------------------------------------------------
 config SSHD
     bool "SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only"
-    default n if MICRO || BUILD_TYPE_CERTIFIABLE || HWCLASS_EMBEDDED
-    default y
+    default n
     help
-      The built-in topology carries a row for SSHD.ELF and the kernel starts it
-      at boot, on every preset but the MCU kernel (MICRO: no TCP stack), a
-      certifiable build (BUILD_TYPE_CERTIFIABLE: no remote door in a certified
-      image) and the embedded profile (its row, 192 pages, does not fit the
-      memory admission of a 16 MiB board beside the rest of the built-in
-      topology; all three default to n): a node can be reached with `ssh`. It
+      Off in every profile, the development one included: a build that wants
+      the remote door says so with this symbol. It is not for the MCU kernel
+      (MICRO: no TCP stack) nor a certifiable build (no remote door in a
+      certified image), and its row (192 pages) does not fit the memory
+      admission of a 16 MiB embedded board.
+
+      A door needs a lock. With this option on, the topology that starts the
+      row must carry at least one `[login.NAME]` row: admission refuses the
+      combination (neverallow rule `ssh-row-needs-login`, applied whatever
+      TOPOLOGY_NEVERALLOW says), so the built-in topology, which enrols
+      nobody, is refused and the node boots a signed topology that enrols
+      users. The server itself also leaves its port closed when it finds no
+      login.
+
+      The built-in topology carries a row for SSHD.ELF: a node can be reached with `ssh`. It
       listens on SSHD_PORT on the native TCP stack (the ring-3 listening
       socket: NODE_LISTEN and NODE_ACCEPT on a Cap<Socket>) and speaks SSH-2
       with nothing downloaded: key exchange curve25519-sha256, host key
@@ -348,9 +374,8 @@ config SSHD
       There are no passwords and no keyboard-interactive login. A login is a
       signature by an ssh-ed25519 key that the signed topology lists in a
       `[login.NAME]` row (the kernel shows the rows to the server in its
-      `inspect.logins` view). With no row nobody can log in; the port is open
-      all the
-      same. The host key is a key of the kernel's keystore (the `keys`
+      `inspect.logins` view). With no row nobody can log in and the port stays
+      closed. The host key is a key of the kernel's keystore (the `keys`
       interface, Documentation/security.md "Keystore"): named, bound to this
       image and derived from the board seed, so the same image on the same board
       has the same host key at every boot and nothing is stored on the volume or

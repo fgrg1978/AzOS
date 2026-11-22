@@ -1088,6 +1088,23 @@ mod manager_authority {
         assert_eq!(azos_topology::builder::COMPMGR_ROW, azos_limits::USERSPACE_COMPMGR);
     }
 
+    /// The manager's budget holds what it takes at spawn (33 pages measured on
+    /// x86_64) and the largest components view the kernel publishes: with the
+    /// view at its cap the manager still maps its plan.
+    ///
+    /// **Canary.** Feature `compmgr-budget-canary` puts back the fixed 32 pages
+    /// that broke the boot (`cannot map the plan`): this fails.
+    #[test]
+    fn compmgr_budget() {
+        if !azos_topology::builder::COMPMGR_ROW {
+            return;
+        }
+        let topo = azos_topology::default_minimal();
+        let row = topo.find_task(&azos_topology::MaybeStr::from_bytes(TASK_COMPMGR_IMAGE)).expect("COMPMGR.ELF row");
+        let view = azos_topology::memory::units_for(azos_topology::builder::INSPECT_VIEW_PAGES_MAX as u64, 1u64 << azos_limits::PAGE_SHIFT);
+        assert!(u64::from(row.mem_pages) >= 33 + view, "{} pages: the 33 of its image and {} of the largest view", row.mem_pages, view);
+    }
+
     fn manager_launches(topo: &azos_topology::Topology<'_>) -> Vec<String> {
         let row = topo.find_task(&azos_topology::MaybeStr::from_bytes(TASK_COMPMGR_IMAGE)).expect("COMPMGR.ELF row");
         topo.caps_of(row)
@@ -1352,9 +1369,9 @@ mod start_flag_tests {
         let rpcquic: &[&str] = if azos_topology::builder::RPCQUIC_ROW { &["RPCQUIC.ELF"] } else { &[] };
         // The MCP bridge has a row, and starts, only with Kconfig `MCP_BRIDGE`.
         let mcp: &[&str] = if azos_topology::builder::MCP_BRIDGE_ROW { &["MCPD.ELF"] } else { &[] };
-        // The SSH server has a row, and starts, with Kconfig `SSHD` (default y; n on MICRO and a certifiable build).
+        // The SSH server has a row, and starts, with Kconfig `SSHD` (default n).
         let sshd: &[&str] = if azos_topology::builder::SSHD_ROW { &["SSHD.ELF"] } else { &[] };
-        // The login service has a row, and starts, with Kconfig `CONSOLE_LOGIN` (default n).
+        // The login service has a row, and starts, with Kconfig `CONSOLE_LOGIN`.
         let logind: &[&str] = if azos_topology::builder::LOGIND_ROW { &["LOGIND.ELF"] } else { &[] };
         // The kernel log's sink starts with the log (Kconfig `KLOG`).
         let klog: &[&str] = if azos_limits::KLOG { &["LOGD.ELF"] } else { &[] };
@@ -2870,21 +2887,16 @@ pub(crate) mod host_machine {
                 b.add(hwbus::Device::dt("misc@6002000", b"vendor,unlisted\0", 0x600_2000, 0x1000, 0), &mut q).unwrap();
                 b.add(hwbus::Device::dt("sharer@5000000", b"vendor,sharer\0", 0x500_0000, 0x1000, 10), &mut q).unwrap();
                 // What the kernel drives is bound to its driver.
-                let rules = hwbus::Rules {
-                    native: &[
-                        hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("ns16550a"), driver: "uart", boot: true },
-                        hwbus::NativeEntry { pattern: hwbus::Pattern::Virtio(2), driver: "virtio-blk", boot: false },
-                        hwbus::NativeEntry {
-                            pattern: hwbus::Pattern::Pci { vendor: 0x8086, device: 0x100e, class: 0, class_mask: 0 },
-                            driver: "nic",
-                            boot: true,
-                        },
-                    ],
-                    linux: &[],
-                    rows: &[],
-                    policy: hwbus::Policy::Auto,
-                    linux_per_device: false,
-                };
+                const NATIVE: &[hwbus::NativeEntry] = &[
+                    hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("ns16550a"), driver: "uart", boot: true },
+                    hwbus::NativeEntry { pattern: hwbus::Pattern::Virtio(2), driver: "virtio-blk", boot: false },
+                    hwbus::NativeEntry {
+                        pattern: hwbus::Pattern::Pci { vendor: 0x8086, device: 0x100e, class: 0, class_mask: 0 },
+                        driver: "nic",
+                        boot: true,
+                    },
+                ];
+                let rules = hwbus::Rules::new(NATIVE, &[], hwbus::Policy::Auto);
                 b.bind_all(&rules, &mut Accepting, &mut q);
             });
         });
@@ -5401,6 +5413,7 @@ mod launch_cap_tests {
     /// (`crates/drivers/lx/FIXTURE_IDS`), so it starts when the soft test
     /// nodes are admitted and waits for them otherwise. A class the file and
     /// the row disagree on would leave the server waiting for ever.
+    #[cfg(feature = "foreign-drivers-lx")]
     #[test]
     fn the_linux_server_row_serves_the_class_of_the_fixture_ids() {
         let ids = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/drivers/lx/FIXTURE_IDS")).unwrap();
@@ -5491,6 +5504,10 @@ mod signed_topology_tests {
     fn builtin() -> Box<Topology<'static>> {
         let mut t = Box::new(Topology::empty());
         azos_topology::fill_default_minimal(&mut t);
+        // A signed topology with the SSH server's row enrols a user.
+        if azos_topology::builder::SSHD_ROW {
+            t.push_login(azos_topology::MaybeStr::from_bytes(b"alice"), &[[7u8; 32]]).unwrap();
+        }
         t
     }
 
@@ -6184,7 +6201,35 @@ mod neverallow_tests {
         assert_eq!(refused(b"LOGIND.ELF", LOGIN_OPS), None);
         assert_eq!(refused(b"LOGIND.ELF", 1 << op::LOGIN_GRANT), Some(rule_id));
         assert_eq!(refused(b"SSHD.ELF", 0), Some(rule_id), "the server's grant is masked too");
-        assert_eq!(neverallow::check(&default_minimal(), &Env::BUILD), Ok(()));
+        assert_ne!(neverallow::check(&default_minimal(), &Env::BUILD).err().map(|r| r.rule), Some(rule_id));
+    }
+
+    /// A signed topology starts the SSH server's row only with a login row:
+    /// without one the refusal is at admission (whatever `TOPOLOGY_NEVERALLOW`
+    /// says), with one the row is admitted, and a row that does not start is
+    /// not a door. The built-in topology enrols nobody and is not refused.
+    ///
+    /// **Canary.** `sshd-open-canary`: the rule finds nothing.
+    #[test]
+    fn ssh_starts_only_with_login() {
+        use azos_topology::parse_caps;
+        let rule_id = rule("ssh-row-needs-login");
+        let row = |start: bool, login: bool| -> Option<u8> {
+            let text = format!(
+                "[task.SSHD.ELF]\n{}caps = [ {{ kind = \"node\", target = \"/fat\", perm = \"r\" }} ]\n{}",
+                if start { "start = true\n" } else { "" },
+                if login { "\n[login.alice]\nssh_key = [\"1111111111111111111111111111111111111111111111111111111111111111\"]\n" } else { "" },
+            );
+            let mut t = Box::new(Topology::empty());
+            parse_caps(text.as_bytes(), &mut t).unwrap();
+            assert!(t.parsed());
+            neverallow::check_always(&t, &SERVER).err().map(|r| r.rule)
+        };
+        assert_eq!(row(true, false), Some(rule_id), "started, nobody enrolled");
+        assert_eq!(row(true, true), None, "started, one user enrolled");
+        assert_eq!(row(false, false), None, "present, not started");
+        assert!(!default_minimal().parsed());
+        assert_eq!(neverallow::check(&default_minimal(), &Env::BUILD).err().map(|r| r.rule).filter(|r| *r == rule_id), None);
     }
 
     /// The table is well formed: ids are unique, every rule has a statement,
@@ -6454,6 +6499,41 @@ mod neverallow_tests {
         assert_eq!(t.neverallow_admission(&SERVER, false), err, "with the option off");
     }
 
+    /// **Only the decision server, the named readers and the auditor role
+    /// hold a right on the decision server's endpoint or its proxy:** a
+    /// package row calling it is refused, by admission too and with the
+    /// option off; a named reader asking for another's grant is refused; the
+    /// built-in topology passes. An auditor row is excused only with AUDIT.
+    ///
+    /// **Canary** `decision-readers-any-row-canary`: the rule finds nothing,
+    /// and the package row is accepted.
+    #[test]
+    fn only_readers_call_the_decisions() {
+        let r = rule("decision-records-readers");
+        let call = cap(CapKind::Endpoint, CapPerms::WRITE, b"endpoint.decisions");
+        let proxy = cap(CapKind::Endpoint, CapPerms::WRITE, b"endpoint.rpc-decisions");
+        let want = |grant: u16| Some(NeverallowRefusal { rule: r, row: 0, kind: CapKind::Endpoint.denial_code(), grant });
+        let refused = |name: &'static [u8], caps: &[CapSpec<'static>]| refusal(&one_row(name, caps), &SERVER);
+        assert_eq!(refused(b"APP.PKG", &[call]), want(0), "a package row");
+        assert_eq!(refused(b"APP.PKG", &[proxy]), want(0), "the proxy reads the peer's");
+        for name in [&b"WHY.ELF"[..], b"COMPSRV.ELF", b"MCPD.ELF", b"ZENOHD.ELF", b"RPCSRV.ELF"] {
+            assert_eq!(refused(name, &[call]), None, "{:?}", core::str::from_utf8(name));
+        }
+        assert_eq!(refused(b"COMPSRV.ELF", &[call, proxy]), want(1), "the panel reads this node's only");
+        assert_eq!(refused(b"APP.PKG", &[cap(CapKind::Endpoint, CapPerms::WRITE, b"endpoint.names")]), None, "another endpoint");
+        let mut a = one_row(b"VENDOR.ELF", &[call]);
+        a.set_last_task_auditor(true);
+        assert_eq!(refusal(&a, &SERVER), if azos_limits::AUDIT { None } else { want(0) }, "an auditor");
+
+        assert_eq!(default_minimal().admission_check(), Ok(()));
+        let mut t = default_minimal();
+        let row = t.tasks_len() as u16;
+        t.push_task(MaybeStr::from_bytes(b"APP.PKG"), MaybeStr::from_bytes(b"best_effort"), 0, &[call]).unwrap();
+        let err = Err(AdmissionError::Neverallow(NeverallowRefusal { rule: r, row, kind: CapKind::Endpoint.denial_code(), grant: 0 }));
+        assert_eq!(t.admission_check(), err, "whatever TOPOLOGY_NEVERALLOW says");
+        assert_eq!(t.neverallow_admission(&SERVER, false), err, "with the option off");
+    }
+
     /// `admission_check` is where a topology is refused, with the refusal the
     /// kernel records, and the decision follows Kconfig `TOPOLOGY_NEVERALLOW`.
     ///
@@ -6567,17 +6647,18 @@ mod device_rows_tests {
         assert_eq!(first_difference(&t, &changed), Some("device row"));
     }
 
-    /// The read-only interfaces an `lx_class` row may hold, restated in the
-    /// topology crate (`types::lx_server_reads`), are the registry's: every
-    /// interface name, with resource spellings on both sides of the sensor
-    /// limit, names a read-only interface there exactly when it does here.
-    /// Discriminates: a sensor type added to `azos_devif::sensor::TYPES`, or an
-    /// interface renamed, turns it red.
+    /// The read-only interfaces an `lx_class` row may hold
+    /// (`types::lx_server_reads`) are read off the registry: every interface
+    /// name, with resource spellings on both sides of the sensor limit, is
+    /// admitted exactly when the registry spells one of the four read-only
+    /// interfaces, and each of the four is one of the registry's.
+    #[cfg(feature = "foreign-drivers-lx")]
     #[test]
     fn lx_server_reads_is_the_registry() {
-        use azos_topology::types::{lx_server_reads, LX_SERVER_SENSOR_TYPES};
-        assert_eq!(LX_SERVER_SENSOR_TYPES, azos_devif::sensor::TYPES);
+        use azos_topology::types::{lx_server_reads, LX_SERVER_READS};
         let read = ["entropy", "sensor", "clock", "time"];
+        assert_eq!(LX_SERVER_READS, read);
+        assert!(read.iter().all(|n| azos_devif::by_name(n).is_some()), "a read-only interface left the registry");
         let last = format!("{}", azos_devif::sensor::TYPES - 1);
         let past = format!("{}", azos_devif::sensor::TYPES);
         let rests = ["", "0", "1", last.as_str(), past.as_str(), "0x1", "0xa", "0x", "x", "-1", "+1", "1.0", ".", "4294967296"];
@@ -6599,6 +6680,7 @@ mod device_rows_tests {
     ///
     /// **Canary** (`lx-row-caps-canary`): the walk of the row's capabilities
     /// is skipped and every refusal below parses.
+    #[cfg(feature = "foreign-drivers-lx")]
     #[test]
     fn an_lx_class_row_holds_no_effect_capability() {
         let row = |cap: &str| format!("format = 1\n[task.LXFS.ELF]\nlx_class = \"fs\"\ncaps = [ {cap} ]\n[task.N.ELF]\n");
@@ -6672,6 +6754,7 @@ mod device_rows_tests {
 
     /// `lx_class` marks a row as the server of a Linux driver class:
     /// a lower-case word, once.
+    #[cfg(feature = "foreign-drivers-lx")]
     #[test]
     fn a_row_may_name_the_linux_class_it_serves() {
         let ok = "format = 1\n[task.LXUSB.ELF]\nstart = true\nlx_class = \"usb\"\ncaps = []\n\
@@ -7203,7 +7286,7 @@ mod msi_slot_tests {
         assert_eq!(refused(&row(&[slot, nic])), None);
         // The `always` rules are the safety ones.
         let always: Vec<_> = RULES.iter().filter(|r| r.always).map(|r| r.id).collect();
-        assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "safety-read-device-not-ring3", "record-objects-designated-rows"]);
+        assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "safety-read-device-not-ring3", "record-objects-designated-rows", "decision-records-readers", "ssh-row-needs-login"]);
         let bad = two(&[slot, nic], &[slot, dev(b"mmio.pci:1b36:0010")]);
         assert!(neverallow::check_always(&bad, &env).is_err(), "a lint-off admission still refuses it");
         assert!(neverallow::check_always(&row(&[slot, nic]), &env).is_ok());
@@ -7343,6 +7426,8 @@ mod format_version;
 // The reserved CAPS.TOML keys, the effect-raise rule and the lx USB region.
 #[cfg(test)]
 mod reserved_keys;
+#[cfg(test)]
+mod wake_sets;
 
 // SUBTREE-POLICY: the shell's `[policy.shjobs]` row in the built-in topology.
 #[cfg(test)]
@@ -8171,6 +8256,42 @@ mod decisd_seal_mark_tests {
     }
 }
 
+/// **`export_decisions` is a Domain's own opt-in.** Absent, a row exports
+/// nothing; `true` survives the emitter; a value that is not a bool, or a row
+/// that says it twice, is refused. The gateways' rows of the built-in topology
+/// opt in (their receipts are their own decisions) and no other row does.
+#[cfg(test)]
+mod export_decisions_tests {
+    use azos_topology::{default_minimal, parse_caps, ParseError, Topology};
+
+    fn parse(text: &'static [u8]) -> (Box<Topology<'static>>, Result<(), ParseError>) {
+        let mut t = Box::new(Topology::empty());
+        let r = parse_caps(text, &mut t);
+        (t, r)
+    }
+
+    #[test]
+    fn export_opt_in_per_row() {
+        let (t, r) = parse(b"format = 1\n[task.APP.ELF]\nclass = \"best_effort\"\npriority = 20\ncaps = []\n");
+        assert_eq!(r, Ok(()));
+        assert!(!t.tasks()[0].export_decisions, "absent is no export");
+        let (t, r) = parse(b"format = 1\n[task.APP.ELF]\nclass = \"best_effort\"\npriority = 20\nexport_decisions = true\ncaps = []\n");
+        assert_eq!(r, Ok(()));
+        assert!(t.tasks()[0].export_decisions);
+        let mut text = String::new();
+        azos_topology::emit::emit_caps(&t, &azos_topology::parser::Binding::default(), &mut text).unwrap();
+        assert!(text.contains("export_decisions = true"), "{text}");
+        let twice = b"format = 1\n[task.APP.ELF]\nclass = \"best_effort\"\npriority = 20\nexport_decisions = true\nexport_decisions = false\ncaps = []\n";
+        assert_eq!(parse(twice).1, Err(ParseError::BadValue));
+        let not_bool = b"format = 1\n[task.APP.ELF]\nclass = \"best_effort\"\npriority = 20\nexport_decisions = 1\ncaps = []\n";
+        assert!(parse(not_bool).1.is_err());
+        for row in default_minimal().tasks() {
+            let gateway = [&b"ZENOHD.ELF"[..], b"MCPD.ELF"].contains(&row.name.as_bytes());
+            assert_eq!(row.export_decisions, gateway, "{:?}", core::str::from_utf8(row.name.as_bytes()));
+        }
+    }
+}
+
 /// The auditor role (Kconfig `AUDIT`) and the reference auditor's row
 /// (Kconfig `USERSPACE_AUDREF`). Run with the option on and off (gate row
 /// `auditor(role)`).
@@ -8266,7 +8387,7 @@ mod auditor_tests {
 // The contract levels this suite was reviewed against (tools/lint/api_surface.py).
 const _: () = assert!(azos_arch_api::API_LEVEL == 2);
 const _: () = assert!(azos_drv_api::API_LEVEL == 1);
-const _: () = assert!(azos_devif::API_LEVEL == 2);
-const _: () = assert!(azos_hwbus::API_LEVEL == 1);
+const _: () = assert!(azos_devif::API_LEVEL == 3);
+const _: () = assert!(azos_hwbus::API_LEVEL == 2);
 const _: () = assert!(azos_idl::API_LEVEL == 1);
-const _: () = assert!(azos_topology::API_LEVEL == 3);
+const _: () = assert!(azos_topology::API_LEVEL == 4);

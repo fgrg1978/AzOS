@@ -25,8 +25,15 @@ config SH_START_TIMEOUT_S
 config CONSOLE_LOGIN
     bool "Console login: the native shell starts only after a secure-attention login"
     depends on !MICRO
+    default y if !DEV_RELAXED_ACCESS && CONSOLE_PROGRAM_SH
     default n
     help
+      Default y outside the development profile (DEV_RELAXED_ACCESS) where the
+      native shell is the console program: a console that anyone at a keyboard
+      or a serial line can type into is a door. With no [login.NAME] row
+      nobody is enrolled and the shell starts as with this off, so the default
+      locks nothing out until a signed topology enrols a user.
+
       The console is entered through LOGIND.ELF (userspace/services/logind)
       and the terminal server's secure-attention chord (Ctrl+Alt+Del on a
       keyboard, LOGIN_SAK_SERIAL_BYTE on a serial line). The chord belongs
@@ -57,7 +64,8 @@ config CONSOLE_LOGIN
       service that does not answer keeps the console locked; without it a
       service that is down cannot take the console.
 
-      n: the shell starts at boot and nothing asks for a credential.
+      n: the shell starts at boot and nothing asks for a credential (the
+      development profile's default).
 
       The rows of `[login.NAME]` are also the SSH server's accounts: a
       credential key listed there logs in on the console, an ssh key logs in

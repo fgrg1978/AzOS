@@ -141,6 +141,7 @@ pub fn install_policy(key: domain::Key, row: &str) {
     domain::set_policy(key, own, down);
     let r = azos_topology::get().and_then(|t| t.tasks().iter().find(|r| r.name.as_bytes() == row.as_bytes()).copied());
     domain::set_security_boundary(key, r.is_some_and(|r| r.security_boundary));
+    domain::set_export_decisions(key, r.is_some_and(|r| r.export_decisions));
     if azos_limits::TIME_PROTECTION {
         domain::set_time_protection(key, r.is_some_and(|r| r.time_protection));
     }

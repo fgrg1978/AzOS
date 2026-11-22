@@ -226,8 +226,9 @@ pub const ALT_CEILING: u64 = 3;
 /// offer: the call was admitted and answered; the record says it was late.
 pub const ALT_LATE: u64 = 4;
 
-/// A refused call: the receipt (the `call-admission` record's id, 0 when
-/// this build stores records nowhere) and the counter-offer.
+/// A refused call: the receipt (the caller's Domain's id for the
+/// `call-admission` record, `azos_sched::domain::hand_out`; 0 when this build
+/// stores records nowhere or hands out none) and the counter-offer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refused {
     pub receipt: u64,
@@ -273,21 +274,21 @@ pub const fn admit_rule(now: u64, deadline: u64, server: ServerSc, lent: Option<
 
 /// Rule 4 with its receipt: [`admit_rule`], and on a refusal one
 /// `call-admission` record (subject the caller, numbers `[deadline, alt
-/// value, kind << 32 | server_tid]`) whose id is the receipt.
+/// value, kind << 32 | server_tid]`) and the caller's receipt for it.
 pub fn admit(
     now: u64, deadline: u64, server: ServerSc, lent: Option<Lent>, caller_tid: u32, server_tid: u32,
 ) -> Result<(), Refused> {
     match admit_rule(now, deadline, server, lent) {
         Ok(()) => Ok(()),
         Err(alt) => {
-            let receipt = azos_decision::record_keyed(
+            let seq = azos_decision::record_keyed(
                 Rule::CallAdmission,
                 Verdict::Refuse,
                 caller_tid,
                 crate::handlers::durable_bucket(caller_tid),
                 [deadline, alt.value(), alt.kind() << 32 | server_tid as u64],
             );
-            Err(Refused { receipt, alt })
+            Err(Refused { receipt: crate::handlers::receipt(caller_tid, seq), alt })
         }
     }
 }
@@ -355,14 +356,14 @@ pub fn chain(now: u64, asked: u64, ceiling: u64, caller_tid: u32, server_tid: u3
         return Err(Chain::Expired);
     }
     effective(asked, ceiling).map_err(|alt| {
-        let receipt = azos_decision::record_keyed(
+        let seq = azos_decision::record_keyed(
             Rule::CallAdmission,
             Verdict::Refuse,
             caller_tid,
             crate::handlers::durable_bucket(caller_tid),
             [asked, ceiling, alt.kind() << 32 | server_tid as u64],
         );
-        Chain::Over(Refused { receipt, alt })
+        Chain::Over(Refused { receipt: crate::handlers::receipt(caller_tid, seq), alt })
     })
 }
 

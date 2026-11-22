@@ -84,6 +84,13 @@ port-doorbell-canary = []
 # Gate canary (ipc-tests `port`): a Domain's end is queued on the port's bounded queue, where a full one drops it, not kept in the binding's slot.
 domain-gone-queued-canary = []
 port-bell-leak-canary = []
+# `port.rs`'s lock canaries: every port lock sits behind one shared lock
+# (`ports_share_no_lock`), and a
+# released port lock publishes no hints (`scan_hints_name_the_port`).
+port-global-lock-canary = []
+port-hints-stale-canary = []
+# A port slot is not aligned to a cache line (`slots_own_their_cache_lines`).
+port-slot-unaligned-canary = []
 port-bells-shared-canary = []
 # The pulled `memobj.rs`'s canaries (host suites; never enabled in a build).
 memobj-move-keeps-map-canary = ["azos_mm/memobj-move-keeps-map-canary"]
@@ -183,8 +190,12 @@ cap-close-no-gen-canary = []
 ioring-unknown-op-invalid-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 confirm-evaluated-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap.rs.
+sticky-badge-dropped-canary = []
 # Pulled in by #[path] from crates/core/ipc/src/endpoint.rs.
 endpoint-find-then-create-canary = []
+# Pulled in by #[path] from crates/core/caps/src/authority_policy.rs.
+console-authority-canary = []
 
 [dependencies]
 azos_common = { path = "../../../../../crates/core/common" }

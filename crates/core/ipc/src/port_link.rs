@@ -6,7 +6,7 @@
 //! types 0 and 1) stores one [`PortLink`] in its own pool entry, read in the
 //! hold its producer path already takes. After that hold is released the
 //! producer hands the link to `port::port_signal`, which compares all three
-//! fields inside the `PORTS` hold that marks the source pending: a link to a
+//! fields inside the port lock hold that marks the source pending: a link to a
 //! destroyed port, to another incarnation of its index, or to a slot that no
 //! longer holds this object signals nothing.
 //!

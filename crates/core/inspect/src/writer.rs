@@ -71,6 +71,11 @@ impl<'a> Writer<'a> {
         self.w[H_STAMP].store(v, Ordering::Release);
     }
 
+    /// The region this writer writes, to read it back.
+    pub fn region(&self) -> Region<'a> {
+        Region::from_atomics(self.w)
+    }
+
     /// Set a `u64` node.
     pub fn set_u64(&self, id: NodeId, v: u64) -> Result<(), Error> {
         let (kind, _, off) = self.meta(id)?;
@@ -107,6 +112,29 @@ impl<'a> Writer<'a> {
         }
         let b = &b[..b.len().min((words - 1) * 8)];
         self.with_seq(id, || self.put_str(off, words, b))
+    }
+
+    /// [`set_bytes`](Self::set_bytes) for bytes already in little-endian
+    /// words: the node holds `words` as its bytes (`8 * words.len()`, cut at
+    /// its capacity) and the rest of its words are zeroed.
+    pub fn set_bytes_words(&self, id: NodeId, words: &[u64]) -> Result<(), Error> {
+        let (kind, n, off) = self.meta(id)?;
+        if kind != Kind::Bytes {
+            return Err(Error::WrongKind);
+        }
+        let words = &words[..words.len().min(n - 1)];
+        self.with_seq(id, || {
+            let base = self.lay.value_word(off);
+            let len = if cfg!(feature = "bytes-words-len-canary") { words.len() } else { words.len() * 8 };
+            self.w[base].store(len as u64, Ordering::Relaxed);
+            let body = &self.w[base + 1..base + n];
+            for (d, v) in body.iter().zip(words) {
+                d.store(*v, Ordering::Relaxed);
+            }
+            for d in &body[words.len()..] {
+                d.store(0, Ordering::Relaxed);
+            }
+        })
     }
 
     /// Set a histogram node: `b` is the first buckets, the rest are zeroed.
@@ -160,15 +188,15 @@ impl<'a> Writer<'a> {
     }
 
     fn put_str(&self, off: u32, words: usize, b: &[u8]) {
-        self.w[self.lay.value_word(off)].store(b.len() as u64, Ordering::Relaxed);
-        for i in 0..words - 1 {
+        let base = self.lay.value_word(off);
+        self.w[base].store(b.len() as u64, Ordering::Relaxed);
+        let mut chunks = b.chunks(8);
+        for d in &self.w[base + 1..base + words] {
             let mut chunk = [0u8; 8];
-            let from = i * 8;
-            if from < b.len() {
-                let n = (b.len() - from).min(8);
-                chunk[..n].copy_from_slice(&b[from..from + n]);
+            if let Some(c) = chunks.next() {
+                chunk[..c.len()].copy_from_slice(c);
             }
-            self.w[self.lay.value_word(off + 1 + i as u32)].store(u64::from_le_bytes(chunk), Ordering::Relaxed);
+            d.store(u64::from_le_bytes(chunk), Ordering::Relaxed);
         }
     }
 

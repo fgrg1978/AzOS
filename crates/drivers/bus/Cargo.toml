@@ -7,6 +7,10 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
+# A foreign driver environment's class servers bind devices on the hardware
+# bus (`azos_hwbus/foreign`); its table is the environment's. Turned on by the
+# syscall crate's `lx-loader` (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON).
+foreign-drivers = ["azos_hwbus/foreign"]
 # The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` (Kconfig SOC_STARFIVE, SOC_SPACEMIT).
 starfive = []
 spacemit = []
