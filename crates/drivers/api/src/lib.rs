@@ -1,27 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! AZOS driver class traits — pure `no_std`, host-compatible.
+//! Driver class traits, with no RISC-V in the crate, so host `cargo test`
+//! (`--target aarch64-apple-darwin`) can build them.
 //!
-//! It has zero RISC-V dependencies so it compiles and runs unit
-//! tests on the host (`cargo test --target aarch64-apple-darwin`).
+//! The impls are `azos_drv_<class>` under `crates/drivers/<class>`, one crate
+//! per class. They pull RISC-V asm through `azos_arch` and do not compile on
+//! the host, which is why the traits and types live here.
 //!
-//! # Crate split rationale
-//!
-//! - `azos_drv_api` (this crate) — types and class traits only.
-//!   Host-testable.
-//! - `azos_drv_<class>` (`crates/drivers/<class>`) — the in-kernel driver
-//!   impls, one crate per driver class. They cannot compile for the host
-//!   because they pull RISC-V asm via `azos_arch`.
-//!
-//! The split lets the framework surface evolve under host
-//! coverage while the impls stay no-std and target-specific.
-//!
-//! # Class traits
-//!
-//! One module per driver class that has a trait today: [`block`],
-//! [`console`], [`net`]; [`recovery`] is what the block and network drivers
-//! do when their device stops answering. The other classes are IDL interfaces
-//! (`azos_devif`), served by a kernel host or on an endpoint.
+//! [`block`], [`console`], and [`net`] are the classes with a trait.
+//! [`recovery`] is what a block or network driver does when its device stops
+//! answering. The other classes are IDL interfaces (`azos_devif`), served by
+//! a kernel host or on an endpoint.
 
 #![no_std]
 #![forbid(unsafe_code)]
