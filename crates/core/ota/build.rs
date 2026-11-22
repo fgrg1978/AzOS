@@ -1,24 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! OT05 — embed the production public key at compile time.
+//! Embed the production public key at compile time.
 //!
-//! Reads `tools/keys/prod_pub.bin` (the raw public key of the configured
-//! signature algorithm, `azos_crypto::sig::SigAlg::CONFIGURED`) and emits its bytes as a
-//! Rust slice to `$OUT_DIR/secure_boot_pubkey.rs`. The crate `include!()`s
-//! that file from `secure_boot.rs`, which checks the length against the
-//! algorithm's (`azos_crypto::sig::key_array`) and fails the build on a
-//! mismatch. If the file is missing (typical for dev builds and CI), the slice
-//! is empty and the key all zeros — the kernel treats that as "no trusted key"
-//! → BootTrust::Unverified.
+//! `tools/keys/prod_pub.bin` (or `PROD_PUBKEY_PATH`) is the raw public key of
+//! `azos_crypto::sig::SigAlg::CONFIGURED`. Its bytes go to
+//! `$OUT_DIR/secure_boot_pubkey.rs`, which `secure_boot.rs` `include!`s and
+//! checks with `azos_crypto::sig::key_array`. A missing file leaves an empty
+//! slice, all zeros. The kernel treats that as no trusted key
+//! (`BootTrust::Unverified`).
 //!
-//! Override path with PROD_PUBKEY_PATH env var if you need a different key
-//! per build (e.g. staging vs production fleets).
-//!
-//! WHY this is here, not a feature flag:
-//! - A feature flag would force every developer to pass `--features prod-key`,
-//!   easy to forget. Reading a file is automatic and explicit.
-//! - The build artifact captures which key is embedded — the kernel binary
-//!   can be reproduced byte-for-byte from the same prod_pub.bin.
+//! A file beats a feature flag. Nobody has to remember `--features prod-key`,
+//! and the binary records which `prod_pub.bin` was embedded.
 
 use std::env;
 use std::fs;
@@ -29,8 +21,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let dest = out_dir.join("secure_boot_pubkey.rs");
 
-    // Default: tools/keys/prod_pub.bin relative to this crate.
-    // ota crate is at crates/core/ota/, so up three levels = repo root.
+    // tools/keys/prod_pub.bin, three levels up from this crate.
     let manifest_dir = env::var("CARGO_MANIFEST_DIR")
         .expect("CARGO_MANIFEST_DIR not set");
     let default_path = PathBuf::from(&manifest_dir)
@@ -40,17 +31,16 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or(default_path);
 
-    // A missing path is always stale to cargo, so a tree without the key would
-    // rebuild this crate and the kernel on every build: watch the directory it
-    // would appear in instead.
+    // Cargo treats a missing path as always stale. Watch the directory the
+    // key would land in, or every kernel build reruns this script.
     let watched = if key_path.exists() { Some(key_path.as_path()) } else { key_path.parent() };
     if let Some(p) = watched {
         println!("cargo:rerun-if-changed={}", p.display());
     }
     println!("cargo:rerun-if-env-changed=PROD_PUBKEY_PATH");
 
-    // Quiet fallback to no key — typical for dev builds; a release build refuses
-    // it below. The kernel logs "[SEC] WARNING: dev key embedded" at runtime.
+    // No file means no key. Fine for a dev build. A release build refuses it
+    // below. The kernel logs "[SEC] WARNING: dev key embedded" at runtime.
     let bytes = fs::read(&key_path).unwrap_or_default();
     refuse_unfit_key_in_release(&manifest_dir, &bytes);
     if !bytes.is_empty() {
@@ -66,9 +56,8 @@ fn main() {
     }
     writeln!(out, "];").unwrap();
 
-    // The root key of the update key set: ROOT_PUBKEY_PATH, else tools/keys/root_pub.bin
-    // (a production fleet's offline root; absent here, so no record is accepted). Dev and
-    // test builds name tools/keys/test_root_pub.bin.
+    // Update-set root: ROOT_PUBKEY_PATH, else tools/keys/root_pub.bin.
+    // Absent means no record is accepted. Dev builds point at test_root_pub.bin.
     let root_path = env::var("ROOT_PUBKEY_PATH").map(PathBuf::from).unwrap_or_else(|_| {
         PathBuf::from(&manifest_dir).join("..").join("..").join("..").join("tools").join("keys").join("root_pub.bin")
     });
@@ -94,12 +83,14 @@ fn main() {
     writeln!(out, "];").unwrap();
 }
 
-/// The module key, the anchor of native `.az` modules: MODULE_PUBKEY_PATH (`none`: no key), else
-/// the fleet's tools/keys/module_pub.bin, else, with feature `dev-module-key` (a QEMU kernel),
-/// tools/keys/test_module_pub.bin. A key named and not there is a build error, and so is no key
-/// at all in an image that admits native modules (Kconfig AZ_MODULES): the key set's genesis value
-/// binds the module key, so a build never loses one silently. A module key with the bytes of the
-/// update key or of a topology key is a build error: no key serves two roles.
+/// Module key for native `.az` modules.
+///
+/// `MODULE_PUBKEY_PATH` of `none` means no key. Otherwise the fleet file
+/// `tools/keys/module_pub.bin`, or `test_module_pub.bin` when `dev-module-key`
+/// is on (a QEMU kernel). A named key that is missing fails the build. So does
+/// no key at all when Kconfig `AZ_MODULES` is on: the key set's genesis value
+/// binds this key, and a build must not drop it quietly. The same bytes as the
+/// update key or a topology key also fail the build. One key, one role.
 fn module_key(manifest_dir: &str, update: &[u8]) -> Vec<u8> {
     let keys_dir = PathBuf::from(manifest_dir).join("../../../tools/keys");
     println!("cargo:rerun-if-env-changed=MODULE_PUBKEY_PATH");
@@ -146,7 +137,7 @@ fn module_key(manifest_dir: &str, update: &[u8]) -> Vec<u8> {
     key
 }
 
-/// A bare image whose configuration admits native modules (Kconfig AZ_MODULES).
+/// Bare image with Kconfig `AZ_MODULES` on.
 fn admits_modules(manifest_dir: &str) -> bool {
     let bare = env::var("CARGO_CFG_TARGET_OS").map(|o| o == "none" || o == "azos").unwrap_or(false);
     bare && env::var_os("KCONFIG_CONFIG").is_some()
@@ -154,7 +145,7 @@ fn admits_modules(manifest_dir: &str) -> bool {
             .is_some_and(|m| m.values().any(|v| v == "y"))
 }
 
-/// A bare image of a BUILD_TYPE_RELEASE or BUILD_TYPE_CERTIFIABLE configuration.
+/// Bare image of `BUILD_TYPE_RELEASE` or `BUILD_TYPE_CERTIFIABLE`.
 fn release_build() -> bool {
     let bare = env::var("CARGO_CFG_TARGET_OS").map(|o| o == "none" || o == "azos").unwrap_or(false);
     let Ok(config) = env::var("KCONFIG_CONFIG") else { return false };
@@ -165,9 +156,9 @@ fn release_build() -> bool {
 
 include!("release_key.rs");
 
-/// A release or certifiable image trusts the fleet's key and nothing else
-/// (Kconfig BUILD_TYPE): `release_key_refusal`, by content, so a copy under
-/// another name is refused too. Host builds are not images.
+/// A release or certifiable image (`BUILD_TYPE`) may embed only the fleet key.
+/// [`release_key_refusal`] compares bytes, so a renamed copy is refused too.
+/// Host builds are not images.
 fn refuse_unfit_key_in_release(manifest_dir: &str, key: &[u8]) {
     println!("cargo:rerun-if-env-changed=KCONFIG_CONFIG");
     let bare = env::var("CARGO_CFG_TARGET_OS").map(|o| o == "none" || o == "azos").unwrap_or(false);
