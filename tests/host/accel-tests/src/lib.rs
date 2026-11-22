@@ -275,7 +275,7 @@ mod serve_tests {
     }
 
     fn server() -> Server<Soft, 4> {
-        Server::new(SOFT, LIM)
+        Server::new(soft(), LIM)
     }
 
     fn submit(c: &Client, j: &Job) {
