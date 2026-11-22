@@ -58,7 +58,7 @@ crates/core/pkg	2831	580	183	59	290
 crates/core/records	424	55	15	20	212
 crates/core/recovery	2372	183	95	112	164
 crates/core/relobj	1578	178	86	60	205
-crates/core/rings	3233	558	316	171	323
+crates/core/rings	3131	495	284	164	301
 crates/core/safety-list	237	39	7	4	211
 crates/core/sched	41863	9693	1723	3913	366
 crates/core/sched-core	1162	233	17	20	232
