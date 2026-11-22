@@ -323,7 +323,8 @@ tests/fuzz/net-fuzz/**	net-stack
 Documentation/network.md	net-stack
 tools/dev/tftp_serve.py	net-stack
 tools/bench/{net_lane_*,vsbench_tcp_*}	bench
-tools/gate/{netboot,link_peer.py,qemu_tap.py}	net-stack
+tools/gate/{netboot,link_peer.py}	net-stack
+tools/gate/qemu_tap.py	gate
 tools/gate/netboot/**	net-stack
 tools/gate/{ipv6_fw_row.sh,ipv6_tcp_row.sh}	net-stack
 # crypto
@@ -521,3 +522,6 @@ tests/host/usb-cdc-tests/**	usb-net
 crates/fs/src/fat32.rs	fs-fat
 tools/gate/**	gate
 tools/lint/api/arch_api.tsv	arch-hal
+Cargo.toml	build-gate
+Cargo.lock	build-gate
+rust-toolchain.toml	build-gate
