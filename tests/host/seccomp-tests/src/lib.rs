@@ -1546,6 +1546,11 @@ mod image_profiles {
             // The device logic, shared with nothing that makes a syscall.
             src!("crates/drivers/virtio-rng/src/lib.rs"),
         ]),
+        ("ACCEL.ELF", Lang::Rust, &[
+            src!("userspace/tests/accel/src/main.rs"),
+            // The contract and the software backend make no syscalls.
+            src!("crates/core/accel/src/serve.rs"),
+        ]),
         ("HIDDRV.ELF", Lang::Rust, &[
             src!("userspace/drivers/hid_drv/src/main.rs"),
             // The class logic and the boundary, shared with the kernel placement:
