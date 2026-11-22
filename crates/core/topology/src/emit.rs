@@ -128,6 +128,38 @@ fn perm_letters(p: azos_abi::cap::CapPerms) -> ([u8; 6], usize) {
     (b, n)
 }
 
+/// A root row's `wake_closure`: the rows its wake set thaws, which the
+/// kernel takes as signed. The declared one when the topology has it, else
+/// the closure over the call grants (`Topology::wake_closure`).
+fn emit_closure<W: Write>(topo: &Topology<'_>, t: &crate::types::TaskSpec<'_>, out: &mut W) -> Result<(), EmitError> {
+    if !topo.wakes().iter().any(|w| w.root == t.name) {
+        return Ok(());
+    }
+    let Some(root) = topo.tasks().iter().position(|x| x.name == t.name) else { return Ok(()) };
+    let set = match topo.closure_of(t.name.as_bytes()) {
+        Some(c) => {
+            let mut s = [0u64; crate::types::WAKE_SET_WORDS];
+            for n in c.rows() {
+                if let Some(i) = topo.tasks().iter().position(|x| x.name == *n) {
+                    s[(i + 1) / 64] |= 1 << ((i + 1) % 64);
+                }
+            }
+            s
+        }
+        None => topo.wake_closure(root),
+    };
+    let rows = topo.tasks().iter().enumerate().filter(|(i, _)| set[(i + 1) / 64] & (1 << ((i + 1) % 64)) != 0);
+    if rows.clone().count() > crate::types::WAKE_CLOSURE_MAX {
+        return Err(EmitError::Unrepresentable);
+    }
+    write!(out, "wake_closure = [")?;
+    for (k, (_, x)) in rows.enumerate() {
+        write!(out, "{}\"{}\"", if k == 0 { "" } else { ", " }, quoted(&x.name)?)?;
+    }
+    writeln!(out, "]")?;
+    Ok(())
+}
+
 /// Write `CAPS.TOML`: `format` and `format_minor`, the [`Binding`] keys `binding` carries
 /// (`device`, `counter`, `sched_sha256`; its `format` and `minor` are ignored), one
 /// `[task.NAME]` per row in order (its grants in order), then
@@ -172,6 +204,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if t.restart != RestartPolicy::OnFailure { writeln!(out, "restart = \"{}\"", t.restart.as_str())?; }
         if !t.abi.is_native() { writeln!(out, "abi = \"{}\"", t.abi.name())?; }
         if t.timer_slack { writeln!(out, "timer_slack = true")?; }
+        #[cfg(feature = "foreign-drivers-lx")]
         if !t.lx_class.is_empty() { writeln!(out, "lx_class = \"{}\"", quoted(&t.lx_class)?)?; }
         if t.place.host != Host::Ring3 { writeln!(out, "place = \"{}\"", t.place.host.as_str())?; }
         if t.place.stateless { writeln!(out, "stateless = true")?; }
@@ -186,6 +219,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if t.time_protection { writeln!(out, "time_protection = true")?; }
         if t.mem_pages_max != 0 { writeln!(out, "mem_pages_max = {}", t.mem_pages_max)?; }
         if t.auditor { writeln!(out, "auditor = true")?; }
+        if t.export_decisions { writeln!(out, "export_decisions = true")?; }
         let imports = topo.imports_of(t);
         if !imports.is_empty() {
             write!(out, "imports = [")?;
@@ -203,6 +237,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
             writeln!(out, "]")?;
         }
         if t.receives_dir { writeln!(out, "receives_dir = true")?; }
+        emit_closure(topo, t, out)?;
         let exports = topo.exports_of(t);
         if !exports.is_empty() {
             write!(out, "export = [")?;
@@ -229,6 +264,12 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
             }
             if c.ops != 0 {
                 write!(out, ", ops = {}", c.ops)?;
+            }
+            let thaws = topo.wakes().iter().find(|w| {
+                w.kind != crate::types::WakeKind::Timer && w.holder == t.name && w.target == c.target
+            });
+            if let Some(w) = thaws {
+                write!(out, ", thaws = \"{}\"", quoted(&w.root)?)?;
             }
             writeln!(out, " }},")?;
         }
@@ -476,6 +517,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if x.restart != y.restart { return Some("task restart"); }
         if x.abi != y.abi { return Some("task abi"); }
         if x.timer_slack != y.timer_slack { return Some("task timer_slack"); }
+        #[cfg(feature = "foreign-drivers-lx")]
         if x.lx_class != y.lx_class { return Some("task lx_class"); }
         if x.place != y.place { return Some("task placement"); }
         if x.shadow != y.shadow { return Some("task shadow"); }
@@ -487,6 +529,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if x.time_protection != y.time_protection { return Some("task time_protection"); }
         if x.mem_pages_max != y.mem_pages_max { return Some("task mem_pages_max"); }
         if x.auditor != y.auditor { return Some("task auditor"); }
+        if x.export_decisions != y.export_decisions { return Some("task export_decisions"); }
         if topo_imports_differ(a, b, x, y) { return Some("task imports"); }
         if topo_receives_differ(a, b, x, y) { return Some("task receives"); }
         if x.receives_dir != y.receives_dir { return Some("task receives_dir"); }
@@ -664,6 +707,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
     if a.boot_chain() != b.boot_chain() { return Some("boot_chain"); }
     if a.islands() != b.islands() { return Some("island"); }
     if a.activities() != b.activities() { return Some("activity"); }
+    if a.wakes() != b.wakes() || a.wakes().iter().any(|w| a.wake_set(w) != b.wake_set(w)) { return Some("wake"); }
     if a.numa_nodes() != b.numa_nodes() { return Some("numa"); }
     if a.envelopes() != b.envelopes() { return Some("envelope"); }
     if a.rtc() != b.rtc() { return Some("rtc"); }
@@ -772,6 +816,9 @@ fn emit_format8<W: Write>(topo: &Topology<'_>, out: &mut W) -> Result<(), EmitEr
         writeln!(out, "task = \"{}\"", quoted(&r.task)?)?;
         writeln!(out, "trigger = \"{}\"", r.trigger.as_str())?;
         if r.period_ms != 0 { writeln!(out, "period_ms = {}", r.period_ms)?; }
+        if topo.wakes().iter().any(|w| w.kind == crate::types::WakeKind::Timer && w.holder == r.task) {
+            writeln!(out, "wakes = true")?;
+        }
     }
     for r in topo.numa_nodes() {
         writeln!(out)?;

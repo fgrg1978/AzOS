@@ -318,10 +318,11 @@ pub const OP_NOP: u16 = 0;
 /// interface ran carries `CQE_F_REFUSED` and leaves the window as it was.
 pub const OP_CALL: u16 = 14;
 /// What an [`OP_CALL`] entry refused before its interface ran, for a reason a
-/// receipt can name, leaves in its message window: word 0 the id of the
-/// decision record (the receipt, `why` resolves it), word 1 the kind of what
-/// was refused, word 2 its value, the
-/// rest zeros. A refusal with no receipt leaves the window as ring 3 wrote it.
+/// receipt can name, leaves in its message window: word 0 the receipt (the
+/// ring owner's Domain's own id for the decision record, as
+/// `vdso::VTP_LAST_DECISION`; never the record's own id), word 1 the kind of
+/// what was refused, word 2 its value, the rest zeros. A refusal with no
+/// receipt leaves the window as ring 3 wrote it.
 pub const CALL_REFUSED_WORDS: usize = 3;
 /// Words of an [`OP_CALL`] message: the message descriptor's inline words.
 pub const CALL_WORDS: usize = crate::ipc_msg::MSG_WORDS_MAX;

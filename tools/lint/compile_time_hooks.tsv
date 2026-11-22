@@ -38,6 +38,7 @@ captest-row	pending	adds rows to the built-in topology (crates/core/topology/src
 chaos-storm-canary	hot	crates/core/sched/src/scheduler/mod.rs: chaos_deadline, on the timer arm path of every tick, in a crate `canary!` does not reach
 cmdline-init-canary	secure-boot	kernel/src/console_mode.rs: the check it breaks exists only under secure-boot-enforced
 commander-exit-nostop-canary	host-shared	crates/core/devhost/src/motor_commander.rs, also built by tests/host/syscall-tests with this feature
+compmgr-budget-canary	const	crates/core/topology/src/builder.rs: the const COMPMGR_MEM_PAGES the manager's built-in row takes, also built by tests/host/topology-tests with this feature
 foreign-resume-skips-load-canary	host-shared	kernel/src/trap/foreign.rs (the return to user mode), also built by tests/host/trap-tests with this feature
 call-deadline-handoff-canary	host-shared	crates/core/devif/src/call_slot.rs (a const-foldable fn): devif-tests builds the same source with this feature
 call-wait-always-timed-canary	host-shared	crates/core/devif/src/call_slot.rs (a const-foldable fn): devif-tests builds the same source with this feature
@@ -64,6 +65,8 @@ deadline-refusal-canary	pending	adds rows to the built-in topology (crates/core/
 demand-region-canary	hot	crates/core/mm/src/vmm_fault.rs: the page-table walk
 dhcp-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
 disk-part-row	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
+freezer-irq-ignored-canary	hot	crates/core/sched/src/freezer.rs: the interrupt top half asks it on every delivery while a suspend freezes
+freezer-no-park-canary	hot	crates/core/sched/src/freezer.rs: the freeze point every return to user mode passes while a suspend freezes
 dispatch-skip-class-canary	hot	crates/core/sched/src/classes.rs: the class set of the walk every context switch takes
 dma-contig-canary	pending	
 drv-contain-smoke	pending	
@@ -352,6 +355,7 @@ vdso-entry-check-canary	hot	crates/core/syscall/src/handlers.rs: the syscall ent
 vdso-write-canary	hot	crates/core/mm/src/vmm.rs: the page-table walk
 vdso-write-window	pending	
 virtio-input-canary	pending	
+decision-metrics-public-canary	host-shared	kernel/src/boot/inspect_metrics.rs, the host row runs tests/host/inspect-tests with this feature
 wake-public-tid-canary	host-shared	kernel/src/boot/inspect_metrics.rs, the host row runs tests/host/inspect-tests with this feature
 wdt-sim	pending	
 writev-per-segment-canary	pending	

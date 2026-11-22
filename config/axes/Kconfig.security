@@ -149,8 +149,34 @@ config INFER_MODEL_SIG_REQUIRED
 
       n: the policy file is used unverified.
 
+config DEV_RELAXED_ACCESS
+    bool "Development access: no console lockdown, no console login, the MCP operator warrant on the console"
+    depends on BUILD_TYPE_DEV && SECURITY_GENERAL
+    default y
+    help
+      The development profile of the access defaults. A release build meets
+      an attacker that tries the doors first: the console, the SSH port and
+      the MCP bridge's enrolment. So they start shut:
+
+        CONSOLE_LOCKDOWN        default y where a ring-3 shell is the console (no kernel console, no privileged shell)
+        CONSOLE_LOGIN           default y (the shell is behind a login)
+        MCP_OPERATOR_WARRANT_CONSOLE  default n (the operator's warrant is not printed)
+
+      SSHD is off in every profile, and where it is on its row starts only
+      with a [login.NAME] row, even in development.
+
+      On a development image (BUILD_TYPE_DEV) with the base security posture
+      this option is y by default and turns the three the other way, so a QEMU
+      row can drive the shell and the bridge without enrolling a user. The image says so at every boot with a loud
+      `[SECURITY] DEVELOPMENT ACCESS` banner. It exists only under
+      BUILD_TYPE_DEV and the General posture: Hardened and above, a release
+      and a certifiable image cannot have it, whatever else the .config says.
+
+      Cost: none; it moves three defaults and one banner line.
+
 config CONSOLE_LOCKDOWN
     bool "Production console lockdown: no kernel console, unprivileged user shell"
+    default y if !DEV_RELAXED_ACCESS && !MICRO && !CONSOLE_PROGRAM_NONE
     default n
     help
       Under this option the in-kernel recovery console (RECOVERY_CONSOLE) is
@@ -171,20 +197,22 @@ config CONSOLE_LOCKDOWN
       The authority table (crates/core/caps/src/authority_policy.rs) is
       unchanged by this option for ring 3: a typed syscall checks the
       calling image's own capability on every build. For the recovery
-      console it names `reboot` and `shutdown` (WRITE on the `power` endpoint, checked
-      on every build) and `config set watchdog_ms` and `ota rollback`
-      (WRITE on the `config` and `ota` endpoints, only under this option,
-      and the console would be seeded with no capability); the other
-      commands of those families are ring-3 forms. Both matter only to a build that still has the
-      recovery console, i.e. with this option off.
+      console it names `reboot`, `shutdown`, `config set`, `ota rollback`,
+      `ota recv` and `ota keys apply` (WRITE on the `power`, `config` and
+      `ota` endpoints), all checked on every build; under this option the console is seeded with
+      no capability, so each is refused. The other commands of those
+      families are ring-3 forms.
 
-      Default n: the recovery console exists (it takes the console in
-      safe mode, without SH.ELF, or when the user shell is given up
-      on), it is seeded with Cap<Motor> and WRITE on the `power`, `config` and `ota` endpoints, and the
-      two lockdown-only rows proceed unchecked. The check's predicate
-      also answers "no" during a companion-loss containment episode, so
-      enforcing those rows on every build would refuse `ota rollback`
-      in the middle of one.
+      Default y outside the development profile (DEV_RELAXED_ACCESS) where a
+      ring-3 console program exists. Not on the MCU kernel (MICRO) nor with
+      CONSOLE_PROGRAM_NONE, where the kernel shell is the console by explicit
+      choice and the lockdown would leave the image none. With the option off (the
+      development profile, or by hand) the recovery console exists (it takes
+      the console in safe mode, without SH.ELF, or when the user shell is given
+      up on) and is seeded with WRITE on the `power`, `config` and `ota`
+      endpoints. The state-changing commands of the table are checked against
+      that WRITE on every build, as `reboot` is, so a console without the
+      grant cannot change them.
 
       Cost: none on any syscall path; a production image loses the
       in-kernel console as a recovery path.

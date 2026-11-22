@@ -54,6 +54,8 @@ mod domain_tests;
 mod domain_death;
 #[cfg(test)]
 mod domain_narrow;
+#[cfg(test)]
+mod domain_receipts;
 
 // The rule a copy helper applies to a task with no user page table: a kernel
 // address is used, a user-range one is refused (pure: no arch).
@@ -3385,6 +3387,8 @@ mod wake_list_tests {
 mod marker_pte;
 #[cfg(test)]
 mod elf_walk;
+#[cfg(test)]
+mod sysimage_walk;
 
 /// A TID-directed wake whose slot changed hands after it was resolved.
 #[cfg(test)]

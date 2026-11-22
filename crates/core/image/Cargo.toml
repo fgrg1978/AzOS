@@ -33,3 +33,16 @@ elf-reloc-type-canary = []
 # image_aux adds the headers' offset to `p_vaddr` unchecked (linux-abi-tests
 # `at_phdr_survives_a_p_vaddr_at_the_top_of_the_address_space` goes red).
 image-aux-unchecked-canary = []
+# The system-image note (`elf_bounds::sysimage_served`, the walk), host rows
+# in sched-wake-tests: `sysimage-note-ignored-canary` runs a client on a
+# kernel that maps no image, `sysimage-digest-unchecked-canary` takes a note
+# of another digest, `sysimage-overlap-canary` lets a segment sit on the
+# window, `note-unknown-ignored-canary` ignores a critical note of an unknown
+# type.
+# `sysimage-boot-unverified-canary` takes a SYSIMG.ELF of any digest
+# (`elf_bounds::sysimage_file`).
+sysimage-boot-unverified-canary = []
+sysimage-note-ignored-canary = []
+sysimage-digest-unchecked-canary = []
+sysimage-overlap-canary = []
+note-unknown-ignored-canary = []

@@ -19,6 +19,9 @@ azos_bytepipe = { workspace = true }
 azos_decision = { workspace = true }
 
 [features]
+# Sealed frame runs (`sealed`): the system image's window and the Linux
+# runtime's shared segments. Off, nothing is sealed and no frame is one.
+sealed = []
 # Kconfig AZ_MODULES_KERNEL: the pool `.az` modules are loaded into ring 0 from
 # (src/vmm_kmod.rs), reserved at boot, its text flipped RW <-> RX per module.
 kmod = []
@@ -284,6 +287,8 @@ image-share-all-canary = []
 # mprotect` rows and syscall-tests `mprotect_shared` must go red.
 mprotect-shared-canary = []
 vdso-write-canary = []
+# Gate canary (syscall-tests `receipt_page`): a receipt is written into a page another task owns.
+vdso-receipt-any-owner-canary = []
 # SYSCALL_VDSO_ONLY: the vDSO code page can be unmapped (its gate row must fail).
 vdso-code-unmap-canary = []
 # Canary only (Kconfig PMM_TYPE_ZONES): `pmm::free` drops a zoned frame's tag and

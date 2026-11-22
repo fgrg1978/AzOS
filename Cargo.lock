@@ -862,6 +862,7 @@ dependencies = [
  "azos_ktest",
  "azos_limits",
  "azos_linux_abi",
+ "azos_lx_ids",
  "azos_mm",
  "azos_nav",
  "azos_net",
@@ -1034,6 +1035,14 @@ dependencies = [
  "azos_abi",
  "azos_limits_core",
  "azos_linux_abi",
+]
+
+[[package]]
+name = "azos_lx_ids"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+ "azos_hwbus",
 ]
 
 [[package]]
@@ -1453,6 +1462,7 @@ dependencies = [
  "azos_abi",
  "azos_crypto",
  "azos_decision",
+ "azos_devif",
  "azos_energy",
  "azos_hwbus_match",
  "azos_limits_sys",

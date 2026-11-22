@@ -71,8 +71,34 @@ fn main() {
     }
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rerun-if-changed=build.rs");
+    refuse_canaries_outside_dev();
     ram_region(&out);
     kaslr_link();
+}
+
+/// A cargo `*-canary` feature breaks a mechanism on purpose, for a gate row
+/// that proves its test goes red. It never belongs to a release or a
+/// certifiable image: the build stops, naming the features, unless the
+/// configuration is BUILD_TYPE_DEV. A host build, or one with no .config, is not checked.
+fn refuse_canaries_outside_dev() {
+    let Some(text) = bare_kconfig() else { return };
+    if text.lines().any(|l| l.trim() == "CONFIG_BUILD_TYPE_DEV=y") {
+        return;
+    }
+    let mut canaries: Vec<String> = env::vars()
+        .filter_map(|(k, _)| {
+            let f = k.strip_prefix("CARGO_FEATURE_")?;
+            f.ends_with("_CANARY").then(|| f.to_lowercase().replace('_', "-"))
+        })
+        .collect();
+    if !canaries.is_empty() {
+        canaries.sort();
+        panic!(
+            "canary feature(s) {} in a build that is not BUILD_TYPE_DEV: a canary breaks a \
+             mechanism on purpose and never ships in a release or certifiable image",
+            canaries.join(", ")
+        );
+    }
 }
 
 /// The Kconfig text a bare-metal kernel build reads, as

@@ -736,7 +736,8 @@ pub const SHM_MAP_PROT_WRITE: u64 = 1;
 /// per-call budget does not fit the time or the budget the caller's own
 /// reservation has left): refused before the call is queued, nothing moved,
 /// one `call-admission` record, and `*a1` holds the counter-offer
-/// (`words[0]` the record's id, the receipt; `words[1]` 1 for a deadline, 2
+/// (`words[0]` the receipt: the caller's Domain's own id for the record, as
+/// `vdso::VTP_LAST_DECISION`, 0 when none is handed out; `words[1]` 1 for a deadline, 2
 /// for a budget; `words[2]` the offered deadline in ns or budget in us;
 /// `deadline` the offered deadline); a call with a deadline lends the caller
 /// to its server (a passive server runs on the caller's reservation);

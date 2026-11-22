@@ -299,7 +299,10 @@ returns a `Refusal` carrying the `Why` and the receipt:
 
 The `Refusal::receipt` is the id of the refusal's decision record (see
 [Decision records and `why`](#decision-records-and-why)); 0 means decision
-records are off in this build, and the refusal still happened.
+records are off in this build, and the refusal still happened. It stays in the
+kernel: a reply to ring 3 carries the caller's Domain's own receipt for it
+(`hold_drive`, `spec_end`; [observability.md](observability.md)), which
+`why own` resolves.
 
 **The queues and their reserve.** The flight recorder keeps its records in one
 single-producer queue per CPU (the smaller of `LOG_QUEUES` and `NR_CPUS`: up to

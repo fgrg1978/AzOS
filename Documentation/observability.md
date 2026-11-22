@@ -203,12 +203,30 @@ what `RuleInfo::fields` names.
 - The introspection tree's admin region holds the newest 24 records whole and
   binary (`decisions/records/<n>`, `ProvenanceRecord::to_bytes`, record `id` in
   slot `id % 24`: from the ring, or the durable journal), each written where it
-  is recorded (`azos_decision::set_view_sink`); the public region has the counts
-  (`decisions/{recorded, deny_dropped}`). The admin
-  region is the one that may name a task, and a record's subject may be one.
+  is recorded (`azos_decision::set_view_sink`), and the counts
+  (`metrics/decisions/*`). The admin region is the one that may name a task, and
+  a record's subject may be one; the counts are every Domain's activity, so the
+  public region carries none of them.
 - `DECISD.ELF` serves the `Decisions` object (`userspace/lib/decisions`) over the
   `endpoint.decisions` endpoint to any row holding a call capability (`WRITE`) on
-  it. `query` lists ids matching a `Filter` (rule, verdict, subject, an
+  it. That right is the record-read authority: a caller reads every Domain's
+  decisions, so the always-on neverallow rule `decision-records-readers` refuses
+  a topology that grants it, or a right on the proxy `endpoint.rpc-decisions`,
+  to any row but the server, the named readers (`WHY.ELF`, `COMPSRV.ELF`,
+  `RPCSRV.ELF`, `ZENOHD.ELF`, `MCPD.ELF`) and the rows of the auditor role.
+  The three gateways forward records off the machine, and forward only those of
+  the Domains whose row says `export_decisions = true` in the signed topology
+  (absent: none of the Domain's records leaves the machine). This holds on the
+  read side: the kernel grants a gateway's lend right on `endpoint.decisions`
+  (`DUP`, no `READ`) with the sticky badge `azos_abi::cap::DECISIONS_EXPORT_BADGE`,
+  which every copy it derives keeps (`CapExt::STICKY`), and the server answers a
+  call that carries it from `decisions/export/<n>` alone: the admin region's view
+  of the records whose subject is a task or a Domain whose row exports (a
+  device's, a CPU's or a row's record is of no Domain and never exported). A
+  receipt resolves for such a call only to one of those records. The gateways'
+  own rows export, since the receipts they hand out are their own decisions.
+  The holders of the admin introspection region read the records directly, as
+  the server does. `query` lists ids matching a `Filter` (rule, verdict, subject, an
   exclusive `after` id) a page at a time; `get` returns one record in three parts
   (a reply holds seven words and a record is nineteen), re-asked if the slot was
   rewritten in between. On each request the server reads the records again;
@@ -221,12 +239,27 @@ what `RuleInfo::fields` names.
   seal whose `through` is
   past it, and answers sealed (which seal of the boot, which backend, or
   advisory), not yet, never (a rule the log does not carry) or unknown (the
-  ring no longer holds the record). No text is parsed on either side.
+  ring no longer holds the record). `resolve` turns a receipt into its record
+  (below). No text is parsed on either side.
+- **Receipts.** A record's id is one sequence over every Domain and never
+  reaches a task that does not hold the record-read authority. A refusal that
+  answers its caller with a receipt (the `Admission` counter-offer of
+  `SYS_IPC_CALL` and of an `OP_CALL` window, a refused `hold_drive` or
+  `spec_end`, a pledge refusal) answers with the next number of the caller's
+  Domain, from 1, and writes it to the caller's per-task vDSO page
+  (`VTP_LAST_DECISION`, beside `VTP_OWNER_TID`) when the task mapped it (Kconfig
+  `DECISION_OWN_IDS`; off, the receipt is 0). The number tells the task about
+  its own Domain only. The kernel keeps the newest `DECISION_VIEW_ROWS / 2` of
+  them with their records (`azos_decision::owned`) in the admin region
+  (`decisions/owned/<n>`), and `resolve(tid, receipt)` answers the record's id
+  for that task's receipt, never another task's. The single `-1` of a
+  capability denial carries no receipt and writes none.
 - `WHY.ELF` is the client:
 
 ```text
 why [--remote]       the latest decisions, one line each
 why ID               the chain behind decision ID
+why own TID RECEIPT  the chain behind the receipt task TID was handed
 why list [-r RULE] [-v VERDICT] [-s SUBJECT] [-a AFTER_ID]
 why crash [TID]      the minidump of a task a fault killed
 why woke [N]         the last N logged wakes with their source, Domain and age (task IDs with the admin right)
@@ -299,7 +332,6 @@ sched/{tasks_ready, tasks_blocked, tasks_running,
        rt/{...}, balance/{...}}
 memory/{page_size, pages_total, pages_free, pages_used, peak_user_pages,
         quota_refusals, budget_growths, domains}
-decisions/{recorded, deny_dropped}
 system/{version, platform}
 fs/tmpfs/{files, used_bytes, max_bytes}                    (the /tmp mount)
 devices/<handle>/{name, identity, state, driver, base, size, irq}
@@ -311,6 +343,9 @@ metrics/...                               (below)
 admin: sched/tasks/<row>/{tid, name, state, priority, parent}   (64 rows, or MAX_TASKS; tid 0: a free row)
 admin: wake/{now_us, rN}                                    (WAKE_RING_ENTRIES: the wake log with task IDs)
 admin: decisions/records/<n>                                (the newest 24 records, bytes; record id in slot id % 24)
+admin: metrics/decisions/{recorded, deny_dropped, lost, unknown_rule, by_rule/<rule name>}
+admin: decisions/export/<n>                                 (the newest 12 records of the Domains whose rows say export_decisions = true: all a gateway reads)
+admin: decisions/owned/<n>                                  (DECISION_OWN_IDS: the receipts handed to ring 3, 24 bytes each: record id, tid, Domain, receipt)
 ```
 
 The views, each its own region:
@@ -358,7 +393,6 @@ metrics/sched/{switches_voluntary, switches_preempted, migrations}
 metrics/energy/{gov/..., idle/..., domains/dN/opp}          (energy model)
 metrics/net/{packet/{delivered, dropped}, rx_drops/.., arp_txq/.., ethN/{mtu, attached, configured}}
 metrics/memory/{zones/.., zpool/..}
-metrics/decisions/{lost, unknown_rule, by_rule/<rule name>}
 metrics/syscalls/{unshown, dN/{domain, none, authority, block_wake}}   (DOMAIN_ENTRY_COUNTERS)
 metrics/storage/{written_bytes, unowned_bytes, unshown, dN/{domain, written_bytes}}
 metrics/sync/<site>/{expired, lost}                         (bounded sleeps)

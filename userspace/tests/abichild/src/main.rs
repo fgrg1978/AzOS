@@ -32,6 +32,8 @@
 //! * `udp-server IP PORT` - answers one datagram.
 //! * `foreign` - registers a foreign-ABI trap entry and runs a program that
 //!   traps three times.
+//! * `receipt` - pledges away the read class, is refused twice, and reads each
+//!   refusal's receipt from its own vDSO task page (`VTP_LAST_DECISION`).
 //! * `orphan-mid WANT`, `orphan-leaf WANT`, `orphan-sentinel ORPHAN`,
 //!   `subreaper` - the re-parenting of orphans to init or to a subreaper. Once
 //!   adopted, the orphan waits until its adopter, having listed it, starts a
@@ -118,6 +120,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         b"orphan-sentinel" => orphan_sentinel(num(2) as u32),
         b"subreaper" => subreaper(),
         b"ioport" => ioport(arg(2)),
+        b"receipt" => receipt(),
         _ => sys::exit(99),
     }
 }
@@ -614,4 +617,31 @@ fn open_root(path: &[u8], flags: sys::OpenFlags) -> isize {
 /// negative status.
 fn map_word(len: u64, prot: sys::Prot) -> isize {
     sys::mem::map_anon(len as usize, prot).map_or_else(|e| e.word(), |p| p.as_ptr() as isize)
+}
+
+/// `receipt`: a fresh Domain's two refusals, each answered in the task's own
+/// vDSO page with the Domain's own receipt, 1 then 2: never a record's id,
+/// which counts every Domain's decisions.
+fn receipt() -> ! {
+    use azos_abi::invoke::{pledge_class, CLASS_READ, DOMAIN_SELF, DOMAIN_UPTIME, PLEDGE_ALL};
+    if sys::vdso_task_map().is_err() {
+        sys::exit(RECEIPT_NO_PAGE)
+    }
+    let me = sys::vdso_task_counters().map_or(0, |c| c.owner_tid);
+    if sys::domain::pledge(PLEDGE_ALL & !pledge_class(CLASS_READ)).is_err() {
+        sys::exit(RECEIPT_NO_PLEDGE)
+    }
+    let mut got = [0u64; 2];
+    for g in got.iter_mut() {
+        let _ = sys::invoke(DOMAIN_SELF.as_raw(), DOMAIN_UPTIME, [0; 4]);
+        *g = match sys::vdso_last_decision() {
+            Some((tid, id)) if tid == me => id,
+            _ => u64::MAX,
+        };
+    }
+    sys::exit(match got {
+        [1, 2] => RECEIPT_OK,
+        [0, _] => RECEIPT_NONE,
+        _ => RECEIPT_WRONG,
+    })
 }

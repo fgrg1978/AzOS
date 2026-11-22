@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 981. Domains: 11.
+Options and choices: 985. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 944 | 252 | 37 | 0 |
-| robot | 977 | 289 | 4 | 32 |
-| industrial | 945 | 276 | 36 | 0 |
-| automotive | 944 | 278 | 37 | 0 |
-| firmware | 898 | 200 | 83 | 0 |
-| iot-hmi | 944 | 276 | 37 | 0 |
-| wearable | 898 | 212 | 83 | 0 |
-| gateway | 944 | 271 | 37 | 0 |
-| desktop | 944 | 288 | 37 | 0 |
-| server | 944 | 284 | 37 | 0 |
-| microvm | 944 | 236 | 37 | 0 |
+| generic | 948 | 249 | 37 | 0 |
+| robot | 981 | 286 | 4 | 32 |
+| industrial | 949 | 273 | 36 | 0 |
+| automotive | 948 | 275 | 37 | 0 |
+| firmware | 901 | 201 | 84 | 0 |
+| iot-hmi | 948 | 275 | 37 | 0 |
+| wearable | 901 | 215 | 84 | 0 |
+| gateway | 948 | 268 | 37 | 0 |
+| desktop | 948 | 289 | 37 | 0 |
+| server | 948 | 283 | 37 | 0 |
+| microvm | 948 | 233 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -144,7 +144,7 @@ On by default in exactly one domain, available in others:
 | `USERSPACE_FLIGHT` | FLIGHT.ELF (userspace/services/famtools) | — | ● | — | — | — | — | — | — | — | — | — |
 | `USERSPACE_INPUTD` | INPUTD.ELF (userspace/services/inputd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_LOGD` | LOGD.ELF (userspace/services/logd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_LOGIND` | LOGIND.ELF (userspace/services/logind) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_LOGIND` | LOGIND.ELF (userspace/services/logind) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_LXSRV` | LXSRV.ELF (userspace/services/lxsrv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_MCPD` | MCPD.ELF (userspace/services/mcpd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_MLSRV` | MLSRV.ELF (userspace/services/infsrv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
@@ -158,7 +158,7 @@ On by default in exactly one domain, available in others:
 | `USERSPACE_RPCQUIC` | RPCQUIC.ELF (userspace/services/rpcquic) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_RPCSRV` | RPCSRV.ELF (userspace/services/rpcsrv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_SH` | SH.ELF (userspace/services/sh) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `USERSPACE_SSHD` | SSHD.ELF (userspace/services/sshd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `USERSPACE_SSHD` | SSHD.ELF (userspace/services/sshd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_TERMD` | TERMD.ELF (userspace/services/termd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_TOOLBOX` | TOOLBOX.ELF (userspace/services/toolbox) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_TRACECTL` | TRACECTL.ELF (userspace/services/tracectl) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
@@ -172,7 +172,6 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `USERSPACE_ABICHILD` | ABICHILD.ELF (userspace/tests/abichild) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_ABITEST` | ABITEST.ELF (userspace/tests/abitest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `USERSPACE_ACCEL` | ACCEL.ELF (userspace/tests/accel) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_CAPTEST` | CAPTEST.ELF (userspace/tests/captest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_EPSRV` | EPSRV.ELF (userspace/tests/epsrv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_HELLO` | HELLO.ELF (userspace/tests/hello) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -635,6 +634,8 @@ On by default in exactly one domain, available in others:
 | `SOC_K1` | SpacemiT K1 providers: CPU cluster clocks with their PLL tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `SOC_SPACEMIT` | SpacemiT SoC drivers (K1) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SOC_STARFIVE` | StarFive SoC drivers (JH7110) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SUSPEND_FREEZER` | System suspend: the freezer | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
+| `SUSPEND_TO_IDLE` | System suspend: suspend to idle | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
 | `SYSTEM_SUSPEND` | System suspend to RAM | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
 | choice | Target board | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU |
 
@@ -753,7 +754,8 @@ On by default in exactly one domain, available in others:
 | `A64_MIT_SSB_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_MIT_SSB_PROBE` | probe: mitigate when the core is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_MIT_SSB_REQUIRE` | require: refuse to boot on an affected core the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `CONSOLE_LOCKDOWN` | Production console lockdown: no kernel console, unprivileged user shell | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CONSOLE_LOCKDOWN` | Production console lockdown: no kernel console, unprivileged user shell | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `DEV_RELAXED_ACCESS` | Development access: no console lockdown, no console login, the MCP operator warrant on the console | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ELF_REFUSE_EXEC_HEADERS` | ELF loader: refuse an executable segment that maps the ELF headers | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `INFER_MODEL_SIG_REQUIRED` | Require an Ed25519 signature on the inference service's model data files | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `MITIGATION_SPECTRE_V1_INDEX` | Spectre v1: mask table indices that come from ring 3 | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
@@ -847,6 +849,7 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DECISION_OWN_IDS` | Explainable decision records: a refusal hands back its Domain's own id | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `DECISION_RECORDS_CONSOLE` | Print every decision record on the console | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `DECISION_RECORDS_DEV` | Explainable decision records: the ring, every rule | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `DECISION_REFUSALS_DURABLE` | Explainable decision records: durable receipt of every refusal | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
@@ -1112,16 +1115,9 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `EXEC_REMOVABLE_REHASH` | Hash every image spawned from a removable volume (no digest or kept-frame cache) | ○ | ● | ● | ● | — | ○ | — | ● | ● | ● | ○ |
 | `SDK_TEST_PROGRAMS` | Native SDK: build the SDK's own test and the TLS probe with the system | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-
-## config/subsys/Kconfig.accel
-
-### Accelerators
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `ACCEL` | Accelerator contract | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ACCEL_BACKEND_SOFT` | Software backend (CPU) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `ACCEL_EXAMPLE` | Start the accelerator example at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SHARED_SYSIMAGE` | Sealed shared system image: one read-only copy of the leaf crates | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
+| `SYSIMAGE_CRYPTO` | Crypto crates in the system image | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
+| `SYSIMAGE_LX_CORE` | The lx core (lx_emul, the lx loader) in the system image | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.audio
 
@@ -1146,10 +1142,10 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `CONSOLE_LOGIN` | Console login: the native shell starts only after a secure-attention login | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CONSOLE_LOGIN` | Console login: the native shell starts only after a secure-attention login | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `DRIVER_SWAP` | Live update of a supervised server: the recovery console's swap command | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KERNEL_CMDLINE_INIT` | Honour init=/fat/NAME.ELF on the kernel command line (development, secure boot off) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `RECOVERY_CONSOLE` | Recovery console: a kernel console task for when ring 3 cannot start | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
+| `RECOVERY_CONSOLE` | Recovery console: a kernel console task for when ring 3 cannot start | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.display
 
@@ -1345,14 +1341,15 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `MCP_BRIDGE` | MCP bridge (MCPD.ELF): the endpoints a row can call as Model Context Protocol tools | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `MCP_OPERATOR_WARRANT_CONSOLE` | MCP bridge: print the operator's warrant on the console at boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `NTP_CLIENT` | SNTP client task: keep the wall clock steered from a time server | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `PTPD` | PTP daemon (PTPD.ELF): IEEE 1588 slave over UDP or Ethernet steering the wall clock | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SSHD_COREUTIL_EXEC` | SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
-| `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ZENOH_GW` | Zenoh gateway (ZENOHD.ELF): the decision records as topics, the Decisions ops as queryables | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.ota

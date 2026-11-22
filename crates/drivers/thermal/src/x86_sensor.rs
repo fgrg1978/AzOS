@@ -1,72 +1,57 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! x86_64 temperature as a [`SensorBank`]: Intel `coretemp` (the digital
-//! thermal sensor MSRs) and AMD Zen (the SMU thermal register over SMN).
+//! x86_64 package temperature as a [`SensorBank`].
 //!
-//! One sensor, index 0: the package. Intel reads `IA32_PACKAGE_THERM_STATUS`
-//! when the part has package thermal status, else `IA32_THERM_STATUS` of the
-//! CPU that runs the read (the thermal task is pinned, so it is always the
-//! same core). AMD reads `THM_TCON_CUR_TMP`, minus the part's Tctl offset.
-//!
-//! # Probe, and why it comes first
+//! Intel reads the digital thermal sensor MSRs (`coretemp`). AMD Zen reads
+//! `THM_TCON_CUR_TMP` over SMN and subtracts the part's Tctl offset. There
+//! is one sensor, index 0, the package. Intel uses
+//! `IA32_PACKAGE_THERM_STATUS` when the part has package thermal status,
+//! otherwise `IA32_THERM_STATUS` of the CPU running the read. The thermal
+//! task is pinned, so that is always the same core.
 //!
 //! An `rdmsr` of an MSR the CPU does not have raises `#GP`, and the kernel
-//! has no exception fix-up for it. So nothing is read before [`probe`] has
-//! decided from CPUID that the register exists:
+//! has no exception fix-up for it. [`probe`] decides from CPUID that the
+//! register exists before anything is read. A hypervisor
+//! (`CPUID.1:ECX[31]`) is refused. A virtual CPU reports whatever its host
+//! chose, and QEMU TCG has no `coretemp`, no `MSR_TEMPERATURE_TARGET` and
+//! no SMU. Intel needs `CPUID.6:EAX[0]` (digital thermal sensor) and a model
+//! with `MSR_TEMPERATURE_TARGET` (Nehalem onwards). The first Atoms are
+//! left out. The register is not architectural there. AMD and Hygon need a
+//! Zen family (17h, 18h, 19h, 1Ah) and a root complex at `00:00.0` that
+//! answers with the vendor's own PCI id, behind the SMN index/data pair
+//! ([`SMN_INDEX`] / [`SMN_DATA`]).
 //!
-//! * a hypervisor (`CPUID.1:ECX[31]`) is refused outright: a virtual CPU
-//!   reports whatever its host chose, and QEMU TCG has no `coretemp`,
-//!   `MSR_TEMPERATURE_TARGET` or SMU at all;
-//! * Intel needs `CPUID.6:EAX[0]` (digital thermal sensor) and a model that
-//!   has `MSR_TEMPERATURE_TARGET` (Nehalem onwards; the first Atoms are
-//!   left out: the register is not architectural there);
-//! * AMD and Hygon need a Zen family (17h, 18h, 19h, 1Ah) and, behind the
-//!   SMN index/data pair of the root complex (`00:00.0`, config offsets
-//!   [`SMN_INDEX`] / [`SMN_DATA`]), a root complex that answers with the
-//!   vendor's own PCI id.
+//! [`Refused`] is the string the kernel prints. With no sensor the framework
+//! stays idle (invariant I4). The actuator is the other half of
+//! [`crate::sensor::Joined`]. [`crate::x86`] drives HWP or CPPC where the OS
+//! may, and refuses where it may not, so heat raises the degrade level and
+//! a critical trip requests shutdown instead of capping a clock that will
+//! not move.
 //!
-//! A refused probe is the [`Refused`] reason, which the kernel prints, and
-//! the board has no sensor: the framework stays idle (invariant I4). The
-//! actuator is the pairing board object's business ([`crate::sensor::Joined`]): the CPU's
-//! own level request ([`crate::x86`]: Intel HWP, AMD CPPC) where the part has
-//! one, and where it has none (or none the OS may drive) its refusal, so heat
-//! raises the degrade level and, at the critical trip, requests the orderly
-//! shutdown, instead of capping a clock.
+//! The SMN window is an index register and a data register in the root
+//! complex's config space, reached through the legacy 0xCF8/0xCFC port
+//! pair. That port pair is itself an address and a data register. Two harts
+//! that interleave on either pair touch the wrong register. This sensor
+//! never touches the pairs. [`RootComplex::smn_read`] is one call, and the
+//! board holds the lock of every config-port user across the index write
+//! and the data read.
 //!
-//! # The SMN pair is one transaction
+//! Trip points come from the zones the board declares ([`crate::dt::build`]
+//! over a `DtThermal`). The sensor index is 0. An x86_64 machine has no
+//! device tree, and the signed topology declares no thermal zones, so the
+//! package zone is [`package_zone`]: passive (cap every performance domain
+//! that has two OPPs, one step per read), hot, and critical, at
+//! `THERMAL_X86_PASSIVE_C`, `THERMAL_X86_HOT_C` and
+//! `THERMAL_X86_CRITICAL_C`. There is no ACPI `_TZ`. Cooling maps name
+//! domains through the energy model's CPU numbers, with synthetic CPU
+//! phandles, because the machine has no CPU nodes.
 //!
-//! The SMN window is an index register and a data register in the config
-//! space of the root complex, reached through the legacy 0xCF8/0xCFC port
-//! pair, which is itself an address/data pair. Two harts that interleave on
-//! either pair read or write the wrong register. So the sensor never touches
-//! the pairs: [`RootComplex::smn_read`] is one call, and the board that
-//! implements it holds the lock of every user of the config ports across the
-//! index write and the data read.
-//!
-//! # Trips
-//!
-//! This module reads temperatures only. The trip points come from the zones
-//! the board declares ([`crate::dt::build`] over a `DtThermal`); the sensor
-//! index a zone names is 0. An x86_64 machine has no device tree and the
-//! signed topology declares no thermal zones, so its one zone, the package,
-//! is [`package_zone`]: a `passive` trip (cap every performance domain that
-//! has two OPPs, one step per read), a `hot` trip and a `critical` trip at the
-//! temperatures Kconfig `THERMAL_X86_PASSIVE_C`, `THERMAL_X86_HOT_C` and
-//! `THERMAL_X86_CRITICAL_C` name. There is no ACPI `_TZ` here. The cooling
-//! maps name the domains through the CPU numbers of the energy model, with
-//! synthetic CPU phandles (the machine has no CPU nodes).
-//!
-//! # `[verify]`
-//!
-//! The AMD decode (`CUR_TEMP` in bits 31:21, 0.125 C steps, -49 C when
-//! `CUR_TEMP_RANGE_SEL`, bit 19, is set; SMN address 0x59800; the 0x60 / 0x64
-//! pair) follows Linux `k10temp`/`amd_nb` as remembered: the vendored Linux
-//! tree has no `drivers/hwmon/k10temp.c` to check it against, and `k10temp`
-//! may also treat `CUR_TEMP_TJ_SEL` (bits 17:16) reading 0b11 as the same
-//! range select. No Zen part has run it yet.
-//!
-//! Host-tested in `tests/host/thermal-tests` (`x86_sensor` module) against
-//! fake MSRs and a fake root complex.
+//! The AMD decode follows Linux `k10temp` / `amd_nb`: `CUR_TEMP` in bits
+//! 31:21, in steps of 0.125 C, and -49 C when `CUR_TEMP_RANGE_SEL` (bit 19)
+//! is set. The SMN address is 0x59800. The index/data pair is 0x60 / 0x64.
+//! The vendored tree has no `drivers/hwmon/k10temp.c` to check this
+//! against. `k10temp` may also treat `CUR_TEMP_TJ_SEL` (bits 17:16) equal
+//! to 0b11 as that same range select. No Zen part has run this path.
 
 use azos_dtb::{
     DtCooler, DtThermal, DT_THERMAL_MAPS, DT_THERMAL_NAME, DT_THERMAL_NO_LIMIT, DT_TRIP_CRITICAL, DT_TRIP_HOT,
@@ -76,44 +61,42 @@ use azos_energy::model::{EnergyModel, MAX_MODEL_CPUS};
 
 use crate::sensor::{SensorBank, SensorError};
 
-/// `IA32_THERM_STATUS`: bit 31 reading valid, bits 22:16 the digital readout
-/// (degrees below TjMax).
+/// `IA32_THERM_STATUS`. Bit 31 means the reading is valid. Bits 22:16 are degrees below TjMax.
 const MSR_THERM_STATUS: u32 = 0x19c;
-/// `MSR_TEMPERATURE_TARGET`: bits 23:16 TjMax, degrees Celsius.
+/// `MSR_TEMPERATURE_TARGET`. Bits 23:16 are TjMax, degrees Celsius.
 const MSR_TEMPERATURE_TARGET: u32 = 0x1a2;
-/// `IA32_PACKAGE_THERM_STATUS`: the package-level twin of `IA32_THERM_STATUS`.
+/// `IA32_PACKAGE_THERM_STATUS`, the package-level twin of `IA32_THERM_STATUS`.
 const MSR_PACKAGE_THERM_STATUS: u32 = 0x1b1;
-/// The valid bit of both status MSRs.
+/// Valid bit, shared by both status MSRs.
 const STATUS_VALID: u64 = 1 << 31;
-/// TjMax assumed when `MSR_TEMPERATURE_TARGET` reads zero (what Linux does).
+/// TjMax used when `MSR_TEMPERATURE_TARGET` reads zero. Same fallback Linux uses.
 const DEFAULT_TJMAX_MDEG: i32 = 100_000;
-/// The plausible range of a TjMax, degrees Celsius: outside it the register
-/// is not a TjMax and the sensor is refused rather than trusted.
+/// Lowest TjMax, degrees Celsius, still treated as a real target. Below this, or above [`TJMAX_MAX_C`], the register is not a TjMax and the sensor is refused.
 const TJMAX_MIN_C: u32 = 60;
 const TJMAX_MAX_C: u32 = 130;
 
-/// `CPUID.6:EAX[0]`: digital thermal sensor.
+/// `CPUID.6:EAX[0]`, digital thermal sensor present.
 const L6_DTS: u32 = 1 << 0;
-/// `CPUID.6:EAX[6]`: package thermal status.
+/// `CPUID.6:EAX[6]`, package thermal status present.
 const L6_PTS: u32 = 1 << 6;
 
-/// PCI config offsets of the SMN index and data registers on the root complex
-/// (`00:00.0`), for the [`RootComplex`] that performs the access.
+/// SMN index register in config space of the root complex (`00:00.0`). [`RootComplex`] performs the access.
 pub const SMN_INDEX: u8 = 0x60;
-/// See [`SMN_INDEX`].
+/// SMN data register, paired with [`SMN_INDEX`]. The two are one transaction.
 pub const SMN_DATA: u8 = 0x64;
-/// `THM_TCON_CUR_TMP`: the current Tctl, in the SMN space.
+/// `THM_TCON_CUR_TMP` in the SMN space: the current Tctl.
 const SMN_THM_TCON_CUR_TMP: u32 = 0x0005_9800;
-/// `CUR_TEMP` is bits 31:21, in 0.125 C steps.
+/// `CUR_TEMP` starts at bit 21 (bits 31:21), in steps of 0.125 C.
 const CUR_TEMP_SHIFT: u32 = 21;
-/// `CUR_TEMP_RANGE_SEL`: the reading is relative to -49 C instead of 0 C.
+/// `CUR_TEMP_RANGE_SEL`. When set, the reading is relative to -49 C.
 const CUR_TEMP_RANGE_SEL: u32 = 1 << 19;
 const RANGE_SEL_MDEG: i32 = 49_000;
-/// PCI vendor ids of the root complexes.
+/// PCI vendor id of an AMD root complex.
 const PCI_VENDOR_AMD: u16 = 0x1022;
+/// PCI vendor id of a Hygon root complex.
 const PCI_VENDOR_HYGON: u16 = 0x1d94;
 
-/// Who made the CPU (CPUID.0), for the sensor that applies.
+/// CPUID.0 vendor, which picks the sensor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Vendor {
     /// `GenuineIntel`.
@@ -122,11 +105,11 @@ pub enum Vendor {
     Amd,
     /// `HygonGenuine`.
     Hygon,
-    /// Any other vendor string.
+    /// Some other vendor string. No sensor here knows it.
     Other,
 }
 
-/// What the probe reads of the CPU. The kernel fills it from CPUID.
+/// What [`probe`] needs from the CPU. The kernel fills it from CPUID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct X86Cpu {
     /// CPUID.0 vendor string.
@@ -135,21 +118,22 @@ pub struct X86Cpu {
     pub family: u16,
     /// Display model (base plus extended model).
     pub model: u16,
-    /// CPUID.1:ECX[31]: a hypervisor runs this CPU.
+    /// CPUID.1:ECX[31]. A hypervisor is running this CPU.
     pub hypervisor: bool,
-    /// The highest basic CPUID leaf (CPUID.0:EAX).
+    /// Highest basic CPUID leaf (CPUID.0:EAX).
     pub max_basic_leaf: u32,
-    /// CPUID.6:EAX, zero when the CPU has no leaf 6.
+    /// CPUID.6:EAX. Zero when the CPU has no leaf 6.
     pub l6_eax: u32,
-    /// The brand string (CPUID.0x80000002..4), NUL padded; zeros when absent.
+    /// Brand string from CPUID.0x80000002..4, NUL padded. Zeros when the leaves are absent.
     pub brand: [u8; 48],
 }
 
 impl X86Cpu {
-    /// The probe's view of a CPU from what the kernel read of it: the CPUID.1
-    /// ECX word (bit 31 is the hypervisor bit), the highest basic leaf, leaf
-    /// 6 EAX (read only when the CPU has the leaf; the caller passes zero
-    /// otherwise) and the brand leaves.
+    /// Build the probe's view from the words the kernel already read.
+    ///
+    /// Bit 31 of `l1_ecx` is the hypervisor bit. Pass zero for `l6_eax` when
+    /// the CPU has no leaf 6. A max basic leaf below 6 forces it to zero
+    /// here as well, so a stale leaf 6 word cannot sneak through.
     pub const fn from_cpuid(
         vendor: Vendor,
         family: u16,
@@ -171,8 +155,7 @@ impl X86Cpu {
     }
 }
 
-/// The brand string from CPUID.0x80000002..4 (`eax, ebx, ecx, edx` of each
-/// leaf, little endian), NUL padded as the CPU gives it.
+/// Brand string from CPUID.0x80000002..4. Each leaf is `eax, ebx, ecx, edx`, little endian, NUL padded the way the CPU returns it.
 pub fn brand_from_leaves(leaves: [[u32; 4]; 3]) -> [u8; 48] {
     let mut out = [0u8; 48];
     for (i, leaf) in leaves.iter().enumerate() {
@@ -183,24 +166,22 @@ pub fn brand_from_leaves(leaves: [[u32; 4]; 3]) -> [u8; 48] {
     out
 }
 
-/// The phandle the package zone gives its sensor ([`crate::runtime::single_sensor`]
-/// resolves any non-zero phandle with cell 0 to sensor 0).
+/// Phandle the package zone gives its sensor. [`crate::runtime::single_sensor`] maps any non-zero phandle with cell 0 to sensor 0.
 const PACKAGE_SENSOR: u32 = 1;
-/// Hysteresis of the trips, milli-degrees.
+/// Hysteresis of every package trip, milli-degrees.
 const PACKAGE_HYST_MDEG: u32 = 3_000;
-/// The phandle of the first trip; the others follow it.
+/// Phandle of the passive trip. Hot and critical follow it.
 const TRIP_PHANDLE: u32 = 2;
-/// The phandle the package zone gives CPU `n` (the machine has no CPU nodes:
-/// the cooling maps name a CPU, and its domain is the model's, through the
-/// CPU's number).
+/// Phandle of CPU 0. The machine has no CPU nodes, so the cooling maps invent one per logical CPU and the domain comes from the model's mask.
 const CPU_PHANDLE: u32 = 0x100;
 
-/// The one zone of an x86_64 machine: the package, polled every `poll_ms`,
-/// with a `passive` trip at `passive_c` (every domain of `model` that has two
-/// OPPs is capped a step per read while it is active), a `hot` trip at `hot_c`
-/// (degrade level 2) and a `critical` trip at `critical_c` (level 3 and the
-/// orderly shutdown), degrees Celsius. `None` when the trips are not in
-/// ascending order or `poll_ms` is zero.
+/// The one zone of an x86_64 machine: the package, polled every `poll_ms`.
+///
+/// Passive at `passive_c` caps every domain of `model` that has two OPPs,
+/// one step per read. Hot at `hot_c` is degrade level 2. Critical at
+/// `critical_c` is level 3 and the orderly shutdown. Temperatures are
+/// degrees Celsius. `None` when the three trips are not in ascending order,
+/// or `poll_ms` is zero.
 pub fn package_zone(model: &EnergyModel, passive_c: u32, hot_c: u32, critical_c: u32, poll_ms: u32) -> Option<DtThermal> {
     if passive_c >= hot_c || hot_c >= critical_c || poll_ms == 0 {
         return None;
@@ -226,7 +207,7 @@ pub fn package_zone(model: &EnergyModel, passive_c: u32, hot_c: u32, critical_c:
         z.trips[i].kind = kind;
     }
     z.n_trips = 3;
-    // A domain with one OPP has nothing to cap: no map.
+    // One OPP has nothing to cap, so that domain gets no cooling map.
     let mut n_maps = 0;
     for d in model.domains().iter().filter(|d| d.opps().len() >= 2) {
         let cpu = d.cpus.trailing_zeros() as usize;
@@ -244,27 +225,25 @@ pub fn package_zone(model: &EnergyModel, passive_c: u32, hot_c: u32, critical_c:
     Some(dt)
 }
 
-/// Why [`probe`] found no sensor.
+/// Why [`probe`] found no sensor the kernel can read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// A hypervisor runs this CPU.
+    /// A hypervisor is running this CPU.
     Hypervisor,
     /// Not Intel, AMD or Hygon.
     Vendor,
-    /// Intel: the CPU reports no digital thermal sensor (or no leaf 6).
+    /// Intel reports no digital thermal sensor, or has no leaf 6.
     NoDts,
-    /// Intel: a model without `MSR_TEMPERATURE_TARGET`, or whose TjMax reads
-    /// as a value no part has.
+    /// Intel model without `MSR_TEMPERATURE_TARGET`, or a TjMax no part has.
     Model,
-    /// AMD: not a Zen family; the older parts keep their temperature in the
-    /// northbridge PCI function, which this module does not read.
+    /// Not a Zen family. Older AMD parts keep the temperature in a northbridge PCI function, which is not read here.
     Family,
-    /// AMD: the root complex at 00:00.0 is not the vendor's.
+    /// The device at 00:00.0 is not this vendor's root complex.
     NoRoot,
 }
 
 impl Refused {
-    /// The reason in a boot line.
+    /// Text the kernel prints on the boot line.
     pub const fn name(self) -> &'static str {
         match self {
             Refused::Hypervisor => "running under a hypervisor",
@@ -277,47 +256,43 @@ impl Refused {
     }
 }
 
-/// Which sensor the probe settled on, with what the reads need.
+/// Sensor [`probe`] settled on, plus the constants later reads need.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Intel `coretemp`.
     Intel {
-        /// `IA32_PACKAGE_THERM_STATUS` exists: read the package, not one core.
+        /// `IA32_PACKAGE_THERM_STATUS` exists, so read the package rather than one core.
         package: bool,
         /// TjMax, milli-degrees Celsius.
         tjmax_mdeg: i32,
     },
-    /// AMD / Hygon Zen, through SMN.
+    /// AMD or Hygon Zen, through SMN.
     Smn {
-        /// Tctl minus the true die temperature, milli-degrees.
+        /// How far Tctl sits above the die, milli-degrees. Zero on parts that report them equal.
         tctl_offset_mdeg: i32,
     },
 }
 
-/// The root complex at PCI `00:00.0`, supplied by the board: the vendor id
-/// that tells whose it is, and the SMN window behind it.
+/// Root complex at PCI `00:00.0`. The vendor id says whose it is. The SMN window sits behind it.
 pub trait RootComplex {
-    /// The PCI vendor id of `00:00.0`; `0xffff` when there is no device (or
-    /// no config-space access in this build).
+    /// PCI vendor id of `00:00.0`. `0xffff` when the device is absent, or this build has no config-space access.
     fn vendor_id(&self) -> u16;
-    /// The SMN register at `addr`: [`SMN_INDEX`] written with `addr`, then
-    /// [`SMN_DATA`] read, as one sequence that no other hart's config-space
-    /// access, and no other SMN user, can interleave with. All ones when
-    /// there is nothing to read.
+    /// SMN register at `addr`: write [`SMN_INDEX`], then read [`SMN_DATA`],
+    /// with no other hart's config access and no other SMN user in between.
+    ///
+    /// All ones when there is nothing behind the pair.
     fn smn_read(&mut self, addr: u32) -> u32;
 }
 
-/// `rdmsr`, supplied by the board. Only called for an MSR the probe has
-/// established the CPU has.
+/// `rdmsr` for an MSR [`probe`] has already established this CPU has.
 pub trait MsrBus {
-    /// Read MSR `msr` on the executing CPU.
+    /// Read MSR `msr` on the CPU executing the call.
     fn rdmsr(&mut self, msr: u32) -> u64;
 }
 
-/// Intel models with `MSR_TEMPERATURE_TARGET`: every family above 6, and
-/// family 6 from Nehalem (0x1a) onwards except the first Atoms (Bonnell and
-/// Saltwell: 0x1c, 0x26, 0x27, 0x35, 0x36), where Linux falls back to a
-/// model table instead.
+/// Intel parts whose TjMax comes from `MSR_TEMPERATURE_TARGET`: family above 6, and family 6 from Nehalem (0x1a) on.
+///
+/// Bonnell and Saltwell (0x1c, 0x26, 0x27, 0x35, 0x36) are out. The MSR is not architectural there, and Linux uses a model table instead.
 const fn intel_has_temperature_target(family: u16, model: u16) -> bool {
     if family > 6 {
         return true;
@@ -325,10 +300,11 @@ const fn intel_has_temperature_target(family: u16, model: u16) -> bool {
     family == 6 && model >= 0x1a && !matches!(model, 0x1c | 0x26 | 0x27 | 0x35 | 0x36)
 }
 
-/// Tctl minus the die temperature, milli-degrees: the parts whose reported
-/// control temperature is offset from the die (the first Ryzens and
-/// Threadrippers, family 17h), by brand-string prefix as Linux `k10temp`
-/// matches them. Every other part reports Tctl equal to the die temperature.
+/// How far Tctl sits above the die, milli-degrees.
+///
+/// Family 17h parts whose control temperature is offset (the first Ryzens
+/// and Threadrippers) are matched by brand-string prefix, the same prefixes
+/// Linux `k10temp` uses. Every other part reports Tctl equal to the die.
 pub fn tctl_offset_mdeg(family: u16, brand: &[u8]) -> i32 {
     const TABLE: [(&[u8], i32); 6] = [
         (b"AMD Ryzen 5 1600X", 20_000),
@@ -346,9 +322,11 @@ pub fn tctl_offset_mdeg(family: u16, brand: &[u8]) -> i32 {
     TABLE.iter().find(|(id, _)| brand.starts_with(id)).map_or(0, |&(_, off)| off)
 }
 
-/// Decide from CPUID (and, behind it, the one register or device that
-/// confirms it) which sensor this machine has. Reads no MSR the CPU might
-/// not have: see the module documentation.
+/// Which sensor this machine has, from CPUID and the one register or device that confirms it.
+///
+/// The only MSR read is `MSR_TEMPERATURE_TARGET`, and only after the model
+/// check says the CPU has it. Anything else would be a `#GP` the kernel
+/// cannot fix up.
 pub fn probe<M: MsrBus, R: RootComplex>(cpu: &X86Cpu, msr: &mut M, root: &R) -> Result<Kind, Refused> {
     if cpu.hypervisor {
         return Err(Refused::Hypervisor);
@@ -383,8 +361,7 @@ pub fn probe<M: MsrBus, R: RootComplex>(cpu: &X86Cpu, msr: &mut M, root: &R) -> 
     }
 }
 
-/// Intel: milli-degrees from a status MSR value, `None` when the reading is
-/// not valid.
+/// Milli-degrees from an Intel status MSR. `None` when the valid bit is clear.
 const fn intel_mdeg(status: u64, tjmax_mdeg: i32) -> Option<i32> {
     if status & STATUS_VALID == 0 {
         return None;
@@ -393,9 +370,9 @@ const fn intel_mdeg(status: u64, tjmax_mdeg: i32) -> Option<i32> {
     Some(tjmax_mdeg - below * 1000)
 }
 
-/// AMD: die temperature in milli-degrees from `THM_TCON_CUR_TMP`. `None` for a
-/// register that reads all ones (nothing behind the SMN pair) or zero (no
-/// conversion yet).
+/// Die temperature, milli-degrees, from `THM_TCON_CUR_TMP`.
+///
+/// `None` for all-ones (nothing behind the SMN pair) or zero (no conversion yet).
 const fn amd_mdeg(reg: u32, tctl_offset_mdeg: i32) -> Option<i32> {
     if reg == 0 || reg == u32::MAX {
         return None;
@@ -407,7 +384,7 @@ const fn amd_mdeg(reg: u32, tctl_offset_mdeg: i32) -> Option<i32> {
     Some(tctl - tctl_offset_mdeg)
 }
 
-/// The package temperature sensor of an x86_64 machine.
+/// Package temperature sensor of an x86_64 machine.
 pub struct X86Sensor<M, R> {
     kind: Kind,
     msr: M,
@@ -415,17 +392,16 @@ pub struct X86Sensor<M, R> {
 }
 
 impl<M: MsrBus, R: RootComplex> X86Sensor<M, R> {
-    /// A sensor of the kind [`probe`] returned over the board's MSR and
-    /// root-complex access.
+    /// Sensor of the kind [`probe`] returned, over the board's MSR and root-complex access.
     pub const fn new(kind: Kind, msr: M, root: R) -> Self {
         Self { kind, msr, root }
     }
 }
 
 impl<M: MsrBus, R: RootComplex> SensorBank for X86Sensor<M, R> {
-    /// Sensor 0, the package: milli-degrees Celsius. `Invalid` for a reading
-    /// the part flags as not valid (Intel) or a register with nothing behind
-    /// it (AMD).
+    /// Sensor 0, the package, milli-degrees Celsius.
+    ///
+    /// [`SensorError::Invalid`] when Intel's valid bit is clear, or the AMD register is zero or all ones.
     fn read_mdeg(&mut self, sensor: u8) -> Result<i32, SensorError> {
         if sensor != 0 {
             return Err(SensorError::Absent);

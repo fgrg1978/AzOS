@@ -12,6 +12,21 @@ $(USER_ON_STAMP): FORCE
 	@printf '%s\n' "$(foreach e,$(IMAGE_ELFS_ON),$(firstword $(subst =, ,$(e))))" > $@.tmp \
 	  && { cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@; }
 
+# Kconfig SYSIMAGE_STATIC: those programs keep the static, LTO link.
+# COMPMGR.ELF always (tools/build/sysimage_link.py ALWAYS_STATIC): recovery runs without the image.
+SYSIMG_STATIC_NAMES := COMPMGR.ELF $(subst $(comma), ,$(subst ",,$(shell sed -n 's/^CONFIG_SYSIMAGE_STATIC=//p' '$(KCONFIG_CONFIG)' 2>/dev/null)))
+sysimg_static_paths = $(foreach e,$(1),$(if $(filter $(firstword $(subst =, ,$(e))),$(SYSIMG_STATIC_NAMES)),$(lastword $(subst =, ,$(e)))))
+SYSIMG_STATIC_PATHS := $(call sysimg_static_paths,$(IMAGE_ELFS) $(IMAGE_ELFS_AARCH64) $(IMAGE_ELFS_X86_64))
+ifneq ($(SYSIMG_STATIC_PATHS),)
+$(SYSIMG_STATIC_PATHS): SYSIMG_CLIENT :=
+endif
+
+# The ring-3 link mode (Kconfig SHARED_SYSIMAGE), rewritten only when it changes.
+$(SYSIMG_MODE): FORCE
+	@mkdir -p $(OUT_BUILD)
+	@printf '%s\n' '$(SYSIMG_MODE_WORD)' > $@.tmp \
+	  && { cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@; }
+
 # A system volume carries exactly the images of its selection (SYS_ELFS) and
 # the data files its kernel reads. The scenario volumes of the gate
 # (mk/images.mk) carry fixed sets for their rows and are not built from this.
@@ -29,6 +44,7 @@ define system_volume_recipe
 	$(if $(filter PKGD PKG,$(USER_ON)),mmd -i $@ ::PKG)
 	$(if $(filter AUDREF,$(USER_ON)),mmd -i $@ ::AUDIT)
 	$(foreach e,$(SYS_ELFS),mcopy -i $@ $(lastword $(subst =, ,$(e))) ::$(firstword $(subst =, ,$(e)));)
+	$(if $(SYS_SYSIMG),mcopy -i $@ $(SYS_SYSIMG) ::SYSIMG.ELF)
 	mcopy -i $@ $(OUT_BUILD)/behavior.mbl ::BEHAVIOR.MBL
 	mcopy -i $@ $(OUT_BUILD)/policy.gguf ::POLICY.GGF
 	mcopy -i $@ $(OUT_BUILD)/policy.sig ::POLICY.SIG
@@ -50,19 +66,22 @@ SYSTEM_DATA = $(OUT_BUILD)/policy.gguf $(OUT_BUILD)/policy.sig $(OUT_BUILD)/beha
 $(SYSTEM_VOLUME_BASE_riscv64): SYS_ISA := riscv64
 $(SYSTEM_VOLUME_BASE_riscv64): SYS_INI := $(DISK_INI_riscv64)
 $(SYSTEM_VOLUME_BASE_riscv64): SYS_ELFS = $(IMAGE_ELFS_ON)
-$(SYSTEM_VOLUME_BASE_riscv64): $(IMAGE_ELF_PATHS_ON) $(SYSTEM_DATA)
+$(SYSTEM_VOLUME_BASE_riscv64): SYS_SYSIMG = $(if $(SYSIMG_ON),$(SYSIMG_ELF))
+$(SYSTEM_VOLUME_BASE_riscv64): $(IMAGE_ELF_PATHS_ON) $(SYSTEM_DATA) $(if $(SYSIMG_ON),$(SYSIMG_ELF))
 	$(system_volume_recipe)
 
 $(SYSTEM_VOLUME_BASE_aarch64): SYS_ISA := aarch64
 $(SYSTEM_VOLUME_BASE_aarch64): SYS_INI := $(DISK_INI_aarch64)
 $(SYSTEM_VOLUME_BASE_aarch64): SYS_ELFS = $(IMAGE_ELFS_AARCH64_ON)
-$(SYSTEM_VOLUME_BASE_aarch64): $(IMAGE_ELF_PATHS_AARCH64_ON) $(SYSTEM_DATA)
+$(SYSTEM_VOLUME_BASE_aarch64): SYS_SYSIMG = $(if $(SYSIMG_ON),$(SYSIMG_ELF_AARCH64))
+$(SYSTEM_VOLUME_BASE_aarch64): $(IMAGE_ELF_PATHS_AARCH64_ON) $(SYSTEM_DATA) $(if $(SYSIMG_ON),$(SYSIMG_ELF_AARCH64))
 	$(system_volume_recipe)
 
 $(SYSTEM_VOLUME_BASE_x86_64): SYS_ISA := x86_64
 $(SYSTEM_VOLUME_BASE_x86_64): SYS_INI := $(DISK_INI_x86_64)
 $(SYSTEM_VOLUME_BASE_x86_64): SYS_ELFS = $(IMAGE_ELFS_X86_64_ON)
-$(SYSTEM_VOLUME_BASE_x86_64): $(IMAGE_ELF_PATHS_X86_64_ON) $(SYSTEM_DATA)
+$(SYSTEM_VOLUME_BASE_x86_64): SYS_SYSIMG = $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
+$(SYSTEM_VOLUME_BASE_x86_64): $(IMAGE_ELF_PATHS_X86_64_ON) $(SYSTEM_DATA) $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
 	$(system_volume_recipe)
 
 # The same volume plus BusyBox (BUSYBOX_ON), which is third-party and has no

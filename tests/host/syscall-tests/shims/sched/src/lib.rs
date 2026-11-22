@@ -1126,6 +1126,13 @@ pub mod swcensus {
 }
 
 pub mod scheduler {
+    /// `power.rs` asks the freezer for a full wake: no freeze is ever on here.
+    pub mod freezer {
+        pub fn request_full() -> bool {
+            false
+        }
+    }
+
     /// One `domain_stop` the shim was asked for: the Domain, subtree, force and
     /// the reason the stop records.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

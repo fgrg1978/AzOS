@@ -33,6 +33,8 @@ sshd-user-canary = []
 # `sshd-flush-canary`: held-back refusals are recorded at the end of every connection.
 sshd-admit-canary = []
 sshd-flush-canary = []
+# `sshd-listen-canary`: the server opens its port with no login row.
+sshd-listen-canary = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }

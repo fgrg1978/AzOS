@@ -108,14 +108,18 @@ personality-foreign = ["azos_syscall/personality-foreign", "azos_sched/personali
 # (`userspace/lib/linux_rt`, built to $AZOS_OUT/build/linux_rt.elf) is embedded in the
 # kernel image and mapped into every Linux process at spawn.
 personality-linux-runtime = ["azos_sched/personality-runtime"]
+# Kconfig SHARED_SYSIMAGE: the boot's load of SYSIMG.ELF and the loader's map
+# of its window; off, none of that code is linked.
+sysimage = ["azos_sched/sysimage", "azos_caps/sysimage"]
 # The Linux driver layer (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON): the
-# module loader's two syscalls and digest table (`azos_syscall/lx-loader`)
+# module loader's two syscalls and digest table (`azos_syscall/lx-loader`),
+# the hardware bus's lx match table (`azos_lx_ids`, the bus's foreign table)
 # and `LXSRV.ELF`'s topology row with `start = true`
 # (`azos_topology/lx-server`). The server is the
 # empty skeleton: no Linux object is linked anywhere. Off by default: the
 # default kernel neither starts LXSRV.ELF (no row) nor can make ring-3 memory
 # executable (630/631 unassigned).
-lx-server = ["azos_syscall/lx-loader", "azos_topology/lx-server"]
+lx-server = ["azos_syscall/lx-loader", "azos_topology/lx-server", "dep:azos_lx_ids"]
 # Kconfig AZ_MODULES: native driver modules (`.az`) load into their ring-3
 # host through the two module calls, admitted by their signature
 # (`azos_syscall/az-modules`). Module code runs in the kernel only with
@@ -896,7 +900,8 @@ linux-wait-exited-canary = ["azos_syscall/linux-wait-exited-canary", "linux-thre
 # (`userspace/lib/linux_rt`, built to $AZOS_OUT/build/linux_rt.elf) is embedded in the
 # kernel image and mapped into every Linux process at spawn.
 # The Linux driver layer (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON): the
-# module loader's two syscalls and digest table (`azos_syscall/lx-loader`)
+# module loader's two syscalls and digest table (`azos_syscall/lx-loader`),
+# the hardware bus's lx match table (`azos_lx_ids`, the bus's foreign table)
 # and `LXSRV.ELF`'s topology row with `start = true`
 # (`azos_topology/lx-server`). The server is the
 # empty skeleton: no Linux object is linked anywhere. Off by default: the
@@ -980,6 +985,8 @@ restore-flip-canary = ["azos_mm/restore-flip-canary"]
 swap-pinned-canary = ["azos_mm/swap-pinned-canary"]
 storm-ignore-locked-canary = ["azos_mm/storm-ignore-locked-canary"]
 table-refusable-canary = ["azos_mm/table-refusable-canary"]
+# Canary of the `compmgr up` boot rows (crates/core/topology/Cargo.toml).
+compmgr-budget-canary = ["azos_topology/compmgr-budget-canary"]
 # aarch64 parity program, task 1 — guard-page fault proof. Each of these
 # deliberately touches ONE of the two guard pages `aarch64::kernel_main`
 # installs right after `enable_paging()` and never returns: the boot is
@@ -1142,6 +1149,10 @@ actuation-smoke = ["qemu", "use-robot", "azos_devhost/actuation-smoke", "azos_sa
 # public wake row. Declared for the lint and the compiler's cfg check; only
 # `tests/host/inspect-tests` enables it (its own feature of the same name).
 wake-public-tid-canary = []
+# `kernel/src/boot/inspect_metrics.rs`: the canary build puts every Domain's
+# decision counts in the public region. Declared for the lint and the
+# compiler's cfg check; only `tests/host/inspect-tests` enables it.
+decision-metrics-public-canary = []
 # `deadline-refusal-canary`: the default topology declares two 60% `hard_rt`
 # tasks on one CPU, so boot must stop at "Topology install FAILED: Deadline(..)".
 # Its own feature, not part of `qemu`: `qemu` must still boot.
@@ -1340,6 +1351,10 @@ sched-rt-smoke = ["qemu", "use-robot", "azos_topology/sched-rt-smoke"]
 rt-band-canary = ["sched-rt-smoke", "azos_sched/rt-band-canary"]
 rt-edf-canary = ["sched-rt-smoke", "azos_sched/rt-edf-canary"]
 dispatch-skip-class-canary = ["sched-rt-smoke", "azos_sched/dispatch-skip-class-canary"]
+# The freezer parks nothing (ktest `freezer_thaws_only_the_timer_row` fails).
+freezer-no-park-canary = ["azos_sched/freezer-no-park-canary"]
+# An interrupt on the suspend caller's line is not a full wake (the same ktest fails).
+freezer-irq-ignored-canary = ["azos_sched/freezer-irq-ignored-canary"]
 rt-cbs-canary = ["sched-rt-smoke", "azos_sched/rt-cbs-canary"]
 rt-admit-canary = ["sched-rt-smoke", "azos_sched/rt-admit-canary"]
 rt-exempt-canary = ["sched-rt-smoke", "azos_sched/rt-exempt-canary"]
@@ -1803,6 +1818,7 @@ azos_limits    = { workspace = true }
 # The Linux personality's numbers (the aarch64 trap snapshots a
 # Linux `clone` like a native fork).
 azos_linux_abi = { workspace = true, optional = true }
+azos_lx_ids = { path = "../crates/drivers/lx/ids", optional = true }
 # The safety path (crates/domains/robot/safety-core). The kernel creates its
 # tasks, calls its ISR-side functions and installs its OTA boot-good hook.
 azos_safety_core = { path = "../crates/domains/robot/safety-core", optional = true }

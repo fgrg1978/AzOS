@@ -16,6 +16,14 @@ azos_srv = { path = "../../lib/srv", features = ["libsys"] }
 # The sealed security log's ring, mapped and read (`sealed`).
 azos_audit = { path = "../../lib/audit", features = ["libsys"] }
 
+[features]
+# Host canary (decisions-tests `resolve`), never in a real build: `resolve`
+# answers a receipt whatever task asks for it.
+canary-resolve-any-task = []
+# Host canary (decisions-tests `owned::export_`), never in a real build: a
+# gateway's export-only call is answered from every Domain's records.
+canary-export-unfiltered = []
+
 [profile.release]
 opt-level = "s"
 lto = true

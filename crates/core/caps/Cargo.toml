@@ -9,9 +9,15 @@ publish = false
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [features]
+# Kconfig SHARED_SYSIMAGE: read SYSIMAGE_SHA256 from the image table.
+sysimage = []
 default = []
 # Host canary (tests/host/cap-tests, topology-tests): a message moves a capability whose badge the kernel stamped.
 stamped-move-canary = []
+# Gate canary (cap-tests `sticky_badge`): a copy of a sticky-badged capability drops the source's badge.
+sticky-badge-dropped-canary = []
+# Host canary (tests/host/shell-tests): `ota rollback` and `config set watchdog_ms` are checked only under the lockdown.
+console-authority-canary = []
 # Host canary (tests/host/cap-tests): the resolve evaluates a `CONFIRM` caveat it has no evaluator for.
 confirm-evaluated-canary = []
 # Host canary (tests/host/syscall-tests): a tree wider than the installer's subtree covers it

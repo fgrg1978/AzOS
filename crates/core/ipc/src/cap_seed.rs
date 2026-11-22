@@ -251,7 +251,9 @@ pub fn seed_one_cap_ops(
             // (`azos_devif::compositor::grant_badge`), whose windows the
             // compositor keeps above every plain client's.
             None => match azos_devif::power::runtime::grant_badge(target, perms.bits()).or_else(|| {
-                if target == azos_devif::input::ENDPOINT {
+                if target == azos_devif::decisions::ENDPOINT {
+                    azos_devif::decisions::grant_badge(perms.bits())
+                } else if target == azos_devif::input::ENDPOINT {
                     azos_devif::input::grant_badge(perms.bits())
                 } else if target == azos_devif::infer::ENDPOINT {
                     azos_devif::infer::grant_badge(perms.bits())
@@ -261,6 +263,13 @@ pub fn seed_one_cap_ops(
                     None
                 }
             }) {
+                // The decision server's lend right is export-only: its badge is
+                // sticky, so no copy a gateway derives can read past it.
+                Some(badge) if target == azos_devif::decisions::ENDPOINT && !perms.contains(CapPerms::READ) => {
+                    parse_endpoint_name(target)
+                        .and_then(|n| crate::endpoint::endpoint_named_cap_sticky(tid, perms, n, badge))
+                        .map(|c| c.raw())
+                }
                 Some(badge) if !perms.contains(CapPerms::READ) => parse_endpoint_name(target)
                     .and_then(|n| crate::endpoint::endpoint_named_cap_badged(tid, perms, n, badge))
                     .map(|c| c.raw()),

@@ -2235,6 +2235,9 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.push_task(MaybeStr::from_bytes(TASK_ZENOHD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, ZENOHD_CAPS)
             .expect("default_minimal_topology: ZENOHD.ELF push failed");
         topo.set_last_task_mem_pages(ZENOHD_MEM_PAGES);
+        // Its receipts are its own decisions (the derive of each warrant it
+        // hands out), which its export-only right reads only if they export.
+        topo.set_last_task_export_decisions(true);
         topo.set_last_task_start(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }
@@ -2302,6 +2305,9 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.push_task(MaybeStr::from_bytes(TASK_MCPD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, MCPD_CAPS)
             .expect("default_minimal_topology: MCPD.ELF push failed");
         topo.set_last_task_mem_pages(MCPD_MEM_PAGES);
+        // Its receipts are its own decisions (the derive of each warrant it
+        // hands out), which its export-only right reads only if they export.
+        topo.set_last_task_export_decisions(true);
         topo.set_last_task_start(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }
@@ -2691,6 +2697,7 @@ const OTA_CAPS: &[CapSpec] = &[CapSpec {
 }];
 
 /// The Linux driver server skeleton's image.
+#[cfg(feature = "lx-server")]
 pub const TASK_LXSRV_IMAGE: &[u8] = b"LXSRV.ELF";
 /// Frame budget of `LXSRV.ELF`: image and stack, a 64 KiB module buffer in
 /// `.bss`, and the two module regions it maps (a few pages for the test
@@ -3651,8 +3658,23 @@ pub fn manager_view_endpoints(
 /// `tree::MAX_COMPONENTS` components (`tests/host/topology-tests` fails when
 /// the two differ).
 pub const MANAGER_CAPS_MAX: usize = 1 + 24;
-/// Frame budget of `COMPMGR.ELF`: image, stack, page tables, its view buffer
-/// and its table of components; it has no heap.
+/// Pages the kernel may give one introspection view region, at most (the
+/// components view is the manager's plan; it grows with the keys a row carries).
+pub const INSPECT_VIEW_PAGES_MAX: usize = 16;
+/// Topology pages `COMPMGR.ELF` takes at spawn: image, stack, page tables and
+/// the statics of its table of components and its plan; it has no heap.
+/// Measured 33 on x86_64 (`[MEM] spawn REFUSED: ... needs 33 pages`), 36 with
+/// room for a few more bytes of table.
+const COMPMGR_IMAGE_PAGES: u32 = 36;
+/// Frame budget of `COMPMGR.ELF`: its image plus the components view it maps,
+/// whose size the kernel chooses up to [`INSPECT_VIEW_PAGES_MAX`], so the
+/// budget holds the largest view and a row that grows the plan cannot starve
+/// the manager (it ended with `cannot map the plan` when the view and the image
+/// together passed the old fixed 32).
+#[cfg(not(feature = "compmgr-budget-canary"))]
+const COMPMGR_MEM_PAGES: u32 =
+    COMPMGR_IMAGE_PAGES + crate::memory::units_for(INSPECT_VIEW_PAGES_MAX as u64, 1u64 << azos_limits::PAGE_SHIFT) as u32;
+#[cfg(feature = "compmgr-budget-canary")]
 const COMPMGR_MEM_PAGES: u32 = 32;
 
 /// The Zenoh gateway's image (`userspace/services/zenohd`).
@@ -3900,9 +3922,11 @@ pub const TASK_ACCEL_IMAGE: &[u8] = b"ACCEL.ELF";
 const ACCEL_MEM_PAGES: u32 = RING3_SMALL_ROW_PAGES + 16;
 /// Frame budget of `DECISD.ELF`: image, stack and page tables (46 pages), and
 /// its static table of decoded records and the copy it reads them into
-/// (each Kconfig `DECISION_VIEW_ROWS` records); no heap.
-const DECISD_MEM_PAGES: u32 =
-    46 + 2 * (azos_decision::VIEW_ROWS * azos_decision::PROVENANCE_SIZE).div_ceil(4096) as u32;
+/// (each Kconfig `DECISION_VIEW_ROWS` records), and the same of the receipts
+/// handed to ring 3; no heap.
+const DECISD_MEM_PAGES: u32 = 46
+    + 2 * (azos_decision::VIEW_ROWS * azos_decision::PROVENANCE_SIZE).div_ceil(4096) as u32
+    + 2 * (azos_decision::OWNED_ROWS * azos_decision::OWNED_SIZE).div_ceil(4096) as u32;
 /// `DECISD.ELF`'s authority: the right to serve `endpoint.decisions`, and the
 /// records it serves: the introspection tree's admin region (a record's
 /// subject may be a task), granted against the task view, which the row lists

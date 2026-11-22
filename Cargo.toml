@@ -302,10 +302,12 @@ exclude = [
     #   cd tests/host/nvme-tests && cargo test --release
     "tests/host/nvme-tests",
     "tests/host/lx-loader-tests",
-    # The Linux layer (GPL-2.0-only): never a member, so no workspace build
-    # can link it into the kernel or a dual-licensed image.
+    # The Linux layer: never a member, so a workspace build links none of it;
+    # the kernel links only azos_lx_ids (ids, no Linux code), and only under
+    # its Linux feature `lx-server`.
     "crates/drivers/lx/emul",
     "crates/drivers/lx/loader",
+    "crates/drivers/lx/ids",
     "tests/host/dma-tests",
     "tests/host/iommu-tests",
     "tests/host/tpm-tests",

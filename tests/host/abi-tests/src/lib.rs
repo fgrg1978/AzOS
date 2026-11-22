@@ -951,6 +951,16 @@ mod sensor_sample_tests {
         assert!(VTP_SENSOR_ACQ_NS + 8 <= VTP_SENSOR_STRIDE);
         assert_eq!((VTP_SENSOR_STRIDE, VTP_SENSOR_DATA, VTP_SENSOR_DATA_MAX), (64, 16, 32));
     }
+
+    /// The last refusal's receipt follows the sensor slots, aligned, inside
+    /// the page.
+    #[test]
+    fn last_decision_follows_the_sensors() {
+        use azos_abi::vdso::{VTP_LAST_DECISION, VTP_SENSORS, VTP_SENSOR_SLOTS};
+        assert_eq!(VTP_LAST_DECISION, 704);
+        assert_eq!(VTP_LAST_DECISION, VTP_SENSORS + VTP_SENSOR_SLOTS * VTP_SENSOR_STRIDE);
+        assert!(VTP_LAST_DECISION % 8 == 0 && VTP_LAST_DECISION + 8 <= 4096);
+    }
 }
 
 /// The user shell's request and startup blocks. The kernel
