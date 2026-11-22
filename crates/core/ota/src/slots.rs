@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A/B boot trust (Kconfig `BOOT_SLOTS`): the slots, the BOOTMETA writes, the
-//! boot counter and its confirmation, slot verification and the whole-system
-//! update's switch. Without it the kernel reads BOOTMETA's floor only
-//! ([`crate::ota_floor`]) and writes nothing to the volume.
+//! A/B boot trust (Kconfig `BOOT_SLOTS`): slots, BOOTMETA writes, the boot
+//! counter, confirmation, and the whole-system switch.
+//!
+//! Without this the kernel only reads the floor ([`crate::ota_floor`]) and
+//! writes nothing to the volume.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -11,54 +12,50 @@ const SLOT_UNKNOWN: u32 = 0xFF;
 
 use super::*;
 
-// ── Runtime atomics (populated from BOOTMETA at boot) ──────────────────────
-
-/// Active boot slot (0 = A, 1 = B).
+/// Slot this boot is running (0 = A, 1 = B). Filled from BOOTMETA.
 pub static CFG_OTA_ACTIVE_SLOT: AtomicU32 = AtomicU32::new(0);
 
-/// Current boot count (incremented each boot, reset on success).
+/// Unconfirmed boots of this slot. Reset when the boot is marked good.
 pub static CFG_OTA_BOOT_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// Maximum boot attempts before automatic rollback.
+/// Unconfirmed boots allowed before rollback.
 pub static CFG_OTA_MAX_BOOT_ATTEMPTS: AtomicU32 =
     AtomicU32::new(OTA_DEFAULT_MAX_BOOT_ATTEMPTS);
 
-// ── Slot management (FS-aware wrappers) ────────────────────────────────────
-
-/// Return the inactive slot (the slot we write new firmware to).
+/// Slot a new image is written to.
 pub fn ota_inactive_slot() -> u8 {
     pure::ota_inactive_slot_pure(CFG_OTA_ACTIVE_SLOT.load(Ordering::Acquire) as u8)
 }
 
-/// Return the FAT32 path for the given slot.
+/// VFS path of `slot`. An unknown index is slot A.
 #[must_use]
 pub fn ota_slot_path(slot: u8) -> &'static [u8] {
     match slot {
         SLOT_A => OTA_SLOT_A_PATH,
         SLOT_B => OTA_SLOT_B_PATH,
         SLOT_R => OTA_SLOT_R_PATH,
-        _      => OTA_SLOT_A_PATH, // defensive default
+        _      => OTA_SLOT_A_PATH,
     }
 }
 
-/// Return the active slot index.
+/// Slot named active in the in-memory copy of BOOTMETA.
 pub fn ota_active_slot() -> u8 {
     CFG_OTA_ACTIVE_SLOT.load(Ordering::Acquire) as u8
 }
 
-/// The volume the update's files are on (`/fat`), as the VFS has it mounted
-/// (unmounted: a backend whose sync fails, so nothing is reported written).
+/// The `/fat` volume as the VFS has it mounted. Unmounted, sync fails, and
+/// nothing is reported written.
 fn boot_volume() -> &'static dyn azos_fs::FileSystem {
     azos_fs::vfs_backend(b"/fat")
 }
 
-/// [`crate::vfs_store::replace_file`] on [`boot_volume`]: the step that failed,
-/// for the console.
+/// [`crate::vfs_store::replace_file`] on [`boot_volume`]. The error is the
+/// step that failed, for the console.
 pub(crate) fn fs_replace_file(path: &[u8], bytes: &[u8]) -> Result<(), &'static str> {
     crate::vfs_store::replace_file(boot_volume(), path, bytes)
 }
 
-/// Say that a BOOTMETA file was not written, and at which step.
+/// Log which step failed when a BOOTMETA file was not written.
 fn report_meta_write(path: &[u8], result: Result<(), &'static str>) {
     if let Err(step) = result {
         azos_records::kerr!(
@@ -69,33 +66,28 @@ fn report_meta_write(path: &[u8], result: Result<(), &'static str>) {
     }
 }
 
-/// Write a BOOTMETA record to disk and request a flush.
+/// Write one dual-file record and flush the volume.
 fn fs_write_meta_record(path: &[u8], record: &BootMetaRecord) {
     let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
     let n = serialize_boot_meta_record(record, &mut buf);
     report_meta_write(path, fs_replace_file(path, &buf[..n.min(buf.len())]));
 }
 
-/// Write the plain, single-file `/fat/BOOTMETA` that U-Boot's `boot.cmd`
-/// reads via `env import -t`. This is the kernel's dual-file `.A`/`.B`
-/// scheme's *view* projected into the legacy format U-Boot understands —
-/// U-Boot has no knowledge of the CRC/seq dual-file protocol. A torn
-/// write here is accepted: `.A`/`.B` remain the kernel's own source of
-/// truth and recover independently; this file only has to be *eventually*
-/// consistent for U-Boot's next boot decision.
+/// Plain `/fat/BOOTMETA` that `boot.cmd` imports with `env import -t`.
+///
+/// U-Boot does not know the CRC and `seq` pair. This file is that pair
+/// projected into the format it does read. A torn write is tolerated.
+/// `.A` and `.B` stay the kernel's copy and recover on their own. This
+/// file only has to be right by the next time U-Boot boots.
 fn fs_write_plain_boot_meta(meta: &BootMeta) {
     let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
     let n = serialize_boot_meta(meta, &mut buf);
     report_meta_write(OTA_META_PATH, fs_replace_file(OTA_META_PATH, &buf[..n.min(buf.len())]));
 }
 
-/// Read both dual-file records and the legacy single-file fallback.
-/// Write boot metadata using the dual-file scheme.
-///
-/// Picks the older (or invalid) of `BOOTMETA.A`/`BOOTMETA.B` as the
-/// target, increments the sequence number, and writes the new record.
-/// A torn write here is recoverable on next boot — the previous record
-/// in the *other* file remains valid.
+/// Write `meta` to the older or invalid of `BOOTMETA.A` / `BOOTMETA.B`,
+/// with the next `seq`, then project it into the plain file U-Boot reads.
+/// A torn write leaves the other file valid.
 pub fn ota_write_boot_meta(meta: &BootMeta) {
     let (rec_a, rec_b) = ota_read_boot_meta_records();
     let Some(target_slot) = ota_meta_write_target(rec_a, rec_b).filter(|_| !meta.refused) else {
@@ -111,20 +103,19 @@ pub fn ota_write_boot_meta(meta: &BootMeta) {
     };
     let record = BootMetaRecord { meta: *meta, seq: next_seq };
     fs_write_meta_record(target_path, &record);
-    // Keep U-Boot's view (boot.cmd's `env import -t` of the plain file)
-    // in sync with what the kernel just decided.
+    // U-Boot reads the plain file, not `.A`/`.B`.
     fs_write_plain_boot_meta(meta);
 }
 
-/// Steer the next boot to the recovery slot while BOOTMETA is refused: only the plain file U-Boot reads
-/// is written, the refused state ([`BootMeta::refused`], slot R); the records stay as they are. Whether
-/// the file read back names R.
+/// While BOOTMETA is refused, write only the plain file U-Boot reads, as
+/// [`BootMeta::refused`] (slot R). The dual records stay. True when the
+/// file reads back as R.
 pub fn ota_steer_refused_to_recovery() -> bool {
     fs_write_plain_boot_meta(&BootMeta::refused());
     crate::read_plain_boot_meta().is_some_and(|m| m.active_slot == SLOT_R)
 }
 
-/// The floors this boot can still read with BOOTMETA refused; `None` when one cannot be read.
+/// Floors still readable while BOOTMETA is refused. `None` if one cannot be read.
 fn known_floors() -> Option<KnownFloors> {
     let fw_version = crate::secure_boot::secure_boot_recovery_fw_version()?;
     #[cfg(feature = "key-rotation")]
@@ -134,9 +125,9 @@ fn known_floors() -> Option<KnownFloors> {
     Some(KnownFloors { fw_version, sec_epoch: crate::floor::lift(0), key_epoch, key_seq, mod_key_epoch })
 }
 
-/// Rewrite a refused BOOTMETA from the signed recovery image: a record of this build's format, both
-/// files and the plain one, every floor at what the boot can still read
-/// ([`pure::ota_repair_allowed_pure`]). The record written, read back; the caller records the decision.
+/// Rewrite a refused BOOTMETA from the signed recovery image. Both files and
+/// the plain one, this build's format, every floor at what the boot can still
+/// read ([`pure::ota_repair_allowed_pure`]). The record, read back.
 pub fn ota_repair_boot_meta() -> Result<BootMeta, RepairRefusal> {
     let (a, b) = ota_read_boot_meta_records();
     let refused = ota_boot_meta_state(a, b) == MetaState::Refused;
@@ -154,21 +145,22 @@ pub fn ota_repair_boot_meta() -> Result<BootMeta, RepairRefusal> {
     }
 }
 
-/// Apply boot metadata to runtime atomics.
+/// Copy `active_slot` and `boot_count` into the runtime atomics.
 pub fn ota_apply_meta(meta: &BootMeta) {
     CFG_OTA_ACTIVE_SLOT.store(u32::from(meta.active_slot), Ordering::Release);
     CFG_OTA_BOOT_COUNT.store(meta.boot_count, Ordering::Release);
 }
 
-/// What THIS boot recorded as its unconfirmed mark: `slot << 32 | count`,
-/// written by [`ota_boot_validate`] once the record read back, and taken
-/// (swapped to 0) by whichever of [`ota_mark_boot_good`] and
-/// [`ota_void_unconfirmed_boot`] runs first. 0 = nothing left to confirm or
-/// void (a count of 0 is never recorded: a validated boot counts at least 1).
+/// This boot's unconfirmed mark, `slot << 32 | count`.
+///
+/// [`ota_boot_validate`] stores it once the record reads back. Whichever of
+/// [`ota_mark_boot_good`] and [`ota_void_unconfirmed_boot`] runs first swaps
+/// it to 0. Zero means nothing left to confirm or void. A validated boot
+/// counts at least 1, so a count of 0 is never stored.
 static UNCONFIRMED: AtomicU64 = AtomicU64::new(0);
 
-/// Serializes the two read-modify-write passes over BOOTMETA that can race
-/// at run time: sys-wdt's boot-good mark and an orderly shutdown's void.
+/// One read-modify-write of BOOTMETA at a time. The watchdog's boot-good
+/// mark and an orderly shutdown's void both take it.
 static META_RMW: AtomicBool = AtomicBool::new(false);
 
 struct MetaRmw;
@@ -189,10 +181,11 @@ impl Drop for MetaRmw {
     }
 }
 
-/// Hold BOOTMETA's raise-only `min_key_epoch`, `min_mod_key_epoch` and `min_key_seq` (the floors of
-/// the update and module keys and the last record of the key set) at least at `epoch`, `mod_epoch`
-/// and `seq`, and return the update floor and the sequence number it holds. Under the lock the
-/// confirmation takes: the record is read, raised and written as one step, once, and only when something rose.
+/// Hold `min_key_epoch`, `min_mod_key_epoch`, and `min_key_seq` at least at
+/// the given values. Returns the update floor and sequence actually stored.
+///
+/// Under the confirmation lock. Read, raise, write, once, and only when
+/// something rose.
 #[cfg(feature = "key-rotation")]
 pub(crate) fn ota_raise_key_floors(epoch: u32, mod_epoch: u32, seq: u32) -> (u32, u32) {
     let _g = MetaRmw::take();
@@ -206,17 +199,15 @@ pub(crate) fn ota_raise_key_floors(epoch: u32, mod_epoch: u32, seq: u32) -> (u32
     (meta.min_key_epoch, meta.min_key_seq)
 }
 
-/// The rollback floor BOOTMETA keeps for the native module `name`: 0 when
-/// none is kept yet, `None` when none could be (every entry taken by another
-/// name).
+/// Rollback floor BOOTMETA keeps for native module `name`.
+/// 0 when none is kept yet. `None` when every entry is taken by another name.
 #[must_use]
 pub fn ota_mod_floor(name: &[u8]) -> Option<u32> {
     ota_read_boot_meta().mod_floor(name)
 }
 
-/// Raise BOOTMETA's rollback floor of the native module `name` to `epoch`,
-/// read, raised and written as one step under the lock the confirmation
-/// takes, and written only when it rose. `false` when it could not be kept.
+/// Raise the module floor of `name` to `epoch`, under the confirmation lock.
+/// Written only when it rose. `false` when it could not be kept.
 pub fn ota_raise_mod_floor(name: &[u8], epoch: u32) -> bool {
     let _g = MetaRmw::take();
     let mut meta = ota_read_boot_meta();
@@ -243,18 +234,16 @@ pub enum VoidOutcome {
     RecordMoved,
 }
 
-/// An ORDERLY reboot or power-off is about to happen: take back this boot's
-/// own unconfirmed mark, so the shutdown does not count as a crash.
-/// Called by `sys_reboot`/`sys_shutdown` (through the
-/// kernel's hook, `crates/core/syscall`) and by the shell's `reboot`/`shutdown`,
-/// never by the panic path: a crash or a reset still counts.
+/// An orderly reboot or power-off is about to happen. Take back this boot's
+/// unconfirmed mark so the shutdown does not count as a crash.
 ///
-/// Voids rather than confirms: confirming would move `last_good` and the
-/// anti-rollback floor for an image that has not run its
-/// `OTA_BOOT_GOOD_DELAY_S`, and would let a reboot out of safe mode bless the
-/// image that put the device there. Compare-and-decrement against what this
-/// boot wrote ([`ota_void_boot_pure`]), under the lock the boot-good mark
-/// takes, so an OTA install's fresh record is never overwritten.
+/// Called from `sys_reboot` / `sys_shutdown` and the shell. Never from panic.
+/// A crash or a reset still counts. Confirming instead would move `last_good`
+/// and the floor for an image that has not run `OTA_BOOT_GOOD_DELAY_S`, and a
+/// reboot out of safe mode would bless the image that put the device there.
+/// Compare-and-decrement against what this boot wrote ([`ota_void_boot_pure`]),
+/// under the same lock as the boot-good mark, so an install's fresh record
+/// is not overwritten.
 pub fn ota_void_unconfirmed_boot() -> VoidOutcome {
     let _g = MetaRmw::take();
     let packed = UNCONFIRMED.swap(0, Ordering::AcqRel);
@@ -305,16 +294,16 @@ pub fn ota_boot_unconfirmed() -> bool {
     UNCONFIRMED.load(Ordering::Acquire) != 0
 }
 
-/// Mark the current boot as successful (reset `boot_count`, set `last_good`).
+/// Mark this boot good. `boot_count` goes to zero, `last_good` follows the slot.
 ///
-/// Confirms only what ran: the record must still hold this boot's own mark
-/// ([`ota_confirm_boot_pure`]), so an install that moved the active slot since
-/// is never blessed, and its floors never advance from a slot that did not run.
-/// A refusal leaves the record, the counters and the mark as they were.
+/// Confirms only what ran. The record must still hold this boot's own mark
+/// ([`ota_confirm_boot_pure`]), so an install that moved the slot is not
+/// blessed and its floors do not advance from a slot that did not run.
+/// A refusal leaves the record, the counters, and the mark alone.
 ///
-/// This is also the one point where a boot stops counting as a crash:
-/// `boot_count` IS the watchdog's crash counter (see [`ota_boot_validate`]),
-/// so its in-memory copy is cleared here, after the record is written.
+/// This is where a boot stops counting as a crash. `boot_count` is the
+/// watchdog's counter (see [`ota_boot_validate`]), so the in-memory copy is
+/// cleared here, after the record is written.
 pub fn ota_mark_boot_good() {
     let _g = MetaRmw::take();
     let packed = UNCONFIRMED.load(Ordering::Acquire);
@@ -328,10 +317,10 @@ pub fn ota_mark_boot_good() {
         return;
     }
     UNCONFIRMED.store(0, Ordering::Release);
-    // The hardware floor first: a crash between the two leaves it ahead of the
-    // volume's, which only holds the floor higher. It gets the confirmed
-    // slot's epoch, never `meta.min_sec_epoch`: that is the volume's number,
-    // and a forged one must not reach a floor that cannot come down.
+    // Hardware floor first. A crash between the two leaves it ahead of the
+    // volume, and the floor only moves up. The confirmed slot's epoch, never
+    // `meta.min_sec_epoch`. That field is the volume's number, and a forged
+    // one must not reach a floor that cannot come down.
     floor::commit(pure::ota_confirmed_epoch(&meta));
     ota_write_boot_meta(&meta);
     CFG_OTA_BOOT_COUNT.store(0, Ordering::Release);
@@ -369,14 +358,7 @@ pub fn ota_commit_kernel_install(
     Ok(())
 }
 
-// ── Slot CRC verification (FS) ─────────────────────────────────────────────
-
-/// Verify CRC-32 of a raw firmware file against the expected CRC from BOOTMETA.
-///
-/// The .BIN file is a raw kernel binary (no header). The expected CRC and
-/// size come from BOOTMETA, which was set during the OTA receive.
-///
-/// Returns `true` if the file exists, size matches, and CRC matches.
+/// CRC-32 of the raw `.BIN` matches the size and CRC BOOTMETA recorded at receive.
 #[must_use] 
 pub fn ota_verify_slot(slot: u8) -> bool {
     let meta = ota_read_boot_meta();
@@ -384,7 +366,7 @@ pub fn ota_verify_slot(slot: u8) -> bool {
     let expected_size = meta.slot_size(slot);
 
     if expected_size == 0 {
-        return false; // no firmware recorded for this slot
+        return false;
     }
 
     let path = ota_slot_path(slot);
@@ -392,7 +374,6 @@ pub fn ota_verify_slot(slot: u8) -> bool {
     let fd = azos_fs::vfs_open(&mut fd_table, path, azos_fs::O_RDONLY);
     if fd < 0 { return false; }
 
-    // Stream file and compute CRC-32
     let mut crc_state = Crc32State::new();
     let mut total_read = 0u32;
     let mut chunk = [0u8; OTA_RECV_BUF_SIZE];
@@ -413,16 +394,15 @@ pub fn ota_verify_slot(slot: u8) -> bool {
     crc_state.finalize() == expected_crc
 }
 
-/// Get the slot info (version, size, crc) from BOOTMETA for display.
+/// `(version, size, crc)` from BOOTMETA, for a status line. The version is
+/// the sender's, not the authenticated one.
 #[must_use] 
 pub fn ota_slot_info(slot: u8) -> (u32, u32, u32) {
     let meta = ota_read_boot_meta();
     (meta.slot_version(slot), meta.slot_size(slot), meta.slot_crc(slot))
 }
 
-// ── Boot-time validation (called from kernel_main) ─────────────────────────
-
-/// What [`ota_boot_validate`] found and did.
+/// What [`ota_boot_validate`] found and wrote.
 #[derive(Clone, Copy, Debug)]
 pub struct BootValidation {
     /// The boot metadata as written back (possibly rolled back).
@@ -451,16 +431,13 @@ pub struct BootValidation {
     pub attested: pure::RunningSlot,
 }
 
-/// Boot-time OTA validation: increment `boot_count`, rollback if stuck.
+/// Count this boot, and roll back if the slot is stuck.
 ///
-/// Call after FAT32 is mounted and config is loaded, before starting tasks.
-///
-/// `boot_count` is the one unconfirmed-boot counter on the device: this call
-/// counts the boot, [`ota_mark_boot_good`] (from `sys-wdt`, after
-/// `OTA_BOOT_GOOD_DELAY_S` of uptime) clears it. A boot that panics, hangs or
-/// loses power in between leaves it raised for the next boot, which reads it
-/// as its crash count ([`BootValidation::prior_unconfirmed`]). It used to have
-/// a twin, `/fat/BOOTCNT.BIN`, cleared at the end of late init instead.
+/// After the volume is mounted, before tasks start. This call increments
+/// `boot_count`. [`ota_mark_boot_good`] (from `sys-wdt`, after
+/// `OTA_BOOT_GOOD_DELAY_S`) clears it. A panic, hang, or power loss in
+/// between leaves it raised. The next boot reads that as its crash count
+/// ([`BootValidation::prior_unconfirmed`]).
 pub fn ota_boot_validate() -> BootValidation {
     let (rec_a, rec_b) = ota_read_boot_meta_records();
     let fresh = rec_a == MetaFile::Unusable && rec_b == MetaFile::Unusable;
@@ -468,7 +445,7 @@ pub fn ota_boot_validate() -> BootValidation {
     let prior_unconfirmed = meta.boot_count;
     let max_attempts = CFG_OTA_MAX_BOOT_ATTEMPTS.load(Ordering::Relaxed);
 
-    // Pure FSM does the increment + possible rollback.
+    // Increment, and maybe roll back. The slot in RAM is the one before that.
     let pure::BootTick { outcome, running: record_slot } = pure::ota_boot_tick_pure(&mut meta, max_attempts);
     let attested = pure::ota_running_slot_pure(record_slot, match LOADER_SLOT.load(Ordering::Acquire) {
         SLOT_UNKNOWN => None,
@@ -506,10 +483,9 @@ pub fn ota_boot_validate() -> BootValidation {
             ota_slot_char(meta.active_slot),
             meta.boot_count);
     } else if outcome == BootValidateOutcome::RollbackRefused {
-        // The one case where a boot loop is NOT answered by a rollback: the
-        // fallback slot is recorded in `bad_slots` as having failed secure
-        // boot. Loud, because the device is now in a state that needs an OTA
-        // or a reflash — and silent-and-rolling-back is precisely the attack.
+        // The fallback failed secure boot. Rolling back would select it.
+        // Loud, because the device needs an install or a reflash, and a quiet
+        // rollback is the attack.
         azos_records::kerr!(
             "[OTA] Boot loop detected (max={}) — REFUSING to roll back: slot {} \
              failed secure-boot verification (bad_slots={:#04x}). Staying on \
@@ -520,7 +496,6 @@ pub fn ota_boot_validate() -> BootValidation {
             ota_slot_char(meta.active_slot));
     }
 
-    // Persist updated metadata
     ota_write_boot_meta(&meta);
     ota_apply_meta(&meta);
     let recorded = ota_read_boot_meta().boot_count == meta.boot_count;
@@ -532,11 +507,10 @@ pub fn ota_boot_validate() -> BootValidation {
             Ordering::Release);
     }
 
-    // `bad_slots` is on this line, and not only on the boot gate's own
-    // "recorded" line, because the gate prints that one ONLY when the mask
-    // changes. Without this field, a verdict written by one boot would be
-    // invisible on every boot after it — and "did it persist" is the whole
-    // point of writing it down.
+    // `bad_slots` is on this line because the boot gate prints its own
+    // "recorded" line only when the mask changes. A verdict from an earlier
+    // boot would otherwise disappear, and the point of writing it is that it
+    // is still there.
     azos_records::kprintln!("[OTA] Boot: slot={} count={}/{} last_good={} bad_slots={:#04x}",
         ota_slot_char(meta.active_slot),
         meta.boot_count, max_attempts,
@@ -546,10 +520,8 @@ pub fn ota_boot_validate() -> BootValidation {
     BootValidation { meta, running_slot, prior_unconfirmed, fresh, recorded, outcome, max_attempts, attested }
 }
 
-// ── Whole-system update: the switch (called by whoever holds the authority) ──
-
-/// `KERN_<slot>.SIG` in the VFS's spelling (the secure-boot gate reads the same
-/// files by their root-relative names, `secure_boot_sig_path`).
+/// `KERN_<slot>.SIG` as the VFS spells it. The secure-boot gate reads the
+/// same file by the root-relative name from `secure_boot_sig_path`.
 fn ota_sig_path(slot: u8) -> &'static [u8] {
     match slot {
         SLOT_B => b"/fat/KERN_B.SIG",
@@ -557,15 +529,14 @@ fn ota_sig_path(slot: u8) -> &'static [u8] {
     }
 }
 
-/// Write the signature file that arrived with a promoted kernel image as
-/// `KERN_<slot>.SIG`, the sidecar the boot gate reads. Written after the image
-/// is promoted: a cut between the two leaves the slot's image and sidecar
-/// mismatched, which the next boot's check brands failed until a push repeats.
+/// Write the signature that arrived with a promoted kernel as `KERN_<slot>.SIG`.
+/// After the image, not before. A cut between the two leaves them mismatched,
+/// and the next boot brands the slot failed until another push.
 pub fn ota_write_sidecar(slot: u8, sig: &[u8]) -> Result<(), &'static str> {
     fs_replace_file(ota_sig_path(slot), sig)
 }
 
-// The step numbers of an update's two gated steps are the envelope's own.
+// Stage and switch share their numbers with the envelope's `OtaOp`.
 const _: () = {
     assert!(update::Apply::Stage as u8 == azos_common::envelope::OtaOp::Stage as u8);
     assert!(update::Apply::Switch as u8 == azos_common::envelope::OtaOp::Switch as u8);
@@ -592,31 +563,23 @@ pub enum UpdateError {
     BootUnconfirmed,
 }
 
-/// The manifest buffers (~3.6 KiB): in `.bss`, not on the stack of whoever
-/// asks. Owned by [`ota_update_switch`] while it runs: it does long volume
-/// I/O, so it excludes by refusing a second caller (`try_acquire`), not by
-/// spinning or queueing, and holds no lock across the I/O (a claim, rule F1).
+/// Manifest buffers, about 3.6 KiB, in `.bss` rather than on the caller's stack.
+/// [`ota_update_switch`] holds the claim for the whole call. The volume I/O
+/// is long, so a second caller is refused instead of waited for, and no
+/// spinlock is held across it.
 static UPDATE_WORK: azos_sync::claim::Claim<update::Work> = azos_sync::claim::Claim::new(update::Work::new());
 
-/// The switch of a whole-system update: the one step that makes the set staged
-/// in the inactive slot (by the installer, or by anyone: it is verified here
-/// again, against the key and the floors only this side holds) the one that
-/// boots.
+/// Make the staged set the one that boots.
 ///
-/// 1. The staged set is verified whole ([`update::verify_set`]) and admitted
-///    against the boot record, including the epoch floor.
-/// 2. The kernel and its signature are promoted into the slot's boot paths and
-///    hashed where the boot will load them from.
-/// 3. One BOOTMETA record names the slot active with a fresh boot count
-///    ([`ota_switch_pure`]). Until it is written the old slot is the active one
-///    and nothing about it has changed.
+/// The set is verified again here, against the key and the floors only this
+/// side holds. Anyone can have written the directory. The kernel and its
+/// signature are promoted and hashed where the boot will load them. Then one
+/// BOOTMETA record names the slot active with a fresh count
+/// ([`ota_switch_pure`]). Until that write, the old slot is still active.
 ///
-/// The new system then boots on trial: [`ota_mark_boot_good`] confirms it
-/// (moving `last_good` and both floors), and `ota_boot_validate` rolls the whole
-/// slot back if it never is.
-///
-/// Whoever calls this holds the authority to change the boot record; the
-/// installer service in ring 3 does not, and only stages.
+/// The new system boots on trial. [`ota_mark_boot_good`] moves `last_good`
+/// and both floors. `ota_boot_validate` rolls the whole slot back if it never
+/// is confirmed. Ring 3 stages. It does not call this.
 pub fn ota_update_switch() -> Result<update::Verified, UpdateError> {
     if azos_crypto::sig::TrustedKeys::is_empty(&crate::trusted_keys()) {
         return Err(UpdateError::NoKey);
@@ -626,9 +589,9 @@ pub fn ota_update_switch() -> Result<update::Verified, UpdateError> {
         return Err(UpdateError::BootUnconfirmed);
     }
 
-    // The slow part, on a snapshot of the record and WITHOUT the BOOTMETA lock:
-    // hashing and copying a kernel on FAT takes long, and `MetaRmw` is a spin
-    // lock that sys-wdt's confirmation takes at a higher priority.
+    // Slow part, on a snapshot, without the BOOTMETA lock. Hashing a kernel
+    // on FAT takes long, and `MetaRmw` is the spinlock sys-wdt's confirmation
+    // takes at a higher priority.
     let snapshot = ota_read_boot_meta();
     let slot = pure::ota_inactive_slot_pure(snapshot.active_slot);
     let dev = update::Device {
@@ -643,9 +606,9 @@ pub fn ota_update_switch() -> Result<update::Verified, UpdateError> {
     let v = update::switch(&mut store, &dev, &crate::trusted_keys(), &boot, &mut work, &mut buf)
         .map_err(UpdateError::Switch)?;
 
-    // The record: read again under the lock, and decided again. If the record
-    // moved while the kernel was being copied (a rollback, an install), the
-    // pure switch sees the new state and refuses what no longer fits.
+    // Read the record again under the lock and decide again. A rollback or
+    // another install during the copy shows up here, and the switch refuses
+    // what no longer fits.
     let _g = MetaRmw::take();
     let mut meta = ota_read_boot_meta();
     ota_switch_pure(&mut meta, v.slot, &v.set())
@@ -699,7 +662,7 @@ pub enum BootSetOutcome {
 pub fn ota_install_boot_set() -> BootSetOutcome {
     let meta = ota_read_boot_meta();
     let Some(mut work) = UPDATE_WORK.try_acquire() else {
-        // Nothing else runs before the boot has installed the set.
+        // Nothing else runs before the set is installed. A busy claim is a refusal.
         return BootSetOutcome::Refused { slot: meta.active_slot, why: update::Refusal::Io(update::Io::Read) };
     };
     let mut store = crate::vfs_store::VfsStore::new(boot_volume());

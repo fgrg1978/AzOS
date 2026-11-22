@@ -1,25 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Pure OTA logic — no FS, no drivers, no `azos_*` deps beyond `azos_crypto`.
+//! OTA decisions with no filesystem and no driver.
 //!
-//! Everything in this module is deterministic, side-effect-free, and host-
-//! testable. The kernel re-exports these from `lib.rs` and layers the
-//! FAT32 + UART side effects on top.
+//! Deterministic, so `tests/host/ota-tests` and the installer `#[path]`-include
+//! this file beside `update.rs`. The kernel re-exports it and adds the FAT32
+//! side effects. The delta section at the end reads through `crate::update`'s
+//! `Source` and `Store`. Keep drivers and filesystems out.
 //!
-//! Keep this file free of drivers and file systems so the host test crate
-//! (`tests/host/ota-tests/`) and the installer service can `#[path]`-include
-//! it directly, beside `update.rs`: the delta section at the end reads and
-//! hashes through `crate::update`'s `Source` and `Store` and `azos_crypto`'s
-//! SHA-256, which every includer already links for `update.rs`.
-
-// SC-1..SC-10 — the safety coding standard rules.
-//
-// All indexing in this module is preceded by a length check or operates
-// on stack-allocated fixed-size buffers passed in by the caller. The
-// parser/serializer pair is covered by 27 host-side tests (OT01) including
-// fuzz-style garbage and oversize inputs. Indexing-slicing warnings here
-// are not actionable bugs; refactoring to `.get()`/`.copy_from_slice()`
-// would not improve safety, only obscure intent. We accept the lint.
+// SC-1..SC-10: indexing is behind a length check, or into a buffer the caller passed.
+// `.get()` would hide the layout more than it would catch a bug.
 #![allow(clippy::indexing_slicing)]
 
 use azos_crypto::sha256::Sha256;
@@ -29,34 +18,25 @@ use crate::update::{
     PATH_MAX,
 };
 
-// ── On-wire OTA header constants ───────────────────────────────────────────
-
-/// Magic bytes identifying an OTA transfer: "ROTA".
+/// Magic of an OTA transfer: "ROTA".
 pub const OTA_MAGIC: [u8; 4] = *b"ROTA";
 
-/// Current header format version: its major.
+/// Header format major. A different major is not this header.
 pub const OTA_HEADER_VERSION: u32 = 1;
-/// The header format's minor: the additions since its major.
+/// Header format minor. Additions that an older reader can skip.
 pub const OTA_HEADER_MINOR: u32 = 0;
 
-/// Size of the OTA on-wire header in bytes.
+/// On-wire header length. The payload starts after this.
 pub const OTA_HEADER_SIZE: usize = 24;
 
-// NOTE: the acceptance limit itself deliberately does NOT live here.
-//
-// It comes from Kconfig (`OTA_MAX_IMAGE_SIZE_MB`) via `azos_limits`, and
-// this module must stay dependency-free so `tests/host/ota-tests/` can
-// `#[path]`-include it (see the module header). So the limit is defined in
-// `lib.rs` as `OTA_MAX_IMAGE_SIZE` and passed into `ota_validate_header`
-// as a parameter instead of being read from a global here.
+// The acceptance ceiling is Kconfig (`OTA_MAX_IMAGE_SIZE` in `lib.rs`),
+// passed into `ota_validate_header`. This file stays free of `azos_limits`.
 
-// ── Platform IDs ───────────────────────────────────────────────────────────
+
 
 pub const OTA_PLATFORM_QEMU:    u8 = 0;
 pub const OTA_PLATFORM_VF2:     u8 = 1;
 pub const OTA_PLATFORM_K1:      u8 = 2;
-
-// ── Flags ──────────────────────────────────────────────────────────────────
 
 pub const OTA_FLAG_COMPRESSED: u8 = 0x01;
 /// The image is followed on the wire by its own signature file (an `RSIG`,
@@ -94,47 +74,22 @@ pub fn ota_parse_proof_head(b: &[u8]) -> Option<u32> {
     Some(get_u32(b, 8))
 }
 
-// ── Slot identifiers ───────────────────────────────────────────────────────
-
 pub const SLOT_A: u8 = 0;
 pub const SLOT_B: u8 = 1;
-/// OT04 — immutable recovery slot. Never overwritten by OTA. U-Boot falls
-/// back to it when both A and B fail to load. Kernel-side helpers can
-/// query it (verify, signature check) but `ota_inactive_slot_pure()`
-/// never returns SLOT_R — OTA writes always target A or B.
+/// Recovery slot. OTA never writes it. U-Boot loads it when A and B both fail.
 ///
-/// `BootMeta::active_slot`/`last_good` CAN hold `SLOT_R` (serialized as
-/// `"r"`), and two independent paths steer the *next* boot at it:
-///
-/// * The **CRC** chain in `kernel/src/boot/ota.rs`, when neither the active slot
-///   nor `last_good` passes its CRC. That one is still dormant: it needs
-///   `image_size_r`/`image_crc_r` populated in BOOTMETA and nothing writes
-///   them (R is factory-flashed), so `ota_verify_slot(SLOT_R)` answers
-///   `false` every time.
-/// * The **secure-boot** fall (
-///   `secure_boot_steer_to_recovery`), which is NOT dormant: it verifies R by
-///   Ed25519 signature rather than by BOOTMETA CRC, precisely so it does not
-///   depend on the `_r` fields nobody populates — and so an attacker cannot
-///   deny recovery by writing a bogus `image_size_r`.
-///
-/// So a running kernel can genuinely have `active_slot == SLOT_R`. Label it
-/// with `ota_slot_char` below; do not spell it as an A/B ternary.
+/// `ota_inactive_slot_pure` never returns this. `active_slot` and `last_good`
+/// can still be `SLOT_R`. Secure boot steers there by signature
+/// (`secure_boot_steer_to_recovery`), not by the CRC fields, which nothing
+/// fills in. A forged `image_size_r` therefore cannot deny recovery. Label a
+/// running slot with [`ota_slot_char`]. A write target stays A or B.
 pub const SLOT_R: u8 = 2;
 
-/// One-character slot label for console lines: `'A'`, `'B'`, `'R'`, `'?'`.
+/// `'A'`, `'B'`, `'R'`, or `'?'`.
 ///
-/// `SLOT_R` is reachable as the **active** slot — secure
-/// boot steers the next boot at recovery when the running slot fails
-/// verification — and every log site in the tree spelled the label as
-/// `if slot == SLOT_A { 'A' } else { 'B' }`, so a board genuinely running R
-/// would have announced itself as B on every line. A log that names the wrong
-/// slot is worse than no log: it sends whoever reads it to the wrong file.
-///
-/// An unrecognised code prints `'?'` rather than falling back to a real slot,
-/// for the same reason.
-///
-/// Sites that label an OTA *write target* are deliberately left alone: that
-/// value comes from `ota_inactive_slot_pure`, which never returns `SLOT_R`.
+/// Recovery is a real active slot. Printing it as B would send someone to
+/// the wrong file. An unknown code is `'?'` for the same reason. A write
+/// target comes from `ota_inactive_slot_pure` and is never `SLOT_R`.
 #[must_use]
 pub fn ota_slot_char(slot: u8) -> char {
     match slot {
@@ -145,9 +100,7 @@ pub fn ota_slot_char(slot: u8) -> char {
     }
 }
 
-// ── Header struct + parse/encode/validate ──────────────────────────────────
-
-/// Parsed OTA header (24 bytes, on-wire only — NOT stored on disk).
+/// Parsed 24-byte header. On the wire only. Disk stores the raw kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OtaHeader {
     pub header_version: u32,
@@ -158,10 +111,9 @@ pub struct OtaHeader {
     pub flags:          u8,
 }
 
-/// Parse an OTA header from a 24-byte buffer.
-///
-/// Returns `None` if the magic or header version is wrong, or the header is malformed: a flag
-/// bit [`OTA_FLAGS_DEFINED`] lacks, a proof without a signature, a reserved byte not zero.
+/// Header from 24 bytes, or `None` when the magic, version, flags, or reserved
+/// bytes are wrong. A proof without a signature is wrong. A flag outside
+/// [`OTA_FLAGS_DEFINED`] is wrong.
 /// **Canary:** `update-canary-header-malformed` takes a malformed header.
 #[must_use]
 pub fn ota_parse_header(buf: &[u8]) -> Option<OtaHeader> {
@@ -186,21 +138,15 @@ pub fn ota_parse_header(buf: &[u8]) -> Option<OtaHeader> {
     })
 }
 
-/// Validate an OTA header against the running platform.
-///
-/// `max_image_size` is the acceptance ceiling; callers in the kernel pass
-/// `crate::OTA_MAX_IMAGE_SIZE` (from Kconfig `OTA_MAX_IMAGE_SIZE_MB`). It is a
-/// parameter rather than a module constant so this file stays dependency-free
-/// for the host test crate — see the module header.
+/// Header is for `platform` and no larger than `max_image_size`.
+/// The ceiling is a parameter so this file does not depend on `azos_limits`.
 #[must_use]
 pub fn ota_validate_header(h: &OtaHeader, platform: u8, max_image_size: usize) -> bool {
     if h.platform_id != platform { return false; }
-    // Reject zero-size: previously accepted, then the kernel wrote a
-    // 0-byte .TMP, computed CRC over nothing (=0) and either silently
-    // succeeded with no firmware or left a stale .TMP for next attempt.
+    // A zero-length image CRCs as 0 and looks like success, or leaves a stale `.TMP`.
     if h.image_size == 0 { return false; }
     if h.image_size as usize > max_image_size { return false; }
-    if h.flags & OTA_FLAG_COMPRESSED != 0 { return false; } // not yet supported
+    if h.flags & OTA_FLAG_COMPRESSED != 0 { return false; } // no decompressor on this path
     // **Canary:** `update-canary-proof-accepted` takes a stream whose proof it cannot read.
     if h.flags & OTA_FLAG_PROOF != 0 && !cfg!(feature = "update-canary-proof-accepted") { return false; }
     if OTA_PROOF_REQUIRED && h.flags & OTA_FLAG_PROOF == 0 { return false; }
@@ -283,7 +229,7 @@ pub fn ota_sidecar_verdict(
     }
 }
 
-/// Encode an OTA header into a 24-byte buffer.
+/// Write `h` into a 24-byte buffer. Short buffers are left alone.
 pub fn ota_encode_header(h: &OtaHeader, out: &mut [u8]) {
     if out.len() < OTA_HEADER_SIZE { return; }
     out[0..4].copy_from_slice(&OTA_MAGIC);
@@ -293,11 +239,9 @@ pub fn ota_encode_header(h: &OtaHeader, out: &mut [u8]) {
     put_u32(out, 16, h.fw_version);
     out[20] = h.platform_id;
     out[21] = h.flags;
-    out[22] = 0; // reserved
+    out[22] = 0;
     out[23] = 0;
 }
-
-// ── Boot metadata struct + serialize/parse ─────────────────────────────────
 
 /// Module names BOOTMETA keeps a rollback floor for: the format's capacity,
 /// one `azfloor.<NAME>=<epoch>` line each.
@@ -365,10 +309,7 @@ fn mod_floor_name(name: &[u8]) -> Option<[u8; MOD_FLOOR_NAME_MAX]> {
     Some(n)
 }
 
-/// Parsed boot metadata from `/fat/BOOTMETA`.
-///
-/// Contains slot selection + per-slot CRC/size/version for verification.
-/// The .BIN files on disk are raw kernel binaries (no OTA header).
+/// `/fat/BOOTMETA`. Slot choice plus the CRC, size, and version of each raw `.BIN`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootMeta {
     pub active_slot:  u8,    // 0=A, 1=B, 2=R
@@ -376,49 +317,30 @@ pub struct BootMeta {
     pub last_good:    u8,    // 0=A, 1=B, 2=R
     pub fw_version_a: u32,
     pub fw_version_b: u32,
-    /// OT04 — firmware version recorded for the recovery slot. Nothing at
-    /// runtime writes this today (R is factory-flashed, never OTA-written —
-    /// see `SLOT_R` doc above); it stays 0 unless some future factory/
-    /// flashing tool populates it. A 0 value keeps `slot_size`-gated
-    /// verification (`ota_verify_slot`) from ever treating R as a
-    /// candidate — see `image_size_r`.
+    /// Recovery slot's recorded version. OTA never writes it. Stays 0 until a
+    /// flashing tool fills it in, and 0 keeps R out of size-gated CRC checks.
     pub fw_version_r: u32,
     pub image_size_a: u32,   // payload size in bytes
     pub image_size_b: u32,
-    /// OT04 — payload size recorded for the recovery slot. `ota_verify_slot`
-    /// short-circuits to `false` whenever this is 0, which is exactly the
-    /// state of every BOOTMETA on disk today (nothing populates it) — R is
-    /// schema-representable but not yet a practical boot candidate.
+    /// Recovery payload size. `ota_verify_slot` is false while this is 0,
+    /// which is every record OTA itself writes. Secure boot does not consult it.
     pub image_size_r: u32,
     pub image_crc_a:  u32,   // CRC-32 of raw binary
     pub image_crc_b:  u32,
-    /// OT04 — CRC-32 of `/fat/KERN_R.BIN`, recorded for the recovery slot.
+    /// CRC-32 recorded for `/fat/KERN_R.BIN`. Nothing in OTA writes it.
     pub image_crc_r:  u32,
-    /// OT03 anti-rollback floor — incoming firmware whose `fw_version` is
-    /// strictly less than this value MUST be rejected. Bumped to
-    /// `slot_auth_version(active)` (NOT `slot_version`) whenever a boot is
-    /// marked good — see that field's doc for why. Old firmware (signed
-    /// with the same key) cannot replace newer firmware.
+    /// Anti-rollback floor. A `fw_version` strictly below this is rejected.
+    /// A confirmed boot raises it to [`BootMeta::slot_auth_version`] of the
+    /// active slot, not the sender-reported version. Same key, older image, refused.
     pub min_fw_version: u32,
-    /// Ed25519-AUTHENTICATED firmware version for slot A/B — the value
-    /// bound into the signed manifest (`crates/core/crypto/src/ed25519.rs`) of
-    /// the image that currently occupies the slot, or 0 if the slot was
-    /// last installed without a verified signature.
+    /// Version bound into the signed manifest for this slot, or 0 if the image
+    /// was installed without a signature check.
     ///
-    /// **Why this exists separately from `fw_version_a`/`fw_version_b`**
-    /// Those fields used to be set
-    /// straight from the OTA wire header's `fw_version` — sender-chosen,
-    /// UNSIGNED — and `ota_mark_boot_good_pure` bumped `min_fw_version`
-    /// from them. A peer sending `fw_version = 0xFFFFFFFF` on an install
-    /// that was never cryptographically verified (dev/unenforced builds)
-    /// therefore PINNED the anti-rollback floor at `u32::MAX` on the next
-    /// good-boot, permanently rejecting every legitimate future update.
-    ///
-    /// The floor must only ever advance from a version this device
-    /// actually verified a signature for. `fw_version_a`/`fw_version_b`
-    /// stay as sender-reported values for `ota status` display (which was
-    /// always their only real job); this pair is the one
-    /// `ota_mark_boot_good_pure` reads.
+    /// `fw_version_a` and `fw_version_b` are whatever the sender put in the
+    /// wire header. [`ota_mark_boot_good_pure`] moves the floor from this pair
+    /// only. A claimed `0xFFFFFFFF` on an unverified install must not pin
+    /// `min_fw_version` and lock out every later update. The sender-reported
+    /// fields stay for `ota status`.
     pub authenticated_fw_version_a: u32,
     pub authenticated_fw_version_b: u32,
     /// Whole-system update: the `sec_epoch` of the signed manifest
@@ -452,31 +374,19 @@ pub struct BootMeta {
     /// name's floor is refused, and one that runs raises it. Advisory like
     /// the rest of BOOTMETA: whoever can write the volume can lower it.
     pub mod_floors: [ModFloor; MOD_FLOORS_MAX],
-    /// Slots that failed **secure-boot
-    /// verification** and must therefore never be *selected*. One bit per
-    /// slot, `1 << SLOT_x`.
+    /// Slots that failed secure-boot verification and must not be selected.
+    /// One bit per slot, `1 << SLOT_x`.
     ///
-    /// Set by the boot gate on an enforced build after it verifies every slot
-    /// present on the volume, not only the active one. Cleared for a slot when
-    /// an OTA install promotes a freshly verified image into it.
+    /// The boot gate sets a bit after it verifies every slot on the volume.
+    /// An install clears the bit for the slot it just promoted.
+    /// [`ota_boot_validate_pure`] will not roll back onto a bit that is set,
+    /// so writing the inactive slot and forcing a boot loop does not select
+    /// that image. U-Boot still chooses the slot from a file this kernel does
+    /// not authenticate. That choice belongs to the loader.
     ///
-    /// **What this closes.** `ota_boot_validate_pure` rolls back to
-    /// `last_good` after `max_attempts` failed boots, and rollback used to be
-    /// unconditional: an attacker who writes a payload into the inactive slot
-    /// and then induces a boot loop gets the payload selected, because the
-    /// rollback never asked whether the slot it was falling back to is signed.
-    ///
-    /// **What this does NOT close.** F1, the confused deputy — U-Boot picks
-    /// the slot from a file the kernel does not authenticate, so an attacker
-    /// whose payload is already *executing* never runs this code at all. That
-    /// is closable only in the loader; see
-    /// `project-security-audit-unit2c-secureboot-vfs`. This field hardens the
-    /// OTA/rollback path and nothing beyond it.
-    ///
-    /// Advisory like the rest of BOOTMETA: the file is attacker-writable, so
-    /// clearing a bit is trivial for anyone who can write the volume. It
-    /// defends the *accident* and the remote-OTA attacker, not the one with
-    /// the USB port — for whom the signature check itself is the defence.
+    /// The file is on the card. Clearing a bit is easy for anyone holding it.
+    /// This stops a remote update and a bad rollback. The signature check is
+    /// what stops a rewritten volume.
     pub bad_slots: u8,
     /// Read from a BOOTMETA this build may not trust ([`BootMeta::refused`]): every floor reads as
     /// `u32::MAX` and nothing is written back.
@@ -574,9 +484,9 @@ impl BootMeta {
 
     /// Bit position of `slot` in [`BootMeta::bad_slots`].
     ///
-    /// An unrecognised slot code maps to no bit at all (`0`), so a corrupt
-    /// BOOTMETA cannot brand a real slot by accident — and, symmetrically,
-    /// `mark_slot_bad` on garbage is a no-op rather than a wild shift.
+    /// An unrecognised slot code maps to no bit (`0`). A corrupt BOOTMETA
+    /// cannot brand a real slot that way, and `mark_slot_bad` on garbage
+    /// does not shift past the mask.
     #[must_use]
     const fn slot_bad_bit(slot: u8) -> u8 {
         match slot {
@@ -599,13 +509,13 @@ impl BootMeta {
         self.bad_slots |= Self::slot_bad_bit(slot);
     }
 
-    /// Clear `slot`'s verdict — an OTA install has put a freshly verified
-    /// image there, so the old one's failure no longer describes it.
+    /// Clear `slot`'s bit. An install has put a freshly verified image there,
+    /// so the old failure no longer describes it.
     pub const fn clear_slot_bad(&mut self, slot: u8) {
         self.bad_slots &= !Self::slot_bad_bit(slot);
     }
 
-    /// Get the stored CRC for a given slot.
+    /// CRC-32 recorded for `slot`. Unknown slots read as B.
     #[must_use]
     pub fn slot_crc(&self, slot: u8) -> u32 {
         match slot {
@@ -615,7 +525,7 @@ impl BootMeta {
         }
     }
 
-    /// Get the stored size for a given slot.
+    /// Payload size recorded for `slot`. Zero means nothing was recorded.
     #[must_use]
     pub fn slot_size(&self, slot: u8) -> u32 {
         match slot {
@@ -625,9 +535,8 @@ impl BootMeta {
         }
     }
 
-    /// Get the stored firmware version for a given slot. DISPLAY ONLY —
-    /// sender-reported, unauthenticated. See [`BootMeta::slot_auth_version`]
-    /// for the value any security decision must use instead.
+    /// Sender-reported version, for display. Security decisions use
+    /// [`BootMeta::slot_auth_version`].
     #[must_use]
     pub fn slot_version(&self, slot: u8) -> u32 {
         match slot {
@@ -637,13 +546,9 @@ impl BootMeta {
         }
     }
 
-    /// Get the Ed25519-AUTHENTICATED firmware version for a given slot (0
-    /// if the slot's current occupant was never signature-verified). This
-    /// is what [`ota_mark_boot_good_pure`] advances `min_fw_version` from —
-    /// see [`BootMeta::authenticated_fw_version_a`] for why. `SLOT_R` has no
-    /// authenticated-version field (the recovery slot is factory-flashed
-    /// and OTA never writes it, same reasoning as `image_size_r`); reads as
-    /// 0, same as an unverified A/B slot.
+    /// Version a signature actually bound for `slot`, or 0.
+    /// [`ota_mark_boot_good_pure`] advances `min_fw_version` from this.
+    /// Recovery has no field and reads as 0, same as an unverified A or B.
     #[must_use]
     pub fn slot_auth_version(&self, slot: u8) -> u32 {
         match slot {
@@ -683,36 +588,21 @@ pub fn ota_inactive_slot_pure(active: u8) -> u8 {
     if active == SLOT_A { SLOT_B } else { SLOT_A }
 }
 
-// ── Boot validation FSM (pure) ─────────────────────────────────────────────
+// `boot_count` is consecutive unconfirmed boots of the running slot. Each
+// boot writes +1 before anything can crash. Default `max_attempts` is 3.
 //
-// The whole sequence, with the default `max_attempts` of 3.
-// `boot_count` is the running slot's consecutive boots that were
-// never confirmed (`ota_mark_boot_good`, after 30 s of uptime); each boot
-// writes its own +1 before anything can crash.
+// New image in B, last_good A: boots 1-3 stay on B. Boot 4 rolls back to A
+// with count 1 (a fresh budget, not safe mode). Boots 5-6 stay on A. Boot 7
+// finds last_good == active and is Exhausted. Count kept.
+// One image from the start: boot 4 is Exhausted.
+// last_good marked bad: boot 4 is RollbackRefused.
 //
-//   new image in B, last_good = A:
-//     boots 1-3 on B     count 1, 2, 3                        Normal
-//     boot 4             count 4 > 3 -> active = A, count = 1  RolledBack
-//                        (A gets a fresh budget; NOT safe mode)
-//     boots 5-6 on A     count 2, 3                            Normal
-//     boot 7             count 4 > 3, last_good == active      Exhausted
-//                        -> SAFE MODE (count kept, not reset)
-//   one image only (last_good == active from the start):
-//     boots 1-3          count 1, 2, 3                         Normal
-//     boot 4             count 4                               Exhausted -> SAFE MODE
-//   last_good failed secure boot (`bad_slots`): boot 4       RollbackRefused -> SAFE MODE
-//
-// Safe mode (`kernel/src/boot/ota.rs`, `boot_count_loaded`) holds every actuator,
-// starts no ring-3 program, keeps the console and OTA alive and does NOT
-// confirm the boot, so the count keeps climbing on every later boot and the
-// device stays in safe mode until an OTA install writes a new active slot with
-// `boot_count = 0`. An orderly reboot or power-off (`sys_reboot`,
-// `sys_shutdown`, the shell's `reboot`/`shutdown`) voids its own boot's +1
-// ([`ota_void_boot_pure`]) instead of counting as a crash, in safe mode too.
-//
-// Formerly the "rollback" of boot 4 with last_good == active reset
-// the count to 1 onto the same slot, forever: the device crash-looped with
-// the recovery decision armed one boot in four and nothing acting on it.
+// Safe mode (`kernel/src/boot/ota.rs`) holds actuators, starts no ring-3
+// program, and does not confirm, so the count keeps climbing until an
+// install writes `boot_count = 0`. An orderly reboot voids its own +1
+// ([`ota_void_boot_pure`]) instead of counting as a crash. Resetting the
+// count when last_good is already active would crash-loop forever, with
+// recovery armed one boot in four and nothing acting on it.
 
 /// Maximum consecutive unconfirmed boots of one slot before the rollback or,
 /// with nothing to roll back to, safe mode. Also the recovery decision's
@@ -720,76 +610,47 @@ pub fn ota_inactive_slot_pure(active: u8) -> u8 {
 /// cannot disagree on which boot is the exhausted one.
 pub const OTA_DEFAULT_MAX_BOOT_ATTEMPTS: u32 = 3;
 
-/// Outcome of a boot-validation tick.
+/// What one boot-validation step did to the record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootValidateOutcome {
-    /// Normal boot — `boot_count` has been incremented.
+    /// `boot_count` incremented. The slot stays.
     Normal,
-    /// Boot loop detected — slot rolled back to `last_good`, whose count
-    /// restarts at 1 (this boot).
+    /// Slot rolled back to `last_good`. That slot's count restarts at 1
+    /// (this boot).
     RolledBack,
-    /// Boot loop detected with nothing to roll back to: `last_good` IS the
-    /// active slot. `boot_count` is NOT reset (it stays `> max_attempts` and
-    /// keeps climbing); the kernel enters safe mode.
+    /// Nowhere to roll back: `last_good` is already the active slot. The count
+    /// stays above `max_attempts` and keeps climbing, and the kernel enters
+    /// safe mode.
     Exhausted,
-    /// Boot loop detected, and `last_good` is recorded in
-    /// [`BootMeta::bad_slots`] as having failed secure-boot verification. The
-    /// active slot is left ALONE: falling back into an unsigned image is the
-    /// attack the rollback would otherwise complete. `boot_count` is still
-    /// incremented, so the condition stays visible instead of being reset.
+    /// `last_good` is in [`BootMeta::bad_slots`] (secure boot failed it). The
+    /// active slot stays put. Falling back into an unsigned image is the
+    /// attack a rollback would finish. The count still increments so the
+    /// refusal stays visible.
     RollbackRefused,
 }
 
-/// Boot-validation pure FSM.
-///
-/// Mutates `meta` in place: increments `boot_count`, and if the count
-/// exceeds `max_attempts`, rolls the active slot back to `last_good`
-/// and resets the count to 1 (this very boot attempt) — unless there is no
-/// other slot to go to ([`BootValidateOutcome::Exhausted`]) or it failed
-/// secure boot ([`BootValidateOutcome::RollbackRefused`]); both keep the
-/// count. [`ota_boot_exhausted`] is true after exactly those two.
+/// Increment `boot_count`. Past `max_attempts`, roll back to `last_good`
+/// and set the count to 1 (this attempt), unless there is nowhere to go
+/// ([`BootValidateOutcome::Exhausted`]) or that slot failed secure boot
+/// ([`BootValidateOutcome::RollbackRefused`]). Those two keep the count.
+/// [`ota_boot_exhausted`] is true after exactly them.
 pub fn ota_boot_validate_pure(meta: &mut BootMeta, max_attempts: u32) -> BootValidateOutcome {
-    // `saturating_add`, not `+`. `boot_count` is parsed from BOOTMETA by
-    // `parse_u32_simple`, which saturates at `u32::MAX` rather than rejecting
-    // an oversized field — so `boot_count=4294967295` is a value that survives
-    // a round trip through the parser and lands here intact.
-    //
-    // That file lives on the FAT volume, on a removable card: writing it is a
-    // thing an attacker with a card reader can do, and `ota_boot_validate()`
-    // runs unconditionally on every boot.
-    // With `overflow-checks = true` and `panic = "abort"`, a plain `+= 1`
-    // there is not a wrong number — it is a panic, and a panic on this
-    // codebase is a full board reset. One 12-byte edit would put the robot in
-    // an unrecoverable reset loop that no rollback path ever gets to run.
-    //
-    // Saturating instead keeps the value at `u32::MAX`, which is `>
-    // max_attempts` and therefore takes the rollback branch below — the
-    // correct response to "this slot has failed to boot an absurd number of
-    // times" and the one that actually restores the device.
+    // `parse_u32_simple` saturates, so `boot_count=4294967295` on the card
+    // arrives here intact. The card is removable, and this runs every boot.
+    // With overflow checks and `panic = "abort"`, a wrapping add resets the
+    // board before rollback runs. Saturating stays above `max_attempts` and
+    // takes the rollback path.
     meta.boot_count = meta.boot_count.saturating_add(1);
     if meta.boot_count > max_attempts {
-        // A rollback must not SELECT a slot that
-        // failed secure-boot verification.
-        //
-        // This branch used to be unconditional, and that is the concrete hole:
-        // an attacker who can write the inactive slot (remote OTA, or a
-        // half-finished install) and then induce `max_attempts` failed boots
-        // got their image selected, because the rollback never asked whether
-        // the slot it was falling back to is signed. The verification verdict
-        // already exists — the boot gate computes it for every present slot —
-        // it simply was not consulted here.
-        //
-        // Refusing is strictly better than rolling back into it: the image
-        // currently in RAM is at least running, and on an enforced build it is
-        // running *because it verified*. `boot_count` is still bumped, so the
-        // condition stays visible in BOOTMETA and on the console rather than
-        // being silently reset.
+        // Do not select a slot recorded as failing secure boot. The image in
+        // RAM is the one that verified. The count still climbs, so the refusal
+        // stays visible instead of being reset. Writing the inactive slot and
+        // forcing `max_attempts` failures must not get that image selected.
         if meta.slot_is_bad(meta.last_good) {
             return BootValidateOutcome::RollbackRefused;
         }
-        // Rolling back onto the slot that is
-        // already running is not a rollback. Resetting the count here made a
-        // single-image device (or one already rolled back) crash-loop forever.
+        // last_good == active is not a rollback. Resetting the count would
+        // crash-loop a single-image device forever.
         if meta.last_good == meta.active_slot {
             return BootValidateOutcome::Exhausted;
         }
@@ -846,18 +707,13 @@ pub fn ota_boot_exhausted(meta: &BootMeta, max_attempts: u32) -> bool {
     meta.boot_count > max_attempts
 }
 
-/// Void one boot's own unconfirmed mark — pure form. For an ORDERLY reboot or
-/// power-off before the boot was confirmed: a
-/// deliberate shutdown is not a crash, so it must not count toward the
-/// rollback or safe mode. It does not CONFIRM the boot either — that would
-/// move `last_good` and the anti-rollback floor for an image that has not
-/// run its 30 s.
+/// Take back one boot's unconfirmed mark. An orderly shutdown is not a crash,
+/// and it is not a confirmation either. Confirming would move `last_good`
+/// and the floor for an image that has not run its 30 s.
 ///
-/// Compare-and-decrement: `this_slot`/`this_count` are what THIS boot wrote.
-/// Only when the record still says exactly that is `boot_count` taken back to
-/// `this_count - 1`. Anything else means the record moved since (an OTA
-/// install switched the slot and wrote `boot_count = 0`, or the boot was
-/// marked good) and is left alone; returns whether it wrote.
+/// `this_slot` and `this_count` are what this boot wrote. The count goes to
+/// `this_count - 1` only when the record still says exactly that. An install
+/// or a confirmation that moved it is left alone. Returns whether it wrote.
 pub fn ota_void_boot_pure(meta: &mut BootMeta, this_slot: u8, this_count: u32) -> bool {
     if this_count == 0 || meta.active_slot != this_slot || meta.boot_count != this_count {
         return false;
@@ -867,19 +723,16 @@ pub fn ota_void_boot_pure(meta: &mut BootMeta, this_slot: u8, this_count: u32) -
 }
 
 // REQ-014
-/// Mark the current boot as good — pure form.
+/// `boot_count` to zero, `active_slot` copied into `last_good`.
 ///
-/// Resets `boot_count` to zero and copies `active_slot` into `last_good`.
-/// OT03: also bumps `min_fw_version` to the version of the now-confirmed
-/// active slot — incoming firmware older than this can no longer overwrite
-/// us (anti-rollback floor advances monotonically).
+/// `min_fw_version` moves to the authenticated version of the slot just
+/// confirmed, so an older image can no longer replace it. The floor only
+/// goes up.
 pub fn ota_mark_boot_good_pure(meta: &mut BootMeta) {
     meta.boot_count = 0;
     meta.last_good = meta.active_slot;
-    // `slot_auth_version`, NOT `slot_version` — see `authenticated_fw_version_a`
-    // doc comment. Reads 0 for a slot that
-    // was never signature-verified, so an unauthenticated install can never
-    // advance the floor, no matter what version it claimed on the wire.
+    // Authenticated version, not the wire header. An unverified slot reads
+    // as 0 and cannot advance the floor, whatever it claimed.
     let active_ver = meta.slot_auth_version(meta.active_slot);
     if active_ver > meta.min_fw_version {
         meta.min_fw_version = active_ver;
@@ -905,11 +758,11 @@ pub enum ConfirmRefusal {
 }
 
 // REQ-014
-/// Confirm THIS boot — compare-and-confirm, the counterpart of
-/// [`ota_void_boot_pure`]. `recorded` is the `(slot, count)` this boot wrote
-/// when it counted itself; `running` is the slot that ran, used when no mark
-/// could be written. Only a record that still names that slot (and count) is
-/// confirmed; otherwise `meta` is left untouched.
+/// Compare-and-confirm this boot, the counterpart of [`ota_void_boot_pure`].
+/// `recorded` is the `(slot, count)` this boot wrote when it counted itself.
+/// `running` is the slot that ran, used when no mark could be written. Only a
+/// record that still names that slot and count is confirmed. Anything else
+/// leaves `meta` untouched.
 pub fn ota_confirm_boot_pure(
     meta: &mut BootMeta,
     recorded: Option<(u8, u32)>,
@@ -1147,19 +1000,13 @@ pub fn ota_confirmed_epoch(meta: &BootMeta) -> u32 {
 }
 
 // REQ-006
-/// OT03 anti-rollback gate (pure form).
-///
-/// Returns `true` if an incoming firmware with `incoming_version` is allowed
-/// to be installed given the current `min_fw_version` floor. The floor is
-/// advanced by `ota_mark_boot_good_pure`. A version equal to the floor is
-/// allowed (re-installing the same version is a valid recovery operation);
-/// only strictly older versions are rejected.
+/// `incoming_version` may be installed when it is at least `min_fw_version`.
+/// Equal is allowed, so the same version can be put back. Only an older one
+/// is rejected. [`ota_mark_boot_good_pure`] is what advances the floor.
 #[must_use]
 pub fn ota_check_rollback_pure(incoming_version: u32, min_fw_version: u32) -> bool {
     incoming_version >= min_fw_version
 }
-
-// ── Whole-system update: the switch (pure) ─────────────────────────────────
 
 /// What a verified, fully staged system set says about itself: the numbers
 /// [`ota_switch_pure`] records. Every field comes from the signed manifest or
@@ -1274,8 +1121,7 @@ pub fn ota_kernel_install_pure(
     meta.boot_count = 0;
     // The verdict about the slot's previous occupant no longer describes it.
     meta.clear_slot_bad(target);
-    // The canary keeps the old epoch, as the install did before the epoch was
-    // reset: `kernel_install_resets_the_epoch` must turn red with it.
+    // The canary keeps the old epoch. `kernel_install_resets_the_epoch` goes red with it.
     let epoch = if cfg!(feature = "update-canary-stale-epoch") { None } else { Some(0) };
     if target == SLOT_A {
         meta.fw_version_a = fw_version;
@@ -1300,19 +1146,13 @@ pub fn ota_kernel_install_pure(
     }
 }
 
-// ── BOOTMETA persistence record (OT02.B — power-loss-safe) ────────────────
-
-/// On-disk BOOTMETA record carrying a sequence number + content CRC.
+/// One on-disk BOOTMETA record: the fields, a `seq`, and a CRC.
 ///
-/// Two physical files (`/fat/BOOTMETA.A` + `/fat/BOOTMETA.B`) hold these.
-/// Each `ota_write_boot_meta` writes the new record to the older file with
-/// `seq` incremented; `ota_read_boot_meta` picks the file with the higher
-/// `seq` whose CRC validates. A power-loss during the write of one file
-/// leaves the other intact, so we never lose more than one generation.
+/// `/fat/BOOTMETA.A` and `/fat/BOOTMETA.B` each hold one. A write goes to
+/// the older file with `seq` incremented. A read keeps the higher `seq`
+/// whose CRC holds. Power loss during one write leaves the other intact.
 ///
-/// The CRC is computed over the serialized text of *all* fields that
-/// precede the `crc=` line. Recomputing on read must match the value
-/// stored there, otherwise the record is rejected.
+/// The CRC covers every byte before the `crc=` line. A mismatch is a torn write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootMetaRecord {
     pub meta: BootMeta,
@@ -1320,17 +1160,14 @@ pub struct BootMetaRecord {
 }
 
 impl BootMetaRecord {
-    /// Empty record (used as sentinel when neither persistent file is valid).
+    /// Empty record. The stand-in when neither file is valid.
     #[must_use]
     pub const fn default() -> Self {
         BootMetaRecord { meta: BootMeta::default(), seq: 0 }
     }
 }
 
-/// Pick the better of two parsed records (or one valid + one missing).
-///
-/// Higher `seq` wins; ties favour `a`. `None` means "this file was
-/// missing or its CRC didn't match".
+/// Higher `seq` wins. A tie keeps `a`. `None` is missing or a bad CRC.
 #[must_use]
 pub fn ota_pick_boot_meta_record(
     a: Option<BootMetaRecord>,
@@ -1345,29 +1182,22 @@ pub fn ota_pick_boot_meta_record(
     }
 }
 
-/// Choose which slot the next write should go to.
-///
-/// Writes to the *older* (or invalid) of the two so a power-loss during
-/// the write keeps the newer record intact for read on next boot.
-/// Returns `SLOT_A` if A should be overwritten, else `SLOT_B`.
+/// Where the next write goes: the older file, or the invalid one.
+/// A torn write then leaves the newer record for the next boot.
 #[must_use]
 pub fn ota_pick_meta_write_slot(
     a: Option<BootMetaRecord>,
     b: Option<BootMetaRecord>,
 ) -> u8 {
     match (a, b) {
-        // If one is missing, write there first.
         (None, _) => SLOT_A,
         (_, None) => SLOT_B,
-        // Both valid — write to the lower-seq one.
         (Some(ra), Some(rb)) => if ra.seq <= rb.seq { SLOT_A } else { SLOT_B },
     }
 }
 
-/// Compute the next sequence number from the current best record.
-///
-/// `None` (no valid record yet) → 1. Otherwise current.seq + 1, saturating
-/// at `u32::MAX` (2^32 OTAs is far beyond device lifetime).
+/// Next `seq`. No record yet starts at 1. Otherwise one past the current,
+/// saturating at `u32::MAX` so a full counter does not wrap to zero.
 #[must_use]
 pub fn ota_next_seq(current: Option<BootMetaRecord>) -> u32 {
     current.map_or(1, |r| r.seq.saturating_add(1))
@@ -1449,13 +1279,11 @@ pub fn parse_boot_meta_record(data: &[u8]) -> Option<BootMetaRecord> {
 
 /// The bytes above the `crc=` line when the CRC there holds over them.
 fn crc_checked_prefix(data: &[u8]) -> Option<&[u8]> {
-    // Locate the `crc=` line. The CRC covers everything strictly before
-    // the start of `crc=` (and the optional newline immediately above it
-    // is included in the prefix — exactly what serialize writes).
+    // CRC covers every byte before `crc=`, including the newline serialize
+    // writes on the line above.
     let crc_start = find_crc_line_start(data)?;
     let prefix = &data[..crc_start];
 
-    // Extract crc value
     let val_start = crc_start + b"crc=".len();
     let mut val_end = val_start;
     while val_end < data.len() && data[val_end] != b'\n' && data[val_end] != b'\r' {
@@ -1487,22 +1315,17 @@ pub fn serialize_boot_meta_record(rec: &BootMetaRecord, buf: &mut [u8]) -> usize
     pos += write_kv_u32(buf, pos, b"seq=", rec.seq);
     pos += serialize_boot_meta_fields(&rec.meta, &mut buf[pos..]);
 
-    // CRC32 covers everything written so far.
     let prefix_crc = crc32(&buf[..pos]);
 
     pos += write_kv_u32_hex(buf, pos, b"crc=", prefix_crc);
     pos
 }
 
-// ── Helpers private to BOOTMETA record ─────────────────────────────────────
-
-/// Find the start offset of a line beginning with `crc=` in the buffer.
+/// Offset of a line that starts with `crc=`. A `crc=` mid-line is not one.
 fn find_crc_line_start(data: &[u8]) -> Option<usize> {
-    // Linear scan looking for either start-of-buffer or '\n' followed by "crc=".
     let needle = b"crc=";
     let mut i = 0;
     while i < data.len() {
-        // At buffer start OR right after a newline, check for "crc=".
         let at_line_start = i == 0 || data[i - 1] == b'\n';
         if at_line_start && i + needle.len() <= data.len() && &data[i..i + needle.len()] == needle {
             return Some(i);
@@ -1583,9 +1406,7 @@ fn write_kv_u32_hex(buf: &mut [u8], pos: usize, key: &[u8], val: u32) -> usize {
     write_kv(buf, pos, key, &hex_buf)
 }
 
-// ── CRC-32 (IEEE 802.3) ────────────────────────────────────────────────────
-
-/// Compute CRC-32 of a byte slice (bit-at-a-time, no table).
+/// CRC-32 (IEEE 802.3), bit at a time, no table.
 #[must_use]
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
@@ -1602,7 +1423,7 @@ pub fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Incremental CRC-32 state for streaming computation.
+/// CRC-32 fed a chunk at a time. Same polynomial as [`crc32`].
 pub struct Crc32State {
     crc: u32,
 }
@@ -1612,13 +1433,13 @@ impl Default for Crc32State {
 }
 
 impl Crc32State {
-    /// Create a new CRC-32 accumulator.
+    /// Accumulator before any bytes.
     #[must_use]
     pub const fn new() -> Self {
         Crc32State { crc: 0xFFFF_FFFF }
     }
 
-    /// Feed a chunk of data into the CRC.
+    /// Fold `data` into the accumulator.
     pub fn update(&mut self, data: &[u8]) {
         for &byte in data {
             self.crc ^= u32::from(byte);
@@ -1632,16 +1453,14 @@ impl Crc32State {
         }
     }
 
-    /// Finalize and return the CRC-32 value.
+    /// The CRC so far. Does not consume the accumulator.
     #[must_use]
     pub fn finalize(&self) -> u32 {
         !self.crc
     }
 }
 
-// ── BOOTMETA INI text serialization ────────────────────────────────────────
-
-/// Parse boot metadata from INI-style text.
+/// Boot metadata from INI text. Unknown keys are skipped. Missing keys stay 0.
 #[must_use]
 pub fn parse_boot_meta(data: &[u8]) -> BootMeta {
     let mut meta = BootMeta::default();
@@ -1715,11 +1534,9 @@ pub fn parse_boot_meta(data: &[u8]) -> BootMeta {
         } else if cfg!(feature = "update-canary-bootmeta-unknown-key") && !matches!(key, b"format" | b"seq" | b"bad_slots") {
             meta.boot_count = u32::MAX;
         } else if key == b"bad_slots" {
-            // `parse_u32_simple` saturates at u32::MAX rather than rejecting,
-            // so truncate to the low byte instead of `as u8` on a saturated
-            // value — and mask to the three defined slots, so a hand-edited
-            // `bad_slots=255` cannot set bits that no `slot_bad_bit` ever
-            // produces and that nothing would ever clear.
+            // Saturating parse plus `as u8` would keep 255. Mask to the three
+            // slot bits so a hand-edited `bad_slots=255` cannot set a bit
+            // nothing ever clears.
             const ALL_SLOT_BITS: u32 = (1 << SLOT_A) | (1 << SLOT_B) | (1 << SLOT_R);
             meta.bad_slots = (parse_u32_simple(val) & ALL_SLOT_BITS) as u8;
         }
@@ -1728,7 +1545,7 @@ pub fn parse_boot_meta(data: &[u8]) -> BootMeta {
     meta
 }
 
-/// Serialize boot metadata to INI text, its `format=` line first. Returns bytes written.
+/// INI text, `format=` first. Bytes written. A short buffer writes nothing for the field that did not fit.
 pub fn serialize_boot_meta(meta: &BootMeta, buf: &mut [u8]) -> usize {
     let pos = write_kv_u32(buf, 0, b"format=", BOOTMETA_FORMAT);
     pos + serialize_boot_meta_fields(meta, &mut buf[pos..])
@@ -1777,12 +1594,8 @@ fn serialize_boot_meta_fields(meta: &BootMeta, buf: &mut [u8]) -> usize {
     pos
 }
 
-// ── Internal helpers ───────────────────────────────────────────────────────
-
-/// Encode a `SLOT_*` constant as its one-letter BOOTMETA text form.
-/// Anything that is not `SLOT_A`/`SLOT_R` is written as `"b"` — this
-/// matches the pre-OT04 fallback (only A/B existed) for any value that
-/// isn't one of the three defined slots.
+/// `a`, `r`, or `b` for every other code. An unknown value is written as B
+/// so a corrupt slot does not become recovery.
 fn slot_char(slot: u8) -> &'static [u8] {
     match slot {
         SLOT_A => b"a",
@@ -1791,10 +1604,8 @@ fn slot_char(slot: u8) -> &'static [u8] {
     }
 }
 
-/// Parse a one-letter slot code (`"a"`/`"b"`/`"r"`, case-insensitive) into
-/// a `SLOT_*` constant. Anything else (including the field being absent,
-/// which is how every pre-OT04 BOOTMETA reads today) defaults to `SLOT_A`,
-/// exactly as before this field gained a third possible value.
+/// `a`/`b`/`r`, either case. A missing or unknown field is [`SLOT_A`],
+/// which is also what a file written before recovery existed parses as.
 fn parse_slot_char(val: &[u8]) -> u8 {
     if val == b"b" || val == b"B" {
         SLOT_B
@@ -1863,46 +1674,26 @@ fn parse_u32_simple(s: &[u8]) -> u32 {
     v
 }
 
-// ── Delta updates: the whole-system bundle as a patch of the running one ────
+// A delta is a patch of the running slot's bundle. [`DeltaSource`] presents
+// the result as a [`Source`], so staging, hashing, and the switch stay as
+// they are for a whole bundle. The patch is not signed. The manifest inside
+// the result is. [`DeltaSource::open`] checks the base and the result before
+// anything is written, so a bad patch never touches the inactive slot.
+// Those checks save flash writes. They are not the trust decision.
 //
-// A whole-system update arrives as a bundle: the signed manifest, then the
-// parts' bytes in table order (`crate::update`). Most of a new bundle is the
-// running one: the same userspace images, the same topology, a kernel that moved
-// in a few places. The running slot's set directory holds exactly the bytes of
-// the bundle it was staged from (the marker IS the manifest and the part files
-// are the parts, in the order the manifest lists them), so the new bundle can be
-// sent as a patch against it.
+// Little-endian:
 //
-// The patch is applied by READING, not by writing: [`DeltaSource`] is the new
-// bundle seen through a [`Source`], and the stager copies it into the inactive
-// slot exactly as it copies a bundle that came whole. So nothing about the
-// atomic update changes: the signed manifest is still verified before any byte
-// is written, every part is still hashed against it as it is copied and again as
-// it is read back, the marker is still written last, and the switch is still one
-// BOOTMETA record. The patch cannot make an update that the signature does not
-// cover, and a patch applied to the wrong base, or damaged, makes a bundle the
-// stager refuses. What the patch adds is the early refusal, below, and the
-// fact that only what changed has to cross the wire.
-//
-// Wire form (little endian):
-//
-//    0   4  magic "AZDL"           op, at 80..:
-//    4   2  format = 1               COPY    01  src_off u32  len u32
-//    6   2  flags = 0                INSERT  02  len u32  bytes
+//    0   4  magic "AZDL"
+//    4   2  format = 1
+//    6   2  flags = 0
 //    8   4  base length
-//   12  32  SHA-256 of the base    The ops run to the end of the delta. They
-//   44   4  result length          produce the result in order; COPY takes
-//   48  32  SHA-256 of the result  `len` bytes of the base at `src_off`,
-//   80  ..  ops                    INSERT takes its own bytes. No op is empty.
+//   12  32  SHA-256 of the base
+//   44   4  result length
+//   48  32  SHA-256 of the result
+//   80  ..  ops: COPY (01, src_off u32, len u32) or INSERT (02, len u32, bytes)
 //
-// [`DeltaSource::open`] refuses before the stager has written a byte: a base
-// that is not the one the patch was made against (`base length`, `SHA-256 of the
-// base`), a patch whose ops do not run exactly to the result's length or reach
-// outside the base, and a result whose SHA-256 is not the one the head says. The
-// last check reads the whole patch and the base once, writing nothing, so a
-// corrupted patch is found while the inactive slot is still untouched. The head
-// is not signed (the result's authority is the manifest the stager verifies),
-// so these checks are about not wearing the flash, and about saying WHY.
+// Ops produce the result in order. COPY reads `len` bytes of the base at
+// `src_off`. INSERT takes its own bytes. No op is empty.
 
 /// "AZDL": AzOS delta.
 pub const DELTA_MAGIC: [u8; 4] = *b"AZDL";
