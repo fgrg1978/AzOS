@@ -17,6 +17,7 @@ arch/facade	0	0	0	0	1	0
 arch/riscv	172	47	0	3	0	91
 arch/x86_64	168	21	5	11	0	57
 crates/core/abi	3	2	0	0	0	16
+crates/core/accel	1	0	0	0	0	-
 crates/core/actuation	0	0	0	0	1	0
 crates/core/azmod	0	0	0	0	1	0
 crates/core/azos-config	0	0	0	0	1	-

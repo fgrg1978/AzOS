@@ -414,3 +414,10 @@ CLA.md	docs
 kernel/src/boot/caps/**	caps
 kernel/src/boot/ipc/**	ipc
 kernel/src/boot/fs/**	fs
+crates/core/accel/**	devhost
+crates/drivers/accel-soft/**	devhost
+tests/host/accel-tests/**	devhost
+userspace/tests/accel/**	devhost
+config/subsys/Kconfig.accel	devhost
+Documentation/accelerators.md	devhost
+tools/gate/accel_row.py	devhost
