@@ -49,8 +49,16 @@ pub const SQ_FLAGS: usize = 3608;
 pub const DEADLINE: usize = 3616;
 /// The page's [`Geometry`], written by the kernel at setup before the header.
 pub const GEOMETRY: usize = DEADLINE + 8;
+/// Minor 1: the page's [`RingTail`], after the geometry.
+pub const TAIL: usize = GEOMETRY + core::mem::size_of::<Geometry>();
+/// [`RingTail::batch_seq`].
+pub const TAIL_BATCH_SEQ: usize = TAIL;
+/// [`RingTail::principal_tag`].
+pub const TAIL_PRINCIPAL_TAG: usize = TAIL + 8;
+/// [`RingTail::replay`].
+pub const TAIL_REPLAY: usize = TAIL + 16;
 /// The bytes of the page's layout, header included: what the header's `size` says.
-pub const RING_LAYOUT_SIZE: usize = GEOMETRY + core::mem::size_of::<Geometry>();
+pub const RING_LAYOUT_SIZE: usize = TAIL + 24;
 /// Bytes of one SQ entry.
 pub const SQ_ENTRY_SIZE: usize = 32;
 /// Bytes of one CQ entry.
@@ -163,6 +171,37 @@ pub struct IoRing {
     pub deadline: AtomicU64,
     /// [`GEOMETRY`], written at setup before the header and never again.
     pub geometry: Geometry,
+    /// [`TAIL`]: reserved, zero.
+    pub tail: RingTail,
+}
+
+/// The reserved tail of the ring page (minor 1): fields ring 3 writes and the
+/// kernel reads once per pass. All zero today, and a pass over a page that
+/// holds anything else is refused (`Invalid`) with nothing consumed.
+#[cfg(target_has_atomic = "64")]
+#[repr(C)]
+pub struct RingTail {
+    /// Sequence number of the batch the entries belong to.
+    pub batch_seq: AtomicU64,
+    /// A tag naming the principal the batch acts for.
+    pub principal_tag: AtomicU64,
+    /// Bit 0: the batch may be replayed. The other bits are reserved.
+    pub replay: AtomicU32,
+    /// Reserved.
+    pub reserved: AtomicU32,
+}
+
+#[cfg(target_has_atomic = "64")]
+impl RingTail {
+    /// Is every field zero? Canary `ring-tail-ignored-canary`: it always is.
+    #[inline(always)]
+    pub fn is_zero(&self) -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        let any = self.batch_seq.load(Relaxed)
+            | self.principal_tag.load(Relaxed)
+            | u64::from(self.replay.load(Relaxed) | self.reserved.load(Relaxed));
+        any == 0 || cfg!(feature = "ring-tail-ignored-canary")
+    }
 }
 
 const _: () = {
@@ -188,7 +227,12 @@ const _: () = {
     assert!(offset_of!(IoRing, sq_flags) == SQ_FLAGS);
     assert!(offset_of!(IoRing, deadline) == DEADLINE);
     assert!(offset_of!(IoRing, geometry) == GEOMETRY);
-    // The geometry is the last field and fills the tail: no hidden padding,
+    assert!(offset_of!(IoRing, tail) == TAIL);
+    assert!(offset_of!(RingTail, batch_seq) == 0);
+    assert!(offset_of!(RingTail, principal_tag) == 8);
+    assert!(offset_of!(RingTail, replay) == 16);
+    assert!(size_of::<RingTail>() == RING_LAYOUT_SIZE - TAIL);
+    // The tail is the last field and fills the page's end: no hidden padding,
     // so the header's size is the structure's.
     assert!(size_of::<IoRing>() == RING_LAYOUT_SIZE);
 };
@@ -221,11 +265,12 @@ impl Geometry {
             return false;
         }
         // (offset, length, alignment) of every part.
-        let parts: [(u64, u64, u64); 11] = [
+        let parts: [(u64, u64, u64); 12] = [
             (HEADER as u64, 8, 8),
             (SQ_FLAGS as u64, 4, 4),
             (DEADLINE as u64, 8, 8),
             (GEOMETRY as u64, core::mem::size_of::<Geometry>() as u64, 8),
+            (TAIL as u64, (RING_LAYOUT_SIZE - TAIL) as u64, 8),
             (self.sq_head_off as u64, 4, 4),
             (self.sq_tail_off as u64, 4, 4),
             (self.sq_off as u64, self.sq_entries as u64 * SQ_ENTRY_SIZE as u64, 8),
@@ -259,7 +304,7 @@ impl Geometry {
 /// refuses a page of another major (`libsys::ring::Ring::adopt`).
 pub const IO_RING_MAJOR: u16 = 1;
 /// The page's minor.
-pub const IO_RING_MINOR: u16 = 0;
+pub const IO_RING_MINOR: u16 = 1;
 /// The oldest minor ring 3 of this ABI takes.
 pub const IO_RING_MIN_MINOR: u16 = 0;
 /// The bytes of the layout of [`IO_RING_MIN_MINOR`]: fixed, where

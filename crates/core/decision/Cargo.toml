@@ -35,6 +35,8 @@ canary-slack-dropped = []
 prov-words-swap-canary = []
 ticks-ns-truncate-canary = []
 view-record-no-clock-canary = []
+# Host canary (decisions-tests), never in a real build: a reserved rule number names a rule.
+reserved-rule-known-canary = []
 # Host canary (decisions-tests), never in a real build: a memory kill writes no record.
 mem-kill-unrecorded-canary = []
 # Host canaries (decisions-tests), never in a real build: the off build stores

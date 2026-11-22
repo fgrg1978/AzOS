@@ -23,12 +23,13 @@ fn bind_op(source: CapType) -> u16 {
 /// Does a descriptor a task sends (`SYS_IPC_CALL`, `SYS_IPC_REPLY`) leave the
 /// words only the kernel writes alone: no flag but `MSG_KEEP` (`MSG_BADGED`
 /// and `MSG_MORE` are the receiver's), and no badge (the receiver reads the
-/// one the kernel stamps from the sender's capability)? A descriptor that sets
-/// one is refused, so a later version can give it a meaning on send. Canary
-/// `ipc-send-badge-canary`: a badge passes.
+/// one the kernel stamps from the sender's capability), and the minor-1 tail
+/// (`origin`, `label_wide`) zero? A descriptor that sets one is refused, so a
+/// later version can give it a meaning on send. Canaries
+/// `ipc-send-badge-canary` (a badge passes) and `msg-tail-ignored-canary`.
 #[inline(always)]
 pub(crate) const fn sent_desc_kernel_words_clear(d: &azos_abi::ipc_msg::MsgDesc) -> bool {
-    d.flags & !azos_abi::ipc_msg::MSG_KEEP == 0 && (d.badge == 0 || cfg!(feature = "ipc-send-badge-canary"))
+    d.flags & !azos_abi::ipc_msg::MSG_KEEP == 0 && (d.badge == 0 || cfg!(feature = "ipc-send-badge-canary")) && d.tail_zero()
 }
 
 // ── Cap<Port> typed handlers ──────────────────────────────────────────────
@@ -706,8 +707,10 @@ fn decode_shm_create(raw: u64) -> Option<ShmCreate> {
     let clone = raw & SHM_CREATE_CLONE != 0;
     let src = (raw >> SHM_CREATE_SRC_SHIFT) as u32;
     let known = 0x3 | (0xFF << SHM_CREATE_KIND_SHIFT) | (0xFF << SHM_CREATE_ATTR_SHIFT) | SHM_CREATE_CLONE
+        | azos_abi::mobility::MO_CREATE_MASK
         | (u64::from(u32::MAX) << SHM_CREATE_SRC_SHIFT);
     if raw & !known != 0
+        || !azos_abi::mobility::served(azos_abi::mobility::mo_create_class(raw))
         || !matches!(kind, SHM_KIND_ANON | SHM_KIND_CONTIG)
         || attrs & !(SHM_ATTR_SWAPPABLE | SHM_ATTR_NO_KERNEL_MAP | SHM_ATTR_VOLATILE) != 0
         || (kind == SHM_KIND_CONTIG && attrs & (SHM_ATTR_SWAPPABLE | SHM_ATTR_VOLATILE) != 0)
@@ -1238,6 +1241,7 @@ pub(crate) fn errno_for_ioring_err(e: azos_ipc::io_ring::IoRingCapError) -> i64 
         IoRingCapError::SubmitError(_) => Status::Io.to_syscall_ret(),
         // Nothing ran: drain the CQ and submit again.
         IoRingCapError::CqFull => Status::Busy.to_syscall_ret(),
+        IoRingCapError::ReservedTail => Status::Invalid.to_syscall_ret(),
     }
 }
 
@@ -1272,6 +1276,13 @@ fn ring_args_zero(a1: u64, a2: u64) -> bool {
     a1 | a2 == 0 || cfg!(feature = "ring-args-ignored-canary")
 }
 
+/// `SYS_RING_SETUP`'s registers: `a1` the mobility class (only pinned is
+/// served), `a2` zero.
+#[inline(always)]
+fn ring_setup_args_ok(a1: u64, a2: u64) -> bool {
+    (azos_abi::mobility::served(a1) && a2 == 0) || cfg!(feature = "ring-args-ignored-canary")
+}
+
 /// `SYS_RING_SETUP`: a0=out_ptr, a1=a2=0. Allocates a ring, grants a
 /// `Cap<IoRing>` into the caller's cap-table and writes one `u64 LE` to
 /// `out_ptr`. Returns the raw cap handle (`i64` > 0) on success, or `-Status`.
@@ -1299,7 +1310,7 @@ fn ring_args_zero(a1: u64, a2: u64) -> bool {
 /// zero here.
 pub fn sys_ioring_create_typed(out_ptr: u64, a1: u64, a2: u64) -> i64 {
     use azos_abi::error::Status;
-    if out_ptr == 0 || !ring_args_zero(a1, a2) {
+    if out_ptr == 0 || !ring_setup_args_ok(a1, a2) {
         return Status::Invalid.to_syscall_ret();
     }
     // The process owns and holds it, not the thread.

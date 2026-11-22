@@ -1385,7 +1385,7 @@ mod ipc_msg_tests {
 
     #[test]
     fn the_descriptor_layout_is_frozen() {
-        assert_eq!(core::mem::size_of::<MsgDesc>(), 232);
+        assert_eq!(core::mem::size_of::<MsgDesc>(), 248);
         assert_eq!(core::mem::size_of::<CapDesc>(), 16);
         assert_eq!(core::mem::offset_of!(CapDesc, expiry_ns), 8);
         assert_eq!(core::mem::offset_of!(MsgDesc, n_words), 8);
@@ -1395,7 +1395,10 @@ mod ipc_msg_tests {
         assert_eq!(core::mem::offset_of!(MsgDesc, caps), 88);
         assert_eq!(core::mem::offset_of!(MsgDesc, deadline), 216);
         assert_eq!(core::mem::offset_of!(MsgDesc, clock_id), 224);
-        assert_eq!((MSG_MAJOR, MSG_MINOR, MSG_VERSION.size as usize), (1, 0, 232));
+        assert_eq!(core::mem::offset_of!(MsgDesc, label), 228);
+        assert_eq!(core::mem::offset_of!(MsgDesc, origin), 232);
+        assert_eq!(core::mem::offset_of!(MsgDesc, label_wide), 240);
+        assert_eq!((MSG_MAJOR, MSG_MINOR, MSG_VERSION.size as usize), (1, 1, 248));
         assert_eq!((MSG_WORDS_MAX, MSG_CAPS_MAX), (8, 8));
         assert_eq!((CAP_MODE_MOVE, CAP_MODE_DUP, MSG_KEEP, MSG_BADGED), (1, 2, 1, 1 << 31));
         assert_eq!((MSG_MORE, MSG_LATE), (1 << 30, 1 << 29));
@@ -1530,10 +1533,11 @@ mod word_width_tests {
     #[test]
     fn msg_desc_is_summed_from_fixed_width_fields() {
         // header 8 + n_words 1 + n_caps 1 + reserved 2 + flags 4 + badge 8,
-        // the words, the cap entries, deadline 8 + clock_id 4 + label 4.
-        let sum = 8 + 1 + 1 + 2 + 4 + 8 + 8 * MSG_WORDS_MAX + size_of::<CapDesc>() * MSG_CAPS_MAX + 8 + 4 + 4;
+        // the words, the cap entries, deadline 8 + clock_id 4 + label 4, then
+        // the minor-1 tail: origin 8 + label_wide 8.
+        let sum = 8 + 1 + 1 + 2 + 4 + 8 + 8 * MSG_WORDS_MAX + size_of::<CapDesc>() * MSG_CAPS_MAX + 8 + 4 + 4 + 8 + 8;
         assert_eq!(size_of::<MsgDesc>(), sum);
-        assert_eq!(size_of::<MsgDesc>(), 232);
+        assert_eq!(size_of::<MsgDesc>(), 248);
         // 8 on every target that has a 64-bit integer with 8-byte alignment:
         // the u64 words sit at multiples of 8 in the message, so a 32-bit
         // reader that aligns them to 4 still finds the same offsets.
@@ -2182,6 +2186,7 @@ mod version_header {
         assert_eq!(check(Header::new(2, 0, 64), 2, 1, 64), Err(VersionError::Minor));
         assert_eq!(check(Header::new(2, 2, 64), 2, 3, 64), Err(VersionError::Minor));
         assert_eq!(check(Header::new(2, 3, 64), 2, 3, 64), Ok(()));
+        assert!(!desc(Header::new(MSG_MAJOR, MSG_MINOR - 1, MSG_MIN_SIZE)).well_formed(), "minor 0 is shorter than the kernel reads");
     }
 
     /// **A struct shorter than the reader's oldest minor is refused.**
@@ -2245,5 +2250,113 @@ mod version_header {
         assert_eq!(kernel.serves(Version::new(2, 0)), Err(VersionError::Major));
         assert_eq!(kernel.serves(Version::new(1, 0)), Ok(()));
         assert_eq!(kernel.serves(kernel), Ok(()));
+    }
+}
+
+/// The room reserved for the innovation lines: values the ABI names and no
+/// kernel serves yet. Each test names the canary that turns it red alone.
+#[cfg(test)]
+mod reservations {
+    use azos_abi::budget::{self, ResourceKind};
+    use azos_abi::cap::{reserved_class, reserved_kind, CapKind, CapType};
+    use azos_abi::io_ring::{RingTail, IO_RING_MIN_SIZE, IO_RING_MINOR, RING_LAYOUT_SIZE, TAIL};
+    use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
+    use azos_abi::mobility;
+    use core::sync::atomic::Ordering::Relaxed;
+
+    /// Kinds 13..=15 are named and decode to nothing; class 3 of `Domain` is
+    /// reserved and the classes in use are not.
+    ///
+    /// **Canary.** `reserved-domain-class-live-canary`: class 3 is not reserved.
+    #[test]
+    fn reserved_kinds_and_the_spare_domain_class_are_refused() {
+        assert_eq!([reserved_kind::NODE, reserved_kind::INPUT_SYNTH, reserved_kind::SEALED], [13, 14, 15]);
+        for k in 13..=15 {
+            assert_eq!(CapKind::from_raw(k), None, "kind {k}");
+            for class in 0..CapType::CLASSES {
+                assert_eq!(CapType::from_raw(k | class << 4), None, "kind {k} class {class}");
+            }
+        }
+        let spare = CapType::new(CapKind::Domain, reserved_class::DOMAIN_SPARE);
+        assert!(spare.is_reserved());
+        assert_eq!(CapType::from_raw(spare.raw()), Some(spare), "it decodes, and the tables refuse to hold it");
+        for raw in 0u8..64 {
+            if raw != spare.raw() {
+                assert!(CapType::from_raw(raw).is_none_or(|t| !t.is_reserved()), "raw {raw}");
+            }
+        }
+    }
+
+    /// Only the pinned class is served, in the creation word and everywhere
+    /// else the class is read.
+    ///
+    /// **Canary.** `mobility-class-served-canary`: every class is served.
+    #[test]
+    fn only_the_pinned_mobility_class_is_served() {
+        assert!(mobility::served(mobility::PINNED));
+        for class in [1, 2, 0xF, 0x10, u64::MAX] {
+            assert!(!mobility::served(class), "class {class}");
+        }
+        assert_eq!(mobility::mo_create_class(1), 0);
+        assert_eq!(mobility::mo_create_class(1 | 1 << mobility::MO_CREATE_SHIFT), 1);
+        assert_eq!(mobility::mo_create_class(u64::MAX), 0xF);
+        assert_eq!(mobility::MO_CREATE_MASK & 0x0FFF_FFFF, 0, "the field is above the access, kind, attribute and clone bits");
+    }
+
+    /// Memory and kernel memory are budget kinds; the other numbers are
+    /// reserved and decode to nothing.
+    ///
+    /// **Canary.** `budget-kind-reserved-live-canary`: a reserved number is a kind.
+    #[test]
+    fn reserved_budget_kinds_are_refused() {
+        assert_eq!(ResourceKind::from_raw(1), Some(ResourceKind::Memory));
+        assert_eq!(ResourceKind::from_raw(2), Some(ResourceKind::Kmem));
+        assert_eq!(ResourceKind::Memory as u8, azos_abi::exit_note::LimitKind::Pages as u8, "one number for the page budget");
+        let reserved =
+            [budget::CPU, budget::ENERGY, budget::ACCEL_TIME, budget::RECOMPUTABLE_MEMORY, budget::COUNTED_EFFECTS];
+        assert_eq!(reserved, [3, 4, 5, 6, 7]);
+        for r in [0].into_iter().chain(reserved).chain(budget::NEXT_FREE..=255) {
+            assert_eq!(ResourceKind::from_raw(r), None, "kind {r}");
+        }
+    }
+
+    /// A descriptor's minor-1 tail is zero or the descriptor is malformed.
+    ///
+    /// **Canary.** `msg-tail-ignored-canary`: a set tail is well formed.
+    #[test]
+    fn a_descriptor_tail_must_be_zero() {
+        let d = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
+        assert!(d.well_formed() && d.tail_zero());
+        assert!(!MsgDesc { origin: 1, ..d }.well_formed());
+        assert!(!MsgDesc { label_wide: 1 << 63, ..d }.well_formed());
+        assert!(!MsgDesc { origin: u64::MAX, label_wide: u64::MAX, ..d }.well_formed());
+    }
+
+    /// The ring page's tail follows the geometry, grows the page to 3696
+    /// bytes, and is zero or refused; the oldest layout a reader takes is
+    /// unchanged.
+    ///
+    /// **Canary.** `ring-tail-ignored-canary`: a set tail reads as zero.
+    #[test]
+    fn the_ring_tail_is_reserved_and_the_old_layout_is_unchanged() {
+        assert_eq!((TAIL, RING_LAYOUT_SIZE, IO_RING_MIN_SIZE, IO_RING_MINOR), (3672, 3696, 3672, 1));
+        let t = RingTail {
+            batch_seq: Default::default(),
+            principal_tag: Default::default(),
+            replay: Default::default(),
+            reserved: Default::default(),
+        };
+        assert!(t.is_zero());
+        t.batch_seq.store(1, Relaxed);
+        assert!(!t.is_zero(), "batch_seq");
+        t.batch_seq.store(0, Relaxed);
+        t.principal_tag.store(1, Relaxed);
+        assert!(!t.is_zero(), "principal_tag");
+        t.principal_tag.store(0, Relaxed);
+        t.replay.store(1, Relaxed);
+        assert!(!t.is_zero(), "replay");
+        t.replay.store(0, Relaxed);
+        t.reserved.store(1, Relaxed);
+        assert!(!t.is_zero(), "reserved");
     }
 }

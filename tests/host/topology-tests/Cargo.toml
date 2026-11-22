@@ -217,6 +217,7 @@ rt-levels-never-canary = ["azos_abi/rt-levels-never-canary"]
 # topology declares a row rule 0 forbids; the rules find nothing.
 neverallow-row-canary = ["azos_topology/neverallow-row-canary"]
 neverallow-canary = ["azos_topology/neverallow-canary"]
+linux-innovation-neverallow-canary = ["azos_topology/linux-innovation-neverallow-canary"]
 # Canary: two rows may hold one msi.<k> slot while driving different devices.
 msi-slot-shared-canary = ["azos_topology/msi-slot-shared-canary"]
 # Canaries: an msi grant may carry TRANSFER or DUP; the always-on rules find nothing.

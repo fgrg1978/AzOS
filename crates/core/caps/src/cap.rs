@@ -2315,7 +2315,7 @@ impl CapTable {
         ext: CapExt,
         warrant: Warrant,
     ) -> Option<CapHandle> {
-        if kind == CapType::NULL {
+        if kind == CapType::NULL || kind.is_reserved() {
             return None;
         }
         let slot = self.allocate_slot()?;
@@ -3436,7 +3436,7 @@ impl CapTable {
     pub fn install_at(&self, handle: CapHandle, perms: CapPerms, resource: u32, warrant: &Warrant) -> bool {
         let Some(kind) = CapType::from_raw(handle.kind()) else { return false };
         let gen = handle.generation();
-        if kind == CapType::NULL || gen == 0 {
+        if kind == CapType::NULL || kind.is_reserved() || gen == 0 {
             return false;
         }
         let Some(cell) = azos_limits::nospec::get(&self.slots, handle.slot() as usize) else {
@@ -4707,6 +4707,21 @@ mod tests {
             t.get::<Port>(Cap::NULL, CapPerms::READ),
             Err(CapError::Stale)
         );
+    }
+
+    /// A type the ABI sets aside is never held: not by a grant, not by an
+    /// install at a handle's slot. Canary `reserved-domain-class-live-canary`.
+    #[test]
+    fn a_reserved_type_is_never_granted() {
+        use azos_abi::cap::{reserved_class, CapKind};
+        let t = CapTable::empty();
+        let spare = CapType::new(CapKind::Domain, reserved_class::DOMAIN_SPARE);
+        assert!(t.grant_raw(spare, CapPerms::RW, 1).is_none());
+        assert_eq!(t.occupied(), 0);
+        let h = CapHandle::pack(spare, 1, 0);
+        assert!(!t.install_at(h, CapPerms::RW, 1, &Warrant::ROOT));
+        assert_eq!(t.occupied(), 0);
+        assert!(t.grant_raw(ty::DOMAIN, CapPerms::RW, 1).is_some(), "the classes in use are granted");
     }
 
     #[test]
