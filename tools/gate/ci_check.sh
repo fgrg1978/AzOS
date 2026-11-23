@@ -22665,7 +22665,7 @@ CPU 5 lacks hwcap bits"
                 && why="$(grep -aE 'KERNEL PANIC|FAILED|\[X86-TRAP\]' "$log" | sed -n 1p)"
         fi
         if [ -z "$why" ] && [ "$boots" = 0 ] && grep -aqF 'AzOS Rust kernel booted' "$log"; then
-            why="a CPU below the baseline reached Rust"
+            why="reached Rust, which this row must stop before"
         fi
         if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
         bad; echo "      $why"; echo "      log kept: $log"
@@ -22681,6 +22681,12 @@ CPU 5 lacks hwcap bits"
         "AzOS shell|KERNEL PANIC"
     par "x86_64: baseline canary (qemu64)" x86_boot_row "x86_64: baseline canary (qemu64)" 1 qemu64 \
         "[X86] CPU below the configured baseline" "below the configured baseline"
+    # A trap before the kernel's IDT names its vector, error code and CR2 on
+    # COM1 and parks the CPU. Canary: the first early-IDT load writes an
+    # unmapped page (#PF, error code 2), exact strings so a wrong stub is red.
+    par "x86_64: early trap canary" x86_boot_row "x86_64: early trap canary" 1 max \
+        "[EARLY-TRAP] cause=0x000000020000000e pc=0x|addr=0x00007ffffffff000: trap before the kernel's vector, cpu parked" \
+        "cpu parked|AzOS Rust kernel booted|KERNEL PANIC" x86-early-trap-canary 0
     # A machine check (#MC): QEMU raises none, so the smoke raises the vector
     # with `int $18`. The handler stops the actuators before it records, names
     # the check, and halts. Canaries: CR4.MCE left clear (the smoke reads it),
