@@ -138,7 +138,7 @@ global_asm!(
     // paid for that with twelve `cfg` sites that compiled the K-C24
     // double-dispatch protection out of every rvv build, the K1's included.
     context_saving_off = const core::mem::offset_of!(azos_sched::task::Task, context_saving),
-    // TID for rvv_ctx_save/rvv_ctx_restore's VEC_STATES[] index — read here
+    // TID for rvv_ctx_switch's VEC_STATES[] index — read here
     // via offset_of! and loaded in the .S at each call site, replacing a
     // `task_ptr.add(120)` read inside fp.rs that was actually
     // TaskContext.tp (the hart id, CTX_TP = 120 in context_switch.S), not

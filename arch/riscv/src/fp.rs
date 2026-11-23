@@ -6,8 +6,14 @@
 //! reads `vlenb` and refuses a wider hart: `vs8r.v` / `vl8r.v` move `8 * vlenb`
 //! bytes, so a buffer sized for a narrower VLEN overruns. Once that has run,
 //! every context switch saves v0–v31, `vl`, `vtype`, and `vstart`.
+//!
+//! The kernel runs with `sstatus.VS` and `FS` Off; vector code runs inside a
+//! [`VectorAccess`] or a [`VectorFpAccess`], which turn them on.
 
 use core::arch::asm;
+
+#[cfg(feature = "rvv")]
+use crate::cpu::{SSTATUS_FS_MASK, SSTATUS_VS_MASK};
 
 /// `rdcycle`.
 #[inline(always)]
@@ -49,6 +55,11 @@ pub const MATMUL_MAX_K: usize = 64;
 /// v0–v3, v4–v7, v8–v11 are the m4 chunks; v16 is the scalar accumulator.
 #[cfg(feature = "rvv")]
 pub fn dot_f32_rvv(a: &[f32], b: &[f32]) -> f32 {
+    dot(&VectorFpAccess::enable(), a, b)
+}
+
+#[cfg(feature = "rvv")]
+fn dot(_: &VectorFpAccess, a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     if n == 0 { return 0.0; }
 
@@ -167,15 +178,137 @@ static mut VEC_STATES: [VecState; MAX_VEC_TASKS] = [ZERO_VEC_STATE; MAX_VEC_TASK
 #[cfg(feature = "rvv")]
 static VLEN_BYTES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// `sstatus.VS` on for its lifetime, Initial unless it already was on; the
+/// drop turns Off again only what was Off. The kernel runs with VS Off, so
+/// every vector instruction here is a method of this type or takes it.
+#[cfg(feature = "rvv")]
+pub struct VectorAccess {
+    off: usize,
+}
+
+#[cfg(feature = "rvv")]
+impl VectorAccess {
+    #[inline(always)]
+    pub fn enable() -> Self {
+        Self::with(SSTATUS_VS_MASK)
+    }
+
+    /// `fields`: whole `sstatus` state fields (VS, FS); Initial is the low bit of each.
+    #[inline(always)]
+    fn with(fields: usize) -> Self {
+        let prev: usize;
+        unsafe {
+            asm!("csrrs {0}, sstatus, {1}", out(reg) prev, in(reg) fields & (fields >> 1), options(nostack));
+        }
+        let was_off = |m: usize| if fields & m != 0 && prev & m == 0 { m } else { 0 };
+        VectorAccess { off: was_off(SSTATUS_VS_MASK) | was_off(SSTATUS_FS_MASK) }
+    }
+
+    /// This hart's `vlenb` (CSR 0xC22).
+    #[inline(always)]
+    fn vlenb(&self) -> usize {
+        let v: usize;
+        unsafe {
+            asm!(".option arch, +v", "csrr {0}, vlenb", out(reg) v, options(nomem, nostack));
+        }
+        v
+    }
+
+    /// `vs8r.v` v0–v31 to `base`, `stride` (8 × `vlenb`) bytes per group.
+    /// Whole-register moves ignore `vl`/`vtype` and honour `vstart`.
+    #[inline(always)]
+    unsafe fn store_vregs(&self, base: *mut u8, stride: usize) {
+        unsafe {
+            asm!(
+                ".option arch, +v",
+                "vs8r.v v0,  ({b})",
+                "add    {t}, {b}, {stride}",
+                "vs8r.v v8,  ({t})",
+                "add    {t}, {t}, {stride}",
+                "vs8r.v v16, ({t})",
+                "add    {t}, {t}, {stride}",
+                "vs8r.v v24, ({t})",
+                b      = in(reg)  base,
+                t      = out(reg) _,
+                stride = in(reg)  stride,
+            );
+        }
+    }
+
+    /// `vl8r.v` v0–v31 from `base`, as [`Self::store_vregs`].
+    #[inline(always)]
+    unsafe fn load_vregs(&self, base: *const u8, stride: usize) {
+        unsafe {
+            asm!(
+                ".option arch, +v",
+                "vl8r.v v0,  ({b})",
+                "add    {t}, {b}, {stride}",
+                "vl8r.v v8,  ({t})",
+                "add    {t}, {t}, {stride}",
+                "vl8r.v v16, ({t})",
+                "add    {t}, {t}, {stride}",
+                "vl8r.v v24, ({t})",
+                b      = in(reg) base,
+                t      = out(reg) _,
+                stride = in(reg) stride,
+            );
+        }
+    }
+}
+
+#[cfg(feature = "rvv")]
+impl Drop for VectorAccess {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe {
+            asm!("csrc sstatus, {0}", in(reg) self.off, options(nostack));
+        }
+    }
+}
+
+/// [`VectorAccess`] for vector floating point: FS on as well, `fcsr` zeroed
+/// (round to nearest, no flags) and put back on drop, interrupts masked.
+/// Masked because `fcsr` belongs to the F/D state `user_fp` loads lazily for
+/// ring 3: a task switched in here could load its own, and this drop would
+/// then overwrite it.
+#[cfg(feature = "rvv")]
+pub struct VectorFpAccess {
+    fcsr: usize,
+    irq: azos_arch_api::InterruptState,
+    on: core::mem::ManuallyDrop<VectorAccess>,
+}
+
+#[cfg(feature = "rvv")]
+impl VectorFpAccess {
+    #[inline(always)]
+    pub fn enable() -> Self {
+        let irq = azos_arch_api::Interrupts::disable_all(&crate::api_impl::Riscv64);
+        let on = core::mem::ManuallyDrop::new(VectorAccess::with(SSTATUS_VS_MASK | SSTATUS_FS_MASK));
+        let fcsr: usize;
+        unsafe {
+            asm!(".option arch, +f", "csrrw {0}, fcsr, zero", out(reg) fcsr, options(nostack));
+        }
+        VectorFpAccess { fcsr, irq, on }
+    }
+}
+
+#[cfg(feature = "rvv")]
+impl Drop for VectorFpAccess {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe {
+            asm!(".option arch, +f", "csrw fcsr, {0}", in(reg) self.fcsr, options(nostack));
+            core::mem::ManuallyDrop::drop(&mut self.on);
+        }
+        azos_arch_api::Interrupts::restore(&crate::api_impl::Riscv64, self.irq);
+    }
+}
+
 /// This hart's `vlenb` (CSR 0xC22).
 #[cfg(feature = "rvv")]
 #[inline(always)]
 pub fn read_vlenb() -> usize {
-    let v: usize;
-    unsafe {
-        asm!(".option arch, +v", "csrr {0}, vlenb", out(reg) v, options(nomem, nostack));
-    }
-    v
+    VectorAccess::enable().vlenb()
 }
 
 /// Boot's verdict on V. Probe-off leaves save/restore as no-ops.
@@ -232,119 +365,84 @@ fn vlen_bytes() -> usize {
     VLEN_BYTES.load(core::sync::atomic::Ordering::Relaxed) as usize
 }
 
-/// Save v0–v31 and `vl` / `vtype` / `vstart` for `tid`.
+/// Save `old`'s v0–v31, `vl`, `vtype` and `vstart`, then load `new`'s, under
+/// one [`VectorAccess`]. A tid past the table is skipped: the first switch on
+/// a hart passes `u32::MAX` as `old`.
 ///
 /// # Safety
-/// `tid` is `Task.tid` from `context_switch_rvv.S` (`offset_of!`, not a literal).
+/// Both are `Task.tid` from `context_switch_rvv.S` (`offset_of!`, not a literal).
 #[cfg(feature = "rvv")]
 #[no_mangle]
-pub unsafe extern "C" fn rvv_ctx_save(tid: u32) {
-    let tid = tid as usize;
-    if tid >= MAX_VEC_TASKS { return; }
-
+pub unsafe extern "C" fn rvv_ctx_switch(old: u32, new: u32) {
     let vlenb = vlen_bytes();
     if vlenb == 0 { return; }
-    let stride = vlenb * 8; // one vs8r.v: 8 registers
-
-    let base = (&raw mut VEC_STATES[tid]) as *mut u8;
-    let mut vl:     u64 = 0;
-    let mut vtype:  u64 = 0;
-    let mut vstart: u64 = 0;
-
-    asm!(
-        ".option arch, +v",
-        // vs8r.v ignores vl/vtype. Stride is this hart's vlenb*8.
-        "vs8r.v v0,  ({b})",
-        "add    {t}, {b}, {stride}",
-        "vs8r.v v8,  ({t})",
-        "add    {t}, {t}, {stride}",
-        "vs8r.v v16, ({t})",
-        "add    {t}, {t}, {stride}",
-        "vs8r.v v24, ({t})",
-        "csrr {vl},     vl",
-        "csrr {vtype},  vtype",
-        "csrr {vstart}, vstart",
-        b      = in(reg)  base,
-        t      = out(reg) _,
-        stride = in(reg)  stride,
-        vl     = out(reg) vl,
-        vtype  = out(reg) vtype,
-        vstart = out(reg) vstart,
-    );
-
-    (base.add(VREGS_BYTES) as *mut u64).write(vl);
-    (base.add(VREGS_BYTES + 8) as *mut u64).write(vtype);
-    (base.add(VREGS_BYTES + 16) as *mut u64).write(vstart);
+    let on = VectorAccess::enable();
+    unsafe {
+        rvv_ctx_save(&on, old, vlenb);
+        rvv_ctx_restore(&on, new, vlenb);
+    }
 }
 
-/// Restore v0–v31 and `vl` / `vtype` / `vstart` for `tid`.
-///
-/// # Safety
-/// As [`rvv_ctx_save`].
 #[cfg(feature = "rvv")]
-#[no_mangle]
-pub unsafe extern "C" fn rvv_ctx_restore(tid: u32) {
+fn vec_state(tid: u32) -> Option<*mut VecState> {
     let tid = tid as usize;
-    if tid >= MAX_VEC_TASKS { return; }
-
-    let vlenb = vlen_bytes();
-    if vlenb == 0 { return; }
-    let stride = vlenb * 8; // one vl8r.v: 8 registers
-
-    let base   = (&raw const VEC_STATES[tid]) as *const u8;
-    let vl:     u64 = (base.add(VREGS_BYTES) as *const u64).read();
-    let vtype:  u64 = (base.add(VREGS_BYTES + 8) as *const u64).read();
-    let vstart: u64 = (base.add(VREGS_BYTES + 16) as *const u64).read();
-
-    asm!(
-        ".option arch, +v",
-        // rd = x0: set vl/vtype, write no GPR. vl8r.v ignores them.
-        "vsetvl zero, {vl}, {vtype}",
-        "vl8r.v v0,  ({b})",
-        "add    {t}, {b}, {stride}",
-        "vl8r.v v8,  ({t})",
-        "add    {t}, {t}, {stride}",
-        "vl8r.v v16, ({t})",
-        "add    {t}, {t}, {stride}",
-        "vl8r.v v24, ({t})",
-        "csrw vstart, {vstart}",
-        b      = in(reg) base,
-        t      = out(reg) _,
-        stride = in(reg) stride,
-        vl     = in(reg) vl,
-        vtype  = in(reg) vtype,
-        vstart = in(reg) vstart,
-    );
+    (tid < MAX_VEC_TASKS).then(|| unsafe { &raw mut VEC_STATES[tid] })
 }
 
-// Isolation probe (canary): the same whole-register moves as save/restore.
+/// `vstart` is read and zeroed first: the stores would skip the elements
+/// below it and then reset it.
+#[cfg(feature = "rvv")]
+unsafe fn rvv_ctx_save(on: &VectorAccess, tid: u32, vlenb: usize) {
+    let Some(s) = vec_state(tid) else { return };
+    let (vl, vtype, vstart): (u64, u64, u64);
+    unsafe {
+        asm!(
+            ".option arch, +v",
+            "csrr {vl},     vl",
+            "csrr {vtype},  vtype",
+            "csrr {vstart}, vstart",
+            "csrw vstart,   zero",
+            vl     = out(reg) vl,
+            vtype  = out(reg) vtype,
+            vstart = out(reg) vstart,
+            options(nostack),
+        );
+        on.store_vregs((&raw mut (*s).vregs).cast(), vlenb * 8);
+        (*s).vl = vl;
+        (*s).vtype = vtype;
+        (*s).vstart = vstart;
+    }
+}
+
+/// `vstart` last: every vector instruction, `vsetvl` included, resets it.
+#[cfg(feature = "rvv")]
+unsafe fn rvv_ctx_restore(on: &VectorAccess, tid: u32, vlenb: usize) {
+    let Some(s) = vec_state(tid) else { return };
+    unsafe {
+        let (vl, vtype, vstart) = ((*s).vl, (*s).vtype, (*s).vstart);
+        // rd = x0: set vl/vtype, write no GPR.
+        asm!(".option arch, +v", "vsetvl zero, {vl}, {vtype}", vl = in(reg) vl, vtype = in(reg) vtype, options(nostack));
+        on.load_vregs((&raw const (*s).vregs).cast(), vlenb * 8);
+        asm!(".option arch, +v", "csrw vstart, {0}", in(reg) vstart, options(nostack));
+    }
+}
+
+// Isolation probe (canary): the context switch's own whole-register moves.
 // Kernel side is `rvv-isolation-probe`.
 
 /// Fill v0–v31 with `pattern`, `vlenb` bytes each. No-op when vector state is off.
+/// First turns `sstatus.VS` Off on this hart, as a ring-3 entry leaves it, so
+/// the switches that follow run their vector code from that state.
 ///
 /// # Safety
-/// `+v` is available (`rvv`).
+/// This hart has V (`vlen_commitment` matched the boot hart's).
 #[cfg(feature = "rvv")]
 pub unsafe fn probe_fill_pattern(pattern: u8) {
     let vlenb = vlen_bytes();
     if vlenb == 0 { return; }
-    let stride = vlenb * 8;
-
+    unsafe { asm!("csrc sstatus, {0}", in(reg) SSTATUS_VS_MASK, options(nostack)) };
     let buf = [pattern; VREGS_BYTES];
-    let base = buf.as_ptr();
-    asm!(
-        ".option arch, +v",
-        "vl8r.v v0,  ({b})",
-        "add    {t}, {b}, {stride}",
-        "vl8r.v v8,  ({t})",
-        "add    {t}, {t}, {stride}",
-        "vl8r.v v16, ({t})",
-        "add    {t}, {t}, {stride}",
-        "vl8r.v v24, ({t})",
-        b      = in(reg) base,
-        t      = out(reg) _,
-        stride = in(reg) stride,
-    );
+    unsafe { VectorAccess::enable().load_vregs(buf.as_ptr(), vlenb * 8) };
 }
 
 /// Every byte `vs8r.v` wrote still equals `pattern`. `true` if vector state is off.
@@ -355,23 +453,8 @@ pub unsafe fn probe_fill_pattern(pattern: u8) {
 pub unsafe fn probe_check_pattern(pattern: u8) -> bool {
     let vlenb = vlen_bytes();
     if vlenb == 0 { return true; }
-    let stride = vlenb * 8;
-
     let mut buf = [0u8; VREGS_BYTES];
-    let base = buf.as_mut_ptr();
-    asm!(
-        ".option arch, +v",
-        "vs8r.v v0,  ({b})",
-        "add    {t}, {b}, {stride}",
-        "vs8r.v v8,  ({t})",
-        "add    {t}, {t}, {stride}",
-        "vs8r.v v16, ({t})",
-        "add    {t}, {t}, {stride}",
-        "vs8r.v v24, ({t})",
-        b      = in(reg) base,
-        t      = out(reg) _,
-        stride = in(reg) stride,
-    );
+    unsafe { VectorAccess::enable().store_vregs(buf.as_mut_ptr(), vlenb * 8) };
     // The tail out to MAX_VLEN_BYTES was not written.
     buf[..32 * vlenb].iter().all(|&byte| byte == pattern)
 }
