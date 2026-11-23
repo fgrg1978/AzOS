@@ -175,6 +175,9 @@ clear_bss_done:
     # clearing could cause.
     fence.i
 
+.if {early_trap_canary}
+    unimp                            # gate canary: a trap before trap_init
+.endif
     # Call Rust kernel_main(boot hart's hardware id, dtb_ptr)
     mv a0, s0
     mv a1, s1
@@ -200,6 +203,9 @@ secondary_halt:
 
 _secondary_start:
     ENTRY_STATE
+.if {early_trap_secondary_canary}
+    unimp                            # gate canary: a trap before this hart's slot
+.endif
     # a0 = the hart's hardware id, a1 = the `opaque` hart_start was given:
     # the logical CPU id (`azos_arch::firmware::hart_start`). The hardware id
     # is not needed past here; every table below is indexed by the logical id.
@@ -284,7 +290,8 @@ _secondary_start:
 
 # A trap taken before the hart's real vector is in place (ENTRY_STATE). It
 # assumes no stack, since sp may still be firmware's: scause, sepc and stval go
-# out on SBI's legacy console putchar, which keeps every register but a0 and
+# out as the contract's cause, pc and addr (`ArchEntry::trap_init`) on SBI's
+# legacy console putchar, which keeps every register but a0 and
 # a1, then the hart parks. Harts that trap together print one line each, in
 # turn.
 .align 2
@@ -324,7 +331,7 @@ early_trap:
     j       7b
 
 early_trap_msg:
-    .asciz  "\n[EARLY-TRAP] scause=0x% sepc=0x% stval=0x%: trap before the kernel's vector, hart parked\n"
+    .asciz  "\n[EARLY-TRAP] cause=0x% pc=0x% addr=0x%: trap before the kernel's vector, cpu parked\n"
 
 .if {kaslr}
 .extern riscv64_early_kaslr

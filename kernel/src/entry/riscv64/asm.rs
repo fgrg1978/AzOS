@@ -27,6 +27,8 @@ global_asm!(
     sstatus_entry_clear = const azos_arch::cpu::SSTATUS_ENTRY_CLEAR,
     sstatus_entry_set = const azos_arch::cpu::SSTATUS_ENTRY_SET,
     sbi_legacy_putchar = const azos_arch::firmware::EXT_LEGACY_PUTCHAR,
+    early_trap_canary = const cfg!(feature = "early-trap-canary") as u8,
+    early_trap_secondary_canary = const cfg!(feature = "early-trap-secondary-canary") as u8,
 );
 
 // Include trap entry assembly.

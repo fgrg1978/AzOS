@@ -70,6 +70,8 @@ freezer-no-park-canary	hot	crates/core/sched/src/freezer.rs: the freeze point ev
 dispatch-skip-class-canary	hot	crates/core/sched/src/classes.rs: the class set of the walk every context switch takes
 dma-contig-canary	pending	
 drv-contain-smoke	pending	
+early-trap-canary	const	kernel/src/entry/riscv64/asm.rs: a `const` operand of the entry asm (an `unimp` in boot.S before trap_init); canary= is armed after trap_init
+early-trap-secondary-canary	const	kernel/src/entry/riscv64/asm.rs: a `const` operand of the entry asm (an `unimp` atop boot.S `_secondary_start`); canary= is armed after trap_init
 el0-state-canary	pending	
 elf-mixed-page-canary	pending	
 endpoint-short-read-canary	host-shared	crates/fs/src/endpoint.rs, also built by tests/host/fs-tests with this feature

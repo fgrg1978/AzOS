@@ -453,12 +453,17 @@ pub trait ArchEntry {
     /// table says (aarch64: the device tree's `stdout-path`).
     fn pre_console(&self, fw_table: usize, dt: Option<&Self::DeviceTree>);
 
-    /// The trap vector and the interrupt stacks it runs on. Every ISA has a
-    /// vector before Rust: aarch64 and x86_64 install theirs in assembly;
-    /// riscv64's `boot.S` installs, at each hart's entry, one that reports
-    /// the trap and parks the hart, and this writes `stvec` over it with the
-    /// kernel's vector. A fault before this is reported and fatal, never
-    /// taken by firmware's vector.
+    /// The trap vector and the interrupt stacks it runs on. A trap taken
+    /// before the kernel's vector is never left to firmware's vector: each
+    /// ISA's entry assembly first installs one that prints one line and
+    /// parks the CPU:
+    ///
+    /// `[EARLY-TRAP] cause=0x<16 hex> pc=0x<16 hex> addr=0x<16 hex>: trap before the kernel's vector, cpu parked`
+    ///
+    /// with `cause`/`pc`/`addr` read from `scause`/`sepc`/`stval` on
+    /// riscv64, `ESR_EL1`/`ELR_EL1`/`FAR_EL1` on aarch64, and the vector
+    /// number/`RIP`/`CR2` on x86_64. On riscv64 this writes `stvec` over it
+    /// with the kernel's vector.
     fn trap_init(&self);
 
     /// The boot banner and the ISA's entry facts (CPU id, firmware pointer,
