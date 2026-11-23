@@ -832,9 +832,14 @@ _early_trap_end:
 boot_entry_el:
     .byte 0
 
+// mod.rs `AZOS_EARLY_UART`: the early trap's console, a physical address.
+.balign 8
+.globl AZOS_EARLY_UART
+AZOS_EARLY_UART:
+    .quad {early_uart}
+
 .extern _azos_drop_to_el1
 .extern _vectors
-.extern AZOS_EARLY_UART
 .extern kernel_main
 .extern aarch64_early_mmu_init
 .extern azos_spec_apply
