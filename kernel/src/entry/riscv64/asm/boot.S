@@ -285,12 +285,17 @@ _secondary_start:
 # A trap taken before the hart's real vector is in place (ENTRY_STATE). It
 # assumes no stack, since sp may still be firmware's: scause, sepc and stval go
 # out on SBI's legacy console putchar, which keeps every register but a0 and
-# a1, then the hart parks.
+# a1, then the hart parks. Harts that trap together print one line each, in
+# turn.
 .align 2
 early_trap:
     csrr    t3, scause
     csrr    t4, sepc
     csrr    t5, stval
+    lla     t6, early_trap_lock
+    li      t1, 1
+6:  amoswap.w.aq t2, t1, (t6)
+    bnez    t2, 6b
     lla     t0, early_trap_msg
     li      a7, 0x01
     li      a6, 0
@@ -314,8 +319,9 @@ early_trap:
     j       1b
 3:  ecall
     j       1b
-4:  wfi
-    j       4b
+4:  amoswap.w.rl zero, zero, (t6)
+7:  wfi
+    j       7b
 
 early_trap_msg:
     .asciz  "\n[EARLY-TRAP] scause=0x% sepc=0x% stval=0x%: trap before the kernel's vector, hart parked\n"
@@ -337,4 +343,6 @@ early_trap_msg:
 .align 2
 .global boot_lock
 boot_lock:
+    .word 0
+early_trap_lock:
     .word 0
