@@ -42,6 +42,8 @@ global_asm!(
     // leaves it without effect.
     hyp_mon = const cfg!(feature = "hyp-monitor") as u8,
     hv = const cfg!(feature = "hv") as u8,
+    // The early trap's permanent canary: a `brk` inside its window.
+    early_trap_canary = const cfg!(feature = "a64-early-trap-canary") as u8,
 );
 
 // TrapFrame layout + vector-number constants (B2-01 pattern): read off the

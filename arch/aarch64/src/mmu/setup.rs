@@ -490,8 +490,8 @@ pub struct ImageAlias {
 /// programmed per `crate::mmu::TCR_TTBR1_BITS`).
 ///
 /// A standalone early-boot table, not `KERNEL_PT`. `boot.S` adds
-/// `KERNEL_VA_OFFSET` to PC, `VBAR_EL1` and `SP` and branches high through
-/// it. `enable_paging` then installs the real kernel table in `TTBR1_EL1`.
+/// `KERNEL_VA_OFFSET` to PC and `SP`, branches high through it and installs
+/// the kernel's vector there. `enable_paging` then installs the real kernel table in `TTBR1_EL1`.
 ///
 /// The entries are not `PXN`: the kernel fetches through this mapping the
 /// instant the branch lands. `UXN` stays set. A separate table, not a

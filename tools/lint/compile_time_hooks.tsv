@@ -20,6 +20,7 @@
 # `hot` line here.
 #
 # feature<TAB>class<TAB>why
+a64-early-trap-canary	const	kernel/src/entry/aarch64/asm.rs: a `const` operand of the entry asm (early_trap_canary): the trap is taken before trap_init installs the kernel's vector, where canary= is not armed yet
 a64-pan-unprobed-canary	const	kernel/src/entry/aarch64/asm.rs: a `const` operand of the entry asm (pan_unprobed)
 a64clk-cntvoff-canary	pending	
 a64clk-ppi-canary	const	kernel/src/entry/aarch64/mod.rs: the const TIMER_PPI_ENABLED

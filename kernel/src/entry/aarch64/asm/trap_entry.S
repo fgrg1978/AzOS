@@ -3,7 +3,8 @@
 // AArch64 exception-vector table — Item 2 Stage 5, then Phase 2 (this
 // task: trap save/restore + `eret`, GICv3, timer ticks).
 //
-// Installed into VBAR_EL1 by boot.S before any faultable code runs. Every
+// Installed into VBAR_EL1 by boot.S once the image runs at its linked address
+// (its early trap holds every vector before that). Every
 // one of the 16 vectors funnels into `_trap_common` (but a native task's
 // `svc`, which `_slot_sync_lower64` sends to `_svc_native`: Chain E commit
 // 8, Kconfig SYSCALL_LEAN_ENTRY), which builds the
