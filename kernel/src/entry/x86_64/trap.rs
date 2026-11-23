@@ -627,12 +627,3 @@ pub unsafe extern "C" fn x86_64_enter_user_forked(entry: u64, cr3: u64, regs: *c
     // SAFETY: per the caller.
     unsafe { x86_64_ret_to_user(&frame, cr3) }
 }
-
-/// Every CPU exception before `trap_init` loads the real IDT (boot.S's
-/// early table): report and stop, instead of a triple fault.
-#[unsafe(no_mangle)]
-pub extern "C" fn x86_64_early_exception(vector: u64, error_code: u64, rip: u64) -> ! {
-    azos_records::kprintln!("[X86] CPU exception {} (error code {:#x}) at rip {:#x}: no trap path yet, stopping",
-        vector, error_code, rip);
-    azos_arch::Boot::shutdown(&azos_arch::ARCH)
-}
