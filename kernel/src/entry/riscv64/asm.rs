@@ -24,6 +24,8 @@ global_asm!(
     // boot.S picks its base, applies its relocations and jumps to it
     // (`riscv64_early_kaslr`, arch/riscv/src/mmu/kaslr_boot.rs).
     kaslr = const azos_arch::mmu::kaslr::ENABLED as u8,
+    sstatus_entry_clear = const azos_arch::cpu::SSTATUS_ENTRY_CLEAR,
+    sstatus_entry_set = const azos_arch::cpu::SSTATUS_ENTRY_SET,
 );
 
 // Include trap entry assembly.
