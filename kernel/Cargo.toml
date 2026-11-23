@@ -563,6 +563,8 @@ mce-smoke = []
 mce-cr4-canary = []
 mce-record-canary = []
 mce-stop-canary = []
+# Gate canary (x86_64): the early IDT's first load faults (a #PF write to an unmapped user page): `[EARLY-TRAP]` must be printed on COM1 and the CPU parked, before Rust on PVH and before limine_prepare on Limine.
+x86-early-trap-canary = []
 # A priority-13 kernel client calls a
 # priority-24 kernel server through fast IPC (582) while a priority-18 hog
 # computes in 2 ms bursts on the same hart, and reports the call latency
