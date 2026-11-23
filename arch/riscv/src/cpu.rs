@@ -185,6 +185,10 @@ pub const SSTATUS_SPP: usize = 1 << 8;
 /// `copy_*` uses the kernel `phys_to_virt` window, so a raw ring-3 VA is
 /// what this catches. Same protection as aarch64 `PAN=1`, opposite polarity.
 pub const SSTATUS_SUM: usize = 1 << 18;
+/// `sstatus.VS` (bits 10:9): the vector state, Off (0) to Dirty (3).
+pub const SSTATUS_VS_MASK: usize = 3 << 9;
+/// `user_fp`'s FS field, as this file's `usize` CSR word.
+pub const SSTATUS_FS_MASK: usize = crate::user_fp::SSTATUS_FS_MASK as usize;
 
 /// Sets `sstatus.SUM` for its lifetime (`csrs`/`csrc`, cleared on drop).
 pub struct UserAccess;

@@ -4,8 +4,8 @@
 # Context Switch with RVV 1.0 vector register save/restore (Phase 12)
 #
 # Same interface as context_switch.S but additionally saves/restores v0-v31,
-# vl, vtype, and vstart via rvv_ctx_save() / rvv_ctx_restore() (defined in
-# arch/riscv/src/fp.rs).  Only linked when --features rvv is active.
+# vl, vtype, and vstart via rvv_ctx_switch() (defined in
+# arch/riscv/src/fp.rs, which turns sstatus.VS on around it).  Only linked when --features rvv is active.
 #
 # fn context_switch(old: *mut Task, new: *mut Task)
 #   a0 = old task pointer (NULL on first call)
@@ -75,7 +75,7 @@
 # site: this file used to take only the first, because it never cleared
 # context_saving.
 #
-# TASK_TID_OFFSET is this file's own addition: rvv_ctx_save/rvv_ctx_restore
+# TASK_TID_OFFSET is this file's own addition: the vector save and restore
 # used to be handed the raw task pointer and read a TID out of it at a
 # hand-picked byte offset (120) — which was actually TaskContext.tp (the
 # hart id), not Task.tid (offset 128). Both are now loaded here, from the
@@ -118,29 +118,25 @@ save_old_task:
     sd s11, CTX_S11(a0)
     sd ra,  CTX_PC(a0)    # context.pc = return address
 
-    # Save vector state for old task.
+    # Save old's vector state and load new's.
     # Preserve a1 (new task ptr) across the call in s0 (callee-saved), and
-    # the OLD task ptr in s1 — `rvv_ctx_save`/`rvv_ctx_restore` clobber a0,
+    # the OLD task ptr in s1 — `rvv_ctx_switch` clobbers a0/a1,
     # and the K-C23 release store below still needs it. Both s0 and s1 were
     # already written to old->context above, so using them as scratch loses
     # nothing: this hart reloads both from the NEW task's context in
     # `restore_new_task`.
     mv  s0, a1
     mv  s1, a0
-    lw  a0, TASK_TID_OFFSET(a0)  # a0 = old task's tid (was: old task ptr)
-    call rvv_ctx_save            # rvv_ctx_save(a0 = old tid)
-
-    # Restore vector state for new task.
-    mv  a0, s0                   # a0 = new task ptr
-    lw  a0, TASK_TID_OFFSET(a0)  # a0 = new task's tid
-    call rvv_ctx_restore         # rvv_ctx_restore(a0 = new tid)
+    lw  a0, TASK_TID_OFFSET(s1)  # a0 = old task's tid
+    lw  a1, TASK_TID_OFFSET(s0)  # a1 = new task's tid
+    call rvv_ctx_switch          # rvv_ctx_switch(old tid, new tid)
     mv  a1, s0                   # restore a1 for restore_new_task
 
     # K-C23, and it is why this file no longer needs a scheduler exemption.
     # Publish "old's registers are saved, old's stack is up for grabs" as a
     # release store, exactly as context_switch.S does: `fence rw, w` orders
     # every save above — including the vector state written inside
-    # `rvv_ctx_save` — ahead of it, and `sb` because AtomicBool is one byte.
+    # `rvv_ctx_switch` — ahead of it, and `sb` because AtomicBool is one byte.
     #
     # **Position is the whole argument.** It must come AFTER the last `call`,
     # because `sp` still points at OLD's stack until `restore_new_task` loads
@@ -158,12 +154,12 @@ save_old_task:
     j   restore_new_task
 
 rvv_restore_only:
-    # First context switch: old == NULL, skip saving.
-    # Restore vector state for new task only.
+    # First context switch: old == NULL. Old tid -1 is past the vector
+    # table, so only the new task's state is loaded.
     mv  s0, a1
-    mv  a0, a1
-    lw  a0, TASK_TID_OFFSET(a0)  # a0 = new task's tid (was: new task ptr)
-    call rvv_ctx_restore
+    li  a0, -1
+    lw  a1, TASK_TID_OFFSET(s0)  # a1 = new task's tid
+    call rvv_ctx_switch
     mv  a1, s0
 
 restore_new_task:
