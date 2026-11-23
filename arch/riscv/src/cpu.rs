@@ -189,6 +189,8 @@ pub const SSTATUS_SUM: usize = 1 << 18;
 pub const SSTATUS_MXR: usize = 1 << 19;
 /// `sstatus.VS` (bits 10:9): the vector state, Off (0) to Dirty (3).
 pub const SSTATUS_VS_MASK: usize = 3 << 9;
+/// VS Clean: the vector registers equal the saved state.
+pub const SSTATUS_VS_CLEAN: usize = 2 << 9;
 const SSTATUS_VS_INITIAL: usize = 1 << 9;
 /// `user_fp`'s FS field values, as this file's `usize` CSR words.
 const SSTATUS_FS_MASK: usize = crate::user_fp::SSTATUS_FS_MASK as usize;

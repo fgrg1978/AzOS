@@ -221,20 +221,11 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     #[cfg(feature = "boot-selftests")]
     kprintln!("[SCHED] Created ipc-demo task");
 
-    // RVV vector-state sizing: read this hart's real `vlenb` (CSR 0xC22,
-    // bytes per vector register) and either enable rvv_ctx_save/
-    // rvv_ctx_restore at that width or refuse — the alternative to refusing
-    // is the overrun this check replaces: rvv_ctx_save/restore used to
-    // assume VLEN=128 unconditionally, and running that under QEMU's
-    // `vlen=256` (the SpacemiT K1/X60's real width — `k1` composes `rvv`)
-    // took a `[FATAL] Kernel page fault`, verified by hand. Must
-    // run before any task can be dispatched: context_switch_rvv.S calls
-    // rvv_ctx_save/rvv_ctx_restore on every switch unconditionally, and both
-    // no-op safely on the uninitialized sentinel until this runs (see
-    // `VLEN_BYTES`'s doc comment in fp.rs) — this print is what keeps that
-    // silent fallback from being silent in practice.
-    // Kconfig `RV_V` = probe on a hart without V: `vlenb` would trap, so
-    // the vector state stays uninitialised and the scalar kernels run.
+    // Reads this hart's `vlenb` (CSR 0xC22) and enables the switch's vector
+    // save at that width, or refuses one wider than `MAX_VLEN_BYTES`.
+    // Runs before any task is dispatched; until then `rvv_ctx_switch` does
+    // nothing, so the print is what makes a refusal visible.
+    // Kconfig `RV_V` = probe on a hart without V: the scalar kernels run.
     #[cfg(all(target_arch = "riscv64", feature = "rvv"))]
     #[cfg_attr(not(feature = "boot-selftests"), allow(unused_variables))]
     let rvv_state_saved = if azos_arch::fp::usable() {
@@ -255,20 +246,18 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
         false
     };
 
-    // Create RVV benchmark task (Phase 11; Kconfig BOOT_SELFTESTS). Only where
-    // every switch saves the vector state: the bench is preemptible.
+    // Kconfig BOOT_SELFTESTS. Only where the switch saves a vector region's
+    // registers: the bench is preemptible.
     #[cfg(all(target_arch = "riscv64", feature = "rvv", feature = "boot-selftests"))]
     if rvv_state_saved {
         azos_sched::task_create("rvv-bench", rvv_bench_task, 0, azos_sched::DEFAULT_PRIORITY);
         kprintln!("[SCHED] Created rvv-bench task");
     }
 
-    // RVV isolation probe: canary for the rvv_ctx_save/restore TID-vs-
-    // offset-120 bug (arch/riscv/src/fp.rs). Two tasks, pinned to
-    // the SAME hart (0) so a build that indexes VEC_STATES[] by hart id
-    // instead of TID aliases them onto one slot and corrupts both, fill
-    // v0-v31 with distinct patterns, yield to each other a few times, then
-    // verify their own pattern survived.
+    // RVV isolation probe: two tasks pinned to the SAME hart (0), so a
+    // `rvv_ctx_switch` that indexed VEC_STATES[] by hart id instead of the
+    // task's slot would alias them onto one record. Each fills v0-v31 with its own
+    // pattern, yields to the other a few times, then checks its pattern.
     #[cfg(all(target_arch = "riscv64", feature = "rvv", feature = "rvv-isolation-probe"))]
     {
         azos_sched::task_create_affinity(
