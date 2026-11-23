@@ -26,6 +26,7 @@ global_asm!(
     kaslr = const azos_arch::mmu::kaslr::ENABLED as u8,
     sstatus_entry_clear = const azos_arch::cpu::SSTATUS_ENTRY_CLEAR,
     sstatus_entry_set = const azos_arch::cpu::SSTATUS_ENTRY_SET,
+    sbi_legacy_putchar = const azos_arch::firmware::EXT_LEGACY_PUTCHAR,
 );
 
 // Include trap entry assembly.

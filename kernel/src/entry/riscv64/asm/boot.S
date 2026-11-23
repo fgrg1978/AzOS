@@ -297,14 +297,14 @@ early_trap:
 6:  amoswap.w.aq t2, t1, (t6)
     bnez    t2, 6b
     lla     t0, early_trap_msg
-    li      a7, 0x01
+    li      a7, {sbi_legacy_putchar}
     li      a6, 0
 1:  lbu     a0, 0(t0)
     addi    t0, t0, 1
     beqz    a0, 4f
     li      t1, '%'
     bne     a0, t1, 3f
-    li      t2, 60                 # '%': the next CSR, as 16 hex digits
+    li      t2, 64 - 4             # '%': the next CSR, as 16 hex digits
 2:  srl     a0, t3, t2
     andi    a0, a0, 15
     addi    a0, a0, '0'
