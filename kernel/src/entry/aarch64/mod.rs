@@ -63,8 +63,8 @@ pub extern "C" fn aarch64_early_mmu_init(dram_base: u64) {
 
     // config/arch/Kconfig.isa AARCH64_PAGE_*: a PE that does not implement the
     // granule this kernel was built for never translates once the MMU is on,
-    // and nothing could be printed after that. Say so now, on the PL011 by
-    // physical address (MMU off: the access is to Device memory), and stop.
+    // and nothing could be printed after that. Say so now, on the early
+    // console by physical address (MMU off: Device memory), and stop.
     if !azos_arch::mmu::setup::granule_supported() {
         early_halt(b"\r\n[AARCH64-GRANULE] FATAL: this CPU does not implement the translation \
 granule the kernel was built for (ID_AA64MMFR0_EL1.TGran); halting\r\n");
@@ -172,15 +172,23 @@ pub(crate) fn early_map_device(pa: u64) -> bool {
     }
 }
 
-/// Print `msg` on the PL011 with the MMU still off, then park this PE. For
-/// the one failure that happens before any console exists.
+/// The PL011 that `boot.S`'s early trap and [`early_halt`] print on, by
+/// physical address; 0 when none is known, and they print nothing. The
+/// platform's PL011, unless `boot.S` finds it may be RAM; then the console the
+/// device tree names (`boot_hooks::console_from_dt`), which a secondary reads
+/// with its MMU off.
+#[unsafe(no_mangle)]
+pub static AZOS_EARLY_UART: AtomicU64 = AtomicU64::new(azos_drv_base::platform::hw::UART_BASE as u64);
+
+/// Print `msg` on the early console ([`AZOS_EARLY_UART`]), then park this PE.
+/// For the failures that happen before any console exists.
 fn early_halt(msg: &[u8]) -> ! {
-    let base = azos_drv_base::platform::hw::UART_BASE;
-    for &byte in msg {
-        // UARTFR.TXFF (bit 5): wait for room, then UARTDR.
-        while unsafe { azos_arch_api::mmio::read32(base + 0x18) } & (1 << 5) != 0 {}
-        unsafe { azos_arch_api::mmio::write32(base, byte as u32) };
+    unsafe extern "C" {
+        fn azos_early_print(msg: *const u8, len: usize);
     }
+    // SAFETY: boot.S's printer reads the `len` bytes at `msg` and touches only
+    // caller-saved registers and the early console.
+    unsafe { azos_early_print(msg.as_ptr(), msg.len()) };
     loop {
         unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };
     }
@@ -201,7 +209,7 @@ pub static CORE_CPACR: [AtomicU64; crate::MAX_HARTS] =
 /// is still low): the image (`_start`, `_kernel_end`), its relocation table
 /// (`__rela_start`, `__rela_end`) and the device tree the loader passed (0 =
 /// none). A `require` that cannot be met, or a table the walk rejects, prints
-/// on the PL011 and stops: no console exists yet.
+/// on the early console and stops: no console exists yet.
 ///
 /// Runs before the relocations are applied, so it reads no pointer-bearing
 /// word: see `azos_arch::mmu::kaslr_boot`.
@@ -220,8 +228,8 @@ pub extern "C" fn aarch64_early_kaslr(dtb: u64, img: u64, img_end: u64, rela: u6
 
 /// Kconfig `KASLR` = n and the loader did not put the image at its link
 /// address (`boot.S` compares the two): the link is not position-independent,
-/// so nothing past this point could run. Said on the PL011 at QEMU `virt`'s
-/// address, the only console known this early, and the PE parks. Referenced
+/// so nothing past this point could run. Said on the early console, the only
+/// one known this early, and the PE parks. Referenced
 /// by `boot.S` only in a build without KASLR.
 #[unsafe(no_mangle)]
 pub extern "C" fn aarch64_early_misplaced() -> ! {

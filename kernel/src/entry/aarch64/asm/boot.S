@@ -49,6 +49,25 @@
 // `_aarch64_secondary_entry`'s header comment for the full sequence.
 
 .equ MAX_HARTS, {max_harts}
+.equ CURRENTEL_EL2, 2 << 2
+
+// A PE's first instructions in the kernel, on every way in: `_early_vectors`
+// (the end of this file) is its vector until the image runs at its linked
+// address, where `_vectors` replaces it. Before that `_vectors` is no handler:
+// its Rust reads absolute addresses that are not mapped yet, or under KASLR
+// not yet relocated. At EL2 it is VBAR_EL2 too, until the hypervisor stub or
+// the split monitor installs its own. Clobbers x9, x10.
+.macro azos_early_vectors
+    adrp    x9, _early_vectors
+    add     x9, x9, :lo12:_early_vectors
+    msr     VBAR_EL1, x9
+    mrs     x10, CurrentEL
+    cmp     x10, #CURRENTEL_EL2
+    b.ne    8f
+    msr     VBAR_EL2, x9
+8:
+    isb
+.endm
 
 // TCR2_EL1 = 0 before this PE turns its MMU on, on every entry path, wherever
 // FEAT_TCR2 is implemented (ID_AA64MMFR3_EL1.TCRX): the register is UNKNOWN out
@@ -103,6 +122,7 @@ _start:
     .long   0                        // 0x3c: res5 (PE/COFF offset — unused, no PE header)
 
 _entry_after_header:
+    azos_early_vectors
     // Preserve the incoming FDT pointer across everything below in a
     // callee-saved register. `_azos_drop_to_el1` (arch-aarch64::mmu::boot)
     // is documented to clobber x10 only, but x19 makes that irrelevant —
@@ -125,6 +145,15 @@ _entry_after_header:
     add     x22, x22, :lo12:_start
     lsr     x23, x22, #{boot_window_shift}
     lsl     x23, x23, #{boot_window_shift}
+
+    // The platform PL011 is no early console where it may be RAM: at or above
+    // the image's RAM base (a Raspberry Pi's RAM starts at 0).
+    adrp    x9, AZOS_EARLY_UART
+    ldr     x10, [x9, :lo12:AZOS_EARLY_UART]
+    cmp     x10, x23
+    b.lo    1f
+    str     xzr, [x9, :lo12:AZOS_EARLY_UART]
+1:
 
     // ── The boot CPU: whichever PE the loader started (K1 M5) ──────────
     //
@@ -165,6 +194,7 @@ _entry_after_header:
     b.ne    1f
     mov     w21, #1
     bl      _azos_drop_to_el1
+    azos_early_vectors               // entered with HCR_EL2.E2H=1, VBAR_EL1 named VBAR_EL2
 1:
     adrp    x0, boot_entry_el
     add     x0, x0, :lo12:boot_entry_el
@@ -227,8 +257,7 @@ _entry_after_header:
     // converge, holds for both from this point on.
     //
     // FEAT_PAN is Armv8.1: on an Armv8.0 core (Cortex-A53/A72) `MSR PAN`
-    // is UNDEFINED and, with VBAR_EL1 not yet set, the boot dies silently
-    // here. So it runs only when Kconfig `A64_PAN` is not `n` AND
+    // is UNDEFINED, and the boot would stop here in the early trap. So it runs only when Kconfig `A64_PAN` is not `n` AND
     // ID_AA64MMFR1_EL1.PAN [23:20] is non-zero, under `require` too: a
     // `require`d PAN on a core without it must reach the [ISA] refusal
     // instead of dying here. `pan_unprobed` is the canary
@@ -261,19 +290,6 @@ _entry_after_header:
     msr     SCTLR_EL1, x9
     isb
 .endif
-
-    // ── Install the exception vector table ──────────────────────────────
-    //
-    // Before anything else can fault: until VBAR_EL1 is live, a fault
-    // here is implementation-defined behaviour, not a clean report. This
-    // is the aarch64 counterpart of riscv64's "stvec before any
-    // faultable code" in trap_init() — just earlier in boot, because
-    // aarch64 has no OpenSBI underneath us already holding *some* vector
-    // live the way riscv64 does until trap_init() runs.
-    adrp    x0, _vectors
-    add     x0, x0, :lo12:_vectors
-    msr     VBAR_EL1, x0
-    isb
 
     // ── Boot stack ───────────────────────────────────────────────────────
     //
@@ -342,6 +358,9 @@ clear_bss_done:
     azos_tcr2_zero
     mov     x0, x23                  // DRAM base
     bl      aarch64_early_mmu_init
+.if {early_trap_canary}
+    brk     #0                       // a trap in the early window, MMU on, image not yet relocated
+.endif
 
 .if {kaslr}
     // ── Virtual KASLR (Kconfig KASLR not n) ──────────────────────────────
@@ -412,7 +431,7 @@ clear_bss_done:
 .if {kaslr}
     // The image's run VA minus its PA: KERNEL_VA_OFFSET unless the boot slid
     // it (`aarch64_early_kaslr`). The stack below is in the image, so the
-    // same bias moves the PC, VBAR_EL1 and SP.
+    // same bias moves the PC and SP.
     adrp    x10, AZOS_IMAGE_BIAS
     ldr     x10, [x10, :lo12:AZOS_IMAGE_BIAS]
 .else
@@ -424,12 +443,11 @@ clear_bss_done:
     br      x9
 1:
     hint    #36                      // bti j: the `br` above is an indirect branch
-    // Vector base and stack still point low. Both move before anything can
-    // fault or push: a fault taken with a low VBAR_EL1 once TTBR0 stops
-    // mapping the kernel is unrecoverable AND silent, because the handler
-    // cannot translate its own first instruction.
-    mrs     x9, VBAR_EL1
-    add     x9, x9, x10
+    // The kernel's vector, now that the image runs where it is linked (`adrp`
+    // from here is the upper-half address), then the stack, before anything
+    // pushes.
+    adrp    x9, _vectors
+    add     x9, x9, :lo12:_vectors
     msr     VBAR_EL1, x9
     isb
     mov     x9, sp
@@ -509,6 +527,7 @@ _aarch64_secondary_entry:
     // CFI landing pad (Kconfig A64_BTI): `bti jc`, HINT #38, a no-op on a core
     // without FEAT_BTI, so unconditional. PSCI CPU_ON enters here.
     hint    #38                      // bti jc
+    azos_early_vectors
     // x0 = hart_id (this kernel's own convention — see header comment).
     mov     x20, x0
 
@@ -531,6 +550,7 @@ _aarch64_secondary_entry:
     cmp     x9, #2
     b.ne    1f
     bl      _azos_drop_to_el1
+    azos_early_vectors               // as the boot CPU's, after its drop
 1:
     // ── Publish hart id into TPIDR_EL1 ──────────────────────────────────
     // Same reason as the primary's own write above: every `PER_CPU[...]`
@@ -575,14 +595,6 @@ _aarch64_secondary_entry:
     isb
 .endif
 
-    // ── Install the exception vector table ──────────────────────────────
-    // Banked per-PE, same as CPACR_EL1 above — VBAR_EL1 is not inherited
-    // from the primary.
-    adrp    x0, _vectors
-    add     x0, x0, :lo12:_vectors
-    msr     VBAR_EL1, x0
-    isb
-
     // ── This core's own boot stack ───────────────────────────────────────
     // sp = AZOS_SECONDARY_SP[hart_id]: the PHYSICAL top of this CPU's boot
     // stack in its per-CPU area (kernel/src/main.rs), written — and cleaned
@@ -623,8 +635,8 @@ _aarch64_secondary_entry:
     movk    x10, #(({kernel_va_offset} >> 32) & 0xffff), lsl #32
 .if {kaslr}
     // x10 = the linear map's offset (this PE's stack is in the linear map:
-    // AZOS_SECONDARY_SP is a physical top); x11 = the image's bias (PC and
-    // VBAR), read with the MMU on, so it is coherent with the boot CPU's write.
+    // AZOS_SECONDARY_SP is a physical top); x11 = the image's bias (the PC),
+    // read with the MMU on, so it is coherent with the boot CPU's write.
     adrp    x11, AZOS_IMAGE_BIAS
     ldr     x11, [x11, :lo12:AZOS_IMAGE_BIAS]
 .else
@@ -635,8 +647,8 @@ _aarch64_secondary_entry:
     br      x9
 2:
     hint    #36                      // bti j: the `br` above is an indirect branch
-    mrs     x9, VBAR_EL1
-    add     x9, x9, x11
+    adrp    x9, _vectors             // the kernel's vector, as the boot CPU's
+    add     x9, x9, :lo12:_vectors
     msr     VBAR_EL1, x9
     isb
     mov     x9, sp
@@ -693,6 +705,7 @@ _aarch64_secondary_entry:
 .align 2
 _aarch64_spin_pen:
     hint    #38                      // bti jc: the firmware's `br`
+    azos_early_vectors
     // x1 = this CPU's affinity key: Aff2:Aff1:Aff0 from MPIDR_EL1[23:0] and
     // Aff3 ([39:32]) at [31:24] (`azos_arch::cpu::mpidr_affinity_key`).
     mrs     x9, MPIDR_EL1
@@ -717,6 +730,99 @@ _aarch64_spin_pen:
 
 .size _aarch64_spin_pen, . - _aarch64_spin_pen
 
+// ── The early trap: every vector of `azos_early_vectors` ─────────────────
+//
+// No stack is assumed. The syndrome, return address and fault address of the
+// level that took it (ESR, ELR, FAR) go out in hex on the PL011 at
+// AZOS_EARLY_UART, by physical address (the MMU is off or the bootstrap map
+// holds it), then the PE parks: silently when no console is known (0), or when
+// the trap is in this code (a console that faults). No lock: with the MMU off
+// exclusives are IMPLEMENTATION DEFINED, so two PEs that trap together may mix
+// their lines.
+.equ PL011_DR, 0x000
+.equ PL011_FR, 0x018
+.equ PL011_FR_TXFF, 5                // bit: transmit FIFO full
+
+.section .text.vectors, "ax"
+.balign 2048
+_early_vectors:
+.rept 16
+    b       _early_trap
+    .balign 0x80
+.endr
+
+_early_trap:
+    mrs     x9, CurrentEL
+    cmp     x9, #CURRENTEL_EL2
+    b.eq    1f
+    mrs     x0, ESR_EL1
+    mrs     x1, ELR_EL1
+    mrs     x2, FAR_EL1
+    b       2f
+1:  mrs     x0, ESR_EL2
+    mrs     x1, ELR_EL2
+    mrs     x2, FAR_EL2
+2:  adr     x9, _early_vectors
+    adr     x10, _early_trap_end
+    cmp     x1, x9
+    b.lo    3f
+    cmp     x1, x10
+    b.lo    _early_park
+3:  adrp    x3, AZOS_EARLY_UART
+    ldr     x3, [x3, :lo12:AZOS_EARLY_UART]
+    cbz     x3, _early_park
+    adr     x4, _early_trap_msg
+4:  ldrb    w5, [x4], #1
+    cbz     w5, _early_park
+    cmp     w5, #'%'
+    b.eq    5f
+    bl      _early_putc
+    b       4b
+5:  mov     x6, #60                  // '%': the next register, 16 hex digits
+6:  lsr     x5, x0, x6
+    and     x5, x5, #0xf
+    add     x5, x5, #'0'
+    cmp     x5, #'9'
+    b.ls    7f
+    add     x5, x5, #('a' - '9' - 1)
+7:  bl      _early_putc
+    subs    x6, x6, #4
+    b.ge    6b
+    mov     x0, x1
+    mov     x1, x2
+    b       4b
+
+_early_park:
+    wfe
+    b       _early_park
+
+// w5 to the PL011 at x3. Clobbers w7.
+_early_putc:
+    ldr     w7, [x3, #PL011_FR]
+    tbnz    w7, #PL011_FR_TXFF, _early_putc
+    str     w5, [x3, #PL011_DR]
+    ret
+
+// `early_halt`'s printer (kernel/src/entry/aarch64/mod.rs): `len` (x1) bytes
+// at `msg` (x0) on the same console, nothing when none is known.
+.globl azos_early_print
+azos_early_print:
+    mov     x8, x30
+    adrp    x3, AZOS_EARLY_UART
+    ldr     x3, [x3, :lo12:AZOS_EARLY_UART]
+    cbz     x3, 2f
+    add     x4, x0, x1
+1:  cmp     x0, x4
+    b.hs    2f
+    ldrb    w5, [x0], #1
+    bl      _early_putc
+    b       1b
+2:  ret     x8
+
+_early_trap_msg:
+    .asciz  "\r\n[EARLY-TRAP] cause=0x% pc=0x% addr=0x%: trap before the kernel's vector, cpu parked\r\n"
+_early_trap_end:
+
 // Entry EL, recorded before the EL2->EL1 drop so kernel_main can print
 // it: 1 if this boot took the trampoline, 0 if QEMU started us at EL1
 // directly (`virtualization=on` vs not, on `-M virt`).
@@ -728,6 +834,7 @@ boot_entry_el:
 
 .extern _azos_drop_to_el1
 .extern _vectors
+.extern AZOS_EARLY_UART
 .extern kernel_main
 .extern aarch64_early_mmu_init
 .extern azos_spec_apply

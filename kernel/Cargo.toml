@@ -1655,6 +1655,10 @@ pan-probe = []
 # Armv8.0 core. Must fail "aarch64 kernel boots on cortex-a53 (8.0)" (an
 # UNDEFINED instruction before VBAR_EL1: an empty console).
 a64-pan-unprobed-canary = []
+# The early-trap window's canary: boot.S takes a `brk #0` right after the
+# early MMU init on the boot CPU, while VBAR_EL1 still holds the early
+# vector; the row expects `[EARLY-TRAP] cause=` instead of a silent hang.
+a64-early-trap-canary = []
 # The Raspberry Pi VideoCore mailbox (Kconfig RPI_FIRMWARE): power domains, and thermal.
 rpi-firmware = ["dep:azos_firmware", "dep:azos_drvkit"]
 # VF2-only DC8200 + Innosilicon HDMI TX framebuffer driver
