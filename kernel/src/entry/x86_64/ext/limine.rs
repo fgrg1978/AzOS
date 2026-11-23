@@ -198,7 +198,7 @@ impl VirtMem for LiveMem {
 
 // ── refusing: COM1, then power off ──────────────────────────────────────────
 
-const COM1: u16 = 0x3F8;
+use azos_arch::cpu::COM1;
 
 fn com1_puts(s: &str) {
     use azos_arch::cpu::{inb, outb};

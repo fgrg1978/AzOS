@@ -394,6 +394,10 @@ pub fn hlt() {
     unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
 }
 
+/// The legacy first serial port: what every path before the kernel's console
+/// writes (boot.S, KASLR, the Limine refusal). Fixed, not read from ACPI SPCR.
+pub const COM1: u16 = 0x3F8;
+
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub fn outb(port: u16, v: u8) {

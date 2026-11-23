@@ -21,7 +21,9 @@
 //   64-bit:  still in this page (1:1): jump to the image's link address, an
 //            absolute virtual address the AP's tables map.
 //   64-bit, in the image (`x86_ap_start64_high`, .text.x86_ap): the boot
-//            CPU's CR3/CR4/EFER/CR0, GDT, CS/SS and IDT from X86_AP_BOOT
+//            CPU's early IDT (boot.S's `x86_early_idtr`: a fault prints
+//            `[EARLY-TRAP]` and parks this CPU), then its
+//            CR3/CR4/EFER/CR0, GDT, CS/SS and IDT from X86_AP_BOOT
 //            (published by `smp::hart_start` before the SIPI); then ack
 //            (arg + 1) and jump to `entry` with %rdi = arg. `entry` sets the
 //            stack.
@@ -119,6 +121,7 @@ x86_ap_start64_high:
     // this at a time (the boot CPU waits for its ack, written after the
     // last push), and `_secondary_start` loads the CPU's own stack first.
     leaq X86_AP_STACK_TOP(%rip), %rsp
+    lidt x86_early_idtr(%rip)
     leaq X86_AP_BOOT(%rip), %rsi
     // The kernel's own tables and control state, as the boot CPU runs.
     movq {off_cr3}(%rsi), %rax
