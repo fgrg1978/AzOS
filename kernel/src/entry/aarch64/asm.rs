@@ -42,6 +42,8 @@ global_asm!(
     // leaves it without effect.
     hyp_mon = const cfg!(feature = "hyp-monitor") as u8,
     hv = const cfg!(feature = "hv") as u8,
+    // The early console until boot.S or the device tree says otherwise.
+    early_uart = const azos_drv_base::platform::hw::UART_BASE,
     // The early trap's permanent canary: a `brk` inside its window.
     early_trap_canary = const cfg!(feature = "a64-early-trap-canary") as u8,
 );

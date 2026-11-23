@@ -172,20 +172,20 @@ pub(crate) fn early_map_device(pa: u64) -> bool {
     }
 }
 
-/// The PL011 that `boot.S`'s early trap and [`early_halt`] print on, by
-/// physical address; 0 when none is known, and they print nothing. The
-/// platform's PL011, unless `boot.S` finds it may be RAM; then the console the
-/// device tree names (`boot_hooks::console_from_dt`), which a secondary reads
-/// with its MMU off.
-#[unsafe(no_mangle)]
-pub static AZOS_EARLY_UART: AtomicU64 = AtomicU64::new(azos_drv_base::platform::hw::UART_BASE as u64);
+// boot.S: its early console and the printer its early trap uses.
+unsafe extern "C" {
+    /// The PL011 that `boot.S`'s early trap and [`early_halt`] print on, by
+    /// physical address; 0 when none is known, and they print nothing. The
+    /// platform's PL011, unless `boot.S` finds it may be RAM; then the console
+    /// the device tree names (`boot_hooks::console_from_dt`), which a secondary
+    /// reads with its MMU off.
+    pub(crate) safe static AZOS_EARLY_UART: AtomicU64;
+    fn azos_early_print(msg: *const u8, len: usize);
+}
 
 /// Print `msg` on the early console ([`AZOS_EARLY_UART`]), then park this PE.
 /// For the failures that happen before any console exists.
 fn early_halt(msg: &[u8]) -> ! {
-    unsafe extern "C" {
-        fn azos_early_print(msg: *const u8, len: usize);
-    }
     // SAFETY: boot.S's printer reads the `len` bytes at `msg` and touches only
     // caller-saved registers and the early console.
     unsafe { azos_early_print(msg.as_ptr(), msg.len()) };

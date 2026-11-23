@@ -144,12 +144,8 @@ fn console_from_dt(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
         DT_CONSOLE.store(base as u64, Ordering::Relaxed);
         let aux = kind == azos_console::uart::ConsoleUart::Bcm2835Aux;
         DT_CONSOLE_AUX.store(aux, Ordering::Relaxed);
-        // The early trap's from here on; it drives only a PL011. A secondary
-        // reads it with its MMU off, so it goes out to the point of coherency.
-        let early = &crate::entry::aarch64::AZOS_EARLY_UART;
-        early.store(if aux { 0 } else { base as u64 }, Ordering::Relaxed);
-        // SAFETY: a static of this image, mapped.
-        unsafe { azos_arch::cache::dcache_clean(early.as_ptr() as usize, core::mem::size_of_val(early)) };
+        // The early trap's console from here on; it drives only a PL011.
+        crate::entry::aarch64::AZOS_EARLY_UART.store(if aux { 0 } else { base as u64 }, Ordering::Relaxed);
     }
 }
 
