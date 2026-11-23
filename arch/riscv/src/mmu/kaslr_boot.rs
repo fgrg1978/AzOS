@@ -158,13 +158,13 @@ pub unsafe extern "C" fn riscv64_early_kaslr(dtb: u64, img: u64, img_end: u64, r
     }
 }
 
-/// Write `msg` with SBI's legacy console putchar (extension 0x01).
+/// Write `msg` with SBI's legacy console putchar.
 fn early_say(msg: &[u8]) {
     let mut i = 0usize;
     while i < msg.len() {
         // SAFETY: i < len.
         let c = unsafe { *msg.as_ptr().add(i) } as usize;
-        let _ = crate::firmware::sbi_call(0x01, 0, [c, 0, 0, 0, 0, 0]);
+        let _ = crate::firmware::sbi_call(crate::firmware::EXT_LEGACY_PUTCHAR, 0, [c, 0, 0, 0, 0, 0]);
         i += 1;
     }
 }

@@ -16,6 +16,9 @@ pub const EXT_RFENCE: usize = 0x5246_4E43; // "RFNC"
 pub const EXT_HSM: usize = 0x0048_534D; // "HSM"
 pub const EXT_SRST: usize = 0x5352_5354; // "SRST"
 pub const EXT_SUSP: usize = 0x5355_5350; // "SUSP"
+/// Legacy console putchar (SBI v0.1): a0 = the byte. The only console
+/// before the kernel has one, and it keeps every register but a0 and a1.
+pub const EXT_LEGACY_PUTCHAR: usize = 0x01;
 
 pub const BASE_GET_SPEC_VERSION: usize = 0;
 pub const BASE_GET_IMPL_ID: usize = 1;

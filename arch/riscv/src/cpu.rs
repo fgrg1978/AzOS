@@ -190,7 +190,9 @@ pub const SSTATUS_MXR: usize = 1 << 19;
 /// `sstatus.VS` (bits 10:9): the vector state, Off (0) to Dirty (3).
 pub const SSTATUS_VS_MASK: usize = 3 << 9;
 const SSTATUS_VS_INITIAL: usize = 1 << 9;
-const SSTATUS_FS_INITIAL: usize = 1 << 13;
+/// `user_fp`'s FS field values, as this file's `usize` CSR words.
+const SSTATUS_FS_MASK: usize = crate::user_fp::SSTATUS_FS_MASK as usize;
+const SSTATUS_FS_INITIAL: usize = crate::user_fp::SSTATUS_FS_INITIAL as usize;
 
 /// What every hart clears in `sstatus` at its first instruction (`boot.S`),
 /// whatever firmware left there: interrupts masked, no access to user pages,
@@ -199,7 +201,7 @@ const SSTATUS_FS_INITIAL: usize = 1 << 13;
 pub const SSTATUS_ENTRY_CLEAR: usize = SSTATUS_SIE
     | SSTATUS_SUM
     | SSTATUS_MXR
-    | crate::user_fp::SSTATUS_FS_MASK as usize
+    | SSTATUS_FS_MASK
     | SSTATUS_VS_MASK;
 /// Then sets: the `rvv` kernel runs vector code (`fp.rs`,
 /// `context_switch_rvv.S`) without turning VS on around it, and its vector

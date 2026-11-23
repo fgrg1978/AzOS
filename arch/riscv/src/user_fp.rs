@@ -131,6 +131,7 @@ pub struct FdState(pub [u64; 33]);
 /// illegal-instruction trap), Clean (the registers equal the saved state),
 /// Dirty (user code wrote them; the hardware sets it).
 pub const SSTATUS_FS_MASK: u64 = 3 << 13;
+pub const SSTATUS_FS_INITIAL: u64 = 1 << 13;
 pub const SSTATUS_FS_CLEAN: u64 = 2 << 13;
 pub const SSTATUS_FS_DIRTY: u64 = 3 << 13;
 

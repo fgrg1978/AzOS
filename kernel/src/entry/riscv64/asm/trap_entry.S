@@ -133,9 +133,9 @@
 # `stvec` has none of those problems.  It is a per-hart CSR, it is set to the
 # hart's slot once at boot, over boot.S's early vector (boot.S for secondaries,
 # `trap_init()` in kernel/src/entry/riscv64/irq.rs for the boot hart), it is
-# not writable from U-mode, and
-# it is already correct at the very first trap a task ever takes.  So each
-# hart gets its OWN vector slot and the entry recovers the id from `stvec`.
+# not writable from U-mode, and it is already correct at the very first trap a
+# task ever takes.  So each hart gets its OWN vector slot and the entry recovers
+# the id from `stvec`.
 #
 # LAYOUT.  One 8-byte slot per hart:
 #
