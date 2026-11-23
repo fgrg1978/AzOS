@@ -1642,6 +1642,10 @@ qemu = ["azos_drv_base/qemu", "azos_wcet/qemu", "azos_net/qemu",
         "azos_gps?/simulated-fix"]
 # Gate canary (riscv64): a Linux task's F/D state is never saved at a switch.
 riscv-fp-clean-canary = ["azos_arch/riscv-fp-clean-canary", "azos_topology/linux-abi-test"]
+# Gate canary (riscv64): an illegal instruction on the boot hart just before `kernel_main`; `early_trap` reports and parks.
+early-trap-canary = []
+# Gate canary (riscv64): the same at the top of `_secondary_start`, before the hart's trap vector slot and boot root.
+early-trap-secondary-canary = []
 # Two riscv64 kernel tasks pinned to the SAME hart each fill v0-v31 with a
 # distinct pattern, yield to each other, then verify their own pattern
 # survived — a canary for the rvv_ctx_save/restore TID-vs-offset-120 bug
