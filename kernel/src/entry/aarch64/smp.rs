@@ -18,10 +18,10 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
     kprintln!("[SMP] UART lock enabled");
 
     kprintln!("[SMP] Starting {} secondary hart(s) via PSCI CPU_ON or the spin table...", dtb_num_cpus - 1);
-    // A secondary reads `AZOS_SECONDARY_SP` and first uses its boot stack
-    // with its MMU (so its caches) off: push the boot CPU's writes to both
-    // out to the point of coherency, and drop any line of the stacks a later
-    // cacheable read could find stale. A no-op on QEMU; required on silicon.
+    // A secondary reads `AZOS_SECONDARY_SP` and `AZOS_EARLY_UART` and first
+    // uses its boot stack with its MMU (so its caches) off: push the boot
+    // CPU's writes to them out to the point of coherency, and drop any line
+    // of the stacks a later cacheable read could find stale. A no-op on QEMU; required on silicon.
     for cpu in 0..azos_percpu::nr_cpu_ids() {
         let top = crate::AZOS_SECONDARY_SP[cpu].load(core::sync::atomic::Ordering::Relaxed);
         if top != 0 {
@@ -33,7 +33,9 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
         azos_arch::cache::dcache_clean(
             crate::AZOS_SECONDARY_SP.as_ptr() as usize,
             core::mem::size_of_val(&crate::AZOS_SECONDARY_SP),
-        )
+        );
+        let early = &crate::entry::aarch64::AZOS_EARLY_UART;
+        azos_arch::cache::dcache_clean(early.as_ptr() as usize, core::mem::size_of_val(early));
     };
     #[cfg(feature = "hyp-cost-probe")]
     let cpu_on_start = azos_time::now();
