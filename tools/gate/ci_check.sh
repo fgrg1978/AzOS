@@ -29327,6 +29327,9 @@ PYEOF
     # (`rvv-isolation-probe`): two kernel tasks pinned to hart 0 fill v0-v31
     # with distinct patterns, yield 8 times, and check; OK only if both survive.
     # Runs at vlen=256 like the row above; the old sizing page-faults there.
+    # The probe first turns sstatus.VS Off on hart 0, the state a ring-3 entry
+    # leaves, so the row also fails (illegal instruction, `[FATAL]`) if any
+    # vector instruction in the switch or the probe runs outside fp::VectorAccess.
     QEMU_FAIL_RE="$QEMU_FAIL_RE|RVV\] ISOLATION FAILED" \
         par "rvv: vector state isolated" kq "qemu,CONFIG_RV_V_PROBE=y,rvv-isolation-probe" "rvv: vector state isolated" "RVV] ISOLATION OK" 60 \
             -smp 4 -cpu rv64,v=true,vlen=256,elen=64
