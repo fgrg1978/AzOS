@@ -17,7 +17,6 @@
 //                          the end of this file
 // Calls:
 //   kernel_main(hart_id = 0, fw_table = start_info)
-//   x86_64_early_exception(vector, error_code, rip)   any CPU exception
 //
 // The image is LINKED at KVA (= `azos_arch::mmu::KERNEL_VA_OFFSET`, the top
 // 2 GiB) above the physical address PVH loaded it at (linker-x86_64.ld), and
@@ -42,22 +41,24 @@
 //      above that PML4 (slots 0 and 511 both name it) and CR4.LA57
 //      (5-level paging; mmu.rs reads CR4).
 //   4. CR4.PAE, CR3, EFER.LME|NXE, CR0.PG|WP, the 64-bit GDT, far jump.
-//   5. 64-bit, still at the physical address: jump to the link address,
-//      reload GDTR with the GDT's high address. The 1:1 half stays until
-//      `vmm::enable_paging` installs the kernel's own tables, whose low
-//      half holds device windows only (`restrict_low_half` reads that
+//   5. 64-bit, still at the physical address: the early IDT (every
+//      exception vector prints `[EARLY-TRAP]` on COM1 and parks the CPU: no
+//      triple fault), before KASLR; jump to the link address, load it again
+//      there, reload GDTR with the GDT's high address. The 1:1 half stays
+//      until `vmm::enable_paging` installs the kernel's own tables, whose
+//      low half holds device windows only (`restrict_low_half` reads that
 //      back); the APs start on tables of their own (smp.rs).
 //      Then data segments, stack, GS base = the boot CPU's PerCpu
-//      (Cpu::hart_id reads id 0 from it), an early IDT (every exception
-//      vector reports and stops: no triple fault) until trap_init loads the
-//      real one (entry/x86_64/ext/cpu_init.rs).
+//      (Cpu::hart_id reads id 0 from it). The early IDT stays until trap_init
+//      loads the real one (entry/x86_64/ext/cpu_init.rs); an AP loads it first
+//      too (arch/x86_64/src/ext/ap_trampoline.S), until it takes the real one.
 //   6. call kernel_main; halt if it returns.
 // The FPU/SSE state is not enabled here: the kernel is soft-float
 // (x86_64-unknown-none). trap_init enables it for ring 3 (fpu.rs).
 
 .equ X86_LEVEL, {x86_level}
 .equ X86_LIMINE, {x86_limine}
-.equ COM1, 0x3F8
+.equ COM1, {com1}
 .equ DEBUG_EXIT, 0xF4
 .equ KVA, {kva}
 .equ DMB, {dmb}
@@ -84,6 +85,32 @@
 .if KVA_PDPT_SLOT + KVA_GIBS > 512
 .error "KERNEL_VA_OFFSET's map runs past the end of its PDPT"
 .endif
+
+// COM1 to 8N1, 115200, and one byte (%bl) out by polling; %al and %dx are
+// scratch. The same encoding in 32- and 64-bit code.
+.macro COM1_INIT
+    movw $(COM1 + 3), %dx
+    movb $0x80, %al
+    outb %al, %dx
+    movw $COM1, %dx
+    movb $1, %al
+    outb %al, %dx
+    movw $(COM1 + 1), %dx
+    xorb %al, %al
+    outb %al, %dx
+    movw $(COM1 + 3), %dx
+    movb $0x03, %al
+    outb %al, %dx
+.endm
+.macro COM1_PUTC
+    movw $(COM1 + 5), %dx
+19: inb %dx, %al
+    testb $0x20, %al
+    jz 19b
+    movw $COM1, %dx
+    movb %bl, %al
+    outb %al, %dx
+.endm
 
 // ── PVH ELF note: XEN_ELFNOTE_PHYS32_ENTRY (18) ─────────────────────────────
 .section .note.Xen, "a", @note
@@ -241,30 +268,12 @@ la57_done:
 
 // Below the baseline: say why on COM1 (8N1, 115200) and stop.
 refuse_baseline:
-    movw $(COM1 + 3), %dx
-    movb $0x80, %al
-    outb %al, %dx
-    movw $COM1, %dx
-    movb $1, %al
-    outb %al, %dx
-    movw $(COM1 + 1), %dx
-    xorb %al, %al
-    outb %al, %dx
-    movw $(COM1 + 3), %dx
-    movb $0x03, %al
-    outb %al, %dx
+    COM1_INIT
     movl $refuse_msg_pa, %esi
-3:  movb (%esi), %al
-    testb %al, %al
+3:  movb (%esi), %bl
+    testb %bl, %bl
     jz 5f
-    movb %al, %bl
-    movw $(COM1 + 5), %dx
-4:  inb %dx, %al
-    testb $0x20, %al
-    jz 4b
-    movw $COM1, %dx
-    movb %bl, %al
-    outb %al, %dx
+    COM1_PUTC
     incl %esi
     jmp 3b
 5:  movw $DEBUG_EXIT, %dx
@@ -277,6 +286,7 @@ refuse_baseline:
 .code64
 .globl long_entry
 long_entry:
+    call early_idt_load
 .if {kaslr}
     // ── Virtual KASLR (Kconfig KASLR not n) ─────────────────────────────
     //
@@ -306,6 +316,7 @@ long_entry:
     movabsq $long_entry_high, %rax
     jmpq *%rax
 long_entry_high:
+    call early_idt_load
     lgdt gdt64_ptr_high(%rip)
     movw $0x10, %ax
     movw %ax, %ds
@@ -336,11 +347,27 @@ long_entry_high:
     movl $0xC0000101, %ecx
     wrmsr
 
-    // ── 5. IDT: vectors 0..31 report and stop ───────────────────────────
+    // ── 6. Rust ─────────────────────────────────────────────────────────
+    xorl %edi, %edi                  // hart_id
+    movl pvh_start_info(%rip), %esi  // fw_table: the PVH start_info
+    call kernel_main
+8:  cli
+    hlt
+    jmp 8b
+
+// ── the early IDT: vectors 0..31 print [EARLY-TRAP] and park ────────────
+//
+// Its 32 gates name the stubs at the address this runs at (RIP-relative: the
+// physical one before the jump to the link address, the slid link one after,
+// and a slid image's absolute words are not relocated yet the first time),
+// in the kernel code selector, so it runs only after our GDT is live.
+early_idt_load:
     leaq boot_idt(%rip), %rdi
     leaq exc_stub_table(%rip), %rsi
+    leaq exc_0(%rip), %r8
     xorl %ecx, %ecx
-7:  movq (%rsi,%rcx,8), %rax
+7:  movslq (%rsi,%rcx,4), %rax
+    addq %r8, %rax
     movw %ax, (%rdi)                 // offset 15:0
     movw $0x08, 2(%rdi)              // kernel code selector
     movw $0x8E00, 4(%rdi)            // present, DPL0, 64-bit interrupt gate
@@ -353,27 +380,30 @@ long_entry_high:
     incl %ecx
     cmpl $32, %ecx
     jne 7b
-    lidt boot_idt_ptr(%rip)
+    movw $(32 * 16 - 1), x86_early_idtr(%rip)
+    leaq boot_idt(%rip), %rax
+    movq %rax, x86_early_idtr+2(%rip)
+    lidt x86_early_idtr(%rip)
+.if {early_trap_canary}
+    // Cargo feature x86-early-trap-canary: a write to the top user page,
+    // which no boot table maps, on the first load: a #PF with an error code
+    // and CR2, on PVH before KASLR and on Limine before limine_prepare.
+    movabsq $0x00007ffffffff000, %rax
+    movq %rax, (%rax)
+.endif
+    ret
 
-    // ── 6. Rust ─────────────────────────────────────────────────────────
-    xorl %edi, %edi                  // hart_id
-    movl pvh_start_info(%rip), %esi  // fw_table: the PVH start_info
-    call kernel_main
-8:  cli
-    hlt
-    jmp 8b
-
-// ── exception stubs: (vector, error code, rip) -> x86_64_early_exception ──
+// A stub puts its vector in %eax; the vectors with an error code take the
+// common path that reads it.
 .macro EXC_NOERR n
 exc_\n:
-    pushq $0
-    pushq $\n
-    jmp exc_common
+    movl $\n, %eax
+    jmp early_trap_noerr
 .endm
 .macro EXC_ERR n
 exc_\n:
-    pushq $\n
-    jmp exc_common
+    movl $\n, %eax
+    jmp early_trap_err
 .endm
 EXC_NOERR 0
 EXC_NOERR 1
@@ -408,23 +438,68 @@ EXC_ERR 29
 EXC_ERR 30
 EXC_NOERR 31
 
-exc_common:
-    popq %rdi                        // vector
-    popq %rsi                        // error code
-    movq (%rsp), %rdx                // rip from the interrupt frame
-    andq $-16, %rsp
-    call x86_64_early_exception
+// Nothing beyond the frame the CPU pushed is assumed of the stack, nor any
+// console of the kernel's: the line goes out on COM1 by polling, with
+// cause = vector | error code << 32, pc = the faulting RIP, addr = CR2. CPUs
+// that trap together print one line each, in turn.
+early_trap_err:
+    movq (%rsp), %rdx
+    shlq $32, %rdx
+    orq %rdx, %rax
+    movq 8(%rsp), %r9
+    jmp 1f
+early_trap_noerr:
+    movq (%rsp), %r9
+1:  movq %rax, %r8
+    movq %cr2, %r10
+    leaq early_trap_lock(%rip), %r11
+2:  lock btsl $0, (%r11)
+    jnc 3f
+    pause
+    jmp 2b
+3:  COM1_INIT
+    leaq early_trap_msg(%rip), %rsi
+4:  movb (%rsi), %bl
+    incq %rsi
+    testb %bl, %bl
+    jz 8f
+    cmpb $'%', %bl                   // the next value, as 16 hex digits
+    je 5f
+    COM1_PUTC
+    jmp 4b
+5:  movl $60, %ecx
+6:  movq %r8, %rbx
+    shrq %cl, %rbx
+    andb $15, %bl
+    addb $'0', %bl
+    cmpb $'9', %bl
+    jbe 7f
+    addb $('a' - '9' - 1), %bl
+7:  COM1_PUTC
+    subl $4, %ecx
+    jns 6b
+    movq %r9, %r8
+    movq %r10, %r9
+    jmp 4b
+8:  movl $0, (%r11)
 9:  cli
     hlt
     jmp 9b
 
 .section .rodata
 .balign 8
+// Offsets from exc_0: no relocation, valid at any address the image runs at.
 exc_stub_table:
-    .quad exc_0, exc_1, exc_2, exc_3, exc_4, exc_5, exc_6, exc_7
-    .quad exc_8, exc_9, exc_10, exc_11, exc_12, exc_13, exc_14, exc_15
-    .quad exc_16, exc_17, exc_18, exc_19, exc_20, exc_21, exc_22, exc_23
-    .quad exc_24, exc_25, exc_26, exc_27, exc_28, exc_29, exc_30, exc_31
+    .long exc_0 - exc_0, exc_1 - exc_0, exc_2 - exc_0, exc_3 - exc_0
+    .long exc_4 - exc_0, exc_5 - exc_0, exc_6 - exc_0, exc_7 - exc_0
+    .long exc_8 - exc_0, exc_9 - exc_0, exc_10 - exc_0, exc_11 - exc_0
+    .long exc_12 - exc_0, exc_13 - exc_0, exc_14 - exc_0, exc_15 - exc_0
+    .long exc_16 - exc_0, exc_17 - exc_0, exc_18 - exc_0, exc_19 - exc_0
+    .long exc_20 - exc_0, exc_21 - exc_0, exc_22 - exc_0, exc_23 - exc_0
+    .long exc_24 - exc_0, exc_25 - exc_0, exc_26 - exc_0, exc_27 - exc_0
+    .long exc_28 - exc_0, exc_29 - exc_0, exc_30 - exc_0, exc_31 - exc_0
+early_trap_msg:
+    .asciz "\r\n[EARLY-TRAP] cause=0x% pc=0x% addr=0x%: trap before the kernel's vector, cpu parked\r\n"
 .globl refuse_msg
 refuse_msg:
     .asciz "\r\n[X86] CPU below the configured baseline (Kconfig X86_64_LEVEL): refusing to boot\r\n"
@@ -448,11 +523,6 @@ gdt64_ptr_high:
 .extern __rela_start
 .extern __rela_end
 .endif
-
-.balign 8
-boot_idt_ptr:
-    .word 32 * 16 - 1
-    .quad boot_idt
 
 .section .data
 .balign 4
@@ -485,6 +555,14 @@ boot_pd_img:
 .endif
 boot_idt:
     .skip 32 * 16
+// The early IDT's descriptor, which an AP loads too, and the lock that keeps
+// each CPU's [EARLY-TRAP] line whole.
+.globl x86_early_idtr
+.balign 8
+x86_early_idtr:
+    .skip 16
+early_trap_lock:
+    .skip 4
 
 // ── Limine entry (Kconfig X86_BOOT_LIMINE) ──────────────────────────────────
 //
@@ -497,16 +575,18 @@ boot_idt:
 // (`azos_arch::mmu::image_phys`), builds the image map, fills boot_pml4..
 // and pvh_start_info, and returns the CR3 value. Nothing is copied. Here:
 //   1. a static stack (the loader's is in memory its tables alone map);
-//   2. limine_prepare;
-//   3. EFER.NXE (our tables carry no NX bit, but the kernel's will), CR4.PGE
+//   2. our GDT and a far return to reload CS (the loader's selector index
+//      is not in it), then the early IDT, so a fault in limine_prepare is
+//      reported; both are in the image, at the address our map gives it too;
+//   3. limine_prepare;
+//   4. EFER.NXE (our tables carry no NX bit, but the kernel's will), CR4.PGE
 //      off around the CR3 write (the loader may have used global pages: only
 //      this flushes them), CR3. The next instruction is fetched from the
 //      same virtual address, now through our image map;
-//   4. our GDT and a far return to reload CS (the loader's selector index
-//      is not in it), then the PVH path's 64-bit tail (`long_entry_high`:
-//      segments, painted stack, GS base, early IDT, kernel_main). Nothing
-//      read off the stack is relied on between the CR3 write and that tail:
-//      the static stack is in the image, mapped the same way.
+//   5. the PVH path's 64-bit tail (`long_entry_high`: early IDT, segments,
+//      painted stack, GS base, kernel_main). Nothing read off the stack is
+//      relied on between the CR3 write and that tail: the static stack is in
+//      the image, mapped the same way.
 .if X86_LIMINE
 .section .text.boot, "ax"
 .code64
@@ -517,6 +597,12 @@ _limine_start:
     cld
     leaq limine_stack_end(%rip), %rsp
     xorl %ebp, %ebp
+    lgdt gdt64_ptr_high(%rip)
+    pushq $0x08
+    leaq 1f(%rip), %rax
+    pushq %rax
+    lretq
+1:  call early_idt_load
     call limine_prepare
     movq %rax, %r8                   // CR3
     movl $0xC0000080, %ecx           // EFER
@@ -529,12 +615,7 @@ _limine_start:
     movq %rcx, %cr4
     movq %r8, %cr3
     movq %rdx, %cr4
-    lgdt gdt64_ptr_high(%rip)
-    pushq $0x08
-    leaq 1f(%rip), %rax
-    pushq %rax
-    lretq
-1:  jmp long_entry_high
+    jmp long_entry_high
 
 .section .bss
 .balign 16

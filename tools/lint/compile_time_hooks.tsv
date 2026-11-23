@@ -359,6 +359,7 @@ decision-metrics-public-canary	host-shared	kernel/src/boot/inspect_metrics.rs, t
 wake-public-tid-canary	host-shared	kernel/src/boot/inspect_metrics.rs, the host row runs tests/host/inspect-tests with this feature
 wdt-sim	pending	
 writev-per-segment-canary	pending	
+x86-early-trap-canary	const	kernel/src/entry/x86_64/asm.rs: a `const` operand of boot.S (early_trap_canary)
 zone-share-canary	hot	crates/core/mm/src/pmm.rs: the frame allocator
 timer-wake-unbounded-canary	hot	crates/core/sched/src/scheduler/wake.rs: every timer pass of a tick
 timer-rank-canary	hot	crates/core/sched/src/timer_heap.rs: every timer arm

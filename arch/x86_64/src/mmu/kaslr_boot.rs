@@ -191,7 +191,7 @@ fn inb(port: u16) -> u8 {
 /// Write `msg` on COM1 (8N1, 115200), setting the port up as boot.S's
 /// baseline refusal does: this runs before the console exists.
 fn early_say(msg: &[u8]) {
-    const COM1: u16 = 0x3F8;
+    use crate::cpu::COM1;
     outb(COM1 + 3, 0x80);
     outb(COM1, 1);
     outb(COM1 + 1, 0);

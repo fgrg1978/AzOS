@@ -28,6 +28,9 @@ global_asm!(
     // `long_entry` picks its base and applies its relocations
     // (`x86_64_early_kaslr`, arch/x86_64/src/mmu/kaslr_boot.rs).
     kaslr = const azos_arch::mmu::kaslr::ENABLED as u8,
+    com1 = const azos_arch::cpu::COM1,
+    // Cargo feature x86-early-trap-canary: the early IDT's first load faults.
+    early_trap_canary = const cfg!(feature = "x86-early-trap-canary") as u32,
     options(att_syntax),
 );
 // The trap entry and the switch: every TrapFrame / PerCpu / TaskContext /
