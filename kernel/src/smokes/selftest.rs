@@ -87,9 +87,9 @@ pub(crate) fn worker_task(arg: usize) {
 /// Phase 11: RVV benchmark task.
 ///
 /// Runs scalar vs RVV dot product and matmul benchmarks, then prints cycle counts.
-/// Preemptible like any task: `context_switch_rvv.S` saves and restores the
-/// vector state on every switch, and the boot creates this task only once
-/// that save is enabled (`init_vector_state`).
+/// Preemptible like any task: the switch saves a task's vector registers
+/// while it is inside a vector region (`fp::VectorFpAccess`), and the boot
+/// creates this task only once that save is enabled (`init_vector_state`).
 #[cfg(all(target_arch = "riscv64", feature = "rvv", feature = "boot-selftests"))]
 pub(crate) fn rvv_bench_task(_: usize) {
     use azos_arch::fp;
@@ -160,7 +160,9 @@ static RVV_ISO_OK: [core::sync::atomic::AtomicBool; 2] =
 /// scheduler run the other probe task (and anything else on hart 0) a few
 /// times — the window in which a wrong VEC_STATES[] index corrupts or
 /// silently drops this task's vector state — then checks the pattern is
-/// still intact. Once both tasks are done, task 0 prints the verdict:
+/// still intact. The fill, the yields and the check are inside one
+/// `fp::VectorAccess` region, so each switch must save and restore this
+/// task's Dirty registers. Once both tasks are done, task 0 prints the verdict:
 /// `[RVV] ISOLATION OK` only if BOTH patterns survived, else
 /// `[RVV] ISOLATION FAILED task=N` for each task whose pattern did not
 /// (printed by the task that detected its own corruption).
@@ -170,13 +172,15 @@ pub(crate) fn rvv_isolation_probe_task(idx: usize) {
 
     let pattern: u8 = if idx == 0 { 0xA5 } else { 0x5A };
 
-    unsafe { fp::probe_fill_pattern(pattern); }
+    let on = fp::VectorAccess::enable();
+    fp::probe_fill_pattern(&on, pattern);
 
     for _ in 0..8 {
         azos_sched::task_yield();
     }
 
-    let ok = unsafe { fp::probe_check_pattern(pattern) };
+    let ok = fp::probe_check_pattern(&on, pattern);
+    drop(on);
     RVV_ISO_OK[idx].store(ok, Ordering::SeqCst);
     RVV_ISO_DONE[idx].store(true, Ordering::SeqCst);
     if !ok {

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #
-# Context Switch with RVV 1.0 vector register save/restore (Phase 12)
+# Context switch with the RVV 1.0 vector state
 #
-# Same interface as context_switch.S but additionally saves/restores v0-v31,
-# vl, vtype, and vstart via rvv_ctx_switch() (defined in
-# arch/riscv/src/fp.rs, which turns sstatus.VS on around it).  Only linked when --features rvv is active.
+# Same interface as context_switch.S; rvv_ctx_switch() (arch/riscv/src/fp.rs)
+# also moves each task's sstatus VS/FS fields and, for a task inside a vector
+# region, v0-v31, vl, vtype, vstart and vcsr. Only linked with `rvv`.
 #
 # fn context_switch(old: *mut Task, new: *mut Task)
 #   a0 = old task pointer (NULL on first call)
@@ -75,11 +75,8 @@
 # site: this file used to take only the first, because it never cleared
 # context_saving.
 #
-# TASK_TID_OFFSET is this file's own addition: the vector save and restore
-# used to be handed the raw task pointer and read a TID out of it at a
-# hand-picked byte offset (120) — which was actually TaskContext.tp (the
-# hart id), not Task.tid (offset 128). Both are now loaded here, from the
-# real offset_of!(Task, tid), and passed as the tid argument (a0) instead.
+# TASK_SLOT_OFFSET and TASK_TID_OFFSET are this file's own: rvv_ctx_switch
+# keeps the vector state by Task.stack_idx, tagged with Task.tid.
 .equ TASK_SATP_OFFSET,       {task_satp_off}
 # Length of `AZOS_HART_SATP` (`azos_arch::tlb::TLB_MAX_HARTS`, Kconfig
 # `NR_CPUS`), injected by the `global_asm!` block in kernel/src/main.rs. It
@@ -91,6 +88,7 @@
 # `riscv64_ipc_resume_stub` (see restore_new_task).
 .equ IPC_RESUME_POINTS,      {ipc_resume_points}
 .equ TASK_TID_OFFSET,        {task_tid_off}
+.equ TASK_SLOT_OFFSET,       {task_slot_off}
 
 .section .text
 .align 4
@@ -121,18 +119,19 @@ save_old_task:
     # Save old's vector state and load new's.
     # Preserve a1 (new task ptr) across the call in s0 (callee-saved), and
     # the OLD task ptr in s1 — `rvv_ctx_switch` clobbers a0/a1,
-    # and the K-C23 release store below still needs it. Both s0 and s1 were
+    # and the release store below still needs it. Both s0 and s1 were
     # already written to old->context above, so using them as scratch loses
     # nothing: this hart reloads both from the NEW task's context in
     # `restore_new_task`.
     mv  s0, a1
     mv  s1, a0
-    lw  a0, TASK_TID_OFFSET(s1)  # a0 = old task's tid
-    lw  a1, TASK_TID_OFFSET(s0)  # a1 = new task's tid
-    call rvv_ctx_switch          # rvv_ctx_switch(old tid, new tid)
+    ld  a0, TASK_SLOT_OFFSET(s1)
+    lw  a1, TASK_TID_OFFSET(s1)
+    ld  a2, TASK_SLOT_OFFSET(s0)
+    lw  a3, TASK_TID_OFFSET(s0)
+    call rvv_ctx_switch          # (old slot, old tid, new slot, new tid)
     mv  a1, s0                   # restore a1 for restore_new_task
 
-    # K-C23, and it is why this file no longer needs a scheduler exemption.
     # Publish "old's registers are saved, old's stack is up for grabs" as a
     # release store, exactly as context_switch.S does: `fence rw, w` orders
     # every save above — including the vector state written inside
@@ -145,20 +144,18 @@ save_old_task:
     # BEFORE that `sp` load only in the sense that nothing in between touches
     # old: the remaining instructions are loads from a1. Same window
     # context_switch.S uses, for the same reason.
-    #
-    # Until this landed, this file never cleared the flag, and `do_schedule`
-    # compiled the K-C24 double-dispatch protection out entirely under
-    # `--features rvv` — in a build the gate runs at `-smp 4`.
     fence rw, w
     sb   zero, TASK_CTX_SAVING_OFFSET(s1)
     j   restore_new_task
 
 rvv_restore_only:
-    # First context switch: old == NULL. Old tid -1 is past the vector
+    # First context switch: old == NULL. Old slot -1 is past the vector
     # table, so only the new task's state is loaded.
     mv  s0, a1
     li  a0, -1
-    lw  a1, TASK_TID_OFFSET(s0)  # a1 = new task's tid
+    li  a1, 0
+    ld  a2, TASK_SLOT_OFFSET(s0)
+    lw  a3, TASK_TID_OFFSET(s0)
     call rvv_ctx_switch
     mv  a1, s0
 

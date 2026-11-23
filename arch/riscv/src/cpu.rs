@@ -187,8 +187,8 @@ pub const SSTATUS_SPP: usize = 1 << 8;
 pub const SSTATUS_SUM: usize = 1 << 18;
 /// `sstatus.VS` (bits 10:9): the vector state, Off (0) to Dirty (3).
 pub const SSTATUS_VS_MASK: usize = 3 << 9;
-/// `user_fp`'s FS field, as this file's `usize` CSR word.
-pub const SSTATUS_FS_MASK: usize = crate::user_fp::SSTATUS_FS_MASK as usize;
+/// VS Clean: the vector registers equal the saved state.
+pub const SSTATUS_VS_CLEAN: usize = 2 << 9;
 
 /// Sets `sstatus.SUM` for its lifetime (`csrs`/`csrc`, cleared on drop).
 pub struct UserAccess;

@@ -13,7 +13,11 @@
 use core::arch::asm;
 
 #[cfg(feature = "rvv")]
-use crate::cpu::{SSTATUS_FS_MASK, SSTATUS_VS_MASK};
+use crate::cpu::{SSTATUS_VS_CLEAN, SSTATUS_VS_MASK};
+
+/// The `sstatus` fields a task keeps across a switch: VS and FS.
+#[cfg(feature = "rvv")]
+const UNIT_FIELDS: usize = SSTATUS_VS_MASK | crate::user_fp::SSTATUS_FS_MASK as usize;
 
 /// `rdcycle`.
 #[inline(always)]
@@ -55,7 +59,7 @@ pub const MATMUL_MAX_K: usize = 64;
 /// v0–v3, v4–v7, v8–v11 are the m4 chunks; v16 is the scalar accumulator.
 #[cfg(feature = "rvv")]
 pub fn dot_f32_rvv(a: &[f32], b: &[f32]) -> f32 {
-    dot(&VectorFpAccess::enable(), a, b)
+    VectorFpAccess::enable().map_or_else(|| dot_f32_scalar(a, b), |on| dot(&on, a, b))
 }
 
 #[cfg(feature = "rvv")]
@@ -105,31 +109,30 @@ fn dot(_: &VectorFpAccess, a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Row-major multiply. Each B column is gathered (k ≤ [`MATMUL_MAX_K`])
-/// and reduced with [`dot_f32_rvv`].
+/// and reduced with the vector dot product, under one [`VectorFpAccess`].
 #[cfg(feature = "rvv")]
 pub fn matmul_f32_rvv(
     c: &mut [f32], a: &[f32], b: &[f32], m: usize, k: usize, n: usize,
 ) {
+    let Some(on) = VectorFpAccess::enable() else {
+        return matmul_f32_scalar(c, a, b, m, k, n);
+    };
     let kk = k.min(MATMUL_MAX_K);
     let mut b_col = [0.0f32; MATMUL_MAX_K];
     for i in 0..m {
         for j in 0..n {
             for l in 0..kk { b_col[l] = b[l*n+j]; }
-            c[i*n+j] = dot_f32_rvv(&a[i*k..(i+1)*k], &b_col[..kk]);
+            c[i*n+j] = dot(&on, &a[i*k..(i+1)*k], &b_col[..kk]);
         }
     }
 }
 
-// One `VecState` per TID, passed in from `context_switch_rvv.S` (the
-// offset comes from `offset_of!`, not a literal into `Task`).
+// One `VecState` per task slot (`Task.stack_idx`, from `context_switch_rvv.S`
+// through `offset_of!`), tagged with the TID that wrote it.
 // Sized for [`MAX_VLEN_BYTES`], the widest `vlenb` this build allows.
 // A narrower hart uses a prefix of each 8-register group. `vs8r.v` /
 // `vl8r.v` move `8 * vlenb` bytes, so a wider hart is refused at boot
 // rather than overrun the buffer.
-
-/// Tasks with a vector-state slot.
-#[cfg(feature = "rvv")]
-const MAX_VEC_TASKS: usize = 64;
 
 /// Widest `vlenb` (CSR 0xC22) `VecState` holds: 32 bytes, VLEN=256.
 /// A wider hart must raise this before `rvv` is enabled on it.
@@ -140,9 +143,9 @@ pub const MAX_VLEN_BYTES: usize = 32;
 #[cfg(feature = "rvv")]
 const VREGS_BYTES: usize = 32 * MAX_VLEN_BYTES;
 
-/// vregs plus `vl` / `vtype` / `vstart`, before the `align(64)` pad.
+/// vregs plus `vl` / `vtype` / `vstart` / `vcsr` / `sstatus` / `tid`, before the `align(64)` pad.
 #[cfg(feature = "rvv")]
-const VEC_STATE_CORE_BYTES: usize = VREGS_BYTES + 24;
+const VEC_STATE_CORE_BYTES: usize = VREGS_BYTES + 48;
 
 /// Pad so the core is a multiple of 64.
 #[cfg(feature = "rvv")]
@@ -161,17 +164,24 @@ pub struct VecState {
     pub vtype:  u64,
     /// `vstart` at save.
     pub vstart: u64,
+    /// `vcsr` (`vxrm`, `vxsat`) at save.
+    pub vcsr:   u64,
+    /// The task's VS and FS fields when it left the hart: not Off inside a
+    /// [`VectorAccess`]. The registers are saved only when VS was Dirty.
+    pub sstatus: u64,
+    /// The task this record belongs to: another TID in the slot finds it empty.
+    pub tid:    u64,
     /// Up to a multiple of 64.
     _pad: [u8; VEC_STATE_PAD],
 }
 
 #[cfg(feature = "rvv")]
 const ZERO_VEC_STATE: VecState = VecState {
-    vregs: [0u8; VREGS_BYTES], vl: 0, vtype: 0, vstart: 0, _pad: [0u8; VEC_STATE_PAD],
+    vregs: [0u8; VREGS_BYTES], vl: 0, vtype: 0, vstart: 0, vcsr: 0, sstatus: 0, tid: 0, _pad: [0u8; VEC_STATE_PAD],
 };
 
 #[cfg(feature = "rvv")]
-static mut VEC_STATES: [VecState; MAX_VEC_TASKS] = [ZERO_VEC_STATE; MAX_VEC_TASKS];
+static mut VEC_STATES: [VecState; azos_limits::MAX_TASKS] = [ZERO_VEC_STATE; azos_limits::MAX_TASKS];
 
 /// Cached `vlenb`. 0 means unset or refused (RVV 1.0: VLEN >= 32, so a
 /// real hart never reports 0). Save and restore no-op on 0.
@@ -181,6 +191,8 @@ static VLEN_BYTES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32
 /// `sstatus.VS` on for its lifetime, Initial unless it already was on; the
 /// drop turns Off again only what was Off. The kernel runs with VS Off, so
 /// every vector instruction here is a method of this type or takes it.
+/// Preemptible: the switch keeps the task's VS and FS fields and, when VS is
+/// Dirty, its vector registers (`rvv_ctx_switch`).
 #[cfg(feature = "rvv")]
 pub struct VectorAccess {
     off: usize,
@@ -190,18 +202,33 @@ pub struct VectorAccess {
 impl VectorAccess {
     #[inline(always)]
     pub fn enable() -> Self {
-        Self::with(SSTATUS_VS_MASK)
+        Self::with(SSTATUS_VS_MASK).0
     }
 
-    /// `fields`: whole `sstatus` state fields (VS, FS); Initial is the low bit of each.
+    /// Turns on `fields`, whole 2-bit `sstatus` fields (VS, FS); also returns
+    /// the `sstatus` it found.
     #[inline(always)]
-    fn with(fields: usize) -> Self {
+    fn with(fields: usize) -> (Self, usize) {
+        // Initial is the low bit of each field.
+        let initial = fields & (fields >> 1);
         let prev: usize;
         unsafe {
-            asm!("csrrs {0}, sstatus, {1}", out(reg) prev, in(reg) fields & (fields >> 1), options(nostack));
+            asm!("csrrs {0}, sstatus, {1}", out(reg) prev, in(reg) initial, options(nostack));
         }
-        let was_off = |m: usize| if fields & m != 0 && prev & m == 0 { m } else { 0 };
-        VectorAccess { off: was_off(SSTATUS_VS_MASK) | was_off(SSTATUS_FS_MASK) }
+        // A field was Off when both its bits were clear.
+        let clear = !prev & fields;
+        let off = clear & (clear >> 1) & initial;
+        (VectorAccess { off: off | off << 1 }, prev)
+    }
+
+    /// Ends the region with the VS and FS fields set to `state` (the next
+    /// task's) instead of those it found.
+    #[inline(always)]
+    fn hand_over(self, state: usize) {
+        core::mem::forget(self);
+        unsafe {
+            asm!("csrc sstatus, {0}", "csrs sstatus, {1}", in(reg) UNIT_FIELDS, in(reg) state, options(nostack));
+        }
     }
 
     /// This hart's `vlenb` (CSR 0xC22).
@@ -266,41 +293,29 @@ impl Drop for VectorAccess {
     }
 }
 
-/// [`VectorAccess`] for vector floating point: FS on as well, `fcsr` zeroed
-/// (round to nearest, no flags) and put back on drop, interrupts masked.
-/// Masked because `fcsr` belongs to the F/D state `user_fp` loads lazily for
-/// ring 3: a task switched in here could load its own, and this drop would
-/// then overwrite it.
+/// [`VectorAccess`] for vector floating point: FS on as well and `frm` round
+/// to nearest. `None` while this hart's F/D registers hold a task's state
+/// (`user_fp`): vector FP would change that state's `fcsr`. Preemptible:
+/// with no state held, every `fcsr` writer (this, `user_fp`'s scrub) leaves
+/// `frm` 0, so a region resumes with the rounding it set.
 #[cfg(feature = "rvv")]
 pub struct VectorFpAccess {
-    fcsr: usize,
-    irq: azos_arch_api::InterruptState,
-    on: core::mem::ManuallyDrop<VectorAccess>,
+    _on: VectorAccess,
 }
 
 #[cfg(feature = "rvv")]
 impl VectorFpAccess {
     #[inline(always)]
-    pub fn enable() -> Self {
-        let irq = azos_arch_api::Interrupts::disable_all(&crate::api_impl::Riscv64);
-        let on = core::mem::ManuallyDrop::new(VectorAccess::with(SSTATUS_VS_MASK | SSTATUS_FS_MASK));
-        let fcsr: usize;
-        unsafe {
-            asm!(".option arch, +f", "csrrw {0}, fcsr, zero", out(reg) fcsr, options(nostack));
+    pub fn enable() -> Option<Self> {
+        let cpu = crate::cpu::hart_id();
+        if azos_arch_api::UserFp::fp_live(&crate::api_impl::Riscv64, cpu) != 0 {
+            return None;
         }
-        VectorFpAccess { fcsr, irq, on }
-    }
-}
-
-#[cfg(feature = "rvv")]
-impl Drop for VectorFpAccess {
-    #[inline(always)]
-    fn drop(&mut self) {
+        let on = VectorAccess::with(UNIT_FIELDS).0;
         unsafe {
-            asm!(".option arch, +f", "csrw fcsr, {0}", in(reg) self.fcsr, options(nostack));
-            core::mem::ManuallyDrop::drop(&mut self.on);
+            asm!(".option arch, +f", "csrw fcsr, zero", options(nostack));
         }
-        azos_arch_api::Interrupts::restore(&crate::api_impl::Riscv64, self.irq);
+        Some(VectorFpAccess { _on: on })
     }
 }
 
@@ -365,96 +380,106 @@ fn vlen_bytes() -> usize {
     VLEN_BYTES.load(core::sync::atomic::Ordering::Relaxed) as usize
 }
 
-/// Save `old`'s v0–v31, `vl`, `vtype` and `vstart`, then load `new`'s, under
-/// one [`VectorAccess`]. A tid past the table is skipped: the first switch on
-/// a hart passes `u32::MAX` as `old`.
+/// The context switch's vector half. `old`'s VS and FS fields are kept in its
+/// [`VecState`], and its registers too when VS was Dirty; `new` gets its
+/// fields back, and its registers when they were saved (VS Clean or Dirty),
+/// as VS Clean; a task with no record of its own runs with VS and FS Off.
+/// The first switch on a hart passes `usize::MAX` as `old_slot`.
 ///
 /// # Safety
-/// Both are `Task.tid` from `context_switch_rvv.S` (`offset_of!`, not a literal).
+/// `Task.stack_idx` and `Task.tid` of each, from `context_switch_rvv.S`
+/// (`offset_of!`, not a literal).
 #[cfg(feature = "rvv")]
 #[no_mangle]
-pub unsafe extern "C" fn rvv_ctx_switch(old: u32, new: u32) {
+pub unsafe extern "C" fn rvv_ctx_switch(old_slot: usize, old_tid: u32, new_slot: usize, new_tid: u32) {
     let vlenb = vlen_bytes();
     if vlenb == 0 { return; }
-    let on = VectorAccess::enable();
+    let (on, prev) = VectorAccess::with(SSTATUS_VS_MASK);
+    let mut next = 0;
     unsafe {
-        rvv_ctx_save(&on, old, vlenb);
-        rvv_ctx_restore(&on, new, vlenb);
+        if let Some(s) = vec_state(old_slot) {
+            (*s).tid = old_tid as u64;
+            (*s).sstatus = (prev & UNIT_FIELDS) as u64;
+            if prev & SSTATUS_VS_MASK == SSTATUS_VS_MASK {
+                rvv_ctx_save(&on, s, vlenb);
+            }
+        }
+        if let Some(s) = vec_state(new_slot).filter(|&s| (*s).tid == new_tid as u64) {
+            next = (*s).sstatus as usize;
+            if next & SSTATUS_VS_CLEAN != 0 {
+                rvv_ctx_restore(&on, s, vlenb);
+                next = next & !SSTATUS_VS_MASK | SSTATUS_VS_CLEAN;
+            }
+        }
     }
+    on.hand_over(next);
 }
 
 #[cfg(feature = "rvv")]
-fn vec_state(tid: u32) -> Option<*mut VecState> {
-    let tid = tid as usize;
-    (tid < MAX_VEC_TASKS).then(|| unsafe { &raw mut VEC_STATES[tid] })
+fn vec_state(slot: usize) -> Option<*mut VecState> {
+    (slot < azos_limits::MAX_TASKS).then(|| unsafe { &raw mut VEC_STATES[slot] })
 }
 
 /// `vstart` is read and zeroed first: the stores would skip the elements
 /// below it and then reset it.
 #[cfg(feature = "rvv")]
-unsafe fn rvv_ctx_save(on: &VectorAccess, tid: u32, vlenb: usize) {
-    let Some(s) = vec_state(tid) else { return };
-    let (vl, vtype, vstart): (u64, u64, u64);
+unsafe fn rvv_ctx_save(on: &VectorAccess, s: *mut VecState, vlenb: usize) {
+    let (vl, vtype, vstart, vcsr): (u64, u64, u64, u64);
     unsafe {
         asm!(
             ".option arch, +v",
             "csrr {vl},     vl",
             "csrr {vtype},  vtype",
             "csrr {vstart}, vstart",
+            "csrr {vcsr},   vcsr",
             "csrw vstart,   zero",
             vl     = out(reg) vl,
             vtype  = out(reg) vtype,
             vstart = out(reg) vstart,
+            vcsr   = out(reg) vcsr,
             options(nostack),
         );
         on.store_vregs((&raw mut (*s).vregs).cast(), vlenb * 8);
         (*s).vl = vl;
         (*s).vtype = vtype;
         (*s).vstart = vstart;
+        (*s).vcsr = vcsr;
     }
 }
 
 /// `vstart` last: every vector instruction, `vsetvl` included, resets it.
 #[cfg(feature = "rvv")]
-unsafe fn rvv_ctx_restore(on: &VectorAccess, tid: u32, vlenb: usize) {
-    let Some(s) = vec_state(tid) else { return };
+unsafe fn rvv_ctx_restore(on: &VectorAccess, s: *mut VecState, vlenb: usize) {
     unsafe {
-        let (vl, vtype, vstart) = ((*s).vl, (*s).vtype, (*s).vstart);
+        let (vl, vtype, vstart, vcsr) = ((*s).vl, (*s).vtype, (*s).vstart, (*s).vcsr);
         // rd = x0: set vl/vtype, write no GPR.
-        asm!(".option arch, +v", "vsetvl zero, {vl}, {vtype}", vl = in(reg) vl, vtype = in(reg) vtype, options(nostack));
+        asm!(".option arch, +v", "vsetvl zero, {vl}, {vtype}", "csrw vcsr, {vcsr}",
+             vl = in(reg) vl, vtype = in(reg) vtype, vcsr = in(reg) vcsr, options(nostack));
         on.load_vregs((&raw const (*s).vregs).cast(), vlenb * 8);
         asm!(".option arch, +v", "csrw vstart, {0}", in(reg) vstart, options(nostack));
     }
 }
 
-// Isolation probe (canary): the context switch's own whole-register moves.
-// Kernel side is `rvv-isolation-probe`.
+// Isolation probe (canary): the context switch's own whole-register moves,
+// inside one region the caller holds across its switches. Kernel side is
+// `rvv-isolation-probe`.
 
 /// Fill v0–v31 with `pattern`, `vlenb` bytes each. No-op when vector state is off.
-/// First turns `sstatus.VS` Off on this hart, as a ring-3 entry leaves it, so
-/// the switches that follow run their vector code from that state.
-///
-/// # Safety
-/// This hart has V (`vlen_commitment` matched the boot hart's).
 #[cfg(feature = "rvv")]
-pub unsafe fn probe_fill_pattern(pattern: u8) {
+pub fn probe_fill_pattern(on: &VectorAccess, pattern: u8) {
     let vlenb = vlen_bytes();
     if vlenb == 0 { return; }
-    unsafe { asm!("csrc sstatus, {0}", in(reg) SSTATUS_VS_MASK, options(nostack)) };
     let buf = [pattern; VREGS_BYTES];
-    unsafe { VectorAccess::enable().load_vregs(buf.as_ptr(), vlenb * 8) };
+    unsafe { on.load_vregs(buf.as_ptr(), vlenb * 8) };
 }
 
 /// Every byte `vs8r.v` wrote still equals `pattern`. `true` if vector state is off.
-///
-/// # Safety
-/// As [`probe_fill_pattern`].
 #[cfg(feature = "rvv")]
-pub unsafe fn probe_check_pattern(pattern: u8) -> bool {
+pub fn probe_check_pattern(on: &VectorAccess, pattern: u8) -> bool {
     let vlenb = vlen_bytes();
     if vlenb == 0 { return true; }
     let mut buf = [0u8; VREGS_BYTES];
-    unsafe { VectorAccess::enable().store_vregs(buf.as_mut_ptr(), vlenb * 8) };
+    unsafe { on.store_vregs(buf.as_mut_ptr(), vlenb * 8) };
     // The tail out to MAX_VLEN_BYTES was not written.
     buf[..32 * vlenb].iter().all(|&byte| byte == pattern)
 }

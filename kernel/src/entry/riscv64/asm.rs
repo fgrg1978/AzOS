@@ -138,13 +138,10 @@ global_asm!(
     // paid for that with twelve `cfg` sites that compiled the K-C24
     // double-dispatch protection out of every rvv build, the K1's included.
     context_saving_off = const core::mem::offset_of!(azos_sched::task::Task, context_saving),
-    // TID for rvv_ctx_switch's VEC_STATES[] index — read here
-    // via offset_of! and loaded in the .S at each call site, replacing a
-    // `task_ptr.add(120)` read inside fp.rs that was actually
-    // TaskContext.tp (the hart id, CTX_TP = 120 in context_switch.S), not
-    // Task.tid (offset 128). Every context switch under `rvv` was
-    // saving/restoring v0-v31/vl/vtype/vstart into the wrong slot.
+    // rvv_ctx_switch's VEC_STATES[] slot and its owner tag; TaskContext.tp
+    // is the hart id, not the task.
     task_tid_off = const core::mem::offset_of!(azos_sched::task::Task, tid),
+    task_slot_off = const core::mem::offset_of!(azos_sched::task::Task, stack_idx),
     ipc_resume_points = const azos_syscall::fastpath::RESUME as u32,
     // The TLB root table (`TLB_MAX_HARTS`) is the same Kconfig `NR_CPUS` long.
     tlb_max_harts = const MAX_HARTS,
