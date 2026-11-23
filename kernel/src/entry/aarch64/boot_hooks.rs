@@ -142,11 +142,15 @@ fn console_from_dt(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
     if let Some((base, kind)) = found.filter(|&(base, _)| crate::entry::aarch64::early_map_device(base as u64)) {
         azos_console::uart::select_console(base, kind);
         DT_CONSOLE.store(base as u64, Ordering::Relaxed);
-        DT_CONSOLE_AUX.store(kind == azos_console::uart::ConsoleUart::Bcm2835Aux, Ordering::Relaxed);
+        let aux = kind == azos_console::uart::ConsoleUart::Bcm2835Aux;
+        DT_CONSOLE_AUX.store(aux, Ordering::Relaxed);
+        // The early trap's console from here on; it drives only a PL011.
+        crate::entry::aarch64::AZOS_EARLY_UART.store(if aux { 0 } else { base as u64 }, Ordering::Relaxed);
     }
 }
 
-/// Nothing: boot.S sets `VBAR_EL1` before any Rust runs.
+/// Nothing: boot.S installs the kernel's vector (after its early trap's)
+/// before `kernel_main`.
 #[inline(always)]
 pub fn trap_init() {}
 

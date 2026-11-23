@@ -827,7 +827,8 @@ pub fn system_reset() -> ! {
 }
 
 // Conduit from the FDT `method`, else from the entry EL. HVC from EL1
-// with a real EL2 traps to this kernel's VBAR_EL2, which has no handler.
+// with a real EL2 and no hypervisor stub traps to boot.S's early trap, which
+// reports it and parks the CPU.
 
 /// Find the PSCI conduit from the `/psci` node's `method` property in
 /// a flattened devicetree (`"hvc"` or `"smc"`), and apply it via
