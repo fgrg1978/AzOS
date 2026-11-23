@@ -185,6 +185,26 @@ pub const SSTATUS_SPP: usize = 1 << 8;
 /// `copy_*` uses the kernel `phys_to_virt` window, so a raw ring-3 VA is
 /// what this catches. Same protection as aarch64 `PAN=1`, opposite polarity.
 pub const SSTATUS_SUM: usize = 1 << 18;
+/// `sstatus.MXR` (bit 19). Left 0: a load from an execute-only page faults.
+pub const SSTATUS_MXR: usize = 1 << 19;
+/// `sstatus.VS` (bits 10:9): the vector state, Off (0) to Dirty (3).
+pub const SSTATUS_VS_MASK: usize = 3 << 9;
+const SSTATUS_VS_INITIAL: usize = 1 << 9;
+const SSTATUS_FS_INITIAL: usize = 1 << 13;
+
+/// What every hart clears in `sstatus` at its first instruction (`boot.S`),
+/// whatever firmware left there: interrupts masked, no access to user pages,
+/// no MXR, F/D and vector state Off. `user_fp` turns FS on around its own
+/// instructions.
+pub const SSTATUS_ENTRY_CLEAR: usize = SSTATUS_SIE
+    | SSTATUS_SUM
+    | SSTATUS_MXR
+    | crate::user_fp::SSTATUS_FS_MASK as usize
+    | SSTATUS_VS_MASK;
+/// Then sets: the `rvv` kernel runs vector code (`fp.rs`,
+/// `context_switch_rvv.S`) without turning VS on around it, and its vector
+/// floating-point instructions need FS on as well.
+pub const SSTATUS_ENTRY_SET: usize = if cfg!(feature = "rvv") { SSTATUS_VS_INITIAL | SSTATUS_FS_INITIAL } else { 0 };
 
 /// Sets `sstatus.SUM` for its lifetime (`csrs`/`csrc`, cleared on drop).
 pub struct UserAccess;

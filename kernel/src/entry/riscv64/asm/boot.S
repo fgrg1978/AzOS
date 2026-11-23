@@ -25,6 +25,23 @@
 # Do not replace it with a literal.
 .equ MAX_HARTS, {max_harts}
 
+# A hart's first instructions in the kernel, on every way in: until its real
+# vector replaces it (`trap_init` on the boot hart, its `trap_hart_vectors`
+# slot on a secondary), a trap lands in `early_trap`, not in whatever vector
+# firmware left; `sstatus` becomes the kernel's (azos_arch::cpu::
+# SSTATUS_ENTRY_CLEAR / SSTATUS_ENTRY_SET). `lla`: a slid image runs this
+# before its relocations are applied.
+.macro ENTRY_STATE
+    lla     t0, early_trap
+    csrw    stvec, t0
+    li      t0, {sstatus_entry_clear}
+    csrc    sstatus, t0
+.if {sstatus_entry_set}
+    li      t0, {sstatus_entry_set}
+    csrs    sstatus, t0
+.endif
+.endm
+
 .section .text.boot
 .global _start
 
@@ -57,6 +74,7 @@ _start:
     .word   0                      # 0x3c res3 (PE/COFF offset: none)
 
 _entry_after_header:
+    ENTRY_STATE
     mv s0, a0                      # Save hart_id
     mv s1, a1                      # Save dtb_ptr
 
@@ -181,6 +199,7 @@ secondary_halt:
 .align 2
 
 _secondary_start:
+    ENTRY_STATE
     # a0 = the hart's hardware id, a1 = the `opaque` hart_start was given:
     # the logical CPU id (`azos_arch::firmware::hart_start`). The hardware id
     # is not needed past here; every table below is indexed by the logical id.
@@ -244,10 +263,6 @@ _secondary_start:
 
     csrw sscratch, zero
 
-    .equ SSTATUS_SPP, (1 << 8)     # Supervisor Previous Privilege = S-mode
-    li t0, SSTATUS_SPP
-    csrs sstatus, t0
-
     # A hart that left through the saved-context path (a non-retentive
     # hart_suspend, or a hotplug stop: kernel/src/entry/riscv64/resume.rs) has
     # a slot waiting; `azos_cpu_resume_check` takes it once. It goes back to
@@ -266,6 +281,44 @@ _secondary_start:
     j secondary_halt
 
 .size _secondary_start, . - _secondary_start
+
+# A trap taken before the hart's real vector is in place (ENTRY_STATE). It
+# assumes no stack, since sp may still be firmware's: scause, sepc and stval go
+# out on SBI's legacy console putchar, which keeps every register but a0 and
+# a1, then the hart parks.
+.align 2
+early_trap:
+    csrr    t3, scause
+    csrr    t4, sepc
+    csrr    t5, stval
+    lla     t0, early_trap_msg
+    li      a7, 0x01
+    li      a6, 0
+1:  lbu     a0, 0(t0)
+    addi    t0, t0, 1
+    beqz    a0, 4f
+    li      t1, '%'
+    bne     a0, t1, 3f
+    li      t2, 60                 # '%': the next CSR, as 16 hex digits
+2:  srl     a0, t3, t2
+    andi    a0, a0, 15
+    addi    a0, a0, '0'
+    li      t1, '9'
+    bleu    a0, t1, 5f
+    addi    a0, a0, 'a' - '9' - 1
+5:  ecall
+    addi    t2, t2, -4
+    bgez    t2, 2b
+    mv      t3, t4
+    mv      t4, t5
+    j       1b
+3:  ecall
+    j       1b
+4:  wfi
+    j       4b
+
+early_trap_msg:
+    .asciz  "\n[EARLY-TRAP] scause=0x% sepc=0x% stval=0x%: trap before the kernel's vector, hart parked\n"
 
 .if {kaslr}
 .extern riscv64_early_kaslr
