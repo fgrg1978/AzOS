@@ -71,14 +71,12 @@ fn warn_user_access_fallbacks(exts: &[Ext]) {
     FALLBACK.store(absent, Ordering::Release);
 }
 
-#[cfg(target_arch = "riscv64")]
-const ISA_CODE: u64 = 0;
-#[cfg(target_arch = "aarch64")]
-const ISA_CODE: u64 = 1;
-#[cfg(target_arch = "x86_64")]
-const ISA_CODE: u64 = 2;
-#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
-compile_error!("the hardening-fallback record names the ISA by code: add one for this target");
+const ISA_CODE: u64 = match <azos_arch::ArchImpl as azos_arch::ArchPlatform>::ELF_MACHINE {
+    azos_recovery::coredump::EM_RISCV => 0,
+    azos_recovery::coredump::EM_AARCH64 => 1,
+    azos_recovery::coredump::EM_X86_64 => 2,
+    _ => panic!("the hardening-fallback record names the ISA by code: add one for this ISA"),
+};
 
 /// Record each fallback once the decision sink exists. The `[ISA]` line runs first.
 pub(crate) fn record_fallbacks() {

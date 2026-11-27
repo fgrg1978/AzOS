@@ -4,7 +4,6 @@
 # Counts may only go down. Regenerate with --update-baseline.
 1	kernel/src/boot/pci.rs
 4	kernel/src/boot/seams.rs
-3	kernel/src/boot/security.rs
 2	kernel/src/boot/stacks.rs
 4	kernel/src/main.rs
 2	kernel/src/smokes/mod.rs
@@ -27,7 +26,6 @@
 5	kernel/src/boot/dma.rs
 2	kernel/src/boot/ps2_irq.rs
 4	kernel/src/boot/seams.rs
-3	kernel/src/boot/security.rs
 3	kernel/src/ktest.rs
 4	kernel/src/main.rs
 1	kernel/src/pstore.rs
@@ -39,7 +37,7 @@
 # Every target_arch site (cfg, cfg_attr, cfg!) per shared file, covered or not.
 # Counts may only go down. Rewrite with --update (a split of a file raises it).
 11	crates/core/abi/src/foreign.rs
-18	crates/core/caps/src/seccomp.rs
+17	crates/core/caps/src/seccomp.rs
 3	crates/core/common/src/wcet.rs
 5	crates/core/crypto/src/sha256.rs
 11	crates/core/crypto/src/sha256_blocks.rs
@@ -94,7 +92,6 @@
 17	kernel/src/boot/energy.rs
 1	kernel/src/boot/fb.rs
 6	kernel/src/boot/hwbus.rs
-2	kernel/src/boot/isa.rs
 2	kernel/src/boot/keys.rs
 4	kernel/src/boot/livepatch.rs
 1	kernel/src/boot/ota.rs
@@ -105,7 +102,6 @@
 1	kernel/src/boot/sched/ktests/mod.rs
 1	kernel/src/boot/sched_init.rs
 38	kernel/src/boot/seams.rs
-4	kernel/src/boot/security.rs
 6	kernel/src/boot/smp.rs
 3	kernel/src/boot/stacks.rs
 29	kernel/src/boot/thermal.rs
@@ -116,7 +112,7 @@
 28	kernel/src/irq_thread.rs
 28	kernel/src/ktest.rs
 2	kernel/src/lat_smoke.rs
-22	kernel/src/main.rs
+20	kernel/src/main.rs
 9	kernel/src/prof.rs
 2	kernel/src/pstore.rs
 1	kernel/src/rt_smoke.rs

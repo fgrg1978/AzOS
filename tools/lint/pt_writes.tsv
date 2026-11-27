@@ -12,10 +12,10 @@ crates/core/mm/src/pager_fault.rs	1	object slot words, the stale epoch and the c
 crates/core/mm/src/pager_ops.rs	4	object slot words, the stale epoch and the codec cell (MemObj state), not page-table words
 crates/core/mm/src/pager_reclaim.rs	2	object slot words, the stale epoch and the codec cell (MemObj state), not page-table words
 crates/core/mm/src/vmm_boot.rs	3	a local counter of mapped windows; the soft window's copy of a level-0 table into a fresh page that is not yet linked
-kernel/src/entry/aarch64/asm/boot.S	3	boot arguments and per-PE state saved to the image's data, not tables
+kernel/src/entry/aarch64/asm/boot.S	5	the early console word and the entry-EL byte, the stack paint, the bss clear and the early UART data register, not tables
 kernel/src/entry/aarch64/asm/context_switch.S	30	the saves into a task's own context block
 kernel/src/entry/aarch64/asm/trap_entry.S	1	the trap frame's pointer save
-kernel/src/entry/riscv64/asm/boot.S	3	boot arguments saved to the image's data, not tables
+kernel/src/entry/riscv64/asm/boot.S	5	the boot and early-trap lock words, the stack paint and the bss clear, not tables
 kernel/src/entry/riscv64/asm/context_switch.S	18	the saves into a task's own context block
 kernel/src/entry/riscv64/asm/context_switch_rvv.S	17	the vector registers saved into a task's context block
 kernel/src/entry/riscv64/asm/trap_entry.S	2	the trap frame's saves

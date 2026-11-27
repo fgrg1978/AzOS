@@ -12,6 +12,7 @@
 2	arch/riscv/src/irq/plic.rs	PLIC registers: the ISA crate's own interrupt controller
 2	arch/riscv/src/spin.rs	a ticket lock's words, in RAM
 2	arch/x86_64/src/cpu/mod.rs	the per-CPU area, in RAM
+1	arch/x86_64/src/ext/hv/hw.rs	the VMCB exit code the CPU writes at #VMEXIT, in RAM
 3	arch/x86_64/src/ext/hv/vmx.rs	the VM-entry/exit MSR areas, in RAM
 4	arch/x86_64/src/ext/hv/vmx_hw.rs	the VMXON and VMCS regions and a descriptor table, in RAM
 2	arch/x86_64/src/ext/retpoline.rs	kernel text
