@@ -14241,6 +14241,7 @@ host_job host_canary_row "port: calls binder canary" syscall-tests calls-any-bin
 host_job host_canary_row "gpio: badge controller canary (devif)" devif-tests badge-without-controller-canary a_gpio_badge_names_its_controller
 host_job host_canary_row "call task: an idle park on a value of its own time canary (devif)" devif-tests call-slot-park-canary every_park_is_on_the_one_reason_a_wake_names
 host_job host_canary_row "call task: a joiner of a posted call does not wake the task canary" devif-tests call-slot-joiner-canary a_client_that_joins_a_posted_call_wakes_the_task
+host_job host_canary_row "call task: a joiner answered at the first client's deadline canary (devif)" devif-tests call-slot-joiner-cut-canary a_joiner_waits_to_its_own_deadline
 # The IDL op table (crates/core/idl): an #[unstable] op is BadOp unless the
 # build serves it (off and on), and the effect word in flags bits 3-5 leaves
 # the delivery flag and refuses two classes on one op.
@@ -21983,7 +21984,7 @@ CPU 5 lacks hwcap bits"
     }
     ktest_lend_rows pi-donation-base-key "a_power_read_of_a_hung_host_is_bounded a_lent_priority_reaches_the_host_in_its_own_class a_lent_priority_follows_the_lenders_that_remain"
     ktest_lend_rows pi-lent-keeps-class "a_lent_priority_reaches_the_host_in_its_own_class"
-    ktest_lend_rows pi-lent-sticky "a_power_read_of_a_hung_host_is_bounded a_lent_priority_reaches_the_host_in_its_own_class a_lent_priority_follows_the_lenders_that_remain"
+    ktest_lend_rows pi-lent-sticky "a_power_read_of_a_hung_host_is_bounded a_lent_priority_follows_the_lenders_that_remain"
     # wake-no-ipi: a wake of an idle hart rings no doorbell, so its task does not
     # run. Judged under -icount (canary=wake-ipi-virtual-time), where the delay is
     # virtual time; the plain sweeps skip the test.

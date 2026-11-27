@@ -97,6 +97,52 @@ fn the_deadline_expiry_is_not_an_answer_to_a_later_call() {
     assert!(matches!(s.poll(q.waiter, 0).0, Poll::Pending));
 }
 
+/// **A joiner waits to its own deadline, not to the first client's:** the
+/// call ended at the deadline the slot carried is made again for the client
+/// that remains, so the server keeps being lent its deadline.
+///
+/// **Canary.** `call-slot-joiner-cut-canary`: the joiner is answered at the
+/// first client's deadline.
+#[test]
+fn a_joiner_waits_to_its_own_deadline() {
+    let mut s = CallSlot::<2, true, false>::new();
+    let a = s.post(1, 100, None, &req(1)).unwrap();
+    let t = s.take().unwrap();
+    let b = s.post(2, 150, None, &req(1)).unwrap();
+    let woken = s.finish(t.seq, &answer_with_caps(&[61]), Err(IdlError::DeadlineExpired));
+    assert!(woken.waiters.iter().all(|w| w.0 == 0), "nobody is answered");
+    assert_eq!(woken.close.as_slice(), &[61]);
+    assert!(matches!(s.poll(a.waiter, 100).0, Poll::Expired));
+    assert!(matches!(s.poll(b.waiter, 100).0, Poll::Pending));
+    let again = s.take().expect("the call is made again for the joiner");
+    assert!(again.seq == t.seq && again.msg == t.msg && again.until == 150);
+    let woken = s.finish(again.seq, &req(1), Err(IdlError::DeadlineExpired));
+    assert_eq!(woken.waiters[0], (2, 150));
+    assert!(matches!(s.poll(b.waiter, 150).0, Poll::Answer(_, Err(IdlError::DeadlineExpired))));
+    assert!(s.take().is_none());
+}
+
+#[test]
+fn only_an_expired_call_bounded_by_the_shared_slot_is_made_again() {
+    let mut own = req(1);
+    own.deadline = 7;
+    let cases = [(own, Err(IdlError::DeadlineExpired)), (req(1), Err(IdlError::Transport(-1))), (req(1), Ok(()))];
+    for (msg, res) in cases {
+        let mut s = CallSlot::<2, true, false>::new();
+        s.post(1, 100, None, &msg).unwrap();
+        let t = s.take().unwrap();
+        let b = s.post(2, 150, None, &msg).unwrap();
+        s.finish(t.seq, &msg, res);
+        assert!(s.take().is_none());
+        assert!(matches!(s.poll(b.waiter, 0).0, Poll::Answer(_, r) if r == res));
+    }
+    let mut s = CallSlot::<2, false, false>::new();
+    s.post(1, 100, None, &req(1)).unwrap();
+    let t = s.take().unwrap();
+    s.finish(t.seq, &req(1), Err(IdlError::DeadlineExpired));
+    assert!(s.take().is_none(), "a slot that does not share has no joiner to call again for");
+}
+
 /// **A call through the call task reaches the server with a deadline:** the
 /// call edge lends the client's priority to the server only for a call that
 /// carries one, and the task's own call would otherwise carry none.
