@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the page allocator's API, `crates/core/mm/src/pmm.rs`, the
-//! real file over a leaked host arena. (`buddy_tests.rs` has the engine under
-//! it.) The allocator is a kernel singleton, so these hold `PMM_SERIAL`.
-//!
-//! The per-hart caches are off here: they are keyed by the hart, which a
-//! host test does not have (`pmm::enable_cpu_caches` is a no-op off target).
-//! Their logic is `buddy_tests.rs`'s `Pcp` rows; the wiring is the riscv64
-//! boot's.
+//! The page allocator over a leaked host arena. A singleton, so these hold `PMM_SERIAL`.
+//! Per-hart caches stay off: a host test has no hart.
 
 use super::{addr::PhysAddr, frame::*, pmm};
 use azos_arch::mmu::PAGE_SIZE;
@@ -77,9 +71,6 @@ fn init_reserves_exactly_the_kernel_pages_and_the_descriptor_array() {
     assert_eq!(pmm::frame_state(first_free(8)), Some(F_FREE));
 }
 
-/// **The array covers ALL the RAM it is told about, not Kconfig `RAM_SIZE`.**
-/// A span past that ceiling is described in full, and its last frame is
-/// reachable.
 #[test]
 fn the_descriptors_cover_all_the_ram_not_the_old_ceiling() {
     let _g = serial();
@@ -103,8 +94,6 @@ fn the_descriptors_cover_all_the_ram_not_the_old_ceiling() {
     assert_eq!(pmm::free_pages(), 0);
 }
 
-/// **No page may be handed out twice.** Two owners writing one frame corrupt
-/// something far from the cause.
 #[test]
 fn every_allocation_is_unique_and_in_range() {
     let _g = serial();
@@ -143,7 +132,6 @@ fn a_freed_page_is_reusable_and_the_count_returns() {
     assert_eq!(pmm::frame_state(p.as_usize()), Some(F_FREE));
 }
 
-/// A range taken as one block must be all free pages of the arena.
 #[test]
 fn range_is_free_refuses_a_used_page_and_the_arena_edges() {
     let _g = serial();
@@ -161,8 +149,6 @@ fn range_is_free_refuses_a_used_page_and_the_arena_edges() {
     assert!(pmm::range_is_free(base + PAGES * PAGE_SIZE, 0), "an empty range at the end");
 }
 
-/// Freeing outside the arena must be refused: accepting an address the
-/// allocator does not own shows up later as a double allocation.
 #[test]
 fn freeing_outside_the_arena_is_refused() {
     let _g = serial();
@@ -174,8 +160,6 @@ fn freeing_outside_the_arena_is_refused() {
     assert_eq!(pmm::free_page(PhysAddr::new(first_free(4) + 1)), Err(KernelError::NotAligned));
 }
 
-/// A page freed twice is refused the second time, before it can be on the
-/// lists twice and handed to two owners.
 #[test]
 fn a_double_free_is_refused_and_changes_nothing() {
     let _g = serial();
@@ -191,8 +175,7 @@ fn a_double_free_is_refused_and_changes_nothing() {
     assert_eq!(pmm::free_pages(), free);
 }
 
-/// A pinned frame is not freed; a reserved one is (the DMA canary reserves
-/// frames and frees them); the modifiers need an allocated frame.
+/// A pinned frame is not freed; a reserved one is (the DMA canary reserves frames and frees them).
 #[test]
 fn pinned_frames_are_not_freed_and_reserved_frames_are() {
     let _g = serial();
@@ -216,8 +199,6 @@ fn pinned_frames_are_not_freed_and_reserved_frames_are() {
     assert_eq!(pmm::free_pages(), free);
 }
 
-/// `reserve_range` marks every page the range touches, a partial final page
-/// included.
 #[test]
 fn reserve_range_rounds_up_to_cover_a_partial_page() {
     let _g = serial();
@@ -227,8 +208,6 @@ fn reserve_range_rounds_up_to_cover_a_partial_page() {
     assert_eq!(pmm::free_pages(), before - 2);
 }
 
-/// A page already in use inside the range is not counted again, and a range
-/// running past the arena stops at its last page.
 #[test]
 fn reserve_range_counts_only_newly_reserved_pages() {
     let _g = serial();
@@ -248,7 +227,6 @@ fn reserve_range_counts_only_newly_reserved_pages() {
     }
 }
 
-/// The first free page moves past what is taken.
 #[test]
 fn next_free_addr_is_the_first_free_frame() {
     let _g = serial();
@@ -260,8 +238,6 @@ fn next_free_addr_is_the_first_free_frame() {
     assert_eq!(pmm::next_free_addr(), arena_base() + SIZE, "none free: the end of RAM");
 }
 
-/// **The zeroing guarantee must survive old content.** Only meaningful if the
-/// page has carried non-zero bytes: poison, free, take it back.
 #[test]
 fn a_reallocated_page_is_zeroed_not_the_old_content() {
     let _g = serial();
@@ -279,8 +255,6 @@ fn a_reallocated_page_is_zeroed_not_the_old_content() {
     assert!(bytes.iter().all(|&b| b == 0), "the old 0xAA content survived the allocation");
 }
 
-/// `alloc_page_uninit` is `alloc_page` minus the zero-fill: the poison
-/// survives (the inverse of the row above).
 #[test]
 fn alloc_page_uninit_does_not_zero_old_content() {
     let _g = serial();
@@ -293,10 +267,7 @@ fn alloc_page_uninit_does_not_zero_old_content() {
     assert_eq!(pmm::free_pages(), 0);
 }
 
-/// **DTB audit, consumer side.** A `mem_start` past `kernel_end` used to
-/// underflow `kernel_end - mem_start` into a panic, which under the kernel's
-/// abort profile is a board reset with nothing on the console. `init` must
-/// return `false` and leave the all-zero state, not the previous one.
+/// `init` returns `false` and leaves the all-zero state, not the previous one.
 #[test]
 fn init_refuses_a_mem_start_past_kernel_end_instead_of_underflowing() {
     let _g = serial();
@@ -310,7 +281,6 @@ fn init_refuses_a_mem_start_past_kernel_end_instead_of_underflowing() {
     assert!(pmm::frame_index(base).is_none());
 }
 
-/// No frame to describe, or no room for the descriptors: refused too.
 #[test]
 fn init_refuses_an_empty_range_and_one_the_array_does_not_fit() {
     let _g = serial();
@@ -325,8 +295,7 @@ fn init_refuses_an_empty_range_and_one_the_array_does_not_fit() {
     assert_eq!(pmm::total_pages(), PAGES);
 }
 
-/// `mem_start == kernel_end` is the legitimate zero-reservation case: the
-/// guard is `>`, not `>=`.
+/// `mem_start == kernel_end` is the zero-reservation case: the guard is `>`, not `>=`.
 #[test]
 fn init_accepts_mem_start_exactly_equal_to_kernel_end() {
     let _g = serial();
@@ -334,8 +303,6 @@ fn init_accepts_mem_start_exactly_equal_to_kernel_end() {
     assert_eq!(pmm::total_pages(), PAGES);
     assert_eq!(pmm::free_pages(), PAGES - ARRAY, "only the array is reserved");
 }
-
-// ── `alloc` / `free` ──────────────────────────────────────────────────────
 
 #[test]
 fn alloc_and_free_take_naturally_aligned_blocks() {
@@ -375,7 +342,6 @@ fn free_refuses_a_misaligned_block_and_a_double_free_of_a_block() {
     assert_eq!(pmm::free_pages(), free + 4);
 }
 
-/// A reallocated frame starts unshared, whatever count it died with.
 #[test]
 fn a_reallocated_frame_starts_with_no_share_count() {
     let _g = serial();
@@ -385,14 +351,7 @@ fn a_reallocated_frame_starts_with_no_share_count() {
     assert_eq!(crate::cow_table::page_getref(a.as_usize()), 0);
 }
 
-// ── `alloc_contiguous` (the legacy virtio-mmio queue) ────────
-
-/// A run is a buddy block of the order that holds it, trimmed: aligned to a
-/// power of two, exactly `n` frames claimed, and giving the frames back one
-/// at a time (as every caller does) rebuilds the free blocks it came from.
-///
-/// **Canary** (by hand): drop the tail release in `Buddy::alloc_run` and the
-/// free count falls short by the surplus.
+/// **Canary** (by hand): drop the tail release in `Buddy::alloc_run` and the free count falls short by the surplus.
 #[test]
 fn a_run_is_aligned_exact_and_comes_back_a_page_at_a_time() {
     let _g = serial();
@@ -427,7 +386,6 @@ fn alloc_contiguous_refuses_what_does_not_exist_and_claims_nothing() {
     assert_eq!(pmm::free_pages(), free);
 }
 
-/// With every other frame taken there is plenty free and no run of two.
 #[test]
 fn alloc_contiguous_refuses_isolated_pages_and_claims_nothing() {
     let _g = serial();
@@ -439,7 +397,6 @@ fn alloc_contiguous_refuses_isolated_pages_and_claims_nothing() {
     assert!(pmm::alloc_page().is_ok(), "single frames are still there");
 }
 
-/// Every page of a recycled run comes back zeroed, not just the first.
 #[test]
 fn alloc_contiguous_zeroes_every_page_of_a_recycled_run() {
     let _g = serial();
@@ -455,9 +412,7 @@ fn alloc_contiguous_zeroes_every_page_of_a_recycled_run() {
     assert!(bytes.iter().all(|&b| b == 0), "a recycled run carries the old bytes");
 }
 
-/// **G24: 2 MiB for `mem="locked"`.** A 2 MiB block is order 9; its physical
-/// base is a multiple of 2 MiB because frame numbers are absolute. The array
-/// sits in the arena's first 2 MiB, so exactly one such block exists.
+/// A 2 MiB block is order 9. Frame numbers are absolute, so its base is a multiple of 2 MiB. The array sits in the first 2 MiB, so exactly one such block exists.
 #[test]
 fn a_two_mib_allocation_is_one_aligned_block() {
     let _g = serial();
@@ -474,8 +429,6 @@ fn a_two_mib_allocation_is_one_aligned_block() {
     assert_eq!(pmm::alloc_contiguous_aligned(order, MEGA).unwrap().as_usize(), p, "and it merged back");
 }
 
-/// A run shorter than the alignment is rounded up to it: aligned, claims
-/// only the pages asked for.
 #[test]
 fn alloc_contiguous_aligned_starts_on_the_alignment_and_claims_only_n() {
     let _g = serial();
@@ -490,8 +443,6 @@ fn alloc_contiguous_aligned_starts_on_the_alignment_and_claims_only_n() {
     assert!(pmm::alloc_contiguous_aligned(1, PAGE_SIZE / 2).is_err(), "below one page");
 }
 
-/// The boot DMA pool: taken as one run, given back page by page, the free
-/// blocks as they were.
 #[test]
 fn the_dma_pool_reserves_a_run_and_releases_it_whole() {
     let _g = serial();
@@ -509,9 +460,7 @@ fn the_dma_pool_reserves_a_run_and_releases_it_whole() {
     assert_eq!(back, top);
 }
 
-/// The kernel heap is one block: the first free frame is no use when a
-/// reserved range (an image the loader put mid-RAM) cuts the free run after
-/// it too short. `first_free_run` skips to the first run that holds the bytes.
+/// The first free frame is no use when a reserved range cuts the free run after it too short.
 #[test]
 fn first_free_run_skips_gaps_too_small_for_the_block() {
     let _g = serial();
@@ -533,8 +482,6 @@ fn first_free_run_skips_gaps_too_small_for_the_block() {
     assert_eq!(pmm::next_free_addr(), f);
 }
 
-// ---- Firmware RAM vetting (`pmm::vet_range`) -------------------------------
-
 const HOSTILE: usize = 1 << 40;
 
 fn image_of(base: usize) -> (usize, usize) { (base, base + 4 * PAGE_SIZE) }
@@ -552,7 +499,6 @@ fn fw_ram_claim_past_the_ceiling_is_cut_before_the_array_is_sized_from_it() {
     assert_eq!(pmm::total_pages(), PAGES, "one descriptor per frame of the clamp, none past it");
 }
 
-/// Without a ceiling (0) the claim is not cut.
 #[test]
 fn fw_ram_without_a_ceiling_the_claim_is_not_cut() {
     let base = arena_base();

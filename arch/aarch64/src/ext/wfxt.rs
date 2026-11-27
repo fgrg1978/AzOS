@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! FEAT_WFxT (Kconfig `A64_WFXT`): the probe's verdict and the `WFET`
-//! deadline. The instruction is in `spin.rs`. A wait ends at a store to the
-//! lock word, an event, or [`deadline`], whichever is first.
-//!
-//! `WFET` is UNDEFINED without `ID_AA64ISAR2_EL1.WFxT`, so it is reached
-//! only when [`wfxt_on`] says so. A wrong claim (the `spin-ext-claim` canary
-//! on a core without FEAT_WFxT) is Undefined at the first contended wait.
+//! `WFET` is UNDEFINED without `ID_AA64ISAR2_EL1.WFxT` (the `spin-ext-claim` canary).
 
 use azos_arch_api::isa::{aarch64 as policy, ExtPolicy};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// The probe's verdict (`probe` only; `n`/`require` never read it).
+/// Probe verdict. `Never` and `Require` ignore it.
 static ON: AtomicBool = AtomicBool::new(false);
 
-/// WFET in use on this boot: a constant under `n`/`require`.
+/// Constant under `Never` and `Require`.
 #[inline(always)]
 pub fn wfxt_on() -> bool {
     match policy::WFXT {
@@ -24,17 +18,13 @@ pub fn wfxt_on() -> bool {
     }
 }
 
-/// Boot, the boot CPU, before the secondaries: `present` is the ID
-/// register's answer (or a canary's forced claim). Returns what the wait
-/// paths use.
+/// `present` is the ID register, or a canary's forced claim. Call before secondaries start.
 pub fn select(present: bool) -> bool {
     ON.store(policy::WFXT.gate(present), Ordering::Relaxed);
     wfxt_on()
 }
 
-/// The counter value a WFET step started at `now` ends at, `ticks` later.
-/// Saturating: a deadline past the end of the 64-bit count means "never",
-/// not an immediate timeout from a wrap.
+/// Saturates. A deadline past the end of the 64-bit count waits forever, rather than wrapping into an immediate timeout.
 pub const fn deadline(now: u64, ticks: u64) -> u64 {
     now.saturating_add(ticks)
 }

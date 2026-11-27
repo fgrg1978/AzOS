@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! [`ArchPlatform`] for aarch64: inline wrappers so a shared crate calls
-//! `ARCH.<method>` instead of this crate's module names.
+//! [`ArchPlatform`] for aarch64.
 
 use crate::api_impl::Aarch64;
 use azos_arch_api::{ArchPlatform, Mmu, ThreadPointer};
 
-/// The device-only low-half root `context_switch.S` installs for a task with
-/// no user table, published by the kernel's boot (`kernel/src/entry/aarch64/mod.rs`);
-/// 0 until then.
+/// Device-only low-half root for a task with no user table. 0 until the kernel publishes it.
 #[inline]
 fn kernel_ttbr0() -> u64 {
     unsafe extern "C" {
@@ -40,7 +37,7 @@ impl ArchPlatform for Aarch64 {
     fn syscall_resume_pc(&self, trap_pc: u64) -> u64 {
         trap_pc
     }
-    /// Nothing: `TLBI ...IS` reaches every PE without a scan.
+    /// `TLBI ...IS` already reaches every PE.
     #[inline]
     fn tlb_join(&self, _cpu: usize) {}
     #[inline]
@@ -66,7 +63,6 @@ impl ArchPlatform for Aarch64 {
     fn cpu_stop_resumed(&self, r: isize) -> bool {
         r == crate::firmware::RESUMED
     }
-    /// PSCI `AFFINITY_INFO` of the PE's MPIDR affinity is `OFF`.
     #[inline]
     fn cpu_confirm_stopped(&self, cpu: usize) -> bool {
         azos_percpu::hw_id(cpu).is_some_and(|a| {
@@ -81,8 +77,7 @@ impl ArchPlatform for Aarch64 {
     #[inline(always)]
     fn irq_mask(&self) -> usize {
         let t: usize;
-        // SAFETY: masks IRQ and FIQ and returns the old `DAIF`; no `nomem`, so
-        // the caller's accesses stay inside the window.
+        // SAFETY: masks IRQ and FIQ and returns the old `DAIF`. No `nomem`, so the caller's accesses stay inside the window.
         unsafe { core::arch::asm!("mrs {0}, DAIF", "msr DAIFSet, #3", out(reg) t, options(nostack, preserves_flags)) };
         t
     }
@@ -131,8 +126,7 @@ impl ArchPlatform for Aarch64 {
         unreachable!("aarch64: pt_window_close on a host build")
     }
 
-    /// Arm's instruction fetch does not snoop the data cache: written lines
-    /// must be cleaned to the PoU (`DC CVAU`) before the I-cache invalidate.
+    /// Instruction fetch does not snoop the data cache. Written lines must be cleaned to the PoU (`DC CVAU`) first.
     #[inline]
     fn icache_needs_dcache_clean(&self) -> bool {
         true
@@ -144,14 +138,12 @@ impl ArchPlatform for Aarch64 {
         unsafe { crate::cache::dcache_clean(va, len) }
     }
 
-    /// `IC IALLUIS` (broadcast to the inner-shareable domain) with its
-    /// barriers.
     #[inline]
     fn icache_sync_all(&self) {
         crate::cache::icache_invalidate_all();
     }
 
-    /// `svc #0; ret`; zero words are `udf #0`; `ELR_EL1` is past the `svc`.
+    /// `svc #0; ret`. Zero words are `udf #0`. `ELR_EL1` is past the `svc`.
     #[inline]
     fn vdso_syscall_entry(&self) -> azos_arch_api::VdsoSyscallEntry {
         azos_arch_api::VdsoSyscallEntry { code: [0x01, 0, 0, 0xD4, 0xC0, 0x03, 0x5F, 0xD6], fill: 0, trap_pc: 4 }
@@ -160,7 +152,7 @@ impl ArchPlatform for Aarch64 {
     /// A broadcast `TLBI ...IS` needs nothing from the other CPUs.
     fn tlb_remote_flush_masked_ok(&self) -> bool { true }
 
-    /// `flush_tlb_page` is already `TLBI VAAE1IS`, broadcast on this ISA.
+    /// `flush_tlb_page` is already `TLBI VAAE1IS`.
     #[inline]
     fn flush_tlb_page_all(&self, va: usize) {
         Mmu::flush_tlb_page(self, va);
@@ -172,13 +164,11 @@ impl ArchPlatform for Aarch64 {
         unsafe { crate::cache::zero_memory(va, len) }
     }
 
-    /// FEAT_RNG `RNDRRS`, when the boot selected it (`seed::select`).
     fn cpu_seed(&self, out: &mut [u8]) -> azos_arch_api::entropy::CpuSeed {
         crate::seed::fill(out)
     }
 
-    /// `TTBR0_EL1`: ASID in bits 63:48 (`TCR_EL1.A1` = 0), table PA below.
-    /// User leaves are nG, so TLB entries carry the ASID (`TLB_RETAIN`).
+    /// `TTBR0_EL1`: ASID in bits 63:48 (`TCR_EL1.A1` = 0). User leaves are nG, so entries carry the ASID.
     #[inline]
     fn user_root_word(&self, root_phys: usize, asid: u16) -> usize {
         ((asid as usize) << 48) | (root_phys & 0x0000_ffff_ffff_fffe)
@@ -194,26 +184,21 @@ impl ArchPlatform for Aarch64 {
         (word & 0x0000_ffff_ffff_ffff) | ((asid as usize) << 48)
     }
 
-    /// The table PA's frame number (BADDR, bits 47:1, without the CnP bit):
-    /// the key of the space's ASID record. `tlb_space_key` stays 0 (broadcast
-    /// TLBI, no hart mask).
+    /// Frame number of the table PA (BADDR, bits 47:1, CnP excluded).
     #[inline]
     fn user_root_frame(&self, word: usize) -> usize {
         (word & 0x0000_ffff_ffff_fffe) >> 12
     }
 
-    /// Zero means "keep the kernel's own table" on this ISA (no root lives at
-    /// PA 0), so it leaves `TTBR0_EL1` alone.
+    /// Zero means keep the kernel table. No root lives at PA 0.
     #[inline]
     fn install_user_root_local(&self, word: usize) {
         if word != 0 {
             // percpu-hint: the arch contract: called on the switch and exec paths with interrupts off
             crate::tlb::publish(crate::cpu::hart_id(), word);
             crate::sysregs::install_ttbr0_flush_local(word);
-            // Outside the generation scheme: the next user switch flushes
-            // (Kconfig `TLB_RETAIN`), and until then this PE may run the
-            // space under an ASID that is not its record, so no ASID-scoped
-            // shootdown counts on it (`tlb_gen::UNTRACKED`).
+            // Outside the generation scheme: the next user switch flushes (`TLB_RETAIN`).
+            // Until then this PE may hold the space under another ASID (`tlb_gen::UNTRACKED`).
             // percpu-hint: the arch contract: called on the switch and exec paths with interrupts off
             azos_arch_api::tlb_gen::mark_untracked(crate::cpu::hart_id());
         }
@@ -229,14 +214,13 @@ impl ArchPlatform for Aarch64 {
         }
     }
 
-    /// `SP_EL0` is banked outside the 31 GPRs; `x1` is the second argument.
+    /// `SP_EL0` is banked outside the 31 GPRs. `x1` is the second argument.
     #[inline(always)]
     fn fork_regs_spawn_start(&self, r: &mut crate::fork_regs::ForkRegs, user_sp: u64, arg1: u64) {
         r.sp_el0 = user_sp;
         r.gpr[1] = arg1;
     }
 
-    /// `SP_EL0`, `TPIDR_EL0` and the third argument `x2`.
     #[inline(always)]
     fn fork_regs_thread_start(&self, r: &mut crate::fork_regs::ForkRegs, stack: u64, tls: Option<u64>, arg: Option<u64>) {
         r.sp_el0 = stack;
@@ -248,7 +232,7 @@ impl ArchPlatform for Aarch64 {
         }
     }
 
-    /// The sentinel: `context_switch.S` resolves 0 to `AARCH64_KERNEL_TTBR0`.
+    /// `context_switch.S` resolves 0 to `AARCH64_KERNEL_TTBR0`.
     #[inline(always)]
     fn kernel_task_root(&self, _kernel_pt: usize) -> u64 {
         0
@@ -266,10 +250,7 @@ impl ArchPlatform for Aarch64 {
         }
     }
 
-    /// The device-only low-half root, published for the shootdown record and
-    /// installed with this CPU's stale entries flushed. Unlike
-    /// `install_user_root_local`, no generation mark: the next user switch
-    /// flushes.
+    /// Published and installed with this CPU's stale entries flushed. No generation mark: the next user switch flushes.
     #[inline]
     fn leave_user_root_local(&self, _word: usize, published: usize) {
         if published != 0 {
@@ -284,8 +265,7 @@ impl ArchPlatform for Aarch64 {
         crate::sysregs::read_ttbr1_el1() as usize & !0xFFF
     }
 
-    /// `TPIDR_EL0`: EL0 writes it without a call (relibc's `activate_tls`,
-    /// a thread's start shim, musl). The kernel's own hart id is `TPIDR_EL1`.
+    /// EL0 writes `TPIDR_EL0` itself. The kernel's hart id is `TPIDR_EL1`.
     const THREAD_POINTER: ThreadPointer = ThreadPointer::UserWritten;
     #[inline(always)]
     fn user_tp_read(&self) -> u64 {
@@ -296,8 +276,7 @@ impl ArchPlatform for Aarch64 {
     }
     #[inline(always)]
     fn user_tp_write(&self, v: u64) {
-        // SAFETY: EL1 writes the EL0 thread pointer; the kernel itself does
-        // not use TPIDR_EL0.
+        // SAFETY: EL1 writes the EL0 thread pointer. The kernel does not use TPIDR_EL0.
         unsafe { core::arch::asm!("msr TPIDR_EL0, {0}", in(reg) v, options(nomem, nostack, preserves_flags)) };
     }
     #[inline(always)]

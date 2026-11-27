@@ -1,21 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The guest's `HVC` and `SMC`, served: [`super::psci`] answers from the
-//! state of the VM's vCPUs, and this layer puts the answer where the guest
-//! reads it and carries out what the call asked of the VM.
-//!
-//! `Hypervisor::hypercall` runs on the vCPU thread that made the call, with
-//! the VM as a [`HypercallHost`]. The VM's power state is not kept here: a
-//! vCPU that runs is `On`, one that does not is `Off` (`CPU_ON` was accepted
-//! when its thread was made, so `AFFINITY_INFO` never answers `ON_PENDING`).
-//!
-//! | `psci` effect | here |
-//! |---------------|------|
-//! | none | `x0` = the answer |
-//! | `Start` | [`HypercallHost::start_vcpu`] makes the thread; `x0` = the answer, or the code its failure maps to |
-//! | `Standby` | `x0` = success and the guest runs on: a standby `CPU_SUSPEND` that returns at once is a `wfi` that woke early, which the architecture allows |
-//! | `CpuOff` | the vCPU ends ([`HypercallOutcome::StopVcpu`]); the call does not return |
-//! | `SystemOff`, `SystemReset` | the guest ends the machine ([`HypercallOutcome::EndGuest`], kind 0 and 1) |
+//! Guest `HVC`/`SMC`. An `SMC` leaves `ELR_EL2` on the instruction; an `HVC` already returns after it.
+//! A standby `CPU_SUSPEND` returns at once: the architecture allows a `wfi` that woke early. `AFFINITY_INFO` never answers `ON_PENDING`.
 
 use azos_arch_api::{HypercallHost, HypercallOutcome, VcpuStartError};
 
@@ -24,16 +10,11 @@ use super::world::is_smc;
 
 const EC_HVC64: u64 = 0x16;
 
-/// A result code in the width of the calling convention (`int32` in `w0` for
-/// an SMC32 function, `int64` in `x0` for SMC64), as `psci` words its own.
+/// SMC32 returns `int32` in `w0`; SMC64 returns `int64` in `x0`.
 const fn code(c: i32, wide: bool) -> u64 {
     if wide { c as i64 as u64 } else { c as u32 as u64 }
 }
 
-/// Serve the call the guest vCPU `vcpu` made: `esr` is the `ESR_EL2` of the
-/// trap, `gpr` the guest's registers and `pc` its resume address. An `SMC`
-/// leaves `ELR_EL2` on the instruction, which is stepped over here; an `HVC`
-/// already returns after it.
 pub fn hypercall(
     gpr: &mut [u64; 32],
     pc: &mut u64,

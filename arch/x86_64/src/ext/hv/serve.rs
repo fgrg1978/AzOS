@@ -1,62 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The exits of an x86 guest that need no device model: [`VcpuState::serve`]
-//! answers them from the VMCB, the general registers and the vCPU's local
-//! APIC, and [`VcpuState::before_entry`] prepares the next `VMRUN`.
-//!
-//! # What an exit becomes
-//!
-//! | exit | served as |
-//! |------|-----------|
-//! | `CPUID` | [`super::cpuid::answer`] |
-//! | `RDMSR` / `WRMSR` | [`super::msr`]; a refusal is `#GP(0)` |
-//! | `XSETBV` | the guest's `XCR0`, kept here (it is not in the VMCB) and validated against what CPUID offers |
-//! | `HLT` | [`Served::Wait`] unless the APIC has something for the vCPU |
-//! | `VINTR` | the interrupt window opened: withdrawn, and the entry path injects |
-//! | `IRET` (only while an NMI is being handled) | the end of NMI blocking is noted, see "NMI" below |
-//! | `WBINVD`, `INVD` | skipped: the guest cannot flush the host's caches |
-//! | `RDTSCP`, `MONITOR`, `MWAIT`, `SKINIT`, `VMRUN`, `VMLOAD`, `VMSAVE`, `STGI`, `CLGI` | `#UD`: CPUID does not offer them |
-//! | a nested page fault on an address no RAM backs | the instruction is decoded ([`super::mmio`]): the interrupt controllers' registers (xAPIC page, IOAPIC window) are answered here, any other device's is [`Served::Mmio`] for its device model |
-//! | a physical interrupt or NMI | [`Served::HostInterrupt`] |
-//! | triple fault, a failed entry | [`Served::Shutdown`], [`Served::InvalidState`] |
-//! | everything else (port I/O, `VMMCALL`, SMI / INIT, a fault on mapped memory, an instruction the decoder does not know) | [`Served::Unserved`], for the monitor's loop |
-//!
-//! # Time and interrupts
-//!
-//! The guest's TSC is the host's plus the VMCB's `TSC_OFFSET`; the vLAPIC
-//! timer is in it. The monitor arms one host timer for the vLAPIC's next
-//! deadline ([`LocalApic::next_deadline`]); [`VcpuState::before_entry`] fires
-//! the timer if due and injects what the APIC has pending, or opens the
-//! interrupt window when the guest cannot take it yet. A guest that never
-//! exits still takes its timer within a host tick (the physical interrupt
-//! that ends the entry), which is the latency of a virtual timer here.
-//!
-//! # NMI
-//!
-//! An NMI blocks further NMIs until the handler's `IRET`, and is not taken in
-//! the shadow of `sti` / `mov ss`. The VMCB has no bit for the first, so it is
-//! kept here: injecting an NMI blocks, and arms the `IRET` intercept; the
-//! guest's first `IRET` after that stops *before* it runs, the intercept is
-//! withdrawn, and the block ends when the guest's `RIP` has moved off that
-//! `IRET` (the next [`VcpuState::before_entry`]). One NMI is latched while
-//! blocked, as on hardware, so a guest that sends itself NMIs from the NMI
-//! handler gets them one at a time, never nested. An NMI held back by the
-//! shadow asks for the interrupt window, which ends the entry as soon as the
-//! shadow is over (with interrupts off it waits for the next host tick).
-//!
-//! # Reading the faulting instruction
-//!
-//! A nested page fault exits with the guest's other vCPUs still running, so
-//! the instruction at `RIP` can be rewritten between the fault and the
-//! decode. The bytes are therefore the CPU's own copy (decode assist, in the
-//! VMCB); the guest's memory is read only in a VM of one vCPU, where nothing
-//! else writes it. In a larger VM a fault the CPU gave no bytes for is
-//! [`Served::Unserved`] (the vCPU stops, visibly).
-//!
-//! # Simplifications
-//!
-//! * The guest's `XCR0` is the monitor's to load around `VMRUN`
-//!   ([`VcpuState::xcr0`]); this file only keeps it.
+//! Exits answered from the VMCB and the vLAPIC. `XCR0` is not in the VMCB.
+//! The VMCB has no NMI-block bit. Injecting an NMI arms the `IRET` intercept, and the block ends once `RIP` leaves that `IRET`. One NMI stays latched.
+//! Fault bytes are the VMCB decode assist. Guest memory is read only in a one-vCPU VM, because another vCPU can rewrite the instruction.
 
 use azos_arch_api::MmioAccess;
 
@@ -72,87 +18,62 @@ use super::svm::{code, off, GuestRegs, Vmcb};
 /// `CR4.OSXSAVE`.
 const CR4_OSXSAVE: u64 = 1 << 18;
 
-/// What the next step of the vCPU's thread is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Served {
-    /// Served: enter the guest again.
     Resume,
-    /// `HLT` with nothing for the vCPU: sleep until a virtual interrupt is
-    /// raised or the vCPU is stopped (`Exit::Wait`).
+    /// `HLT` with nothing pending. Sleep until a virtual interrupt or a stop.
     Wait,
-    /// A physical interrupt or NMI ended the entry: the host takes it, then
-    /// enters again (`Exit::HostInterrupt`).
     HostInterrupt,
-    /// Triple fault (`Exit::Shutdown`).
     Shutdown,
-    /// The VMCB failed the entry checks (`Exit::InvalidState`).
     InvalidState,
-    /// A load or store to memory-mapped I/O that is not the interrupt
-    /// controllers': the device model's. The monitor answers it with
-    /// [`VcpuState::finish_mmio`] (a load's value, 0 for a store) before the
-    /// next entry. `value` is what a store writes.
+    /// Not the interrupt controllers. `value` is what a store writes. Answer with [`VcpuState::finish_mmio`] before the next entry.
     Mmio { access: MmioAccess, value: u64 },
-    /// Not an exit this service answers; the loop decides.
+    /// The loop decides.
     Unserved(Exit),
 }
 
-/// What [`VcpuState::before_entry`] decided.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Entry {
-    /// `VMRUN` the guest.
     Run,
-    /// The vCPU has not been started (an AP before its SIPI): do not enter;
-    /// sleep as for [`Served::Wait`].
+    /// An AP before its SIPI. Do not enter.
     WaitSipi,
 }
 
-/// The monitor's end of one guest vCPU's environment.
 pub struct Env<'a> {
-    /// The host's `CPUID`.
     pub host_cpuid: &'a dyn Fn(u32, u32) -> Leaf,
-    /// This vCPU's local APIC.
     pub apic: &'a mut dyn LocalApic,
-    /// The guest's memory: the instruction bytes and page tables of a
-    /// nested page fault are read through it.
+    /// Instruction bytes and page tables of a nested page fault.
     pub mem: &'a dyn GuestMem,
-    /// The host's TSC now.
     pub host_tsc: u64,
 }
 
-/// What the service keeps per vCPU besides the VMCB and the registers.
 #[derive(Clone, Copy, Debug)]
 pub struct VcpuState {
-    /// The vCPU's index: its APIC ID.
+    /// APIC ID.
     pub id: u32,
-    /// vCPUs in the VM.
     pub vcpus: u32,
-    /// Guest TSC rate in kHz (CPUID leaf `0x4000_0010`); 0 unknown.
+    /// CPUID leaf `0x4000_0010`, kHz. 0 unknown.
     pub tsc_khz: u32,
-    /// vLAPIC timer clock in kHz (leaf `0x4000_0010`); 0 unknown.
+    /// Leaf `0x4000_0010`, kHz. 0 unknown.
     pub apic_khz: u32,
-    /// The ASID the VMCB runs under.
     pub asid: u32,
-    /// The CPU reports the address of the next instruction on an intercept
-    /// (`SvmCaps::nrips`); otherwise the lengths below are used.
+    /// `SvmCaps::nrips`. Otherwise the lengths below are used.
     pub nrips: bool,
-    /// `CPUID.1:EAX` of the guest: the signature an INIT-started AP finds in `EDX`.
+    /// `CPUID.1:EAX`. An INIT-started AP finds it in `EDX`.
     pub signature: u32,
     xcr0: u64,
     power: Power,
-    /// An NMI is latched, waiting to be injected.
+    /// Latched, waiting to be injected.
     nmi: bool,
-    /// An NMI was injected and its handler has not returned: no other is.
+    /// Injected, and the handler has not returned. No other NMI is injected.
     nmi_blocked: bool,
-    /// The `RIP` of the `IRET` that ended the handler, once it exited; the
-    /// block ends when the guest has left it.
+    /// `RIP` of the `IRET` that ended the handler. The block ends once the guest has left it.
     iret_at: Option<u64>,
-    /// The access [`Served::Mmio`] handed out, until [`VcpuState::finish_mmio`].
     mmio: Option<Insn>,
 }
 
 impl VcpuState {
-    /// A vCPU: the boot CPU runs from its first entry, any other waits for
-    /// its startup IPI.
+    /// The boot CPU runs from its first entry. Any other waits for its SIPI.
     pub fn new(id: u32, vcpus: u32, asid: u32) -> VcpuState {
         VcpuState {
             id,
@@ -171,8 +92,7 @@ impl VcpuState {
         }
     }
 
-    /// The guest's `XCR0`: the monitor loads it before `VMRUN` and puts the
-    /// host's back after.
+    /// Loaded before `VMRUN`. The host's value goes back after.
     pub fn xcr0(&self) -> u64 {
         self.xcr0
     }
@@ -192,14 +112,12 @@ impl VcpuState {
         }
     }
 
-    /// Step the guest past the instruction that exited: to the address the
-    /// CPU saved, or by the instruction's `len` bytes when it saves none.
+    /// `NEXT_RIP` when `nrips`, otherwise `RIP + len`.
     fn skip(&self, vmcb: &mut Vmcb, len: u64) {
         let rip = if self.nrips { vmcb.rd64(off::NEXT_RIP) } else { vmcb.rd64(off::RIP).wrapping_add(len) };
         vmcb.wr64(off::RIP, rip);
     }
 
-    /// Answer the exit `e` of a guest whose state is `vmcb` and `regs`.
     pub fn serve(&mut self, e: Exit, vmcb: &mut Vmcb, regs: &mut GuestRegs, env: &mut Env<'_>) -> Served {
         // An exit in the middle of delivering an event must not lose the event.
         vmcb.requeue_exit_event();
@@ -248,8 +166,7 @@ impl VcpuState {
             Exit::InvalidState => Served::InvalidState,
             Exit::Other(c) => match c {
                 code::IRET => {
-                    // The handler returns: let it, and end the block once it
-                    // has left this instruction.
+                    // Let the handler return. The block ends once the guest has left this `IRET`.
                     vmcb.set_iret_intercept(false);
                     self.iret_at = Some(vmcb.rd64(off::RIP));
                     Served::Resume
@@ -270,14 +187,9 @@ impl VcpuState {
         }
     }
 
-    /// A nested page fault on a guest-physical address no RAM backs: the
-    /// guest loaded from or stored to a device register. Decode the
-    /// instruction ([`super::mmio`]); the interrupt controllers' registers are
-    /// answered here, the rest go to the device model.
+    /// No RAM at the guest-physical address. Interrupt-controller registers are answered here. The rest go to the device model.
     fn mmio_fault(&mut self, e: Exit, f: NestedFault, vmcb: &mut Vmcb, regs: &mut GuestRegs, env: &mut Env<'_>) -> Served {
-        // A permission fault (the page is mapped) and an instruction fetch
-        // are not device accesses; so is a fault on the guest's own page
-        // tables rather than on the final address.
+        // A permission fault, an instruction fetch, or a fault on the guest's own page tables is not a device access.
         if f.present || f.exec || !f.final_translation {
             return Served::Unserved(e);
         }
@@ -285,8 +197,7 @@ impl VcpuState {
         let Some((code, n)) = mmio::fetch(vmcb, env.mem, mode, self.vcpus == 1) else { return Served::Unserved(e) };
         let Some(insn) = mmio::decode(&code[..n], mode) else { return Served::Unserved(e) };
         if insn.write != f.write {
-            // The page-fault error code and the instruction disagree: the
-            // bytes are not the instruction that faulted.
+            // The page-fault error code and the instruction disagree, so these bytes are not what faulted.
             return Served::Unserved(e);
         }
         let tsc = env.host_tsc.wrapping_add(vmcb.rd64(off::TSC_OFFSET));
@@ -308,9 +219,7 @@ impl VcpuState {
         }
     }
 
-    /// The device model answered the access [`Served::Mmio`] handed out:
-    /// write a load's `value` to its register, and step past the instruction.
-    /// `false` when no access was waiting.
+    /// Write a load's `value` and step past the instruction. `false` when nothing was waiting.
     pub fn finish_mmio(&mut self, vmcb: &mut Vmcb, regs: &mut GuestRegs, value: u64) -> bool {
         let Some(insn) = self.mmio.take() else { return false };
         if insn.write {
@@ -334,10 +243,7 @@ impl VcpuState {
         self.skip(vmcb, 3);
     }
 
-    /// Prepare the next `VMRUN`: fire the APIC timer if it is due, take the
-    /// start events (INIT and startup IPI reset or start the vCPU, NMI is
-    /// queued), and inject the vector the APIC has pending, or open the
-    /// interrupt window when the guest cannot take it yet.
+    /// Fire a due APIC timer, take INIT or SIPI, and inject the pending vector or open the window.
     pub fn before_entry(&mut self, vmcb: &mut Vmcb, regs: &mut GuestRegs, env: &mut Env<'_>) -> Entry {
         let guest_tsc = env.host_tsc.wrapping_add(vmcb.rd64(off::TSC_OFFSET));
         env.apic.tick(guest_tsc);
@@ -352,8 +258,7 @@ impl VcpuState {
                     self.start(s, vmcb, regs, env);
                 }
                 ApicEvent::Nmi => self.nmi = true,
-                // SMI is not offered; ExtINT needs an 8259, which the guest
-                // does not have.
+                // SMI is not offered. ExtINT needs an 8259, which the guest does not have.
                 ApicEvent::Smi | ApicEvent::ExtInt => {}
             }
         }
@@ -376,8 +281,7 @@ impl VcpuState {
                 vmcb.inject_nmi();
             }
         }
-        // The vector to inject is the highest requested one, so nothing left
-        // requested can beat it: one event per entry loses nothing.
+        // The vector injected is the highest requested, so one event per entry loses nothing.
         if let Some(v) = env.apic.pending() {
             if vmcb.can_take_interrupt() {
                 vmcb.inject_interrupt(v);

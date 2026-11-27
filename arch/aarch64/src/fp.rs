@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! FP/SIMD save and restore, and the scalar `dot_f32` behind `Vector`.
-//!
-//! Two NEON tasks corrupt each other unless Q0–Q31, FPSR and FPCR are
-//! saved across the switch. Lazy FP (trap on first EL0 use) is built on
-//! these helpers; `context_switch.S` carries the same save layout. SVE
-//! state is not saved.
+//! Q0-Q31, FPSR and FPCR. SVE state is not saved.
 
 use core::mem::{size_of, align_of};
 
@@ -20,8 +15,7 @@ impl FpState {
     }
 }
 
-/// Manual: `Default` for `[T; N]` stops at N = 32, and `TrapFrame` derives
-/// `Default` through this.
+/// `Default` for `[T; N]` stops at N = 32, and `TrapFrame` derives `Default` through this.
 impl Default for FpState {
     fn default() -> Self {
         Self::zero()
@@ -107,7 +101,7 @@ pub unsafe fn restore_fp_state(area: &FpState) {
     }
 }
 
-/// Zero V0-V31, FPSR and FPCR: the registers hold no task's values.
+/// Zero V0-V31, FPSR and FPCR so the registers hold no task's values.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)] // own symbol: the FP-free lint allows it by name
 pub fn zero_fp_state() {
@@ -171,11 +165,9 @@ const _: () = {
     }
 };
 
-// Soft-float kernel: `dot_f32` is the scalar loop. This file is also
-// `#[path]`-included by `tests/host/arch-api-tests`; a new `use crate::…`
-// has to resolve there too.
+// Scalar loop. Also `#[path]`-included by `tests/host/arch-api-tests`, so a new `use crate::…` must resolve there.
 
-/// `Vector::dot_f32` on aarch64: the f32 dot product, left to right.
+/// f32 dot product, left to right.
 pub fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let mut acc: f32 = 0.0;

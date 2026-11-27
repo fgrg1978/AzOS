@@ -1,57 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//
-// x86_64 trap entry (AT&T syntax), matched to kernel/src/entry/(riscv64,
-// aarch64)/asm/trap_entry.S.
-//
-// Exports:
-//   x86_64_vector_stubs    256 stub addresses, one per IDT vector
-//                          (ext/cpu_init.rs builds the IDT from them)
-//   syscall_entry          the `syscall` target (IA32_LSTAR)
-//   x86_64_ret_to_user     first entry to ring 3 (riscv64 sret_to_user,
-//                          aarch64 aarch64_ret_to_user): rdi = frame,
-//                          rsi = CR3 word or 0
-// Calls:
-//   x86_64_trap_entry(&mut TrapFrame) -> cr3   kernel/src/entry/x86_64/trap.rs
-//   x86_64_trap_resched(&mut TrapFrame)        after an interrupt
-//   x86_64_fp_restore()                        ring-3 return, nothing live
-//
-// The frame (TrapFrame, every offset injected from offset_of!):
-//   [cr2][gs_saved][rax..r15][vector][error code][rip cs rflags rsp ss]
-// The CPU aligns RSP to 16 before it pushes the iretq frame, and the frame
-// is 192 bytes, so it starts 16-byte aligned and the asm calls Rust with
-// RSP = frame.
-//
-// GS. The kernel GS base is this CPU's PerCpu (`%gs:0` = the CPU id). An
-// entry from ring 3 (CS.RPL = 3 in the pushed frame) runs `swapgs` first;
-// an entry from ring 0 does not. That rule fails only for an exception that
-// can interrupt `syscall_entry` before its `swapgs`: NMI and #MC (they
-// ignore IF), and #DF. Those three run on IST stacks through `ist_common`,
-// which never trusts GS: it saves IA32_GS_BASE, loads this CPU's PerCpu
-// from the word above its IST stack (ext/cpu_init.rs), and puts the saved base
-// back on the way out (Linux's paranoid entry). A nested #MC on the #MC
-// stack would overwrite the outer frame; like Linux, that is not handled.
-// There is no nested-NMI copy either (Linux's): an exception inside the NMI
-// handler would `iretq`, unmask NMIs, and let a second NMI overwrite the
-// first's frame on the same IST slice. So the handler takes none:
-// `x86_64_trap_entry` counts an NMI and returns before any guard or decode.
-//
-// Interrupts (vector >= 32) move to this CPU's interrupt stack
-// (AZOS_IRQ_STACK_BASE[cpu], below its IST slices) unless already on it,
-// run the handler, come back to the frame on the interrupted stack, and
-// spend a pending reschedule there (x86_64_trap_resched), as riscv64 does.
-//
-// Return to ring 3 (trap_return): interrupts masked; CR3 when the
-// dispatcher asked; the FP state when none is live; this task's kernel stack
-// top (frame + size) into %gs:kernel_rsp (syscall_entry) and TSS.RSP0
-// (interrupts), the sscratch of riscv64's trap_return; then `sysretq` when
-// the frame is still what `syscall` saved (RIP = RCX, RFLAGS = R11, RIP
-// canonical, no TF/RF; Kconfig X86_SYSRET), `iretq` otherwise. A
-// `syscall` returns through `syscall_return` instead (Chain E commit 8,
-// Kconfig SYSCALL_LEAN_ENTRY): rcx/r11 neither saved nor compared, unless the
-// kernel rebuilt the frame (vector no longer SYSCALL_VEC), which takes
-// `trap_return`. MDS hygiene on the boundary is `VERW_ON_EXIT` below; IBRS is
-// not wired here.
+// The CPU aligns RSP to 16 before the iretq frame. The frame is 192 bytes, so Rust is called with RSP = frame.
+// Ring 3 (CS.RPL = 3) does `swapgs`. Ring 0 does not. NMI, #MC and #DF can land in `syscall_entry` before `swapgs`, so `ist_common` reloads PerCpu from the word above its IST stack and never trusts GS.
+// A nested #MC or NMI on the same IST slice is not handled. An exception inside the NMI handler would `iretq`,
+// unmask NMIs and let a second NMI overwrite the frame, so the NMI handler counts and returns before any guard.
+// `sysretq` only when the frame is still what `syscall` saved (RIP = RCX, RFLAGS = R11, canonical, no TF/RF). A rebuilt frame (vector no longer SYSCALL_VEC) takes `iretq`.
 
 .equ TF_SIZE,       {tf_size}
 .equ TF_CR2,        {tf_cr2}
@@ -91,15 +44,11 @@
 .equ MIT_VERW,      {mit_verw}
 .equ MIT_SWAPGS,    {mit_swapgs}
 .equ KERNEL_DS,     {kernel_ds}
-// Chain E commit 8 (Kconfig SYSCALL_LEAN_ENTRY): the native syscall path
-// (`syscall_entry` below), and its canary (`syscall-abi-canary`: the exit
-// flips bit 0 of rbx when the call's rsi was SYSCALL_ABI_CANARY_A1).
+// canary (`syscall-abi-canary`: the exit flips bit 0 of rbx when the call's rsi was SYSCALL_ABI_CANARY_A1).
 .equ SYSCALL_LEAN,  {syscall_lean}
-.equ TASK_REAP_OFFSET, {task_reap_off}  // Task::reap_on_resume (Chain E commit 9)
+.equ TASK_REAP_OFFSET, {task_reap_off}  // Task::reap_on_resume
 .equ RESUME_EXIT_CALL, {resume_exit_call}  // azos_sched::scheduler::IPC_FAST_EXIT_CALL
-// Chain E cut 7 (Kconfig IPC_FASTPATH): the native path's branch for the two
-// calls the IPC fast path takes, SYS_IPC_REPLY_ACCEPT (IPC_FAST_LO) and
-// SYS_IPC_CALL (IPC_FAST_LO + 4, asserted where these are bound).
+// SYS_IPC_REPLY_ACCEPT is IPC_FAST_LO. SYS_IPC_CALL is IPC_FAST_LO + 4.
 .equ IPC_FAST_ENTRY,  {ipc_fast_entry}
 .equ IPC_FAST_LO,     {ipc_fast_lo}
 .equ SYSCALL_ABI_CANARY, {syscall_abi_canary}
@@ -107,12 +56,7 @@
 .equ IA32_GS_BASE,  0xC0000101
 .equ STUB_ALIGN,    16
 
-// SMAP: interrupt and trap gates do not clear RFLAGS.AC, so a ring-3 task
-// with AC set (or a trap inside a stac/clac window) would run the handler
-// with SMAP open. `clac` first, once SMAP is on (X86_64_SMAP_ON, set by
-// whoever sets CR4.SMAP: `clac` is #UD on a CPU without SMAP); `iretq`
-// restores the interrupted AC. Kconfig X86_SMAP=n compiles it out.
-// `syscall` needs none: FMASK clears AC.
+// Gates do not clear RFLAGS.AC. `clac` first once SMAP is on: `clac` is #UD on a CPU without SMAP. `iretq` restores AC. `syscall` needs none: FMASK clears AC.
 .macro CLAC_IF_SMAP
 .if SMAP_CLAC
     cmpb $0, X86_64_SMAP_ON(%rip)
@@ -122,11 +66,7 @@
 .endif
 .endm
 
-// MDS / TAA / RFDS (Kconfig X86_MIT_MDS_TAA, X86_MIT_RFDS): `verw` as the last
-// thing before ring 3, when the boot decided the CPU needs it
-// (X86_VERW_ON_EXIT, `azos_arch::ext::mitigations`; the microcode makes `verw` with a
-// memory operand clear the CPU's buffers). Only flags are touched, so the
-// registers `sysret` and `iretq` read are intact. Both choices `n` compile it out.
+// `verw` last before ring 3, when the boot set X86_VERW_ON_EXIT. A memory operand clears the buffers. Only flags change.
 .macro VERW_ON_EXIT
 .if MIT_VERW
     cmpb $0, X86_VERW_ON_EXIT(%rip)
@@ -136,7 +76,6 @@
 .endif
 .endm
 
-// rax..r15 into the frame at %rsp, and the two software words cleared.
 .macro SAVE_REGS
     movq %rax, R_RAX(%rsp)
     movq %rbx, R_RBX(%rsp)
@@ -157,9 +96,7 @@
     movq $0, TF_GS_SAVED(%rsp)
 .endm
 
-// The `syscall` path's save and restore (SYSCALL_LEAN): every GPR but rcx
-// and r11, which `syscall` itself overwrote with the return RIP and RFLAGS
-// (both in the hardware part of the frame) and the contract clobbers.
+// Every GPR but rcx and r11: `syscall` overwrote them with RIP and RFLAGS, and the contract clobbers them.
 .macro SAVE_REGS_SYSCALL
     movq %rax, R_RAX(%rsp)
     movq %rbx, R_RBX(%rsp)
@@ -222,12 +159,7 @@
 .globl syscall_entry
 .globl x86_64_ret_to_user
 
-// ── 256 stubs, STUB_ALIGN bytes apart ───────────────────────────────────────
-// Each pushes a 0 error code when the CPU does not push one (so the frame
-// has one shape), then its vector, and jumps to the common path; #DF, NMI
-// and #MC go to ist_common. Vectors with a CPU error code: 8, 10-14, 17,
-// 21, 29, 30 (azos_arch::trap::idt::has_error_code; the IST indices the gates
-// carry come from trap::idt::ist_for in ext/cpu_init.rs).
+// Push a 0 error code when the CPU does not (not vectors 8, 10-14, 17, 21, 29, 30), then the vector. #DF, NMI and #MC go to ist_common.
 .balign STUB_ALIGN
 x86_64_vector_entry:
 .set vec, 0
@@ -245,14 +177,11 @@ x86_64_vector_entry:
 .else
     jmp trap_common
 .endif
-    // The table indexes the stubs by STUB_ALIGN: `.org` pads this one to its
-    // slot and is an assembler error if the stub (pad included) outgrew it.
+    // `.org` pads to STUB_ALIGN and errors if the stub outgrew the slot.
     .org stub_start + STUB_ALIGN, 0xcc
 .set vec, vec + 1
 .endr
 
-// ── the common path ─────────────────────────────────────────────────────────
-// Stack on arrival: vector, error code, rip, cs, rflags, rsp, ss.
 trap_common:
     CLAC_IF_SMAP
     testb $3, 24(%rsp)               // the pushed CS: from ring 3?
@@ -260,12 +189,7 @@ trap_common:
     swapgs
 1:
 .if MIT_SWAPGS
-    // Spectre v1 through the swapgs test (CVE-2019-1125, Linux's
-    // FENCE_SWAPGS_USER_ENTRY and _KERNEL_ENTRY): a mispredicted `jz` runs the `%gs:`
-    // loads below speculatively on the wrong GS base, the user's or the
-    // kernel's. One `lfence` where the two arms meet: neither arm's `%gs:`
-    // load issues before the branch resolves. Kconfig
-    // MITIGATION_SPECTRE_V1_INDEX (K1 L15).
+    // CVE-2019-1125: a mispredicted `jz` would issue the `%gs:` loads below on the wrong GS. `lfence` where the arms meet.
     lfence
 .endif
     subq $TF_VECTOR, %rsp
@@ -275,8 +199,7 @@ trap_common:
     cmpq $FIRST_IRQ_VEC, TF_VECTOR(%rsp)
     jb trap_call_here                // an exception: stay on this stack
 
-    // An interrupt: this CPU's interrupt stack, from AZOS_IRQ_STACK_BASE,
-    // unless already on it (unsigned rsp - base < IRQ_HANDLER_STACK).
+    // This CPU's interrupt stack, unless already on it (unsigned rsp - base < IRQ_HANDLER_STACK).
     movq %gs:0, %rax
     leaq AZOS_IRQ_STACK_BASE(%rip), %rcx
     movq (%rcx,%rax,8), %rcx
@@ -296,8 +219,7 @@ trap_irq_here:
     call x86_64_trap_entry
 trap_irq_out:
     movq %rax, %rbx                  // CR3 word (callee-saved across resched)
-    // A timer or IPI only RAISES a flag; it is spent here, on the task's
-    // own stack, where a context switch can save and resume it.
+    // A timer or IPI only raises a flag. It is spent here, on the task's own stack, where a switch can save it.
     movq %rsp, %rdi
     call x86_64_trap_resched
     jmp trap_return
@@ -307,13 +229,11 @@ trap_call_here:
     movq %rax, %rbx
     // fall through
 
-// ── trap_return: rsp = frame, rbx = CR3 word or 0 ───────────────────────────
 trap_return:
     cli
     testq %rbx, %rbx
     jz 1f
-    // Published for the TLB shootdown scan (AZOS_HART_CR3[cpu]), before
-    // the write, as tlb::publish orders it.
+    // Publish AZOS_HART_CR3 before the write, as tlb::publish orders it.
     movq %gs:0, %rcx
     leaq AZOS_HART_CR3(%rip), %rdx
     movq %rbx, (%rdx,%rcx,8)
@@ -359,7 +279,6 @@ ret_kernel:
     addq $TF_RIP, %rsp
     iretq
 
-// ── #DF, NMI, #MC: the paranoid path (see the header) ───────────────────────
 ist_common:
     CLAC_IF_SMAP
     subq $TF_VECTOR, %rsp
@@ -385,9 +304,7 @@ ist_common:
     addq $TF_RIP, %rsp
     iretq
 
-// ── syscall_entry: build the same frame by hand ─────────────────────────────
-// `syscall` left RIP in RCX, RFLAGS in R11, cleared the FMASK bits (IF
-// among them), and did not switch stacks.
+// `syscall` left RIP in RCX and RFLAGS in R11, cleared IF via FMASK, and did not switch stacks.
 syscall_entry:
     endbr64                          // CFI landing pad (Kconfig X86_CET_IBT)
     swapgs
@@ -404,14 +321,9 @@ syscall_entry:
 .if SYSCALL_LEAN
     SAVE_REGS_SYSCALL
     movq %rsp, %rdi
-    // Only a `syscall` reaches here, so no `x86_64_trap_entry` decode: the
-    // syscall's own entry, with the trap entry's guards.
+    // Only a `syscall` reaches here, so there is no `x86_64_trap_entry` decode.
 .if IPC_FAST_ENTRY
-    // Chain E cut 7: rax = IPC_FAST_LO or IPC_FAST_LO + 4 exactly when
-    // (rax - IPC_FAST_LO) & ~4 is 0. Those two go straight to the frame
-    // that runs the fast path (`x86_64_fast_ipc_syscall`); three
-    // instructions on every other syscall. rcx is free (the return RIP is
-    // in the frame already, and the contract clobbers rcx).
+    // rax is IPC_FAST_LO or IPC_FAST_LO + 4 when (rax - IPC_FAST_LO) & ~4 is 0. rcx is free: the return RIP is already in the frame.
     leaq -IPC_FAST_LO(%rax), %rcx
     testq $-5, %rcx
     jz .Lsyscall_fast_ipc
@@ -428,33 +340,8 @@ syscall_entry:
 .endif
 
 .if SYSCALL_LEAN
-// ── Chain E commit 8: the return from a `syscall` ───────────────────────────
-//
-// THE CONTRACT (crates/core/abi/src/syscall_nr.rs, "Register contract"): on
-// return from a native syscall ring 3 may rely on rbx, rbp, r12-r15, rsp,
-// the FS/GS bases and the call's outputs (rax, and rdx/rsi/rdi/r8-r10 when
-// the call writes them; otherwise they come back as passed). rcx and r11 are
-// clobbered, which is what `syscall`/`sysret` do to them anyway, and the
-// x86_64 Linux ABI says the same: no task needs them back, so this path
-// neither stores them nor compares them, and `sysretq` returns them as the
-// RIP and RFLAGS it resumes with. Every other trap returns through
-// `trap_return`.
-//
-// A frame the kernel rebuilt rather than saved is not this path's: a
-// foreign-ABI resume (`foreign_return`, Resume arm) hands the runtime's
-// rcx/r11 to the thread, and an exec's fresh image starts with every
-// register zero. Both leave `TrapFrame::vector` = REBUILT_VECTOR
-// (entry/x86_64/mod.rs), not SYSCALL_VEC, and go to `trap_return`, whose
-// `iretq` restores every register from the frame (K1 M1: rcx/r11 came back
-// as RIP/RFLAGS, not as the runtime asked).
-//
-// Otherwise the frame's rcx/r11 slots keep what an earlier full save left;
-// nothing on a syscall reads them: the fork snapshot clears them
-// (`SYSCALL_CLOBBERED`, arch/x86_64/src/fork_regs.rs) and a
-// reflected foreign trap reports RIP/RFLAGS there.
-//
-// rsp = frame, rbx = CR3 word or 0. The frame is ring 3's (only `syscall`
-// from ring 3 reaches `syscall_entry`), so there is no CS test.
+// Ring 3 may rely on rbx, rbp, r12-r15 and rsp. rcx and r11 are clobbered, so this path neither stores nor compares them.
+// A rebuilt frame leaves vector != SYSCALL_VEC and goes to `trap_return`, whose `iretq` restores every register. No CS test: only ring 3 reaches here.
 syscall_return:
     cli
     cmpq $SYSCALL_VEC, TF_VECTOR(%rsp)
@@ -501,20 +388,7 @@ syscall_return:
 .endif
 .endif
 
-// ── Chain E commit 9: the IPC fast path's resume point ──────────────────────
-//
-// Kconfig IPC_FASTPATH_RESUME (crates/core/syscall/src/fastpath.rs, "Resume
-// points"). A task that blocked in the fast path's hand-off from a `syscall`
-// left this stub and its trap frame as its resume point. The fast path that
-// claimed it finished its syscall for it (rax and the extra return registers
-// in the frame) and pointed its saved context here, so `context_switch`
-// arrives (`jmp` to CTX_PC) with rsp = that frame (CTX_SP: aligned as at
-// `syscall_entry`'s own call), rsi = this task (its `new`), interrupts off,
-// the kernel GS and the task's address space installed. The frames it blocked
-// in are abandoned. First `azos_ipc_fast_exit` when the switch left a Zombie
-// to reap (`finish_switch`), or always when this build has checks on the
-// return to ring 3 (RESUME_EXIT_CALL: lockdep, ctx-probe);
-// then the exit `syscall_entry` took; no CR3 write (rbx = 0).
+// Resume point of a task that blocked in the fast path. `context_switch` arrives with rsp = that frame, rsi = this task, interrupts off, kernel GS installed. rbx = 0: no CR3 write.
 .globl x86_64_ipc_resume_stub
 x86_64_ipc_resume_stub:
     endbr64                          // CFI landing pad: its address is a resume PC, context_switch returns to it
@@ -534,7 +408,6 @@ x86_64_ipc_resume_stub:
 .endif
 .size x86_64_ipc_resume_stub, . - x86_64_ipc_resume_stub
 
-// ── x86_64_ret_to_user(frame, cr3): one ring-3 return sequence ──────────────
 x86_64_ret_to_user:
     endbr64                          // CFI landing pad (Kconfig X86_CET_IBT)
     cli
@@ -542,7 +415,6 @@ x86_64_ret_to_user:
     movq %rdi, %rsp
     jmp trap_return
 
-// ── the stub table ─────────────────────────────────────────────────────────
 .section .rodata
 .balign 8
 .globl x86_64_vector_stubs

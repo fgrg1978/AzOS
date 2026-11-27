@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Copy-on-write for pages no anonymous mapping holds (image, stack, trampoline, eager commits, private file pages). Anonymous mappings are shared through their objects (`pager::fork_clone`).
-//!
-//! Parent and child map those pages read-only with the COW bit (PTE RSW bit 8). A store fault copies the page and restores WRITE. The share count is one `u16` per managed frame (`cow_table.rs`); 0 means untracked. `page_addref` refuses a frame that is not managed, page-aligned RAM.
+//! Copy-on-write for pages no anonymous mapping holds. Anonymous mappings are shared through their objects (`pager::fork_clone`).
+//! Parent and child map those pages read-only with the COW bit (PTE RSW bit 8). The share count is one `AtomicU32` per managed frame. 0 means untracked. `page_addref` refuses a frame that is not managed, page-aligned RAM.
 
 use azos_arch::ARCH;
 use azos_arch_api::{Mmu, PAGE_SIZE};

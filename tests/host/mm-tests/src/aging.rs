@@ -1,39 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the reclaimer's page generations (`crates/core/mm/src/aging.rs`,
-//! Kconfig `MM_RECLAIM_COMPRESS`): the table the shipping code keeps, and the
-//! storm loop (`zpool::run_storm`) over the real `Pool` and `Codec` taking its
-//! victims from it.
-//!
-//! **What is real and what is a model.** `AgeTable`, the pool, the codec, the
-//! budget and the loop are the shipping code. The address space is a model: a
-//! `Vec` of pages with an Accessed flag each, standing for what
-//! `pager::age_slots` reads through `Mmu::harvest_accessed` (the slots it
-//! reads need a live space; the harvest itself has its rows in
-//! `tests/host/arch-api-tests/src/aging.rs`) and for what
-//! `pager::DomainReclaim` does with a victim (`AgedSpace` below mirrors its
-//! `next` / `store` / `free`: it takes the order from the table, marks a page
-//! the coder gave up on, and forgets a page that left).
-//!
-//! Canaries (by hand; discriminates / does not / did not compile;
-//! all five variants compiled and went red on the rows named, nothing else):
-//! * `pick` walking the generations youngest first (`age = cur.level`):
-//!   `reclaim_takes_the_oldest_generation_first_and_address_order_inside_it`,
-//!   `a_hot_page_outlives_cold_ones_through_a_storm`,
-//!   `an_incompressible_page_is_offered_once`, `pages_that_leave_are_forgotten`.
-//! * `pick` ignoring the skip mask: `an_incompressible_page_is_offered_once`,
-//!   `the_coder_runs_on_an_incompressible_page_once_until_it_is_touched`.
-//! * `begin` / `end` treating every Domain's chunks as the pass's own:
-//!   `a_pass_sweeps_only_its_own_domains_chunks`.
-//! * `observe` leaving the skip flag on an accessed page:
-//!   `a_touched_incompressible_page_is_offered_again`,
-//!   `the_coder_runs_on_an_incompressible_page_once_until_it_is_touched`.
-//! * the saturating step `older1 = a1 | a0` as an XOR (a plain increment that
-//!   wraps 3 to 0): `an_idle_page_stops_at_the_oldest_generation`,
-//!   `a_page_used_goes_back_to_the_youngest_generation`,
-//!   `pages_that_leave_are_forgotten`.
-//! * `retain_owners` keeping every chunk (or dropping the kept ones):
-//!   `chunks_of_a_domain_no_longer_aged_are_released`.
+//! The shipping age table, pool, codec and storm loop. The address space is a `Vec` of pages with an Accessed flag.
 
 use super::aging::{AgeTable, Cursor, FIRST_IDLE, OLDEST};
 use super::budget::PageBudget;
@@ -291,8 +258,6 @@ fn a_full_table_leaves_new_chunks_out_and_says_so() {
 fn a_chunk_costs_48_bytes() {
     assert_eq!(core::mem::size_of::<AgeTable<256>>() - core::mem::size_of::<AgeTable<0>>(), 256 * 48);
 }
-
-// ── The storm loop over the table ───────────────────────────────────────────
 
 struct Heap;
 

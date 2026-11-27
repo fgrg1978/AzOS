@@ -1,44 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The GICv3 redistributor's LPI tables and the ITS: register offsets, command
-//! and table-pointer encodings, the LPI configuration byte. Numbers only, no
-//! dependency: the interrupt drivers (`gic.rs`, `its.rs`) and the resident
-//! monitor, which programs the ITS on a split image, include the same file.
+//! GICv3 redistributor LPI tables and ITS command encodings. Numbers only.
 
 pub const LPI_INTID_BASE: u32 = 8192;
 
-/// `GICR_PROPBASER.IDbits`. 13 is the floor the LPI range needs, not a knob.
+/// `GICR_PROPBASER.IDbits`. 13 is the floor the LPI range needs.
 pub const LPI_ID_BITS: u8 = 13;
 
-/// Byte size of the LPI configuration table `LPI_ID_BITS` implies:
-/// `2^(id_bits+1)` one-byte entries. 16 KiB for `LPI_ID_BITS == 13`.
+/// `2^(id_bits+1)` bytes. 16 KiB when `id_bits` is 13.
 pub const fn lpi_prop_table_size(id_bits: u8) -> usize {
     1usize << (id_bits as u32 + 1)
 }
 
 pub const GICR_CTLR_ENABLE_LPIS: u32 = 1 << 0;
-/// GICR_CTLR.RWP (bit 3) — Register Write Pending. Same role as the
-/// distributor's own RWP ([`GICD_CTLR_RWP`]): a caller that pokes
-/// PROPBASER/PENDBASER and does not wait for this to clear has no
-/// guarantee the redistributor has latched either pointer yet.
+/// `GICR_CTLR.RWP` (bit 3). PROPBASER/PENDBASER are not latched until this clears.
 pub const GICR_CTLR_RWP: u32 = 1 << 3;
 
 pub const GICR_PROPBASER_OFF: usize = 0x0070;
 pub const GICR_PENDBASER_OFF: usize = 0x0078;
 
-/// `GIC_BASER_CACHE_RaWaWb` (architecture spec naming) — Normal,
-/// Read-allocate, Write-allocate, Write-Back. Shared by every BASER-shaped
-/// register this driver programs (GITS_CBASER/BASERn in `its.rs`,
-/// GICR_PROPBASER/PENDBASER here) — see the module-section doc for why.
+/// `GIC_BASER_CACHE_RaWaWb`: Normal, Read-allocate, Write-allocate, Write-Back.
 pub const BASER_CACHE_RAWAWB: u64 = 0b111;
-/// `GIC_BASER_InnerShareable`.
+
 pub const BASER_SHAREABILITY_INNER: u64 = 0b01;
 
-/// Encode `GICR_PROPBASER`: the LPI configuration table pointer, shared
-/// across every redistributor that enables LPIs (one physical table, one
-/// value, written identically everywhere — unlike PENDBASER below). Low
-/// 12 bits of `phys_base` are masked off (4 KiB alignment, architectural
-/// `[51:12]` address field); `id_bits` should be [`LPI_ID_BITS`].
+/// One LPI configuration table, written the same on every redistributor. Address is `[51:12]` (4 KiB).
 pub const fn propbaser_value(phys_base: u64, id_bits: u8) -> u64 {
     (phys_base & 0x000f_ffff_ffff_f000)
         | (BASER_CACHE_RAWAWB << 7)
@@ -46,11 +32,9 @@ pub const fn propbaser_value(phys_base: u64, id_bits: u8) -> u64 {
         | (id_bits as u64 & 0x1f)
 }
 
-/// Encode `GICR_PENDBASER`: one pending bitmap per redistributor. Sharing
-/// one would make each PE treat the other's delivery as its own. Address
-/// field `[51:16]` is 64 KiB, not PROPBASER's 4 KiB `[51:12]` — the canary
-/// for treating the two masks as one. `ptz` skips the redistributor's own
-/// zeroing; this driver zeroes the table and passes `true`.
+/// One pending bitmap per redistributor. Sharing one aliases the other PE's deliveries.
+/// Address `[51:16]` is 64 KiB, not PROPBASER's 4 KiB `[51:12]` — the canary for one shared mask.
+/// `ptz`: this driver zeroes the table itself.
 pub const fn pendbaser_value(phys_base: u64, ptz: bool) -> u64 {
     const PTZ_BIT: u64 = 1 << 62;
     (phys_base & 0x000f_ffff_ffff_0000)
@@ -60,11 +44,7 @@ pub const fn pendbaser_value(phys_base: u64, ptz: bool) -> u64 {
 }
 
 
-/// `GENMASK_ULL(hi, lo)` — inclusive bit range, same semantics as the
-/// Linux macro this module's encoders are checked against. `hi == 63` is
-/// handled separately because `1u64 << 64` is a shift-overflow panic in
-/// debug builds, not merely UB, and every 64-bit-wide field this module
-/// touches (`Valid`, `PTZ`) needs exactly that case.
+/// Inclusive bit range. `hi == 63` avoids `1u64 << 64`, which panics in debug.
 pub const fn genmask(hi: u32, lo: u32) -> u64 {
     debug_assert!(hi < 64 && lo <= hi);
     if hi == 63 {
@@ -78,16 +58,11 @@ pub const fn genmask(hi: u32, lo: u32) -> u64 {
 pub const fn typer_plpis(typer: u64) -> bool {
     typer & 1 != 0
 }
-/// `GITS_TYPER.PTA` (bit 19) — 0: a collection's `target` field is a
-/// linear Processor Number (redistributor's own `GICR_TYPER` bits
-/// [23:8]); 1: `target` is the redistributor's physical base address.
-/// [`ItsDriver::init`] reads this once and picks the matching
-/// `collection_target_*` helper below — never assumed either way.
+/// `GITS_TYPER.PTA` (bit 19). 0: Processor Number (`GICR_TYPER` `[23:8]`). 1: redistributor physical base.
 pub const fn typer_pta(typer: u64) -> bool {
     typer & (1 << 19) != 0
 }
-/// `GITS_TYPER.HCC` (bits [31:24]): collections held in the ITS, with no
-/// memory-backed Collections table. `0` means that table has to be built.
+/// `GITS_TYPER.HCC` `[31:24]`. 0: the Collections table has to be built.
 pub const fn typer_hcc(typer: u64) -> u8 {
     ((typer >> 24) & 0xff) as u8
 }
@@ -105,12 +80,10 @@ pub const GITS_CMD_INVALL: u8 = 0x0d;
 pub const GITS_CMD_MOVALL: u8 = 0x0e;
 pub const GITS_CMD_DISCARD: u8 = 0x0f;
 
-/// Every ITS command is 32 bytes: four 64-bit doublewords.
+
 pub type ItsCommand = [u64; 4];
 
-/// `MAPD`: bind `device_id` to an ITT at `itt_addr`. The address field is
-/// `[51:8]` (256-byte alignment); a low byte is dropped, not rejected.
-/// `id_bits_minus1` is EventID bits minus one (`log2(event_capacity) - 1`).
+/// ITT address is `[51:8]` (256-byte). A low byte is dropped, not rejected.
 pub const fn cmd_mapd(dev: u32, id_bits_minus1: u8, itt_addr: u64, valid: bool) -> ItsCommand {
     let dw0 = (GITS_CMD_MAPD as u64 & genmask(7, 0)) | (((dev as u64) << 32) & genmask(63, 32));
     let dw1 = (id_bits_minus1 as u64) & genmask(4, 0);
@@ -118,9 +91,7 @@ pub const fn cmd_mapd(dev: u32, id_bits_minus1: u8, itt_addr: u64, valid: bool) 
     [dw0, dw1, dw2, 0]
 }
 
-/// `MAPC`: bind collection `col` to `target`. `target`'s low 16 bits must
-/// already be zero ([`collection_target_cpu_number`],
-/// [`collection_target_rdbase`]); masking `[51:16]` does not shift them.
+/// `target`'s low 16 bits must already be zero. Masking `[51:16]` does not shift them.
 pub const fn cmd_mapc(col: u16, target: u64, valid: bool) -> ItsCommand {
     let dw0 = GITS_CMD_MAPC as u64 & genmask(7, 0);
     let dw2 = ((col as u64) & genmask(15, 0))
@@ -129,8 +100,7 @@ pub const fn cmd_mapc(col: u16, target: u64, valid: bool) -> ItsCommand {
     [dw0, 0, dw2, 0]
 }
 
-/// `MAPTI` — map `dev`'s `event_id` to physical INTID `phys_id`
-/// (>= [`crate::irq::gic::LPI_INTID_BASE`]) in collection `col`.
+/// `phys_id` is at least [`LPI_INTID_BASE`].
 pub const fn cmd_mapti(dev: u32, event_id: u32, phys_id: u32, col: u16) -> ItsCommand {
     let dw0 = (GITS_CMD_MAPTI as u64 & genmask(7, 0)) | (((dev as u64) << 32) & genmask(63, 32));
     let dw1 = ((event_id as u64) & genmask(31, 0)) | (((phys_id as u64) << 32) & genmask(63, 32));
@@ -138,15 +108,14 @@ pub const fn cmd_mapti(dev: u32, event_id: u32, phys_id: u32, col: u16) -> ItsCo
     [dw0, dw1, dw2, 0]
 }
 
-/// `INVALL` — invalidate cached config for every LPI in collection `col`.
+
 pub const fn cmd_invall(col: u16) -> ItsCommand {
     let dw0 = GITS_CMD_INVALL as u64 & genmask(7, 0);
     let dw2 = (col as u64) & genmask(15, 0);
     [dw0, 0, dw2, 0]
 }
 
-/// One shape shared by `INV`/`CLEAR`/`DISCARD`/`INT` — all four take just
-/// `(device_id, event_id)`, differing only in opcode.
+
 const fn cmd_dev_event(opcode: u8, dev: u32, event_id: u32) -> ItsCommand {
     let dw0 = (opcode as u64 & genmask(7, 0)) | (((dev as u64) << 32) & genmask(63, 32));
     let dw1 = (event_id as u64) & genmask(31, 0);
@@ -162,45 +131,27 @@ pub const fn cmd_discard(dev: u32, event_id: u32) -> ItsCommand {
     cmd_dev_event(GITS_CMD_DISCARD, dev, event_id)
 }
 
-/// `SYNC` — drain the ITS's internal pipeline for `target`'s redistributor
-/// before any command queued after this one is guaranteed visible there.
-/// [`ItsDriver`] issues one after every mapping command and polls
-/// `GITS_CREADR` past it — the only completion signal this driver uses.
+/// Drain `target`'s redistributor. Completion is `GITS_CREADR` moving past this command.
 pub const fn cmd_sync(target: u64) -> ItsCommand {
     let dw0 = GITS_CMD_SYNC as u64 & genmask(7, 0);
     let dw2 = target & genmask(51, 16);
     [dw0, 0, dw2, 0]
 }
 
-/// Collection `target` when `GITS_TYPER.PTA == 0`: the redistributor's
-/// Processor Number, shifted into bits `[51:16]`. The low 16 bits are zero,
-/// so a left shift here matches a right shift of an already-aligned address.
+/// `PTA == 0`: Processor Number in `[51:16]`. Low 16 bits stay zero.
 pub const fn collection_target_cpu_number(cpu_number: u16) -> u64 {
     (cpu_number as u64) << 16
 }
 
-/// A collection `target` when `GITS_TYPER.PTA == 1`: the redistributor's
-/// physical `RD_base` directly (already 64 KiB aligned, so its own low 16
-/// bits are zero — same masking argument as
-/// [`collection_target_cpu_number`]).
+/// `PTA == 1`: `RD_base` is already 64 KiB aligned, so bits `[15:0]` are zero.
 pub const fn collection_target_rdbase(rd_phys_base: u64) -> u64 {
     rd_phys_base
 }
 
-/// `GIC_BASER_CACHE_RaWaWb` (`0b111`): Normal Read-allocate Write-allocate
-/// Write-Back. The 3-bit code matches `GICR_*BASER`, but `GITS_CBASER` /
-/// `GITS_BASERn` place it at bit 59, not bit 7. The constants are not
-/// interchangeable.
+/// Same `0b111` as `GICR_*BASER`, but `GITS_CBASER` / `GITS_BASERn` place it at bit 59, not bit 7.
 
 
-/// One LPI Configuration table entry (GICv3 §5.1.1): priority in bits
-/// [7:2], bit 1 RES1-as-0 here, bit 0 = Enable. The table is indexed from
-/// LPI 8192 (`byte[intid - LPI_INTID_BASE]`). An entry left at 0 (the
-/// static table's initial value) is a DISABLED LPI: the ITS still
-/// translates the device's write, and the redistributor drops it — which is
-/// how an early boot read `tx used=1` with zero LPIs delivered.
-/// Priority 0xA0 matches the SPIs `init_distributor` programs; the CPU
-/// interface's PMR is 0xFF, so it is never masked.
+/// GICv3 §5.1.1: priority `[7:2]`, bit 1 RES1 (written 0 here), bit 0 = Enable. A zero byte is disabled (the redistributor drops it). PMR is 0xFF, so 0xA0 is never masked.
 pub const LPI_DEFAULT_PRIORITY: u8 = 0xA0;
 pub const fn lpi_config_byte(priority: u8, enabled: bool) -> u8 {
     (priority & 0xFC) | if enabled { 1 } else { 0 }
@@ -209,25 +160,16 @@ pub const fn lpi_config_byte(priority: u8, enabled: bool) -> u8 {
 pub const BASER_TYPE_DEVICE: u8 = 1;
 pub const BASER_TYPE_COLLECTION: u8 = 4;
 
-/// `GITS_BASERn.Type` (bits [58:56]) — which table this slot describes.
-/// Software must probe all 8 `GITS_BASERn` registers and read each one's
-/// reset value to find out (the slot→type binding is hardware-fixed, NOT
-/// index 0 == Devices — a driver that assumed that would work on some
-/// implementations and silently misprogram others).
+/// `GITS_BASERn.Type` `[58:56]`. The slot is hardware-fixed. Index 0 is not Devices.
 pub const fn baser_type(reg: u64) -> u8 {
     ((reg >> 56) & 0x7) as u8
 }
-/// `GITS_BASERn.EntrySize` (bits [52:48], value+1) — bytes per table
-/// entry, hardware-defined and read-only; software sizes the table from
-/// this, never assumes a fixed entry width.
+/// `EntrySize` `[52:48]` plus one. Read-only. Size the table from this.
 pub const fn baser_entry_size(reg: u64) -> u32 {
     (((reg >> 48) & 0x1f) as u32) + 1
 }
 
-/// Rebuild a `GITS_BASERn` value from its own reset value `existing`
-/// (which supplies the hardware-fixed `Type`/`EntrySize`/`Indirect` bits
-/// this function must NOT clobber), pointing it at `phys_base`
-/// (4 KiB-aligned, `n_pages_minus1` 4 KiB pages) and setting `Valid`.
+/// Keep `Type` / `EntrySize` / `Indirect` from the reset value. `phys_base` is 4 KiB aligned.
 pub const fn baser_value(existing: u64, phys_base: u64, n_pages_minus1: u8, valid: bool) -> u64 {
     let preserved = existing & (genmask(62, 62) | genmask(58, 48)); // Indirect, Type, EntrySize
     preserved
@@ -238,7 +180,7 @@ pub const fn baser_value(existing: u64, phys_base: u64, n_pages_minus1: u8, vali
         | if valid { genmask(63, 63) } else { 0 }
 }
 
-/// `GITS_CBASER` — the command queue's own base/size/valid.
+
 pub const fn cbaser_value(phys_base: u64, n_pages_minus1: u8, valid: bool) -> u64 {
     (BASER_CACHE_RAWAWB << 59)
         | (BASER_SHAREABILITY_INNER << 10)
@@ -247,13 +189,12 @@ pub const fn cbaser_value(phys_base: u64, n_pages_minus1: u8, valid: bool) -> u6
         | if valid { genmask(63, 63) } else { 0 }
 }
 
-/// `GITS_TRANSLATER`: the MSI-X address. Control frame is 64 KiB; the
-/// translation register is at `+0x40` in the next frame (`base + 0x10040`).
+/// Control frame is 64 KiB. The translator is `+0x40` in the next frame.
 pub const fn translater_address(its_base: usize) -> usize {
     its_base + 0x1_0000 + 0x0040
 }
 
-/// MSI-X address/data for `event_id`: write `event_id` to the translator.
+
 pub const fn msi_target(its_base: usize, event_id: u32) -> (u64, u32) {
     (translater_address(its_base) as u64, event_id)
 }

@@ -1,36 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Decode of a VM exit.
-//!
-//! HS-mode sees `scause`, `stval`, `htval`, `htinst` and `hstatus` as
-//! [`super::enter::GuestFrame`] captured them. A guest page fault (cause
-//! 20, 21 or 23) is a G-stage refusal: the faulting guest-physical address
-//! is `htval << 2` plus the low two bits of `stval`. `htinst` is the
-//! faulting load or store already decoded, so MMIO emulation does not fetch
-//! the guest instruction.
+//! A guest page fault (cause 20, 21 or 23) is a G-stage refusal: GPA is `htval << 2` plus the low two bits of `stval`.
+//! `htinst` is the faulting load or store already decoded, so MMIO emulation does not fetch the guest instruction.
 
 use super::csr::{self, SCAUSE_INTERRUPT};
 use super::gstage::Access;
 
-/// A load, store or atomic that faulted, from a transformed `htinst`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemOp {
     pub kind: MemKind,
-    /// Access width in bytes.
     pub width: u8,
     /// A load sign-extends (`lb`/`lh`/`lw`; `ld` and the unsigned loads do not).
     pub signed: bool,
     /// Floating-point load/store: `rd`/`rs2` index the f registers.
     pub fp: bool,
-    /// Destination register (loads and atomics).
     pub rd: u8,
-    /// Source register (stores and atomics).
     pub rs2: u8,
-    /// Bytes of the original instruction (2 compressed, 4): how far to
-    /// advance the guest PC once the access is emulated.
+    /// Bytes of the original instruction (2 compressed, 4): how far to advance the guest PC once the access is emulated.
     pub insn_len: u8,
-    /// Offset of the faulting address from the base register's value, for
-    /// an access that straddles pages.
+    /// Offset of the faulting address from the base register, for an access that straddles pages.
     pub addr_offset: u8,
 }
 
@@ -41,71 +29,54 @@ pub enum MemKind {
     Atomic,
 }
 
-/// What `htinst` says about the faulting instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultInsn {
-    /// `htinst` is 0: the hardware gave nothing; fetch the instruction.
+    /// `htinst` is 0: the hardware gave nothing. Fetch the instruction.
     NoInfo,
-    /// A decoded load, store or atomic.
     Mem(MemOp),
-    /// The access was the VS-stage page walk's own read, or its A/D update
-    /// (`write`): the guest's page table sits in unmapped guest memory.
+    /// VS-stage page-walk read, or its A/D update (`write`): the guest page table sits in unmapped guest memory.
     Implicit { write: bool },
-    /// A transformed instruction this decoder does not classify.
     Other(u64),
 }
 
-/// A refused guest access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestFault {
     pub access: Access,
     pub gpa: u64,
-    /// The guest virtual address, when the hardware recorded one
-    /// (`hstatus.GVA`).
+    /// Guest virtual address when `hstatus.GVA` is set.
     pub gva: Option<u64>,
     pub insn: FaultInsn,
 }
 
-/// Why the guest stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
-    /// A host interrupt arrived while the guest ran; `code` is the interrupt
-    /// number. Re-enable interrupts and let the normal trap path take it.
+    /// Host interrupt while the guest ran. `code` is the interrupt number. Re-enable interrupts and let the normal trap path take it.
     Interrupt(u64),
     /// `ecall` from the guest kernel (VS-mode): an SBI call to emulate.
     VsEcall,
-    /// A G-stage fault.
     GuestPageFault(GuestFault),
-    /// The guest executed an instruction the hypervisor traps (`wfi` under
-    /// `VTW`, `sfence.vma` under `VTVM`, a CSR it may not touch); `stval`
-    /// holds the instruction bits.
+    /// `wfi` under `VTW`, `sfence.vma` under `VTVM`, or a CSR the guest may not touch. `stval` holds the instruction bits.
     VirtualInstruction { insn: u64 },
-    /// Any other exception (code).
     Exception(u64),
 }
 
-/// The guest-physical address of a guest page fault.
 pub const fn fault_gpa(htval: u64, stval: u64) -> u64 {
     (htval << 2) | (stval & 3)
 }
 
-/// Decode `htinst`.
 pub const fn decode_htinst(htinst: u64) -> FaultInsn {
     if htinst == 0 {
         return FaultInsn::NoInfo;
     }
     if htinst & 1 == 0 {
-        // A pseudoinstruction: the VS-stage walk's implicit load (0x2000
-        // for 4 bytes, 0x3000 for 8) or store (bit 5 set).
+        // Pseudoinstruction: the VS-stage walk's implicit load (0x2000 for 4 bytes, 0x3000 for 8) or store (bit 5 set).
         return match htinst {
             0x2000 | 0x3000 => FaultInsn::Implicit { write: false },
             0x2020 | 0x3020 => FaultInsn::Implicit { write: true },
             _ => FaultInsn::Other(htinst),
         };
     }
-    // A transformed instruction. Bit 0 is set so a transformed instruction is
-    // never 0; bit 1 is set when the original was 32-bit and clear when it
-    // was compressed. Decoded with bits 1:0 forced to 0b11.
+    // Transformed instruction. Bit 0 is set so it is never 0. Bit 1 is set when the original was 32-bit. Decoded with bits 1:0 forced to 0b11.
     let insn = htinst | 3;
     let insn_len = if htinst & 2 != 0 { 4 } else { 2 };
     let funct3 = (insn >> 12) & 7;
@@ -123,7 +94,6 @@ pub const fn decode_htinst(htinst: u64) -> FaultInsn {
     FaultInsn::Mem(MemOp { kind, width, signed, fp, rd, rs2, insn_len, addr_offset })
 }
 
-/// Classify a trap into HS-mode taken while a guest was running.
 pub const fn decode(scause: u64, stval: u64, htval: u64, htinst: u64, hstatus: u64) -> Exit {
     if scause & SCAUSE_INTERRUPT != 0 {
         return Exit::Interrupt(scause & !SCAUSE_INTERRUPT);

@@ -1,53 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Ssqosid: `srmcfg` (0x181), a partition tag on every memory request
-//! (Kconfig `RV_SSQOSID`).
-//!
-//! RCID (bits 11:0) is what a CBQRI controller apportions by; MCID (bits
-//! 27:16) is what its counters group by. Widths are WARL, at most 12 bits.
-//! Both fields get the Domain's `partition_id`.
-//!
-//! cpu@0's device tree must name `ssqosid`, then one trap-safe write of ones
-//! and a read-back under a private `stvec` (Smstateen or firmware may
-//! withhold the CSR). The bits that stick are the width. The old value is
-//! written back.
-//!
-//! An id that does not fit RCID is refused, never masked: it would alias
-//! another partition. [`set_tag`] returns `false` and the caller keeps the
-//! default. An id that fits RCID but not MCID keeps its RCID and is counted
-//! under MCID 0. Decided once on the boot hart.
+//! `srmcfg` (0x181). RCID is bits 11:0, MCID bits 27:16, both WARL, at most 12 bits.
+//! An id that does not fit RCID is refused. Masking it would alias another partition.
 
 use core::sync::atomic::{AtomicU16, Ordering};
 
-/// The CSR number.
 pub const SRMCFG: u16 = 0x181;
 
-/// Width of each field's mask, at most (RCID: 11:0, MCID: 27:16).
+/// RCID bits 11:0 and MCID bits 27:16, at most 12 bits each.
 const FIELD_MASK: usize = 0xFFF;
 const MCID_SHIFT: usize = 16;
 
-/// Highest RCID this hart implements; 0 = not in use (the boot did not
-/// select it, or only RCID 0 exists).
+/// 0: not in use. The boot did not select it, or only RCID 0 exists.
 static RCID_MAX: AtomicU16 = AtomicU16::new(0);
-/// Highest MCID this hart implements.
 static MCID_MAX: AtomicU16 = AtomicU16::new(0);
 
-/// The implemented field masks from the read-back of `srmcfg` after ones were
-/// written to both fields: `(rcid_max, mcid_max)`. A field whose bits are not
-/// one run from bit 0 (a read-back no sane WARL field gives) reads as absent,
-/// `0`: it is not a width to trust.
+/// `(rcid_max, mcid_max)` from a read-back of ones. A field that is not a run of ones from bit 0 comes back as 0.
 pub const fn widths_from_readback(readback: usize) -> (u16, u16) {
     (run_from_zero(readback & FIELD_MASK), run_from_zero((readback >> MCID_SHIFT) & FIELD_MASK))
 }
 
-/// `m` when it is `2^k - 1` (the all-ones run from bit 0, possibly empty), else `0`.
+/// `m` when it is `2^k - 1`, else 0.
 const fn run_from_zero(m: usize) -> u16 {
     if m & (m + 1) == 0 { m as u16 } else { 0 }
 }
 
-/// The `srmcfg` word for `partition` on a hart with the given field maxima:
-/// RCID and MCID both `partition`, except that MCID falls back to 0 when it
-/// does not fit. `None` when `partition` does not fit RCID.
+/// `None` when `partition` does not fit RCID. MCID falls back to 0 when it does not fit.
 pub const fn word(partition: u16, rcid_max: u16, mcid_max: u16) -> Option<usize> {
     if partition > rcid_max {
         return None;
@@ -56,11 +34,7 @@ pub const fn word(partition: u16, rcid_max: u16, mcid_max: u16) -> Option<usize>
     Some(((mcid as usize) << MCID_SHIFT) | partition as usize)
 }
 
-/// Decide Ssqosid on the boot hart: the Kconfig policy allows it, cpu@0
-/// declares `ssqosid`, and the execution probe confirms (run only then, so
-/// `n` and an undeclared token execute nothing). `probe` returns the
-/// read-back of [`SRMCFG`] after ones were written to both fields, or `None`
-/// when the access trapped. Returns the decision.
+/// Boot hart only, and only when policy and cpu@0 both allow it, so `n` and an undeclared token execute nothing. `probe` is the read-back after ones, or `None` if the access trapped.
 pub fn select(policy_allows: bool, dt_declares: bool, probe: impl FnOnce() -> Option<usize>) -> bool {
     let (rcid, mcid) = if policy_allows && dt_declares {
         probe().map_or((0, 0), widths_from_readback)
@@ -72,21 +46,19 @@ pub fn select(policy_allows: bool, dt_declares: bool, probe: impl FnOnce() -> Op
     available()
 }
 
-/// Is Ssqosid in use on this boot: the probe passed and the hart implements
-/// at least one RCID beyond the default?
+
 #[inline]
 pub fn available() -> bool {
     max_partition() != 0
 }
 
-/// The highest partition id [`set_tag`] accepts; 0: Ssqosid is not in use.
+/// Highest id [`set_tag`] accepts. 0 means Ssqosid is not in use.
 #[inline(always)]
 pub fn max_partition() -> u16 {
     RCID_MAX.load(Ordering::Relaxed)
 }
 
-/// Write `partition` as this hart's tag. `false`, nothing written, when it
-/// does not fit RCID (or Ssqosid is not in use).
+/// `false` writes nothing. The id does not fit RCID, or Ssqosid is off.
 #[inline]
 pub fn set_tag(partition: u16) -> bool {
     let rcid_max = RCID_MAX.load(Ordering::Relaxed);
@@ -105,8 +77,7 @@ pub fn set_tag(partition: u16) -> bool {
 #[inline(always)]
 fn write(w: usize) {
     #[cfg(target_arch = "riscv64")]
-    // SAFETY: only reached after the boot probe accessed `srmcfg` without a
-    // trap; the CSR touches no memory and no other CSR.
+    // SAFETY: only reached after the boot probe accessed `srmcfg` without a trap; the CSR touches no memory and no other CSR.
     unsafe {
         core::arch::asm!("csrw {csr}, {w}", csr = const SRMCFG, w = in(reg) w, options(nomem, nostack));
     }
@@ -114,13 +85,11 @@ fn write(w: usize) {
     let _ = w;
 }
 
-/// One trap-safe run of the probe: write ones to RCID and MCID, read back,
-/// restore the old value. `None`: the access trapped.
+/// `None` when the access traps. The old `srmcfg` is written back.
 pub fn trap_probe() -> Option<usize> {
     #[cfg(target_arch = "riscv64")]
     {
-        // SAFETY: the routine installs its own stvec with interrupts off and
-        // restores both; `srmcfg` is written back unchanged; no memory.
+        // SAFETY: the routine installs its own stvec with interrupts off and restores both; `srmcfg` is written back unchanged; no memory.
         let r = unsafe { azos_ssqosid_probe() };
         (r.ok != 0).then_some(r.value)
     }
@@ -130,7 +99,7 @@ pub fn trap_probe() -> Option<usize> {
     }
 }
 
-/// `azos_ssqosid_probe`'s two return registers (a0, a1).
+/// `a0` then `a1` from `azos_ssqosid_probe`.
 #[cfg(target_arch = "riscv64")]
 #[repr(C)]
 struct ProbeRead {
@@ -138,10 +107,7 @@ struct ProbeRead {
     value: usize,
 }
 
-// `azos_ssqosid_probe() -> (a0 = 1 read / 0 trapped, a1 = srmcfg after ones)`.
-// The `seed.rs` probe's shape: sstatus.SIE cleared, a private stvec whose
-// handler zeroes a0 and resumes after the access, stvec and SIE restored.
-// Clobbers t0-t4 (caller-saved).
+// a0 is 1 on a read and 0 if it trapped. a1 is `srmcfg` after ones. SIE is cleared, a private stvec zeroes a0 and resumes after the access, then both are restored.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     ".pushsection .text.azos_ssqosid_probe, \"ax\"",

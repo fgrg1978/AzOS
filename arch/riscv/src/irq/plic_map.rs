@@ -1,28 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Which PLIC context is each CPU's supervisor one: the device tree's map, or
-//! QEMU `virt`'s layout without one, cached per logical CPU so the interrupt
-//! path reads one word. Pure; `tests/host/arch-tests` pulls it in with
-//! `#[path]`.
+//! Each CPU's supervisor PLIC context: the device tree's map, or QEMU `virt` (`2 * hart + 1`) without one. Cached so the interrupt path reads one word.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-/// A CPU whose context was not looked up yet.
 pub const UNRESOLVED: u32 = 0;
 /// A CPU whose hart has no S-mode context (the JH7110's S7 monitor core).
 pub const NO_CONTEXT: u32 = u32::MAX;
-/// An unused pair (0, so the table is zero-initialised); a used one carries
-/// [`USED`].
 const EMPTY: u64 = 0;
 const USED: u64 = 1 << 16;
 
-/// `H` harts of the device tree's map, `C` logical CPUs of the cache.
 pub struct ContextMap<const H: usize, const C: usize> {
     /// `(hart id << 32) | USED | context`, [`EMPTY`] past the last pair.
     pairs: [AtomicU64; H],
-    /// Whether [`Self::configure`] gave a map.
     configured: AtomicBool,
-    /// Each CPU's context plus one, or [`UNRESOLVED`] / [`NO_CONTEXT`].
+    /// Context plus one, or [`UNRESOLVED`] / [`NO_CONTEXT`].
     cpu: [AtomicU32; C],
 }
 
@@ -35,9 +27,7 @@ impl<const H: usize, const C: usize> ContextMap<H, C> {
         }
     }
 
-    /// Take the `(hart id, S-mode context)` pairs of the PLIC's
-    /// `interrupts-extended` (those past `H` are dropped) and forget every CPU's
-    /// cached context.
+    /// `(hart id, S-mode context)` pairs from `interrupts-extended`. Pairs past `H` are dropped. Cached contexts are forgotten.
     pub fn configure(&self, s_contexts: &[(u32, u16)]) {
         for (slot, &(hart, ctx)) in self.pairs.iter().zip(s_contexts) {
             let word = if cfg!(feature = "plic-context-map-canary") { EMPTY } else { (hart as u64) << 32 | USED | ctx as u64 };
@@ -52,16 +42,13 @@ impl<const H: usize, const C: usize> ContextMap<H, C> {
         self.configured.store(true, Ordering::Release);
     }
 
-    /// `cpu`'s cached word: [`UNRESOLVED`], [`NO_CONTEXT`] (also for a CPU
-    /// past the cache), or the context plus one.
+    /// [`UNRESOLVED`], [`NO_CONTEXT`] (also past the cache), or the context plus one.
     #[inline(always)]
     pub fn cached(&self, cpu: u32) -> u32 {
         self.cpu.get(cpu as usize).map_or(NO_CONTEXT, |c| c.load(Ordering::Relaxed))
     }
 
-    /// Look up `cpu`'s context from its `hart` id (`None`: not known yet, and
-    /// nothing is cached) and cache the answer. Without a map, QEMU `virt`'s:
-    /// an M-mode then an S-mode context per hart, `2*hart + 1`.
+    /// `None` (hart not known yet): nothing is cached. Without a map, QEMU `virt` is an M-mode context then an S-mode one, `2 * hart + 1`.
     pub fn resolve(&self, cpu: u32, hart: Option<usize>) -> Option<usize> {
         let hart = hart?;
         let ctx = if self.configured.load(Ordering::Acquire) {

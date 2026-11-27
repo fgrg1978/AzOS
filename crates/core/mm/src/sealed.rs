@@ -1,19 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Sealed frame runs: read-only code and data the kernel filled once, from
-//! bytes whose digest it checked, and maps by reference into every address
-//! space that names them: the sealed system image (`azos_sched::sysimage`) and
-//! the Linux runtime's read-only segments (`azos_sched::foreign`). One
-//! physical copy, however many processes run it.
-//!
-//! * A run is physically contiguous and never mapped writable anywhere: its
-//!   leaves are read-only or read-execute, `mprotect` refuses WRITE over them
-//!   (`vmm_user::kernel_shared_user_frame`), a write fault on one is not a
-//!   copy-on-write break (the leaf is not COW-marked), and the kernel holds
-//!   the frames for the life of the system.
-//! * Each mapping takes a reference (`cow_table::page_addref`) and teardown
-//!   drops it (`page_decref`): the kernel's own hold keeps the count above
-//!   zero, so no task's exit frees a frame another maps.
+//! The kernel's own hold keeps the count above zero, so no task exit frees a frame another maps.
 
 use azos_arch::{ArchPlatform as _, ARCH};
 use azos_arch_api::{PagePerms, PAGE_SIZE};
@@ -21,16 +8,12 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::addr::phys_to_virt;
 use crate::{cow_table, pmm, vmm};
 
-/// Runs the kernel can hold: the system image's two segments and the Linux
-/// runtime's two read-only ones.
 pub const MAX_RUNS: usize = 4;
 
 static BASE: [AtomicUsize; MAX_RUNS] = [const { AtomicUsize::new(0) }; MAX_RUNS];
 static PAGES: [AtomicUsize; MAX_RUNS] = [const { AtomicUsize::new(0) }; MAX_RUNS];
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-/// A sealed run: `pages` frames from `pa`, mapped `exec` (read-execute) or
-/// read-only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Run {
     pub pa: usize,
@@ -38,13 +21,11 @@ pub struct Run {
     pub exec: bool,
 }
 
-/// Seal `bytes` (padded with zeros to whole pages) into a new run. `None`
-/// when the table is full or memory runs out; nothing is kept then.
 pub fn seal(bytes: &[u8], exec: bool) -> Option<Run> {
     seal_with(bytes.len().div_ceil(PAGE_SIZE), exec, |run| run[..bytes.len()].copy_from_slice(bytes))
 }
 
-/// Seal `pages` zeroed frames that `fill` writes once, before any mapping.
+/// `fill` runs before the run is published.
 pub fn seal_with(pages: usize, exec: bool, fill: impl FnOnce(&mut [u8])) -> Option<Run> {
     if pages == 0 || !cfg!(feature = "sealed") {
         return None;
@@ -69,7 +50,6 @@ pub fn seal_with(pages: usize, exec: bool, fill: impl FnOnce(&mut [u8])) -> Opti
     Some(Run { pa, pages, exec })
 }
 
-/// Is `phys` a frame of a sealed run? Never without the `sealed` feature.
 pub fn contains(phys: usize) -> bool {
     if !cfg!(feature = "sealed") {
         return false;
@@ -80,8 +60,7 @@ pub fn contains(phys: usize) -> bool {
     })
 }
 
-/// Map `run` into `user_pt` from `va`, one reference per page. On `None` the
-/// pages mapped so far stay in `user_pt`, whose teardown releases them.
+/// On `None` the pages mapped so far stay. Teardown releases them.
 pub fn map(run: Run, user_pt: usize, va: usize) -> Option<()> {
     let perms = if run.exec {
         PagePerms { accessed: true, ..PagePerms::USER_RX }

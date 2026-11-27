@@ -1,28 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Partition allocation and time protection on aarch64 (`azos_arch_api::qos`).
-//!
-//! MPAM (Kconfig `A64_MPAM`; Arm ARM D7.7 and the MPAM supplement IHI 0099):
-//! the tag is PARTID_D (31:16) and PARTID_I (15:0) of `MPAM0_EL1` (EL0
-//! requests, `S3_0_C10_C5_1`) and `MPAM1_EL1` (EL1 requests, `S3_0_C10_C5_0`,
-//! bit 63 MPAMEN where EL1 owns it); PMG stays 0. `ID_AA64PFR0_EL1.MPAM`
-//! (43:40) or `ID_AA64PFR1_EL1.MPAM_frac` (19:16) says it exists, then
-//! `MPAMIDR_EL1` (`S3_0_C10_C4_4`, PARTID_MAX 15:0) and both tag registers
-//! are touched once under a private exception vector ([`probe`]): an EL2
-//! that traps them answers UNDEF, which reads as absent. A trap to EL3 does
-//! not come back; firmware must leave the registers to EL1.
-//!
-//! The controllers are the device tree's `arm,mpam-msc` nodes, each one
-//! programmed through `MPAMCFG_PART_SEL` (0x0100): its cache-portion bitmap
-//! `MPAMCFG_CPBM` (0x1000, `MPAMF_CPOR_IDR.CPBM_WD` 15:0 bits) where
-//! `MPAMF_IDR.HAS_CPOR_PART` (bit 25), and `MPAMCFG_MBW_MAX` (0x0208, a
-//! fraction in 15:0) where `HAS_MBW_PART` (bit 26) and Kconfig
-//! `QOS_BW_MAX_PCT` asks.
-//!
-//! Time protection (Kconfig `A64_SPECRES`): `CFP`, `DVP` and `CPP RCTX` (and
-//! `COSP RCTX` with FEAT_SPECRES2) for every ASID at EL0 and at EL1, then DSB
-//! and ISB. Set/way cache maintenance is not an L1D flush the architecture
-//! promises, so none is claimed.
+//! An EL2 trap of the MPAM registers reads as absent. A trap to EL3 does not return.
+//! Set/way cache maintenance is not an L1D flush the architecture promises, so none is claimed.
 
 use core::sync::atomic::{AtomicU16, AtomicU8, Ordering};
 
@@ -40,7 +19,7 @@ const IDR_HAS_MBW_PART: u64 = 1 << 26;
 const MBW_IDR_HAS_MAX: u32 = 1 << 11;
 const MPAM1_MPAMEN: u64 = 1 << 63;
 
-/// Does the CPU implement MPAM (any version)?
+/// `ID_AA64PFR0_EL1.MPAM` (43:40) or `ID_AA64PFR1_EL1.MPAM_frac` (19:16).
 pub const fn mpam_present(pfr0: u64, pfr1: u64) -> bool {
     (pfr0 >> 40) & 0xF != 0 || (pfr1 >> 16) & 0xF != 0
 }
@@ -60,13 +39,11 @@ pub const fn tag_word(partid: u16) -> u64 {
     (partid as u64) << 16 | partid as u64
 }
 
-/// What one MSC can do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Msc {
     pub partid_max: u16,
     /// Cache-portion bitmap width; 0: no cache-portion partitioning.
     pub cpbm_wd: u16,
-    /// Can it cap bandwidth (`MBW_MAX`)?
     pub mbw_max: bool,
 }
 
@@ -78,7 +55,6 @@ pub const fn msc_decode(idr: u64, cpor_idr: u32, mbw_idr: u32) -> Msc {
     }
 }
 
-/// Read an MSC's identification registers.
 pub fn msc_read(r: &impl Regs) -> Msc {
     let idr = r.read32(MPAMF_IDR) as u64 | (r.read32(MPAMF_IDR + 4) as u64) << 32;
     msc_decode(idr, r.read32(MPAMF_CPOR_IDR), r.read32(MPAMF_MBW_IDR))
@@ -90,7 +66,6 @@ pub const fn mbw_max_word(pct: u32) -> u32 {
     if v == 0 { 1 } else if v > 0xFFFF { 0xFFFF } else { v as u32 }
 }
 
-/// Give `partid` the cache portions of `mask` (and the bandwidth cap) on `r`.
 pub fn msc_configure(r: &impl Regs, m: Msc, partid: u16, mask: u64, bw_pct: u32) {
     r.write32(MPAMCFG_PART_SEL, partid as u32);
     let words = (m.cpbm_wd as usize).div_ceil(32);
@@ -107,7 +82,6 @@ pub fn msc_configure(r: &impl Regs, m: Msc, partid: u16, mask: u64, bw_pct: u32)
     }
 }
 
-/// Program every recorded MSC with the plan.
 pub fn apply_plan(ctl: &qos::MmioControllers, plan: &qos::Plan) {
     if plan.is_empty() {
         return;
@@ -128,7 +102,6 @@ pub fn apply_plan(ctl: &qos::MmioControllers, plan: &qos::Plan) {
     });
 }
 
-/// The device tree's `arm,mpam-msc` nodes, under A64_MPAM.
 pub fn dt_spec() -> Option<qos::DtSpec> {
     use azos_arch_api::isa::{aarch64::MPAM, ExtPolicy};
     MPAM.allowed().then_some(qos::DtSpec {
@@ -146,16 +119,13 @@ fn dt_read(base: usize, _ids: Option<u32>) -> Option<(u16, u16)> {
     (m.cpbm_wd != 0).then_some((m.cpbm_wd, m.partid_max))
 }
 
-/// The MSCs the boot recorded (`kernel/src/boot/qos.rs`).
 pub static CONTROLLERS: qos::MmioControllers = qos::MmioControllers::new();
 
 static PARTID_MAX: AtomicU16 = AtomicU16::new(0);
 static CAPS: AtomicU8 = AtomicU8::new(0);
 static SPECRES2: AtomicU8 = AtomicU8::new(0);
 
-/// Decide MPAM and the flush on the boot CPU. `probe` runs only when the
-/// policy allows MPAM and the ID registers report it, and answers
-/// `MPAMIDR_EL1` or `None` when an access trapped.
+/// `probe` runs only when policy allows MPAM and the ID registers report it. `None` means an access trapped.
 pub fn select(mpam_allowed: bool, mpam_id: bool, probe: impl FnOnce() -> Option<u64>, specres_allowed: bool, specres_level: u8) {
     let trapped = if cfg!(feature = "mpam-probe-trap-ignored-canary") { u16::MAX } else { 0 };
     let max = if mpam_allowed && mpam_id { probe().map_or(trapped, partid_max) } else { 0 };
@@ -185,8 +155,7 @@ pub fn caps() -> u8 {
     CAPS.load(Ordering::Relaxed)
 }
 
-/// Tag this CPU's EL0 and EL1 requests with `partid`. `false`, nothing
-/// written, past PARTID_MAX.
+/// Tag EL0 and EL1 with `partid`. `false`, and nothing written, past PARTID_MAX.
 pub fn set_tag(partid: u16) -> bool {
     let max = max_partition();
     if max == 0 || partid > max {
@@ -196,8 +165,7 @@ pub fn set_tag(partid: u16) -> bool {
     true
 }
 
-/// Invalidate the predictions of every ASID at EL0 and EL1 when `mask` asks
-/// for it and the CPU has FEAT_SPECRES; the bits that ran.
+/// Drop predictions for every ASID at EL0 and EL1 when `mask` asks and the CPU has FEAT_SPECRES. Returns the bits that ran.
 #[inline]
 pub fn flush(mask: u8) -> u8 {
     let run = mask & caps();
@@ -214,8 +182,7 @@ pub const fn rctx_operand(el: u64) -> u64 {
 
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 fn write_tag(w: u64) {
-    // SAFETY: reached only after `probe` touched both registers without a
-    // trap; the write changes which partition later accesses are charged to.
+    // SAFETY: reached only after `probe` touched both registers without a trap. The write changes which partition later accesses are charged to.
     unsafe {
         core::arch::asm!(
             "msr S3_0_C10_C5_1, {w}",
@@ -237,8 +204,7 @@ fn write_tag(w: u64) {
 fn restrict_predictions(cosp: bool) {
     for el in [0, 1] {
         let x = rctx_operand(el);
-        // SAFETY: FEAT_SPECRES is present (`caps`); the operations only drop
-        // predictions and touch no memory.
+        // SAFETY: FEAT_SPECRES is present (`caps`); the operations only drop predictions and touch no memory.
         unsafe {
             core::arch::asm!(
                 "sys #3, c7, c3, #4, {x}",
@@ -259,14 +225,11 @@ fn restrict_predictions(cosp: bool) {
 #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 fn restrict_predictions(_cosp: bool) {}
 
-/// One trap-safe read of `MPAMIDR_EL1` and read-and-write-back of both tag
-/// registers; `None` when one trapped.
+/// Trap-safe read of `MPAMIDR_EL1` and read-and-write-back of both tag registers. `None` when one trapped.
 pub fn probe() -> Option<u64> {
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
     {
-        // SAFETY: the routine masks DAIF, installs its own vector table,
-        // restores VBAR_EL1 and DAIF, and writes the tag registers back
-        // unchanged.
+        // SAFETY: the routine masks DAIF, installs its own vector table, restores VBAR_EL1 and DAIF, and writes the tag registers back unchanged.
         let r = unsafe { azos_mpam_probe() };
         (r.ok != 0).then_some(r.value)
     }
@@ -283,10 +246,7 @@ struct ProbeRead {
     value: u64,
 }
 
-// `azos_mpam_probe() -> (x0 = 1 read / 0 trapped, x1 = MPAMIDR_EL1)`. Only a
-// current-EL synchronous vector (0x000 with SP_EL0, 0x200 with SP_ELx) is
-// reached (DAIF is masked); it zeroes x0 and resumes at
-// `azos_mpam_probe_done`. Clobbers x9-x13.
+// x0 = 1 read / 0 trapped, x1 = MPAMIDR_EL1. Sync vectors at 0x000 (SP_EL0) and 0x200 (SP_ELx) zero x0 and resume at `azos_mpam_probe_done`.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 core::arch::global_asm!(
     ".pushsection .text.azos_mpam_probe, \"ax\"",

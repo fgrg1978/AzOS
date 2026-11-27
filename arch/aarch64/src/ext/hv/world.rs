@@ -1,29 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The world switch's data: the block one vCPU's entry reads and its exit
-//! writes, and everything about it that is arithmetic.
-//!
-//! The host kernel runs at EL1 under the resident EL2 stub ([`super::stub`]).
-//! Entering a guest is an `HVC` from the host into the stub with the physical
-//! address of a [`Block`]; the stub saves the host's EL1 state into the
-//! block, loads the guest's, and `eret`s to the guest's EL1. Any exception
-//! the guest takes to EL2 (a trap, a physical interrupt) saves the guest into
-//! the block, restores the host and `eret`s back to the instruction after the
-//! `HVC`. So the block is the whole interface between Rust and the assembly:
-//! [`Block`]'s field offsets are the assembly's (`stub.rs` takes them with
-//! `offset_of!`), and what is checked here is checked for both.
-//!
-//! The stub runs with its MMU off, so it reaches the block by physical
-//! address and as Device memory; the host cleans the block to the point of
-//! coherency before the `HVC` and invalidates it after (`vcpu.rs`). Nothing
-//! in the block is shared between vCPUs or harts: it is the vCPU's, used by
-//! the one thread that runs it.
-//!
-//! What is here is pure and runs under the host tests: building the block of
-//! a vCPU that has not run ([`Block::start`]), putting the answer to an
-//! emulated device access into it ([`Block::complete`]), reading why the
-//! guest stopped ([`Block::after_exit`]), and the ID-register decisions
-//! ([`features_from_ids`], [`gic_v3_sysregs`]).
+//! The vCPU block the EL2 stub reads and writes. Offsets here are the assembly's. The stub sees the block as physical Device memory.
 
 use core::mem::{offset_of, size_of};
 
@@ -33,8 +10,7 @@ use super::vgic::MAX_LRS;
 use super::vtimer::Cnthctl;
 use super::{decode_esr, psci};
 
-/// EL1 system registers, in the order `stub.rs` saves and loads
-/// them (pairs, so the assembly uses `stp` / `ldp`).
+/// Pairs, in the order the stub's `stp` / `ldp` uses.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct El1 {
@@ -64,19 +40,16 @@ pub struct El1 {
     pub cntkctl: u64,
     pub mdscr: u64,
     pub _pad: u64,
-    /// The pointer-authentication keys (`APIA`, `APIB`, `APDA`, `APDB`, `APGA`;
-    /// low then high word each), saved only on a CPU that has them
-    /// ([`feat::PAUTH`]).
+    /// `APIA`, `APIB`, `APDA`, `APDB`, `APGA`, low word then high. Saved only when [`feat::PAUTH`] is set.
     pub pac: [u64; 10],
 }
 
-/// What the stub keeps of the host while a guest runs. Written and read by
-/// the stub alone.
+/// Host state while a guest runs. Only the stub reads or writes it.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Host {
     pub el1: El1,
-    /// `ELR_EL2` / `SPSR_EL2` of the `HVC`: where the host resumes.
+    /// `ELR_EL2` of the `HVC`. `spsr` is the matching `SPSR_EL2`.
     pub elr: u64,
     pub spsr: u64,
     pub hcr: u64,
@@ -92,17 +65,16 @@ pub struct Host {
     pub fp: [u128; 32],
 }
 
-/// The vCPU block. `align(64)`: a cache line, so cleaning and invalidating
-/// it never touches a neighbour.
+/// One cache line, so cleaning the block does not touch a neighbour.
 #[repr(C, align(64))]
 pub struct Block {
-    /// The guest's `x0`..`x30` (`gpr[31]` pads the array to whole pairs).
+    /// Guest `x0`..`x30`. `gpr[31]` pads the array to whole pairs.
     pub gpr: [u64; 32],
-    /// `ELR_EL2` / `SPSR_EL2` the guest resumes with, and has when it stops.
+    /// `ELR_EL2` the guest resumes at. `pstate` is `SPSR_EL2`.
     pub pc: u64,
     pub pstate: u64,
 
-    /// `ESR_EL2` of the trap, or [`RAW_ARM_IRQ`] for a physical interrupt.
+    /// `ESR_EL2`, or [`RAW_ARM_IRQ`] when the exit is a physical interrupt.
     pub esr: u64,
     pub far: u64,
     pub hpfar: u64,
@@ -118,19 +90,18 @@ pub struct Block {
     pub cnthctl: u64,
     pub ich_hcr: u64,
     pub ich_vmcr: u64,
-    /// List registers the CPU interface has.
+    /// How many list registers this CPU interface has.
     pub nlr: u64,
-    /// `ICH_VTR_EL2.PREbits` (the field: bits minus one).
+    /// `ICH_VTR_EL2.PREbits`, the field itself: bits minus one.
     pub prebits: u64,
-    /// [`feat`] bits.
+
     pub feat: u64,
-    /// The guest's virtual timer, loaded before the entry and read back at the exit.
+    /// Guest virtual timer. Loaded on entry, read back on exit.
     pub cntv_ctl: u64,
     pub cntv_cval: u64,
     pub _r1: u64,
 
-    /// `ICH_LR<n>_EL2` and the active-priority registers: loaded before the
-    /// entry, read back at the exit.
+    /// `ICH_LR<n>_EL2`. `ap0r` / `ap1r` follow. Loaded on entry, read back on exit.
     pub lr: [u64; MAX_LRS],
     pub ap0r: [u64; 4],
     pub ap1r: [u64; 4],
@@ -143,7 +114,7 @@ pub struct Block {
     pub host: Host,
 }
 
-/// Byte offsets the assembly uses.
+/// Byte offsets the stub's assembly uses.
 pub mod off {
     use super::{offset_of, Block, Host};
 
@@ -209,18 +180,17 @@ const _: () = {
     assert!(size_of::<Block>() % 64 == 0);
 };
 
-/// CPU features the stub needs and Rust reads from the ID registers
-/// ([`features_from_ids`]); `Block::feat`.
+/// Bits of `Block::feat`.
 pub mod feat {
-    /// Pointer authentication: the keys are swapped and the guest may use them.
+    /// Keys are swapped and the guest may use them.
     pub const PAUTH: u64 = 1 << 0;
-    /// SVE: the guest's use of it traps (the host keeps its state).
+    /// Guest SVE traps. The host keeps no SVE state.
     pub const SVE: u64 = 1 << 1;
-    /// SME: likewise.
+    /// Guest SME traps. The host keeps no SME state.
     pub const SME: u64 = 1 << 2;
 }
 
-/// `ID_AA64ISAR1_EL1`, `ID_AA64PFR0_EL1` and `ID_AA64PFR1_EL1` to [`feat`] bits.
+/// [`feat`] bits from `ID_AA64ISAR1_EL1`, `ID_AA64PFR0_EL1` and `ID_AA64PFR1_EL1`.
 pub const fn features_from_ids(isar1: u64, pfr0: u64, pfr1: u64) -> u64 {
     // APA [7:4], API [11:8]: address authentication; GPA [27:24], GPI [31:28]: generic.
     let pauth = (isar1 & 0xFF0) != 0 || (isar1 & 0xFF00_0000) != 0;
@@ -229,32 +199,27 @@ pub const fn features_from_ids(isar1: u64, pfr0: u64, pfr1: u64) -> u64 {
     (pauth as u64) * feat::PAUTH | (sve as u64) * feat::SVE | (sme as u64) * feat::SME
 }
 
-/// Does the CPU have the GICv3 system-register interface the stub and the
-/// list-register model need (`ID_AA64PFR0_EL1.GIC` is 1 or more)? A GICv2
-/// machine (GIC-400) injects through memory-mapped `GICH` registers instead,
-/// which this does not drive: a guest is refused there.
+/// `ID_AA64PFR0_EL1.GIC` is 1 or more. A GICv2 machine is refused. This does not drive `GICH`.
 pub const fn gic_v3_sysregs(pfr0: u64) -> bool {
     (pfr0 >> 24) & 0xF != 0
 }
 
-/// `HCR_EL2` bits.
 pub mod hcr {
     /// Stage-2 translation.
     pub const VM: u64 = 1 << 0;
-    /// Set/way cache maintenance is upgraded to clean + invalidate.
+    /// Set/way maintenance is upgraded to clean and invalidate.
     pub const SWIO: u64 = 1 << 1;
     /// Physical FIQ, IRQ and SError are taken to EL2 while the guest runs.
     pub const FMO: u64 = 1 << 3;
     pub const IMO: u64 = 1 << 4;
     pub const AMO: u64 = 1 << 5;
-    /// Barriers and TLB / cache maintenance of the guest are broadcast: a
-    /// vCPU moves between CPUs, so its local operations cannot stay local.
+    /// Broadcast guest barriers and maintenance. A vCPU moves between CPUs, so a local op cannot stay local.
     pub const FB: u64 = 1 << 9;
-    /// Barrier-shareability upgrade: inner shareable.
+    /// Upgrade barrier shareability to inner shareable.
     pub const BSU_IS: u64 = 1 << 10;
-    /// `WFI` traps (the guest's idle is the host's to schedule).
+    /// `WFI` traps. The guest's idle is the host's to schedule.
     pub const TWI: u64 = 1 << 13;
-    /// `SMC` traps (the guest's PSCI is emulated, never sent to the firmware).
+    /// `SMC` traps. Guest PSCI is emulated and is not sent to firmware.
     pub const TSC: u64 = 1 << 19;
     /// EL1 is AArch64.
     pub const RW: u64 = 1 << 31;
@@ -262,23 +227,20 @@ pub mod hcr {
     pub const APK: u64 = 1 << 40;
     pub const API: u64 = 1 << 41;
 
-    /// The host: EL1 AArch64, nothing trapped, no stage 2
-    /// (what `_azos_drop_to_el1` leaves).
+    /// What `_azos_drop_to_el1` leaves: EL1 AArch64, nothing trapped, no stage 2.
     pub const HOST: u64 = RW;
 
-    /// The guest's `HCR_EL2` on a CPU with `features` ([`super::feat`]).
     pub const fn guest(features: u64) -> u64 {
         let base = RW | VM | SWIO | FMO | IMO | AMO | FB | BSU_IS | TWI | TSC;
         if features & super::feat::PAUTH != 0 { base | APK | API } else { base }
     }
 }
 
-/// `CPTR_EL2` (E2H = 0): the RES1 bits the boot trampoline writes, and the
-/// traps a guest runs under.
+/// `CPTR_EL2` with E2H clear: RES1 bits, plus the traps a guest runs under.
 pub mod cptr {
-    /// `_azos_drop_to_el1`'s value: RES1 bits only, nothing trapped.
+    /// RES1 bits only, nothing trapped. The word `_azos_drop_to_el1` writes.
     pub const HOST: u64 = 0x22FF;
-    /// SVE and SME accesses trap: the host keeps no state for them.
+    /// SVE traps. The host keeps no SVE state. `TSM` is the same for SME.
     pub const TZ: u64 = 1 << 8;
     pub const TSM: u64 = 1 << 12;
 
@@ -294,47 +256,34 @@ pub mod cptr {
     }
 }
 
-/// `MDCR_EL2` for a guest: every performance-monitor register traps, because
-/// the cycle counter is the host's (the wcet and trace stamps read it) and a
-/// guest's write to `PMCR_EL0` or `PMCNTENCLR_EL0` would stop it. The traps
-/// are answered as a PMU with no counters ([`pmu_trap`]).
+/// Every performance-monitor register traps. The cycle counter is the host's. A guest write to `PMCR_EL0` or `PMCNTENCLR_EL0` would stop it.
 pub const MDCR_GUEST: u64 = (1 << 6) | (1 << 5);
 
-/// `PSTATE` of a guest at its first instruction: EL1h, D A I F masked.
+/// First guest instruction: EL1h, DAIF masked.
 pub const PSTATE_EL1H_MASKED: u64 = 0x3C5;
 
-/// `SCTLR_EL1` of a vCPU that has not run: the architecture's RES1 and
-/// reserved bits, MMU and caches off, EL0 given nothing it could keep across
-/// tasks: the host's boot word (`sysregs::SCTLR_EL1_BOOT`, which asserts the
-/// two agree; a literal here because the host tests include this file alone).
+/// RES1, MMU and caches off. A literal of `sysregs::SCTLR_EL1_BOOT`: host tests compile this file alone.
 pub const SCTLR_EL1_RESET: u64 = 0x30D5_0838;
 
-/// `CPACR_EL1` of a vCPU that has not run: FP and SIMD usable at EL1 and EL0.
+/// FP and SIMD usable at EL1 and EL0.
 pub const CPACR_EL1_RESET: u64 = 0x30_0000;
 
-/// Everything the first entry of a vCPU needs.
 #[derive(Copy, Clone, Debug)]
 pub struct Start {
-    /// The vCPU's index in its VM (its MPIDR, [`psci::mpidr_of`]).
+    /// Index in the VM. Becomes MPIDR via [`psci::mpidr_of`].
     pub vcpu: u8,
     pub entry_pc: u64,
     pub entry_arg: u64,
-    /// `VTTBR_EL2` and `VTCR_EL2` of the VM.
     pub vttbr: u64,
     pub vtcr: u64,
-    /// The VM's `CNTVOFF_EL2`.
     pub cntvoff: u64,
-    /// List registers and `ICH_VTR_EL2.PREbits` of the CPU interface.
+    /// How many list registers the CPU interface has. `prebits` is `ICH_VTR_EL2.PREbits`.
     pub nlr: usize,
     pub prebits: u64,
     pub features: u64,
 }
 
 impl Block {
-    /// Make this the block of a vCPU about to run for the first time: the
-    /// registers the architecture resets, `x0` the boot argument, the PC the
-    /// entry, and the controls of a guest ([`hcr::guest`], [`cptr::guest`],
-    /// stage 2, the VM's clock offset, the vCPU's MPIDR).
     pub fn start(&mut self, s: &Start) {
         // SAFETY: every field is an integer or an array of them: all-zero is valid.
         unsafe { core::ptr::write_bytes(self as *mut Block, 0, 1) };
@@ -356,10 +305,7 @@ impl Block {
         self.feat = s.features;
     }
 
-    /// The answer to the device access the guest is waiting for: a load's
-    /// value goes to its register, sign-extended and width-limited as the
-    /// instruction asked (`ESR_EL2.ISS` of the access that stopped it, still
-    /// in [`Block::esr`]), and the guest resumes after the instruction.
+    /// A load's value goes to its register, sign-extended as `ESR_EL2.ISS` asks, and the guest steps past the instruction.
     pub fn complete(&mut self, done: MmioDone) {
         let a = done.access;
         if !a.write && a.reg < 31 {
@@ -382,14 +328,12 @@ impl Block {
         self.pc = self.pc.wrapping_add(a.insn_len as u64);
     }
 
-    /// Read the exit the stub recorded. `Step::Resume` is an exit this layer
-    /// answered itself (the guest runs on at once); `Step::Report` is the
-    /// exit for the monitor, with `mmio_value` set when it is a store.
+    /// `Resume` was handled here. `Report` goes to the monitor, and a store sets `mmio_value`.
     pub fn after_exit(&mut self, mmio_value: &mut u64) -> Step {
         let exit = decode_esr(self.esr, self.far, self.hpfar);
         match exit {
             Exit::Wait => {
-                // `ELR_EL2` is the `WFI` itself: the guest resumes after it.
+                // `ELR_EL2` points at the `WFI`, so the guest resumes at the next instruction.
                 self.pc = self.pc.wrapping_add(4);
                 Step::Report(exit)
             }
@@ -414,28 +358,22 @@ impl Block {
         }
     }
 
-    /// Is the last exit a physical interrupt (`RAW_ARM_IRQ`)?
     pub fn exit_was_irq(&self) -> bool {
         self.esr == RAW_ARM_IRQ
     }
 }
 
-/// What the layer above does with an exit.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Answered here: enter again.
+    /// Handled here. Enter the guest again.
     Resume,
-    /// For the monitor.
+    /// Hand to the monitor.
     Report(Exit),
 }
 
 pub use super::sysreg::{sysreg_trap, SysregTrap};
 
-/// A trapped access to a performance-monitor register ([`MDCR_GUEST`]):
-/// `PMCR_EL0` .. `PMOVSSET_EL0` (`CRn` 9, `CRm` 12..14, `Op1` 3, and the
-/// `EL1` interrupt-enable pair and `PMMIR_EL1` at `Op1` 0), `PMEVCNTR<n>_EL0`
-/// / `PMEVTYPER<n>_EL0` / `PMCCFILTR_EL0` (`CRn` 14, `CRm` 8..15). The
-/// guest sees a PMU with no counters: reads zero, writes are dropped.
+/// `PMCR_EL0`..`PMOVSSET_EL0` (`CRn` 9, `CRm` 12..14, `Op1` 3, and the `EL1` enable pair and `PMMIR_EL1` at `Op1` 0) and `PMEVCNTR<n>_EL0` / `PMEVTYPER<n>_EL0` / `PMCCFILTR_EL0` (`CRn` 14, `CRm` 8..15). The guest sees a PMU with no counters.
 pub const fn pmu_trap(esr: u64) -> Option<SysregTrap> {
     let Some(t) = sysreg_trap(esr) else { return None };
     if t.op0 != 3 {
@@ -446,8 +384,7 @@ pub const fn pmu_trap(esr: u64) -> Option<SysregTrap> {
     if pm_block || pm_events { Some(t) } else { None }
 }
 
-/// The `ESR_EL2` of an `HVC` / `SMC`: which of the two stopped the guest
-/// (`SMC` leaves `ELR_EL2` on the instruction, `HVC` after it).
+/// EC of an `SMC`. `SMC` leaves `ELR_EL2` on the instruction. `HVC` leaves it after.
 pub const fn is_smc(esr: u64) -> bool {
     (esr >> 26) & 0x3F == 0x17
 }

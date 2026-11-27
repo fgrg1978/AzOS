@@ -1,45 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The allocator engine: Scudo's shape over a small [`Sys`] trait.
-//!
-//! * **Size classes.** A request up to [`MAX_SMALL`] bytes is served from a
-//!   *slot* of one of [`NCLASS`] sizes. A class takes a block of anonymous
-//!   memory from the kernel when it runs out (`Config::block_bytes`) and cuts
-//!   it into slots; blocks are never returned. Bigger requests get a mapping
-//!   of their own, unmapped on free.
-//! * **Randomized placement** (`Config::randomize`, needs kernel entropy).
-//!   Which free slot an allocation takes (a random one of the first [`HOPS`]
-//!   of the class's free list, or one of the fresh slots of a shuffled
-//!   window), where a large allocation sits inside its pages, and which
-//!   quarantined chunk leaves first.
-//! * **Chunk headers.** Every chunk is preceded by 16 bytes: size, class,
-//!   state (allocated / quarantined / available), the distance back to the
-//!   slot start, and a 32-bit checksum keyed with a secret cookie over the
-//!   header and the chunk's own address. A free of a pointer that is not a
-//!   chunk, of a chunk already freed (still quarantined, or free), of a
-//!   chunk whose header was overwritten, or with the wrong size is a
-//!   [`Fault`], reported through [`Sys::fault`], which does not return.
-//! * **Quarantine** (`Config::quarantine_bytes`). A freed small chunk is held
-//!   back, header in the quarantined state, until the byte budget or the
-//!   table is full. With `Config::poison` its first [`POISON_SPAN`] bytes are
-//!   filled and checked when it leaves: a write through a stale pointer is a
-//!   fault. The free list links are masked with the cookie (safe-linking) and
-//!   checked against the block table on every hop.
-//! * **Pressure.** When the heap is about to take a block from the system it
-//!   asks [`Sys::pressure`] whether the program is under memory pressure now
-//!   (the kernel's last `PORT_EVENT_PRESSURE` for its Domain said warning, a
-//!   Domain over its high watermark, or worse), and if so [`Heap::trim`]s first: the whole quarantine goes to the free
-//!   lists (poison checked on the way, as any eviction), so the chunks held
-//!   back for hardening are reused instead of a new block being mapped. The
-//!   quarantine is the only memory this engine holds back: blocks are never
-//!   returned (the kernel's `mmap` only moves the break up) and a large
-//!   allocation is unmapped at its free.
-//! * **Guard pages** (`Config::guard`). Blocks and large allocations are
-//!   mapped by [`Sys::map`] between two reserved, unmapped pages.
-//!
-//! The engine never touches memory it did not get from [`Sys::map`]: a
-//! pointer handed to [`Heap::free`] is looked up in the mapping table before
-//! anything is read through it.
+//! Slots up to `MAX_SMALL`, then a private mapping. Headers carry a cookie checksum. A freed small chunk waits in quarantine until the budget or a pressure `trim`, and poison is checked when it leaves.
+//! A free is looked up in the mapping table before any read. Blocks stay mapped. Large mappings are unmapped on free. Guard pages, when configured, sit unmapped on both sides.
 
 use core::mem::size_of;
 
@@ -314,7 +276,6 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         self.cfg
     }
 
-    // ── fault, entropy ──────────────────────────────────────────────────────
 
     #[cold]
     fn raise(&mut self, kind: Fault, addr: usize) -> ! {
@@ -376,7 +337,6 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         ((self.next_u64() >> 32) as u128 * n as u128 >> 32) as usize % n
     }
 
-    // ── headers ─────────────────────────────────────────────────────────────
 
     fn csum(&self, p: usize, w0: u64, front: u32) -> u32 {
         let h = mix(mix(self.cookie ^ p as u64) ^ w0) ^ (front as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -404,7 +364,6 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         Some(Hdr { size: (w0 & 0xffff_ffff_ffff) as usize, class: (w0 >> 48) as u8, state: (w0 >> 56) as u8, front })
     }
 
-    // ── the mapping table ───────────────────────────────────────────────────
 
     /// Index of the mapping holding `a`.
     fn find_map(&self, a: usize) -> Option<usize> {
@@ -441,7 +400,6 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         }
     }
 
-    // ── allocation ──────────────────────────────────────────────────────────
 
     /// `size` bytes aligned to `align` (a power of two, at most the page
     /// size), or null: out of memory, a mapping table full, or a request the
@@ -613,7 +571,6 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         p
     }
 
-    // ── free ────────────────────────────────────────────────────────────────
 
     /// Release a chunk. `size`, when known (a `Layout`), must be the one it
     /// was allocated with. A pointer this heap did not hand out, or hands out

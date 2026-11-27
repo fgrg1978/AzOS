@@ -1,25 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Anonymous object behind a private `mmap`: its slots, owned by one address
-//! space and reached only through that space's mappings.
-//!
-//! The page mapped at `va` is `va >> PAGE_SHIFT`. One mapper, so a neighbour
-//! continues the same pages; a page no mapping covers is `Empty`.
-//!
-//! [`SLOTS_INLINE`] words live in the object. The rest sit in chunk pages:
-//! the first [`NEAR`] chunks through pointers here, a window of [`PER_CHUNK`]
-//! chunks around that through one directory. Chunks are charged with
-//! [`TableCharge::Take`] (not part of the reservation), so a touch past the
-//! Domain limit is refused. A mapping outside [`AnonObj::holds`] gets its own
-//! object. An absent chunk is a run of `Empty` slots.
-//!
-//! The space's lock is the object's lock, and is what keeps it alive. Two
-//! exceptions write without it: `munmap` emptying slots no mapping names, and
-//! a fork writing the child's object before any task runs on it. Chunks are
-//! allocated before the lock and installed under it ([`Spare`]).
-//!
-//! A `Frame` slot and its leaf name the same frame. The object never frees a
-//! frame; `munmap` and address-space teardown do, so a frame is freed once.
+//! Slots past `SLOTS_INLINE` live in chunk pages charged with `TableCharge::Take`, not the reservation. A touch past the Domain limit is refused.
+//! The space lock is the object's lock. `munmap` of slots no mapping names, and a fork of the child's object, write without it. The object never frees a frame.
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 

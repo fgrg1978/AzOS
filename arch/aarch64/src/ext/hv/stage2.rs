@@ -1,32 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Stage-2 translation (IPA to PA) for a guest: the `VTCR_EL2` / `VTTBR_EL2`
-//! values, the stage-2 descriptor encoder, and a table mapper over the frames
-//! of a `MemObj`. Pure: no instruction is here, so the host tests
-//! (`tests/host/arch-tests`) run all of it.
-//!
-//! Stage 2 always uses the 4 KiB granule, whatever granule the kernel's own
-//! stage 1 runs (`PAGE_SHIFT`): a guest's view of memory does not follow the
-//! host's page size, and a host frame of 16 or 64 KiB is simply 4 or 16
-//! consecutive stage-2 pages ([`Stage2::map_frames`]).
-//!
-//! The IPA size picks the start level and the number of concatenated root
-//! tables, as the VMSAv8-64 rules for a 4 KiB granule (without FEAT_LPA2):
-//! up to 34 bits start at level 2 (at most 16 tables), up to 43 bits at
-//! level 1 (at most 16), up to 48 bits at level 0 (one). 40 bits, the usual
-//! guest, is level 1 with two tables: an 8 KiB root aligned to 8 KiB.
-//!
-//! Nothing here turns stage 2 on (`HCR_EL2.VM` is the run loop's); the values
-//! are built, written to `VTCR_EL2` / `VTTBR_EL2` and enabled together by
-//! whoever enters a guest.
+//! Stage-2 is always a 4 KiB granule, whatever the host page size (no FEAT_LPA2).
+//! `HCR_EL2.VM` is not set here.
 
-/// Stage-2 page size (the 4 KiB granule).
 pub const S2_PAGE: u64 = 4096;
-/// Descriptors per 4 KiB table.
 pub const S2_ENTRIES: u64 = 512;
-/// Smallest and largest IPA width [`VtcrConfig::new`] accepts.
 pub const IPA_BITS_MIN: u8 = 32;
-/// See [`IPA_BITS_MIN`]; 52 bits would need FEAT_LPA2.
+/// 52 bits would need FEAT_LPA2.
 pub const IPA_BITS_MAX: u8 = 48;
 
 /// Output-address bits `[47:12]` of a descriptor (no FEAT_LPA).
@@ -46,7 +26,6 @@ const D_XN0: u64 = 1 << 53;
 /// `SH` field: inner shareable, for Normal memory.
 const SH_INNER: u64 = 0b11;
 
-/// Why a stage-2 operation refused.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum S2Error {
     /// An IPA width outside `IPA_BITS_MIN..=IPA_BITS_MAX`, or beyond the
@@ -74,9 +53,7 @@ pub enum S2Error {
     NoMemory,
 }
 
-/// Memory type of a stage-2 mapping (`MemAttr[3:0]`, without FEAT_S2FWB):
-/// the result combines with the guest's own stage-1 attribute, the more
-/// restrictive of the two winning.
+/// `MemAttr[3:0]` without FEAT_S2FWB. The more restrictive of this and stage 1 wins.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MemType {
     /// Device-nGnRnE.
@@ -149,13 +126,11 @@ impl S2Attrs {
     pub const MMIO: S2Attrs = S2Attrs { read: true, write: true, exec: false, mem: MemType::DeviceNgnre, only: ExecOnly::Both };
 }
 
-/// Bytes covered by one leaf at `level` (4 KiB granule).
 pub const fn level_size(level: u8) -> u64 {
     1u64 << (12 + 9 * (3 - level as u32))
 }
 
-/// The leaf descriptor for `pa` at `level` (3: page, 2: 2 MiB block, 1:
-/// 1 GiB block). AF is always set: nothing here takes access-flag faults.
+/// AF is always set: nothing here takes access-flag faults.
 pub const fn leaf_desc(pa: u64, level: u8, a: S2Attrs) -> Result<u64, S2Error> {
     if level < 1 || level > 3 {
         return Err(S2Error::BadLevel);
@@ -198,7 +173,6 @@ pub const fn table_desc(next_pa: u64) -> Result<u64, S2Error> {
     Ok(D_VALID | D_TABLE_OR_PAGE | (next_pa & ADDR_MASK))
 }
 
-/// Descriptor bit 0.
 pub const fn desc_valid(d: u64) -> bool {
     d & D_VALID != 0
 }
@@ -208,7 +182,6 @@ pub const fn desc_is_table(d: u64, level: u8) -> bool {
     level < 3 && d & (D_VALID | D_TABLE_OR_PAGE) == (D_VALID | D_TABLE_OR_PAGE)
 }
 
-/// Output address of a valid descriptor.
 pub const fn desc_pa(d: u64) -> u64 {
     d & ADDR_MASK
 }
@@ -267,12 +240,10 @@ impl VtcrConfig {
         }
     }
 
-    /// The guest's IPA width.
     pub const fn ipa_bits(self) -> u8 {
         self.ipa_bits
     }
 
-    /// Level the walk starts at.
     pub const fn start_level(self) -> u8 {
         if self.ipa_bits <= 34 {
             2
@@ -307,7 +278,6 @@ impl VtcrConfig {
         (2 - self.start_level()) as u64
     }
 
-    /// The `VTCR_EL2` value.
     pub const fn value(self) -> u64 {
         let t0sz = (64 - self.ipa_bits) as u64;
         t0sz
@@ -347,7 +317,6 @@ pub trait TableMem {
     fn write(&mut self, entry_pa: u64, desc: u64);
 }
 
-/// One guest's stage-2 tables.
 pub struct Stage2<'a, M: TableMem> {
     cfg: VtcrConfig,
     root: u64,
@@ -355,7 +324,6 @@ pub struct Stage2<'a, M: TableMem> {
 }
 
 impl<'a, M: TableMem> Stage2<'a, M> {
-    /// Allocate the root (all of its concatenated tables) from `mem`.
     pub fn new(cfg: VtcrConfig, mem: &'a mut M) -> Result<Self, S2Error> {
         let root = mem.alloc_tables(cfg.root_tables()).ok_or(S2Error::NoMemory)?;
         if root & (cfg.root_align() - 1) != 0 {
@@ -364,17 +332,14 @@ impl<'a, M: TableMem> Stage2<'a, M> {
         Ok(Stage2 { cfg, root, mem })
     }
 
-    /// The tables already at `root` (built by `new` earlier).
     pub fn attach(cfg: VtcrConfig, root: u64, mem: &'a mut M) -> Self {
         Stage2 { cfg, root, mem }
     }
 
-    /// Physical address of the root.
     pub fn root(&self) -> u64 {
         self.root
     }
 
-    /// The `VTCR_EL2` / `VTTBR_EL2` pair for `vmid`.
     pub fn registers(&self, vmid: u16) -> Result<(u64, u64), S2Error> {
         Ok((self.cfg.value(), self.cfg.vttbr(self.root, vmid)?))
     }
@@ -433,7 +398,6 @@ impl<'a, M: TableMem> Stage2<'a, M> {
         }
     }
 
-    /// Map one 4 KiB page.
     pub fn map_page(&mut self, ipa: u64, pa: u64, a: S2Attrs) -> Result<(), S2Error> {
         self.map_leaf(ipa, pa, 3, a)
     }
@@ -497,10 +461,7 @@ impl<'a, M: TableMem> Stage2<'a, M> {
         Ok(())
     }
 
-    /// Unmap the 4 KiB page at `ipa`; returns the host address it mapped.
-    /// The caller invalidates the TLB (`TLBI IPAS2E1IS`) before reusing it.
-    /// Rewrite the permissions of the page mapped at `ipa` (a level-3 leaf;
-    /// one inside a block is refused). The caller invalidates the TLB.
+    /// Level-3 leaf only. A block is refused. The caller does the TLBI.
     pub fn set_page_attrs(&mut self, ipa: u64, a: S2Attrs) -> Result<(), S2Error> {
         self.check_ipa(ipa)?;
         let mut table = self.root;
@@ -545,12 +506,7 @@ impl<'a, M: TableMem> Stage2<'a, M> {
         }
     }
 
-    /// Make the leaf that maps `ipa` a 4 KiB page, splitting the blocks above
-    /// it one level at a time with break-before-make: the block entry is
-    /// invalidated and `broke` runs (the caller's TLB invalidate and barrier)
-    /// before the table that replaces it is written. The children repeat the
-    /// block's attributes, so only the entry's validity changes while it is
-    /// split. A leaf this encoder did not produce is refused as `Overlap`.
+    /// Break-before-make: the block is cleared and `broke` runs before the replacement table is published.
     pub fn split_to_page(&mut self, ipa: u64, broke: &mut dyn FnMut(u64)) -> Result<(), S2Error> {
         self.check_ipa(ipa)?;
         let mut table = self.root;
@@ -584,7 +540,6 @@ impl<'a, M: TableMem> Stage2<'a, M> {
         }
     }
 
-    /// Software walk: the host address and attributes `ipa` resolves to.
     pub fn translate(&self, ipa: u64) -> Option<(u64, S2Attrs)> {
         if self.check_ipa(ipa).is_err() {
             return None;

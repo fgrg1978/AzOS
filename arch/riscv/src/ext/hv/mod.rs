@@ -1,22 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! H-extension primitives. The kernel runs in HS-mode. A guest runs in VS
-//! or VU: its `vsatp` plus G-stage ([`gstage`]), guest-physical to
-//! host-physical. The vCPU loop, MMIO and the guest map live in `azos_hv`;
-//! guest floating-point state is not provided. Arithmetic is host-tested;
-//! CSR touches are `cfg(target_arch = "riscv64")`.
-//!
-//! | file | holds |
-//! |------|--------|
-//! | [`csr`] | CSR addresses and fields |
-//! | [`probe`] | device-tree `h` plus a trap-safe `hstatus` access |
-//! | [`gstage`] | PTE encoder, `hgatp`, Sv39x4/Sv48x4, `hfence.gvma` |
-//! | [`vscsr`] | `vs*` and per-VM control CSRs |
-//! | [`enter`] | VS entry (`hstatus.SPV`, `sret`) and the exit vector |
-//! | [`guest`] | one vCPU's `Hypervisor::enter` |
-//! | [`fault`] | `scause` / `htval` / `htinst` |
-//! | [`inject`] | `hvip`, `vstimecmp`, AIA guest files |
-//! | [`sbi`] | BASE, TIME, IPI, RFENCE, HSM, SRST |
+//! H-extension primitives. The kernel is HS. A guest is VS or VU: `vsatp` plus G-stage. Guest FP is not provided.
 
 pub mod csr;
 pub mod enter;
@@ -37,17 +21,12 @@ use enter::GuestFrame;
 use fault::{FaultInsn, MemKind};
 use gstage::{GPerms, GStage, MapError, Mode, PageSize};
 
-/// The monitor's mode: Sv39x4, 41 bits of guest-physical space (a guest of
-/// 2 TiB is not a thing a device runs). Sv48x4 is a mode `hgatp` may refuse;
-/// moving to it is a [`gstage::mode_supported`] probe and a new constant.
+/// Sv39x4, 41 bits of guest-physical space. Sv48x4 is a mode `hgatp` may refuse; moving to it is a [`gstage::mode_supported`] probe and a new constant.
 const MODE: Mode = Mode::Sv39x4;
 
-/// The [`Hypervisor`] of the H extension.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HvImpl;
 
-/// Table memory over the cross-ISA trait: a table is addressed by its
-/// host-physical base and an entry index.
 struct Tables<'a>(&'a mut dyn StageTableMem);
 
 impl gstage::TableMem for Tables<'_> {
@@ -79,9 +58,7 @@ impl gstage::TableMem for View<'_> {
     fn write(&mut self, _table: u64, _index: usize, _pte: u64) {}
 }
 
-/// Hands out one root, once: `GStage` keeps no state but its root and mode
-/// and has no constructor from them, so a table made earlier is picked up
-/// again by "allocating" its root.
+/// `GStage` has no constructor from a root, so a table made earlier is picked up by "allocating" that root once.
 struct Reattach(u64);
 
 impl gstage::TableMem for Reattach {
@@ -181,9 +158,7 @@ impl Hypervisor for HvImpl {
         if inject::wiring().sstc && serve_sstc_timer(ctx) {
             return HypercallOutcome::Served;
         }
-        // SAFETY: `GuestFrame` is `repr(C)` plain words that fit, and are no
-        // more aligned than, `ctx.frame` (asserted above); an all-zero frame
-        // is a valid one.
+        // SAFETY: `GuestFrame` is `repr(C)` plain words that fit, and are no more aligned than, `ctx.frame` (asserted above); an all-zero frame is a valid one.
         let frame = unsafe { &mut *(ctx.frame.as_mut_ptr() as *mut GuestFrame) };
         sbi::serve(frame, ctx.vcpu as usize, host)
     }
@@ -216,10 +191,7 @@ impl Hypervisor for HvImpl {
         #[cfg(target_arch = "riscv64")]
         {
             let Ok(g) = stage_of(&ctx.s2) else { return CommonExit::InvalidState };
-            // SAFETY: `can_enter` is what lets a vCPU start, so H is available
-            // here; `ctx.s2` names a live table (the monitor owns it for the
-            // life of the VM); `enter_vcpu` keeps the interrupts off from the
-            // hart id to the last CSR restore.
+            // SAFETY: `can_enter` is what lets a vCPU start, so H is available here; `ctx.s2` names a live table (the monitor owns it for the life of the VM); `enter_vcpu` keeps the interrupts off from the hart id to the last CSR restore.
             unsafe { guest::enter_vcpu(&mut guest::Csr, ctx, g.hgatp(ctx.vmid)) }
         }
         #[cfg(not(target_arch = "riscv64"))]
@@ -230,10 +202,7 @@ impl Hypervisor for HvImpl {
     }
 }
 
-/// The SBI timer call of a guest that runs on Sstc: the deadline is the
-/// guest's `vstimecmp` (the register its own `stimecmp` writes reach), so the
-/// hart raises `VSTIP` and the monitor keeps no timer line for it. `true`:
-/// the call was that call and is answered.
+/// A guest on Sstc: the deadline is its `vstimecmp` (where its `stimecmp` writes land), so the hart raises `VSTIP` and the monitor keeps no timer line. `true` when that call was answered.
 fn serve_sstc_timer(ctx: &mut GuestCtx) -> bool {
     let mut st = guest::load(ctx);
     let call = sbi::SbiCall::from_frame(&st.frame);
@@ -257,8 +226,7 @@ pub(crate) fn decode_common(raw: &RawExit) -> CommonExit {
     match fault::decode(raw.code, stval, htval, htinst, hstatus) {
         fault::Exit::Interrupt(_) => CommonExit::HostInterrupt,
         fault::Exit::VsEcall => CommonExit::Hypercall,
-        // `wfi` under `hstatus.VTW`; every other trapped instruction is
-        // a CSR or fence access the monitor has no use to tell apart.
+        // `wfi` under `hstatus.VTW`; every other trapped instruction is a CSR or fence access the monitor has no use to tell apart.
         fault::Exit::VirtualInstruction { insn } if insn == INSN_WFI => CommonExit::Wait,
         fault::Exit::VirtualInstruction { .. } => CommonExit::Other(csr::EXC_VIRTUAL_INSTRUCTION),
         fault::Exit::Exception(c) => CommonExit::Other(c),
@@ -283,18 +251,14 @@ pub(crate) fn decode_common(raw: &RawExit) -> CommonExit {
     }
 }
 
-/// [`Hypervisor::remote_fence`] on `hart`: the guest is the one `ctx` names, so
-/// `hgatp` is built from its tables and VM id, not taken from whatever this
-/// hart ran last.
+/// The guest is the one `ctx` names, so `hgatp` is built from its tables and VM id, not from whatever this hart ran last.
 pub fn remote_fence_on(hart: &mut dyn sbi::Hart, ctx: &GuestCtx, fence: &RemoteFence) {
     if let Ok(g) = stage_of(&ctx.s2) {
         sbi::execute_on(hart, g.hgatp(ctx.vmid), fence);
     }
 }
 
-// A vCPU's register frame is `GuestCtx::frame`, a `GuestFrame` laid over it:
-// the entry primitive keeps the guest's registers there, and so does the
-// SBI that reads and answers them.
+// A vCPU's register frame is `GuestCtx::frame`, a `GuestFrame` laid over it. The entry primitive keeps the guest's registers there, and so does the SBI that reads and answers them.
 const _: () = assert!(
     core::mem::size_of::<GuestFrame>() <= core::mem::size_of::<[u64; azos_arch_api::GUEST_FRAME_WORDS]>()
         && core::mem::align_of::<GuestFrame>() <= core::mem::align_of::<u64>()

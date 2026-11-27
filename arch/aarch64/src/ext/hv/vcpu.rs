@@ -1,38 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Entering a guest on this CPU: the vCPU pool, the entry loop around the
-//! stub's world switch, and the hypervisor calls that need a vCPU's state.
-//!
-//! `Hypervisor::enter` gets a `GuestCtx` whose `frame` is 48 words, and a
-//! vCPU's state here is much more (the [`Block`], about 2.4 KiB, and the
-//! virtual interrupt controller's list-register queue). So the state lives in
-//! a pool of [`SLOTS`] ([`azos_limits::HV_MAX_VCPUS`], one per vCPU the
-//! monitor can have), and the ctx holds the reference: `frame[0]` the slot
-//! plus one, `frame[1]` the key (the stage-2 root and the vCPU's index) that
-//! owns it. A slot is claimed by the first entry of a vCPU, reused when the
-//! same vCPU enters again from scratch (`CPU_ON` after `CPU_OFF`), and given
-//! back with the VM's stage-2 tables (`HvImpl::stage2_destroy`): the root
-//! names the VM for as long as it exists.
-//!
-//! One entry ([`enter`]):
-//!
-//! 1. applies the answer to the device access the guest waits for
-//!    ([`Block::complete`]) and lists the virtual interrupts raised since
-//!    the last entry ([`GuestIrq::pre_entry`]);
-//! 2. masks interrupts on this CPU (it does not unmask before the guest
-//!    runs: a physical interrupt ends the run anyway, `HCR_EL2.IMO`), finds
-//!    this CPU's redistributor and enables the two hypervisor lines on it
-//!    once, disables the timer's PPI there when the guest's timer is
-//!    asserted (it is listed instead);
-//! 3. cleans the block to the point of coherency, `HVC`s into the stub
-//!    ([`stub::run_guest`]), invalidates the block;
-//! 4. gives PPI 27 back, restores the interrupt mask (which takes the
-//!    physical interrupt that ended the run, if there was one), feeds the
-//!    list registers and the timer back to [`GuestIrq::after_exit`];
-//! 5. decodes the exit ([`Block::after_exit`]): the traps answered here
-//!    (performance-monitor accesses) enter again, up to [`RESUME_BUDGET`]
-//!    times in a row so a guest that loops on one cannot hold the thread past
-//!    its stop flag; the rest go to the monitor.
+//! vCPU state is the [`Block`] (~2.4 KiB) plus the list-register queue, not the 48-word `GuestCtx` frame.
+//! `frame[0]` is the slot plus one, `frame[1]` the key (stage-2 root and index). Released with the VM's stage-2 tables: the root names the VM.
+//! Interrupts stay masked until the guest runs (`HCR_EL2.IMO`). A guest that loops on one trap is resumed at most [`RESUME_BUDGET`] times.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -46,18 +16,15 @@ use super::world::{self, Block, Start, Step};
 use super::{cfg_of, serve, stub};
 use crate::irq::gic;
 
-/// vCPU slots: as many as the monitor's pool has vCPUs.
 const SLOTS: usize = azos_limits::HV_MAX_VCPUS as usize;
 
-/// Entries in a row one call to [`enter`] makes without returning to the
-/// monitor's loop (which checks the stop flag).
+/// Entries in a row before returning to the monitor, which checks the stop flag.
 const RESUME_BUDGET: u32 = 32;
 
 /// The EL2 physical timer's PPI: the host's deadline while a guest runs.
 const PPI_HYP_TIMER: u32 = 26;
 
-/// Harts the redistributor cache covers (the kernel's `MAX_HARTS` is 8; a
-/// hart id past this refuses the entry).
+/// Harts the redistributor cache covers. A hart id past this refuses the entry.
 const HARTS: usize = 64;
 
 struct State {
@@ -71,9 +38,7 @@ struct Slot {
     state: UnsafeCell<core::mem::MaybeUninit<State>>,
 }
 
-/// The VM's `CNTVOFF_EL2`, one value for all of its vCPUs: the first vCPU to
-/// enter makes it from the physical count (the guest's count starts at zero)
-/// and the others read it.
+/// The VM's `CNTVOFF_EL2`: the first vCPU to enter makes it from the physical count (the guest's count starts at zero).
 struct Clock {
     root: AtomicU64,
     ready: AtomicU32,
@@ -87,9 +52,7 @@ struct Pool {
     rd: [AtomicUsize; HARTS],
 }
 
-// SAFETY: a slot's `state` is touched only by the thread of the vCPU that
-// holds its key (the monitor runs one thread per vCPU) and by `release`, which
-// only clears the key; everything else is atomic.
+// SAFETY: a slot's `state` is touched only by the thread of the vCPU that holds its key (one thread per vCPU) and by `release`, which only clears the key. Everything else is atomic.
 unsafe impl Sync for Pool {}
 
 static POOL: Pool = Pool {
@@ -131,8 +94,7 @@ pub(super) fn release(root: u64) {
 
 fn read_cntpct() -> u64 {
     let v: u64;
-    // SAFETY: a counter read; the host may read the physical count
-    // (`CNTHCTL_EL2.EL1PCTEN`, as `_azos_drop_to_el1` leaves it).
+    // SAFETY: a counter read; the host may read the physical count (`CNTHCTL_EL2.EL1PCTEN`, as `_azos_drop_to_el1` leaves it).
     unsafe { core::arch::asm!("isb", "mrs {0}, CNTPCT_EL0", out(reg) v, options(nomem, nostack, preserves_flags)) };
     v
 }
@@ -153,8 +115,7 @@ fn vm_cntvoff(root: u64) -> u64 {
             return off;
         }
     }
-    // More VMs than vCPUs cannot be: a leaked clock. The host's own clock, so
-    // the guest reads one value on every vCPU at least.
+    // More VMs than vCPUs cannot be: a leaked clock. The host's own clock, so the guest reads one value on every vCPU.
     0
 }
 
@@ -173,8 +134,7 @@ fn id_reg_features() -> u64 {
     world::features_from_ids(isar1, pfr0, pfr1)
 }
 
-/// Does this CPU have what the entry needs (the virtual CPU interface of a
-/// GICv3)? A GICv2 machine refuses the guest.
+/// GICv3 virtual CPU interface. A GICv2 machine refuses the guest.
 pub(super) fn can_enter() -> bool {
     let pfr0: u64;
     // SAFETY: a read of an ID register.
@@ -199,9 +159,7 @@ fn state_of(ctx: &mut GuestCtx) -> Option<*mut State> {
     let vttbr = cfg.vttbr(ctx.s2.root, ctx.vmid).ok()?;
     let vtr = stub::gic_info();
     let nlr = nr_lrs_from_vtr(vtr);
-    // Claiming and the VM's clock wait on other vCPUs' threads; a thread that
-    // is interrupted between the two steps of either would leave the waiting
-    // one to spin on a hart that thread may share.
+    // Claim and the VM clock wait on other vCPU threads. An interrupt between the two steps would leave the waiter spinning on a hart this thread may share.
     let daif = crate::sysregs::disable_irq_fiq();
     let (idx, cntvoff) = match claim(k) {
         Some(i) => (i, vm_cntvoff(ctx.s2.root)),
@@ -212,8 +170,7 @@ fn state_of(ctx: &mut GuestCtx) -> Option<*mut State> {
     };
     crate::sysregs::write_daif(daif);
     let p: *mut State = POOL.slots[idx].state.get().cast();
-    // SAFETY: the slot is this vCPU's (claimed above); an all-zero `Block` is
-    // a valid one (integers), and `GuestIrq` is written whole.
+    // SAFETY: the slot is this vCPU's (claimed above); an all-zero `Block` is a valid one (integers), and `GuestIrq` is written whole.
     unsafe {
         core::ptr::write_bytes(core::ptr::addr_of_mut!((*p).block), 0, 1);
         core::ptr::write(core::ptr::addr_of_mut!((*p).irq), GuestIrq::new(nlr, cntvoff));
@@ -244,9 +201,7 @@ fn redistributor() -> Option<usize> {
         return Some(known);
     }
     let rd = gic::find_redistributor(crate::cpu::read_mpidr().affinity_key(), gic::GICR_WALK_MAX_FRAMES)?;
-    // The EL2 physical timer carries the host's deadline while a guest runs
-    // (the stub programs it); its PPI must reach this CPU for the tick to end
-    // a run that never exits.
+    // The EL2 physical timer carries the host's deadline while a guest runs (the stub programs it). Its PPI must reach this CPU or a run that never exits misses the tick.
     gic::enable_ppi_at(rd, PPI_HYP_TIMER);
     slot.store(rd, Ordering::Relaxed);
     Some(rd)
@@ -285,10 +240,7 @@ pub(super) fn enter(ctx: &mut GuestCtx) -> Exit {
         if plan.silence_ppi {
             gic::disable_ppi_at(rd, VTIMER_PPI);
         }
-        // SAFETY: the block is in the kernel's own memory (mapped, and the
-        // linear map reaches it from its physical address); EL2 is resident
-        // (`can_enter`); interrupts are masked on the CPU the entry was
-        // prepared on.
+        // SAFETY: the block is in the kernel's own memory (mapped, and the linear map reaches it from its physical address); EL2 is resident (`can_enter`); interrupts are masked on the CPU the entry was prepared on.
         unsafe {
             crate::cache::dcache_clean_and_invalidate(b as *mut Block as usize, core::mem::size_of::<Block>());
             stub::run_guest(b as *mut Block);

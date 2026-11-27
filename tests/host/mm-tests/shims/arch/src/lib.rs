@@ -1,36 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_arch`.
-//!
-//! **It re-exports the real module rather than stubbing it.** The facade crate
-//! is `target_arch`-gated and its CSR/PLIC halves cannot compile on a host,
-//! but `arch/riscv/src/mmu.rs` is pure arithmetic — the same file
-//! `tests/host/arch-tests` already covers. Pulling it in with `#[path]` means the
-//! memory manager under test computes page numbers with the kernel's own
-//! definitions of `PAGE_SIZE` and the Sv39 layout, not with a copy that can
-//! drift from them.
-//!
-//! A stub here would be the failure `tests/host/regression-tests/src/sched_tests.rs`
-//! documents at length: a test asserting against a hand-written duplicate of
-//! the logic it claims to watch.
+//! The real `mmu.rs`, via `#[path]`. A host has no Zicboz, so the scalar zero is the real fallback.
 
 #[path = "../../../../../../arch/riscv/src/mmu.rs"]
 pub mod mmu;
 
-/// Host stand-in for `azos_arch::cache` (cache-block zeroing).
-///
-/// The real module emits `cbo.zero` when a boot-time probe found Zicboz,
-/// and `write_bytes` when it did not. It cannot compile here — it is
-/// inline assembly and a `global_asm!` trap probe — but this is **not** a
-/// fabricated answer: a host has no Zicboz to probe, so the scalar branch
-/// is the real module's own behavior on this target, byte for byte. The
-/// allocator under test therefore zeroes pages exactly as it would on a
-/// board whose device tree does not declare the extension, which is one of
-/// the two paths that has to keep working.
 pub mod cache {
-    /// See the module doc: the real dispatcher's fallback branch.
-    ///
     /// # Safety
+    ///
     /// Same contract as `core::ptr::write_bytes(addr, 0, len)`.
     pub unsafe fn zero_memory(addr: usize, len: usize) {
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
@@ -40,13 +17,10 @@ pub mod cache {
 pub use azos_arch_api::ArchPlatform;
 pub use mmu::{PAGE_SHIFT, PAGE_SIZE};
 
-/// Stand-in singleton for `azos_arch::ARCH`.
 pub struct Arch;
 pub static ARCH: Arch = Arch;
-/// Stand-in for `azos_arch::ArchImpl`, for the contract's associated consts.
 pub type ArchImpl = Arch;
 
-/// No user FP file on the host.
 impl azos_arch_api::UserFp for Arch {
     type State = ();
     const ZERO_STATE: () = ();
@@ -63,14 +37,10 @@ impl azos_arch_api::UserFp for Arch {
     fn fp_without_task(&self) -> bool { false }
 }
 
-/// The arch contract's `ArchPlatform`, host bodies: plain stores for zeroing,
-/// no caches or TLBs to maintain. Shared files call these through `ARCH`
-/// rather than an ISA module, so this stand-in implements the contract.
 impl azos_arch_api::ArchPlatform for Arch {
     fn icache_needs_dcache_clean(&self) -> bool { false }
     unsafe fn dcache_clean(&self, _va: usize, _len: usize) {}
     fn icache_sync_all(&self) {}
-    /// riscv64's entry: the host suites run the riscv64 kernel's logic.
     fn vdso_syscall_entry(&self) -> azos_arch_api::VdsoSyscallEntry {
         azos_arch_api::VdsoSyscallEntry { code: [0x73, 0, 0, 0, 0x67, 0x80, 0, 0], fill: 0, trap_pc: 0 }
     }

@@ -1,87 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The memory reclaim task (Kconfig `MM_RECLAIM_COMPRESS`): the three reclaim
-//! stages, run when memory is low.
-//!
-//! **When it runs.** Every `MM_RECLAIM_POLL_MS` the task looks at the free
-//! frame count and at the Domains' charges; a pass runs when the frames in use
-//! are at or above `MM_RECLAIM_HIGH_PCT` percent, or a Domain with a frame
-//! limit has crossed its own high watermark. The page allocator runs under its
-//! callers' locks and cannot wake a task, and a poll costs it nothing (no flag
-//! on its hot path).
-//!
-//! **Pressure comes first.** Before a pass, each poll compares every Domain's
-//! frame-budget level (`PageBudget::pressure_change`: normal, warning from the
-//! high watermark, critical at the limit) with the one it last told, records a
-//! `mem-pressure` decision for a change and queues one `PORT_EVENT_PRESSURE` on
-//! the Port the Domain bound with `PORT_SRC_PRESSURE`. A Domain that is told it
-//! crossed into `warning` is given this pass to give memory back (the allocator
-//! of `azos_ualloc` drops its quarantine): its storm waits for the next poll,
-//! when it is still over the mark if the program did not. A Domain that jumped
-//! straight to `critical`, or has no Port bound, is not delayed.
-//!
-//! **Ages.** A Domain with a frame limit whose charge is above its low
-//! watermark has its pages aged every `MM_AGING_INTERVAL_MS`
-//! (`pager::age_slots` over its private mappings' slots, `pager::age_objects`
-//! over the swappable objects charged to it): the Accessed bit of each resident
-//! anonymous page is collected and cleared, and the page moves one of four generations older, or
-//! back to the youngest when it was used (`azos_mm::aging`). A storm takes the
-//! oldest generation first, so the page it compresses is the one idle longest,
-//! not the one at the lowest address; a page the compressor gave up on is not
-//! offered again until it is used. A Domain below its low watermark is not
-//! aged, and the ages it had are dropped (as are those of a Domain that exited or
-//! is locked), so the table holds only Domains that can be asked for pages. The pass runs
-//! where the storm does, on the reclaim task's CPU.
-//!
-//! **What a pass does** (`azos_mm::zpool::reclaim_pass` fixes the order, the
-//! host rows run it):
-//!
-//! 0. *Volatile objects.* Memory objects whose owner marked them droppable
-//!    (`ATTR_VOLATILE`, `MemCtl::set_volatile`) give their frames up
-//!    (`memobj_purge_volatile`): nothing is written or copied, so this is the
-//!    cheapest frame there is. Enough to get from now to `MM_RECLAIM_LOW_PCT`
-//!    percent in use, and only when the system as a whole is low. A Domain on a
-//!    `mem = "locked"` row keeps its objects. One `Rule::Purge` record per object.
-//! 1. *Page cache.* Writes back the cache's dirty pages and gives back the
-//!    frames of clean ones (`memobj_paged_reclaim`), enough to get from now to
-//!    `MM_RECLAIM_LOW_PCT` percent in use. Only when the system as a whole is
-//!    low: a Domain over its watermark is not the page cache's doing.
-//! 2. *Compression.* Every Domain over its high watermark gets one storm
-//!    (`zpool::run_storm`): its resident anonymous pages and those of the
-//!    swappable shared objects charged to it, coldest generation
-//!    first (see *Ages* below), leave their address spaces for the compressed
-//!    pool until its charge is back at the low watermark
-//!    (`pager::DomainReclaim`). The watermarks are declared
-//!    with the Domain's frame limit, from its topology row (`mem_pages`;
-//!    `domain::set_limit`), and a Domain without a limit has none. A Domain on
-//!    a `mem = "locked"` row is never reclaimed (`PageBudget::storm_begin`): it
-//!    gets one `Rule::Compress` refusal each time it goes over its watermark.
-//!    One `Rule::Compress` record per storm.
-//! 3. *Swap.* When a storm ended because the pool had no room, one full pool
-//!    segment is written to the swap area (`pager::swap_segment`) and
-//!    compression is asked again. A swap file grows here when no slot is free.
-//!
-//! When memory is not low the poll gives a swap file that has been idle its
-//! free tail back (`pager::swap_trim`).
-//!
-//! **Where it runs.** On a CPU outside `RCU_NOCBS_CPUS` and the topology's
-//! `isolcpus` (the lowest one, as the RCU callback task is placed), at a
-//! priority outside the real-time band. A pass is also refused if the CPU the
-//! task finds itself on (by logical CPU id, which is what the mask is built
-//! from) is in that set: the rule is decided on the running CPU's fact, not on
-//! the placement alone. Real-time memory is not its business: a real-time row's
-//! frames are committed at map time (`mem = "locked"` is never offered), and a
-//! real-time task's mappings have no region to take a page from. A shared object
-//! such a task maps is left alone too, whichever Domain is charged for it
-//! (`azos_mm::memobj`, "Swappable objects").
-//!
-//! **A restore is charged back.** The storm gives a stored page's charge back
-//! to its Domain; the fault that restores it charges it again, without
-//! refusing it (`PageBudget::charge_restore`), through the hook this file
-//! installs (`pager::set_restore_hook`). A Domain at its limit backs off for a
-//! poll there: it cannot be refused the page it asked for, but a task that
-//! reads back more than the machine holds must not outrun the storms and empty
-//! the allocator, where the next fault of anybody dies.
+//! Poll (`MM_RECLAIM_POLL_MS`) sets no flag on the allocator hot path. A Domain told `warning` gets this pass before its storm. `critical`, or no Port, is not delayed.
+//! Order is volatile, page cache, compression, then swap. `mem = "locked"` and real-time rows are never reclaimed. A restore is charged back without refusal, and a Domain at its limit backs off one poll.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
@@ -98,65 +18,45 @@ use azos_sync::SpinLock;
 
 use crate::kprintln;
 
-/// The CPUs that are real-time: `RCU_NOCBS_CPUS | isolcpus` (bit n = CPU n).
 static RT_CPUS: AtomicUsize = AtomicUsize::new(0);
 
-/// Address spaces of one Domain a storm takes pages from. A Domain with more
-/// is reclaimed from its first ones; the thread groups of one Domain are few.
 const ROOTS_PER_DOMAIN: usize = 16;
 
-/// The pages' ages, for every Domain (`azos_mm::aging`). Only the reclaim task
-/// touches it, aging and storms alike.
 static AGES: SpinLock<Ages> = SpinLock::new(Ages::new());
 
-/// Domains (by slot) that have been told their page-age table overflowed: one
-/// line per Domain slot per boot.
 static OVERFLOWED: [AtomicBool; domain::DOMAINS_MAX] = [const { AtomicBool::new(false) }; domain::DOMAINS_MAX];
 
-/// Domains (by slot) told `warning` at this poll with a Port to hear it: their
-/// storm waits for the next poll. Rewritten by every [`announce_pressure`]; the
-/// reclaim task alone.
+/// A Domain told `warning` this poll waits one poll for its storm.
 static DEFER: [AtomicBool; domain::DOMAINS_MAX] = [const { AtomicBool::new(false) }; domain::DOMAINS_MAX];
 
-/// Domains (by slot) already told, since they went over their high watermark,
-/// that a storm can do nothing for them (they are locked, or have no candidate):
-/// said once, not at every poll, or they would push the storms that did
-/// something out of the ring.
+/// Said once, or a locked Domain would push storms that did something out of the ring.
 static TOLD_NOTHING: [AtomicBool; domain::DOMAINS_MAX] = [const { AtomicBool::new(false) }; domain::DOMAINS_MAX];
 
-/// Is the CPU this runs on one of the real-time ones? By the scheduler's
-/// logical CPU id: the mask is built from CPU indices, and the architecture's
-/// hart id need not equal one.
+/// The mask is CPU indices. A hart id need not equal one.
 fn on_rt_cpu() -> bool {
     cpu_in_mask(RT_CPUS.load(SeqCst), azos_sched::smp::current_cpu_id())
 }
 
-/// Is memory below the system low watermark: `MM_RECLAIM_HIGH_PCT` percent of
-/// the frames or more in use?
 fn system_low() -> bool {
     budget::used_at_least(pmm::free_pages(), pmm::total_pages(), azos_limits::MM_RECLAIM_HIGH_PCT as u32)
 }
 
-/// Frames to give back to get from now to the low watermark.
 fn frames_to_target() -> usize {
     let (total, free) = (pmm::total_pages(), pmm::free_pages());
     let want_free = total.saturating_sub(total * azos_limits::MM_RECLAIM_LOW_PCT as usize / 100) + 1;
     want_free.saturating_sub(free)
 }
 
-/// The Domain of the task in slot `idx`, if the slot holds a live task.
 fn domain_of(idx: usize) -> Option<domain::Key> {
     azos_sched::tid_for_idx(idx)?;
     Some(azos_sched::task_domain(idx)).filter(|&k| k != domain::NONE)
 }
 
-/// Is `idx` the first slot that names the Domain `key`? Each Domain is
-/// visited once per pass, at its lowest live slot.
+/// Each Domain is visited once per pass, at its lowest live slot.
 fn first_slot_of(idx: usize, key: domain::Key) -> bool {
     (0..idx).all(|i| domain_of(i) != Some(key))
 }
 
-/// Run `f` on each live Domain once, with its key.
 fn each_domain(mut f: impl FnMut(domain::Key)) {
     for idx in 0..azos_sched::MAX_TASKS {
         if let Some(key) = domain_of(idx) {
@@ -167,7 +67,6 @@ fn each_domain(mut f: impl FnMut(domain::Key)) {
     }
 }
 
-/// Is some Domain over its own high watermark?
 fn domain_over_high() -> bool {
     let mut over = false;
     each_domain(|key| over |= domain::budget(key).is_some_and(|b| b.over_high()));

@@ -1,26 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Sections that keep a frame a kernel copy is using from being freed or
-//! reissued under it.
-//!
-//! The kernel never dereferences a user VA: it resolves the page and copies
-//! through the kernel map, so a TLB shootdown does not stop the copy. A
-//! `munmap`, reclaim, COW break, promotion, or `mprotect` between the walk
-//! and the last byte can free the frame while the copy still uses it.
-//!
-//! A [`Section`] covers one page: interrupts off, this CPU's sequence word
-//! odd, a fence, a walk that does not fault in, the access, then the word
-//! even (release). A miss leaves the section, faults the page in, and retries.
-//!
-//! A writer calls [`wait_readers`] after the leaf store and shootdown, before
-//! it frees, reuses, or reads the frame. The writer stores the leaf, fences,
-//! and reads each CPU's word; the reader stores odd, fences, and reads the
-//! leaf. Either the walk sees the new leaf, or the writer sees the odd word
-//! and waits. A section waits for nothing and takes no lock, so the wait
-//! cannot deadlock, and a writer never runs inside a section.
-//!
-//! Gate canary `uaccess-race-canary`: [`wait_readers`] returns at once, as the
-//! code before this module did (`uaccess_race.rs` must fail).
+//! The writer stores the leaf, fences, then reads each CPU's word. The reader stores odd, fences, then reads the leaf.
+//! Gate canary `uaccess-race-canary`: [`wait_readers`] returns at once.
 
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 
@@ -28,8 +9,7 @@ use azos_arch::{ArchPlatform as _, PAGE_SIZE, ARCH};
 
 use crate::vmm;
 
-/// One sequence word per CPU, each on its own cache line: a copying CPU
-/// writes only its own, a writer reads them all.
+/// One word per CPU, on its own cache line.
 #[repr(C, align(64))]
 struct Seq(AtomicU64);
 
@@ -37,11 +17,7 @@ const NCPU: usize = azos_limits::NR_CPUS;
 
 static SEQ: [Seq; NCPU] = [const { Seq(AtomicU64::new(0)) }; NCPU];
 
-/// The word of CPU `cpu`. The dense logical id is below NR_CPUS (the bound
-/// `pmm`'s per-CPU caches and `isr_depth::MAX_HARTS` rest on too), so a
-/// power-of-two NR_CPUS (the defconfigs') masks the id instead of
-/// bounds-checking it: the same word for every valid id, two instructions
-/// fewer on every section.
+/// A power-of-two `NR_CPUS` masks the id: the same word, two instructions fewer.
 #[inline(always)]
 fn slot(cpu: usize) -> usize {
     if NCPU.is_power_of_two() {
@@ -54,8 +30,6 @@ fn slot(cpu: usize) -> usize {
 #[cfg(target_os = "none")]
 use crate::kheap::{irq_off, irq_restore};
 
-/// Host suites: interrupts are a thread's own business there; the section's
-/// word is what is tested.
 #[cfg(not(target_os = "none"))]
 fn irq_off() -> usize {
     0
@@ -63,7 +37,6 @@ fn irq_off() -> usize {
 #[cfg(not(target_os = "none"))]
 fn irq_restore(_: usize) {}
 
-/// This CPU's logical id (the dense id every per-CPU table uses).
 // percpu-hint: read only by `enter`, after its `irq_off`.
 #[cfg(target_os = "none")]
 #[inline(always)]
@@ -72,8 +45,7 @@ fn this_cpu() -> usize {
     ARCH.hart_id()
 }
 
-/// CPUs whose words a writer reads: the possible set, not the 64 of
-/// Kconfig NR_CPUS.
+/// The live set, not Kconfig `NR_CPUS`.
 #[cfg(target_os = "none")]
 #[inline(always)]
 fn cpus() -> usize {
@@ -95,8 +67,6 @@ fn cpus() -> usize {
     NCPU
 }
 
-/// Host suites only: the "CPU" the calling thread copies on, so two threads
-/// use two words as two CPUs would.
 #[cfg(not(target_os = "none"))]
 pub fn shim_set_cpu(cpu: usize) {
     assert!(cpu < NCPU);
@@ -106,14 +76,12 @@ pub fn shim_set_cpu(cpu: usize) {
 #[cfg(not(target_os = "none"))]
 static HOOK: azos_sync::SpinLock<Option<fn(usize)>> = azos_sync::SpinLock::new(None);
 
-/// Host suites only: call `hook` with the frame address inside every section,
-/// between the walk and the access (`uaccess_race.rs` parks a copy there).
 #[cfg(not(target_os = "none"))]
 pub fn shim_set_hook(hook: Option<fn(usize)>) {
     *HOOK.lock() = hook;
 }
 
-/// An open section on this CPU: see the module doc. Not `Send`.
+/// Not `Send`: the word is this CPU's.
 pub struct Section {
     irq: usize,
     word: &'static AtomicU64,
@@ -121,8 +89,7 @@ pub struct Section {
     _cpu: core::marker::PhantomData<*mut ()>,
 }
 
-/// Open a section. Nothing in it may fault a page in, allocate, take a lock
-/// or unmap: it runs with interrupts off and a writer may be waiting for it.
+/// Interrupts stay off. Nothing here may fault a page in, allocate, lock or unmap.
 #[inline(always)]
 pub fn enter() -> Section {
     let irq = irq_off();
@@ -143,10 +110,7 @@ impl Drop for Section {
     }
 }
 
-/// Wait until no CPU is inside a section that may have walked a user leaf
-/// before the caller's store to it. Called after a user leaf was cleared,
-/// write-protected or moved (and shot down), before its old frame is freed,
-/// reused or read. Never from inside a section.
+/// After the leaf store and the shootdown, before the old frame is freed or reused.
 pub fn wait_readers() {
     if cfg!(feature = "uaccess-race-canary") {
         return;
@@ -163,8 +127,6 @@ pub fn wait_readers() {
     }
 }
 
-/// The frame `va` of `pt` resolves to, for a read or a write, if it is
-/// resident with that permission: the walk a section may do (no fault-in).
 #[inline(always)]
 fn resident(pt: usize, va: usize, write: bool) -> Option<usize> {
     if write {
@@ -174,20 +136,13 @@ fn resident(pt: usize, va: usize, write: bool) -> Option<usize> {
     }
 }
 
-/// This access may fault in (allocate, wait for I/O, shoot TLBs down), even
-/// when this call does not. Lockdep must see that: a fault-in that spins
-/// under a lock is no lock order.
+/// Lockdep must see a fault-in, even when this call does not take one.
 #[inline(always)]
 fn might_fault() {
     azos_sync::lockdep::might_sleep("user memory access that may fault");
 }
 
-/// Run `f` on the frame address `va` resolves to, inside a section; on a miss,
-/// fault the page in outside it (demand commit, COW break: what ring 3's own
-/// access would do) and try again. `None` when the page cannot be made
-/// accessible. The retry ends when the walk hits or `translate_user` refuses:
-/// another thread unmapping the page over and over only delays it, and
-/// interrupts are on between tries.
+/// The fault-in runs outside the section. Interrupts are on between tries.
 #[inline(always)]
 fn with_frame<R>(pt: usize, va: usize, write: bool, f: impl FnOnce(usize) -> R) -> Option<R> {
     might_fault();
@@ -202,9 +157,7 @@ fn with_frame<R>(pt: usize, va: usize, write: bool, f: impl FnOnce(usize) -> R) 
                         h(pa);
                     }
                 }
-                // PAN/SUM do not gate the kernel map of the frame; the walk above
-                // is what makes the access safe. The window keeps a later
-                // access through the user's own VA failing outside it.
+                // PAN/SUM do not gate the kernel map. The walk above is what makes the access safe.
                 let _ua = ARCH.user_access();
                 return Some(f(pa));
             }
@@ -213,16 +166,11 @@ fn with_frame<R>(pt: usize, va: usize, write: bool, f: impl FnOnce(usize) -> R) 
     }
 }
 
-/// Bytes from `va` to the end of its page, at most `left`.
 #[inline(always)]
 fn chunk(va: usize, left: usize) -> usize {
     (PAGE_SIZE - (va & (PAGE_SIZE - 1))).min(left)
 }
 
-/// Copy `n` bytes, at most a page. A scalar (1, 2, 4, 8) is one load and one
-/// store; 64 bytes or more between 8-aligned addresses goes eight words at a
-/// time ([`copy_words`]).
-///
 /// # Safety
 ///
 /// `dst` and `src` are valid for `n` bytes and do not overlap.
@@ -234,8 +182,7 @@ unsafe fn copy_bytes(dst: *mut u8, src: *const u8, n: usize) {
         let aligned = (dst as usize | src as usize) & n.wrapping_sub(1) == 0;
         match n {
             1 => *dst = *src,
-            // Aligned: one load and one store. Unaligned: the bytewise sequence
-            // a riscv64 without Zicclsm needs.
+            // Unaligned: the bytewise sequence a riscv64 without Zicclsm needs.
             2 if aligned => (dst as *mut u16).write((src as *const u16).read()),
             4 if aligned => (dst as *mut u32).write((src as *const u32).read()),
             8 if aligned => (dst as *mut u64).write((src as *const u64).read()),
@@ -254,8 +201,7 @@ unsafe fn copy_bytes(dst: *mut u8, src: *const u8, n: usize) {
 /// and [`copy_shifted`] beat.
 const STRING_MOVE: bool = cfg!(target_arch = "x86_64");
 
-/// Eight words per iteration, tail by `copy_nonoverlapping`. Volatile so the
-/// loop-idiom pass cannot turn it back into `memcpy`.
+/// Volatile so the loop-idiom pass cannot turn it back into `memcpy`.
 ///
 /// # Safety
 ///
@@ -281,10 +227,7 @@ unsafe fn copy_words(dst: *mut u8, src: *const u8, n: usize) {
     }
 }
 
-/// Index of the first NUL in `n` bytes at `k`. Words may be read past the
-/// NUL; those bytes stay inside the page the caller validated. Scan, then
-/// copy the run: a word store into an unaligned buffer is eight byte stores
-/// on a strict-align target.
+/// Words may be read past the NUL. Those bytes stay inside the page the caller validated.
 ///
 /// # Safety
 ///
@@ -293,8 +236,7 @@ unsafe fn copy_words(dst: *mut u8, src: *const u8, n: usize) {
 #[inline(always)]
 unsafe fn nul_in(k: *const u8, n: usize) -> Option<usize> {
     let mut i = 0;
-    // SAFETY: every read is inside `[k, k + n)` or the aligned word around a
-    // byte of it, inside the page (the caller's contract).
+    // SAFETY: every read is inside `[k, k + n)` or the aligned word around a byte of it, inside the page.
     unsafe {
         while i < n && (k as usize + i) & 7 != 0 {
             if *k.add(i) == 0 {
@@ -315,17 +257,14 @@ unsafe fn nul_in(k: *const u8, n: usize) -> Option<usize> {
     None
 }
 
-/// Copy between differently aligned addresses. The kernel is built
-/// strict-align, so `memcpy` would assemble each word from eight byte loads.
-/// Every word load lies inside `[src, src + n)`; the first is built from bytes.
+/// Strict-align: `memcpy` would assemble each word from eight byte loads.
 ///
 /// # Safety
 ///
 /// As [`copy_bytes`].
 #[inline(never)]
 unsafe fn copy_shifted(dst: *mut u8, src: *const u8, n: usize) {
-    // SAFETY: every access is inside `[dst, dst + n)` / `[src, src + n)`,
-    // the word loads 8-aligned (see the bounds below).
+    // SAFETY: every access is inside `[dst, dst + n)` / `[src, src + n)`, the word loads 8-aligned.
     unsafe {
         let head = (dst as usize).wrapping_neg() & 7;
         core::ptr::copy_nonoverlapping(src, dst, head);
@@ -334,8 +273,6 @@ unsafe fn copy_shifted(dst: *mut u8, src: *const u8, n: usize) {
         if off == 0 {
             return copy_words(d, s, len);
         }
-        // The first source word's bytes from `s` up to the next 8-aligned
-        // address, as the low end of an output word.
         let mut lo = 0u64;
         for j in 0..8 - off {
             lo |= (*s.add(j) as u64) << (8 * j);
@@ -343,7 +280,6 @@ unsafe fn copy_shifted(dst: *mut u8, src: *const u8, n: usize) {
         let base = s.sub(off) as *const u64;
         let (rs, ls) = (8 * off as u32, 8 * (8 - off) as u32);
         let mut i = 0;
-        // Word `i + 1` of `base` ends at `s - off + 8 * i + 16`, inside the run.
         while 8 * i + 16 - off <= len {
             let hi = base.add(i + 1).read_volatile();
             (d.add(8 * i) as *mut u64).write_volatile(lo | (hi << ls));
@@ -363,13 +299,9 @@ const fn has_zero_byte(w: u64) -> bool {
     w.wrapping_sub(LO) & !w & HI != 0
 }
 
-/// Largest access [`copy_small`] takes: two words, what an argument, a handle
-/// or a futex word is.
 const SMALL: usize = 16;
 
-/// At most [`SMALL`] bytes inside one page: one section, one walk, one scalar
-/// copy, so the general loop's frame is not paid. `None` on a miss. `to_user`:
-/// `user` is the destination.
+/// One section, so the general loop's frame is not paid.
 #[inline(never)]
 fn copy_small(pt: usize, user: usize, k: *mut u8, len: usize, to_user: bool) -> Option<()> {
     let _s = enter();
@@ -383,9 +315,7 @@ fn copy_small(pt: usize, user: usize, k: *mut u8, len: usize, to_user: bool) -> 
     }
     let _ua = ARCH.user_access();
     let u = crate::addr::phys_to_virt(pa) as *mut u8;
-    // SAFETY: `pa` is a frame of `pt` resolved inside this section with the
-    // permission the direction needs, `len` bytes fit in its page (the
-    // caller checked), and `k` holds `len` bytes.
+    // SAFETY: `pa` is a frame of `pt` resolved inside this section with the permission the direction needs, `len` bytes fit in its page, and `k` holds `len` bytes.
     unsafe {
         if to_user {
             copy_bytes(u, k, len);
@@ -396,16 +326,12 @@ fn copy_small(pt: usize, user: usize, k: *mut u8, len: usize, to_user: bool) -> 
     Some(())
 }
 
-/// Does `[va, va + len)` fit [`copy_small`]: short, and inside one page?
 #[inline(always)]
 fn small(va: usize, len: usize) -> bool {
     len != 0 && len <= SMALL && (va & (PAGE_SIZE - 1)) + len <= PAGE_SIZE
 }
 
-/// Copy `len` bytes from the kernel buffer `src` to user `va` of the address
-/// space `pt`, a page per section. `false` on any page that is not (and
-/// cannot be made) user-writable, or a range that wraps. Pages before a
-/// failing one are written.
+/// `false` when a page cannot be made user-writable. Pages before that one are written.
 #[inline]
 pub fn copy_out(pt: usize, va: usize, src: *const u8, len: usize) -> bool {
     might_fault();
@@ -415,8 +341,7 @@ pub fn copy_out(pt: usize, va: usize, src: *const u8, len: usize) -> bool {
     copy_out_pages(pt, va, src, len)
 }
 
-/// [`copy_out`]'s loop, out of line: its frame (thirteen saved registers on
-/// riscv64) is not paid by the scalar path.
+/// Out of line: thirteen saved registers on riscv64, not paid by the scalar path.
 #[inline(never)]
 fn copy_out_pages(pt: usize, va: usize, src: *const u8, len: usize) -> bool {
     if va.checked_add(len).is_none() {
@@ -426,9 +351,7 @@ fn copy_out_pages(pt: usize, va: usize, src: *const u8, len: usize) -> bool {
     while done < len {
         let at = va + done;
         let n = chunk(at, len - done);
-        // SAFETY: `pa` is a user-writable frame of `pt` resolved inside this
-        // section, `n` bytes stay inside its page, and the caller's `src` holds
-        // `len` bytes.
+        // SAFETY: `pa` is a user-writable frame of `pt` resolved inside this section, `n` bytes stay inside its page, and `src` holds `len` bytes.
         let ok = with_frame(pt, at, true, |pa| unsafe {
             copy_bytes(crate::addr::phys_to_virt(pa) as *mut u8, src.add(done), n);
         });
@@ -440,9 +363,7 @@ fn copy_out_pages(pt: usize, va: usize, src: *const u8, len: usize) -> bool {
     true
 }
 
-/// Copy `len` bytes from user `va` of `pt` into the kernel buffer `dst`, a
-/// page per section. `false` on any page that is not user-readable (a
-/// reserved page not touched yet is committed first), or a range that wraps.
+/// A reserved page not touched yet is committed first.
 #[inline]
 pub fn copy_in(pt: usize, dst: *mut u8, va: usize, len: usize) -> bool {
     might_fault();
@@ -452,7 +373,6 @@ pub fn copy_in(pt: usize, dst: *mut u8, va: usize, len: usize) -> bool {
     copy_in_pages(pt, dst, va, len)
 }
 
-/// [`copy_in`]'s loop, out of line (see [`copy_out_pages`]).
 #[inline(never)]
 fn copy_in_pages(pt: usize, dst: *mut u8, va: usize, len: usize) -> bool {
     if va.checked_add(len).is_none() {
@@ -474,10 +394,7 @@ fn copy_in_pages(pt: usize, dst: *mut u8, va: usize, len: usize) -> bool {
     true
 }
 
-/// [`copy_in`] that never faults a page in (no commit, no COW break, no
-/// allocation, no lock): for a reader in interrupt context (the sampling
-/// profiler, the crash dump). Stops at the first page that is not resident
-/// and readable; the bytes copied.
+/// Never faults a page in. For a reader in interrupt context.
 pub fn copy_in_resident(pt: usize, dst: *mut u8, va: usize, len: usize) -> usize {
     if small(va, len) {
         return if copy_small(pt, va, dst, len, false).is_some() { len } else { 0 };
@@ -495,10 +412,7 @@ pub fn copy_in_resident(pt: usize, dst: *mut u8, va: usize, len: usize) -> usize
     done
 }
 
-/// Copy the NUL-terminated string at user `va` of `pt` into `dst`, the NUL
-/// included, scanning a page per section. The length without the NUL;
-/// `None` when a page is not user-readable or no NUL comes within
-/// `dst.len()` bytes.
+/// The length without the NUL. `None` when no NUL comes within `dst.len()` bytes.
 pub fn cstr_in(pt: usize, dst: &mut [u8], va: usize) -> Option<usize> {
     let mut len = 0usize;
     loop {
@@ -513,8 +427,7 @@ pub fn cstr_in(pt: usize, dst: &mut [u8], va: usize) -> Option<usize> {
             // SAFETY: `n` bytes of the frame's page, validated by the walk.
             let nul = unsafe { nul_in(k, n) };
             let m = nul.map_or(n, |e| e + 1);
-            // SAFETY: `m <= n` bytes of the page into `dst[start..start + m]`
-            // (`n <= dst.len() - start`).
+            // SAFETY: `m <= n` bytes of the page into `dst[start..start + m]` (`n <= dst.len() - start`).
             unsafe { copy_bytes(dst[start..start + m].as_mut_ptr(), k, m) };
             nul.map(|e| start + e)
         })?;
@@ -525,20 +438,13 @@ pub fn cstr_in(pt: usize, dst: &mut [u8], va: usize) -> Option<usize> {
     }
 }
 
-/// Compare-and-swap the aligned user word at `va` of `pt`: `old` becomes
-/// `new` atomically against every thread of the process. `Ok(())` on success,
-/// `Err(Some(current))` when the word held another value, `Err(None)` when it
-/// is not a writable user word (not 4-aligned, not mapped, read-only).
-/// `fault`: make a copy-on-write or reserved page writable first (no lock may
-/// be held); otherwise such a page answers `Err(None)` with nothing done.
+/// `fault` makes a copy-on-write page writable first. No lock may be held then.
 pub fn cas_u32(pt: usize, va: usize, old: u32, new: u32, fault: bool) -> Result<(), Option<u32>> {
     if va & 3 != 0 {
         return Err(None);
     }
     let cas = |pa: usize| {
-        // SAFETY: a user-writable frame resolved in this section; `pa` is
-        // 4-aligned inside it, and the kernel's map of RAM is valid for an
-        // atomic 32-bit access.
+        // SAFETY: a user-writable frame resolved in this section; `pa` is 4-aligned inside it, and the kernel's map of RAM is valid for an atomic 32-bit access.
         let w = unsafe { &*(crate::addr::phys_to_virt(pa) as *const core::sync::atomic::AtomicU32) };
         w.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire).map(|_| ()).map_err(Some)
     };

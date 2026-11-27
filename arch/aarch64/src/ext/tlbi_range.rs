@@ -1,22 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! FEAT_TLBIRANGE (Kconfig `A64_TLBIRANGE`): pure range decomposition.
-//! The shootdown asks [`use_range`], walks [`Plan`], and builds each
-//! operand with [`operand`]. No instruction lives here.
-//!
-//! `TLBI RVAE1IS` / `RVAAE1IS` invalidate `(NUM + 1) * 2^(5 * SCALE + 1)`
-//! granule pages. Operand: `[63:48]` ASID, `[47:46]` TG, `[45:44]` SCALE,
-//! `[43:39]` NUM, `[38:37]` TTL (0: no hint), `[36:0]` BaseADDR (address
-//! shifted by the granule). Below 2^21 pages, one odd page plus one range
-//! per scale covers the count exactly.
+//! `TLBI RVAE1IS` covers `(NUM + 1) * 2^(5 * SCALE + 1)` pages. Below 2^21 pages that splits exactly.
 
 use azos_arch_api::isa::{aarch64 as policy, ExtPolicy};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// The probe's verdict (`probe` only; `n`/`require` never read it).
 static ON: AtomicBool = AtomicBool::new(false);
 
-/// The range form is in use on this boot: a constant under `n`/`require`.
+/// Constant under `n` and `require`. `probe` reads the verdict.
 #[inline(always)]
 pub fn range_on() -> bool {
     match policy::TLBIRANGE {
@@ -26,8 +17,7 @@ pub fn range_on() -> bool {
     }
 }
 
-/// Boot, the boot CPU, before the secondaries: `present` is the ID
-/// register's answer. Returns what the shootdown uses.
+/// Boot CPU, before the secondaries. `present` is the ID register.
 pub fn select(present: bool) -> bool {
     ON.store(policy::TLBIRANGE.gate(present), Ordering::Relaxed);
     range_on()
@@ -36,23 +26,16 @@ pub fn select(present: bool) -> bool {
 /// Pages a range shootdown covers: strictly below 2^21 (SCALE 3, NUM 31).
 pub const MAX_RANGE_PAGES: usize = 1 << 21;
 
-/// Does a shootdown of `pages` granule pages use the range form? `hw`: the
-/// probe kept FEAT_TLBIRANGE. Below `min_pages` the per-page form issues
-/// as few operations; at or above `MAX_RANGE_PAGES` one operation cannot
-/// name the count (per-page).
+/// Below `min_pages` the per-page form is as short. At `MAX_RANGE_PAGES` one op cannot name the count.
 pub const fn use_range(hw: bool, pages: usize, min_pages: usize) -> bool {
     hw && pages >= min_pages && pages >= 2 && pages < MAX_RANGE_PAGES
 }
 
-/// Is a shootdown of `pages` pages that does not use the range form one
-/// invalidation of the whole space instead? Past `ceiling` (Kconfig
-/// `TLB_FLUSH_CEILING_PAGES`) a broadcast per page costs every PE more than the
-/// refills. `tlbi-no-ceiling-canary`: never, a block is 512 broadcasts.
+/// Past `ceiling`, one broadcast per page costs more than the refills. `tlbi-no-ceiling-canary`: never.
 pub const fn whole_space(pages: usize, ceiling: usize) -> bool {
     !cfg!(feature = "tlbi-no-ceiling-canary") && pages > ceiling
 }
 
-/// One invalidation of a [`Plan`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
     /// One page (`TLBI VAE1IS` / `VAAE1IS`).
@@ -62,7 +45,6 @@ pub enum Step {
 }
 
 impl Step {
-    /// Pages this step invalidates.
     pub const fn pages(self) -> usize {
         match self {
             Step::Page => 1,
@@ -71,7 +53,6 @@ impl Step {
     }
 }
 
-/// The steps covering `pages` pages from a base, in address order.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
     pages: usize,
@@ -178,7 +159,6 @@ mod tests {
     #[test]
     fn the_operand_puts_each_field_in_its_own_bits() {
         let asid = 0xABCDu64 << 48;
-        // 4 KiB granule, scale 2, num 17, base = page 0x1234_5678.
         let op = operand(asid, 0x1234_5678 << 12, 12, 2, 17);
         assert_eq!(op >> 48, 0xABCD);
         assert_eq!((op >> 46) & 3, 1, "TG: 4 KiB");
@@ -189,14 +169,11 @@ mod tests {
         assert_eq!(granule_tg(12), 1);
         assert_eq!(granule_tg(14), 2);
         assert_eq!(granule_tg(16), 3);
-        // 64 KiB granule: BaseADDR is the address >> 16.
         assert_eq!(operand(0, 0x7_0000, 16, 0, 0) & ((1 << 37) - 1), 7);
-        // A kernel (TTBR1) address: bits 63:49 are dropped, 48:12 kept.
         let kva = 0xFFFF_8000_0020_3000usize;
         let op = operand(0, kva, 12, 0, 3);
         assert_eq!(op & ((1 << 37) - 1), (kva as u64 >> 12) & ((1 << 37) - 1));
         assert_eq!(op >> 46, 1, "no ASID, no stray bits above TG");
-        // Oversized scale/num are masked, not smeared into a neighbour.
         let op = operand(0, 0, 12, 7, 63);
         assert_eq!((op >> 44) & 3, 3);
         assert_eq!((op >> 39) & 31, 31);

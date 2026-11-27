@@ -1,33 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-CPU magazine cache of fixed size classes. `kheap` routes small
-//! allocations here; larger requests are page runs.
-//!
-//! 1. Per-CPU `loaded` and `prev` magazines: a stack of free pointers, no
-//!    lock, interrupts masked ([`Backing::irq_off`]) so a handler on this CPU
-//!    cannot re-enter and the task cannot migrate. That window is the fast
-//!    path plus at most one magazine of slab work, never a heap walk.
-//! 2. Depot, under the class lock. At its cap a full magazine is flushed to
-//!    its slabs instead of growing the depot.
-//! 3. Slabs: power-of-two, size-aligned. `ptr & !(slab_bytes - 1)` finds the
-//!    slab; [`SlabHdr`] sits in the last [`HDR`] bytes. Empty slabs past
-//!    `KEEP_EMPTY` return to the heap.
-//!
-//! Magazines are objects of [`MAGC`], so the backing only sees slab-sized
-//! blocks. A cross-CPU free pushes the local magazine; slabs move only under
-//! the class lock.
-//!
-//! A heap allocation restores the caller's interrupt state first, then starts
-//! over (the task may have moved CPU). A caller that arrived already masked
-//! reaches the heap masked and never returns slabs: the backing refuses
-//! rather than deadlocks on a heap lock this hart holds.
-//!
-//! With `SLAB_HARDENED` a free link is `next ^ key ^ byteswap(address)`, one
-//! key per slab page. Pop, free, and unlink check it; a failure panics in
-//! release builds too. `ALLOC_RANDOM` carves from a random coprime step so
-//! carving stays O(1). No entropy: a counter mixed with the page address
-//! (stops a blind overwrite, not a guess). Exhaustion returns null. Poison
-//! and red zones (`P::DEBUG`) panic.
+//! Interrupts stay masked on the per-CPU magazines, so a handler on this CPU cannot re-enter and the task cannot migrate.
+//! A heap allocation restores the caller's interrupt state first and starts over: the task may have moved CPU.
+//! A caller that arrived already masked never returns slabs. The backing refuses rather than deadlocks on a heap lock this hart holds.
+//! `SLAB_HARDENED` links are `next ^ key ^ byteswap(address)`, one key per slab page. A failed check panics in release builds too.
 
 use core::cell::UnsafeCell;
 use core::ptr::null_mut;
@@ -40,15 +16,8 @@ pub const MAGC: usize = MAX_CLASSES;
 const NC: usize = MAX_CLASSES + 1;
 /// [`Slab::class_of`]'s answer for "not a class: the heap".
 pub const NO_CLASS: usize = usize::MAX;
-/// Upper bound on CPUs with a magazine cache: the CPU ceiling, Kconfig
-/// `NR_CPUS`. A CPU id at or above it is served from the slabs directly,
-/// correct but locked.
-///
-/// **Static, not in a per-CPU area** (NRCPUS). The magazines serve
-/// the kernel heap from `kheap::init` on, before the per-CPU areas exist, and
-/// the fast path is `cpu < MAX_CPUS` plus a shift: an area pointer would add
-/// a load and a null test to every allocation and every free. The price is
-/// 256 B (one `CpuCache`) per CPU of the ceiling, 16 KiB at 64.
+/// Kconfig `NR_CPUS`. A CPU id at or above it is served from the slabs directly.
+/// Static, not in a per-CPU area: the magazines serve the heap from `kheap::init`, before per-CPU areas exist. An area pointer would add a load and a null test to every allocation.
 pub const MAX_CPUS: usize = azos_limits::NR_CPUS;
 /// Largest object size a class may have.
 pub const MAX_CLASS_BYTES: usize = 4096;
@@ -842,7 +811,6 @@ impl<P: Params, B: Backing> Slab<P, B> {
         self.backing.irq_restore(t);
     }
 
-    // ── slab layer (class lock held) ────────────────────────────────────────
 
     unsafe fn partial_push(st: &mut ClassState, h: *mut SlabHdr) {
         unsafe {
@@ -1188,7 +1156,6 @@ impl<P: Params, B: Backing> Slab<P, B> {
         s
     }
 
-    // ── debug: poison and red zone ──────────────────────────────────────────
 
     #[inline(never)]
     fn debug_on_alloc(c: usize, p: *mut u8, req: usize) {

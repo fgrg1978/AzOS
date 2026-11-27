@@ -2,33 +2,18 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::*;
 
-/// Most sub-ranges one removal can produce: one per record.
-/// Records one pass of [`release_range`] cuts out; a range over more is cut in
-/// passes, so the stack holds a few records, not a Kconfig's worth.
+/// One pass. A wider range is cut in passes, so the stack stays this size.
 const MAX_PIECES: usize = 8;
-/// Most slot chunks one removal frees: those of the largest `munmap`
-/// (`MAX_MAP_BYTES`) and one at each end; any past that stay with
-/// their object until it ends.
+/// Past this, leftover chunks stay with the object until it ends.
 const CHUNKS_FREED: usize = MAX_MAP_BYTES / (anon_obj::PER_CHUNK * PAGE_SIZE) + 2;
 
-/// Take `[s, e)` out of every mapping, for `munmap` and `mprotect(PROT_NONE)`.
-///
-/// Returns reserved pages that were never committed; the caller discharges
-/// those, and its sweep frees the committed ones. Call it before the sweep:
-/// once it returns, no fault can commit a page in the range. Anonymous slots
-/// are emptied here (frames are the sweep's); an object no mapping names goes
-/// too. `Full`, nothing changed, when a split needs a record the space lacks.
+/// Before the sweep: once this returns, no fault can commit a page in the range. `Full` leaves the set untouched.
 pub fn release_range(r: SpaceRef, s: usize, e: usize) -> Result<usize, MapError> {
-    // A file or shared-object mapping goes whole or not at all, or the page
-    // cache's count of mappings would be wrong (`MapSet::whole_cut_ok`): asked
-    // of the whole range first, so no pass leaves a half-done cut.
+    // File and shared-object mappings go whole or not at all, or the page cache's mapping count is wrong. Asked of the whole range first.
     if !r.lock().filter(|sp| sp.recorded).is_none_or(|sp| sp.set.whole_cut_ok(s, e)) {
         return Err(MapError::Invalid);
     }
-    // A range over more records than one pass holds is cut in passes, each
-    // ending at a record's end, with one frame of the stack for all of them.
-    // Only a record that holds the whole range needs a free record, and then it
-    // is the only one: no later pass is refused.
+    // Wider than one pass, cut at record ends. Only a record that holds the whole range needs a free record, and then it is the only one.
     let (mut from, mut owed) = (s, 0);
     loop {
         let cut = pass_end(r, from, e);
@@ -40,8 +25,7 @@ pub fn release_range(r: SpaceRef, s: usize, e: usize) -> Result<usize, MapError>
     }
 }
 
-/// Where the pass over `[s, e)` ends: `e`, or the end of the last record that
-/// fits [`MAX_PIECES`].
+/// Where the pass over `[s, e)` ends: `e`, or the end of the last record that fits [`MAX_PIECES`].
 fn pass_end(r: SpaceRef, s: usize, e: usize) -> usize {
     // Canary `release-one-pass-canary`: one pass whatever the count.
     if cfg!(feature = "release-one-pass-canary") {
@@ -62,10 +46,8 @@ fn pass_end(r: SpaceRef, s: usize, e: usize) -> usize {
     end
 }
 
-/// One pass of [`release_range`]: at most [`MAX_PIECES`] records of `[s, e)`.
 fn release_pass(r: SpaceRef, s: usize, e: usize) -> Result<usize, MapError> {
     let root = r.root();
-    // `(start, end, pays, backing, first object page)` of each piece.
     let mut pieces = [(0usize, 0usize, false, Backing::Anon { obj: 0 }, 0usize); MAX_PIECES];
     let mut np = 0;
     // The objects no mapping names after the cut.
@@ -90,13 +72,9 @@ fn release_pass(r: SpaceRef, s: usize, e: usize) -> Result<usize, MapError> {
             }
         }
     }
-    // The cut breaks every reservation it touches (no new frame comes out of
-    // one for the removed part: the fault path needs the block whole).
+    // The cut breaks every reservation it touches: the fault path needs the block whole.
     break_range(root, s, e);
-    // Outside the lock: nothing can commit in these pieces any more, and a
-    // piece is up to 16,384 pages (64 MiB) — not with interrupts off.
-    // `paid`: reserved pages of the pieces the task paid for; the committed
-    // ones of them are the sweep's to discharge, the rest are returned.
+    // Outside the lock, and a piece is up to 64 MiB, so interrupts stay on. `paid` is reserved pages the task paid for; committed ones are the sweep's.
     let mut paid = 0usize;
     let mut committed = 0usize;
     let mut paid_committed = 0usize;
@@ -106,19 +84,14 @@ fn release_pass(r: SpaceRef, s: usize, e: usize) -> Result<usize, MapError> {
             Backing::Anon { obj } => {
                 // The pages of the pool in the piece are gone with it.
                 zpool_discard(r.key(), a, b);
-                // SAFETY: the object is destroyed below, after this; no
-                // mapping names these pages any more, so nothing else reaches
-                // their slots (`anon_obj` module doc).
+                // SAFETY: destroyed below after this; no mapping names these pages, so nothing else reaches their slots.
                 let o = unsafe { anon_obj::get(obj) };
                 let (mut here, mut out) = (0usize, 0usize);
                 o.for_each(off, off + n, |_, slot| match slot::decode(slot.swap(slot::EMPTY, Ordering::AcqRel)) {
                     Some(slot::Slot::Frame(_)) => here += 1,
-                    // In transit: it was resident and has not given its charge
-                    // back, and its store, which fails now, never will; it is a
-                    // committed page of the space that the sweep does not see.
+                    // In transit: still charged, and its store fails now, so the sweep never sees this committed page.
                     Some(slot::Slot::Marker(PageMarker::InTransit, _)) => committed += 1,
-                    // In the pool (or swap): it gave its charge back when the
-                    // reclaimer took it out, so nothing to return for it.
+                    // In the pool or swap: the reclaimer already gave the charge back.
                     Some(slot::Slot::Marker(..)) => out += 1,
                     _ => {}
                 });
@@ -147,8 +120,7 @@ fn release_pass(r: SpaceRef, s: usize, e: usize) -> Result<usize, MapError> {
             paid_committed += here + out;
         }
     }
-    // The slot chunks of the pieces no mapping of their object covers any
-    // more, unhooked under the lock and freed after it.
+    // Slot chunks no remaining mapping covers, unhooked under the lock and freed after it.
     let mut chunks = [0usize; CHUNKS_FREED];
     let mut nc = 0;
     if let Some(mut sp) = r.lock().filter(|sp| sp.recorded) {
@@ -165,8 +137,7 @@ fn release_pass(r: SpaceRef, s: usize, e: usize) -> Result<usize, MapError> {
                     let (lo, hi) = (c * span, (c + 1) * span);
                     let covered = sp.set.as_slice().iter().any(|m| m.anon_obj() == Some(obj) && m.start < hi && lo < m.end);
                     if !covered {
-                        // SAFETY: a mapping of the set named it before the cut
-                        // and it is not dead: another mapping still names it.
+                        // SAFETY: a mapping named it before the cut and it is not dead: another mapping still names it.
                         if let Some(p) = unsafe { anon_obj::get(obj) }.take_chunk(c) {
                             chunks[nc] = p;
                             nc += 1;
@@ -196,46 +167,32 @@ fn release_pass(r: SpaceRef, s: usize, e: usize) -> Result<usize, MapError> {
     Ok(paid - paid_committed)
 }
 
-/// Set the write permission of every mapped page in `[s, e)` (`mprotect` to
-/// `PROT_READ` or read-write). Pages already committed are the caller's to
-/// re-protect (`vmm::protect_user_range`). `Full`, nothing changed, when a
-/// cut needs records the space does not have.
+/// Committed pages are the caller's to re-protect. `Full` leaves the set untouched.
 pub fn protect_range(r: SpaceRef, s: usize, e: usize, write: bool) -> Result<(), MapError> {
     let res = match r.lock().filter(|sp| sp.recorded) {
-        // A file or shared-object mapping keeps the permission it was mapped
-        // with: a shared file's dirty record in the page cache is made from it.
+        // A file or shared-object mapping keeps the permission it was mapped with: the page cache's dirty record is made from it.
         Some(sp) if sp.set.has_whole(s, e) => Err(MapError::Invalid),
         Some(mut sp) => sp.set.protect_range(s, e, write),
         None => Ok(()),
     };
-    // New permissions on part of a block, or the whole of one: the frames not
-    // handed out yet go back, and what is installed is the sweep's.
+    // Frames not handed out yet go back. What is installed is the sweep's.
     if res.is_ok() {
         break_range(r.root(), s, e);
     }
     res
 }
 
-/// How [`cow_swap`] ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Swap {
-    /// The leaf (and the slot) name the new frame.
     Swapped,
     /// The leaf is not the old word any more: nothing changed.
     Lost,
-    /// A fork holds the space: nothing changed, and the break waits for the
-    /// fork's end with [`wait_fork_end`] (the counter read before the look).
+    /// A fork holds the space: nothing changed. The break waits on the counter read before the look.
     Held(u32),
 }
 
-/// Swap the leaf at `va` from `old` to `new`, and the anonymous slot with it,
-/// under the space's lock.
-///
-/// Not while a fork holds the space: a sibling may still store through a
-/// writable translation of the old frame, which is the child's from the fork
-/// on. The break waits and the store faults again.
+/// Not while a fork holds the space: a sibling may still store through a writable translation of the old frame. The break waits and the store faults again.
 /// Canary `cow-break-during-fork-canary`: it goes through.
-///
 /// Canary `cow-slot-canary`: the slot stays on the old frame.
 pub(crate) fn cow_swap(root: usize, va: usize, leaf: &AtomicU64, old: u64, new: u64) -> Swap {
     let seq = MARKER_SEQ.load(Ordering::Acquire);
@@ -260,18 +217,15 @@ pub(crate) fn cow_swap(root: usize, va: usize, leaf: &AtomicU64, old: u64, new: 
     Swap::Swapped
 }
 
-/// Sleep until the fork that held a space when the marker counter read `seq`
-/// has ended (its end bumps the counter and wakes the queue).
+/// Sleep until the fork that held the space at marker counter `seq` has ended.
 pub(crate) fn wait_fork_end(seq: u32) {
     MARKER_WAIT.wait_if_for(azos_sync::waitstat::Site::PagerStore, || MARKER_SEQ.load(Ordering::Acquire) == seq);
 }
 
-/// Host suites only: run when a fault or a copy-on-write break finds its space
-/// held by a fork and waits (a row tells "it waited" from "it was not looked at").
+/// Host suites only: run when a fault or a break finds its space held by a fork and waits.
 #[cfg(not(target_os = "none"))]
 static HELD_HOOK: SpinLock<Option<fn()>> = SpinLock::new(None);
 
-/// Host suites only: install or remove [`HELD_HOOK`].
 #[cfg(not(target_os = "none"))]
 pub fn shim_set_held_hook(hook: Option<fn()>) {
     *HELD_HOOK.lock() = hook;
@@ -289,16 +243,8 @@ pub(super) fn held_hook() {
 #[inline(always)]
 pub(super) fn held_hook() {}
 
-/// Clone `parent`'s mappings into `child`: each anonymous object via
-/// [`clone_slots`] (resident frames shared copy-on-write, compressed pages a
-/// share of the pool entry), and the private file pages the walk shared.
-/// Returns the child's uncommitted reserved pages, for the caller to charge.
-///
-/// One read of each parent slot, so a sibling's commit during the fork is
-/// either shared with the child or a zero page of the child's own. The caller
-/// holds `mm_lock`, and nothing runs on the child's table yet. The caller
-/// charges the child's tables (`take_current_pt_build`): they are not built
-/// under the running task's root.
+/// One read of each parent slot, so a sibling's commit is shared or a zero page of the child's own. Returns the child's uncommitted reserved pages.
+/// The caller holds `mm_lock`. The child's tables are charged by `take_current_pt_build`, not built under the running task's root.
 pub fn fork_clone(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> {
     let r = fork_clone_twinned(parent, child);
     // The twins served this fork only.
@@ -310,8 +256,7 @@ pub fn fork_clone(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> 
             break;
         }
         for h in buf[..n].iter().filter_map(Mapping::anon_obj) {
-            // SAFETY: the parent's mappings cannot change (the caller holds
-            // the group's `mm_lock`), so the object lives.
+            // SAFETY: the caller holds the group's `mm_lock`, so the object lives.
             unsafe { anon_obj::get(h) }.set_twin(0);
         }
         at += n;
@@ -320,10 +265,7 @@ pub fn fork_clone(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> 
 }
 
 fn fork_clone_twinned(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> {
-    // The records go a few at a time, each batch copied out under one space's
-    // lock and in under the other's: no path holds two spaces' locks, and the
-    // stack holds a batch, not a set. The parent's set cannot change
-    // meanwhile (the caller holds the group's `mm_lock`), so its objects live.
+    // Batches move under one space's lock at a time, so no path holds two. The caller holds `mm_lock`, so the parent's objects live.
     let mut buf = [Mapping::anon(0, 0, false, 0, 0); FORK_BATCH];
     let mut reserved = 0;
     let mut copied_any = false;
@@ -342,9 +284,7 @@ fn fork_clone_twinned(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapErr
         if n == 0 {
             break;
         }
-        // A shared file mapping is not inherited: its pages are the cache's
-        // frames, which the fork walk leaves out of the child, as it does every
-        // shared mapping. A physical range is, when its record says so.
+        // A shared file's pages stay in the cache. A physical range is inherited when its record says so.
         for m in buf[..n].iter().filter(|m| m.inherited()) {
             let mut cm = *m;
             let mut made = None;
@@ -368,24 +308,21 @@ fn fork_clone_twinned(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapErr
                         c.committed = 0;
                         copied_any = true;
                     }
-                    // In order and never joining (the parent's set is folded):
-                    // no record more than the parent's.
+                    // In order and never joining: the parent's set is already folded.
                     c.set.insert(cm)
                 }
                 None => Err(MapError::Full),
             };
             if let Err(e) = res {
                 if let Some(t) = made {
-                    // SAFETY: just made, named by no mapping (`fork_clone`
-                    // clears the parent's twins).
+                    // SAFETY: just made, named by no mapping. `fork_clone` clears the parent's twins.
                     unsafe { anon_obj::destroy(t, child.root()) };
                 }
                 // No page-cache count was taken for the child's records yet.
                 drop_records(child);
                 return Err(e);
             }
-            // The range's leaves, after its record: a refusal's `drop_records`
-            // clears what was copied.
+            // Leaves after the record, so a refusal's `drop_records` clears what was copied.
             if matches!(m.backing, Backing::Phys { .. }) {
                 if let Err(e) = crate::cow::fork_share_range(parent.root(), child.root(), m.start, m.pages(), false) {
                     drop_records(child);
@@ -398,23 +335,18 @@ fn fork_clone_twinned(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapErr
     if !copied_any {
         return Ok(0);
     }
-    // The private file mappings the child now holds, for the page cache's
-    // count: every one before anything below can refuse, so that the
-    // `forget` of a refusal gives back exactly what was taken.
+    // Every private file count is taken before anything below can refuse, so `forget` gives back exactly what was taken.
     if !LATE_FILE_COUNTS {
         count_files(child, &mut buf);
     }
-    // The pages the parent has compressed are the child's too: a share of the
-    // pool's entries, whose generations the copied markers name.
+    // Compressed pages are a share of the pool entries the copied markers name.
     if injected(Inject::PoolShare) || zpool_dup(parent.key(), child.key()).is_err() {
         forget(child);
         return Err(MapError::Full);
     }
     let mut c = Cloned { frames: 0, marked: 0, downgraded: false };
     let r = clone_objects(parent, child, &mut buf, &mut c);
-    // The parent's write bits went: no hart may keep a writable translation of
-    // a frame the child now shares. Also when the clone is refused, for the
-    // leaves it had already downgraded.
+    // No hart may keep a writable translation of a frame the child now shares, including a clone that is about to be refused.
     if c.downgraded {
         vmm::user_shootdown(parent.root(), 0, azos_arch_api::TLB_ALL);
     }
@@ -425,18 +357,14 @@ fn fork_clone_twinned(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapErr
     if let Some(mut sp) = child.lock().filter(|sp| sp.recorded) {
         sp.committed = c.frames;
     }
-    // A page behind a marker is not charged (the reclaimer gave the charge
-    // back), in the child as in the parent.
+    // A page behind a marker is not charged: the reclaimer already gave the charge back.
     Ok(reserved.saturating_sub(c.frames).saturating_sub(c.marked))
 }
 
-/// Canary `fork-file-count-late-canary`: the file counts are taken as the
-/// clone reaches each record, after the pool's share, and a refusal's `forget`
-/// gives back counts that were never taken.
+/// Canary `fork-file-count-late-canary`: file counts are taken per record, after the pool's share, so a refusal's `forget` gives back counts never taken.
 const LATE_FILE_COUNTS: bool = cfg!(feature = "fork-file-count-late-canary");
 
-/// One page-cache count for every private file mapping of `child` (a fork's
-/// copy of the parent's records).
+/// One page-cache count for every private file mapping of `child`.
 fn count_files(child: SpaceRef, buf: &mut [Mapping; FORK_BATCH]) {
     let mut at = 0;
     loop {
@@ -493,11 +421,7 @@ struct Cloned {
     downgraded: bool,
 }
 
-/// Every charged mapping of `parent` into the child's twin objects (the
-/// records are copied already, and each parent object names its twin). An
-/// anonymous object is cloned slot by slot ([`clone_slots`]); a private file
-/// mapping's pages are leaves the fork's walk shared, counted from the child's
-/// table.
+/// Charged mappings into the child's twins. Anonymous slots via [`clone_slots`]. Private file pages are leaves the walk already shared.
 fn clone_objects(parent: SpaceRef, child: SpaceRef, buf: &mut [Mapping; FORK_BATCH], c: &mut Cloned) -> Result<(), MapError> {
     let mut at = 0;
     loop {
@@ -508,9 +432,7 @@ fn clone_objects(parent: SpaceRef, child: SpaceRef, buf: &mut [Mapping; FORK_BAT
         for m in buf[..n].iter().filter(|m| m.charged()) {
             match m.backing {
                 Backing::Anon { obj } => {
-                    // SAFETY: the parent's mappings cannot change (the caller
-                    // holds the group's `mm_lock`), so the object lives; its
-                    // twin is the child's, which has not run.
+                    // SAFETY: the caller holds `mm_lock`, so the object lives. Its twin is the child's, which has not run.
                     let (po, co) = unsafe { (anon_obj::get(obj), anon_obj::get(anon_obj::get(obj).twin())) };
                     clone_slots(parent, child, m, po, co, c)?;
                 }
@@ -520,7 +442,6 @@ fn clone_objects(parent: SpaceRef, child: SpaceRef, buf: &mut [Mapping; FORK_BAT
                         memobj::memobj_paged_region_add_ref(obj);
                     }
                 }
-                // Shared mappings are not charged and not copied (the filter).
                 Backing::Obj { .. } | Backing::Phys { .. } => {}
             }
         }
@@ -528,28 +449,14 @@ fn clone_objects(parent: SpaceRef, child: SpaceRef, buf: &mut [Mapping; FORK_BAT
     }
 }
 
-/// Canary `cow-shared-write-canary`: a frame the clone shares keeps its write
-/// permission in the parent and is mapped writable in the child, so a store by
-/// either reaches the other.
+/// Canary `cow-shared-write-canary`: a shared frame stays writable in the parent and is mapped writable in the child.
 const SHARE_READ_ONLY: bool = !cfg!(feature = "cow-shared-write-canary");
 
 /// Slots [`clone_slots`] reads under the parent's lock at a time.
 const CLONE_BATCH: usize = 64;
 
-/// Fork anonymous mapping `m`: `co` gets `po`'s slot words. A resident frame
-/// is shared copy-on-write (the extra reference is taken before either leaf
-/// names it shared); a compressed or swapped page is the marker, its pool
-/// entry the child's share. Nothing is restored.
-///
-/// Slots are read under the parent's lock, a batch at a time: a sibling's
-/// break drops the old frame's reference only after that lock, so a frame
-/// read here is not one the break has freed. The parent's leaf is made
-/// read-only only while it still names that frame. [`ForkHold`] keeps reclaim
-/// and restores off the parent, so no marker changes. On refusal, references
-/// already given to the child's leaves are its teardown's; the rest return here.
-///
-/// A batch is one leaf table and one slot chunk, read as a run. Only a batch
-/// across the inline slots' end takes slots one by one.
+/// The extra reference is taken before either leaf names the frame shared. Read under the parent's lock a batch at a time, so a sibling's break has not freed it.
+/// The parent leaf goes read-only only while it still names that frame. [`ForkHold`] keeps reclaim off the parent. On refusal, references already in the child's leaves are its teardown's.
 fn clone_slots(
     parent: SpaceRef,
     child: SpaceRef,
@@ -598,11 +505,7 @@ fn clone_slots(
     Ok(())
 }
 
-/// The child's share of a pool entry for a page the clone gave it as a frame
-/// (`words`, the batch at `at`): a sibling's restore installed the page before
-/// the fork's hold and dropped the parent's entry only after the pool was
-/// shared, so no slot of the child names the entry; it goes now, not at the
-/// child's end.
+/// A sibling's restore installed the page before the hold and dropped the parent's pool entry only after the share, so no child slot names it.
 fn drop_stale_shares(ckey: usize, at: usize, words: &[u64]) {
     if !words.iter().any(|&w| matches!(slot::decode(w), Some(slot::Slot::Marker(..)))) {
         zpool_discard(ckey, at, at + words.len() * PAGE_SIZE);
@@ -616,8 +519,7 @@ fn drop_stale_shares(ckey: usize, at: usize, words: &[u64]) {
     }
 }
 
-/// The parent's slot words of pages `first..` of `po` into `out`, each frame's
-/// reference taken, under the parent's lock. `false`: every one is empty.
+/// Parent slot words of pages `first..` into `out`, each frame's reference taken, under the parent's lock. `false`: every one is empty.
 #[inline(never)]
 fn read_batch(parent: SpaceRef, po: &anon_obj::AnonObj, first: usize, out: &mut [u64]) -> Result<bool, MapError> {
     let Some(_sp) = parent.lock().filter(|sp| sp.recorded) else { return Err(MapError::Invalid) };
@@ -644,11 +546,7 @@ fn read_batch(parent: SpaceRef, po: &anon_obj::AnonObj, first: usize, out: &mut 
     Ok(any != slot::EMPTY)
 }
 
-/// The batch of `words` (the parent's slot words of pages `first..`, at `at`,
-/// each frame's reference taken) into the child: its slot words, and for a
-/// frame both leaves. `tables` caches the span's leaf tables. `Err((k, _))`:
-/// pages `k..` were not given to the child, and their references are the
-/// caller's to give back.
+/// Parent slot words into the child. `Err((k, _))`: pages `k..` were not given, and their references are the caller's.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn clone_batch(
@@ -702,11 +600,9 @@ fn clone_batch(
         let idx = base.wrapping_add(k);
         // SAFETY: entry `idx` of the parent's leaf table for this span.
         let leaf = share_leaf(pl.map(|p| unsafe { &*(p.add(idx) as *const AtomicU64) }), f, m.write, c).map_err(|e| (k, e))?;
-        // SAFETY: entry `idx` of the child's leaf table for this span, a table
-        // of a root no CPU runs on yet.
+        // SAFETY: entry `idx` of the child's leaf table for this span, a root no CPU runs on yet.
         let cw = unsafe { &*(cl.add(idx) as *const AtomicU64) };
-        // From the empty word only (`crate::pte_install`): the child's
-        // root is in the merged roster, and a word there is nobody's to replace.
+        // From the empty word only: the child's root is in the merged roster, and a word there is nobody's to replace.
         if crate::pte_install::install(cw, ARCH.pte_empty(), leaf).is_err() {
             return Err((k, MapError::Invalid));
         }
@@ -716,7 +612,6 @@ fn clone_batch(
     Ok(())
 }
 
-/// Page `i`'s slot in the child's object, its storage taken now if it has none.
 fn child_slot<'o>(croot: usize, co: &'o anon_obj::AnonObj, i: usize) -> Result<&'o AtomicU64, MapError> {
     if let Some(s) = co.slot(i) {
         return Ok(s);
@@ -725,16 +620,12 @@ fn child_slot<'o>(croot: usize, co: &'o anon_obj::AnonObj, i: usize) -> Result<&
     co.slot_fill(i, &mut spare).ok_or(MapError::Full)
 }
 
-/// The entry of `va` in its leaf table (a page's index in the table that maps it).
 #[inline(always)]
 fn leaf_index(va: usize) -> usize {
     (va / PAGE_SIZE) % ARCH.entries_per_table()
 }
 
-/// The leaf tables (their first entry) that map `va` in the parent's table
-/// (none when it has none there) and in the child's (built now). A block leaf
-/// in the parent is refused: the fork split every block first and none is
-/// promoted while it runs.
+/// Parent leaf table (none if absent) and the child's, built now. A block leaf in the parent is refused: the fork split every block first.
 fn leaf_tables(proot: usize, croot: usize, va: usize) -> Result<(Option<*mut u64>, *mut u64), MapError> {
     let k = leaf_index(va);
     let pl = match vmm::walk_level(proot, va, false, false) {
@@ -750,12 +641,7 @@ fn leaf_tables(proot: usize, croot: usize, va: usize) -> Result<(Option<*mut u64
     }
 }
 
-/// Make the parent's leaf of shared frame `f` read-only, and return the word
-/// the child's leaf gets.
-///
-/// Under the fork's hold a `Frame(f)` slot's leaf names `f`. A leaf that
-/// names another frame is `Invalid`: the parent's next fault would install
-/// `f` writable under a child that maps it.
+/// Under the fork's hold a `Frame(f)` slot's leaf names `f`. A leaf naming another frame is `Invalid`: the next fault would install `f` writable under a child that maps it.
 fn share_leaf(leaf: Option<&AtomicU64>, f: usize, write: bool, c: &mut Cloned) -> Result<u64, MapError> {
     if let Some(a) = leaf {
         let mut cur = a.load(Ordering::Acquire);
@@ -767,8 +653,7 @@ fn share_leaf(leaf: Option<&AtomicU64>, f: usize, write: bool, c: &mut Cloned) -
                 return Ok(if write { ARCH.pte_share_cow(cur) } else { cur });
             }
             let shared = ARCH.pte_share_cow(cur);
-            // The hardware's Accessed or Dirty bit, or a sibling, may change
-            // the word meanwhile: taken again as it now is.
+            // Accessed, Dirty, or a sibling may change the word: taken again as it now is.
             match crate::pt::pt_cas(a, cur, shared) {
                 Ok(_) => {
                     c.downgraded = true;
@@ -778,8 +663,7 @@ fn share_leaf(leaf: Option<&AtomicU64>, f: usize, write: bool, c: &mut Cloned) -
             }
         }
     }
-    // Canary `fork-leafless-frame-canary`: the child's word is made from the
-    // mapping, and the parent keeps a slot it may install writable.
+    // Canary `fork-leafless-frame-canary`: the child's word is made from the mapping, and the parent keeps a slot it may install writable.
     if cfg!(feature = "fork-leafless-frame-canary") {
         let perms = PagePerms { user: true, read: true, write, exec: false, accessed: true, dirty: write, ..PagePerms::USER_RW };
         let w = ARCH.pte_make_leaf(f, perms, 0).map_err(|_| MapError::Invalid)?;
@@ -788,23 +672,16 @@ fn share_leaf(leaf: Option<&AtomicU64>, f: usize, write: bool, c: &mut Cloned) -
     Err(MapError::Invalid)
 }
 
-/// Host suites only: run once just before a fault's install takes the
-/// space's lock (`pte_truth.rs` starts a fork there).
+/// Host suites only: run once just before a fault's install takes the space's lock.
 #[cfg(not(target_os = "none"))]
 pub(super) static INSTALL_HOOK: SpinLock<Option<fn()>> = SpinLock::new(None);
 
-/// Host suites only: install or remove [`INSTALL_HOOK`].
 #[cfg(not(target_os = "none"))]
 pub fn shim_set_install_hook(hook: Option<fn()>) {
     *INSTALL_HOOK.lock() = hook;
 }
 
-/// The ranges of the mappings of `r` whose pages a fork's walk leaves alone,
-/// in address order, into `out`; how many (none for a space without records).
-/// An anonymous mapping's pages and an inherited physical range's are
-/// [`fork_clone`]'s (`true`: the walk builds the child's leaf table for them); a
-/// shared mapping's frames are another owner's, and the child does not inherit
-/// them with the walk.
+/// Ranges the fork walk leaves alone, in address order. Anonymous and inherited physical ranges are [`fork_clone`]'s (`true` builds the child's leaf table). Shared frames stay with their owner.
 pub(crate) fn passed_ranges(r: SpaceRef) -> Result<alloc::vec::Vec<crate::cow::PassedRange>, MapError> {
     let mut out = alloc::vec::Vec::new();
     // The caller holds the group's layout lock: the set is the same twice.
@@ -824,8 +701,7 @@ pub(crate) fn passed_ranges(r: SpaceRef) -> Result<alloc::vec::Vec<crate::cow::P
 /// Records [`fork_clone`] copies at a time.
 pub(super) const FORK_BATCH: usize = 8;
 
-/// Copy the mappings of `r` from index `at` on into `out`; how many (0 when
-/// there are no more, or no records).
+/// Mappings of `r` from index `at` into `out`. 0 when there are no more.
 pub(super) fn mappings_from(r: SpaceRef, at: usize, out: &mut [Mapping]) -> usize {
     let Some(sp) = r.lock().filter(|sp| sp.recorded) else { return 0 };
     let rs = &sp.set.as_slice()[at.min(sp.set.len())..];
@@ -834,9 +710,7 @@ pub(super) fn mappings_from(r: SpaceRef, at: usize, out: &mut [Mapping]) -> usiz
     n
 }
 
-/// Forget every mapping of the space `r` and the anonymous objects they name
-/// (its page table is being destroyed, or a fork that copied the mappings in
-/// is refused).
+/// Drop every mapping of `r` and the anonymous objects they name. The page table is being destroyed, or a fork that copied them is refused.
 pub fn forget(r: SpaceRef) {
     close_records(r, true);
 }
@@ -867,8 +741,7 @@ fn close_records(r: SpaceRef, files_counted: bool) {
                 unsafe { anon_obj::destroy(obj, r.root()) };
             }
             Backing::Anon { .. } => {}
-            // The shared mappings' leaves go before the table's sweep can free
-            // the frames they name; the cache's users with them.
+            // Shared leaves go before the sweep can free the frames they name.
             Backing::File { obj, shared } => {
                 if shared {
                     unmap_shared(r.root(), m.start, m.end);
@@ -884,12 +757,11 @@ fn close_records(r: SpaceRef, files_counted: bool) {
     zpool_forget(r.key());
 }
 
-/// `(reserved, committed)` mapped pages of the space `r`, for tests and reports.
+/// `(reserved, committed)` mapped pages of `r`.
 pub fn space_pages(r: SpaceRef) -> (usize, usize) {
     r.lock().filter(|sp| sp.recorded).map_or((0, 0), |sp| (sp.set.reserved_pages(), sp.committed))
 }
 
-/// Host suites: the mapping records of `r`.
 #[cfg(not(target_os = "none"))]
 pub fn shim_mappings(r: SpaceRef) -> usize {
     r.lock().filter(|sp| sp.recorded).map_or(0, |sp| sp.set.len())

@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The W^X planner with the `.data.ro_after_init` span carved out of the data
-//! range (`wx::plan_with_ro`).
-//!
-//! Before the seal the span is RW like the rest of `.data` (the boot installs
-//! the hooks into it); after it, RO. `vmm::enforce_wx`, the seal and every
-//! readback (`verify_wx`, the `mm_wx_image` ktest) read the SAME plan, so the
-//! readback that follows the seal expects exactly what the seal wrote.
-
 use super::wx::{self, RoAfterInit};
 use azos_arch_api::{PagePerms, PAGE_SIZE};
 
@@ -38,9 +30,7 @@ fn before_the_seal_the_hooks_are_writable_like_the_rest_of_data() {
     }
 }
 
-/// The discriminating pair: the same page is RW before and RO after. If the
-/// planner ignored `sealed`, the readback after the seal would call the
-/// freshly sealed pages wrong.
+/// The same page is RW before the seal and RO after.
 #[test]
 fn after_the_seal_exactly_the_hook_pages_are_read_only() {
     let p = plan(true);
@@ -66,8 +56,7 @@ fn sealing_changes_no_other_page_of_the_image() {
     }
 }
 
-/// An empty or absent span (the image-alias pass, a build without hooks)
-/// leaves the three-range plan untouched.
+
 #[test]
 fn no_span_is_the_plain_plan() {
     let plain = wx::plan(BASE, TEXT_END, TEXT_END, RO_END, DATA_START, KERNEL_END);
@@ -77,8 +66,7 @@ fn no_span_is_the_plain_plan() {
     assert!(none[3].is_empty() && none[4].is_empty());
 }
 
-/// A span outside the data range (the alias pass asks about other VAs) is
-/// not carved: nothing of the data range changes.
+
 #[test]
 fn a_span_outside_the_data_range_is_ignored() {
     let plain = wx::plan(BASE, TEXT_END, TEXT_END, RO_END, DATA_START, KERNEL_END);

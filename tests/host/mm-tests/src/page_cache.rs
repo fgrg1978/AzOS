@@ -1,37 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the page cache's backing seam (storage L11, part A): the REAL
-//! `crates/core/mm/src/page_backing.rs`, which a `MemKind::Paged` MemObj fills
-//! its frames from and writes them back through, over a byte-vector file.
-//!
-//! What is here is the arithmetic and the contract of the seam: where the file
-//! ends inside a page, what the backing is asked for, and what a failure
-//! leaves. The object table's half (a cache page IS a MemObj frame, the clean
-//! drop, the dirty write-back, the shared mapping) is in `crates/core/ipc/src/memobj.rs`'s
-//! tests (`tests/host/ipc-tests`); the file layer's half is
-//! `tests/host/fs-tests/src/page_cache.rs`.
-//!
-//! Canaries (by hand; discriminates / does not / did not compile):
-//! * `valid_len` not clamping to the end of the file: `valid_len_is_the_part_of_a_page_inside_the_file` red.
-//! * `fill_page` asking the backing for the whole page: `a_fill_asks_the_backing_for_the_valid_part_only` red.
-//! * `fill_page` not zeroing after a short read: `a_short_read_is_zero_filled` red.
-//! * `write_back_page` writing the whole page: `a_write_back_sends_the_valid_part_only` red.
-//! * `write_back_page` calling the backing for a page past the end:
-//!   `a_page_past_the_end_is_never_written` red.
-
 #[path = "../../../../crates/core/mm/src/page_backing.rs"]
 mod page_backing;
 
 use page_backing::{fill_page, valid_len, write_back_page, PageBacking, PageIoError, PageKey, PAGE_KEY_LEN};
 use std::cell::RefCell;
 
-/// A file of bytes, and what the cache asked of it.
 struct File {
     data: RefCell<Vec<u8>>,
-    /// `(offset, length)` of every read and every write.
     reads: RefCell<Vec<(u64, usize)>>,
     writes: RefCell<Vec<(u64, usize)>>,
-    /// Answer reads with at most this many bytes.
     short: Option<usize>,
     fail: bool,
 }
@@ -80,11 +58,8 @@ impl PageBacking for File {
 
 const KEY: PageKey = PageKey([0x5A; PAGE_KEY_LEN]);
 
-/// Every granule the translation code can be built with.
 const PAGES: [usize; 3] = [4096, 16384, 65536];
 
-/// A backing whose file goes with its name keeps nothing alive: by default a
-/// region's pin and unpin do nothing and no file is gone.
 #[test]
 fn the_default_backing_pins_nothing_and_loses_no_file() {
     let f = File::new(8);
@@ -163,7 +138,6 @@ fn a_write_back_sends_the_valid_part_only() {
         assert_eq!(f.writes.borrow().as_slice(), &[(2 * p as u64, 100)], "{p}");
         assert_eq!(f.data.borrow().len(), 2 * p + 100, "{p}: the file did not grow");
         assert_eq!(f.data.borrow()[2 * p], 0x11);
-        // A whole page inside the file goes whole.
         f.writes.borrow_mut().clear();
         write_back_page(&f, &KEY, 0, len, &page).unwrap();
         assert_eq!(f.writes.borrow().as_slice(), &[(0, p)], "{p}");

@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! aarch64 boot self-tests: the FP/SIMD check the banner prints, and the
-//! checks `boot::early_main` runs once interrupts are live (the
-//! `boot_selftests` hook): `svc` returns, ticks arrive at the expected rate,
-//! FP/SIMD survives an interrupt, hart 0 takes interrupts on its own stack
-//! (Kconfig BOOT_SELFTESTS); the kernel runs in the TTBR1 half, the granule
-//! and TCR are as built (every boot).
+//! Boot self-tests. The tick bound is not taken from `period_ticks`.
 
 use core::sync::atomic::Ordering as AOrdering;
 use azos_records::kprintln;
@@ -14,9 +9,6 @@ use azos_arch::{timer as arch_timer, Cpu, ARCH};
 #[cfg(feature = "boot-selftests")]
 use crate::boot_hooks::AARCH64_SCHED_HZ;
 
-/// The self-tests that need interrupts live: the `svc`, the tick rate, FP
-/// across an interrupt and the IRQ stack (Kconfig BOOT_SELFTESTS), then the
-/// translation readbacks every boot prints.
 #[inline(always)]
 pub(crate) fn boot_selftests() {
     #[cfg(feature = "boot-selftests")]
@@ -24,13 +16,10 @@ pub(crate) fn boot_selftests() {
     translation_readbacks();
 }
 
-/// `svc` returns, ticks arrive at the expected rate, FP/SIMD survives an
-/// interrupt, hart 0 takes interrupts on its own stack.
 #[cfg(feature = "boot-selftests")]
 #[inline(always)]
 fn interrupt_selftests() {
     let live_hz = arch_timer::freq_hz();
-    // ── (a) `svc #0` self-test — must RETURN, not park ──────────────
     let selftest_x0: u64;
     unsafe {
         core::arch::asm!(
@@ -49,33 +38,13 @@ fn interrupt_selftests() {
             crate::entry::aarch64::SELFTEST_SVC_REPLY, selftest_x0);
     }
 
-    // ── (b) N ticks in bounded time ──────────────────────────────────
-    //
-    // The pass/fail bound below is deliberately NOT derived from
-    // `period_ticks` — a bound built from the very period this loop
-    // exists to verify cannot catch that period being systematically
-    // wrong (the 1 GHz-vs-62.5 MHz QEMU `-cpu` disagreement
-    // `arch_timer::freq_hz`'s own call site above warns about, or a
-    // bad `AARCH64_SCHED_HZ`): the timeout would simply stretch or
-    // shrink to match the same error, and the loop would "pass" no
-    // matter what the period actually was. `EXPECTED_MS` is instead
-    // computed ONCE from `TICK_TARGET`/`AARCH64_SCHED_HZ` alone — the
-    // wall-clock time this test is actually supposed to take — and
-    // checked against `elapsed_ms`, which comes from the LIVE
-    // `CNTVCT_EL0` delta converted through the LIVE `live_hz`, not
-    // from anything this test derived. The loop's own timeout is a
-    // generous, unrelated 2-real-second safety cap for a timer that
-    // ticks but too slowly or too rarely — it is not what decides
-    // pass/fail. It bounds a timer whose line never fires (PPI 27 never
-    // enabled) only where `wfi` returns without an interrupt (HVF, at the
-    // timer's deadline); under TCG the PE parks here for good. The
-    // `a64clk-ppi-canary` gate row takes either as the canary biting.
+    // A bound from `period_ticks` would pass a wrong period. `a64clk-ppi-canary`.
     const TICK_TARGET: u64 = 5;
-    const EXPECTED_MS: u64 = 1000 * TICK_TARGET / AARCH64_SCHED_HZ; // 50 ms
+    const EXPECTED_MS: u64 = 1000 * TICK_TARGET / AARCH64_SCHED_HZ;
     let ticks_before = crate::entry::aarch64::TICK_COUNT.load(AOrdering::Acquire);
     let target = ticks_before + TICK_TARGET;
     let start_cntvct = ARCH.now_ticks();
-    let hard_timeout_ticks = live_hz.saturating_mul(2); // 2 s, independent of period_ticks
+    let hard_timeout_ticks = live_hz.saturating_mul(2); // 2 s, not from `period_ticks`.
     let deadline_cntvct = start_cntvct.wrapping_add(hard_timeout_ticks);
     loop {
         let now_count = crate::entry::aarch64::TICK_COUNT.load(AOrdering::Acquire);
@@ -86,11 +55,7 @@ fn interrupt_selftests() {
     let ticks_after = crate::entry::aarch64::TICK_COUNT.load(AOrdering::Acquire);
     let elapsed_cntvct = ARCH.now_ticks().wrapping_sub(start_cntvct);
     let elapsed_ms = if live_hz == 0 { 0 } else { elapsed_cntvct * 1000 / live_hz };
-    // Generous 4x-either-way band around EXPECTED_MS: wide enough to
-    // absorb QEMU scheduling jitter and the self-test/kprintln! work
-    // already done above, tight enough that a 16x frequency mixup or a
-    // re-arm-after-EOI storm (2x too fast — see `handle_irq`'s own
-    // comment on ordering) still falls outside it.
+    // 4x either way: a 16x frequency mixup or a re-arm-after-EOI storm falls outside it.
     if ticks_after < target {
         azos_records::kerr!("[TIMER] FAILED: only {} of {} ticks arrived in {} ms (expected ~{} ms)",
             ticks_after - ticks_before, TICK_TARGET, elapsed_ms, EXPECTED_MS);
@@ -103,7 +68,6 @@ fn interrupt_selftests() {
             ticks_after - ticks_before, elapsed_ms, TICK_TARGET, EXPECTED_MS);
     }
 
-    // ── (c) FP/SIMD survives interrupt ────────────────────────────────
     let probe_target = ticks_after + TICK_TARGET;
     let probe_deadline = ARCH.now_ticks().wrapping_add(live_hz.saturating_mul(2));
     let (v8_lo, v8_hi, _probe_final_ticks) =
@@ -117,7 +81,6 @@ fn interrupt_selftests() {
                    expected [{:#x},{:#x}]", v8_hi, v8_lo, pattern, pattern);
     }
 
-    // ── IRQ-stack proof (task 1) ───────────────────────────────────────
     let (probed, took_own_stack) = crate::entry::aarch64::irq_stack_probe_result();
     if probed && took_own_stack {
         kprintln!("[AARCH64-IRQSTACK] hart 0 handles interrupts on its own stack");
@@ -132,20 +95,8 @@ fn interrupt_selftests() {
     }
 }
 
-/// The kernel runs in the TTBR1 half, and the granule and TCR are as built.
 #[inline(always)]
 fn translation_readbacks() {
-    // ── TTBR1 alias proof (aarch64 parity program, TTBR1 migration) ────
-    //
-    // `aarch64_early_ttbr1_alias` (boot.S, right after
-    // `aarch64_early_mmu_init`) already built the alias table and
-    // turned TTBR1 walks on; this reads back what the hardware
-    // actually latched, decodes T0SZ/T1SZ from the LIVE TCR_EL1 (not
-    // the constants that requested them), and does a live
-    // cross-mapping read to prove the table itself resolves to the
-    // right physical page. See `azos_arch::mmu::setup::
-    // enable_ttbr1_alias`'s doc for what this does and does not
-    // change about the kernel's actual translations.
     let ttbr1_boot = azos_arch::mmu::setup::TTBR1_BOOT_VALUE.load(AOrdering::Acquire);
     let tcr_boot = azos_arch::mmu::setup::TCR_BOOT_VALUE.load(AOrdering::Acquire);
     let t0sz = azos_arch::mmu::tcr_t0sz(tcr_boot);
@@ -169,13 +120,7 @@ fn translation_readbacks() {
                    high={:#x}, expected both == {:#x}",
             canary_low, canary_high, crate::entry::aarch64::TTBR1_ALIAS_CANARY);
     } else if ttbr1_now as usize & !0xFFF != azos_mm::vmm::kernel_pagetable() {
-        // The boot alias is SUPPOSED to be gone by now: `enable_paging`
-        // replaces it with the kernel's real table, which is what carries
-        // W^X, NX and the stack guards. A TTBR1 still holding the alias
-        // means the kernel is executing out of a flat 1 GiB mapping with
-        // none of those permissions — the exact silent hole this
-        // migration exists to close, and the shape an earlier attempt
-        // shipped before the guard-page probe caught it.
+        // A TTBR1 still holding the boot alias is a flat 1 GiB map with no W^X.
         azos_records::kerr!("[AARCH64-TTBR1] FAILED: TTBR1_EL1 is not the kernel page table — \
                    kernel PT {:#x}, TTBR1 {:#x} (boot alias was {:#x})",
                   azos_mm::vmm::kernel_pagetable(), ttbr1_now, ttbr1_boot);
@@ -185,14 +130,7 @@ fn translation_readbacks() {
                   canary_low, canary_high, ttbr1_now);
     }
 
-    // ── Translation granule readback (config/arch/Kconfig.isa AARCH64_PAGE_*) ──
-    //
-    // Decoded from the LIVE TCR_EL1, not from the constants that asked for
-    // it: TG0 (bits [15:14]) and TG1 ([31:30]) use different encodings, so
-    // each is decoded on its own and both must name the granule this
-    // kernel was built for. The table count is a walk of the kernel's own
-    // page table (root + every table under it), so the line also says
-    // what the granule costs in page-table memory on this boot.
+    // TG0 bits [15:14] and TG1 [31:30] use different encodings. Read from the live TCR_EL1.
     {
         let tcr = azos_arch::sysregs::read_tcr_el1();
         let tg0_kib = match (tcr >> 14) & 0b11 { 0b00 => 4, 0b10 => 16, 0b01 => 64, _ => 0 };
@@ -211,24 +149,11 @@ fn translation_readbacks() {
             tables, tables * g.page_size() / 1024);
     }
 
-    // ── M41: TCR_EL1.IPS/AS readback ────
-    //
-    // MARKER, per-boot proof that `tcr_value_for_this_cpu` actually
-    // landed what it computed, not just that the constant looks right
-    // in source. Read from the LIVE register (not `tcr_boot`, which is
-    // the alias-time snapshot from before `enable_paging` — IPS/AS do
-    // not change across that switch, but this line is meant to prove
-    // the CURRENT state, the same discipline every other readback in
-    // this block follows).
     let tcr_live = azos_arch::sysregs::read_tcr_el1();
     let ips = azos_arch::mmu::tcr_ips(tcr_live);
     let as_bit = azos_arch::mmu::tcr_as(tcr_live);
     kprintln!("[AARCH64-TCR] IPS={} AS={}", ips, as_bit);
-    // Each field against what THIS CPU reports it implements
-    // (`ID_AA64MMFR0_EL1`), not against what QEMU's `-cpu max`/cortex-a72
-    // happen to report: a CPU with 32-bit physical addresses (PARange 0)
-    // keeps IPS=0, and one with 8-bit ASIDs (ASIDBits 0) makes `AS` RES0,
-    // so it reads back 0. Both are correct hardware, not a FAILED line.
+    // PARange 0 keeps IPS=0. ASIDBits 0 makes `AS` RES0. Both read back 0.
     let mmfr0 = azos_arch::sysregs::read_id_aa64mmfr0_el1();
     let pa_range = mmfr0 & 0xF;
     let asid16 = (mmfr0 >> 4) & 0xF == 0b0010;
@@ -242,12 +167,7 @@ fn translation_readbacks() {
     }
 }
 
-/// `a * a + b` on the FP unit, operands and result as raw f64 bits.
-///
-/// Boot-only (called from `kernel_main`'s early self-check, before any user
-/// task exists), so clobbering d0/d1 cannot destroy anyone's FP state. Named
-/// in `tools/lint/aarch64_fp_free_check.sh`'s allowed list — the one place kernel
-/// code outside the user-FP save/restore executes an FP instruction.
+/// Boot-only, before any user task. The one kernel FP use outside save/restore.
 #[inline(never)]
 pub(crate) fn fp_self_check(a_bits: u64, b_bits: u64) -> u64 {
     let out: u64;

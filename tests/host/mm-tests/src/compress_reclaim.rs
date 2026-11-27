@@ -1,51 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for reclaim into the compressed pool (Kconfig `MM_RECLAIM_COMPRESS`):
-//! the Domain's watermarks and the storm bookkeeping of the
-//! real `budget.rs`, and the storm loop (`zpool::run_storm`) over the real
-//! `Pool` and `Codec`.
-//!
-//! **What is real and what is a model.** The budget, the pool, the codec and
-//! the loop are the shipping code. The victim source is a model: a `Vec` of
-//! pages standing for one address space (`Model` below implements
-//! [`Reclaimee`](super::zpool::Reclaimee)). The kernel's source is
-//! `pager::DomainReclaim` (`crates/core/mm/src/pager.rs`): the generation order
-//! of the Domain's anonymous region pages (`aging.rs`, whose rows are in
-//! `aging.rs` next to this file), the shoot-down and the page allocator;
-//! those need page tables and a live MMU, and the candidate walk has no host
-//! row here (`marker_pte.rs` covers the page markers). The
-//! `mem_locked` rule IS tested at the shipping seam (`storm_begin`), the page
-//! level of it ("the walk never offers a locked page") is not.
-//!
-//! Canaries (by hand; discriminates / does not / did not compile):
-//! * `reclaim_target` measuring from `high` instead of `low`:
-//!   `crossing_high_reclaims_down_to_low_and_no_further` red.
-//! * `storm_begin` not testing `locked` (or `rt_hart`):
-//!   `a_locked_domain_and_an_rt_hart_are_never_reclaimed` red.
-//! * `storm_end` clearing the flag with a store, not a compare-and-swap:
-//!   `a_storm_answers_one_record_and_one_storm_runs_at_a_time` red.
-//! * `run_storm` breaking on `Incompressible`:
-//!   `incompressible_pages_are_kept_and_the_storm_goes_on` red.
-//! * `run_storm` not breaking on `Full`: `a_full_pool_ends_the_storm_early` red.
-//! * `run_storm` ignoring `max_steps`: `max_steps_bounds_a_storm` red.
-//! * `storm_note_stored` not discharging: `crossing_high_...` and
-//!   `a_restore_charges_the_page_again_and_may_overshoot` red.
-//! * `storm_end` releasing the flag before it drains the counters:
-//!   `a_new_storm_never_takes_the_closing_storms_counters` red.
-//! * `storm_begin` opening with a store, not a compare-and-swap, and
-//!   `charge_restore` not charging: the same rows as above red.
-//!
-//! All twelve variants of these went red on exactly the rows named (several
-//! on more); nothing here depends on the host's `.config`: the rows set the
-//! watermarks themselves, and `watermarks_follow_the_limit` has a branch for
-//! reclaim on and one for off (both run: `KCONFIG_CONFIG` with
-//! `MM_RECLAIM_COMPRESS=y` and the default `MM_RECLAIM_OFF`).
-
 use super::budget::{watermarks_for, NoStorm, PageBudget, StormOutcome};
 use super::zpool::{fill_page, run_storm, Backing, Codec, Error, Fetched, Packed, Pool, Reclaimee};
 use azos_arch_api::PAGE_SIZE;
 
-/// The percentages the rows here use (the kernel's come from Kconfig).
 const HIGH: u32 = 85;
 const LOW: u32 = 65;
 use std::alloc::{alloc, dealloc, Layout};
@@ -100,8 +58,6 @@ fn noise(seed: u64) -> Vec<u8> {
         .collect()
 }
 
-/// A Domain's frame budget with `used` pages charged and the watermarks
-/// `(low, high)` under `limit`.
 fn budget(limit: u32, low: u32, high: u32, used: u32) -> PageBudget {
     let b = PageBudget::new();
     b.set_limit(limit);
@@ -110,8 +66,6 @@ fn budget(limit: u32, low: u32, high: u32, used: u32) -> PageBudget {
     b
 }
 
-/// One MemObj's pages, as the reclaimer sees them: resident contents (`None`:
-/// out in the pool), and what the storm did to each.
 struct Model<Z: PoolOps> {
     pool: Z,
     codec: Codec,
@@ -124,7 +78,6 @@ struct Model<Z: PoolOps> {
     kept: Vec<usize>,
 }
 
-/// The two pool sizes the rows use, behind one interface.
 trait PoolOps {
     fn put(&mut self, pg: u64, packed: Packed, ct: &[u8]) -> Result<u32, Error>;
     fn get(&self, pg: u64, out: &mut [u8]) -> Option<(Fetched, u32)>;
@@ -178,8 +131,6 @@ impl<Z: PoolOps> Model<Z> {
         self.pages.iter().filter(|p| p.is_some()).count() as u32
     }
 
-    /// The fault: restore page `i` from the pool as the pager does (fetch,
-    /// unpack, install, drop the copy that was restored), charging the frame.
     fn fault(&mut self, b: &PageBudget, i: usize) -> Vec<u8> {
         let mut ct = vec![0u8; PAGE_SIZE];
         let mut page = vec![0u8; PAGE_SIZE];
@@ -198,8 +149,6 @@ impl<Z: PoolOps> Model<Z> {
 impl<Z: PoolOps> Reclaimee for Model<Z> {
     type Victim = usize;
 
-    /// One pass, as `DomainReclaim::next` makes: a page is offered once, and
-    /// the hand is back at the start when the pass ends.
     fn next(&mut self) -> Option<usize> {
         while self.hand < self.pages.len() {
             let i = self.hand;
@@ -240,8 +189,6 @@ fn roomy(n: usize) -> Model<Roomy> {
     Model::new(Roomy::new(Heap), (0..n).map(|i| compressible(i as u32)).collect())
 }
 
-/// Over `high`, the storm frees pages until the charge is at `low`: exactly,
-/// not to zero and not short; the record says how many and how much.
 #[test]
 fn crossing_high_reclaims_down_to_low_and_no_further() {
     let b = budget(20, 10, 16, 17);
@@ -262,8 +209,6 @@ fn crossing_high_reclaims_down_to_low_and_no_further() {
     assert_eq!(run_storm(&b, &mut m, false, false, 1000, P), Err(NoStorm::BelowHigh));
 }
 
-/// The loop takes victims in the order the source offers them (this model's is
-/// by index; the kernel's is the oldest generation first, `aging.rs`).
 #[test]
 fn victims_go_in_the_order_the_source_offers_them() {
     let b = budget(20, 10, 16, 17);
@@ -273,8 +218,6 @@ fn victims_go_in_the_order_the_source_offers_them() {
     assert_eq!(m.unmapped, m.freed, "each stored page was unmapped first, and only those");
 }
 
-/// A Domain with no frame limit has no watermark and never reclaims, however
-/// much it holds; one under `high` is left alone and nothing is touched.
 #[test]
 fn a_domain_below_high_or_without_a_limit_is_left_alone() {
     let unlimited = PageBudget::new();
@@ -288,9 +231,6 @@ fn a_domain_below_high_or_without_a_limit_is_left_alone() {
     assert_eq!(watermarks_for(0, HIGH, LOW), (0, 0));
 }
 
-/// `mem = "locked"` rows and real-time harts are never reclaimed: the storm
-/// does not start, nothing is unmapped, the charge does not move. The same
-/// Domain, once the gate is open, does reclaim (so the refusal was the gate).
 #[test]
 fn a_locked_domain_and_an_rt_hart_are_never_reclaimed() {
     let b = budget(20, 10, 16, 18);
@@ -304,9 +244,6 @@ fn a_locked_domain_and_an_rt_hart_are_never_reclaimed() {
     assert_eq!(run_storm(&b, &mut m, false, false, 1000, P).unwrap().pages, 8);
 }
 
-/// One record per storm, however many pages it took; a second storm is a
-/// second record with its own numbers. A storm is closed exactly once and
-/// only one runs at a time.
 #[test]
 fn a_storm_answers_one_record_and_one_storm_runs_at_a_time() {
     let b = budget(20, 10, 16, 17);
@@ -341,11 +278,6 @@ fn a_storm_answers_one_record_and_one_storm_runs_at_a_time() {
     assert_eq!(b.used(), 10);
 }
 
-/// A storm's record holds that storm's pages and nothing of the next one's,
-/// even when another hart opens the next storm the instant this one closes:
-/// `storm_end` drains the counters BEFORE it releases the flag. Every thread
-/// that wins `storm_begin` notes exactly three pages of 10 bytes, so any
-/// record that is not (3, 30) took a page that was not its own (or lost one).
 #[test]
 fn a_new_storm_never_takes_the_closing_storms_counters() {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -387,9 +319,6 @@ fn a_new_storm_never_takes_the_closing_storms_counters() {
     assert_eq!(b.used(), 17);
 }
 
-/// Pages that do not compress stay resident: every one is kept (mapped
-/// again), the storm still tries the rest, and it answers a record with no
-/// pages (the rule's "compression did not pay").
 #[test]
 fn incompressible_pages_are_kept_and_the_storm_goes_on() {
     let b = budget(20, 10, 16, 17);

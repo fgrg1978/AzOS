@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! [`UserFp`] for aarch64: user FP/SIMD state moves lazily.
-//!
-//! `CPACR_EL1.FPEN` is `0b01` at rest (EL0 traps, EL1 may save and load) and
-//! `0b11` while the V registers hold the running task. `context_switch.S`
-//! reads [`AARCH64_FP_LIVE`], saves, then zeroes the registers: a core that
-//! speculates past the EL0 trap could otherwise read the previous task
-//! (LazyFP). The kernel is soft-float; only the save/restore pair and the
-//! switch asm name a V register.
+//! User FP/SIMD moves lazily. `CPACR_EL1.FPEN` is `0b01` at rest (EL0 traps) and `0b11` while the V registers hold the task.
+//! `context_switch.S` saves [`AARCH64_FP_LIVE`] then zeroes the V registers, so a speculated read cannot see the previous task.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -16,26 +10,19 @@ use crate::fp::{restore_fp_state, save_fp_state, zero_fp_state, FpState};
 use azos_arch_api::lazy_fp::Area;
 use azos_arch_api::{FpFirstUse, UserFp};
 
-// `context_switch.S` stores through the area address; `save_fp_state`'s
-// layout is at offset 0.
+// `context_switch.S` stores through the area address, so the state sits at offset 0.
 const _: () = assert!(core::mem::offset_of!(Area<FpState>, state) == 0);
 const _: () = assert!(core::mem::size_of::<Area<FpState>>() % 16 == 0);
 
-/// Per hart: the address of the save area whose user FP state is in this
-/// hart's V registers with EL0 FP enabled, or 0. Written with IRQs masked;
-/// read and cleared by `context_switch.S`, indexed by `TPIDR_EL1` (the hart
-/// id `boot.S` publishes and range-checks against `NR_CPUS`).
+/// Per hart: save-area address while EL0 FP is on, or 0. Written with IRQs masked. `context_switch.S` indexes it by `TPIDR_EL1`.
 #[unsafe(no_mangle)]
 pub static AARCH64_FP_LIVE: [AtomicUsize; azos_percpu::NR_CPUS] =
     [const { AtomicUsize::new(0) }; azos_percpu::NR_CPUS];
 
-/// `CPACR_EL1.FPEN` (bits [21:20]): EL0 traps, EL1 does not.
 pub const CPACR_EL0_TRAPS: u64 = 0b01 << 20;
-/// `CPACR_EL1.FPEN`: neither traps.
 pub const CPACR_NO_TRAP: u64 = 0b11 << 20;
 
-/// No `isb`: EL1 is not trapped in either state, and `eret` to EL0 is a
-/// context synchronization event.
+/// No `isb`: EL1 is not trapped in either state, and `eret` to EL0 is a context synchronization event.
 #[inline(always)]
 pub fn write_cpacr(v: u64) {
     // SAFETY: CPACR_EL1 at EL1; the value is one of the two above.
@@ -89,7 +76,7 @@ impl UserFp for Aarch64 {
     fn fp_scrub(&self) {
         zero_fp_state();
     }
-    /// No hardware dirty bit: a live state is always saved.
+    /// No hardware dirty bit, so a live state is always saved.
     #[inline]
     fn fp_dirty(&self, _frame: usize) -> bool {
         true

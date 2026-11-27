@@ -1,46 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The compressed-page pool (`MM_RECLAIM_COMPRESS`), between dropping clean
-//! pages and writing a block device. Segments and a compactor, XNU's shape.
-//!
-//! A page is `(obj, page)`: a MemObj, or an address-space key and a virtual page
-//! until anonymous regions have one. A same-filled word is one index entry (no
-//! bytes, no charge); [`Codec::pack`] tests that word before the coder. Anything
-//! that will not fit under `max_pct` is [`Packed::Skip`] and stays resident; the
-//! reclaimer marks it and does not offer it again until it is touched.
-//!
-//! Blobs append to `SEG`-byte segments (at most `SEGS`). One empty segment is
-//! kept so a store/restore does not bounce frames. An 8-byte header precedes
-//! each blob, so a segment needs no side table. [`Pool::compact`] slides over
-//! holes, then empties the sparsest. No room: grow, compact, grow, then
-//! [`Error::Full`]. Ciphertext only moves: the nonce belongs to the blob.
-//!
-//! AES-128-CTR under a per-boot key the caller supplies. The nonce is a counter
-//! drawn once per blob and never reused, so keystreams do not overlap. CTR is
-//! not authenticated (frames that are reused or dumped). The swap stage
-//! authenticates the segment, written to a medium the kernel does not control.
-//!
-//! Footprint (blob plus header) charges to the Domain that owned the page (`mm`
-//! cannot call `sched`; the caller passes the slot). [`Error::Quota`] leaves the
-//! page resident; the charge returns with the entry. The ledger sums to the live
-//! bytes. [`Pool::dup_obj`] shares a blob by reference count, charged to the
-//! parent's Domain; the blob goes with its last entry.
-//!
-//! One lock covers the index and the copies. Compression and cryptography run
-//! outside it. [`Pool::fetch`] copies ciphertext out and leaves the entry, so
-//! two faults may both restore; the first install calls [`Pool::remove`].
-//!
-//! One [`run_storm`] per Domain over its high watermark: oldest anonymous pages
-//! first, skipping known-incompressible, until `low`. One `Rule::Compress`
-//! record. Not on a locked row or a real-time hart; it stops at the first
-//! refusal other than "does not compress".
-//!
-//! With `MM_SWAP_BACKEND` a full segment can be parked: frames freed, the record
-//! moved to `parked` (the swap slot is the index), `seg` becoming `SEGS + slot`.
-//! [`Pool::fetch`] answers `None`. Leave is [`Pool::swap_pick`], [`Pool::swap_stage`],
-//! [`Pool::swap_commit`] — no I/O under the pool lock. Bytes move to the
-//! per-Domain swap ledger at commit. A segment holding a pinned Domain's page
-//! is never picked.
+//! A same-filled word is one index entry. Over `max_pct` is `Packed::Skip` and stays resident until touched. The AES-128-CTR nonce is drawn once per blob and never reused. CTR is not authenticated. Swap authenticates the segment.
+//! The lock covers the index and the copies. Compression runs outside it. `fetch` leaves the entry, so two faults may restore, and the first install calls `remove`. No I/O under the pool lock. A segment holding a pinned Domain's page is never picked.
 
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};

@@ -1,33 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! riscv64 synchronous exceptions: the register-frame decode (`impl Frame`,
-//! `impl ArchFrame` for the trap frame), the `scause` decode and the entry
-//! points `entry/riscv64/mod.rs` and `trap_entry.S` call. The policy (syscall
-//! flow and prologue, page faults, the fatal tail) is `crate::trap`.
+//! Register-frame and `scause` decode. The policy lives in `crate::trap`.
 
 use azos_arch::Cpu as _;
 use crate::trap::{ArchFrame, Frame, Kernel, TrapClass};
 use crate::trap::frame::{Disposition, KernelFault, SyscallFrame};
 use crate::*;
-// The ISA crate's trap-frame definitions, not this module.
 use azos_arch::trap;
 
-// F4 — O3.1 nested-trap probe. Reserved syscall number the ecall
-// arm intercepts BEFORE normal dispatch (`ArchFrame::probe`, below): well
-// past the real syscall table (`crates/core/abi/src/syscall_nr.rs`), so it can
-// never collide with a real syscall a build ships.
-//
-// Spins ~50 ms reading `time` (`now_ticks`) with interrupts already enabled
-// by THIS call's own `ARCH.enable_all()` (skipped for this arm — the probe
-// enables inline below so the deadline is measured from the same point a
-// real syscall's enable would run). Meant for `-smp 1`: the timer fires
-// locally, no cross-hart placement to account for. Prints `TICK_COUNT`
-// (`azos_actuation::watchdog::ticks()`) before and after — the tick
-// must have advanced, proving the timer actually fired and returned control
-// here rather than crashing into another task's stack. Returns 0 (no SATP
-// switch) unconditionally; a return that reaches this line is a pass by
-// definition, since a wrong-stack corruption from the bug this proves kills
-// the boot before any return value is observed.
+// Past the shipped syscall table, so the probe arm cannot collide with one. The spin is long enough for the local timer.
 #[cfg(all(target_arch = "riscv64", feature = "irq-in-syscall-probe"))]
 pub(crate) const PROBE_IRQ_IN_SYSCALL_NR: usize = 4_000_000;
 
@@ -46,8 +27,7 @@ pub(crate) fn probe_irq_in_syscall() -> usize {
 }
 
 
-/// The IPC fast path's view of an `ecall` frame: `a0..a5` in, `a1..a6`
-/// out (the registers `ArchFrame::write_out` writes).
+/// `a0..a5` in, `a1..a6` out.
 #[cfg(target_arch = "riscv64")]
 pub(crate) struct EcallRegs<'a>(&'a mut TrapFrame);
 
@@ -61,9 +41,7 @@ impl azos_syscall::fastpath::IpcRegs for EcallRegs<'_> {
     fn set_out(&mut self, n: usize, v: u64) {
         self.0.regs[11 + n] = v as _;
     }
-    /// Kconfig IPC_FASTPATH_RESUME: this frame and the stub that returns
-    /// through it, for a U-mode `ecall` (an S-mode one returns into its
-    /// caller) and without `lat-trace` (its trap-exit hook).
+    /// U-mode only, and not while `lat-trace` owns the trap exit. An S-mode `ecall` returns into its caller.
     #[inline(always)]
     fn resume_point(&self) -> azos_syscall::fastpath::FastResume {
         let pc = Self::resume_pc();
@@ -72,18 +50,14 @@ impl azos_syscall::fastpath::IpcRegs for EcallRegs<'_> {
         }
         azos_syscall::fastpath::FastResume { sp: &*self.0 as *const TrapFrame as usize, pc }
     }
-    /// `riscv64_ipc_resume_stub`, once the boot gave it
-    /// (`entry::riscv64::ipc_resume_stub`).
     #[inline(always)]
     fn resume_pc() -> usize {
         azos_syscall::fastpath::resume_stub()
     }
-    /// What this arm's copy-back and `handle_ecall`'s tail write: the
-    /// extra return registers, `a0`, and `sepc` past the `ecall`.
+    /// Extra return registers, `a0`, and `sepc` past the `ecall`.
     #[inline(always)]
     unsafe fn finish_at(at: usize, a0: i64, out: Option<&[u64; 6]>) {
-        // SAFETY: the caller's contract: `at` is the trap frame of a
-        // claimed task, parked in its syscall, that no CPU runs.
+        // SAFETY: `at` is the trap frame of a claimed task, parked in its syscall, that no CPU runs.
         let frame = unsafe { &mut *(at as *mut TrapFrame) };
         if let Some(out) = out {
             for (k, &v) in out.iter().enumerate() {
@@ -96,8 +70,7 @@ impl azos_syscall::fastpath::IpcRegs for EcallRegs<'_> {
 }
 
 
-/// `scause` -> the exit status of a user task whose exception is not a page
-/// fault: its exit note names the fault kind.
+
 fn kill_status_of(cause: usize) -> i32 {
     use azos_abi::exit_note::code as es;
     match cause {
@@ -172,8 +145,7 @@ impl Frame for TrapFrame {
         azos_records::kerr!();
         azos_records::kerr!("[PAGE FAULT] CPU {} \u{2014} {} at {:#x}", f.cpu, trap::cause_str(self.scause as usize), self.stval);
         azos_records::kerr!("  sepc: {:#x}  task: {}", self.sepc, azos_sched::current_task_name());
-        // The kernel REFUSED to fix a fault in the null guard: without this
-        // line it looks like an ordinary unmapped page. `azos_mm::vmm::USER_GUARD_LIMIT`.
+        // A fault inside the null guard is refused. The note would otherwise look like an ordinary unmapped page.
         if f.null_guard {
             azos_records::kerr!("  null guard: VA < {:#x} is never mapped (null pointer dereference)",
                 azos_mm::vmm::USER_GUARD_LIMIT);
@@ -194,10 +166,7 @@ impl ArchFrame for TrapFrame {
         EcallRegs(self)
     }
 
-    /// The arms get `&regs` as it is: a shared borrow, so no arm can write
-    /// through it, which keeps a forked child inheriting the register file as
-    /// it stood at the `ecall` (`set_task_fork_ctx` copies it at once; the
-    /// result registers are written after the dispatch returned).
+    /// Shared borrow: a forked child copies the file as it stood at the `ecall`, before the result registers are written.
     const SNAPSHOT_REGS: bool = false;
 
     #[inline(always)]
@@ -218,9 +187,7 @@ impl ArchFrame for TrapFrame {
         f(&self.regs)
     }
 
-    /// `a1..a6`: `a1` the caller TID, `a2..a5` the request words, `a6` the
-    /// handle a moved capability took in the receiver's table (or
-    /// `NO_CAP_MOVED`). `a7` is the syscall number and never written back.
+    /// `a1` caller TID, `a2..a5` request words, `a6` the moved-capability handle. `a7` is never written back.
     #[inline(always)]
     fn write_out(&mut self, regs: &[u64; 6]) {
         for (k, &v) in regs.iter().enumerate() {
@@ -228,18 +195,8 @@ impl ArchFrame for TrapFrame {
         }
     }
 
-    /// The frame the new image of an exec enters through: its entry point, its
-    /// `sstatus` (SPP=0, SPIE=1), its stack pointer, and EVERY other
-    /// general-purpose register zero. The old image's registers used to ride
-    /// through: an image is bound to its own syscall filter and row, so a new
-    /// image may hold a different authority than the one that wrote them.
-    /// Zero for both personalities: Linux arm64 and x86_64 zero every register
-    /// at execve, riscv64 Linux writes only `sp`/`epc`/`status`; no `_start`
-    /// reads anything but `sp`. `regs[0]` is the frame tag (`TF_TAG`, written
-    /// once at the task's first entry to U-mode), not `x0`: kept, or every
-    /// exec'd native image would fall off the lean syscall path for good. `tp`
-    /// is zeroed too: the kernel re-derives its own from `stvec` on every trap
-    /// from U-mode. Gate canary `exec-regs-canary`: the old file is
+    /// `regs[0]` is the frame tag, not `x0`. `tp` is re-derived from `stvec` on every trap from U-mode.
+    /// Gate canary `exec-regs-canary`: the old file is
     /// kept and abitest's `exec: the new image starts with every register zero`
     /// goes red.
     fn exec_enter(&mut self, ctx: &azos_sched::ExecHandoff) -> u64 {
@@ -248,7 +205,7 @@ impl ArchFrame for TrapFrame {
         }
         self.sepc = ctx.entry as _;
         self.sstatus = ctx.sstatus as _; // SPP=0, SPIE=1
-        self.regs[2] = ctx.user_sp as _; // user SP
+        self.regs[2] = ctx.user_sp as _;
         ctx.satp
     }
 
@@ -268,14 +225,10 @@ impl ArchFrame for TrapFrame {
         (num == PROBE_IRQ_IN_SYSCALL_NR as u64).then(|| probe_irq_in_syscall() as u64)
     }
 
-    /// An illegal instruction is the first use of the F/D file by a Linux task
-    /// (FS is Off in its frame): give it the file and retry. A recoverable fault inside an armed control tick restarts
-    /// the control task at a safe stop instead of the generic policy (
-    /// its whitelist excludes ecall and page faults).
+    /// Cause 2 from U-mode with FS Off is the first touch of the F/D file: give it the file and retry.
     fn arch_exception(&mut self) -> Disposition {
         let cause = self.scause as usize;
-        // I-13's whitelist on riscv64: a misaligned load or store (AMO
-        // included) taken in S-mode.
+        // A misaligned load or store, AMO included, taken in S-mode.
         #[cfg(feature = "use-robot")]
         if let Some((sp, pc)) = azos_safety_core::txn::txn_try_rollback(
             !self.came_from_user() && matches!(cause, trap::TRAP_LOAD_MISALIGNED | trap::TRAP_STORE_MISALIGNED),
@@ -291,31 +244,19 @@ impl ArchFrame for TrapFrame {
     }
 }
 
-/// The U-mode `ecall` path (SYSFLOOR): entered straight from
-/// `riscv64_trap_handler`, so a syscall pays neither `handle_exception`'s cause
-/// decode nor the frame its page-fault arms need. Returns the `satp` to switch
-/// to on `sret` (0 = keep the current page table).
+/// Straight from `riscv64_trap_handler`. 0 keeps the current page table.
 #[inline(never)]
 pub(crate) fn handle_ecall(frame: &mut TrapFrame) -> usize {
     handle_ecall_as::<false>(frame)
 }
 
-/// [`handle_ecall`]'s body. `FAST`: the lean native entry's IPC branch (Chain E
-/// cut 7, `riscv64_fast_ipc_syscall`), entered only for `a7` =
-/// `SYS_IPC_CALL` or `SYS_IPC_REPLY_ACCEPT`.
+/// `FAST` is only `SYS_IPC_CALL` and `SYS_IPC_REPLY_ACCEPT`.
 #[inline(always)]
 pub(crate) fn handle_ecall_as<const FAST: bool>(frame: &mut TrapFrame) -> usize {
     crate::trap::syscall::enter::<Kernel, TrapFrame, FAST>(frame) as usize
 }
 
-/// Handle synchronous exceptions. Returns the SATP to switch to on SRET (0 =
-/// keep the current page table).
-///
-/// Never inlined: its one caller, `riscv64_trap_handler`, is also the U-mode
-/// `ecall` path. Inlined, this body's register pressure moved into that frame
-/// and cost every syscall 22 instructions (vsbench `syscall-floor` 195 -> 217
-/// ns/op under -icount), and whether LLVM inlined it flipped on an unrelated
-/// edit elsewhere in the kernel crate (LOGLEVEL).
+/// Never inlined into `riscv64_trap_handler`: that frame is also the U-mode `ecall` path, and the extra registers cost every syscall.
 #[inline(never)]
 pub(crate) fn handle_exception(frame: &mut TrapFrame) -> usize {
     match frame.class() {
@@ -327,13 +268,8 @@ pub(crate) fn handle_exception(frame: &mut TrapFrame) -> usize {
     0
 }
 
-/// Deliver signals (or apply a `rt_sigreturn`) to the current task
-/// at its return to user mode, from a syscall (`from_syscall`) or an
-/// interrupt taken from U-mode. Out of line and not `#[cold]`: a cold callee
-/// reshapes the hot caller (`seccomp_deny_kill`'s note in `dispatch.rs`).
-///
-/// Only `x1..x31` and `sepc` are written back: `sstatus` never comes from a
-/// user frame, so a sigreturn cannot raise its own privilege.
+/// Out of line, and not `#[cold]`: a cold callee reshapes the hot caller.
+/// Only `x1..x31` and `sepc` come back. `sstatus` never comes from a user frame.
 #[cfg(all(target_arch = "riscv64", feature = "personality-linux"))]
 #[inline(never)]
 pub(crate) fn signal_return(frame: &mut trap::TrapFrame, from_syscall: bool) {
@@ -346,8 +282,7 @@ pub(crate) fn signal_return(frame: &mut trap::TrapFrame, from_syscall: bool) {
     let changed = azos_syscall::linux::on_return_to_user(
         &mut ctx,
         from_syscall,
-        // f0..f31 and fcsr, the save area's own layout (zero when the task
-        // has not used the file).
+        // f0..f31 and fcsr. Zero when the task has not used the file.
         &mut |w| match azos_sched::fp::frame_save() {
             Some(a) => {
                 w[..33].copy_from_slice(&a);
@@ -370,9 +305,7 @@ pub(crate) fn signal_return(frame: &mut trap::TrapFrame, from_syscall: bool) {
     }
 }
 
-/// The foreign-ABI frame of a riscv64 trap (`crate::trap::foreign`): `gpr[n]`
-/// is `xn`. Only `x1..x31` and `sepc` move: `sstatus` never comes from a user
-/// frame.
+/// `gpr[n]` is `xn`. `sstatus` never comes from a user frame.
 #[cfg(feature = "personality-foreign")]
 impl crate::trap::foreign::ForeignRegs for trap::TrapFrame {
     #[inline(always)]

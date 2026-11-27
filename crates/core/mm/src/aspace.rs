@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One address space per thread group: a user page-table root, its mappings,
-//! and the anonymous objects they name. [`destroy`] drops records, then tables.
-//!
-//! A task outside the group holds a [`SpaceRef`] that the space may have
-//! outlived. Objects come from a retained cache, and both the object and the
-//! root frame are reused LIFO, so the next space is often the same object over
-//! the same root. Each [`destroy`] bumps the generation the reference carries;
-//! [`SpaceRef::lock`] answers `None` when either no longer matches. [`create`]
-//! writes the object only the first time, so a stale reader can still hold the
-//! lock, and the object returns to the cache empty.
+//! The object and the root are reused LIFO. [`destroy`] bumps the generation [`SpaceRef::lock`] checks.
 
 use core::num::NonZeroUsize;
 use core::ptr::addr_of_mut;
@@ -23,24 +14,12 @@ use crate::anon_obj::{self, AnonObj};
 use crate::mapping::{MapSet, Mapping};
 use crate::pager::MAPPINGS_PER_SPACE;
 
-/// The pager's records of one space, under the space's lock.
 pub(crate) struct Space {
-    /// The space has records: a mapping was made and the set has not been
-    /// emptied since (`open`, `close`). The counters below mean nothing while
-    /// it is not.
     pub(crate) recorded: bool,
-    /// Mapped pages whose frame is installed (an anonymous page's `Frame`
-    /// slot, a file page's leaf the pager made and `munmap` has not taken back).
     pub(crate) committed: usize,
-    /// Fork walks running on this space (`fork_begin` .. `fork_end`; threads
-    /// of one space may fork at once, so a count, not a flag): while it is
-    /// not zero no block of the space may be promoted, or a walk would pass
-    /// the leaf and the child get a hole, and the reclaimer takes no page out
-    /// of it, or the child would miss a page that is in neither table.
+    /// While non-zero, no block may be promoted: the walk would pass the leaf and the child would get a hole.
     pub(crate) forking: u32,
-    /// Stores of this space in flight (the reclaimer has a page out of the
-    /// table and not yet in the pool). A fork waits for them to end, and the
-    /// reclaimer starts none while a fork walks.
+    /// A fork waits for these. The reclaimer starts none while a fork walks.
     pub(crate) reclaiming: u32,
     pub(crate) set: MapSet<MAPPINGS_PER_SPACE>,
 }
@@ -50,7 +29,6 @@ impl Space {
         Space { recorded: false, committed: 0, forking: 0, reclaiming: 0, set: MapSet::new() }
     }
 
-    /// The space gets records, starting from none if it had none.
     pub(crate) fn open(&mut self) {
         if !self.recorded {
             self.recorded = true;
@@ -61,15 +39,11 @@ impl Space {
         }
     }
 
-    /// The space's records go.
     pub(crate) fn close(&mut self) {
         self.recorded = false;
         self.set.clear();
     }
 
-    /// The anonymous mapping holding `va` and its object. The object lives
-    /// while a mapping of the set names it, and the set is read under the
-    /// space's lock, which `self` is.
     #[inline]
     pub(crate) fn anon_at(&self, va: usize) -> Option<(&Mapping, &AnonObj)> {
         let m = self.set.find(va)?;
@@ -80,16 +54,12 @@ impl Space {
 
 #[repr(C)]
 pub struct AddressSpace {
-    /// The first word of a free object is the cache's link: nothing here
-    /// reads it.
+    /// The cache's link. Nothing here reads it.
     _link: usize,
-    /// The object was written whole once: its lock is a live one from then on.
+    /// Written whole once, so the lock is live from then on.
     born: AtomicBool,
-    /// Advanced by each [`destroy`], under the lock.
     gen: AtomicU32,
-    /// The stale-mapping epoch this space last looked at (`pager::reap_stale`).
     stale_seen: AtomicU64,
-    /// The page-table root, 0 while the object is no space.
     root: AtomicUsize,
     st: SpinLock<Space>,
 }
@@ -100,9 +70,7 @@ static SPACES: Cache<AddressSpace> = Cache::retained();
 // the pool gives a shared object (`memobj::pool_container`).
 const _: () = assert!(core::mem::align_of::<AddressSpace>() >= 2);
 
-/// A reference's tag: the object's physical address in the low bits, the low
-/// bits of its generation above them. Objects lie in the RAM map, below 2^48
-/// on every machine the kernel runs on; [`create`] refuses one above.
+/// Objects sit below 2^48. [`create`] refuses one above.
 const TAG_ADDR_BITS: u32 = 48;
 const TAG_ADDR_MASK: usize = (1 << TAG_ADDR_BITS) - 1;
 
@@ -122,7 +90,6 @@ fn tag_obj(tag: usize) -> &'static AddressSpace {
     unsafe { &*((tag & TAG_ADDR_MASK).wrapping_add(KERNEL_PHYS_TO_VIRT_OFFSET) as *const AddressSpace) }
 }
 
-/// Does the object hold the space `root` of generation `gen` (the tag's)?
 /// Canary `as-stale-ref-canary`: nothing is compared; `as-gen-unchecked-canary`:
 /// the generation is not.
 #[inline(always)]
@@ -137,46 +104,29 @@ fn holds(a: &AddressSpace, root: usize, gen: u32) -> bool {
 pub static CANARY_STALE_ROOT: AtomicBool = AtomicBool::new(false);
 
 azos_common::ro_hook! {
-    /// `fn() -> Option<SpaceRef>`: the running task's address space. Installed
-    /// by the scheduler, which this crate cannot see; unset, there is none.
     static CURRENT_HOOK: fn() -> Option<SpaceRef>;
 }
 
-/// Install the running task's address space lookup. See [`CURRENT_HOOK`].
 pub fn set_current_hook(f: fn() -> Option<SpaceRef>) {
     CURRENT_HOOK.set(f);
 }
 
 azos_common::ro_hook! {
-    /// `fn(root) -> Option<SpaceRef>`: the address space of any task whose
-    /// root is `root`. Installed by the scheduler; unset, there is none.
     static ROOT_HOOK: fn(usize) -> Option<SpaceRef>;
 }
 
-/// Install the lookup of an address space by its root. See [`ROOT_HOOK`].
 pub fn set_root_hook(f: fn(usize) -> Option<SpaceRef>) {
     ROOT_HOOK.set(f);
 }
 
-/// The address space whose root is `root`, the running task's or another's:
-/// what a kernel write into a task's memory changes (a copy-on-write break,
-/// `pager::cow_swap`). The running task's is found at once, another's by the
-/// scheduler's lookup.
 pub fn with_root(root: usize) -> Option<SpaceRef> {
     current_with_root(root).or_else(|| ROOT_HOOK.get().and_then(|f| f(root)))
 }
 
-/// The running task's address space when its root is `root`: what a user
-/// access through `root` (`vmm::translate_user`, the fault-in of a kernel copy)
-/// is made on behalf of. `None` for any other root, which has no records the
-/// access could commit.
 pub fn current_with_root(root: usize) -> Option<SpaceRef> {
     CURRENT_HOOK.get().and_then(|f| f()).filter(|r| r.root() == root)
 }
 
-/// A reference to an address space: its root, and a tag naming the object and
-/// its generation. `Copy`; the root is the space's for as long as it lives, so
-/// the reference carries it and reading it costs what reading a bare root did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SpaceRef {
     root: NonZeroUsize,
@@ -184,37 +134,28 @@ pub struct SpaceRef {
 }
 
 impl SpaceRef {
-    /// The space's page-table root.
     #[inline(always)]
     pub fn root(self) -> usize {
         self.root.get()
     }
 
-    /// The space's name where a root is not enough (the compressed pool:
-    /// [`Self::of_key`]): its object and generation, so a space made again from
-    /// the object has another. Canary `as-key-no-gen-canary`: the object alone.
+    /// Canary `as-key-no-gen-canary`: the object alone.
     #[inline(always)]
     pub fn key(self) -> usize {
         if cfg!(feature = "as-key-no-gen-canary") { self.tag & TAG_ADDR_MASK } else { self.tag }
     }
 
-    /// The stale-mapping epoch the space last looked at. Read and written only
-    /// under the group's layout lock, so a stale reference reads a counter
-    /// that is a lower bound at worst.
+    /// Under the layout lock. A stale reference reads a lower bound at worst.
     #[inline(always)]
     pub(crate) fn stale_seen(self) -> &'static AtomicU64 {
         &tag_obj(self.tag).stale_seen
     }
 
-    /// Is the object still this space? For a caller that only needs to know
-    /// whether the space ended since it read the reference (a take shooting a
-    /// page down after it dropped the object table).
     #[inline]
     pub fn live(self) -> bool {
         self.lock().is_some()
     }
 
-    /// The space's records, or `None` when the object is no longer this space.
     #[inline]
     pub(crate) fn lock(self) -> Option<IrqSaveGuard<'static, Space>> {
         let a = tag_obj(self.tag);
@@ -244,9 +185,7 @@ impl SpaceRef {
     }
 }
 
-/// Where a task keeps its [`SpaceRef`]. Zero words are none. Plain words, so
-/// the switch assembly can be handed the task struct. Another hart may read
-/// a slot while it is written.
+/// Plain words, so the switch assembly can take the task struct. Another hart may read a slot while it is written.
 #[repr(C)]
 pub struct SpaceSlot {
     root: AtomicUsize,
@@ -254,11 +193,7 @@ pub struct SpaceSlot {
 }
 
 impl SpaceSlot {
-    /// The reference the slot holds. Another task's slot may be read while it
-    /// is written (the reclaimer reads them): a torn pair with either word zero
-    /// reads as none, and a pair of an old and a new word is a reference that
-    /// [`SpaceRef::lock`] refuses (the object is type-stable, its root and
-    /// generation compared).
+    /// A torn pair with a zero word reads as none. A mixed old/new pair fails [`SpaceRef::lock`].
     #[inline]
     pub fn get(&self) -> Option<SpaceRef> {
         let tag = self.tag.load(Ordering::Relaxed);
@@ -266,15 +201,12 @@ impl SpaceSlot {
         (tag != 0).then_some(SpaceRef { root, tag })
     }
 
-    /// [`Self::get`] of the running task's own slot, which nothing writes while
-    /// the task runs: no torn pair to refuse.
     #[inline(always)]
     pub fn get_own(&self) -> Option<SpaceRef> {
         let root = NonZeroUsize::new(self.root.load(Ordering::Relaxed))?;
         Some(SpaceRef { root, tag: self.tag.load(Ordering::Relaxed) })
     }
 
-    /// The space's root, 0 when the slot holds none.
     #[inline(always)]
     pub fn root(&self) -> usize {
         self.root.load(Ordering::Relaxed)
@@ -303,8 +235,6 @@ impl SpaceSlot {
     }
 }
 
-/// A new address space over the user root `root`, with no records. `None`
-/// when the cache has no memory for it, or `root` is 0.
 pub fn create(root: usize) -> Option<SpaceRef> {
     let root = NonZeroUsize::new(root)?;
     let p = SPACES.alloc();
@@ -336,14 +266,9 @@ pub fn create(root: usize) -> Option<SpaceRef> {
     Some(SpaceRef { root, tag: tag_of(p as usize, gen) })
 }
 
-/// End `r`: records (`pager::forget`), then the object, then its page tables.
-/// Returns the mask of harts still on the root; those tables are leaked.
-///
 /// Canary `as-stale-root-canary` (host suites), runtime canary `as-stale-root`
 /// ([`CANARY_STALE_ROOT`]): the records are not dropped, so the next space made
 /// from the object starts with them.
-///
-/// The caller holds the only live reference.
 pub fn destroy(r: SpaceRef) -> usize {
     if !cfg!(feature = "as-stale-root-canary") && !CANARY_STALE_ROOT.load(Ordering::Relaxed) {
         crate::pager::forget(r);

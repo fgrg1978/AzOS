@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The route of a PCI function's MSI/MSI-X vectors through the GICv3 ITS:
-//! `kernel_main` hands one to the virtio-pci, NVMe and Intel NIC drivers.
-//! Each vector is an EventID of the function's DeviceID, mapped to an LPI
-//! slot from the route's offset; `prepare` issues a fresh MAPD each time.
+//! One PCI function's MSI vectors as ITS EventIDs. `prepare` issues a fresh MAPD.
 
 pub(crate) struct ItsRoute {
     dev: u32,
     lpi_offset: u32,
 }
 impl ItsRoute {
-    /// The route of the PCI function `bdf` onto LPI slots from `lpi_offset`.
     pub(crate) fn new(bdf: azos_pci::Bdf, lpi_offset: u32) -> Self {
         Self { dev: azos_arch::irq::its::device_id(bdf.bus, bdf.device, bdf.function), lpi_offset }
     }
@@ -40,12 +36,7 @@ impl azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute for ItsRoute {
         self.lpi_offset + vec as u32
     }
 }
-// The NVMe driver's view of the same route: the admin vector and one
-// per I/O queue are EventIDs of the device (an ITT holds
-// `MAX_EVENTS_PER_DEVICE`), all in collection 0, the boot CPU's: the
-// queues still have a submission queue and a lock each, but their
-// interrupts do not yet land on their own CPUs (that needs a
-// collection, a pending table and an enabled redistributor per CPU).
+// Admin and I/O queues share collection 0, the boot CPU, so their interrupts do not follow the queue.
 #[cfg(feature = "nvme")]
 impl azos_drv_block::nvme::QueueRoute for ItsRoute {
     fn prepare(&mut self, queues: u16) -> u16 {

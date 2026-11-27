@@ -1,19 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Hardware virtualization at boot (Kconfig `X86_SVM`, `X86_VMX`): the probe
-//! and its record, and the in-kernel test that runs a real guest.
-//!
-//! The probe is read-only (CPUID, and the two MSRs firmware can lock) and
-//! runs on the boot CPU from `cpu_features`, next to the other extensions'
-//! rows. A CPU whose firmware turned virtualization off is "no hypervisor,
-//! with a record": the `[HV]` line says why, `azos_arch::hv::probe::record`
-//! keeps it for whoever asks later, and the boot goes on. Only the Kconfig
-//! choice `require` stops it (the `[ISA]` report does that, as for any
-//! extension).
-//!
-//! Nothing here enables SVM or VMX outside a guest run: `EFER.SVME`, or
-//! `CR4.VMXE` and `VMXON`, are set per CPU by whoever starts a guest, with
-//! preemption off (`azos_arch::hv::hw`, `azos_arch::hv::vmx_hw`).
+//! The probe is read-only. Firmware that locked virtualization off is recorded and the boot continues. `EFER.SVME`, or `CR4.VMXE` and `VMXON`, are set per CPU only when a guest starts, with preemption off.
 
 use azos_arch::hv::probe::{self, Kind, Probe};
 use azos_records::kprintln;
@@ -55,18 +42,7 @@ pub(crate) fn record(p: &Probe) {
     }
 }
 
-/// What the guest entry (`azos_arch::hv::vcpu`) needs of the kernel: page
-/// frames, and the virtual APICs of each VM. The arch crate sits below the
-/// page allocator and the monitor, so this is the one place that joins them.
-///
-/// A VM's interrupt controllers are one local APIC per vCPU and an IOAPIC
-/// (`azos_hv::{vlapic, vioapic}`, pure models) behind one lock: a vCPU's
-/// entry holds it for the time of a `serve` or a `before_entry`, never across
-/// a `VMRUN`. What a write to one vCPU's APIC asks of another (an IPI, a
-/// released level interrupt) lands in that vCPU's APIC; the vCPU notices at
-/// its next entry, which for a sleeping one is within the monitor's bounded
-/// wait (`azos_syscall::vm`'s slice), since the kick mask the models return is
-/// not turned into a wake-up here.
+/// A vCPU holds the controllers' lock for a `serve` or `before_entry`, never across `VMRUN`. A kick is noticed at the next entry.
 #[cfg(feature = "hv")]
 mod host {
     use alloc::vec::Vec;

@@ -1,82 +1,55 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One decode of "why did the guest stop".
-//!
-//! An SVM `#VMEXIT` gives an exit code and two information words. The
-//! monitor's loop switches on [`Exit`]. The decode is pure: [`svm`] takes the
-//! raw words.
+//! SVM `#VMEXIT`: exit code plus `EXITINFO1` and `EXITINFO2`.
 
 use super::svm::code;
 
-/// How a memory access that faulted in the nested page tables
-/// looked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct NestedFault {
-    /// The guest-physical address.
     pub gpa: u64,
-    /// The access was a write.
     pub write: bool,
-    /// The access was an instruction fetch.
     pub exec: bool,
-    /// The page was present (a permission fault), not absent.
+    /// Present: a permission fault. Clear: the page was absent.
     pub present: bool,
-    /// The fault was on the final guest-physical address, not on the
-    /// translation of one of the guest's own page-table pages.
+    /// The final GPA, not a guest page-table page on the way.
     pub final_translation: bool,
 }
 
-/// An I/O instruction.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct IoAccess {
     pub port: u16,
-    /// `out`/`outs` (the guest writes the device).
+    /// `out`/`outs`: the guest writes the device.
     pub write: bool,
-    /// Access size in bytes: 1, 2 or 4.
+    /// Bytes: 1, 2 or 4.
     pub size: u8,
-    /// `ins`/`outs`.
     pub string: bool,
-    /// `rep` prefix.
     pub rep: bool,
-    /// RIP after the instruction (`EXITINFO2`).
+    /// `EXITINFO2`: RIP after the instruction.
     pub next_rip: u64,
 }
 
-/// Why the guest stopped.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Exit {
-    /// A nested page fault: the monitor maps the page, emulates a
-    /// device, or kills the guest.
     NestedFault(NestedFault),
-    /// IN/OUT/INS/OUTS on a port the permission map intercepts.
     Io(IoAccess),
-    /// CPUID.
     Cpuid,
-    /// RDMSR (`write: false`) or WRMSR.
     Msr { write: bool },
-    /// HLT.
     Halt,
-    /// XSETBV (`XCR0` is the guest's, not the host's).
+    /// `XCR0` is the guest's, not the host's.
     Xsetbv,
-    /// The interrupt window: the guest can take the virtual interrupt that
-    /// asked for it (`INT_CTL.V_IRQ`).
+    /// The guest can take the virtual interrupt that asked for this (`INT_CTL.V_IRQ`).
     IntWindow,
-    /// A physical interrupt arrived while the guest ran: the host takes it as
-    /// soon as it re-enables interrupts, then re-enters.
+    /// A physical interrupt arrived. The host takes it once interrupts are back on.
     Interrupt,
-    /// NMI.
     Nmi,
-    /// The hypercall instruction (VMMCALL).
     Hypercall,
     /// Triple fault.
     Shutdown,
-    /// Entry failed: the control block failed the hardware's consistency
-    /// checks (SVM `VMEXIT_INVALID`).
+    /// `VMEXIT_INVALID`: the control block failed the hardware's checks.
     InvalidState,
-    /// Anything else: the raw exit code / basic reason.
     Other(u64),
 }
 
-/// Decode an SVM `#VMEXIT` from `EXITCODE`, `EXITINFO1`, `EXITINFO2`.
 pub fn svm(exit_code: u64, info1: u64, info2: u64) -> Exit {
     match exit_code {
         code::NPF => Exit::NestedFault(NestedFault {

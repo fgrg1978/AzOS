@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the pure half of the x86_64 platform.
-//!
-//! **WHY.** None of this can be checked in QEMU yet, and its mistakes are
-//! silent: a MADT walk that drops a CPU leaves it parked forever, a wrong
-//! redirection-entry bit routes a line to another CPU or the wrong trigger,
-//! a wrong clock scale stretches every TIMER_FREQ timeout in the tree. The
-//! tables here are synthetic, built byte by byte to the ACPI 6.x layouts,
-//! with real checksums; a test that corrupts one checks it is refused.
-
 #[allow(dead_code)]
 #[path = "../../../../arch/x86_64/src/firmware/acpi.rs"]
 mod acpi;
@@ -67,7 +58,6 @@ mod tests {
     use super::bootinfo::{self, MemEntry, VirtioMmio};
     use super::encode::{self, Scale, TimerMode};
 
-    // ── synthetic physical memory ───────────────────────────────────────
 
     #[derive(Default)]
     struct Mem(Vec<(u64, Vec<u8>)>);
@@ -282,7 +272,6 @@ mod tests {
         acpi::parse(m, RSDP, &mut info).map(|()| info)
     }
 
-    // ── ACPI ────────────────────────────────────────────────────────────
 
     /// A 132-byte FADT (the ACPI 2.0 size) with the three fields the 8042
     /// probe reads.
@@ -469,7 +458,6 @@ mod tests {
         assert_eq!(m.lapic_addr, 0x1_FEE0_0000);
     }
 
-    // ── PVH memory map, command line, trampoline ────────────────────────
 
     fn e(addr: u64, size: u64, kind: u32) -> MemEntry {
         MemEntry { addr, size, kind, reserved: 0 }
@@ -551,7 +539,6 @@ mod tests {
         assert_eq!(bootinfo::microvm_virtio_layout(false, false), (5, 8));
     }
 
-    // ── register words ──────────────────────────────────────────────────
 
     #[test]
     fn x2apic_msrs() {
@@ -664,7 +651,6 @@ mod tests {
         assert_eq!(s[3], (0xA1, 0x28));
     }
 
-    // ── clock ───────────────────────────────────────────────────────────
 
     #[test]
     fn tsc_scaling_to_timer_freq() {

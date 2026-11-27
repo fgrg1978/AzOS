@@ -1,21 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-CPU identity + low-level idle on ARMv8-A: the hart id, `wfi`, the tick
-//! counter, and the MIDR_EL1 (CPU model) and MPIDR_EL1 (topology) decoders.
+//! Per-CPU identity: hart index in `TPIDR_EL1`, model in `MIDR_EL1`, topology in `MPIDR_EL1`.
 
-/// ARMv8.5 feature detection from the architectural ID registers.
+/// ID-register feature bits.
 pub mod features;
 
-/// Hardware control-flow integrity: the pointer-authentication key and `EnIA`.
+/// Pointer authentication key and `EnIA`.
 pub mod cfi;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// This PE's logical index: `TPIDR_EL1`, published by `boot.S`.
-///
-/// Not an `MPIDR_EL1` decode. Affinity is not the scheduler's index; Aff1
-/// != 0 makes that decode >= 256 and misses every fixed-size per-hart
-/// table. Topology is [`read_mpidr`].
+/// `TPIDR_EL1` from `boot.S`. Affinity is not this index: Aff1 != 0 would miss every fixed per-hart table.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn hart_id() -> usize {
@@ -30,7 +25,6 @@ pub fn hart_id() -> usize {
     id as usize
 }
 
-/// Low-power idle: `WFI`.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn wfi() {
@@ -42,24 +36,19 @@ pub fn wfi() {
     }
 }
 
-/// The clock ([`crate::timer::now_ticks`]). Same name the facade uses on every ISA.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub fn now_ticks() -> u64 {
     crate::timer::now_ticks()
 }
 
-/// `CNTFRQ_EL0`: the firmware's counter rate, for a boot cross-check of
-/// `TIMER_FREQ`.
+/// Firmware `CNTFRQ_EL0`, checked against `TIMER_FREQ` at boot.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub fn timer_freq_hw() -> u64 {
     crate::sysregs::read_cntfrq_el0()
 }
 
-// MIDR_EL1: implementer, part, revision. Errata match on these.
-
-/// Decoded MIDR_EL1.
 #[derive(Clone, Copy, Debug)]
 pub struct Midr {
     pub raw:         u64,
@@ -71,7 +60,7 @@ pub struct Midr {
 }
 
 impl Midr {
-    /// JEP106 implementer codes (7-bit; bit 7 is the continuation flag).
+    /// `MIDR_EL1.Implementer` codes, assigned by Arm.
     pub const IMPL_ARM:       u8 = 0x41; // 'A'
     pub const IMPL_BROADCOM:  u8 = 0x42;
     pub const IMPL_CAVIUM:    u8 = 0x43;
@@ -87,7 +76,7 @@ impl Midr {
     pub const IMPL_AMPERE:    u8 = 0xC0;
     pub const IMPL_APPLE:     u8 = 0x61;
 
-    /// ARM part numbers. Errata gates match on these.
+    /// Errata gates match these part numbers.
     pub const PART_CORTEX_A53:    u16 = 0xD03;
     pub const PART_CORTEX_A57:    u16 = 0xD07;
     pub const PART_CORTEX_A72:    u16 = 0xD08; // QEMU virt default
@@ -117,8 +106,7 @@ impl Midr {
         }
     }
 
-    /// ARM part name. Other implementers reuse the part field, so only
-    /// `IMPL_ARM` resolves.
+    /// Other implementers reuse the part field, so only `IMPL_ARM` resolves.
     pub fn part_name(&self) -> &'static str {
         if self.implementer != Self::IMPL_ARM {
             return "non-ARM impl";
@@ -140,7 +128,6 @@ impl Midr {
     }
 }
 
-/// Read MIDR_EL1 and decode.
 #[cfg(target_arch = "aarch64")]
 pub fn read_midr() -> Midr {
     let raw: u64;
@@ -161,7 +148,7 @@ pub fn read_midr() -> Midr {
     }
 }
 
-/// `REVIDR_EL1`: implementer revision, the last field of an erratum tuple.
+/// `REVIDR_EL1`, the last field of an erratum tuple.
 #[cfg(target_arch = "aarch64")]
 pub fn read_revidr() -> u64 {
     let raw: u64;
@@ -183,33 +170,21 @@ pub fn read_midr() -> Midr {
 #[cfg(not(target_arch = "aarch64"))]
 pub fn read_revidr() -> u64 { 0 }
 
-// MPIDR_EL1, this PE in the topology:
-// [7:0] Aff0 (thread if MT), [15:8] Aff1, [23:16] Aff2, [24] MT,
-// [30] U (uniprocessor), [31] RES1, [39:32] Aff3.
-// PSCI `CPU_ON` packs Aff0..3; `ICC_SGI1R_EL1.TargetList` is Aff0
-// inside an Aff1/2/3 cluster.
-
-/// Decoded MPIDR_EL1.
+/// `[7:0]` Aff0, `[15:8]` Aff1, `[23:16]` Aff2, `[24]` MT, `[30]` U, `[39:32]` Aff3.
 #[derive(Clone, Copy, Debug)]
 pub struct Mpidr {
     pub raw: u64,
-    /// Innermost affinity level — thread/SMT when `MT == 1`,
-    /// PE otherwise.
+    /// Thread when `MT` (bit 24) is set, otherwise the PE.
     pub aff0: u8,
     pub aff1: u8,
     pub aff2: u8,
     pub aff3: u8,
-    /// True when Aff0 selects a hardware thread (vs a PE) — set
-    /// on big.LITTLE designs with SMT cores.
     pub multi_thread: bool,
-    /// True when this is the only PE in the system.
     pub uniprocessor: bool,
 }
 
 impl Mpidr {
-    /// Build a `target_cpu` argument for PSCI CPU_ON from the
-    /// caller's chosen affinity values. Aff0-2 occupy bits
-    /// [7:0]/[15:8]/[23:16] and Aff3 jumps to [39:32].
+    /// PSCI `CPU_ON` target: Aff0-2 in `[7:0]`/`[15:8]`/`[23:16]`, Aff3 in `[39:32]`.
     pub const fn pack_for_psci(aff0: u8, aff1: u8, aff2: u8, aff3: u8) -> u64 {
         (aff0 as u64)
             | ((aff1 as u64) << 8)
@@ -217,14 +192,7 @@ impl Mpidr {
             | ((aff3 as u64) << 32)
     }
 
-    /// `ICC_SGI1R_EL1` for an SGI to this PE's Aff1/2/3 cluster.
-    /// `intid` is 0..=15.
-    ///
-    /// `[15:0]` TargetList (bit N = Aff0 N), `[23:16]` Aff1, `[27:24]`
-    /// INTID, `[39:32]` Aff2, `[40]` IRM, `[55:48]` Aff3.
-    ///
-    /// No `RS` term: Aff0 >= 16 addresses the low nibble under `RS=0`.
-    /// Prefer [`crate::gic::sgi1r_encode`] when Aff0 may be wider.
+    /// `ICC_SGI1R_EL1` for this PE. No `RS`: Aff0 >= 16 hits only the low nibble (`RS=0`). `intid` is 0..=15.
     pub fn sgi_to_self_aff0(&self, intid: u8) -> u64 {
         let target_list: u64 = 1 << (self.aff0 & 0xF);
         target_list
@@ -234,21 +202,17 @@ impl Mpidr {
             | ((self.aff3 as u64) << 48)
     }
 
-    /// Affinity as [`affinity_key`]: the `u32` redistributor walks compare.
     pub const fn affinity_key(&self) -> u32 {
         affinity_key(self.aff0, self.aff1, self.aff2, self.aff3)
     }
 }
 
-/// `Aff3<<24 | Aff2<<16 | Aff1<<8 | Aff0`. Same shape as
-/// [`crate::irq::gic::typer_affinity_key`], so the two compare with `==`.
-/// A free function so a `#[path]` host test can take it alone.
+/// `Aff3<<24 | Aff2<<16 | Aff1<<8 | Aff0`, same shape as `typer_affinity_key`.
 pub const fn affinity_key(aff0: u8, aff1: u8, aff2: u8, aff3: u8) -> u32 {
     (aff0 as u32) | ((aff1 as u32) << 8) | ((aff2 as u32) << 16) | ((aff3 as u32) << 24)
 }
 
-/// [`affinity_key`] of a raw `MPIDR_EL1`. MT (bit 24) and U (bit 30) sit
-/// between Aff2 and Aff3, so each field is masked on its own.
+/// MT (bit 24) and U (bit 30) sit between Aff2 and Aff3, so each field is masked alone.
 pub const fn mpidr_affinity_key(raw: u64) -> u32 {
     affinity_key(
         (raw & 0xFF) as u8,
@@ -258,7 +222,6 @@ pub const fn mpidr_affinity_key(raw: u64) -> u32 {
     )
 }
 
-/// Read MPIDR_EL1 and decode.
 #[cfg(target_arch = "aarch64")]
 pub fn read_mpidr() -> Mpidr {
     let raw: u64;
@@ -288,17 +251,12 @@ pub fn read_mpidr() -> Mpidr {
     }
 }
 
-// `GICD_IROUTER` names a CPU by affinity; callers name it by index.
-// Each CPU publishes its MPIDR as it comes up.
-
-/// CPUs tracked: `NR_CPUS`, at most 64.
+/// `GICD_IROUTER` names a CPU by affinity; the index-to-MPIDR map is filled as each CPU comes up.
 pub(crate) const CPUS: usize = 64;
 
-/// Raw `MPIDR_EL1` per CPU index, with [`CPU_KNOWN`]'s bit set once written.
 static CPU_MPIDR: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
 static CPU_KNOWN: AtomicU64 = AtomicU64::new(0);
 
-/// Record CPU `cpu`'s MPIDR. Also notes this CPU's FEAT_BBM level.
 pub fn note_cpu_mpidr(cpu: usize, raw: u64) {
     features::note_this_cpu_bbm(cpu);
     if cpu < CPUS {
@@ -307,7 +265,6 @@ pub fn note_cpu_mpidr(cpu: usize, raw: u64) {
     }
 }
 
-/// The raw `MPIDR_EL1` of CPU `cpu`, `None` for one that has not come up.
 pub fn cpu_mpidr(cpu: usize) -> Option<u64> {
     if cpu < CPUS && CPU_KNOWN.load(Ordering::Acquire) & (1 << cpu) != 0 {
         Some(CPU_MPIDR[cpu].load(Ordering::Relaxed))

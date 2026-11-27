@@ -1,21 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the superpage reservations (Kconfig `MM_THP_RESV`), the real
-//! `crates/core/mm/src/resv.rs`: reserve, fill, promote, break, and a cut of
-//! the region (a permission change) breaking the reservations it touches.
-//!
-//! What is NOT here: the page-table half (`vmm::promote_user_block`,
-//! `split_user_mega`, the fork split), which needs a live MMU and runs in the
-//! boot gate; and the fault path in `pager.rs`. This file pins the state both
-//! of them rest on: which frame belongs to whom, and when a block is complete.
-//!
-//! Canaries (discriminate / do not / did not compile):
-//! * `claim` handing a frame out twice (drop the `is_handed` test): rows
-//!   `a_frame_is_handed_out_once` and `a_stale_claimer_does_not_touch_a_remade_run` go red.
-//! * `installed` completing on `handed` instead of the installed count:
-//!   `a_block_with_a_frame_still_in_hand_is_not_complete` goes red.
-//! * `unused` listing a handed frame: `break_returns_exactly_the_frames_never_handed_out`
-//!   and `the_pmm_accounting_closes_after_a_break` go red.
+//! Which frame belongs to whom, and when a block is complete. The page-table half needs a live MMU.
 
 use super::pmm;
 use super::mapping::{MapSet, Mapping};
@@ -292,8 +277,6 @@ fn a_dry_allocator_reclaims_the_reservation_with_most_to_give() {
     assert_eq!((second.root, second.unused().count()), (ROOT, BLOCK_PAGES - 300));
     assert!(t.take_richest().is_none());
 }
-
-// ── Against the real allocator ──────────────────────────────────────────────
 
 const MEGA: usize = BLOCK_SIZE;
 /// 8 MiB: block 0 holds the descriptor array, blocks 1..3 are free runs.
