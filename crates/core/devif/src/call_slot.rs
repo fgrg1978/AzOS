@@ -231,9 +231,18 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallSlot<W, SHARE, LE
     }
 
     /// The call `seq` is answered: every client waiting for it has the answer.
+    /// Expired at the slot's deadline while a joiner waits longer, it is posted again for that joiner.
     pub fn finish(&mut self, seq: u32, msg: &MsgDesc, res: IdlResult) -> Woken<W> {
+        let expired = SHARE && res == Err(IdlError::DeadlineExpired) && !cfg!(feature = "call-slot-joiner-cut-canary");
+        let again = self.job.take().filter(|j| expired && j.seq == seq && j.req.deadline == 0).and_then(|j| {
+            let until = self.waiters.iter().flatten().filter(|w| w.seq == seq).map(|w| w.deadline).max()?;
+            (until > j.until).then_some(Job { until, taken: false, ..j })
+        });
+        if again.is_some() {
+            self.job = again;
+            return Woken { waiters: [(0, 0); W], orphan: false, close: Caps::of(msg) };
+        }
         let mut out = Woken { waiters: [(0, 0); W], orphan: true, close: Caps::NONE };
-        self.job = None;
         let mut given = *msg;
         if !LENDS && !cfg!(feature = "call-slot-share-caps-canary") {
             out.close = Caps::of(msg);

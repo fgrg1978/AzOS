@@ -35,6 +35,9 @@ call-wait-always-timed-canary = []
 # Canary: a client that joins a call posted and not yet taken does not wake the
 # call task (`a_client_that_joins_a_posted_call_wakes_the_task` goes red).
 call-slot-joiner-canary = []
+# Canary: a joiner is answered at the deadline of the client that posted the
+# call, not its own (`a_joiner_waits_to_its_own_deadline` goes red).
+call-slot-joiner-cut-canary = []
 # Canary: a call made through the call task carries no deadline, so it lends nothing to the server.
 call-deadline-canary = []
 # Canary: `call_slot::composes` lets a slot both share its answer and lend
