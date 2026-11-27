@@ -15273,14 +15273,18 @@ host_job host_canary_row "audref: resume afresh canary" audit-tests audref-resum
 host_job host_canary_row "audref: lap unreported canary" audit-tests canary-no-overrun \
     a_lapped_auditor_says_which_records_and_the_verifier_reports_them_missing
 # POSIX pipe (azos_bytepipe): each canary breaks one of the four emulation
-# points, or the recovery of a lock a dying process owned, and requires exactly
-# its test to fail.
+# points, the recovery of a lock a dying process owned, a wait's exit on stop,
+# or the scatter page-size check, and requires exactly its test to fail.
 host_job mutant_row "pipe: no EOF canary" bytepipe-no-eof
 host_job mutant_row "pipe: no EPIPE canary" bytepipe-no-epipe
 host_job mutant_row "pipe: split atomic canary" bytepipe-split-atomic
 host_job mutant_row "pipe: blocking O_NONBLOCK canary" bytepipe-block-nonblock
 host_job mutant_row "pipe: blocking O_NONBLOCK write canary" bytepipe-block-nonblock-write
 host_job mutant_row "pipe: no lock recovery canary" bytepipe-no-lock-recovery
+host_job mutant_row "pipe: lock ignores stop canary" bytepipe-lock-ignores-stop
+host_job mutant_row "pipe: read ignores stop canary" bytepipe-read-ignores-stop
+host_job mutant_row "pipe: write ignores stop canary" bytepipe-write-ignores-stop
+host_job mutant_row "pipe: small scatter page canary" scatter-small-page
 # NVMe (azos_nvme): each mutant puts one queue or command encoding bug back.
 host_job mutant_row "nvme: doorbell stride canary" nvme-doorbell-stride
 host_job mutant_row "nvme: full as empty canary" nvme-full-empty

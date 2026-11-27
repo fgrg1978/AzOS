@@ -3,7 +3,9 @@
 #![no_std]
 
 //! A lock word records its owner so the kernel can open a lock a dead process still holds. The ring publishes an index only after the copy.
-//! Only the kernel writes the end counts, so a process that dies mid-update cannot leave one half given up.
+//! Every header word sits in memory each holder can write, so the counts, locks and events are advisory: a forged one
+//! misleads or stalls only this pipe's holders. The kernel acts on them only to wake, to refuse an end count past
+//! `u32::MAX` and to open a dead holder's lock, and a kernel caller stays killable through [`Sys::stopping`].
 //! A waker bumps the event word after the state change. The last writer leaving moves no ring index, and without the word that wake is lost.
 
 pub use azos_rings::region::{Scatter, SCATTER_MAX};
@@ -54,9 +56,15 @@ pub enum Slept {
 
 pub trait Sys {
     fn wait(&self, addr: usize, expected: u32) -> Slept;
+    /// Wakes every waiter on `addr`: a lock taken after a sleep does not keep the waiters bit.
     fn wake(&self, addr: usize);
     /// 0 names nobody and is never recovered.
     fn me(&self) -> u32;
+    /// True once the caller's task is being stopped. A peer can keep any wait loop going, so each retry asks;
+    /// a process needs none, the kernel tears it down.
+    fn stopping(&self) -> bool {
+        false
+    }
 }
 
 /// Above the two flag bits.
@@ -227,7 +235,7 @@ impl BytePipe {
         sys.wake(self.base + event);
     }
 
-    fn lock<'a, S: Sys>(&self, sys: &'a S, off: usize) -> Lock<'a, S> {
+    fn lock<'a, S: Sys>(&self, sys: &'a S, off: usize) -> Result<Lock<'a, S>, PipeError> {
         let w = word(self.base, off);
         // An id too wide for the word is recorded as nobody: never recovered, still a lock.
         let me = sys.me();
@@ -236,17 +244,16 @@ impl BytePipe {
             let v = w.load(Ordering::Relaxed);
             if v == 0 {
                 if w.compare_exchange(0, mine, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                    break;
+                    return Ok(Lock { sys, addr: self.base + off, w });
                 }
-                continue;
+            } else if v & WAITERS != 0 || w.compare_exchange(v, v | WAITERS, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                // A signal does not end a lock wait, the holder is mid-copy; a stop does.
+                let _ = sys.wait(self.base + off, v | WAITERS);
             }
-            let want = v | WAITERS;
-            if v & WAITERS == 0 && w.compare_exchange(v, want, Ordering::Relaxed, Ordering::Relaxed).is_err() {
-                continue;
+            if sys.stopping() {
+                return Err(PipeError::Interrupted);
             }
-            let _ = sys.wait(self.base + off, want);
         }
-        Lock { sys, addr: self.base + off, w }
     }
 
     /// `Ok(0)` is end of file.
@@ -259,7 +266,7 @@ impl BytePipe {
             // Writers before bytes: a writer publishes, then leaves, so "none left"
             // seen first means its bytes are already visible.
             let gone = self.writers() == 0;
-            if let Some(n) = self.take(sys, buf) {
+            if let Some(n) = self.take(sys, buf)? {
                 return Ok(n);
             }
             if gone {
@@ -267,6 +274,9 @@ impl BytePipe {
             }
             if nonblock {
                 return Err(PipeError::WouldBlock);
+            }
+            if sys.stopping() {
+                return Err(PipeError::Interrupted);
             }
             self.ring.announce_consumer();
             if !self.ring.is_empty() || self.writers() == 0 {
@@ -278,11 +288,11 @@ impl BytePipe {
         }
     }
 
-    fn take<S: Sys>(&self, sys: &S, buf: &mut [u8]) -> Option<usize> {
+    fn take<S: Sys>(&self, sys: &S, buf: &mut [u8]) -> Result<Option<usize>, PipeError> {
         if self.ring.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let g = self.lock(sys, H_RLOCK);
+        let g = self.lock(sys, H_RLOCK)?;
         let (n, step) = match &self.scatter {
             None => self.ring.read(buf),
             // SAFETY: `open_scattered`'s contract.
@@ -290,12 +300,12 @@ impl BytePipe {
         };
         drop(g);
         if n == 0 {
-            return None;
+            return Ok(None);
         }
         if matches!(step, RingStep::DoneWake { .. }) {
             self.ring_bell(sys, H_WR_EVENT);
         }
-        Some(n)
+        Ok(Some(n))
     }
 
     /// Up to [`PIPE_BUF`] bytes land whole. Once some bytes moved, an error comes after their count.
@@ -305,40 +315,48 @@ impl BytePipe {
         }
         let atomic = buf.len() <= PIPE_BUF;
         let mut done = 0usize;
+        let ended = |done: usize, e: PipeError| if done > 0 { Ok(done) } else { Err(e) };
         loop {
             if self.readers() == 0 {
-                return if done > 0 { Ok(done) } else { Err(PipeError::Broken) };
+                return ended(done, PipeError::Broken);
             }
             let ev = word(self.base, H_WR_EVENT).load(Ordering::Acquire);
             let need = if atomic { buf.len() - done } else { 1 };
-            if let Some(n) = self.put(sys, &buf[done..], need) {
-                done += n;
-                if done == buf.len() {
-                    return Ok(done);
+            match self.put(sys, &buf[done..], need) {
+                Ok(Some(n)) => {
+                    done += n;
+                    if done == buf.len() {
+                        return Ok(done);
+                    }
+                    continue;
                 }
-                continue;
+                Ok(None) => {}
+                Err(e) => return ended(done, e),
             }
             if nonblock {
-                return if done > 0 { Ok(done) } else { Err(PipeError::WouldBlock) };
+                return ended(done, PipeError::WouldBlock);
+            }
+            if sys.stopping() {
+                return ended(done, PipeError::Interrupted);
             }
             self.ring.announce_producer();
             if self.ring.free() as usize >= need || self.readers() == 0 {
                 continue;
             }
             if sys.wait(self.base + H_WR_EVENT, ev) == Slept::Interrupted {
-                return if done > 0 { Ok(done) } else { Err(PipeError::Interrupted) };
+                return ended(done, PipeError::Interrupted);
             }
         }
     }
 
-    fn put<S: Sys>(&self, sys: &S, src: &[u8], need: usize) -> Option<usize> {
+    fn put<S: Sys>(&self, sys: &S, src: &[u8], need: usize) -> Result<Option<usize>, PipeError> {
         if (self.ring.free() as usize) < need {
-            return None;
+            return Ok(None);
         }
-        let g = self.lock(sys, H_WLOCK);
-        // Under the lock the room can only have grown.
+        let g = self.lock(sys, H_WLOCK)?;
+        // Another writer may have filled the room before the lock was ours.
         if (self.ring.free() as usize) < need {
-            return None;
+            return Ok(None);
         }
         let (n, step) = match &self.scatter {
             None => self.ring.write(src),
@@ -347,12 +365,12 @@ impl BytePipe {
         };
         drop(g);
         if n == 0 {
-            return None;
+            return Ok(None);
         }
         if matches!(step, RingStep::DoneWake { .. }) {
             self.ring_bell(sys, H_RD_EVENT);
         }
-        Some(n)
+        Ok(Some(n))
     }
 }
 

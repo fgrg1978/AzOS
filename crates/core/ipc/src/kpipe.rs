@@ -69,6 +69,10 @@ impl Sys for Bell {
     fn me(&self) -> u32 {
         azos_sched::current_proc_tid()
     }
+
+    fn stopping(&self) -> bool {
+        azos_sched::scheduler::current_stop_request().is_some()
+    }
 }
 
 /// A pipe region for the duration of one call. Frames stay pinned while this lives.
