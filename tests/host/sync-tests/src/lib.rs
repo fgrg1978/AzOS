@@ -1,30 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side runner for the preemption-control mechanism.
-//!
-//! # What is real here and what is not — read this before trusting a green run
-//!
-//! Both modules under test are pulled from the kernel tree **unmodified**, via
-//! `#[path]`. There is no copy in this crate; a mutation in
-//! `crates/core/sync/src/preempt.rs` or `crates/core/sync/src/preempt_core.rs` changes
-//! what these tests compile. That is deliberate — a test crate carrying its
-//! own copy of the logic passes against unchanged production code, which is
-//! the exact failure this repo has been burned by twice.
-//!
-//! What is substituted: only the two machine reads, `hart_id()` and
-//! `read_sstatus()`, through `shims/arch`. The guard, the depth arithmetic,
-//! the `need_resched` handling, the underflow policy and the `sstatus.SIE`
-//! firing gate are the kernel's own code.
-//!
-//! What is **not** proved here: nothing about the scheduler. `crates/core/sched`
-//! cannot be compiled for the host (static `TASKS`/`PER_CPU`, CSR reads, an
-//! assembly context switch), so the wiring in `scheduler.rs` —
-//! `tick_admit()`, the `task_yield` / `block_current` refusals, the exit
-//! override, the pre-`context_switch` assertion — is *not* executed by these
-//! tests. What is proved is that the decisions those call sites delegate to
-//! (`tick_dispatch`, `voluntary_admission`, `enable`) are the ones the
-//! scheduler will get, and the two-task model at the bottom proves that the
-//! `Defer` answer is the one that terminates.
+//! Preemption control, pulled unmodified. Only `hart_id` and `read_sstatus` are substituted. The scheduler wiring is not run: `crates/core/sched` does not build on the host. What is proved is `tick_dispatch`, `voluntary_admission` and `enable`, and that a `Defer` answer terminates.
 
 // The real preemption modules — no stubs, no copies.
 /// The held-lock table (`held::PI_HELD`) is process-global: every test that

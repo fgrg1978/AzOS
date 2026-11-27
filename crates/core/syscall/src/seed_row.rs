@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The topology row each task was seeded from: what a spawn, the autorun
-//! loader and an exec record, and what the effect, lookup and class checks
-//! ask ([`row_of`]). The record is `azos_sched::seed_row`, below the
-//! capability layer and the effect gate that read it; the lookup by name
-//! reads the topology.
+//! Name lookup sits here. The slot record is `azos_sched::seed_row`, under the capability layer and the effect gate.
 
 pub use azos_sched::seed_row::{hand_over, record_row, row_of};
 

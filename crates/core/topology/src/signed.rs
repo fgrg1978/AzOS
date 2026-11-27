@@ -1,28 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The signed topology on the volume, and which topology a boot installs.
-//!
-//! `CAPS.TOM` + `CAPS.SIG` and `SCHED.TOM` ([`crate::paths`]). ONE signature
-//! covers both: `CAPS.SIG` is verified against the
-//! embedded key before any byte is interpreted; the verified `CAPS.TOM`'s
-//! top-level [`Binding`] then names the SHA-256 of the one `SCHED.TOM` it was
-//! signed with, this device's id and a counter. Only after the hash, the
-//! device and the counter floor pass is `SCHED.TOM` parsed (the classes), then
-//! `CAPS.TOM` (the rows). The kernel runs this inside
-//! [`crate::try_init_with`], with its boot admission (deadlines, the real-time
-//! band, memory) as the check, so a topology refused at any step is never
-//! published.
-//!
-//! `SCHED.SIG` is retired: a second signature cost one more Ed25519
-//! verification (about 1.35 M instructions on riscv64) and authenticated a
-//! file that could be replayed independently of `CAPS.TOM`. The signed path
-//! never shipped with it (it landed earlier in the same wave), so nothing
-//! depends on it; a `SCHED.SIG` left on a volume is ignored.
-//!
-//! [`decide`] is the policy (Kconfig `TOPOLOGY_SOURCE`, `TOPOLOGY_INVALID`):
-//! a pure function of the policy and what the volume held, host-tested in
-//! `tests/host/topology-tests`. The kernel only reads the files, prints,
-//! records, raises the floor and halts (`kernel/src/boot/topology.rs`).
+//! `CAPS.SIG` is checked before any byte of `CAPS.TOM` is read. The binding names the `SCHED.TOM` hash, the device id and a counter. `SCHED.TOM` is parsed only after those pass, then the rows. A refusal is never published.
+//! `SCHED.SIG` is ignored. One signature covers both files.
 
 use crate::device_record::DEVICE_ID_LEN;
 use crate::parser::{parse_binding, parse_caps, parse_sched, Binding, ParseError};

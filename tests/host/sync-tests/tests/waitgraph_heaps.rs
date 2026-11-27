@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The wait graph's sets at the size of the largest task table: the heap's
-//! order and shape against a model, and random graphs against effective
-//! attributes recomputed from scratch.
+//! Heap order against a model, and random graphs against attributes recomputed from scratch.
 
 use azos_sync_tests::pi_heap::{self, Node, NIL};
 use azos_sync_tests::waitgraph::*;

@@ -1,31 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_arch`, used only by `tests/host/syscall-tests`.
-//!
-//! `mmu` re-exports the real Sv39 module rather than stubbing it, same
-//! reasoning and same file `tests/host/mm-tests` already relies on: it is pure
-//! arithmetic, and the mmap/munmap handlers in `handlers.rs` compute page
-//! numbers with the kernel's own `PAGE_SIZE`/`PteFlags`, not a copy that can
-//! drift. `firmware` is real CSR/SBI calls with no host meaning, so it is
-//! `todo!()` — nothing in this crate's three test targets reaches it.
+//! `mmu` is the real Sv39 arithmetic. `firmware` is `todo!()`.
 
 #[path = "../../../../../../arch/riscv/src/mmu.rs"]
 pub mod mmu;
 
-/// Host stand-in for `azos_arch::cache` (cache-block zeroing), needed
-/// because `tests/host/syscall-tests/shims/mm` pulls the **real** `pager.rs`
-/// and `vdso.rs`, and both zero a fresh page through this module.
-///
-/// Unlike the `cpu` stand-ins below this is not `todo!()`: the fault path
-/// under test really does zero the page it hands to the caller, and that
-/// zeroing is load-bearing (a first-touch page must never carry stale
-/// bytes). Faking it cannot make a wrong answer look right either — the
-/// real module's own behavior on a target with no Zicboz to probe is
-/// exactly this `write_bytes`, so the host takes the same branch a board
-/// without the extension takes.
+/// A first-touch page is zeroed. No Zicboz, so this is the board's scalar branch.
 pub mod cache {
-    /// See the module doc: the real dispatcher's scalar fallback branch.
-    ///
     /// # Safety
     /// Same contract as `core::ptr::write_bytes(addr, 0, len)`.
     pub unsafe fn zero_memory(addr: usize, len: usize) {

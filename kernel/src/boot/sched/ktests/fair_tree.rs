@@ -1,20 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-// The fair tree against the ready lists, at the moments they could part: each
-// test parks a fair task pinned to the driver's CPU, and the driver, more urgent
-// and not a fair candidate, wakes it with interrupts masked and steps through
-// one interleaving.
-//
-// `fair_unlink_keeps_the_claim`: a delayed duplicate waker on another CPU
-// meets the claim, not the node. Canary `eevdf-late-unlink-canary`, the claim
-// goes first: the waker reaches a linked node, with
-// `zz_no_tree_refusal_since_boot` red too.
-// `fair_enqueue_reads_one_priority`: a restore between the enqueue's read of the
-// priority and its link. Canary `eevdf-place-reread-canary`.
-// `fair_take_recovers_a_stale_node`, `fair_take_leaves_a_reservation`: what the
-// pick does with a node the lists do not back. Canary
-// `eevdf-take-unchecked-canary`.
+// The driver is more urgent, not a fair candidate, and steps one interleaving with interrupts masked.
+// Canary `eevdf-late-unlink-canary`: the claim goes first, so a late waker reaches a linked node.
+// Canary `eevdf-place-reread-canary`: a restore between the enqueue's priority read and its link.
+// Canary `eevdf-take-unchecked-canary`: the pick's answer to a node the lists do not back.
 
 use azos_arch::Interrupts;
 use azos_sched::scheduler as sched;

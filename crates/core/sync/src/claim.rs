@@ -1,42 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A claim: exclusive ownership of one resource that its owner keeps across
-//! a wait for a device.
-//!
-//! # Why this is not a lock
-//!
-//! No `Mutex` is held across a device wait, for any task: the mutex would
-//! boost an owner that is waiting on hardware and every real-time waiter
-//! would inherit the device's latency. What must still exclude across such a
-//! wait (the image buffer a file read fills, the position of a stream, the
-//! flight recorder's flush) is not a critical section but the ownership of a
-//! resource, and ownership is data. A [`Claim`] keeps it in a kernel mutex
-//! ([`crate::kmutex::Mutex`]) that is held only for the instant of taking or
-//! giving the claim; the owner then works with the mutex released, and a
-//! contender sleeps on the claim's wait queue with the mutex released too
-//! (`unlock_for_io`, then `relock`). This is the shape of the FAT32 sector
-//! claims, the virtio-blk slot claims and the SD/eMMC request queue.
-//!
-//! Consequences, by design:
-//!
-//! * lockdep sees a `Mutex` only for the instant of the exchange, so a claim
-//!   held across a device wait is the allowed shape and a `Mutex` held there
-//!   (the canary, [`canary_mutex_held`]) is reported as such
-//!   (`might_wait_device`, rule F1);
-//! * a claim is not a lockdep class: no order check between claims and other
-//!   locks (a claim is held across waits, so an order between it and a lock
-//!   is a property of its users, documented where they are);
-//! * a contender sleeps without boosting the owner. Real-time tasks never do
-//!   block I/O (`RT_BLOCK_IO_CHECK`), so they never wait on an owner that is
-//!   doing it through a claim; a claim is for non-real-time work;
-//! * taking or giving a claim may sleep (the exchange mutex is contended for
-//!   a few instructions): task context, no SpinLock held, as `Mutex::lock`.
-//!
-//! The owner is counted per task in a table ([`held_by`]) the panic path adds
-//! to its containment predicate: a contained task that took a claim with it
-//! would stop every later user of the resource, the same rule as a held
-//! `Mutex`. A claim whose owner exited stays taken (a kernel bug), only the
-//! count is dropped ([`held_forget`]).
+//! The mutex covers only the exchange. Holding it across a device wait would lend that latency to every boosted waiter.
+//! (the canary, [`canary_mutex_held`]) is a mutex held across that wait.
+//! A contender does not boost the owner. Real-time tasks never block on I/O, so they never wait here. If the owner exits, the claim stays taken and only the count is dropped.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};

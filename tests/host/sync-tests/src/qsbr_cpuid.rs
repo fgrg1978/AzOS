@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/core/sync/src/qsbr_cpu.rs` with `qsbr_nohz.rs`: QSBR's per-CPU
-//! words and CPU masks follow the CPU id the arch reports (`Cpu::hart_id`),
-//! which is the dense logical id on every ISA; the hardware numbering (a
-//! non-zero boot hart, sparse hart ids) is mapped away at the boundary
-//! (`azos_percpu::hw_id`, tested in `tests/host/percpu-tests`) and never
-//! reaches QSBR.
-//!
-//! The kernel's `this_cpu()` and `user_is_eqs` are pulled by path; the shim
-//! reports whatever CPU id the test sets.
-//!
-//! Registered in `lib.rs` by `#[cfg(test)] mod qsbr_cpuid;`.
+//! QSBR follows `Cpu::hart_id`, the dense logical id. Hardware ids never reach it. The shim reports whatever id the test sets.
 
 use super::qsbr_core::cpu_in_mask;
 

@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Entry of `tests/fuzz/syscall-fuzz` (`sys_invoke`) and its replay in this
-// suite: the real `SYS_INVOKE` entry (`crates/core/syscall/src/invoke.rs`) on a
-// ring-3 task, with the handle, the op word, the register words and the
-// `MsgDesc` in the task's memory chosen by the fuzzer.
-//
-// Input: `[handle kind, op kind, form, 8 bytes, 24 bytes, MsgDesc bytes...]`.
-// The op is one with no effect on later inputs (the subreaper mark, the uptime,
-// a console write) unless the handle is not the task's own domain: then any op
-// word runs, and every kind that has a handle the table does not hold is
-// refused by the entry. A fuzzed op on the domain's own handle would exit or
-// narrow the task, which the next input does not undo.
+// `SYS_INVOKE` on a ring-3 task. Input: handle kind, op kind, form, 8 bytes, 24 bytes, then `MsgDesc`. An op on the task's own domain would exit or narrow it, and the next input cannot undo that, so those ops run only on a handle the table does not hold.
 
 use super::fuzz_invoke_support::*;
 

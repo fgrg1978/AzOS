@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the typed user pointers (`crates/core/sched/src/uptr.rs`,
-// the real file, pulled by the sched shim) over the real copy loops, and for
-// the driver request's byte image that replaced copying the struct whole.
-//
-// Canaries (run by hand, recorded in the front's report): `read_into`
-// without its length check reads past the slice
-// (`a_slice_never_reaches_past_its_length` fails); `to_bytes` copying the
-// struct whole hands the padding out (`the_request_image_has_no_stale_padding`
-// fails).
+// Typed user pointers over the real copy loops, and the driver request's byte image. Copying the struct whole would hand the padding out. A `read_into` without its length check reads past the slice.
 
 use super::harness::serial;
 use azos_arch::mmu::PAGE_SIZE;

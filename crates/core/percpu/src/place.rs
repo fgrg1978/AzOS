@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Where the kernel's own tasks run: a placement class (Kconfig `TASK_*_PLACE`), resolved against this boot's `nr_cpu_ids`. No call site writes a CPU number.
-//!
-//! For `n` CPUs whose first `rt` are the real-time cluster: `any` is unpinned; `boot` is logical 0; `rt.K` is the K-th cluster CPU, or the cluster's last (CPU 0 with no cluster); `general` is the first CPU after the cluster, or the last CPU; `last` is `n - 1`.
+//! Kernel tasks name a placement class (`TASK_*_PLACE`), never a CPU id.
+//! `any` is unpinned, `boot` is 0, `rt.K` is cluster CPU K (the last, or 0 if the cluster is empty), `general` is the first CPU after the cluster, `last` is `n - 1`.
 
-/// A kernel task's placement class (see the module doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
     Any,
@@ -29,7 +27,7 @@ const fn eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl Place {
-    /// The class a `TASK_*_PLACE` string names. `rt.K` is one or two digits.
+    /// `rt.K` is one or two digits.
     pub const fn parse(s: &str) -> Option<Place> {
         let b = s.as_bytes();
         if eq(b, b"any") {
@@ -59,7 +57,6 @@ impl Place {
         Some(Place::Rt(k))
     }
 
-    /// [`Place::parse`] of a Kconfig constant. An unknown spelling stops the build.
     pub const fn of_kconfig(s: &str) -> Place {
         match Place::parse(s) {
             Some(p) => p,
@@ -69,7 +66,7 @@ impl Place {
     }
 }
 
-/// CPU class `p` is pinned to, or `None` for [`Place::Any`]. Always below `ncpu` (a boot has at least the boot CPU). `rt` is the real-time cluster.
+/// Pinned CPU, or `None` for `Any`. Always below `ncpu`. `rt` is the real-time cluster length.
 pub const fn resolve(p: Place, ncpu: usize, rt: usize) -> Option<usize> {
     let n = if ncpu == 0 { 1 } else { ncpu };
     let cluster = if rt > n { n } else { rt };
@@ -86,7 +83,7 @@ pub const fn resolve(p: Place, ncpu: usize, rt: usize) -> Option<usize> {
     }
 }
 
-/// [`resolve`], moved off `avoid` (bit c = CPU c) for `general` (up) and `last` (down). A service task does not land on a real-time CPU while one is free. The other classes name their CPU on purpose. If every CPU is in `avoid`, the answer is [`resolve`]'s.
+/// `general` walks up and `last` walks down, skipping CPUs in `avoid` (bit c = CPU c). Other classes stay. If every CPU is avoided, same as [`resolve`].
 pub const fn resolve_outside(p: Place, ncpu: usize, rt: usize, avoid: usize) -> Option<usize> {
     let Some(c) = resolve(p, ncpu, rt) else { return None };
     let n = if ncpu == 0 { 1 } else { ncpu };
@@ -116,7 +113,6 @@ pub const fn resolve_outside(p: Place, ncpu: usize, rt: usize, avoid: usize) -> 
     Some(c)
 }
 
-/// [`pin`] with the CPUs of `avoid` avoided ([`resolve_outside`]).
 pub fn pin_avoiding(p: Place, avoid: usize) -> i8 {
     match resolve_outside(p, crate::nr_cpu_ids(), azos_limits::TASK_RT_CLUSTER_CPUS as usize, avoid) {
         Some(cpu) => cpu as i8,
@@ -124,7 +120,7 @@ pub fn pin_avoiding(p: Place, avoid: usize) -> i8 {
     }
 }
 
-/// [`resolve`] against this boot, as `task_create_affinity`'s argument (`-1`: no pin). `nr_cpu_ids` is fixed before any task exists.
+/// `-1` means unpinned. `nr_cpu_ids` is fixed before any task exists.
 pub fn pin(p: Place) -> i8 {
     match resolve(p, crate::nr_cpu_ids(), azos_limits::TASK_RT_CLUSTER_CPUS as usize) {
         // `NR_CPUS` is at most 64 (config/limits/Kconfig.limits), so the id fits.

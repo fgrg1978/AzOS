@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! libFuzzer target: SCHED.TOML + CAPS.TOML through the parser, then the
-//! install-time checks the kernel runs on any topology (`admission_check`,
-//! `deadline_admission`), and the signature sidecar check over the same bytes.
-//!
-//! Input layout: `flags NUL sched NUL caps`. With fewer NULs the missing
-//! parts are empty. `flags & 1` also runs `verify_signature` with the last
-//! `SIDECAR_MAX` bytes as the sidecar (a `DSIG`) against the shipped key (the signature check runs
-//! before any parse in the documented order, so it must take any bytes).
-//!
-//! Built with `profile-actuation`: the robot deployment's parser, which
-//! accepts the motor words the generic one refuses (a superset of paths).
+//! Input is `flags NUL sched NUL caps`. Missing NULs leave the rest empty. `flags & 1` verifies the last `SIDECAR_MAX` bytes as a sidecar before any parse, so the check has to accept any bytes.
+//! Built with `profile-actuation`: that parser accepts the motor words the generic one refuses.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

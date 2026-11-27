@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Child module of `scheduler.rs` (pulled in with `#[path]`), moved out of it unchanged.
-
 use super::*;
 pub const DISPATCH: u8 = 1;
 pub const RESUME: u8 = 2;
@@ -22,8 +20,7 @@ pub fn sp_now() -> usize {
     sp
 }
 
-/// The CPU the trap entry would name (riscv64: the word under this hart's
-/// `stvec` slot). `usize::MAX` where the ISA gives no independent answer.
+/// riscv64: the word under this hart's `stvec` slot. `usize::MAX` where the ISA gives no independent answer.
 pub fn true_hart() -> usize {
     #[cfg(all(target_arch = "riscv64", target_os = "none"))]
     {
@@ -36,7 +33,6 @@ pub fn true_hart() -> usize {
     { usize::MAX }
 }
 
-/// The task slot whose kernel stack holds `sp`, or `usize::MAX`.
 pub fn stack_slot_of(sp: usize) -> usize {
     let s = azos_mm::kstack::slot_holding(sp);
     if s == usize::MAX { return s; }
@@ -70,7 +66,6 @@ pub fn fail(site: u8, cpu: usize, idx: usize, other: usize, what: &str, val: usi
     panic!("ctx-probe");
 }
 
-/// `idx` is current on `cpu`: on no other hart.
 pub fn check_unique(site: u8, cpu: usize, idx: usize) {
     for c in 0..ncpu() {
         if c != cpu && unsafe { PER_CPU[c].current_idx.load(Ordering::Acquire) } == idx {
@@ -79,7 +74,6 @@ pub fn check_unique(site: u8, cpu: usize, idx: usize) {
     }
 }
 
-/// Before a switch to `next_idx` on `cpu`.
 pub fn check_dispatch(site: u8, cpu: usize, next_idx: usize) {
     if next_idx >= MAX_TASKS { return; }
     let t = unsafe { task_ref(next_idx) };
@@ -97,9 +91,8 @@ pub fn check_dispatch(site: u8, cpu: usize, next_idx: usize) {
     check_unique(site, cpu, next_idx);
 }
 
-/// Code running on this hart: `tp` names it, `sp` is the current task's.
 pub fn check_running(site: u8) {
-    // percpu-hint: gate probe, called from do_schedule and the resume path with interrupts off
+    // Interrupts are off: `do_schedule` and the resume path.
     let cpu = current_cpu_id();
     if cpu >= MAX_CPUS { return; }
     let idx = unsafe { PER_CPU[cpu].current_idx.load(Ordering::Relaxed) };
@@ -116,7 +109,6 @@ pub fn check_running(site: u8) {
     }
 }
 
-/// `idx` is about to be freed by `cpu`: nobody runs on it.
 pub fn check_reap(cpu: usize, idx: usize) {
     if stack_slot_of(sp_now()) == idx {
         fail(REAP, cpu, idx, idx, "reaping_own_stack", sp_now());

@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Macaroon-style caveats on a warrant (`cap.rs`: `Caveats`, `narrow_warrant`,
-// `CapTable::gate`).
-//
-// A child module of `cap_store_tests` (`mod macaroon { include!("macaroon.rs"); }`
-// as its first item): the module lock, the test clock and the table-slot
-// helpers are the ones the warrant tests use, so the clock the caveat
-// deadlines read is never swapped under a test that is running.
-//
-// Each test names the break that turns it red; the last one arms the
-// caveat-walk canary and proves the refusals above it discriminate.
+// Caveats on a warrant: `narrow_warrant` and `CapTable::gate`. Included first from `cap_store_tests`, so the caveat clock is never swapped under a running test. The last test arms the caveat-walk canary.
 
 use super::*;
 use crate::cap::targets::Port;

@@ -1,56 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The deadline a call carries (`MsgDesc::deadline`, `MsgDesc::clock_id`),
-//! checked before the call is queued.
-//!
-//! Pure on purpose: the caller passes the monotonic clock's reading, so the
-//! rule runs the same in the kernel (`ipc_v2::sys_ipc_call_v2`) and in the
-//! host suite (`tests/host/syscall-tests`). It depends on `azos_abi` and
-//! `azos_decision` only.
-//!
-//! The rule, in the order it is applied:
-//!
-//! 1. A provenance label with a reserved bit (`MsgDesc::label` outside
-//!    `LABEL_KNOWN`), or a `clock_id` other than
-//!    [`ClockId::MONO`]: `Invalid`. The kernel serves one clock; a caller
-//!    that names another is refused rather than read on the wrong one.
-//! 2. A deadline other than 0 that is at or before `now_mono_ns`:
-//!    `Deadline`, and one `decision` record
-//!    ([`Rule::DeadlineExpired`](azos_decision::Rule), verdict Refuse, subject
-//!    the caller's tid, numbers `[deadline, now, clock_id]`). The call has not
-//!    been queued and no capability has moved, so there is nothing to undo.
-//!
-//! 3. A capability entry whose `expiry_ns` is other than 0 and at or before
-//!    `now_mono_ns` ([`check_caps`]): the same refusal, with `Rule::DeadlineExpired`
-//!    and the numbers `[expiry, now, handle]`. The copy would have been born
-//!    expired; nothing has moved. A later expiry is not checked here: the
-//!    kernel takes the earlier of it and the sender's own when it derives the
-//!    receiver's copy (`azos_caps::cap::narrow_warrant`).
-//!
-//! 4. A deadline the server's scheduling context cannot meet ([`admit`]):
-//!    `Admission`, with a counter-offer receipt. The call is still not queued.
-//!
-//! The server reads the same fields in the descriptor it receives (the
-//! inheritance hook): a server that calls on with the deadline it was given
-//! is admitted by the next server against the time left then, so a chain of
-//! calls is refused at the first hop that cannot finish in time.
-//!
-//! # The ceiling (a chain of calls)
-//!
-//! A server working on a call that carries a deadline holds a *ceiling*: the
-//! deadline the kernel keeps for that call's reply warrant
-//! (`azos_ipc::ep_queue`, [`chain`]). A call it makes meanwhile is held to
-//! it: with no deadline it takes the ceiling (and so lends the caller's
-//! reservation on, `ipc_v2::call_task_served`), with a later one it is refused
-//! (`Admission`, [`ALT_CEILING`], the ceiling as the counter-offer), with an
-//! earlier one it keeps its own. A ceiling already at or before `now` is
-//! `Deadline`: the chain is over for this hop and no offer could fit.
+//! Before the call is queued. Any clock but [`ClockId::MONO`] is `Invalid`. A deadline or cap expiry at or before now is `Deadline` and nothing has moved. A later cap expiry is the earlier of it and the sender's own, taken when the copy is derived.
+//! A deadline the server cannot meet is `Admission`, still not queued. A chain stops at the first hop that cannot finish.
+//! The ceiling is that call's reply-warrant deadline. A nested call with none takes it. A later one is `Admission` ([`ALT_CEILING`]). An earlier one keeps its own. A ceiling already past is `Deadline`.
 //! Canary `ipc-chain-canary`: the ceiling is ignored.
-//!
-//! The only after-the-fact signal is on the answer: a reply given after the
-//! ceiling of the call it answers carries `MSG_LATE` and writes one
-//! `call-admission` record (verdict Admit, kind [`ALT_LATE`]); see
-//! [`is_late`] and [`late`]. A refusal never comes after a hop was admitted.
+//! A reply after the ceiling carries `MSG_LATE`. A refusal never follows an admitted hop.
 //! Canary `ipc-late-canary`: no answer is late.
 //!
 //! A passive server's per-call budget is enforced by the scheduler (Kconfig

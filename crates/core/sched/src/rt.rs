@@ -1,77 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Real-time band budget and EDF + CBS on the dispatch path.
-//! A child module of `scheduler.rs` (pulled in
-//! with `#[path]`), so it reaches the ready queues and the task pool without
-//! widening their visibility; the arithmetic it applies is `rt_core.rs`, which
-//! the host suite tests.
-//!
-//! # What it does
-//!
-//! * **Band budget, per hart.** While a task of the real-time band
-//!   (priority < `RT_PRIORITY_THRESHOLD`) runs on a hart and a non-band task is
-//!   ready there, the band may use at most `RT_BAND_CAP_PCT` of each
-//!   `RT_BAND_WINDOW_MS` window. Past it the pick skips the band levels until
-//!   the window ends. With nothing else ready the band keeps the hart. The
-//!   kernel safety loops (rt-motor, imu, flight-ctrl, sys-wdt) are exempt
-//!: never skipped, never charged ([`exempt_from_band_cap`],
-//!   kernel-only). So is a task running on an admitted band reservation:
-//!   its CBS polices it, and the window polices only the band tasks without
-//!   one, whose budget is the cap less what the hart's band reservations may
-//!   run in a window ([`rt_core::band_cap_unreserved`]).
-//! * **EDF + CBS, per hart.** A task with a reservation (`Task::rt`, admitted
-//!   by [`reserve`]) is pinned to the hart admission placed it on and listed
-//!   in that hart's reservation set. A reservation ranks above every band
-//!   level ([`rt_core::dl_rank`]; only the `sched-dl-in-level` canary ranks it
-//!   inside its own level), earliest absolute deadline first, and preempts
-//!   a running task with a later deadline. Run time is charged against the
-//!   server budget; every reservation is a hard CBS, throttled until its
-//!   deadline when it runs out (the pick skips it).
-//!
-//! * **Proxy execution: a passive server runs on its caller's reservation**
-//!   (seL4 MCS passive servers; the wait graph's stage 2, `azos_sync::
-//!   waitgraph`). A reservation whose task is blocked in a call (its
-//!   wait-graph IPC call edge) is run by the task at the end of that chain of
-//!   calls ([`proxy_of`]) when that task holds no reservation of its own: the
-//!   pick orders it by the caller's absolute deadline, and its run time is
-//!   charged to the caller's budget (the dispatch tail books it on the
-//!   caller's slot). A budget that runs out throttles the proxy exactly as it
-//!   would the caller, and the server is told (a timeout notice on its
-//!   endpoint, [`set_proxy_timeout_hook`]). Only a server placed on the
-//!   reservation's hart can be its proxy (the IPC wake co-locates it,
-//!   `wake::ipc_wake_target_cpu`); elsewhere it runs at the priority the
-//!   wait graph boosts it to.
-//!
-//!   **A passive server's per-call budget is enforced** (Kconfig
-//!   `IPC_CALL_BUDGET_ENFORCE`). A proxy whose server declares a budget per
-//!   call (`call_budget_us` of its row) is metered ([`rt_core::CallMeter`], per
-//!   server slot, keyed by the call it serves): the dispatch tail adds each run
-//!   to the call's total, the enforcement instant armed for the proxy is the
-//!   sooner of the reservation's budget and the call's, and when the call has
-//!   used its budget the donation stops. The proxy walk skips a server that is
-//!   over budget for its call ([`call_over`]), so the server runs at its own
-//!   priority from then on and the reservation's remaining budget stays with
-//!   its holder, and the server is told (a notice on its endpoint, one decision
-//!   record: [`set_call_budget_hook`]). The holder stays blocked until the
-//!   answer; what is kept is its budget, not its deadline.
-//!
-//! # What it costs when unused
-//!
-//! The dispatch tail tests one per-hart word ([`FLAGS`]) and the next task's
-//! priority; with no band task involved and no reservation on the hart
-//! nothing else runs and nothing is armed. The pick path and the tick test
-//! the same word. The direct IPC switch is refused only while the word is
-//! set or either side is a band task (it bypasses the pick, so it would
-//! bypass the accounting too).
-//!
-//! # Timers
-//!
-//! Every enforcement instant (band exhaustion, end of an exhausted window,
-//! the running reservation's budget, the earliest replenishment of a
-//! throttled one) is armed with `timebase::arm_if_earlier`, after the tick
-//! handler and the idle boundary have programmed their own event, so it is
-//! never overwritten by a later one. A write happens only when the instant
-//! is earlier than what the hart already has.
+//! Per-hart real-time band budget and EDF plus CBS. While a band task runs and something else is ready, the band may use `RT_BAND_CAP_PCT` of each `RT_BAND_WINDOW_MS` window, then the pick skips those levels. Nothing else ready: the band keeps the hart. Kernel safety loops are exempt. An admitted reservation is policed by its CBS, and the window only charges band tasks without one.
+//! A reservation ranks above every band level (canary `sched-dl-in-level` ranks it inside its own), earliest deadline first, and is a hard CBS: out of budget, skipped until the deadline.
+//! A passive server blocked in a call runs on the caller's reservation when it has none of its own, charged to the caller's budget, and only if it sits on that hart. `IPC_CALL_BUDGET_ENFORCE` stops the donation when the call's own budget is spent. The holder's budget stays. Its deadline does not.
+//! Enforcement instants are armed with `timebase::arm_if_earlier` after the tick and the idle boundary, so a later program cannot overwrite an earlier one. Direct IPC is refused while [`FLAGS`] is set or either side is a band task, because that path skips the pick.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -858,8 +790,6 @@ unsafe fn ring_first_exempt(cpu: usize, level: usize, resv: bool) -> Option<usiz
     q.iter(&super::RQ_LINKS).find(|&idx| exempt(idx) && !(resv && unsafe { throttled(cpu, idx) }))
 }
 
-// ───────────────────── levels and deadlines the classes read ──────────────────────
-
 /// Ready-bitmap levels of the band, outside it (idle excluded), and idle.
 pub(super) const LEVELS_BAND: u32 = BAND_LEVELS;
 pub(super) const LEVELS_NONBAND: u32 = NONBAND_LEVELS;
@@ -884,8 +814,6 @@ unsafe fn first_exempt(cpu: usize, bm: u32, resv: bool) -> Option<(u32, usize)> 
     }
     None
 }
-
-// ───────────────────── the class steps of the walk ──────────────────────
 
 /// The pick's charging on a hart with RT state ([`active`]), once per
 /// `do_schedule` and before the run-queue lock: the band window, the running
@@ -1202,8 +1130,6 @@ pub(super) unsafe fn tick(cpu: usize, cur_idx: usize) -> bool {
     flush_budget(o);
     preempt
 }
-
-// ───────────────────────────── admission ───────────────────────────────────
 
 /// A reservation request, in microseconds (the units of a topology row).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1576,17 +1502,7 @@ fn unbook(idx: usize, reset_class: bool) {
     }
 }
 
-// ── Interrupt lines served by a reservation (L5) ───────────────────────────
-//
-// An interrupt line's handler runs as a thread with a scheduling context: the
-// thread of the task that bound the line, on its hard reservation (CBS). The
-// reservation is admitted like any other, so the line's cost is inside the
-// hart's booked load; what the line adds is that the reservation running out
-// stops the line. The line table (`azos_irq::lines`, below this crate) masks
-// the lines of a throttled reservation and unmasks them when it is
-// replenished; the two edges are told to it by a direct call on this build's
-// controller, and only for an SC that serves a line (`sc.irq != 0`), so a
-// reservation without lines pays the one test at each edge.
+// A bound line runs as its task's thread on that task's hard reservation. Running out stops the line: the line table masks a throttled reservation and unmasks it on replenishment, and only when `sc.irq != 0`.
 
 /// Task `idx`'s reservation was throttled (`throttled`) or replenished: tell
 /// the line table if its SC serves a line. Owner hart, interrupts off. The

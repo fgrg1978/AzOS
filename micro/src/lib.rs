@@ -1,29 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! AzOS-micro: the MCU kernel.
-//!
-//! A separate kernel for parts with no MMU: riscv32imac, M-mode, memory
-//! protection by PMP region domains. It reads the same signed topology and
-//! speaks the same IPC and capability ABI as the main kernel, recompiled for
-//! 32-bit words. Tasks are static (the rows of the topology), their kernel
-//! state lives in grants inside their own regions, a server runs at its
-//! endpoint's priority ceiling while it works, and a task can be started
-//! only by `SYS_SPAWN_EX` under a launch capability: there is no fork and
-//! no exec.
-//!
-//! # What it shares with the main kernel
-//!
-//! The scheduling context and dispatch classes, the EDF/CBS arithmetic and
-//! the scheduling-attribute order are the crate `azos_sched_core`, which the
-//! main kernel's scheduler builds on too. The topology parser and verifier,
-//! the ABI numbers, the capability handle and the slot word are the crates
-//! `azos_topology` and `azos_abi`. A change to
-//! any of them is a change to both kernels, and the 32-bit build checks the
-//! layouts that must not move (`const` assertions in each file).
-//!
-//! Everything here is `no_std` and pure except [`hw`] and [`trap`], which
-//! exist only on riscv32; the host suite (`tests/host/micro-tests`) drives
-//! [`kernel::Kernel`] over a fake machine.
+//! MCU kernel: riscv32imac, M-mode, PMP, no MMU. A task starts only by `SYS_SPAWN_EX` under a launch capability. `hw` and `trap` exist only on riscv32.
 
 #![no_std]
 

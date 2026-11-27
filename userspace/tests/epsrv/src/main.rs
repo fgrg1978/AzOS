@@ -1,48 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The SERVER half of `endpoint.demo`.
-//!
-//! `abitest` spawns this image, calls it with `SYS_IPC_CALL` —
-//! fast IPC addressed by a **capability** rather than by a raw TID — and
-//! checks the answer. This program is the thing on the other end.
-//!
-//! The service is deliberately trivial: answer `w0 + 1`. A reply the client
-//! can derive from its own request is what separates "the exchange happened"
-//! from "the client read zeroed registers or a stale slot" — the two failures
-//! a constant reply would flatten into one.
-//!
-//! # Why this is its own image and not a second mode of `uhello`
-//!
-//! A ring-3 program's ROLE on an endpoint is its capability permission —
-//! `READ` serves, `WRITE` calls — and its permissions come from the topology
-//! row looked up by IMAGE NAME (`crates/core/topology/src/builder.rs`). One image
-//! has one row and one seccomp profile, so one image has one role. The first
-//! version of stage 2b put this serve loop inside `uhello` and let it serve or
-//! not depending on how it was started; that does not work, for a reason worth
-//! writing down because it is not visible in the syscall's signature:
-//!
-//! **The register-form `SYS_IPC_ACCEPT` blocks** (only the descriptor form has
-//! a poll flag, `IPC_ACCEPT_F_POLL`). Its `None` arm calls
-//! `task_block(WaitReason::FastIpcServer(tid))`, and the
-//! only thing that releases that waiter is a client calling THIS server. A
-//! task that accepts when nobody will ever call it is wedged for good. Run as
-//! autorun, `uhello` held `WRITE` — it was nobody's server — and it hung
-//! there, **invisibly**: the `userspace: minimal Rust ELF` gate row asserts the
-//! seccomp-refusal line, which is printed before the serve loop, so the row
-//! stayed green over a task that never exited. Measured: the
-//! autorun log ends at the refusal line and the "served 0 exchange(s)" line
-//! never appears.
-//!
-//! So the role cannot be discovered at runtime and must not be guessed. It is
-//! declared, once, by which image the topology grants `READ` to — this one.
-//!
-//! # Exactly one exchange, and why that is not a limitation here
-//!
-//! This program issues **one** accept and exits. Not a bounded loop: a second
-//! accept would block on a second call that `abitest` never makes, which is
-//! the same wedge in a new place. One accept is safe in either interleaving —
-//! if the call arrives first the kernel hands it over with no block at all,
-//! and if this program gets there first the call wakes it.
+//! Server of `endpoint.demo`. Answers `w0 + 1`, so a constant reply cannot hide a stale slot.
+//! One image has one topology row. `READ` serves. Register-form `SYS_IPC_ACCEPT` blocks until this server is called, so an image that is not the server wedges.
+//! One accept, then exit. A second accept blocks on a call that never comes.
 //!
 //! A real server loops forever and that is correct for a real server. The
 //! thing neither shape can express today is a server that polls, times out or

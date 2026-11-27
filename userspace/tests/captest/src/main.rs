@@ -1,27 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Capability + syscall ABI test for a ring-3 process.
-//!
-//! A ring-3 program reaches hardware only through the capabilities the
-//! topology seeds into its table. Without them `reflex` and `companion_client`
-//! load, exec, and sit forever doing nothing — reflex reads a failed
-//! rangefinder as "no obstacle", because `obstacle_front()` guards the
-//! comparison with `range_front > 0`. A blind daemon and a daemon on a clear
-//! road print exactly the same thing: nothing.
-//!
-//! This binary makes that state observable. It asserts BOTH halves:
-//!
-//!   POSITIVE — a granted resource is usable. Every sensor read and motor
-//!   write through a looked-up `sensor` / `motor` endpoint must be admitted.
-//!   A read may still return -1 ("sensor not ready"): QEMU has no IMU, and -1
-//!   means the capability was accepted and the driver had nothing to give,
-//!   which is a pass for this test. A capability error is a failure.
-//!
-//!   NEGATIVE — an ungranted resource is still refused. A resource the
-//!   topology does not grant has no handle to look up; a forged handle is
-//!   stale.
-//!   Without this half the test would pass just as happily if the checks were
-//!   deleted altogether, which is the opposite of what it is meant to prove.
+//! A sensor read of -1 is a pass: the capability was accepted and the driver had nothing to give. A capability error is a failure.
+//! An ungranted resource has no handle. A forged handle is stale.
 
 #![no_std]
 #![no_main]

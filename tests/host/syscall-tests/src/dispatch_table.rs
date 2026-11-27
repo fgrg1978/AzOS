@@ -1,16 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `syscall_table!` (crates/core/syscall/src/syscall_table.rs): the table it builds
-//! answers exactly what the `match` of the same arms answered — first match
-//! wins, or-patterns and ranges cover what they name, a `#[cfg]`'d-out arm is
-//! absent, `_` fills the rest — and each handler receives every argument
-//! under the name its arm spells.
-//!
-//! **Canaries.** In the macro, swap `$a0` and `$a1` in the handler's
-//! parameters: `arguments_reach_the_names_the_arm_spells` is red. Bind
-//! `$sepc` to `ctx.user_sp`: the same test is red. Drop `$(#[$attr])*` from
-//! the arm: `the_table_answers_what_the_match_answered` is red (the cfg'd-out
-//! arm claims 7).
+//! The table answers what the same `match` answered, and each handler gets every argument under the name its arm spells.
+//! **Canaries.** Swap `$a0` and `$a1`: `arguments_reach_the_names_the_arm_spells` is red. Bind `$sepc` to `ctx.user_sp`: the same test is red.
+//! Drop `$(#[$attr])*` from the arm: `the_table_answers_what_the_match_answered` is red (the cfg'd-out arm claims 7).
 
 use crate::syscall_table::{syscall_table, SysCtx, SyscallFn};
 

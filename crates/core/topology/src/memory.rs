@@ -1,48 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Memory admission and per-row frame budgets (stage M1, owner
-//! decisions rounds 13-14).
-//!
-//! # What a row's `mem_pages` means (P1)
-//!
-//! - `mem = "locked"`: a RESERVATION. Counted once, and it must be declared: a
-//!   locked row without `mem_pages` is refused.
-//! - otherwise: a CEILING. A ring-3 row that declares none takes the profile
-//!   default (`RING3_MEM_PAGES_DEFAULT`), so no ring-3 row is unbounded.
-//!
-//! The budget covers every frame the task holds: image, stack, page tables,
-//! heap, anonymous and demand pages, shared memory it created, its io_ring
-//! pages. See `crates/core/sched/src/scheduler.rs` (`mm_charge`) for where each is
-//! charged.
-//!
-//! # The unit: 4 KiB, whatever the base page
-//!
-//! A `mem_pages` page is 4 KiB ([`TOPOLOGY_PAGE`]) on every build, including
-//! an aarch64 kernel built with a 16 or 64 KiB granule (config/arch/Kconfig.isa).
-//! A signed topology therefore means the same number of bytes on every ISA
-//! and granule. The kernel converts at the allocator boundary — a budget of
-//! `n` topology pages is `ceil(n × 4 KiB / PAGE_SIZE)` frames
-//! ([`frames_for`]), and `f` free frames are `f × PAGE_SIZE / 4 KiB`
-//! topology pages ([`units_for`]) — so a row is rounded up to whole frames,
-//! and a task whose frames are only partly used (a 16 KiB stack page holding
-//! 4 KiB of stack) pays for the whole frame. At 4 KiB both are the identity.
-//!
-//! # Copy-on-write (P3)
-//!
-//! A COW break is observed, not charged, at run time: an innocent break never
-//! kills a task. The worst case is paid here instead. A row whose image may
-//! fork is counted twice: its own pages plus a full private copy for one
-//! child. Whether it may fork is the caller's answer (the kernel reads it from
-//! the image's seccomp profile at boot); a locked row never forks.
-//!
-//! # Instances
-//!
-//! A row declares `instances = N` (default 1): N live instances, each with
-//! the row's budget. Admission counts every one of them, and the kernel
-//! enforces the count: the N+1th live spawned (or exec'd) instance of the row
-//! is refused. Fork children are not instances: they
-//! are bounded by the memory budget, and the COW copy counted above pays for
-//! them.
+//! `mem = "locked"` is a reservation and must declare `mem_pages`. Anything else is a ceiling. A ring-3 row with none takes `RING3_MEM_PAGES_DEFAULT`.
+//! A topology page is 4 KiB on every ISA, including a 16 or 64 KiB granule. [`frames_for`] is `ceil(n * 4 KiB / PAGE_SIZE)`. [`units_for`] is `f * PAGE_SIZE / 4 KiB`.
+//! A COW break is observed, not charged. A row that may fork is counted twice. A locked row never forks.
+//! `instances = N` is N live tasks. Fork children are not instances.
 //!
 //! # The rule
 //!

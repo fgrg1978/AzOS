@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! ktest only: the contract of the accessors of "the task running here".
-//!
-//! Every one of them reads the hart id and then a per-hart table; a tick
-//! between the two moves the task to another hart and the second read
-//! returns what the FIRST hart runs (found: a kernel page fault
-//! copying to a user VA). They all go through [`on_this_hart`], which masks
-//! interrupts across the pair. This module counts, in a ktest build, how
-//! often that window is opened by a task and how often it was open to
-//! interrupts at the point between the two reads.
-//!
-//! Canary `percpu-accessor-race-canary` (cargo feature, gate only): the
-//! window takes no mask, as before; the open count rises and
-//! `percpu_accessors_read_masked` is `not ok`.
+//! A tick between the hart-id read and the per-hart table read returns the previous hart's task. [`on_this_hart`] masks that window.
+//! Canary `percpu-accessor-race-canary`: the window takes no mask, so the open count rises.
 
 use super::*;
 

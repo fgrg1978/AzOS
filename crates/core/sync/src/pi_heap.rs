@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The wait graph's ordered sets: a leftist heap threaded through arrays
-//! indexed by task slot, with no allocation and no comparison on removal.
-//!
-//! A set's cost is what a user sizes (threads on one futex, futexes one thread
-//! owns), and the graph runs with interrupts masked, so every operation is
-//! logarithmic. The right spine of a leftist heap of `n` nodes is at most
-//! `log2(n + 1)` long and a merge walks only right spines. A removal merges
-//! the node's children and repairs upward only while the rank changes; the
-//! rank strictly grows on the way, so that is at most `log2(n + 1)` steps too.
-//!
-//! Only the root can be read in order, which is all the graph asks for. The
-//! order is a `dyn` so that one copy serves every crate that instantiates `Graph`.
+//! Leftist heap threaded through arrays indexed by task slot. No allocation, and removal does not compare keys. The graph runs with interrupts masked, so every operation stays logarithmic: the right spine is at most `log2(n + 1)`, and a removal repairs upward only while the rank changes.
+//! Only the root is readable in order. The order is a `dyn` so one copy serves every crate that instantiates `Graph`.
 
 /// No slot.
 pub const NIL: u32 = u32::MAX;

@@ -1,59 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Eligibility rule for the fast-IPC same-hart direct switch
-//! (`scheduler::ipc_wake_then_block`).
-//!
-//! Pure logic in its own file so `tests/host/sched-wake-tests` can compile it;
-//! the scheduler proper cannot leave the target. Same pattern as
-//! `resident_histogram.rs` / `ready_list.rs`.
-//!
-//! # The rule is an equivalence, not a heuristic
-//!
-//! The direct switch skips the run queue: the woken task is never enqueued
-//! and the waker never runs `do_schedule`'s pick. That is only allowed when
-//! the pick it skips would have chosen the woken task anyway, so this answers
-//! "would `do_schedule` on `cpu`, right after enqueueing the target there,
-//! dispatch the target?" and refuses every case where the answer is not a
-//! certain yes:
-//!
-//! * SCHED-RT state on the hart, or a band task on either side — the class walk
-//!   decides and the dispatch tail charges the band and the reservations;
-//! * the target pinned to another hart — the ordinary wake would send it there;
-//! * either task at `IDLE_PRIORITY` — `do_schedule` programs the tickless
-//!   timer on a switch to or from idle, which this path does not replicate;
-//! * **any task queued on `cpu` besides its idle task.** The fair class
-//!   orders its tasks by EEVDF virtual deadline, not by bucket, so a queued
-//!   fair task of any priority may come before the target (model
-//!   `formal/tla/sched_dispatch.tla`, `bucket-rule` mutation: the old bucket
-//!   test let a worse-bucket task with an earlier deadline wait behind a
-//!   direct switch), and a band task or a boosted owner beats it outright.
-//!   With only the idle task queued the class walk certainly takes the target
-//!   (`would_pick`); anything else is refused, never guessed.
+//! Direct switch only when `do_schedule` would certainly dispatch the target. Fair order is EEVDF virtual deadline, not the bucket, so any queued task besides idle refuses. Idle switches program the tickless timer, which this path does not.
 
-/// Number of priority buckets the per-CPU `ready_bitmap` (a `u32`) carries.
 /// Pinned to `task::NUM_PRIORITIES` by a const assert in `scheduler.rs`.
 pub const BITMAP_BUCKETS: usize = 32;
 
-/// Inputs of the rule, all read by the caller on the switching hart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectSwitch {
-    /// `PER_CPU[cpu].ready_bitmap` without the idle level: bit `b` set =
-    /// something queued at bucket `b`.
+    /// `ready_bitmap` with the idle level cleared.
     pub queued: u32,
-    /// The target's `cpu_affinity` (`< 0` = unpinned).
+    /// `< 0` is unpinned.
     pub target_affinity: i8,
-    /// The hart that would switch.
     pub cpu: usize,
-    /// The target runs at `IDLE_PRIORITY`.
     pub target_is_idle: bool,
-    /// The waker (the task about to block) runs at `IDLE_PRIORITY`.
     pub current_is_idle: bool,
-    /// The hart has SCHED-RT state, or either side is a band task
-    /// (`scheduler::rt::holds_direct_switch`): the pick must decide.
+    /// SCHED-RT state on the hart, or a band task on either side. The class walk has to run.
     pub deadline_live: bool,
 }
-
-/// `true` only when `do_schedule` would certainly dispatch the target next.
 #[inline(always)]
 pub fn allowed(s: DirectSwitch) -> bool {
     if s.deadline_live || s.target_is_idle || s.current_is_idle {
@@ -65,28 +28,13 @@ pub fn allowed(s: DirectSwitch) -> bool {
     s.queued == 0
 }
 
-/// May the direct switch skip the histogram update for its two re-accounts?
-///
-/// `scheduler::hist_reaccount_pair` swaps both slots' recorded keys
-/// (`oa`->`na`, `ob`->`nb`) and then applies `oa`->`na` and `ob`->`nb` to the
-/// resident histogram — unless this says the two deltas sum to zero, which is
-/// exactly when the swapped-out pair equals the swapped-in pair in some order
-/// (the histogram is a multiset count of recorded keys). On a same-hart,
-/// same-bucket hand-off the waker's `Running` key becomes the woken task's
-/// and vice versa, so both applies are skipped.
+/// The histogram is a multiset of keys. Skip the update when the two swaps are the same pair in either order.
 #[inline(always)]
 pub fn pair_cancels(oa: u32, ob: u32, na: u32, nb: u32) -> bool {
     (oa == nb && ob == na) || (oa == na && ob == nb)
 }
 
-/// The fast-IPC hand-off's own shape, readable from the two RECORDED keys
-/// alone (Chain E, commit 3): the outgoing task `a` is recorded competing and
-/// the incoming `b` recorded blocked, both on the same `(cpu, bucket)`. After
-/// the hand-off (`a` Blocked, `b` Running, `b` homed here) their live keys
-/// are exactly `(ob, oa)`, a pair [`pair_cancels`] skips, so the scheduler
-/// can store the two keys crosswise without recomputing either key or
-/// touching the histogram. Anything else (a migration, a priority change, a
-/// zombie) fails this check and takes the full re-account.
+/// Outgoing competing, incoming blocked, same cpu and bucket. The live keys are then the recorded pair swapped, which [`pair_cancels`] skips.
 pub fn handoff_swaps(oa: u32, ob: u32) -> bool {
     use super::resident_histogram::key;
     key::accounted(oa)
@@ -117,10 +65,6 @@ mod tests {
         assert!(allowed(base()));
     }
 
-    /// EEVDF orders fair tasks by virtual deadline, not by bucket: a queued
-    /// task of any bucket may come first, so any queued task refuses (a
-    /// boosted owner in a better bucket, an equal one queued earlier, and a
-    /// worse-bucket one with an earlier deadline alike).
     #[test]
     fn any_queued_task_refuses() {
         for q in 0..BITMAP_BUCKETS {
@@ -141,12 +85,6 @@ mod tests {
         assert!(!allowed(DirectSwitch { current_is_idle: true, ..base() }));
     }
 
-    /// `pair_cancels` is sound against the real histogram: whenever it says
-    /// "skip", applying both deltas leaves every `(cpu, bucket)` load as it
-    /// was; and it says "skip" for the same-hart hand-off it exists for.
-    /// `handoff_swaps` accepts exactly the competing/blocked twins of one
-    /// `(cpu, bucket)`, and every pair it accepts is one `pair_cancels`
-    /// skips with the keys swapped crosswise.
     #[test]
     fn handoff_swaps_only_the_same_slot_twins() {
         use super::super::resident_histogram::key;
@@ -197,11 +135,8 @@ mod tests {
             assert_eq!(snapshot(&h), before, "skip claimed for {oa:#x},{ob:#x} -> {na:#x},{nb:#x}");
         } } } }
         assert!(skipped > 0);
-        // The hand-off itself: waker Running->Blocked, woken Blocked->Running,
-        // same hart, same bucket.
         let (run, blk) = (key::pack(1, 10, true), key::pack(1, 10, false));
         assert!(pair_cancels(run, blk, blk, run));
-        // Different buckets: the deltas do not cancel.
         assert!(!pair_cancels(run, key::pack(1, 11, false), blk, key::pack(1, 11, true)));
     }
 }

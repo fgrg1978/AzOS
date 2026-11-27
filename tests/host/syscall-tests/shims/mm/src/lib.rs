@@ -1,39 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_mm`, used only by `tests/host/syscall-tests`.
-//!
-//! **Almost none of this is a stand-in.** `addr`, `pmm`, `vmm` and `cow`
-//! are the actual files from `crates/core/mm/src`, pulled in with
-//! `#[path]` — the same trick `tests/host/mm-tests` already uses for `pmm.rs`
-//! and `tests/host/cap-tests` uses for `cap.rs`. The mmap/munmap guards in
-//! `handlers.rs` are tested against the kernel's own Sv39 walker, its own
-//! bitmap allocator, and its own `PteFlags`, not against a model.
-//!
-//! **WHY a model was rejected.** A model page table keyed on
-//! `(pt_phys, vaddr) -> (paddr, flags)` cannot represent the one thing the
-//! munmap guard exists to prevent: user and kernel page tables *sharing*
-//! their L1/L0 tables, so that zeroing a PTE reached through the user root
-//! zeroes a PTE the kernel is walking. That sharing is the mechanism of the
-//! historical board reset recorded at `handlers.rs:1247`. Testing the guard
-//! against a structure that cannot express the hazard would make every
-//! assertion a tautology.
-//!
-//! **What makes the real walker work on a host.** Everything in `vmm.rs`
-//! and `pmm.rs` treats a physical address as a raw pointer (RAM is
-//! identity-mapped before paging, and the kernel keeps it identity-mapped
-//! after). So the only thing needed is for the "physical" addresses to be
-//! memory this process actually owns: [`shim_reset`] hands `pmm::init` a
-//! leaked, page-aligned host arena, exactly as `tests/host/mm-tests` does. A
-//! first attempt at that suite passed a made-up `0x8000_0000` and died with
-//! SIGSEGV before printing a result; the arena is not a workaround, it is
-//! what makes the real allocator run instead of a version with the zeroing
-//! removed.
-//!
-//! **What is faked, precisely:** `azos_arch::cpu` — `sfence.vma` and
-//! `satp` (see `tests/host/syscall-tests/shims/arch/src/lib.rs`). Those are TLB
-//! and MMU-enable side effects with no host meaning. Nothing here reads
-//! through a translation: every walk reads the PTE array directly, so a
-//! missing TLB shootdown cannot make a wrong answer look right.
+//! `addr`, `pmm`, `vmm` and `cow` are the kernel files. A model page table cannot share L1/L0 tables, which is what the munmap guard exists for: zeroing a user PTE zeroes a kernel PTE.
+//! Physical addresses are raw pointers, so [`shim_reset`] hands `pmm::init` a leaked page-aligned host arena. `sfence.vma` and `satp` are faked. Walks read the PTE array, so a missing TLB shootdown cannot hide a wrong answer.
 
 #[allow(dead_code)]
 extern crate alloc;

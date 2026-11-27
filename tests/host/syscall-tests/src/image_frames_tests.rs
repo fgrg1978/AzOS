@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// A verified image's kept frames (`azos_mm::
-// image_frames`) and the table that keeps them (`image_cache`), on the real
-// page tables, refcounts and allocator. Included into `mod handlers`.
+// Kept frames of a verified image, on the real page tables and refcounts.
 
 use super::harness::serial;
 use azos_arch::mmu::PAGE_SIZE;

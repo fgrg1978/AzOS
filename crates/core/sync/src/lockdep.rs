@@ -1,117 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Lockdep-lite (N1 part a).
-//!
-//! # Classes
-//!
-//! A lock's class is where its constructor was called: `SpinLock::new`,
-//! `Mutex::new`, `Claim::new` and `WaitQueue::new` are
-//! `#[track_caller]` (with the `lockdep` feature only), so a `static` is its
-//! own class and a lock built inside another type's constructor takes the
-//! site of that constructor (Linux's one class per `spin_lock_init` site;
-//! Zircon's type+line). The key is a hash of file, line, column and the
-//! lock's kind, computed at construction (a `const fn`), so acquisition pays
-//! no hashing for it. A lock whose memory was zero-filled instead of built
-//! (key 0) is classed by its address.
-//!
-//! # What is checked, inline, at each acquisition
-//!
-//! * Each CPU keeps the stack of locks it holds (`HeldStack`). A task's part
-//!   of it is saved and restored at the context switch (`switch`), so a
-//!   sleeping lock held across a block stays with its task.
-//! * A global, fixed-size, lock-free table records "A held, B taken" class
-//!   pairs (`Graph`). Taking B while holding A when B→A is recorded is an
-//!   inversion (ABBA), reported before the spin, so a real one is reported
-//!   instead of hanging. Longer cycles are N1 part b's background pass.
-//! * A hash of the held classes plus the new one (the chain) is cached: a
-//!   chain already checked skips the walk (Linux's chain key).
-//! * Taking a lock its holder already holds is reported (it would spin on
-//!   itself). Two locks of one class nested is a note, not a failure: the
-//!   way to say that is legal (`lock_pair`, subclasses) is part b.
-//! * Locks taken in interrupt context form edges only with each other.
-//! * Interrupt safety is inferred per class (Kconfig LOCKDEP_IRQ_INFERENCE,
-//!   Linux's model with one state, hardirq: AzOS has no softirq): a class
-//!   seen taken in interrupt context and also taken with interrupts on in
-//!   task context is reported, from the first time both are known, without
-//!   the interrupt having to arrive while the task holds it ([`Classes`]).
-//! * Object levels (`azos_sync::scope::Object`): a lock of level L taken
-//!   while one of level >= L is held, other than through `lock_pair`.
-//!
-//! # Hold times
-//!
-//! Every acquisition is stamped with the platform timer (`now_ticks`; a
-//! SpinLock or an RCU read section, which cannot change CPU while held, with
-//! the CPU's cycle counter instead once [`set_cycle_rate`] has measured it:
-//! the finer clock, read through `Pmu::cycles`) and
-//! every release adds the hold to its class: count, longest hold and a
-//! power-of-two microsecond histogram ([`Classes`], Kconfig
-//! LOCKDEP_HOLD_BUCKETS). A SpinLock held longer than LOCK_MAX_HOLD_US is
-//! reported (a violation with LOCKDEP_HOLD_ENFORCE, a note without). The
-//! kernel gives the timer's rate once at boot ([`set_timebase_hz`], right
-//! after the boot's timer probe: x86_64's clock counts raw TSC cycles until
-//! it is calibrated there); a hold that starts before then is skipped (not
-//! stamped, so neither in the histogram nor checked), never timed in
-//! another unit.
-//!
-//! # From the first acquisition
-//!
-//! Nothing above waits for the scheduler: the order, level, interrupt
-//! safety and scope checks run from the first lock the boot CPU takes, as
-//! soon as its hart id (riscv64 `tp`, aarch64 `TPIDR_EL1`, x86_64 `%gs:0`,
-//! each set by the boot assembly before any Rust) indexes the per-CPU
-//! stack. Only [`might_sleep`] waits for the CPU's first context switch:
-//! before it a wait is a spin, not a sleep. Reports made before the console
-//! exists stay queued (see Reports) and the boot prints them as soon as it
-//! can (`early_main`).
-//!
-//! # Scopes (`azos_sync::scope`, Kconfig LOCKDEP_SCOPE_CHECKS)
-//!
-//! * [`scope_cpu_owned`]: another CPU's `CpuOwned` locked in interrupt
-//!   context (remote work from an interrupt is a deferred list + IPI).
-//! * [`scope_per_cpu`]: a `PerCpu` reached with preemption on (a token that
-//!   was assumed, not earned).
-//!
-//! # Real-time tasks on two CPUs (Kconfig LOCKDEP_RT_CROSS_CPU)
-//!
-//! Until proxy execution, RT tasks on different CPUs should share only a
-//! SpinLock. A sleeping lock keeps its holder's CPU and RT-ness
-//! ([`holder_word`]); its contended path ([`contended`]) notes an RT
-//! contender on another CPU. Report-only:
-//! a note, counted apart
-//! ([`Stats::rt_cross_cpu`], every hit, not only the first of a pair), that
-//! fails nothing. RT-ness comes from the scheduler ([`set_rt_probe`]).
-//!
-//! # Elsewhere
-//!
-//! * [`might_sleep`]: a sleep or a device wait with a SpinLock (the
-//!   RawSpinLock role) held, with interrupts off or in an interrupt.
-//!   [`might_wait_device`] also notes a Mutex held across a device wait.
-//! * [`user_return`]: no lock held when a trap returns to user mode.
-//!
-//! # Reports
-//!
-//! Never printed from here: the console takes locks, and this runs inside
-//! lock paths. Each distinct violation is queued once ([`drain`]) and
-//! counted ([`stats`]); the ktest runner prints them, one line each, and
-//! fails the test that was running (or the run). With LOCKDEP=y outside a
-//! ktest kernel ([`DRAIN_IN_LOG`]) the `log-flush` task drains them. Notes (same-class nesting,
-//! a Mutex held across a device wait, a SpinLock hold over the limit
-//! without enforcement, a sleeping lock shared by RT tasks on two CPUs) are
-//! printed and counted apart, and fail nothing.
-//!
-//! # Configuration
-//!
-//! Kconfig LOCKDEP n / ktest / y and the cargo feature `lockdep` (pulled in by
-//! the kernel's `ktest` and `lockdep` features). Without the feature nothing
-//! here is reachable from a lock: no field, no call. With it, [`ON`] decides
-//! (LOCKDEP_KTEST checks only in a `ktest` kernel), and every table is sized
-//! 0 when it is false.
+//! A class is the `#[track_caller]` construction site. Key 0, a zero-filled lock, is classed by its address.
+//! ABBA is reported before the spin. A class seen in interrupt context and also with interrupts on in task context is reported without the interrupt arriving while it is held.
+//! A hold that starts before [`set_timebase_hz`] is not stamped. [`might_sleep`] waits for the first context switch. Before that a wait is a spin.
+//! Reports are queued. The console takes locks, so nothing is printed from a lock path.
+//! An RT task on another CPU contending a sleeping lock is a note and fails nothing.
 
 use core::cell::UnsafeCell;
 use core::panic::Location;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// Whether lockdep checks in this build (see the module docs).
+/// `LOCKDEP_KTEST` checks only in a `ktest` kernel. Tables are sized 0 when this is false.
 pub const ON: bool = cfg!(feature = "lockdep")
     && (azos_limits::LOCKDEP_Y || (azos_limits::LOCKDEP_KTEST && cfg!(feature = "ktest")));
 
@@ -143,7 +42,6 @@ const NCHAINS: usize = if ON { azos_limits::LOCKDEP_CHAINS as usize } else { 0 }
 const NREPORTS: usize = if ON { azos_limits::LOCKDEP_REPORTS as usize } else { 0 };
 const NCLASSES: usize = if ON { azos_limits::LOCKDEP_CLASSES as usize } else { 0 };
 
-// ── Classes ──────────────────────────────────────────────────────────────
 
 /// What a lock is. Part of the class key: a `Mutex` and the `SpinLock` its
 /// constructor builds share a site but not a class.
@@ -215,7 +113,6 @@ fn site_word(l: Option<&'static Location<'static>>) -> usize {
     l.map_or(0, |l| l as *const Location<'static> as usize)
 }
 
-// ── The held-lock stack ──────────────────────────────────────────────────
 
 /// One lock held.
 #[derive(Clone, Copy)]
@@ -350,7 +247,6 @@ impl<const D: usize> Default for HeldStack<D> {
     fn default() -> Self { Self::new() }
 }
 
-// ── Reports ──────────────────────────────────────────────────────────────
 
 /// What a report says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -486,7 +382,6 @@ impl Report {
     }
 }
 
-// ── The dependency graph and the chain cache ─────────────────────────────
 
 #[inline]
 pub fn mix64(mut x: u64) -> u64 {
@@ -643,7 +538,6 @@ impl<const E: usize, const C: usize> Default for Graph<E, C> {
     fn default() -> Self { Self::new() }
 }
 
-// ── The class table: IRQ-safety inference and hold times ─────────────────
 
 /// What the class table knows about one class (a snapshot).
 #[derive(Clone, Copy)]
@@ -810,7 +704,6 @@ impl<const N: usize, const B: usize> Default for Classes<N, B> {
     fn default() -> Self { Self::new() }
 }
 
-// ── The kernel's instance ────────────────────────────────────────────────
 
 struct Cpu {
     held: HeldStack<DEPTH>,
@@ -1202,7 +1095,6 @@ fn hold_done(h: &Held, t1: u64, c1: u64) {
     }
 }
 
-// ── Scopes (`crate::scope`) ──────────────────────────────────────────────
 
 /// `CpuOwned`: CPU `cpu`'s instance is about to be locked here. Reported
 /// in interrupt context when `cpu` is not this CPU (owner rule: remote work
@@ -1275,7 +1167,6 @@ fn scope_slow(scope: Scope, site: &'static Location<'static>) {
     });
 }
 
-// ── RT tasks on two CPUs ─────────────────────────────────
 
 /// The word a Mutex keeps for its holder while held: CPU + 1
 /// in the low bits, the top bit if the holder is real-time. 0 when the

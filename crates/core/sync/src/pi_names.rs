@@ -1,32 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The names a PI futex word gives its owner, and the per-process thread
-//! table they are looked up in.
-//!
-//! A word is user memory, so what it holds is a claim, not a fact. Every name
-//! is looked up in the CALLER's process only: whatever a word holds, it names
-//! a thread of that process or nobody, never a task of another one.
-//!
-//! * A **native** name is a slot of the process's thread table and the
-//!   generation it had when its thread took it: `generation << SLOT_BITS |
-//!   slot`. Slot 0 is the process's first thread (generation 1, [`FIRST`]),
-//!   slot `1 + i` member entry `i` of its thread group. The generation is
-//!   one count for every join, so a name is not given again until it wraps
-//!   (2^25 joins): a slot whose thread left, or that another thread took
-//!   since, names nobody. Ring 3 never
-//!   builds one: the kernel writes it when it takes a free word for a thread,
-//!   and the thread keeps what it read.
-//! * A **foreign** name is what a personality runtime calls its threads (the
-//!   Linux thread ids the hosted runtime makes): each thread sets its own.
-//!   A process's threads are looked through for it, so two threads naming
-//!   themselves alike confuse only their own process.
-//!
-//! Written by the thread-group code under its table lock; read with no lock
-//! (under the futex table lock), so every field is an atomic. A member entry
-//! holds its thread and that thread's name in one word, so a lookup is one
-//! load and a compare; a lookup racing a leave sees the thread as it was, as
-//! the task lookup a TID word takes does. Kconfig `FUTEX_PI` n sizes every
-//! table 0.
+//! A futex word is a claim. Every name is resolved in the caller's process only.
+//! A native name is `generation << SLOT_BITS | slot`. Slot 0 is the first thread at generation 1 ([`FIRST`]). Slot `1 + i` is member entry `i`. A generation is one per join. [`LEFT`] writes nothing.
+//! A foreign name is whatever a personality calls the thread. Writers hold the group-table lock. Readers do not, so every field is an atomic and a member entry packs name and thread in one word. `FUTEX_PI` n sizes every table 0.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -57,32 +33,23 @@ pub const fn native_name(slot: u32, generation: u32) -> Option<u32> {
     Some(generation << SLOT_BITS | slot)
 }
 
-/// The task `t` a Linux TID gave, of process `its`, if that is the caller's
-/// process `mine`: a TID word names a thread of the caller's process or
-/// nobody, as a native one does.
 #[inline]
 pub fn of_process(t: TaskId, its: u32, mine: u32) -> Option<TaskId> {
     // Canary `pi-tid-any-process-canary`: a TID of any process.
     (cfg!(feature = "pi-tid-any-process-canary") || its == mine).then_some(t)
 }
 
-/// The per-process thread table. One instance, [`NAMES`]; host suites make
-/// their own.
 pub struct ThreadNames {
-    /// Per task: its group's index + 1, 0 for a task in no group (its
-    /// process's only thread).
+    /// Group index + 1. 0 means the task is its process's only thread.
     group: [AtomicU32; TASKS],
-    /// Per task: its native name while a member, 0 for a first thread,
-    /// [`LEFT`] for a member that left.
+    /// 0 is a first thread. [`LEFT`] is a member that left.
     native: [AtomicU32; TASKS],
-    /// Per task: its foreign name, 0 for none.
+    /// 0 means none.
     foreign: [AtomicU32; TASKS],
-    /// Per group: its first thread + 1.
+    /// First thread + 1.
     leader: [AtomicU32; GROUPS],
-    /// Per group and member entry: the member's name in the high half and the
-    /// member + 1 in the low one; 0 free.
+    /// Name in the high half, member + 1 in the low half. 0 is free.
     row: [[AtomicU64; MEMBERS]; GROUPS],
-    /// The generation the last join gave.
     generation: AtomicU32,
 }
 
@@ -100,7 +67,6 @@ fn store(a: Option<&AtomicU32>, v: u32) {
     }
 }
 
-/// The thread a member entry holds.
 #[inline]
 fn entry_task(e: u64) -> Option<TaskId> {
     (e as u32).checked_sub(1)
@@ -128,12 +94,10 @@ impl ThreadNames {
         self.row.get(g).and_then(|r| r.get(i))
     }
 
-    /// The members of group `g`, in entry order.
     fn members(&self, g: usize) -> impl Iterator<Item = TaskId> + '_ {
         self.row.get(g).into_iter().flatten().filter_map(|e| entry_task(e.load(Ordering::Relaxed)))
     }
 
-    /// Task slot `t` is (re)used: it has no name yet.
     pub fn reset(&self, t: TaskId) {
         let t = t as usize;
         store(self.group.get(t), 0);
@@ -141,14 +105,12 @@ impl ThreadNames {
         store(self.foreign.get(t), 0);
     }
 
-    /// Group `g` formed with `leader` as its first thread.
     pub fn form(&self, g: usize, leader: TaskId) {
         store(self.leader.get(g), leader + 1);
         store(self.group.get(leader as usize), g as u32 + 1);
     }
 
-    /// Task `t` took member entry `i` of group `g`: a new generation, its
-    /// name. Under the group table's lock, as every writer.
+    /// Under the group table's lock, as every writer.
     pub fn join(&self, g: usize, i: usize, t: TaskId) -> Option<u32> {
         let r = self.row(g, i)?;
         let next = match self.generation.load(Ordering::Relaxed) {
@@ -163,7 +125,6 @@ impl ThreadNames {
         Some(name)
     }
 
-    /// The member in entry `i` of group `g` left it.
     pub fn leave(&self, g: usize, i: usize) {
         let Some(r) = self.row(g, i) else { return };
         if let Some(t) = entry_task(r.swap(0, Ordering::AcqRel)) {
@@ -172,7 +133,6 @@ impl ThreadNames {
         }
     }
 
-    /// Group `g` is gone: its first thread is its process's only thread again.
     pub fn dissolve(&self, g: usize) {
         let Some(l) = self.leader.get(g) else { return };
         if let Some(t) = l.swap(0, Ordering::AcqRel).checked_sub(1) {
@@ -184,8 +144,7 @@ impl ThreadNames {
         }
     }
 
-    /// Tasks `a` and `b` swap identities (a thread that is not the first one
-    /// execs: it becomes the first thread, the first thread ends as a member).
+    /// A non-leader exec swaps with the first thread.
     pub fn swap(&self, a: TaskId, b: TaskId) {
         let (ai, bi) = (a as usize, b as usize);
         for v in [&self.group, &self.native, &self.foreign] {
@@ -213,8 +172,7 @@ impl ThreadNames {
         }
     }
 
-    /// The native name task `t` writes as an owner; `None` for a member that
-    /// left its group (and for every task while `FUTEX_PI` is n).
+    /// `None` for a member that left, and for every task while `FUTEX_PI` is n.
     #[inline]
     pub fn native_of(&self, t: TaskId) -> Option<u32> {
         // Canary `pi-name-first-for-all-canary`: every thread writes the
@@ -229,8 +187,6 @@ impl ThreadNames {
         }
     }
 
-    /// The thread of `me`'s process the native `name` names, if one has it.
-    /// One load of the caller's group and one of the entry.
     #[inline]
     pub fn resolve_native(&self, me: TaskId, name: u32) -> Option<TaskId> {
         // Canary `pi-name-any-process-canary`: the name is looked up in
@@ -261,20 +217,15 @@ impl ThreadNames {
         entry_task(e)
     }
 
-    /// Task `t` calls itself `name` in a personality's words (0: no name).
     pub fn set_foreign(&self, t: TaskId, name: u32) {
         store(self.foreign.get(t as usize), name);
     }
 
-    /// The foreign name task `t` writes as an owner, if it set one.
     #[inline]
     pub fn foreign_of(&self, t: TaskId) -> Option<u32> {
         Some(self.foreign.get(t as usize)?.load(Ordering::Relaxed)).filter(|&n| n != 0)
     }
 
-    /// The thread of `me`'s process that calls itself `name`: its first
-    /// thread, then its members in entry order. At most `GROUP_THREADS_MAX`
-    /// loads.
     pub fn resolve_foreign(&self, me: TaskId, name: u32) -> Option<TaskId> {
         // Canary `pi-foreign-as-native-canary`: the name is read as a native one.
         if cfg!(feature = "pi-foreign-as-native-canary") {

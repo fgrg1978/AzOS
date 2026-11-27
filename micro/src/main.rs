@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! AzOS-micro's image: verify the topology the build embedded, build the
-//! task table from it, and run the first task.
-
 #![no_std]
 #![no_main]
 
@@ -40,17 +37,13 @@ fn halt() -> ! {
     }
 }
 
-/// Reached from the reset vector with the stack set and `.bss` cleared.
 #[no_mangle]
 pub extern "C" fn micro_main() -> ! {
     let _ = writeln!(hw::Console, "[MICRO] AzOS-micro, riscv32 M-mode, PMP");
     // SAFETY: the one hart, before any task: nothing else touches the
     // topology, and the shared reference below is taken after the last write.
     let topo = unsafe { &mut *core::ptr::addr_of_mut!(TOPOLOGY) };
-    // A micro part has no device record and no counter store yet (a flash
-    // store is a later item), so the signed topology is checked for its
-    // signature and the hash of SCHED.TOM, and a device or counter it
-    // carries is not enforced.
+    // No device record and no counter store, so only the signature and SCHED.TOM's hash are enforced.
     let ctx = DeviceContext { device_id: None, floor: 0, bind_device: false, enforce_floor: false };
     let files = SignedFiles { caps: CAPS, caps_sig: CAPS_SIG, sched: SCHED };
     if let Err(e) = load_signed(topo, &files, &TRUSTED_PUBKEY, &ctx) {
@@ -84,8 +77,7 @@ pub extern "C" fn micro_main() -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    // In a task this first UART write is refused by the PMP and the kernel
-    // ends the task; in the kernel it prints and stops.
+    // In a task the PMP refuses this UART write and the kernel ends the task.
     let _ = writeln!(hw::Console, "[MICRO] PANIC: {}", info);
     halt()
 }

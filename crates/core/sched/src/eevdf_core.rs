@@ -1,69 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The arithmetic of the fair class: EEVDF (Earliest Eligible Virtual
-//! Deadline First, Stoica and Abdel-Wahab 1995; Linux 6.6's fair class), with
-//! no scheduler state in it.
-//!
-//! `scheduler.rs` cannot be compiled for the host, so everything that decides
-//! *who runs next*, *how much a run costs* and *what a sleeper keeps* lives
-//! here, and `tests/host/sched-policy-tests` pulls this file in with
-//! `#[path]`. `fairq.rs` only stores the per-task numbers, walks the ready
-//! lists and calls these functions. `core` only: weights, slices and the tick
-//! come in as arguments, never from `azos_limits`.
-//!
-//! # The model
-//!
-//! Each entity has a weight `w` (a nice level through [`WEIGHTS`], Linux's
-//! `sched_prio_to_weight`), a slice `r` (a time) and a virtual runtime `v`
-//! that advances `dt * 1024 / w` while it runs ([`vdelta`]). Its *virtual
-//! deadline* is `d = v + r * 1024 / w` ([`vslice`]), renewed when `v` reaches
-//! it. With `V` the weighted mean of the `v` of every entity on the queue
-//! (the running one included), an entity is *eligible* when `v <= V` (its
-//! *lag* `V - v` is not negative: it is not owed less than it has had). The
-//! pick is the eligible entity with the earliest deadline
-//! ([`Tree::pick`](crate::eevdf_tree::Tree::pick)).
-//!
-//! Eligibility bounds how far ahead of its share an entity can get; the
-//! deadline order lets a short slice be served soon without more than its
-//! share: a small `r` is an early `d`.
-//!
-//! # Units
-//!
-//! `dt`, `slice` and `tick` are counts of one monotonic time unit (the kernel
-//! passes the timer counter's ticks, never scheduler ticks: a task that runs
-//! 40 us and blocks must still be charged). `v` and `d` are `i64` in the same
-//! unit scaled by `1024 / w`. Sums are `i128`, so nothing here overflows or
-//! panics inside the timer interrupt; every other operation saturates.
-//!
-//! # Lag
-//!
-//! A sleeper keeps its lag, not its `v`: [`lag_on_sleep`] stores
-//! `V - v` (clamped to `+-` [`lag_limit`], two slices or one tick, whichever
-//! is longer, converted to virtual time), and [`place_wake`] gives the waking
-//! entity `v = V - lag * (W + w) / W` (`W` the weight already queued, so that
-//! `V - v` is the stored lag again once it has joined). An entity that slept
-//! an hour returns at most two slices ahead; one that was owed service
-//! returns owed at most two slices, not an hour.
-//!
-//! # The queue
-//!
-//! Linux keeps the queue in an rb-tree augmented with the subtree's minimum
-//! deadline (O(log n) pick). Here the *membership* of a ready queue is the
-//! per-priority ready lists (`ready_list.rs`): `queued`, the removal
-//! paths, the claim audit and the K-C24/K-C26 re-enqueues are written against
-//! them, and they stay the truth. `eevdf_tree.rs` is the *order* over that
-//! membership: an AVL tree keyed by virtual deadline, each node carrying the
-//! minimum `v` of its subtree, so that the eligible entity with the earliest
-//! deadline is found in one descent and a pick costs O(log n) with interrupts
-//! masked, whatever length a user makes the queue. The sums the mean is read
-//! from are kept with it, added and taken away by the same two operations
-//! that link and unlink a task.
-//!
-//! # The hook
-//!
-//! `weight` and `slice` are fields of [`Ent`], supplied by the caller. The
-//! kernel derives them from the priority today (`fairq::params`); `qos_id`
-//! will override them there, and nothing in this file changes.
+//! EEVDF with no scheduler state. Virtual time advances `dt * 1024 / w`. Deadline is `v + r * 1024 / w`, renewed when `v` reaches it. Eligible when `v <= V`, the weighted mean of every entity on the queue, running one included. The pick is the eligible entity with the earliest deadline.
+//! `dt`, `slice` and `tick` are monotonic-counter ticks, never scheduler ticks. `v` and `d` are that unit scaled by `1024 / w`. Sums are `i128`.
+//! A sleeper keeps lag `V - v`, clamped to two slices or one tick ([`lag_limit`]), and wakes at `v = V - lag * (W + w) / W`. Membership stays the per-priority ready lists. `eevdf_tree` orders that membership by virtual deadline, each node carrying its subtree's minimum `v`.
 
 /// Weight of nice level 0, the unit of virtual time.
 pub const NICE_0_WEIGHT: u32 = 1024;

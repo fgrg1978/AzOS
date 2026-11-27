@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Where a wait-graph boost lands on a task: the `TaskDonation` cell (the
-//! slot's donation lock), the boost and restore of a ready task, the ring-3
-//! floor and its record. Child of `scheduler`. The locks and telemetry
-//! statics stay in `mod.rs`, with the rest of the scheduler's state.
+//! Where a wait-graph boost lands: the slot's donation lock, a ready task's boost and restore, and the ring-3 floor.
 
 use super::*;
 
-/// Donation target: task slot `idx`, through its donation lock, while it
-/// still holds task `tid` (0: whoever holds it, for slot reuse itself).
+/// Slot `idx` through its donation lock, while it still holds `tid`. `0` means whoever holds it, for slot reuse.
 pub(super) struct TaskDonation {
     idx: usize,
     tid: u32,
@@ -32,9 +28,7 @@ impl crate::donation::DonationCell for TaskDonation {
         }
         self.irq.set(Some(prev));
     }
-    /// Slot reuse writes the new TID and resets count and priorities under
-    /// this lock, so a holder that sees the old TID here acts before the
-    /// reset, and one that sees the new TID does nothing.
+    /// Slot reuse writes the new TID and resets count and priorities under this lock. A holder that sees the old TID acts before the reset. One that sees the new TID does nothing.
     fn holds(&self) -> bool {
         self.tid == 0 || cfg!(feature = "donation-stale-slot-canary") || slot_holds(self.idx, self.tid)
     }
@@ -63,11 +57,7 @@ impl crate::donation::DonationCell for TaskDonation {
             let idx = self.idx;
             let task = task_mut(idx);
             let old = prio_bucket(task.priority.load(Ordering::Relaxed));
-            // Only a Ready task sits in a run queue keyed by priority, so only
-            // that case needs the remove/re-enqueue dance. Blocked and Running
-            // tasks still need the field written: a blocked lessee must wake
-            // at the donated priority, otherwise donation silently does
-            // nothing in the most common case (lessee waiting on I/O).
+            // Only Ready sits in a priority queue. A blocked lessee still needs the field written, or it wakes at its old priority.
             let mut removed_from = if task.state() == TaskState::Ready {
                 cpu_remove_anywhere(idx)
             } else {
@@ -77,13 +67,7 @@ impl crate::donation::DonationCell for TaskDonation {
             ktest_boost_window(idx);
             task.priority.store(p, Ordering::Relaxed);
             hist_reaccount(idx);
-            // An enqueue reads the priority under its queue's lock (a wake, a
-            // migration, a preempted task's requeue), and the state read above
-            // says nothing about one in progress. Having read the old value it
-            // linked the task under the old bucket, where nothing looks: the
-            // boost is lost and no removal finds the task. Each queue's lock is
-            // taken after the store, so an enqueue this walk misses holds it
-            // later and reads the new priority.
+            // An enqueue in progress read the old priority and linked the old bucket. Its queue lock is taken after the store, so a miss here reads the new priority.
             if removed_from.is_none()
                 && prio_bucket(p) != old
                 && !(azos_limits::CANARY_RUNTIME && CANARY_BOOST_STALE.load(Ordering::Relaxed))
@@ -91,9 +75,7 @@ impl crate::donation::DonationCell for TaskDonation {
                 removed_from = cpu_remove_stale(idx, old);
             }
             if let Some(q) = removed_from {
-                // Back onto the SAME queue it came off, under that queue's
-                // lock — `cpu_enqueue_locked` also wakes that hart, which is
-                // what a donation is for.
+                // Same queue it left. `cpu_enqueue_locked` wakes that hart.
                 if !cpu_enqueue_locked(q, idx) {
                     SCHED_ENQ_REFUSED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -102,17 +84,14 @@ impl crate::donation::DonationCell for TaskDonation {
     }
 }
 
-/// Runtime canary `pi-boost-stale-bucket` (`kernel/src/canary_rt.rs`): a priority
-/// change does not look for an enqueue that read the old value (ktest
-/// `pi_boost_lands_on_a_racing_wake`).
+/// Runtime canary `pi-boost-stale-bucket`: a priority change does not look for an enqueue that read the old value.
 static CANARY_BOOST_STALE: AtomicBool = AtomicBool::new(false);
 
-/// See [`CANARY_BOOST_STALE`].
 pub fn canary_boost_stale_bucket() {
     CANARY_BOOST_STALE.store(true, Ordering::Relaxed);
 }
 
-/// Ktest: the slot whose next `apply_prio` wakes it inside the window, plus 1.
+/// Slot whose next `apply_prio` wakes it inside the window, plus 1.
 #[cfg(feature = "ktest")]
 static KTEST_BOOST_WAKE: AtomicUsize = AtomicUsize::new(0);
 
@@ -124,7 +103,7 @@ unsafe fn ktest_boost_window(idx: usize) {
     }
 }
 
-/// Ktest: `tid` sits parked, its registers saved.
+/// `tid` is parked and its registers are saved.
 #[cfg(feature = "ktest")]
 pub fn ktest_parked(tid: u32) -> bool {
     let Some(idx) = idx_for_tid(tid) else { return false };
@@ -132,10 +111,7 @@ pub fn ktest_parked(tid: u32) -> bool {
     t.state_acquire() == TaskState::Blocked && !t.context_saving.load(Ordering::Acquire)
 }
 
-/// Ktest `pi_boost_lands_on_a_racing_wake`: boost parked `tid`, pinned to this
-/// CPU, to `to`, with its WaitQueue wake inside `apply_prio`'s window. Interrupts
-/// masked by the caller, so nothing dispatches it here. Whether the task is in
-/// `to`'s list afterwards; it is put right either way.
+/// Wake inside `apply_prio`'s window. The caller has interrupts masked, so nothing dispatches here. True if the task was in `to`'s list.
 #[cfg(feature = "ktest")]
 pub fn ktest_boost_during_wake(tid: u32, to: u32) -> bool {
     let Some(idx) = idx_for_tid(tid) else { return false };
@@ -155,8 +131,7 @@ pub fn ktest_boost_during_wake(tid: u32, to: u32) -> bool {
     }
 }
 
-/// ktest: [`boost_ready_task`] with `between` run after the slot is resolved
-/// and before the boost takes the target's donation lock.
+/// `between` runs after the slot is resolved and before the donation lock.
 #[cfg(feature = "ktest")]
 pub fn ktest_boost_between(tid: u32, new_prio: u32, between: impl FnOnce()) {
     if let Some(idx) = idx_for_tid(tid) {
@@ -166,18 +141,13 @@ pub fn ktest_boost_between(tid: u32, new_prio: u32, between: impl FnOnce()) {
 }
 
 pub fn boost_ready_task(tid: u32, new_prio: u32) {
-    // No `current_cpu_id()` here any more, and its absence is the fix: the
-    // donor's hart was never the right queue to touch. See
-    // `cpu_remove_anywhere`. Count, priority and re-bucketing all happen under
-    // the target's donation lock (`donation::boost_locked`).
+    // The donor's hart is not this task's queue. Count, priority and re-bucketing happen under the target's donation lock.
     if let Some(idx) = idx_for_tid(tid) {
         crate::donation::boost_locked(&TaskDonation::new(idx, tid), new_prio);
     }
 }
 
-/// [`boost_ready_task`] for a lender the wait graph is to see: a client that
-/// waits on `tid`'s call lends `prio`, and the graph reads `prio` as part of
-/// `tid`'s own attribute until [`unlend_ready_task`].
+/// The graph reads `prio` as part of `tid`'s own attribute until [`unlend_ready_task`].
 pub fn lend_ready_task(tid: u32, prio: u32) {
     if let Some(idx) = idx_for_tid(tid) {
         classes::lent_add(idx, prio);
@@ -186,7 +156,6 @@ pub fn lend_ready_task(tid: u32, prio: u32) {
     }
 }
 
-/// The return of [`lend_ready_task`]`(tid, prio)`.
 pub fn unlend_ready_task(tid: u32, prio: u32) {
     if let Some(idx) = idx_for_tid(tid) {
         classes::lent_remove(idx, prio);
@@ -195,10 +164,7 @@ pub fn unlend_ready_task(tid: u32, prio: u32) {
     }
 }
 
-/// The ring-3 floor of slot `idx` for the wait graph (
-/// `classes::graph_floored`): `RT_PRIORITY_THRESHOLD` for a ring-3
-/// task and 0 for a kernel task. A ktest build also floors the one slot
-/// [`ktest_flag_ring3`] names.
+/// `RT_PRIORITY_THRESHOLD` when the slot has an address space, else 0. A ktest build also floors the slot [`ktest_flag_ring3`] names.
 pub(crate) fn ring3_floor_at(idx: usize) -> u32 {
     if idx >= MAX_TASKS {
         return 0;
@@ -222,20 +188,17 @@ fn ktest_ring3(_idx: usize) -> bool {
     }
 }
 
-/// ktest only: slot `idx` counts as ring-3 for [`ring3_floor_at`] (`None`
-/// clears it), so a kernel probe task stands in for a ring-3 lock owner.
+/// `None` clears it. A kernel probe task stands in for a ring-3 lock owner.
 #[cfg(feature = "ktest")]
 pub fn ktest_flag_ring3(idx: Option<usize>) {
     KTEST_RING3_SLOT.store(idx.unwrap_or(usize::MAX), Ordering::Relaxed);
 }
 
-/// Install the recorder of a boost the ring-3 floor bound. Called once at boot.
 pub fn set_pi_floor_recorder(f: fn(target_tid: u32)) {
     PI_FLOOR_RECORDER.set(f);
 }
 
-/// The graph boosted slot `idx`, and the ring-3 floor bound it (`floored`):
-/// one record per target task.
+/// One record per target task, and only when the ring-3 floor bound the boost.
 pub(super) fn note_pi_boost(idx: usize, floored: bool) {
     if !floored {
         return;
@@ -249,15 +212,8 @@ pub(super) fn note_pi_boost(idx: usize, floored: bool) {
     }
 }
 
-/// Restore a (possibly ready) task's priority to `prio` and re-position it in
-/// the ready queue if needed. Counterpart of [`boost_ready_task`] used to undo
-/// an inherited boost. It re-buckets a task that is still sitting in the ready queue.
 pub fn restore_ready_task(tid: u32) {
-    // As in `boost_ready_task`: the donor's hart is not this task's queue.
-    // Saturating count (an unbalanced restore must not wrap and pin the task
-    // at a donated priority), base only when the LAST donor leaves, and the
-    // whole of it under the target's donation lock — a boost can no longer
-    // land between the count reaching 0 and the base being written.
+    // Saturating count, so an unbalanced restore cannot wrap and pin the task. Base only when the last donor leaves, under the donation lock, so a boost cannot land between count 0 and the base write.
     if let Some(idx) = idx_for_tid(tid) {
         crate::donation::restore_locked(&TaskDonation::new(idx, tid), || {});
     }

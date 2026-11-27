@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the kernel-hosted `Net` interface (the stack's resolver and
-// its SNTP client's state) -- `crates/core/syscall/src/net_host.rs::Server`,
-// and `khost::serve` in front of it. The lookup itself (names, aliases, the
-// wire) is `tests/host/net-tests`; this is the authority and the answers
-// that need no packet: `net_poll` is a stand-in on this crate.
-//
-// Included inside `mod handlers { .. }` like `clock_guards.rs`.
+// Authority and the answers that need no packet. `net_poll` is a stand-in here.
 
 use super::harness::serial;
 use azos_abi::cap::CapPerms;

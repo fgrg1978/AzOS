@@ -1,19 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only */
 /* SPDX-FileCopyrightText: 2026 Fernando Rodriguez */
-/*
- * AzOS-micro image layout. __ram_base, __ram_len, __pool_len, __contig_len and
- * __kstack_len and __pmp_grain (the PMP granularity in bytes) come from the
- * .config (build.rs, --defsym).
- *
- * Protection model: tasks run in U-mode under PMP. The window
- * [__code_start, __code_end) -- kernel text and read-only data -- is
- * readable and executable by every task (code carries no secret and a task is
- * ordinary Rust compiled into the image). Everything after it, .data, .bss,
- * the kernel stack and both pools, is reachable by U-mode only through the
- * regions of the task's own domain. M-mode (the kernel) is not constrained by
- * PMP and checks every user pointer itself. The window is one PMP region, so
- * both of its ends are multiples of the granularity.
- */
+/* `__ram_base`, the lengths and `__pmp_grain` come from the .config via --defsym. */
+/* [__code_start, __code_end) is one PMP region, RX for every U-mode task, so both ends are multiples of `__pmp_grain`. */
 ENTRY(_start)
 
 SECTIONS
@@ -59,9 +47,7 @@ SECTIONS
         . += __pool_len;
         __pool_end = .;
     }
-    /* A contiguous region is a power-of-two block aligned to its size; the
-       kernel aligns each one it carves, so the pool itself only needs the
-       granularity of its smallest block. */
+    /* The kernel aligns each power-of-two carve, so the pool itself only needs page alignment. */
     .contig (NOLOAD) : ALIGN(4096) {
         __contig_start = .;
         . += __contig_len;

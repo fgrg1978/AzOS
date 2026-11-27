@@ -1,41 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `COMPMGR.ELF`: the AzOS component manager.
-//!
-//! The first ring-3 component, and the only supervisor of the rows that start:
-//! every ring-3 component of the signed topology is its child, the ring-3 host
-//! of a driver that moves between hosts (the buzzer) included. The placement
-//! controller in the kernel (`kernel/src/buzzer.rs`) only routes calls between
-//! such a driver's two hosts; it never starts or ends a ring-3 one, so the
-//! manager's restart policy is the only one that applies to it.
-//!
-//! **The one remaining kernel supervision of a ring-3 image is this
-//! manager's own:** a supervisor cannot supervise itself, and nothing in ring
-//! 3 could restart it. The kernel starts it at boot, with the authority of
-//! its row (`EXEC` on each image it starts, and `/tmp` read-write where it
-//! makes each row's private scratch, `scratch.rs`),
-//! and restarts it if it fails (`kernel/src/drv_supervisor.rs`).
-//!
-//! The manager reads the signed topology's startable rows from the kernel's
-//! introspection tree (`components/` of the view region its row grants,
-//! `MemObj inspect.components`: one map, then loads), starts each with `SYS_SPAWN_EX` (the child's
-//! capabilities are those of its own row; the manager lends it no handle and
-//! no environment, only the console on stdout and stderr, `request.rs`; it
-//! dies with the manager), supervises
-//! them as `tree.rs` says, and writes one line to the console for every
-//! start, restart, clean end, give-up and refusal. The kernel keeps the
-//! task-creation half; the decisions are `tree.rs`, pure and tested on the
-//! host (`tests/host/compmgr-tests`).
-//!
-//! # Waiting
-//!
-//! A child's end is read with `domain::reap_any(0)`, which does not block and
-//! answers the child's id, the tree's name for it. The loop
-//! reaps every finished child, lets the tree start what is due **once, after
-//! the whole reap** (a session's tasks end together, and the tree must know of
-//! all of their ends before it starts any successor), and sleeps until the
-//! next restart is due or [`POLL_NS`] has passed. A port source for
-//! a child's exit would make the poll unnecessary.
+//! The first ring-3 component, and the only supervisor of the rows that start. The kernel starts and restarts the manager itself.
+//! A child's end is `domain::reap_any(0)`, which does not block. Successors start once, after the whole reap: a session's tasks end together.
 
 #![no_std]
 #![no_main]

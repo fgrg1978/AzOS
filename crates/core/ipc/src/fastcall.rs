@@ -1,48 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The fast call's kernel side.
-//!
-//! `crates/core/syscall`'s fast-call arms and the task-exit hook call this,
-//! never `ep_queue` directly: a call queues on the endpoint it names
-//! (`ep_queue.rs`).
-//!
-//! What lives here is what both need from the rest of the kernel: the
-//! caller's and the server's task slots, the priority donation (lent before
-//! the call is published, returned exactly once), the tracepoints, and, for a
-//! call completed by its endpoint's death, the wake, the stranded capability
-//! and the donation, all done with no queue lock held.
+//! Kernel side of a fast call. Syscall arms and the task-exit hook call this, never `ep_queue` directly. The donation is lent before the call is published and returned exactly once. A call completed by endpoint death wakes, drops the stranded capability, and returns the donation with no queue lock held.
 
 use crate::endpoint::Dest;
 use crate::ep_queue::{self, Collected as QCollected, Reply as QReply};
 
-/// "No donation rides on this exchange" in a call record's `donee` field (the
-/// call edge's retire token). `u32::MAX` is never a TID (`NEXT_TID` skips it).
+/// No donation on this exchange. Retire token in the call record's `donee`. `u32::MAX` is never a TID (`NEXT_TID` skips it).
 pub(crate) const NO_DONEE: u32 = u32::MAX;
 
-/// Maximum number of 64-bit words in a fast IPC message.
 pub const FAST_IPC_MAX_WORDS: usize = 4;
 
 /// Words in a fast-call message.
 pub const WORDS: usize = FAST_IPC_MAX_WORDS;
 
-/// What a reply did (SYS_IPC_REPLY and its relatives).
-///
-/// `Refused` must not be read as "try again": the handle named no call this
-/// replier may answer (never accepted, already answered, not its warrant),
-/// and a retry cannot make it one. `Stale` is the handle of an exchange that
-/// ended (its caller died or already collected); nothing was written. The
-/// two are kept apart so a caller's log can tell a lost race from a misuse,
-/// and nothing else may tell them apart: ring 3 sees one error either way,
-/// or the reply would be an oracle over other tasks' calls.
+/// What a reply did. `Refused` is not "try again": the handle named no call this replier may answer. `Stale` ended (caller died or already collected) and nothing was written. Ring 3 sees one error either way, or the reply would be an oracle over other tasks' calls.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FastIpcReply {
-    /// Reply deposited. Wake `caller_tid`, which is blocked on
-    /// `WaitReason::FastIpcClient(slot_idx)`.
-    ///
-    /// `slot_idx` is the caller's call record, returned rather than left for
-    /// the caller to decode out of the handle, so the wait reason is keyed on
-    /// one derivation only. The call's wait-graph edge is retired inside this
-    /// crate.
+    /// Reply deposited. Wake `caller_tid`, blocked on `WaitReason::FastIpcClient(slot_idx)`. `slot_idx` is the caller's call record, so the wait reason has one derivation. The wait-graph edge is retired in this crate.
     Woke { caller_tid: u32, slot_idx: usize },
     /// The handle names an exchange that ended. **Nothing was written.**
     Stale,
@@ -53,12 +27,9 @@ pub enum FastIpcReply {
 /// Answer to "should I block again, or give up?" — see [`wait_state`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FastIpcWait {
-    /// The call is not this caller's any more. Blocking again would sleep
-    /// forever: give up.
+    /// Not this caller's any more. Blocking again would sleep forever.
     Gone,
-    /// The call is still this caller's and the server has not replied yet. A
-    /// wake seen in this state is spurious; blocking again is correct and
-    /// will not be lost.
+    /// Still this caller's, and the server has not replied. A wake here is spurious. Blocking again is not lost.
     Waiting,
     /// The reply is deposited. [`collect`] will succeed.
     Ready,
@@ -72,8 +43,7 @@ pub type AcceptedReq = (u64, u32, [u64; WORDS], u32);
 pub enum Collected {
     /// The reply.
     Reply([u64; WORDS]),
-    /// The call was completed without an answer: `code` is `PeerDied` or
-    /// `Revoked`.
+    /// Completed without an answer: `code` is `PeerDied` or `Revoked`.
     Done(i64),
     /// Nothing yet, or not this caller's.
     Nothing,
@@ -87,19 +57,7 @@ pub struct Abandoned {
 }
 
 
-// ── The call's donation as a wait-graph edge ───────────────────
-//
-// A call does not lend a counted donation: the caller blocks on its server's `IpcCall` node in the
-// wait graph, so the server runs at the most urgent of its callers (the
-// over-boost of two counted donations to one server is gone),
-// a chain of calls inherits transitively, a call that would close a
-// cycle is refused, and the ring-3 floor applies through the graph's
-// `ClassPi::write_floor`. The record's donee stays the token that says who
-// retires the call: whoever takes it unblocks instead of returning. The
-// caller also leaves its own edge when it collects or abandons (the replier's
-// unblock runs after the answer is published, so the caller may already be
-// past it), so no donee leaves this file: `collect`, `abandon` and `reply`
-// answer without one.
+// A call blocks on the server's `IpcCall` node, so the server runs at the most urgent caller. A cycle is refused. The ring-3 floor goes through `ClassPi::write_floor`. `donee` is who retires the edge. The caller also leaves it on collect or abandon, because the replier's unblock runs after the answer is published.
 
 use azos_sync::waitgraph::{self, EdgeKind, PiWaiters, UnblockReason, WaitError};
 
@@ -107,25 +65,21 @@ use azos_sync::waitgraph::{self, EdgeKind, PiWaiters, UnblockReason, WaitError};
 static CALL_NODES: [PiWaiters; azos_limits::MAX_TASKS] =
     [const { PiWaiters::new(EdgeKind::IpcCall) }; azos_limits::MAX_TASKS];
 
-/// The call edge's operations.
 struct Edge;
 
 impl Edge {
-    /// At the call: `Some(donee)` (the server's TID when an edge was taken,
-    /// else NO_DONEE), `None` when the edge would close a cycle (no call).
+    /// `Some(donee)` when an edge was taken (server TID, or [`NO_DONEE`]). `None` when the edge would close a cycle.
     #[inline]
     fn lend(caller_idx: usize, server_idx: usize, server: u32, donate: bool) -> Option<u32> {
         let node = match CALL_NODES.get(server_idx) {
             Some(n) if donate && runtime_edge_on() => n,
             _ => return Some(NO_DONEE),
         };
-        // The node is the server slot's: its owner is set once and stays
-        // (a lock-free read skips set_owner's lock on every later call).
+        // Owner is the server slot, set once. Later calls skip `set_owner`'s lock.
         if node.owner() != Some(server_idx as waitgraph::TaskId) {
             node.set_owner(Some(server_idx as waitgraph::TaskId));
         }
-        // Lock-free when the call boosts nothing (the common case): see
-        // `waitgraph::block_on_lazy`.
+        // Lock-free when the call boosts nothing (`waitgraph::block_on_lazy`).
         match waitgraph::block_on_lazy(&azos_sched::classes::PI_INLINE, caller_idx as waitgraph::TaskId, node) {
             Ok(()) => Some(server),
             Err(WaitError::Deadlock) => None,
@@ -133,7 +87,7 @@ impl Edge {
         }
     }
 
-    /// The task in slot `caller_idx` leaves its own call edge, if it has one.
+    /// Slot `caller_idx` leaves its call edge, if it has one.
     #[inline]
     fn leave(caller_idx: usize) {
         use waitgraph::SchedPi;
@@ -149,8 +103,7 @@ impl Edge {
         }
     }
 
-    /// Someone else retires the call of record `caller_idx` whose token
-    /// `donee` it took: the edge to `donee`'s node goes.
+    /// Someone else retires record `caller_idx` after taking token `donee`. The edge to `donee`'s node goes.
     #[inline]
     fn retire(caller_idx: usize, donee: u32) {
         if donee == NO_DONEE {
@@ -162,29 +115,21 @@ impl Edge {
         }
     }
 
-    /// The fast path's call (Chain E): the edge [`Edge::lend`] would take,
-    /// only when it is lazy (the call boosts nothing, carries no chain,
-    /// closes no cycle): `Some(donee)` as `lend`'s, `None` with no edge (the
-    /// ordinary path lends it). The graph lock only to set the node's owner,
-    /// once per server slot, as `lend` does.
+    /// The edge [`Edge::lend`] would take, only when it is lazy (no boost, no chain, no cycle). `Some(donee)` as `lend`'s. `None` with no edge, and the ordinary path lends it. The graph lock is only to set the owner, once per server slot.
     #[inline(always)]
     fn lend_quiet(caller_idx: usize, server_idx: usize, server: u32) -> Option<u32> {
         let Some(node) = CALL_NODES.get(server_idx) else { return Some(NO_DONEE) };
         if !runtime_edge_on() {
             return Some(NO_DONEE);
         }
-        // The node is the server slot's: its owner is set once and stays, as
-        // in `lend` (the one graph-lock take of this path, once per server
-        // slot, or again after a server died with callers on its node).
+        // Owner is the server slot, set once, as in `lend`. Again after a server died with callers still on its node.
         if node.owner() != Some(server_idx as waitgraph::TaskId) {
             node.set_owner(Some(server_idx as waitgraph::TaskId));
         }
         waitgraph::block_on_quiet(&azos_sched::classes::PI_INLINE, caller_idx as waitgraph::TaskId, node).then_some(server)
     }
 
-    /// [`Edge::lend_quiet`]'s edge to the server in slot `server_idx` goes
-    /// again (the fast call was not made), or the replier `server_idx`
-    /// retires it.
+    /// Drop [`Edge::lend_quiet`]'s edge (the fast call was not made), or the replier in slot `server_idx` retires it.
     #[inline(always)]
     fn retire_at(caller_idx: usize, server_idx: usize) {
         if let Some(node) = CALL_NODES.get(server_idx) {
@@ -192,21 +137,14 @@ impl Edge {
         }
     }
 
-    /// The call of record `caller_idx` boosts nothing: its edge, if any, is
-    /// lazy (a reply that would unboost takes the ordinary path).
+    /// Record `caller_idx` boosts nothing, so its edge is lazy. A reply that would unboost takes the ordinary path.
     #[inline(always)]
     fn quiet(caller_idx: usize) -> bool {
         waitgraph::edge_is_quiet(&azos_sched::classes::PI_INLINE, caller_idx as waitgraph::TaskId)
     }
 }
 
-/// The server the task in slot `idx` is blocked calling: the slot whose call
-/// node its wait-graph edge names (`CALL_NODES` is indexed by server slot),
-/// `None` when it waits on anything else or nothing. Lock-free, as every
-/// reader of an edge outside the graph lock is (`Edge::leave`): the pick's
-/// proxy execution follows it (`azos_sched::rt::set_call_server_hook`), and
-/// the worst a stale read does is one pick that runs the server a moment
-/// longer on the caller's reservation.
+/// Server slot the task in `idx` is blocked calling, or `None`. Lock-free. A stale read costs one pick that runs the server a moment longer on the caller's reservation.
 pub fn call_server_of(idx: usize) -> Option<usize> {
     use waitgraph::SchedPi;
     let on = azos_sched::classes::PI.blocked_on(idx as waitgraph::TaskId)?;
@@ -217,9 +155,7 @@ pub fn call_server_of(idx: usize) -> Option<usize> {
     (off % size == 0 && s < CALL_NODES.len()).then_some(s)
 }
 
-/// Runtime canary `ipc-call-no-edge`: a call takes no wait-graph edge, so a
-/// low-priority server answers at its own priority (ktest
-/// `waitgraph_ipc_call_boosts_server`).
+/// Runtime canary `ipc-call-no-edge`: a call takes no wait-graph edge, so a low-priority server answers at its own priority (ktest `waitgraph_ipc_call_boosts_server`).
 static CANARY_NO_EDGE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 #[inline(always)]
@@ -236,18 +172,13 @@ pub fn canary_ipc_call_no_edge() {
 /// Why [`call`] made no call. Nothing is owed either way.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NoCall {
-    /// The server is the caller, gone or exiting, the endpoint changed since
-    /// `dest` was looked up, or no record is free.
+    /// The server is the caller, gone or exiting, the endpoint changed since `dest` was looked up, or no record is free.
     Refused,
-    /// The lent wait on the server would close a cycle of owners or put the
-    /// caller behind more than Kconfig `PI_MAX_DEPTH` of them (its
-    /// `wait-cycle` or `wait-depth` record is written).
+    /// The lent wait would close a cycle or put the caller behind more than Kconfig `PI_MAX_DEPTH` owners (`wait-cycle` or `wait-depth` is written).
     Deadlock,
 }
 
-/// Queue `caller_tid`'s call (task slot `caller_idx`, the current task) on
-/// `dest` (lending the caller's priority to the
-/// server when `donate`), and return its handle, or why it was not made.
+/// Queue `caller_tid`'s call (slot `caller_idx`) on `dest`, lending priority when `donate`. The handle, or why it was not made.
 #[inline]
 pub fn call(
     caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: u32, donate: bool,
@@ -259,14 +190,11 @@ pub fn call(
         return Err(NoCall::Refused);
     }
     let server_idx = azos_sched::idx_for_tid(server).ok_or(NoCall::Refused)?;
-    // The server's exit hook may have run with its slot not yet freed:
-    // refuse a call nobody would answer.
+    // The exit hook may have run with the slot not yet freed. Nobody would answer.
     if azos_sched::scheduler::slot_is_exiting(server_idx) {
         return Err(NoCall::Refused);
     }
-    // Lent before the call is published, recorded in the record in the same
-    // hold of the queue lock: the server may accept and reply on another CPU
-    // before this one runs its next instruction.
+    // Lent before the call is published, under the same queue-lock hold. The server may accept and reply on another CPU first.
     let donee = Edge::lend(caller_idx, server_idx, server, donate).ok_or(NoCall::Deadlock)?;
     let Some((h, link)) = ep_queue::call_linked(
         caller_idx, caller_tid, dest.index(), dest.generation(), server, server_idx,
@@ -277,53 +205,29 @@ pub fn call(
         }
         return Err(NoCall::Refused);
     };
-    // A server that waits on a port for its calls (`PORT_SRC_CALLS`) is told
-    // after the queue lock is released; a stale link signals nothing.
+    // A server waiting on a port (`PORT_SRC_CALLS`) is told after the queue lock drops. A stale link signals nothing.
     if !link.is_none() {
         let _ = crate::port::port_signal(link, crate::port::PortSourceKind::Calls(dest.r));
     }
     Ok(h)
 }
 
-/// The server in task slot `server_idx` has another call queued
-/// (`ep_queue::more_queued`): an accept reports it as `MSG_MORE`.
+/// Another call is queued for slot `server_idx`. An accept reports it as `MSG_MORE`.
 #[inline]
 pub fn more_queued(server_idx: usize) -> bool {
     ep_queue::more_queued(server_idx)
 }
 
-/// A live-update rebind moves the donation of the queued call of the task
-/// in slot `caller_idx`, lent to `old` (its donee), to the new server `new`
-/// (task slot `new_idx`): the caller's call edge leaves its old server's
-/// node and goes to `new`'s. Returns the call's new donee ([`NO_DONEE`] when
-/// `new` takes none), or `None` when the edge would close a cycle or put the
-/// caller behind too many owners: a call that closed one is refused
-/// [`NoCall::Deadlock`], and `ep_queue::rebind` has `new`'s next accept answer
-/// this one the same. Called by `ep_queue::rebind` under the endpoint's lock.
+/// Move the queued call's edge from its old server to `new` (slot `new_idx`). New donee, [`NO_DONEE`] if `new` takes none, or `None` on a cycle or a too-deep chain. `ep_queue::rebind` then has `new`'s next accept answer it [`NoCall::Deadlock`]. Called under the endpoint's lock.
 pub fn retarget_donation(caller_idx: usize, new: u32, new_idx: usize) -> Option<u32> {
     Edge::leave(caller_idx);
     Edge::lend(caller_idx, new_idx, new, true)
 }
 
-// ── The IPC fast path (Kconfig IPC_FASTPATH, Chain E stage a) ──────────────
-
-/// The fast path, as far as this crate decides it: Kconfig IPC_FASTPATH.
-/// A fast call records the edge the ordinary call would, and only a lazy one
-/// (`waitgraph::block_on_quiet`: the call boosts nothing, carries no chain
-/// and closes no cycle); a call the graph must act on keeps the ordinary
-/// path, and so does a reply whose call's edge is no longer lazy.
+/// Kconfig `IPC_FASTPATH`. A fast call records only a lazy edge (no boost, no chain, no cycle). Anything the graph must act on, including a reply whose edge is no longer lazy, stays on the ordinary path.
 pub const FAST_PATH: bool = azos_limits::IPC_FASTPATH;
 
-/// The fast path's call (see `ep_queue::fast_call`): `caller_tid` (task slot
-/// `caller_idx`) calls `dest`, served by the task in slot `server_idx`, with
-/// `words`; `claim` takes the parked server. The handle, or `None` with
-/// nothing done. The call's tracepoint is the one [`call`] records.
-///
-/// The caller's lazy edge to the server's node is
-/// recorded first, before the call is published, as [`call`] lends it, and
-/// the record keeps its token, so whoever ends the call (the reply, the
-/// drain, the collect, the abandon) retires it as for an ordinary call. Not
-/// quiet: `None` with no edge, for the ordinary path to lend it.
+/// `caller_tid` (slot `caller_idx`) calls `dest`, served by slot `server_idx`. `claim` takes the parked server. Handle, or `None` with nothing done. The lazy edge is recorded before the call is published. `None` means no edge, and the ordinary path lends it.
 #[inline(always)]
 pub fn fast_call(
     caller_idx: usize,
@@ -346,11 +250,7 @@ pub fn fast_call(
     Some(h)
 }
 
-/// The fast path's reply (see `ep_queue::fast_reply`): the caller's task
-/// slot and TID, or `None` with nothing done. The reply's tracepoint is the
-/// one [`reply`] records. Only a call whose edge is lazy
-/// (or absent) is answered here, and the replier retires that edge before
-/// the caller can run again, as [`reply`] does.
+/// Caller's slot and TID, or `None` with nothing done. Only a lazy or absent edge is answered here, and the replier retires it before the caller can run.
 #[inline(always)]
 pub fn fast_reply(
     handle: u64,
@@ -376,10 +276,7 @@ pub fn fast_reply(
     Some((rec, caller))
 }
 
-/// The call the fast path accepted for `server_tid` (task slot
-/// `server_idx`) while it was parked in its accept: `(record, handle)`, read
-/// with [`deposit_word`] and [`deposit_caller`]. Always `None` without the
-/// fast path.
+/// Call accepted for `server_tid` (slot `server_idx`) while parked: `(record, handle)`, read with [`deposit_word`] and [`deposit_caller`]. `None` without the fast path.
 #[inline(always)]
 pub fn take_deposit(server_idx: usize, server_tid: u32) -> Option<(usize, u64)> {
     if !FAST_PATH {
@@ -390,17 +287,13 @@ pub fn take_deposit(server_idx: usize, server_tid: u32) -> Option<(usize, u64)> 
 
 pub use crate::ep_queue::{deposit_caller, deposit_word, Claim};
 
-/// The task slot of the caller of the call `handle` names (its record's
-/// index), or `None` for no handle at all: a hint, read before any lock.
+/// Caller slot of `handle` (the record index), or `None`. A hint, read before any lock.
 #[inline(always)]
 pub fn handle_slot(handle: u64) -> Option<usize> {
     ep_queue::handle_rec(handle)
 }
 
-/// The current task, `server_tid` in task slot `server_idx`, takes its next
-/// call (the v1 accept). A v2 call it finds is refused, not taken: its
-/// caller is completed `MsgForm` and woken here (
-/// N11c; see `ep_queue::take_locked`).
+/// v1 accept: slot `server_idx` takes its next call. A v2 call is refused, not taken. Its caller is completed `MsgForm` and woken here (`ep_queue::take_locked`).
 #[inline]
 pub fn accept(server_idx: usize, server_tid: u32) -> Option<AcceptedReq> {
     ep_queue::accept::<true>(server_idx, server_tid, complete_one)
@@ -440,9 +333,7 @@ pub fn reply(handle: u64, replier: u32, privileged: bool, words: [u64; WORDS]) -
     map_reply(ep_queue::reply(handle, replier, privileged, words), replier)
 }
 
-/// [`reply`] and, when it delivered, [`accept`] for the current task, in task
-/// slot `server_idx` — see `ep_queue::reply_then_accept` for the
-/// donation's hand-back rule.
+/// [`reply`] and, when it delivered, [`accept`] for slot `server_idx`. Donation hand-back is `ep_queue::reply_then_accept`.
 #[inline]
 pub fn reply_then_accept(
     handle: u64,
@@ -463,7 +354,6 @@ pub fn collect(handle: u64, caller_tid: u32) -> Collected {
         QCollected::Done(code, _) => Collected::Done(i64::from(code)),
         QCollected::Nothing => return Collected::Nothing,
     };
-    // The caller leaves its call edge.
     if let Some(idx) = azos_sched::idx_for_tid(caller_tid) {
         Edge::leave(idx);
     }
@@ -482,8 +372,7 @@ pub fn wait_state(handle: u64, caller_tid: u32) -> FastIpcWait {
 
 static CANARY_NO_CANCEL_NOTICE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Arm the `ipc-cancel-notice-canary` runtime canary (boot only): a withdrawn call's server
-/// is not told.
+/// Arm the `ipc-cancel-notice-canary` runtime canary (boot only): a withdrawn call's server is not told.
 pub fn canary_no_cancel_notice() {
     CANARY_NO_CANCEL_NOTICE.store(true, core::sync::atomic::Ordering::Relaxed);
 }
@@ -494,13 +383,9 @@ fn post_canceled(ep: usize, h: u64) {
     }
 }
 
-/// `caller_tid` leaves its call `handle` without an answer.
-///
-/// The call is withdrawn and the record freed (the caller's next call needs
-/// it); `was_queued` is exact: no server saw the request.
+/// `caller_tid` leaves call `handle` without an answer. The record is freed. `was_queued` is exact: no server saw the request.
 pub fn abandon(handle: u64, caller_tid: u32) -> Abandoned {
-    // A call its server holds: the server is told it is cancelled (after the
-    // withdrawal, so a reply that reads the notice finds the call over).
+    // If the server holds the call, it is told after the withdrawal, so a reply that reads the notice finds the call over.
     let served = ep_queue::handle_rec(handle).and_then(ep_queue::in_service_call).filter(|&(_, h)| h == handle);
     let a = ep_queue::abandon(handle, caller_tid);
     if let Some((ep, h)) = served {
@@ -512,9 +397,7 @@ pub fn abandon(handle: u64, caller_tid: u32) -> Abandoned {
     Abandoned { was_queued: a.was_queued }
 }
 
-/// `caller_tid`'s wait for call `handle` ran out its deadline: the call is
-/// withdrawn as by [`abandon`], unless an answer already published, which
-/// [`collect`] then delivers (`ep_queue::abandon_unanswered`).
+/// Deadline ran out: withdraw as [`abandon`], unless an answer is already published, which [`collect`] delivers.
 pub fn abandon_unanswered(handle: u64, caller_tid: u32) -> Settled {
     let served = ep_queue::handle_rec(handle).and_then(ep_queue::in_service_call).filter(|&(_, h)| h == handle);
     let s = ep_queue::abandon_unanswered(handle, caller_tid);
@@ -535,51 +418,38 @@ pub enum Settled {
     Abandoned(Abandoned),
 }
 
-/// The task-exit hook's caller half: withdraw `tid`'s own call. (Its server
-/// half is the endpoint's: `endpoint_release_all` / `endpoint_orphan_all`
-/// complete every call on the endpoints `tid` served with `PeerDied`.)
+/// Task-exit, caller half: withdraw `tid`'s own call. The endpoint completes calls `tid` served with `PeerDied`.
 pub fn release_all(tid: u32) {
-    // Reply warrants `tid` was handed: their callers would
-    // otherwise wait for an answer nobody holds the right to give.
+    // Warrants `tid` held would leave callers waiting on an answer nobody can give.
     ep_queue::release_holder(tid, complete_one);
     let Some(idx) = azos_sched::idx_for_tid(tid) else { return };
     ep_queue::clear_hold(idx);
     let served = ep_queue::in_service_call(idx);
     let Some(c) = ep_queue::release_caller(idx, tid) else { return };
-    // A call its server holds: cancelled for it (see [`abandon`]).
+    // A call its server holds is cancelled for it (see [`abandon`]).
     if let Some((ep, h)) = served.filter(|&(_, h)| h == c.handle) {
         post_canceled(ep, h);
     }
-    // A dying client leaves its call edge; nobody else is left to.
+    // A dying client leaves its call edge. Nobody else will.
     Edge::leave(idx);
-    // A request never delivered (queued, or refused by a v1 accept and not
-    // collected): every capability moved with it is in the server's table
-    // and belongs to nothing now. Revoked, not returned (the sender is the
-    // one dying).
+    // Never delivered (queued, or refused by a v1 accept and not collected): capabilities moved with it are revoked, not returned. The sender is the one dying.
     for h in c.stranded() {
         crate::cap_store::delete_moved(c.server, azos_abi::cap::CapHandle(h));
     }
 }
 
-/// The codes of a call notice (`PORT_EVENT_CALL_NOTICE`): withdrawn, and its
-/// lent budget ran out.
+/// Call-notice codes (`PORT_EVENT_CALL_NOTICE`): withdrawn, and the lent budget ran out.
 const CODE_CANCELED: u16 = azos_abi::error::Status::Canceled as u16;
 const CODE_TIMED_OUT: u16 = azos_abi::error::Status::TimedOut as u16;
 
-/// The reservation the task in slot `holder` lent its call ran out while
-/// its server worked on it (`azos_sched::rt`'s proxy execution,
-/// `set_proxy_timeout_hook`): the server gets a timeout notice for the call.
-/// From the pick or the tick, interrupts off, no run-queue lock held.
+/// The reservation slot `holder` lent ran out while its server worked the call. The server gets a timeout notice. From the pick or the tick, interrupts off, no run-queue lock held.
 pub fn proxy_timed_out(holder: usize) {
     if let Some((ep, h)) = ep_queue::in_service_call(holder) {
         crate::endpoint::post_call_notice(ep, h, CODE_TIMED_OUT);
     }
 }
 
-/// The key of the call the server in slot `slot` is working on under a reply
-/// warrant with a deadline (the handle of the warrant), or `u64::MAX` when it
-/// works on none: what the scheduler meters a proxy's per-call budget by
-/// (`azos_sched::rt::set_call_key_hook`). Lock-free.
+/// Handle of the deadline warrant slot `slot` is working, or `u64::MAX`. The scheduler meters a proxy's per-call budget by it. Lock-free.
 pub fn call_key_of(slot: usize) -> u64 {
     let Some(tid) = azos_sched::tid_for_idx(slot) else { return u64::MAX };
     match ep_queue::held(slot, tid) {
@@ -588,8 +458,7 @@ pub fn call_key_of(slot: usize) -> u64 {
     }
 }
 
-/// The call the server in slot `slot` works under a warrant with a deadline:
-/// its endpoint, its handle and its caller's TID (`None` when it works on none).
+/// Deadline warrant slot `slot` is working: endpoint, handle, caller TID. `None` when it works on none.
 pub fn in_service_of(slot: usize) -> Option<(usize, u64, u32)> {
     let tid = azos_sched::tid_for_idx(slot)?;
     let ep_queue::Held::Live { handle, .. } = ep_queue::held(slot, tid) else { return None };
@@ -597,41 +466,28 @@ pub fn in_service_of(slot: usize) -> Option<(usize, u64, u32)> {
     Some((ep, handle, caller))
 }
 
-/// Complete every call queued on endpoint slot `i` or in service there with
-/// `code` (`PeerDied` when its server `server` died, `Revoked` when the
-/// endpoint was destroyed), waking each caller. `endpoint.rs` calls this
-/// with `ENDPOINTS` released.
+/// Complete every call queued on endpoint `i` or in service there with `code` (`PeerDied` or `Revoked`) and wake each caller. Called with `ENDPOINTS` released.
 pub fn drain_endpoint(i: usize, code: i32, server: u32) {
     ep_queue::drain(i, code, server, |c| {
-        // Every capability a queued call moved (a v2 call's whole list).
+        // Every capability a queued call moved, including a v2 call's whole list.
         for h in c.stranded() {
             crate::cap_store::delete_moved(c.server, azos_abi::cap::CapHandle(h));
         }
-        // A dying server's own boost is not returned: the target is the task
-        // being torn down (its slot zeroes the count when reused).
+        // A dying server's own boost is not returned. The slot zeroes the count when reused.
         if c.donee != NO_DONEE && !(code == ep_queue::PEER_DIED && c.donee == server) {
             retire_completed(&c);
         }
-        // By TID, stamping a caller not yet blocked: the drain can land
-        // between its call and its block.
+        // By TID, so a caller not yet blocked still matches. The drain can land between the call and the block.
         azos_sched::wait::wake_fast_ipc_client_tid(c.caller, c.handle);
     });
 }
 
-/// After a live swap's rebind, `ENDPOINTS` released: answer the calls it found
-/// no donation for ([`ep_queue::complete_refused`]) `Deadlock`, waking each
-/// caller. `server` is the successor, in whose table a refused call's
-/// capabilities wait for the caller to take back.
+/// After a live swap's rebind, `ENDPOINTS` released: complete calls that found no donation with `Deadlock` and wake each caller. `server` is the successor. Refused capabilities wait in its table for the caller to take back.
 pub fn complete_refused_endpoint(i: usize, server: u32) {
     ep_queue::complete_refused(i, server, complete_one);
 }
 
-/// One call a dead warrant holder strands, completed `PeerDied`, or one
-/// the v1 accept refused, completed `MsgForm`: the caller is woken and
-/// the donation (lent to the endpoint's server, alive) goes back. Nothing
-/// is revoked: an accepted request's capabilities are delivered, and a
-/// refused v2 call's are taken back by its caller (`azos_syscall::ipc_v2`),
-/// or revoked by [`release_all`] when the caller exits first.
+/// One stranded call (`PeerDied`) or one a v1 accept refused (`MsgForm`). The caller is woken and the donation, lent to a live server, goes back. Nothing is revoked: an accepted request's capabilities are delivered, and a refused v2 call's go back to its caller, or [`release_all`] revokes them if the caller exits first.
 fn complete_one(c: ep_queue::Completed) {
     if c.donee != NO_DONEE {
         retire_completed(&c);
@@ -639,8 +495,7 @@ fn complete_one(c: ep_queue::Completed) {
     azos_sched::wait::wake_fast_ipc_client_tid(c.caller, c.handle);
 }
 
-/// A call completed by its endpoint (`c.donee` taken) leaves
-/// its server's node. A dead server's is left to the caller's collect.
+/// A completed call whose `donee` was taken leaves its server's node. A dead server's edge waits for the caller's collect.
 #[inline(always)]
 fn retire_completed(c: &ep_queue::Completed) {
     if let Some(rec) = ep_queue::handle_rec(c.handle) {
@@ -648,13 +503,7 @@ fn retire_completed(c: &ep_queue::Completed) {
     }
 }
 
-// ── ABI v2 of the call ────────────────────────────────────────
-//
-// A v2 call is a v1 call with the badge stamped on the caller's record
-// first; a v2 accept takes every call and also reads the badge, while the
-// v1 accept refuses a v2 call (N11c: the one check `ep_queue::take_locked`
-// adds to the v1 accept); and the reply warrant is the record's holder
-// field, which v1 already checks.
+// A v2 call stamps the badge on the caller's record first. A v2 accept takes every call. A v1 accept refuses a v2 call. The reply warrant is the record's holder, which v1 already checks.
 
 pub use crate::ep_queue::Delegated;
 
@@ -672,15 +521,13 @@ pub fn call_v2(
     h
 }
 
-/// The badge of the call `handle` (just accepted by `holder`): `Some` for
-/// a v2 call, `None` for a v1 one.
+/// Badge of `handle` just accepted by `holder`. `Some` for v2, `None` for v1.
 #[inline]
 pub fn accept_badge(handle: u64, holder: u32) -> Option<u32> {
     ep_queue::accept_badge(handle, holder)
 }
 
-/// Move the reply warrant of `handle` from `holder` to `to`; a `to` that is
-/// not a live task (one mid-exit is not) has the call completed with `PeerDied` instead.
+/// Move the reply warrant of `handle` from `holder` to `to`. A `to` that is not live (mid-exit is not) completes the call with `PeerDied`.
 pub fn delegate(handle: u64, holder: u32, to: u32) -> Delegated {
     ep_queue::delegate(handle, holder, to, |t| azos_sched::live_idx_for_tid(t).is_some(), complete_one)
 }
@@ -693,10 +540,7 @@ pub fn reply_warrant(handle: u64, holder: u32, words: [u64; WORDS]) -> FastIpcRe
 
 pub use crate::ep_queue::{Payload, V2_CAPS, V2_WORDS};
 
-/// [`call_v2`] carrying the whole v2 message `msg`: its
-/// first four words and first capability also fill the v1 record, which
-/// the exit and drain paths read, and which a register-form accept delivers
-/// when `fits_regs` (else it refuses the call, N11c).
+/// [`call_v2`] with the whole v2 message. The first four words and first capability also fill the v1 record, which exit, drain, and a register-form accept read. `fits_regs` false refuses the call.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn call_v2_msg(
@@ -720,8 +564,7 @@ pub fn call_v2_msg(
 
 pub use crate::ep_queue::{ceiling_of, Held};
 
-/// The deadline warrant the task in slot `slot` (TID `holder`) works under:
-/// what a call it makes is held to (`azos_syscall::ipc_deadline`).
+/// Deadline warrant slot `slot` (TID `holder`) works under. A call it makes is held to that.
 #[inline(always)]
 pub fn held(slot: usize, holder: u32) -> Held {
     ep_queue::held(slot, holder)

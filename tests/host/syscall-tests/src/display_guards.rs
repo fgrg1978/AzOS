@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the kernel-hosted `Display` interface --
-// `crates/core/devhost/src/display.rs::Server`, and `khost::serve` in front of
-// it: the authority each op demands, the claim and the console handover, the
-// bands of a surface, the copy of a present into a framebuffer that is a
-// `Vec`, the frame event on a port, the exit of the holder, and the mode list
-// an EDID gives. The rules those lean on are `tests/host/devif-tests/tests/
-// display.rs`, the EDID parser's `tests/host/fb-tests/tests/edid.rs`.
-//
-// Included inside `mod handlers { .. }` like `net_guards.rs`.
+// Authority each `Display` op demands, the claim, the console handover, a surface's bands, and the mode list an EDID gives. Included inside `mod handlers`.
 
 use super::harness::serial;
 use azos_abi::cap::CapPerms;

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The receipt a refusal hands back (`domain::hand_out`): the refused task's
-//! Domain's own count, which says nothing of what another Domain did, kept
-//! with its record for a reader of the records.
+//! A refusal's receipt is that Domain's own count, kept with its record.
 use crate::domain::{self, NONE};
 use crate::domain_tests::serial;
 use azos_decision::{owned, record_receipt, Rule, Verdict};
@@ -12,11 +10,7 @@ fn refuse(key: domain::Key, tid: u32) -> (u64, u64) {
     (seq, domain::hand_out(key, tid, seq))
 }
 
-/// Domain A's receipts count A's refusals alone, however many B had in
-/// between, and only a reader of the records gets from one to its record.
-/// With Kconfig `DECISION_OWN_IDS` off no receipt is handed out at all.
-/// **Canary** `receipt-global-id-canary`: the receipt is the record's id, and
-/// A's second receipt shows B's refusals.
+/// With Kconfig `DECISION_OWN_IDS` off no receipt is handed out. **Canary** `receipt-global-id-canary`: the receipt is the record's id, and A's second receipt shows B's refusals.
 #[test]
 fn receipts_count_one_domain_only() {
     let _s = serial();

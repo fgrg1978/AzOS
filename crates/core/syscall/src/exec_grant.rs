@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The launch check of every exec a process makes, and its decision record.
-//!
-//! `SYS_SPAWN_EX` and the Linux `execve` both resolve the bytes they are about
-//! to load to an image (`azos_caps::seccomp::image_for_digest`) and ask here
-//! whether the caller holds `EXEC` on a launch grant (`ty::LAUNCH`) for that
-//! image, or for the signed package that carries it. The path the caller typed
-//! is never consulted. Every answer, admitted or refused, is one
-//! to load to an image (`azos_caps::seccomp::image_for_digest`) and ask here
-//! whether the launch grant (`ty::LAUNCH`, `EXEC`) the exec names covers that
-//! image, or the signed package that carries it. The native caller names it by
-//! handle ([`launch_grant`]); the Linux `execve`, whose ABI has no handle, by
-//! the grant its task holds on the image ([`held_grant`]). Both then take the
-//! one decision, [`decide`]. The path the caller typed is never consulted.
-//! Every answer, admitted or refused, is one
-//! [`Rule::ExecGrant`] record: the digest prefix, the [`Basis`] that decided
-//! and the [`Site`]. A program of a package below its security floor
-//! (`azos_caps::seccomp::package_below_floor`, set by the boot-time apply when
-//! Kconfig `PKG_SEC_FLOOR_ENFORCE` is on) is refused before any grant is looked
-//! at: [`Basis::BelowSecFloor`].
+//! Launch check of every exec, and its decision record. The bytes resolve to an image. The path the caller typed is never consulted. Native names the `ty::LAUNCH` grant by handle ([`launch_grant`]). Linux `execve` has no handle, so it uses the grant the task holds ([`held_grant`]). Both call [`decide`].
+//! Every answer is one [`Rule::ExecGrant`] record: digest prefix, the [`Basis`], the [`Site`]. A package below its security floor (`PKG_SEC_FLOOR_ENFORCE`) is refused before any grant is looked at: [`Basis::BelowSecFloor`].
 
 use core::sync::atomic::{AtomicBool, Ordering};
 

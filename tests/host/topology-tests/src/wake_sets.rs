@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Wake sources and wake sets (Kconfig `SUSPEND_FREEZER`): `thaws` on an
-//! interrupt or input-stream grant, `wakes` on a timer activity, and the
-//! `wake_closure` the signing tool writes on a root row. Without the freezer
-//! each key is refused as `Unsupported`; with it the source is kept, its set
-//! is the root's closure over the call grants with the holder, and a declared
-//! closure that misses a server is refused (`WakeSetOpen`).
+//! Without the freezer each wake key is `Unsupported`. With it, a declared closure that misses a server is `WakeSetOpen`.
 
 use crate::topo_rows::{parse_with, SCHED};
 use azos_topology::{AdmissionError, ParseError, RowKind, Topology, WakeKind, MAX_TASK_NAME_LEN, WAKE_SET_WORDS};

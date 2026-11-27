@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `ECHO.ELF`: serves `endpoint.echo`. Replies with its first word plus
-//! one and the other three unchanged. While it works on a request it runs
-//! at the endpoint's priority ceiling.
+//! Serves `endpoint.echo`. First word plus one. Runs at the endpoint's priority ceiling while a request is in hand.
 
 use azos_libsys::{self as sys, FastRequest};
 
@@ -19,7 +17,7 @@ pub extern "C" fn main(_region: usize, _info: usize) -> ! {
     }
 }
 
-/// Block for the next request on any endpoint this task serves.
+
 fn accept() -> FastRequest {
     loop {
         if let Some(r) = sys::fast_ipc_accept_req() {

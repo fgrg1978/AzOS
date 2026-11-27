@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the component manager (`userspace/services/compmgr`).
-//!
-//! The supervision tree (`tree.rs`) and the table of IDL failure contracts
-//! (`contracts.rs`) are pulled in with `#[path]`, so the code under test is
-//! the code `COMPMGR.ELF` is built from. The tree is driven over a [`World`]:
-//! a clock, the tasks it started, the stops it asked for and the records it
-//! wrote. What the kernel does with a spawn or a stop (the row's capabilities,
-//! the seccomp profile, the exit notice) is tested where the kernel is.
+//! The tree and the failure contracts `COMPMGR.ELF` is built from, driven over a [`World`].
 
 #[allow(dead_code)]
 #[path = "../../../../userspace/services/compmgr/src/tree.rs"]
@@ -30,24 +23,17 @@ mod tests {
 
     const SEC: u64 = 1_000_000_000;
 
-    /// The world the tree sees.
     struct World {
         now: u64,
         next_tid: u32,
-        /// Images whose spawn is refused, with the errno.
         refuse: HashMap<&'static str, i32>,
-        /// Images spawned, in order, with the TID given.
         spawned: Vec<(String, u32)>,
-        /// The directory each spawn was given, in order ("" for /fat).
+        /// "" is `/fat`.
         dirs: Vec<String>,
-        /// The arguments each spawn was given, in order.
         args: Vec<String>,
         stopped: Vec<u32>,
-        /// Every record, as (kind, name, tid, code, attempt).
         log: Vec<(EventKind, String, u32, i32, u8)>,
-        /// Failure contracts by endpoint (instead of the IDL's).
         contracts: HashMap<&'static str, OnFailure>,
-        /// Use the IDL's contracts (`contracts::contract_of`).
         idl: bool,
     }
 
@@ -113,9 +99,6 @@ mod tests {
         }
     }
 
-    /// A reap of one child as the manager's loop does it: the tree is told of
-    /// the end, then starts what is due. Several ends in one reap are
-    /// `on_exit` for each and one `tick` (the tests of the session).
     trait Reap {
         fn exit(&mut self, tid: u32, code: i32, w: &mut World) -> bool;
     }
@@ -132,10 +115,6 @@ mod tests {
         Intensity { burst, interval_ns: 300 * SEC, cooldown_ns: SEC }
     }
 
-    /// A whole plan, one component a line as `image restart serves needs
-    /// [dir] [lazy]` (the fields of `topology/components/<n>`); a line with the
-    /// wrong number of fields is a row with no `restart`, which is no
-    /// component. Blank lines are not rows.
     fn load(view: &str, burst: u8, w: &mut World) -> Tree {
         load_plan(view, true, burst, w)
     }
@@ -171,18 +150,13 @@ mod tests {
         t.order().map(|n| String::from_utf8(n.to_vec()).unwrap()).collect()
     }
 
-    /// The native shell session as the kernel lists it: the name server, then
-    /// the console program (the terminal server), then the shell.
     const SESSION: &str = "NAMESD.ELF on-failure endpoint.names -\n\
                            TERMD.ELF on-failure endpoint.term -\n\
                            SH.ELF on-failure - endpoint.names,endpoint.term\n";
 
-    // ---- start order -------------------------------------------------------
-
     #[test]
     fn starts_follow_the_dependencies_the_endpoints_imply() {
         let mut w = World::new();
-        // The view lists the shell FIRST; it needs both servers.
         let mut t = load(
             "SH.ELF on-failure - endpoint.names,endpoint.term\n\
              TERMD.ELF on-failure endpoint.term -\n\
@@ -205,8 +179,6 @@ mod tests {
         assert_eq!(w.spawned_names(), ["B.ELF", "A.ELF", "C.ELF"]);
     }
 
-    /// A row a package brought is in `/pkg/APPS`, not on `/fat`: the view says
-    /// so in a fifth field and the manager hands the directory to the host.
     #[test]
     fn a_package_row_is_spawned_from_its_directory() {
         let mut w = World::new();
@@ -216,8 +188,6 @@ mod tests {
         assert_eq!(w.dirs, ["", "/pkg/APPS"], "only the package's row leaves /fat");
     }
 
-    /// A directory that is not absolute, or is past the longest kept, is a bad
-    /// line, not a path the manager joins to an image.
     #[test]
     fn a_relative_or_overlong_image_directory_is_a_bad_line() {
         let mut w = World::new();
@@ -230,8 +200,6 @@ mod tests {
     #[test]
     fn a_need_nobody_listed_serves_is_no_dependency() {
         let mut w = World::new();
-        // `entropy` is served by the kernel; `endpoint.packages` by a row
-        // that is not started: neither holds the shell back.
         let mut t = load("SH.ELF on-failure - entropy,endpoint.packages\n", 3, &mut w);
         t.start_all(&mut w);
         assert_eq!(w.spawned_names(), ["SH.ELF"]);
@@ -263,11 +231,6 @@ mod tests {
         assert_eq!(w.spawned_names(), ["B.ELF"]);
     }
 
-    /// A plan that is not whole (a component did not fit the tree, so the
-    /// kernel wrote no `rows`) is recorded once; the rows that were read are
-    /// used, none with a list cut short (the kernel writes a row whole or not
-    /// at all). A whole plan with no rows is not an error.
-    ///
     /// Canary: ignore `whole` in `Tree::load` and the record is missing.
     #[test]
     fn a_plan_that_is_not_whole_is_recorded() {
@@ -301,8 +264,6 @@ mod tests {
         assert_eq!(w.spawned.len(), MAX_COMPONENTS);
     }
 
-    // ---- restart strategies ------------------------------------------------
-
     #[test]
     fn a_server_with_no_contract_restarts_its_dependents_behind_it() {
         let mut w = World::new();
@@ -311,47 +272,24 @@ mod tests {
         t.start_all(&mut w);
         let (termd, names, sh) = (w.tid_of("TERMD.ELF"), w.tid_of("NAMESD.ELF"), w.tid_of("SH.ELF"));
         w.spawned.clear();
-        // The terminal server fails.
         assert!(t.exit(termd, 7, &mut w));
-        // The shell (it needs `endpoint.term`) was stopped; the name server
-        // (it only serves) was not.
         assert_eq!(w.stopped, [sh]);
         assert_eq!(t.state_of(b"SH.ELF"), Some(State::Stopping));
         assert_eq!(t.state_of(b"NAMESD.ELF"), Some(State::Running));
-        // The terminal server is started again at once; the shell waits for
-        // its own exit to be seen.
         assert_eq!(w.spawned_names(), ["TERMD.ELF"]);
         assert!(t.exit(sh, 9, &mut w));
         assert_eq!(w.spawned_names(), ["TERMD.ELF", "SH.ELF"], "behind it, in order");
         assert_eq!(w.count(EventKind::Restart, "TERMD.ELF"), 1);
         assert_eq!(w.count(EventKind::Restart, "SH.ELF"), 1);
         assert_eq!(w.count(EventKind::Stopped, "SH.ELF"), 1);
-        // A stop is not a failure: the shell's restart spent none of its budget.
         let shell_restart = w.log.iter().find(|e| e.0 == EventKind::Restart && e.1 == "SH.ELF").unwrap();
         assert_eq!(shell_restart.4, 0);
-        // The name server was never touched.
         assert_eq!(w.count(EventKind::Restart, "NAMESD.ELF"), 0);
         assert_eq!(w.spawned.iter().filter(|(n, _)| n == "NAMESD.ELF").count(), 0);
         let _ = names;
     }
 
-    // ---- the shell session ends together ------------------------------------
-    //
-    // `exit 1` in the shell hangs up the terminal server with the status, and
-    // both end with it (`userspace/services/termd`): the manager reaps two
-    // ends in one pass. (the `inspect.components` view spells the shell's imports as the
-    // endpoints they stand for: `tests/host/topology-tests`, `compmgr_view`.)
-
-    /// Both ends are in one reap, the shell's first: the shell is not started
-    /// while its terminal server is still `Running` in the tree's eyes (it
-    /// would ask the name server for a terminal nobody serves, exit 1 on its
-    /// own, and spend a restart of its budget on a crash that was not its
-    /// own). The terminal server comes back first, the shell behind it.
-    ///
-    /// **Canary.** Start what is due inside `on_exit` again (call
-    /// `self.reconcile(host)` before its `true`): the shell is started at once,
-    /// ahead of the terminal server, and is stopped when the terminal
-    /// server's end is seen; the spawn order and the stop list below fail.
+    /// Canary. Start what is due inside `on_exit` again (call `self.reconcile(host)` before its `true`): the shell starts ahead of the terminal server.
     #[test]
     fn a_session_that_ends_together_restarts_the_terminal_server_first() {
         let mut w = World::new();
@@ -366,7 +304,6 @@ mod tests {
         t.tick(&mut w);
         assert_eq!(w.spawned_names(), ["TERMD.ELF", "SH.ELF"], "the server first, the shell behind it");
         assert!(w.stopped.is_empty(), "the shell had already ended: nothing to stop");
-        // One crash, one restart each; the name server was not touched.
         for n in ["SH.ELF", "TERMD.ELF"] {
             let r = w.log.iter().find(|e| e.0 == EventKind::Restart && e.1 == n).unwrap();
             assert_eq!((r.3, r.4), (1, 1), "{n}: the failure it replaces, the first attempt");
@@ -374,14 +311,7 @@ mod tests {
         assert_eq!(w.count(EventKind::Restart, "NAMESD.ELF"), 0);
     }
 
-    /// The shell's end is seen first and in a reap of its own, so it is
-    /// started again while the terminal server is still `Running`; then the
-    /// terminal server's end is seen. The new shell depends on it, so it is
-    /// stopped and started again behind it, and the stop is no failure.
-    ///
-    /// **Canary.** Drop the edge (the `inspect.components` view spelling the shell's
-    /// import as `term`, which no row serves): the shell is never stopped and
-    /// keeps running against a server that has gone.
+    /// Canary. Drop the edge (the `inspect.components` view spelling the shell's import as `term`, which no row serves): the shell is never stopped.
     #[test]
     fn a_shell_started_ahead_of_its_dead_terminal_server_is_stopped_not_charged() {
         let mut w = World::new();
@@ -394,7 +324,6 @@ mod tests {
         assert_ne!(early, sh);
         t.exit(termd, 1, &mut w);
         assert_eq!(w.stopped, [early], "the early shell is stopped behind its server");
-        // The stop ends it (137 is what a forced stop is): no charge.
         t.exit(early, 137, &mut w);
         assert_eq!(w.spawned_names(), ["SH.ELF", "TERMD.ELF", "SH.ELF"]);
         let restarts: Vec<_> = w.log.iter().filter(|e| e.0 == EventKind::Restart && e.1 == "SH.ELF").collect();
@@ -403,15 +332,7 @@ mod tests {
         assert_eq!(t.state_of(b"SH.ELF"), Some(State::Running));
     }
 
-    /// `exit 1` four times: each time the shell and the terminal server end
-    /// together and come back together, and the fourth time both budgets are
-    /// spent in the same reap: the terminal server stays down, so console
-    /// input is released for good (`kernel/src/console_mode.rs` hands it to
-    /// the recovery console), and so does the shell. Nothing is started
-    /// afterwards, and the name server was never a casualty.
-    ///
-    /// **Canary.** Start what is due inside `on_exit` again: the shell is
-    /// started ahead of the terminal server in the first round, which fails.
+    /// Canary. Start what is due inside `on_exit` again: the shell is started ahead of the terminal server in the first round.
     #[test]
     fn exit_one_four_times_gives_up_the_session_together() {
         let mut w = World::new();

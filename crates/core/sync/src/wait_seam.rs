@@ -1,22 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! How a driver or a service sleeps until a deadline or a wake, and how its
-//! interrupt wakes it: one seam where each of them used to declare its own
-//! `block_until` / `wake` pair.
-//!
-//! The scheduler is above every caller of this seam, so the caller cannot name
-//! it. The kernel installs one [`WaitSeam`] at boot ([`install`]); the callers
-//! below are plain functions that load the installed function and call it,
-//! which is what the per-driver hooks did, once per call and with no `&dyn`:
-//! the implementer is a type with no value, so the installer stores its
-//! methods as function pointers.
-//!
-//! Nothing installed is "no scheduler yet": [`block_until`] answers `false`
-//! (the caller spins or polls, as for a task that cannot block), [`wake`]
-//! does nothing, [`current`] is 0.
-//!
-//! Self-contained (it needs only `azos_common`) so a host suite can pull it
-//! with `#[path]` and install a fake.
+//! Callers sit below the scheduler, so the seam is function pointers installed at boot, not a named dependency.
+//! With nothing installed, [`block_until`] returns false, [`wake`] does nothing and [`current`] is 0.
 
 azos_common::ro_hook! {
     static CURRENT: fn() -> u32;

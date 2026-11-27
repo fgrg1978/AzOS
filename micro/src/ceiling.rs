@@ -1,27 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The immediate priority ceiling of an endpoint, computed from the topology.
-//!
-//! The micro kernel has no wait graph: a server that is working for a client
-//! runs at the endpoint's CEILING, the most urgent attribute among the server
-//! itself and every task holding a `WRITE` capability to the endpoint. No
-//! client can then be delayed by a task the server would have been preempted
-//! by, and the ceiling is a number fixed when the topology is read, so
-//! serving costs a compare, not a walk (the plan's `mcu` row: "ceiling").
-//! Attributes are ordered by `PiAttr`, the same order the main kernel's wait
-//! graph uses.
-//!
-//! A client in the deadline class has no fixed level to inherit. The ceiling
-//! of an endpoint with one is the most urgent real-time level (0): the server
-//! then runs ahead of every fixed-priority task and behind the deadline class
-//! itself, so the client's bound is its own reservation plus the server's
-//! critical section.
+//! No wait graph. A server runs at the most urgent attribute among itself and every `WRITE` holder. Fixed when the topology is read.
+//! A deadline client has no level to inherit, so that endpoint's ceiling is real-time level 0: ahead of every fixed-priority task, behind the deadline class.
 
 use crate::pi_attr::PiAttr;
 
 use crate::sc::Class;
 
-/// The attribute of a task: its class and level.
 pub fn base_attr(class: Class, prio: u8) -> PiAttr {
     match class {
         Class::Stop => PiAttr::Stop,

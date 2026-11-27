@@ -1,17 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-// the wait graph, stage 1. Early, on a private graph driven by a
-// recording scheduler (the kernel's graph moves real tasks): the transitive chain A <- B <- C boosts A to
-// C and each release gives back what it no longer earns; a cycle is EDEADLK
-// with both tasks unchanged; a DL donor's absolute deadline is inherited;
-// `attr_changed` of a waiter re-boosts its owner; a chain one link past
-// PI_MAX_DEPTH is counted and not boosted at its root. Late: the
-// registered class hooks read the running task. Canary
-// `canary=pi-depth-1` (one owner per walk): `waitgraph_transitive_chain`,
-// `waitgraph_dl_donor_and_attr_changed` (attr_changed never reaches the
-// owner) and `waitgraph_depth_cap` (only the last link is boosted) are
-// `not ok`; `waitgraph_cycle_edeadlk` stays `ok`.
+// A chain one link past `PI_MAX_DEPTH` is counted and not boosted at its root.
+// Canary `canary=pi-depth-1`: `waitgraph_transitive_chain`, `waitgraph_dl_donor_and_attr_changed` and `waitgraph_depth_cap` are `not ok`. `waitgraph_cycle_edeadlk` stays `ok`.
 
 use azos_sync::spinlock::SpinLock;
 use azos_sync::waitgraph::{
@@ -157,7 +148,6 @@ azos_ktest::ktest! {
 azos_ktest::ktest! {
     fn waitgraph_depth_cap() {
         let g = g();
-        // A chain of PI_MAX_DEPTH + 1 owners, built from its root.
         let links = PI_MAX_DEPTH + 1;
         let (first, obj0) = (13u32, 8usize);
         if first as usize + links + 1 > N || obj0 + links > O.len() {
@@ -181,7 +171,7 @@ azos_ktest::ktest! {
         if S.cur(first) != (PiAttr::Fair { prio: 20 }) || S.cur(first + 1) != rt(1) {
             return Err("the walk did not stop boosting exactly at PI_MAX_DEPTH");
         }
-        // A PI futex wait behind as many owners is refused, nothing boosted.
+        // A PI futex wait past the depth is refused, and nothing is boosted.
         static F: [PiWaiters; PI_MAX_DEPTH + 1] = [const { PiWaiters::new(EdgeKind::FutexPi) }; PI_MAX_DEPTH + 1];
         let first = first + links as u32 + 1;
         if first as usize + links + 1 > N {
@@ -208,7 +198,6 @@ azos_ktest::ktest! {
     }
 }
 
-// Late: the registered hooks read the running task (a created task).
 azos_ktest::ktest_late! {
     fn waitgraph_live_hooks() {
         let Some(cur) = azos_sched::classes::current() else {
@@ -232,11 +221,8 @@ azos_ktest::ktest_late! {
     }
 }
 
-// D4: a DL waiter's boost gives the owner its donor's deadline in the DL
-// step (`classes::dl_boost`, read by `rt::step_dl` and the tick), and the
-// unboost takes it away. On the running kernel task (no ring-3 floor),
-// for the instant between the two calls. `canary=pi-dl-top-level`: the
-// boost is the band's top level only, not ok.
+// A DL waiter's boost gives the owner the donor's deadline. The unboost takes it away.
+// `canary=pi-dl-top-level`: the boost is the band's top level only, not ok.
 azos_ktest::ktest_late! {
     fn waitgraph_dl_boost_competes_by_deadline() {
         let Some(cur) = azos_sched::classes::current() else {
@@ -259,13 +245,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// Chain E cut 6: the quiet key each live task carries is its base
-// attribute's (`ClassPi::base_attr`, out of line, from the SC's class
-// and `base_priority`), for every task the boot created, autorun
-// re-classed and admission reserved. A key a writer missed stays at its
-// initial `Fair` (or a previous occupant's), so a missed store on an RT,
-// idle or DL task is a mismatch. A writer racing this read (a spawn
-// installing its base) is re-read after a yield before it fails.
+// A missed store stays at the initial `Fair`. A spawn racing this read is re-read after a yield.
 azos_ktest::ktest_late! {
     fn waitgraph_quiet_keys_match_base() {
         let pi = &azos_sched::classes::PI;

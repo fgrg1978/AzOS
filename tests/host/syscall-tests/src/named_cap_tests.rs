@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// `SYS_CAP_INFO` `CAP_INFO_ENDPOINT` (`crates/core/syscall/src/named_cap.rs`,
-// pulled in with `#[path]`): a task's right found by the endpoint it names,
-// over the real capability tables, endpoint registry and topology slot
-// (`HOGATE` in `subtree_policy`'s topology grants call rights with the
-// same rights on `endpoint.ho_login` and `endpoint.ho_term`).
+// A task's right found by the endpoint it names, over the real tables. `HOGATE` grants the same call rights on `endpoint.ho_login` and `endpoint.ho_term`.
 
 use super::harness::serial;
 use crate::named_cap::lookup;

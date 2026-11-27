@@ -2,73 +2,57 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 
-// `class` is unconditional: `Task::sched_class_raw` and the topology
-// admission path use `SchedClass`.
+// `class` is unconditional: `Task::sched_class_raw` and the topology admission path use `SchedClass`.
 pub mod class;
-/// the scheduling context and the dispatch-class model (pure).
 pub use azos_sched_core::sc;
-/// The fair class's arithmetic: EEVDF (pure, host-tested).
 pub mod eevdf_core;
-/// The fair class's order over its queue: an AVL tree keyed by deadline (pure, host-tested).
 pub mod eevdf_tree;
 pub mod donation;
 pub mod filter;
 pub mod task;
 pub mod ready_list;
-/// Band budget and EDF + CBS arithmetic (host-tested).
 pub use azos_sched_core::rt_core;
 pub mod rt_receipt;
-/// Live instances per topology row (host-tested).
 pub mod row_gate;
 pub mod freeze_rule;
 pub mod seed_row;
 pub mod timer_heap;
 pub mod wake_list;
 pub mod scheduler;
-/// The lifecycle hooks the kernel installs once ([`TaskHooks`]).
 mod task_hooks;
 pub use task_hooks::{install_task_hooks, view_hook, TaskHooks};
-/// ASIDs with generations; the switch-time TLB keep/flush decision.
 pub mod asid;
-/// The resource-partition tag follows the task: the per-hart cache and the
-/// tag rule of the switch-time write (Ssqosid `srmcfg`, MPAM, RDT).
+/// Partition tag written on switch (Ssqosid `srmcfg`, MPAM, RDT).
 pub mod qos;
-/// Time protection between opted-in Domains: the switch-time flush, pad and record.
 pub mod timeprot;
 pub mod swcensus;
-/// ktest only: the hart-id-then-table reads of the fixed sites are masked.
+/// ktest only: hart-id-then-table reads of the fixed sites are masked.
 #[cfg(feature = "ktest")]
 pub mod percpu_audit;
 pub mod smp;
-/// CPU topology (SMT / cluster / LLC / node / package masks, capacity), built
-/// at boot from the DT cpu-map, the ACPI PPTT or CPUID (pure, host-tested).
+/// SMT, cluster, LLC, node and package masks, from the DT cpu-map, the ACPI PPTT, or CPUID.
 pub mod topo;
 pub mod wait;
 pub mod hung;
 pub mod driver;
 pub mod supervisor;
 pub mod process;
-/// Process life-cycle phase profile (feature `fork-profile`).
 pub mod prof;
-/// `current_cpu_id()` cross-check against the hardware id (gate only).
+/// Gate only: `current_cpu_id()` against the hardware id.
 #[cfg(feature = "cpuid-probe")]
 pub mod cpuid_probe;
-/// Thread groups and futexes.
 pub mod domain;
 pub mod group;
 pub mod futex;
 pub mod futex_table;
 pub mod spawn;
 pub mod sysimage;
-// The riscv64 F/D state of Linux tasks.
 pub mod fp;
-/// Ring-3 port I/O: each thread's open ports, loaded on every switch.
+/// Each thread's open ports, reloaded on every switch.
 pub mod ioport;
-// Per-process PAC keys (aarch64, Kconfig A64_PAUTH_PROC_KEYS).
 pub mod pac;
 #[cfg(feature = "personality-foreign")]
 pub mod foreign;
-/// Typed pointers into the current task's memory (front uaccess-pin).
 pub mod uptr;
 pub use uptr::{Efault, Pod, UserCStr, UserPtr, UserSlice};
 
@@ -108,42 +92,26 @@ pub use scheduler::{
 #[cfg(feature = "driver-swap")]
 pub use scheduler::task_adopt_domain;
 
-/// Run-time admission of EDF + CBS reservations
-/// (`rt::reserve`), their counters, and the band budget's.
 pub use scheduler::rt;
 pub use scheduler::stamp_pending;
-/// Wake attribution (Kconfig `WAKE_RING_ENTRIES`): the last-wake ring the
-/// introspection tree publishes, and the interrupt delivery's announcement.
 pub use scheduler::attrib as wake_log;
 pub use scheduler::{wake_irq_enter, wake_irq_leave};
 
-/// E1/E2: utilisation signals and the installed energy model
-/// (kernel feature `energy`).
 #[cfg(feature = "energy")]
 pub use scheduler::energy;
 pub use scheduler::RT_TICK_PREEMPTS;
 
-/// K-C29 preemption-audit counters. Always compiled; `read()` returns
-/// `(resched_deferred, yield_atomic, block_atomic, exit_atomic,
-///   switch_atomic, last_block_offender_packed)`.
-///
-/// The old `preempt_disable` / `preempt_enable` / `preempt_disabled` trio was
-/// exported from here and had no caller anywhere in the tree. The mechanism
-/// now lives in `azos_sync::preempt`; see the deletion note in
-/// `scheduler.rs` for the three defects that made re-using it a bad idea.
+/// `(resched_deferred, yield_atomic, block_atomic, exit_atomic, switch_atomic, last_block_offender_packed)`.
 pub use scheduler::preempt_audit;
 
-/// Only exists with the diagnostic counters compiled in.
 #[cfg(feature = "ipc-census")]
 pub use scheduler::top_sched_callers;
 
-/// Times the `context_saving` spin-gate hit its deadline and handed the task
-/// back. **Must stay zero**; always compiled, unlike the census counters.
+/// Times the `context_saving` spin-gate gave the task back. Must stay zero.
 pub use scheduler::spin_gate_expired;
 pub use scheduler::ring_claim_audit;
 
-/// `(long, long_with_bell, max_delay_ticks, measured)` — see
-/// `scheduler::wakelat`.
+/// `(long, long_with_bell, max_delay_ticks, measured)`.
 #[cfg(feature = "ipc-census")]
 pub fn wakelat_read() -> (u32, u32, u64, u32) { scheduler::wakelat::read() }
 
@@ -151,21 +119,19 @@ pub fn wakelat_read() -> (u32, u32, u64, u32) { scheduler::wakelat::read() }
 #[cfg(feature = "ipc-census")]
 pub fn wakelat_canary() -> u32 { scheduler::wakelat::CANARY }
 
-/// `(ipi_sent, ipi_err, ipi_recv)` — see `scheduler::wakelat`.
+/// `(ipi_sent, ipi_err, ipi_recv)`.
 #[cfg(feature = "ipc-census")]
 pub fn wakelat_ipi() -> (u32, u32, u32) { scheduler::wakelat::ipi_read() }
 
-/// Called from the kernel's `INT_SOFTWARE_S` trap arm.
 #[cfg(feature = "ipc-census")]
 pub fn wakelat_ipi_recv() { scheduler::wakelat::ipi_recv() }
 
-/// `(tid, ready_site_tag, hart, b1, b2, b4, b8)` — see `scheduler::wakelat`.
+/// `(tid, ready_site_tag, hart, b1, b2, b4, b8)`.
 #[cfg(feature = "ipc-census")]
 pub fn wakelat_worst() -> (u32, u32, u32, u32, u32, u32, u32) {
     scheduler::wakelat::worst()
 }
 
-/// the dispatch classes over the per-CPU ready queues, and each task's SC.
 pub use scheduler::classes;
 pub use scheduler::{setup_stack_guard_pages, stack_guard_readback, stack_guard_addr};
 
@@ -201,8 +167,7 @@ pub use wait::{
 #[cfg(feature = "ktest")]
 pub use wait::{ktest_take_tick_pass_max, ktest_wake_order, ktest_wake_order_reset};
 
-/// A Linux task's mmap area, `[floor, ceiling)` (`process::USER_MMAP_FLOOR`):
-/// where `sys_mmap` places its mappings, top-down, apart from the break.
+/// Linux mmap area `[floor, ceiling)`. `sys_mmap` places mappings here, top-down, apart from the break.
 pub fn user_mmap_area() -> (usize, usize) {
     (process::USER_MMAP_FLOOR, process::USER_MMAP_CEILING)
 }
@@ -214,14 +179,9 @@ pub use process::{
     note_clone_invariant,
 };
 
-/// The per-CPU variables this crate keeps in the per-CPU areas (
-/// NRCPUS), for the kernel's `setup_per_cpu_areas`: the ready queues, the RT
-/// band's reservation state and, with the APS backend, its policy tables.
-/// Every one must be attached for every possible CPU before the first task is
-/// created.
+/// Per-CPU vars for `setup_per_cpu_areas`. Attach every one for every CPU before the first task.
 pub fn for_each_percpu_var(f: &mut dyn FnMut(&'static dyn azos_percpu::PerCpuVar)) {
     f(&scheduler::PER_CPU_QUEUES);
     f(&scheduler::rt::RT_CPU);
-    // Each CPU's timer-sleeper heap (13 B x MAX_TASKS).
     f(&scheduler::timer_sleepers::TIMER_HEAPS);
 }

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Child module of `scheduler.rs` (pulled in with `#[path]`), moved out of it unchanged.
-
 use super::{reap_one, Reap, MAX_TASKS, SLOT_WORDS};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,13 +12,11 @@ pub(super) fn mark(idx: usize) {
     }
 }
 
-/// Whether `idx` is marked (census cross-check only).
 #[cfg(feature = "ipc-census")]
 fn marked(idx: usize) -> bool {
     PENDING.get(idx / 64).is_some_and(|w| w.load(Ordering::Acquire) & (1u64 << (idx % 64)) != 0)
 }
 
-/// Whether any slot is still marked (a stamp `reap_one` said to retry).
 pub(super) fn any() -> bool {
     PENDING.iter().any(|w| w.load(Ordering::Acquire) != 0)
 }
@@ -56,8 +52,7 @@ pub static MARKED_REAPED: core::sync::atomic::AtomicU32 = core::sync::atomic::At
 #[cfg(feature = "ipc-census")]
 static PASSES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// What the sweep would still do after the marked pass: a slot it reaps
-/// here that carried no mark is a stamp site `note_unsaved_stamp` missed.
+/// An unmarked slot this reaps is a stamp site `note_unsaved_stamp` missed.
 #[cfg(feature = "ipc-census")]
 fn census_sweep() {
     use crate::task::sched_word::{state_of, WAKE_STAMP};
@@ -81,8 +76,7 @@ fn census_sweep() {
         }
         // SAFETY: the tick ISR.
         match unsafe { reap_one(i) } {
-            // Unmarked but not reapable yet: most likely a waker between
-            // its stamp CAS and its mark. Leave it to that mark.
+            // A waker can sit between its stamp CAS and its mark. Leave it to that mark.
             Reap::Again | Reap::Done => {}
             Reap::Reaped => {
                 if UNMARKED.fetch_add(1, Ordering::Relaxed) == 0 {

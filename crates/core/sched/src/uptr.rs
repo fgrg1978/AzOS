@@ -1,39 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Typed pointers into the current task's memory: [`UserPtr`], [`UserSlice`]
-//! and [`UserCStr`] (front uaccess-pin).
-//!
-//! A syscall handler names user memory through these instead of a raw
-//! `usize` and a byte count: the element type fixes the length, a fault is
-//! a [`Efault`] the handler must handle, and nothing but a [`Pod`] type
-//! (every bit pattern valid, no padding) can be read from or written to user
-//! memory, so a read cannot build an invalid value and a write cannot leak
-//! padding bytes of the kernel stack. The accesses are
-//! `copy_from_user`, `copy_to_user` and `copy_cstr_from_user`, the
-//! implementation (each page in one access section, `azos_mm::uaccess`).
-//!
-//! A child file the host suites pull by path next to their own `copy_*_user`.
+//! Pointers into the current task's memory. Only a [`Pod`] value crosses: every bit pattern valid, no padding, so a read cannot build an invalid value and a write cannot leak kernel-stack padding.
 
 use core::marker::PhantomData;
 use core::mem::{size_of, MaybeUninit};
 
-/// The user address was not accessible as asked: not mapped, not user
-/// memory, not writable for a write, or the range wraps. A handler answers
-/// `Fault`.
+/// Not mapped, not user memory, not writable, or the range wraps. A handler answers `Fault`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Efault;
 
-/// A type any byte pattern is a valid value of, with no padding byte: what may
-/// be read from or written to user memory as a whole. A read then cannot
-/// build an invalid value (a `bool`, an enum, a reference), and a write
-/// cannot hand ring 3 the stale bytes of the kernel stack a padding byte holds.
-/// A struct of a crate that forbids `unsafe` crosses the boundary as a byte
-/// array it encodes and decodes itself.
-///
 /// # Safety
-///
-/// Every bit pattern of `size_of::<Self>()` bytes is a valid `Self`, and
-/// `Self` has no padding byte.
+/// Every bit pattern of `size_of::<Self>()` bytes is a valid `Self`, and `Self` has no padding byte.
 pub unsafe trait Pod: Copy + 'static {}
 
 macro_rules! pod {
@@ -47,10 +24,7 @@ pod!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 // SAFETY: an array of a `Pod` type has no padding between its elements.
 unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
 
-// The ABI structs that cross the boundary whole. Each is `repr(C)`, integers
-// only, and `azos_abi` asserts the size that leaves no gap; the assertions
-// here restate it against the fields so a field added without its size
-// fails the build here too.
+// `repr(C)`, integers only. A field added without its size fails the build here.
 const _: () = assert!(size_of::<azos_abi::ipc_msg::CapDesc>() == 4 + 1 + 1 + 2 + 8);
 // SAFETY: see above.
 unsafe impl Pod for azos_abi::ipc_msg::CapDesc {}
@@ -77,7 +51,6 @@ const _: () = assert!(
 // SAFETY: see above.
 unsafe impl Pod for azos_abi::ushell::SpawnReq {}
 
-/// One `T` at a user address.
 #[derive(Clone, Copy, Debug)]
 pub struct UserPtr<T> {
     addr: usize,
@@ -85,28 +58,23 @@ pub struct UserPtr<T> {
 }
 
 impl<T: Pod> UserPtr<T> {
-    /// The `T` at `addr` (a register value straight from ring 3).
+    /// `addr` is a register value from ring 3.
     #[inline(always)]
     pub const fn new(addr: u64) -> Self {
         UserPtr { addr: addr as usize, _t: PhantomData }
     }
 
-    /// Is it the null pointer?
     #[inline(always)]
     pub const fn is_null(self) -> bool {
         self.addr == 0
     }
 
-    /// Read the value.
     #[inline]
     pub fn read(self) -> Result<T, Efault> {
         self.read_by(crate::copy_from_user)
     }
 
-    /// [`read`](Self::read) that never faults a page in, for a caller under a
-    /// spinlock or with interrupts off: a page that is not resident answers
-    /// `Efault`, and the caller retries with [`read`](Self::read) once it holds
-    /// no lock.
+    /// Never faults a page in. A caller under a spinlock or with interrupts off retries with [`read`](Self::read) once it holds no lock.
     #[inline]
     pub fn read_resident(self) -> Result<T, Efault> {
         self.read_by(crate::copy_from_user_resident)
@@ -123,13 +91,12 @@ impl<T: Pod> UserPtr<T> {
         }
     }
 
-    /// Write `v`.
     #[inline]
     pub fn write(self, v: &T) -> Result<(), Efault> {
         crate::copy_to_user(self.addr, v as *const T as *const u8, size_of::<T>()).then_some(()).ok_or(Efault)
     }
 
-    /// Write the first `len` bytes of `v` (all of it when `len` is larger).
+    /// The first `len` bytes, or all of `v` when `len` is larger.
     #[inline]
     pub fn write_prefix(self, v: &T, len: usize) -> Result<(), Efault> {
         crate::copy_to_user(self.addr, v as *const T as *const u8, len.min(size_of::<T>())).then_some(()).ok_or(Efault)
@@ -137,24 +104,17 @@ impl<T: Pod> UserPtr<T> {
 }
 
 impl UserPtr<u32> {
-    /// Compare-and-swap the 4-aligned word: `old` becomes `new` atomically
-    /// against every thread of the process (a futex word). `Err(Some(v))`:
-    /// the word held `v`; `Err(None)`: not a writable user word. A
-    /// copy-on-write or reserved page is made writable first, so no lock may
-    /// be held ([`crate::process::user_cas_u32`]).
+    /// 4-aligned futex word, atomic against every thread of the process. `Err(Some(v))` the word held `v`. `Err(None)` not writable. A copy-on-write page is made writable first, so no lock may be held.
     pub fn cas(self, old: u32, new: u32) -> Result<(), Option<u32>> {
         crate::process::user_cas_u32(self.addr, old, new)
     }
 
-    /// [`cas`](Self::cas) that never faults a page in: a page not writable
-    /// already answers `Err(None)` with nothing done, for a caller under a
-    /// spinlock ([`crate::process::user_cas_u32_nofault`]).
+    /// Never faults a page in. A page not already writable answers `Err(None)`. For a caller under a spinlock.
     pub fn cas_resident(self, old: u32, new: u32) -> Result<(), Option<u32>> {
         crate::process::user_cas_u32_nofault(self.addr, old, new)
     }
 }
 
-/// `len` consecutive `T`s at a user address.
 #[derive(Clone, Copy, Debug)]
 pub struct UserSlice<T> {
     addr: usize,
@@ -163,20 +123,19 @@ pub struct UserSlice<T> {
 }
 
 impl<T: Pod> UserSlice<T> {
-    /// `len` elements at `addr` (register values straight from ring 3).
+    /// Register values from ring 3.
     #[inline(always)]
     pub const fn new(addr: u64, len: usize) -> Self {
         UserSlice { addr: addr as usize, len, _t: PhantomData }
     }
 
-    /// The elements, in bytes; `None` when the count overflows.
+    /// `None` when the byte count overflows.
     #[inline(always)]
     fn bytes(n: usize) -> Option<usize> {
         n.checked_mul(size_of::<T>())
     }
 
-    /// Read the first `dst.len()` elements into `dst` (at most the slice's
-    /// own length: a longer `dst` is a fault, not a read past the range).
+    /// A `dst` longer than the slice is a fault, not a read past it.
     pub fn read_into(self, dst: &mut [T]) -> Result<(), Efault> {
         if dst.len() > self.len {
             return Err(Efault);
@@ -185,8 +144,7 @@ impl<T: Pod> UserSlice<T> {
         crate::copy_from_user(dst.as_mut_ptr() as *mut u8, self.addr, n).then_some(()).ok_or(Efault)
     }
 
-    /// [`read_into`](Self::read_into) for a buffer not initialised yet (a
-    /// bounce buffer on the stack): the elements read, now initialised.
+    /// For an uninitialised buffer. The elements read come back initialised.
     pub fn read_uninit(self, dst: &mut [MaybeUninit<T>]) -> Result<&mut [T], Efault> {
         if dst.len() > self.len {
             return Err(Efault);
@@ -199,8 +157,7 @@ impl<T: Pod> UserSlice<T> {
         Ok(unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut T, dst.len()) })
     }
 
-    /// Write `src` over the first `src.len()` elements (at most the slice's
-    /// own length).
+    /// A `src` longer than the slice is a fault.
     pub fn write_from(self, src: &[T]) -> Result<(), Efault> {
         if src.len() > self.len {
             return Err(Efault);
@@ -210,7 +167,6 @@ impl<T: Pod> UserSlice<T> {
     }
 }
 
-/// A NUL-terminated string at a user address.
 #[derive(Clone, Copy, Debug)]
 pub struct UserCStr {
     addr: usize,
@@ -222,8 +178,7 @@ impl UserCStr {
         UserCStr { addr: addr as usize }
     }
 
-    /// Copy the string, its NUL included, into `dst`: the length without the
-    /// NUL. A fault, or no NUL within `dst.len()` bytes, is [`Efault`].
+    /// Length without the NUL. [`Efault`] on a fault or no NUL within `dst.len()` bytes.
     pub fn read_into(self, dst: &mut [u8]) -> Result<usize, Efault> {
         crate::copy_cstr_from_user(dst, self.addr).ok_or(Efault)
     }

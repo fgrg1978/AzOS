@@ -1,17 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for the driver class crates (`azos_drv_*`), reduced to what
-//! the topology bridge reads: the hardware bus, the PLIC bound and
-//! the partition table, as `mmio_cap.rs`, `irq_bind.rs` and `disk_cap.rs` need
-//! them.
-//!
-//! **WHY this exists.** The real `azos_drv_*` is RV64-only (its `azos_arch`
-//! MMIO/CSR chain), so it cannot be built for the host. But
-//! `tests/host/topology-tests` compiles the real minters to test the P1
-//! topology→cap_store bridge (`crates/core/ipc/src/cap_seed.rs`) end to end --
-//! the bridge's job is `CapSpec.target` string → `resource` id → minted cap,
-//! and the only way to prove that without reimplementing the minters is to
-//! compile the real ones.
+//! Stand-in for the RV64-only `azos_drv_*` crates. The real minters still compile here so `CapSpec.target` → resource id → minted cap is the bridge's path.
 
 /// The board constants — the REAL module, not a stub (constants and `const
 /// fn`s, nothing in it needs a device).

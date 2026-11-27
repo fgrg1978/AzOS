@@ -1,47 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Syscall ABI conformance test for a ring-3 process.
-//!
-//! WHY THIS EXISTS
-//!
-//! An audit found `crates/core/libsys` and the kernel handlers
-//! disagreeing on the argument shape of a dozen syscalls. `exec` declared
-//! `(entry_addr, stack_addr)` where the kernel read `(elf_ptr, elf_len)`.
-//! `drv_mmap` passed `(phys, size)` where the dispatcher indexes
-//! `(drv_id, mmio_idx)`. The raw disk calls passed `(sector, buf, len)` where the
-//! kernel read `(sector, count, buf)` (they are the `block` endpoint now). `pipe` handed the kernel a
-//! `[u64; 2]` for an `int[2]`.
-//!
-//! Not one of those was caught by a test, a build, or a boot — because
-//! **no userspace program called any of them.** They compiled, they were
-//! documented, and they had never once been executed. That is the recurring
-//! shape in this tree, and a wrapper nothing calls is a wrapper nothing
-//! checks.
-//!
-//! This binary is the check. It calls the wrappers whose contract was
-//! verified against `crates/core/syscall/src/dispatch.rs` and
-//! `crates/core/syscall/src/handlers.rs`, and asserts the kernel returns what the
-//! libsys doc comment promises. If either side drifts again, this fails on
-//! the next `qemu-abitest` run instead of in three months on hardware.
-//!
-//! WHAT IT WILL NOT DO
-//!
-//!   * No destructive or one-way call. The filter op is irreversible and would
-//!     break every later assertion; `shutdown`/`reboot` end the run;
-//!     `unlink` mutates the FAT32 image the other scenarios
-//!     grep; `kill` targets a live task. None are called (a stop REQUEST to
-//!     the test's own orphan child, which only ends its wait, is the one
-//!     exception).
-//!   * No dependence on a disk or a NIC. `make qemu-smp` carries neither,
-//!     so every assertion here holds with or without them.
-//!
-//! WHAT A FAILURE MEANS
-//!
-//! Each line prints the raw `rc`. Two different "denied" codes exist in this
-//! kernel — `-99` from a handler-side `cap_check`, `-1` from a dispatch-side
-//! one — so assertions test for *negativity* and print the code rather than
-//! pinning a value that is not uniform. Pinning it would make the test
-//! brittle; printing it makes the split visible.
+//! Calls the libsys wrappers and checks the kernel's answer. A denial is any negative `rc`: handler-side `cap_check` returns `-99` and dispatch returns `-1`.
+//! No `shutdown`, `reboot`, `unlink`, or `kill`. The filter op is irreversible. A stop request to this test's own orphan only ends its wait. Nothing here needs a disk or a NIC.
 
 #![no_std]
 #![no_main]
@@ -82,9 +42,7 @@ fn report(name: &[u8], ok: bool, rc: isize) {
     }
 }
 
-/// Minimal signed-decimal print — no `core::fmt` in a no_std ring-3 binary.
-/// Same shape as `userspace/tests/captest`, including the `i64` widening that
-/// keeps `isize::MIN` from overflowing on negation.
+/// No `core::fmt` here. Widens to `i64` so `isize::MIN` does not overflow on negation.
 fn print_i(v: isize) {
     if v < 0 {
         out(b"-");
@@ -104,19 +62,12 @@ fn print_i(v: isize) {
     out(&buf[i..]);
 }
 
-/// The kernel must reject this call.
+
 fn expect_err(name: &[u8], rc: isize) {
     report(name, rc < 0, rc);
 }
 
-/// The console line being built, written in ONE `write` when it ends.
-///
-/// A check line used to go out as five writes (prefix, name, " rc=", the
-/// number, the newline). The console keeps a ring-3 line whole only within a
-/// single `write`, so under load another task's output landed between the
-/// pieces and split the very marker a gate row waits for (`map granted 256 of
-/// 256 pages`, 3 of 72 boots in W9-KPF's runs). Every print in this program goes
-/// through `out`; the bytes reach the console when the line is complete.
+/// One `write` per line. The console keeps a ring-3 line whole only inside a single write, and a split line is the marker a gate row waits for.
 struct LineBuf {
     buf: [u8; 256],
     len: usize,
@@ -345,16 +296,7 @@ fn finish() -> ! {
     }
 }
 
-// ── Lazy FP (aarch64): every task keeps its own V0-V31/FPCR ─────────────
-//
-// The aarch64 kernel no longer saves the FP/SIMD registers on every trap:
-// a task's first FP instruction after a switch-in traps (CPACR_EL1.FPEN)
-// and loads that task's state, and the state is saved on switch-out only
-// if the task used FP since it came in (kernel/src/entry/aarch64/
-// fp_lazy.rs). These two checks are what fails if any of that is wrong.
-//
-// The yield number restated from crates/core/abi/src/syscall_nr.rs (libsys
-// imports it privately); the kernel's aarch64 dispatcher reads x8.
+// A task's first FP instruction after a switch-in traps (CPACR_EL1.FPEN) and loads that task's state. The state is saved on switch-out only if the task used FP since it came in. The kernel's aarch64 dispatcher reads x8.
 // arch-only: the syscall number the FP probes (aarch64, x86_64) issue raw.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const NEON_SYS_YIELD: u64 = 11;
@@ -585,8 +527,6 @@ fn check_neon_state_is_per_task() {
     expect_eq(b"neon: parent's V0-V31/FPCR survived 300 yields", own_bad as isize, 0);
     expect_eq(b"neon: threads' V0-V31/FPCR survived 300 yields each", thread_bad, 0);
 }
-
-// ── FP state (x86_64): every task keeps its own XMM0-XMM15/MXCSR ────────
 
 /// Load XMM0-XMM15 with `p + n` in both quadwords and MXCSR with the
 /// default plus `rc` (rounding control, bits 14:13), make one syscall (`nr`,
@@ -908,59 +848,34 @@ fn check_endpoint_exchange() {
     expect_eq(b"epsrv exits 0: it served the exchange", status as isize, 0);
 }
 
-// ── Process identity and memory ─────────────────────────────────────────────
-
 fn check_process() {
-    // A ring-3 task always has a real tid. If this is <= 0 the process is not
-    // where the rest of the test assumes it is.
     expect_pos(b"getpid() > 0", self_tid());
 
-    // `sys_meminfo` returns FREE PAGES, not bytes. The old doc said "total
-    // memory in bytes"; a page count on any bootable configuration is > 0
-    // and far below what a byte count would be.
+    // Free pages, not bytes.
     expect_pos(b"meminfo() > 0 (free PAGES, not bytes)", free_pages());
 
-    // `sys_uptime` is the raw CLINT mtime counter, NOT milliseconds. The
-    // only portable assertion is monotonicity.
+    // Raw CLINT mtime, not milliseconds.
     let t0 = sys::uptime();
     sys::yield_now();
     let t1 = sys::uptime();
     expect_true(b"uptime() monotonic (raw CLINT ticks)", t1 >= t0 && t0 > 0);
 
-    // Yield must return cleanly to ring 3.
     expect_eq(b"yield_now() returns", { sys::yield_now(); 0 }, 0);
 
-    // `sys_wait` is `-1 // Phase 8+`. Documented as unimplemented; assert it
-    // so the doc stops being true silently if someone implements it.
-    // `wait()` is NO LONGER a stub, but with no children to reap it still
-    // returns -1 — the correct answer, not a failure. The check that it DOES
-    // reap a real child lives in `check_wait_reaps_child`.
+    // No children to reap: -1 is the answer.
     expect_err(b"wait() with no children -> -1 (correct, not a stub)", domain_wait(0, core::ptr::null_mut()));
 }
 
-// ── Console I/O byte counts ─────────────────────────────────────────────────
-
 fn check_console_io() {
-    // A console write (`Out`, which the console takes) returns the count it
-    // was GIVEN (`return chunk as i64` after `write_str_translated`), not the
-    // number of bytes the UART emitted — LF-to-CRLF translation does not
-    // inflate the result. Since MSG is well under the 4 KiB clamp, the answer
-    // must equal MSG.len().
-    // This is the contract every other line of output in this file leans on.
+    // The count given, not the bytes the UART emitted. LF-to-CRLF does not inflate it.
     const MSG: &[u8] = b"[ABITEST] (write returns its input byte count)\n";
     let n = sys::roles::write(sys::roles::Role::Out, MSG).map_or_else(|e| -(e.code() as isize), |n| n as isize);
     expect_eq(b"write(STDOUT) returns MSG.len()", n, MSG.len() as isize);
 }
 
-// ── NUL-terminated path contract ────────────────────────────────────────────
-
 fn check_paths_and_nul() {
-    // The kernel reads paths with `copy_cstr_from_user`, which scans for a
-    // NUL and never sees the slice length. This is the real bug found
-    // in companion_client.
-
-    // A path with no terminator must be rejected BY THE WRAPPER, before the
-    // ecall, so the kernel never scans past the literal.
+    // `copy_cstr_from_user` scans for a NUL and never sees the slice length.
+    // The wrapper rejects a path with no terminator before the ecall.
     expect_eq(
         b"open(unterminated) -> E_INVAL from libsys",
         open_root(b"/fat/NOT_TERMINATED", sys::OpenFlags::READ),
@@ -999,21 +914,9 @@ fn check_paths_and_nul() {
     expect_true(b"has_nul() accepts NUL + trailing slack", sys::has_nul(&padded));
 }
 
-// ── vDSO: the zero-ecall path, and the offset bug it once hid ───────────────
-
 fn check_vdso() {
-    // `vdso_uptime_ticks` read byte offset 8 — the seqlock counter — instead
-    // of 16 for a long time. `seq` advances by 2 per publish, so it still
-    // looked like a plausible monotonic counter, which is exactly why the
-    // bug survived. Monotonicity alone does NOT catch it.
-    //
-    // What the two fields actually are (the vDSO update in kernel/src/entry/riscv64/irq.rs):
-    //   uptime_ticks (offset 16) = TICK_COUNT, one per timer INTERRUPT.
-    //   uptime_ms    (offset 24) = clint_now / (TIMER_FREQ / 1000).
-    // They run at different rates, and which is larger depends on the
-    // scheduler frequency — so an ordering assertion between them would be
-    // a guess. The rate check below targets `uptime_ms` alone, where the
-    // expected rate IS known: one unit per millisecond.
+    // Monotonicity does not catch a read of the seqlock at offset 8 instead of `uptime_ticks` at offset 16. `seq` advances by 2 per publish.
+    // `uptime_ticks` (offset 16) is TICK_COUNT, one per timer interrupt. `uptime_ms` (offset 24) is one unit per millisecond. The two rates are not ordered.
 
     let ms0 = sys::vdso_uptime_ms();
     let t0 = sys::vdso_uptime_ticks();
@@ -1354,8 +1257,6 @@ fn check_uptime_without_a_trap() {
     );
 }
 
-// ── Sleep: blocking, absolute, and never early ───────────────────
-
 /// This task's voluntary context switches so far: `DOMAIN_TASKINFO` slot 2, which
 /// the scheduler counts where a task actually gives up the CPU to yield or
 /// block, and nowhere else.
@@ -1508,9 +1409,7 @@ fn check_sleep_blocks() {
            (last_wake_late.min(i64::MAX as u64) / 1_000) as isize);
 }
 
-// ── Syscalls the kernel answers with sys_stub() ─────────────────────────────
-
-/// `tcp: accept via ring`: a listener bound at create, then one ring carries
+/// A listener bound at create, then one ring carries
 /// a connect to it and an accept on it, both parked until the handshake ends.
 /// The accept's completion holds the new `Cap<Socket>` (`CQE_F_HANDLE`), and
 /// the byte the client sent arrives on it.
@@ -2336,8 +2235,6 @@ fn check_views() {
     expect_eq(b"views: the child is reaped", got, child);
 }
 
-// ── Native threads ─────────────────────────────────────────────────
-
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering as AO};
 
 #[repr(C, align(16))]
@@ -2638,8 +2535,6 @@ fn check_threads() {
         expect_true(b"threads: exit ends every thread of the process", got == pid && st == 7);
     }
 }
-
-// ── What a thread creates ─────────────────────────────────────────
 
 /// The port handle a thread created for [`check_thread_objects`]
 /// (`u32::MAX` until it made one).
@@ -3384,19 +3279,8 @@ fn check_user_shell_calls_refuse() {
     );
 }
 
-// ── The native syscall register contract (Chain E commit 8) ────────────────
-//
-// crates/core/abi/src/syscall_nr.rs, "Register contract": on return from a
-// native syscall ring 3 may rely on the callee-saved registers, sp/gp/tp
-// (and their per-ISA equivalents) and the call's outputs; everything else is
-// clobbered, and (Kconfig SYSCALL_LEAN_ENTRY) comes back zeroed. One `asm!`
-// per ISA saves the callee-saved file, fills it (and the clobbered registers)
-// with patterns, issues the call, records what came back and restores the
-// file, so nothing but the kernel can touch the registers in between. Run
-// over a call answered before the table (getpid), one that switches away
-// (yield) and one through the table (cap_info). The second argument register carries `SYSCALL_ABI_CANARY_A1`: a
-// kernel built with `syscall-abi-canary` flips a callee-saved bit on the
-// native exit for exactly that value, and the `survive` checks go red.
+// On return, ring 3 may rely on the callee-saved registers, sp/gp/tp and the call's outputs. Everything else is clobbered, and with SYSCALL_LEAN_ENTRY comes back zeroed.
+// The second argument register carries `SYSCALL_ABI_CANARY_A1`. A kernel built with `syscall-abi-canary` flips a callee-saved bit on the native exit for exactly that value, and the `survive` checks go red.
 
 /// Pattern base of the callee-saved registers (register k gets base + k).
 const SYSABI_PAT: u64 = 0x5A00;
@@ -4000,8 +3884,6 @@ fn check_kernel_stubs() {
     }
 }
 
-// ── Syscall numbers with a wrapper but no dispatch arm ──────────────────────
-
 fn check_missing_dispatch_arms() {
     // An unclaimed syscall number falls through to the default arm: the ABI
     // has a defined answer for a number it does not know, `Unsupported`.
@@ -4013,8 +3895,6 @@ fn check_missing_dispatch_arms() {
         report(b"unknown syscall number -> Unsupported", rc == -(sys::Status::Unsupported as isize), rc);
     }
 }
-
-// ── Kconfig SYSCALL_VDSO_ONLY: native syscalls only from the vDSO ───────────
 
 /// Does this kernel refuse a native trap outside the vDSO (its flag)?
 fn vdso_only() -> bool {
@@ -4056,8 +3936,6 @@ fn unknown_syscall() -> isize {
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
             options(nostack),
         );
-        // aarch64 twin (phase 6 prep — no kernel dispatch to answer this
-        // yet; see `crates/core/abi/src/syscall_nr.rs`'s "Register convention").
         // x8 mirrors a7.
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
@@ -4081,13 +3959,7 @@ fn unknown_syscall() -> isize {
     ret
 }
 
-// ── Dispatch arms written inline in `dispatch.rs` ──────────────────────────
-//
-// These arms have no handler function, so `tests/host/syscall-tests` (which
-// compiles `handlers.rs`, not `dispatch.rs`) cannot reach them on the host;
-// this is their only test. Each row is a refusal chosen so that the arm
-// WITHOUT its check would answer something other than the refusal: a physical
-// address, 0, or a bind result.
+// These arms have no handler function, so a host build of `handlers.rs` never reaches them. Each refusal is one the arm would not return if its check were gone: a physical address, 0, or a bind result.
 fn check_inline_dispatch_arms_refuse() {
     // No `Cap<Irq>`: acknowledging or binding an interrupt is refused before
     // the interrupt controller or the bind table is touched (0 / a CPU
@@ -4114,8 +3986,6 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     sys::exit(2);
 }
 
-// ── The foreign-ABI family (`azos_abi::foreign`) ─────────────────────────
-//
 // A child process (`abichild`'s `foreign` mode) registers a trap entry and
 // resumes into a tiny "foreign program" (assembly, on a stack of its own)
 // that makes three traps. Each trap must be reflected to the entry, with the

@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kconfig SHARED_SYSIMAGE: read SYSIMG.ELF from the running set, hash it,
-//! and admit it only as the image this build sealed (`azos_sched::sysimage`).
-//! A missing or refused file leaves no image: every client is refused then,
-//! by name, and the static programs run (the component manager is always
-//! one of them).
-//!
-//! # The record
-//!
-//! Every outcome is a `Rule::BootChain` record, subject [`STAGE`] (the sealed
-//! system image): the first 8 bytes of the file's SHA-256 (0 when it did not
-//! read), the first 8 bytes of the one the build sealed, and the refusal
-//! ([`reason`]; 0 when admitted). A refusal is `Refuse`, so it reaches the
-//! durable sink.
+//! Read `SYSIMG.ELF`, hash it, and admit it only as the image this build sealed. A missing or refused file leaves no image: every client is refused by name and the static programs run.
+//! Every outcome is a `Rule::BootChain` record, subject [`STAGE`]: the first 8 bytes of the file's SHA-256 (0 if it did not read), the first 8 of the sealed digest, and [`reason`] (0 when admitted). A refusal is `Refuse`, so it reaches the durable sink.
 
 use azos_arch::PAGE_SIZE;
 use azos_decision::{Rule, Verdict};

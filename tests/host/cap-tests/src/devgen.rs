@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// The device generation (`azos_common::devgen`) and its place in a capability's
-// extension word (`CapExt::gen`). The refusal itself is tested where the call
-// is admitted (syscall-tests `motor_guards`).
-//
 // The table is process-wide, so each test uses a key of its own.
 
 use azos_common::devgen;
 use crate::cap::CapExt;
 
-/// A device never bumped reads 0, a bump moves its generation by one and no
-/// other device's, and the generation skips 0 when it wraps (0 is what a capability granted before
-/// any bump carries, and an entry's absence).
 #[test]
 fn a_bump_moves_one_device_and_the_generation_skips_zero() {
     assert_eq!(devgen::current(200, 5), 0);

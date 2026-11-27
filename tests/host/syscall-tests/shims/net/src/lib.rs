@@ -1,22 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_net`, used only by `tests/host/syscall-tests`.
-//!
-//! **`socket` is the real stack, not a stand-in.** Target 3
-//! (`socket_access_ok`, `crates/core/syscall/src/handlers.rs:861`) reads
-//! `azos_net::MAX_SOCKETS` and calls `azos_net::socket_owner`, both
-//! defined for real in `crates/net/stack/src/socket.rs`. `socket.rs` itself needs
-//! only `tcp` and `udp` (per `tests/host/net-tests`' own doc comment on the same
-//! pull), which need `ip`, which needs `ethernet`/`arp`/`igmp`, which need
-//! `checksum`. All eight are pulled in with `#[path]`, the same set
-//! `tests/host/net-tests` already proves compiles together on a host target —
-//! this crate duplicates that module list rather than depending on
-//! `net-tests` (whose pulled modules are private to it).
-//!
-//! Everything else `handlers.rs` needs from `azos_net` — `net_info`,
-//! `net_ping`, `net_poll`, `net_set_ip`, `net_get_mac` — touches the NIC
-//! driver and is not part of this crate's three test targets, so it is
-//! `todo!()`.
+//! Host stand-in for `azos_net`. `socket.rs` and the modules it needs are the real stack, pulled by `#[path]`. The NIC calls are `todo!()`.
 
 // The driver class crates the compiled sources name, all served by the
 // one host stand-in `beh_test_drivers`.

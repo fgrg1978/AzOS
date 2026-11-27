@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the kernel-hosted `Power` interface (the power service, an endpoint
-// op since D6 part A) -- `crates/core/syscall/src/power.rs::Server`.
-//
-// Included inside `mod handlers { .. }` like `entropy_guards.rs`. Every
-// refusal is checked three ways: the outcome, that the operation did not run
-// (the shim's rate cell and suspend counter), and that one
-// `SAFETY_CAP_DENIED_TYPED` record under `ty::ENDPOINT` was handed to the
-// recorder. Reboot and shutdown are not called: they do not return.
+// A refusal is one `SAFETY_CAP_DENIED_TYPED` record. Reboot and shutdown do not return.
 
 use super::harness::serial;
 use azos_abi::cap::{CapPerms, ty};
@@ -16,7 +9,6 @@ use azos_devif::{outcome, Out, Power};
 use crate::khost::Caller;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Cap-store pool slot for this file; no other file in this crate binds 62.
 const SLOT: usize = 62;
 
 static NEXT_TID: AtomicU32 = AtomicU32::new(0x7e62_0001);
@@ -49,7 +41,6 @@ fn suspends() -> u32 {
     azos_drv_power::pm::SUSPENDS.load(Ordering::SeqCst)
 }
 
-/// With `WRITE` (and `READ`) the rate is set and read back, and a suspend runs.
 #[test]
 fn a_holder_of_write_sets_the_rate_and_suspends() {
     let _g = serial();
@@ -63,11 +54,7 @@ fn a_holder_of_write_sets_the_rate_and_suspends() {
     assert_eq!(ENDPOINT_RECORDS.load(Ordering::SeqCst), 0, "nothing was refused");
 }
 
-/// A suspend the sequence refuses answers `REFUSED` with the reason's code, so
-/// the caller learns why and not only that.
-///
-/// **Canary** (run). Make `suspend` answer `Out::err(outcome::REFUSED)`: the
-/// reason reads back as 0 and this test fails.
+/// Canary (run). Make `suspend` answer `Out::err(outcome::REFUSED)`: the reason reads back as 0.
 #[test]
 fn a_refused_suspend_answers_with_its_reason() {
     use azos_drv_power::pm::REFUSE_WITH;
@@ -82,11 +69,7 @@ fn a_refused_suspend_answers_with_its_reason() {
     assert_eq!(suspends(), before, "a refused suspend counted as taken");
 }
 
-/// A capability with no op class the op needs: refused, nothing runs, one
-/// record per call.
-///
-/// **Canary** (run). Let `Caller::allows` answer `true`: this test and the
-/// read-only one fail (the rate moves, no record is made).
+/// Canary (run). Let `Caller::allows` answer `true`: the rate moves and no record is made.
 #[test]
 fn without_the_right_every_operation_is_refused_recorded_and_not_run() {
     let _g = serial();
@@ -101,8 +84,6 @@ fn without_the_right_every_operation_is_refused_recorded_and_not_run() {
     assert_eq!(ENDPOINT_RECORDS.load(Ordering::SeqCst), 3, "one record per refusal");
 }
 
-/// `READ` is enough to read the rate, not to change anything; `WRITE` alone
-/// changes but does not observe.
 #[test]
 fn read_only_reads_and_write_only_writes() {
     let _g = serial();
@@ -118,11 +99,7 @@ fn read_only_reads_and_write_only_writes() {
     assert_eq!(ENDPOINT_RECORDS.load(Ordering::SeqCst), 2);
 }
 
-/// A contained system refuses the acting class and keeps observation live
-/// (companion-triggered degraded mode), and the refusal is not a missing-grant record.
-///
-/// **Canary.** Drop the containment test in `Caller::allows`: the write is
-/// served while contained.
+/// Canary. Drop the containment test in `Caller::allows`: the write is served while contained.
 #[test]
 fn containment_refuses_the_acting_class_only() {
     let _g = serial();
@@ -137,8 +114,6 @@ fn containment_refuses_the_acting_class_only() {
     assert_eq!(azos_time::sched_hz_get(), 100);
 }
 
-/// A rate out of range is `BAD_ARGUMENT` after the right was checked, with
-/// nothing changed.
 #[test]
 fn a_rate_out_of_range_is_a_bad_argument() {
     let _g = serial();
@@ -151,14 +126,7 @@ fn a_rate_out_of_range_is_a_bad_argument() {
     assert_eq!(ENDPOINT_RECORDS.load(Ordering::SeqCst), 0, "a bad argument is not a refusal");
 }
 
-/// The energy policy operations: the right is checked FIRST, exactly as the
-/// rest of the interface (a setter needs `WRITE`, a reader `READ`; every
-/// refusal is recorded). Only then does the kernel look at the value; this
-/// host build has no `energy`, so a holder is answered `UNSUPPORTED`, never
-/// served.
-///
-/// **Canary** (run). Let `allows` answer `true`: the no-right and read-only
-/// rows fail.
+/// Canary (run). Let `allows` answer `true`: the no-right and read-only rows fail. This host has no `energy`, so a holder is `UNSUPPORTED`.
 #[test]
 fn the_policy_operations_check_the_right_first() {
     let _g = serial();
@@ -186,19 +154,10 @@ fn the_policy_operations_check_the_right_first() {
     assert_eq!(rw.set_headroom(50).code, outcome::UNSUPPORTED);
     assert_eq!(rw.set_rate_limit(1000).code, outcome::UNSUPPORTED);
     assert_eq!(rw.set_idle_depth(0).code, outcome::UNSUPPORTED);
-    // An opp range is checked for its fields before it is applied.
     assert_eq!(rw.set_opp_range(300, 0, 1).code, outcome::BAD_ARGUMENT);
 }
 
-/// `cpu_online`: the right (`WRITE`) is checked first like every setter; then
-/// the direction (`on` is 0 or 1), then the build (Kconfig `CPU_HOTPLUG`: off,
-/// a holder is answered `UNSUPPORTED`, never served; on, the call reaches the
-/// scheduler, which refuses it here because the host has no CPU 1 to move);
-/// the scheduler's own refusals are its host suite's
-/// (`sched-policy-tests/src/cpu_power.rs`).
-///
-/// **Canary** (run). Let `allows` answer `true`: the no-right and read-only
-/// rows fail.
+/// Canary (run). Let `allows` answer `true`: the no-right and read-only rows fail. Host has no CPU 1, so a holder is refused or `UNSUPPORTED`.
 #[test]
 fn cpu_online_checks_the_right_then_the_direction_then_the_build() {
     let _g = serial();
@@ -215,14 +174,7 @@ fn cpu_online_checks_the_right_then_the_direction_then_the_build() {
     assert_eq!(rw.cpu_online(1, 1).code, built);
 }
 
-/// `sync`: what the power service asks before a
-/// reboot or power-off. The right (`WRITE`) first: refused and recorded
-/// without it, and nothing is synced. With it, every volume through the same
-/// `FileOps::sync_all` the orderly path runs: `OK` with the volumes synced,
-/// `FAULT` with the ones that failed or ran out of time.
-///
-/// **Canary** (run). Make `sync` answer `Out::ok(r.volumes)` whatever the
-/// failures: the `FAULT` row fails.
+/// Canary (run). Make `sync` answer `Out::ok(r.volumes)` whatever the failures: the `FAULT` row fails.
 #[test]
 fn sync_needs_write_and_answers_what_the_volumes_did() {
     use crate::file_ops::{FileOps, SyncAllOut};

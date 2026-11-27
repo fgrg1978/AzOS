@@ -1,19 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_sync`.
-//!
-//! **WHY this exists.** `crates/core/caps/src/cap_store.rs` sits on
-//! `azos_sync::SpinLock`, and the real `SpinLock` calls
-//! `azos_arch::cpu` (RV64 `sstatus` reads/writes in inline asm). That
-//! cannot be compiled or executed on the host, so the `#[path]` trick this
-//! crate uses for `cap.rs`/`cap_store.rs` (to test the P1 topology→cap_store
-//! bridge — see `crates/core/ipc/src/cap_seed.rs`) stops at the first
-//! `SpinLock`. This crate provides the same *surface* backed by a
-//! `std::sync::Mutex`, pulled in under the name `azos_sync` via a Cargo
-//! dependency rename — the kernel never sees it.
-//!
-//! Identical to `tests/host/cap-tests/shims/sync` (copied, not path-shared —
-//! each `*-tests` crate owns its shims by convention in this tree).
+//! The real `SpinLock` reads `sstatus` in inline asm. This is a `Mutex` with the same surface.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard};

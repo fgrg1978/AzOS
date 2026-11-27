@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// The file protocol has one op table (`azos_devif::fs`): the `Node` and `Dir`
-// interfaces name the kernel's own op numbers, and the kernel's `SYS_INVOKE`
-// dispatch of a file handle is their fast form. Driven through the real
-// entry (`invoke::sys_invoke`) with a file handle the caller does not hold:
-// an op the kernel serves answers its capability or argument refusal, an op
-// it does not have answers `Unsupported` from the dispatch, before any body.
+// One op table. An op the kernel does not have answers `Unsupported` before any body.
 
 use super::harness::serial;
 use crate::dispatch::SyscallOut;
@@ -20,10 +15,7 @@ use std::collections::BTreeSet;
 
 const SCRATCH: usize = 0x0077_0000;
 
-/// Every op of kind `Node` the kernel dispatches on a file handle, found by
-/// asking it each number: a stale `ty::FILE` handle (generation 7 of a slot
-/// nothing holds), and words no argument check refuses, so a served op
-/// reaches its capability check.
+/// A stale `ty::FILE` handle, so a served op reaches its capability check.
 fn kernel_file_ops() -> BTreeSet<u16> {
     let tid = 0x7c40_0001;
     ipc_task_pool::shim_bind(tid, 62);
@@ -40,10 +32,6 @@ fn kernel_file_ops() -> BTreeSet<u16> {
     for class in 0..CLASSES {
         for n in 0..=u8::MAX {
             let o = op(CapKind::Node, class, n);
-            // Three sets of words: a flag word of 0 (what `unlinkat` and
-            // `seek` accept), one that is a mapped address (what an op
-            // with a second buffer refuses as null otherwise), and the
-            // flags of a read-only open (an open with no access bit is refused first).
             let n = azos_abi::syscall_nr::READDIR_NAME_BYTES as u64;
             let read = azos_abi::fs::OpenFlags::READ.bits();
             let rcs = [[w, 0, w, n], [w, w, w, n], [w, read, w, n]].map(|[a, b, c, d]| {
@@ -59,17 +47,7 @@ fn kernel_file_ops() -> BTreeSet<u16> {
     served
 }
 
-/// **The kernel's file ops and the protocol's are one table.** Every op the
-/// two interfaces declare is a `Node` op the kernel serves, and every `Node`
-/// op the kernel serves on a file handle is one of theirs, but for the socket
-/// class, the mapping of a file and the minting of a directory handle for a
-/// subdirectory (`NODE_SUBDIR`: a tree capability is the kernel's object, no
-/// filesystem server serves it).
-///
-/// **Canary.** Delete the `NODE_TRUNCATEAT` arm of `node_op` in
-/// `crates/core/syscall/src/invoke.rs`: the protocol declares an op the
-/// kernel no longer serves. (Or drop `truncateat` from `azos_devif::fs::Dir`:
-/// the kernel serves an op the protocol does not declare.)
+/// Canary. Delete the `NODE_TRUNCATEAT` arm of `node_op`: the protocol declares an op the kernel no longer serves.
 #[test]
 fn the_kernel_serves_exactly_the_file_protocols_ops() {
     let _g = serial();
@@ -84,7 +62,6 @@ fn the_kernel_serves_exactly_the_file_protocols_ops() {
     assert_eq!(kernel, idl, "the kernel's file ops and the file protocol's differ");
 }
 
-/// A directory of two entries: a short name, and one longer than the record.
 struct Listing;
 
 const LONG: [u8; azos_abi::syscall_nr::READDIR_NAME_BYTES] = [b'L'; azos_abi::syscall_nr::READDIR_NAME_BYTES];
@@ -98,7 +75,6 @@ impl crate::file_ops::FileOps for Listing {
     fn dup(&self, _: i32) -> i64 { unreachable!() }
     fn mkdir(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
     fn unlink(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
-    // Lexical names: the root is nothing to this listing.
     fn readdir_beneath(&self, _: &[u8], path: &[u8], index: u32) -> Result<Option<([u8; azos_abi::syscall_nr::READDIR_NAME_BYTES], u32, bool)>, i64> {
         Ok(self.readdir(path, index))
     }
@@ -126,14 +102,8 @@ impl Drop for Uninstall {
     }
 }
 
-/// **`NODE_READDIR` answers through the register form**: 1 and the size, the
-/// directory flag and the name-cut flag in `a1..a3`, the name zero-padded in
-/// the caller's buffer; a name longer than the record is cut to 63 bytes and
-/// says so; past the last entry, 0.
-///
-/// **Canary.** Swap the size and the directory flag in `node_op`'s reply
-/// (`[is_dir, size, cut]`): the first entry's `a1` reads 1. **Canary.** Report
-/// `cut` as `false` in `sys_readdirat`: the long name's `a3` reads 0.
+/// Canary. Swap the size and the directory flag in `node_op`'s reply (`[is_dir, size, cut]`): the first entry's `a1` reads 1.
+/// Canary. Report `cut` as `false` in `sys_readdirat`: the long name's `a3` reads 0.
 #[test]
 fn readdir_answers_its_entry_in_the_reply_registers() {
     use azos_abi::invoke::NODE_READDIR;

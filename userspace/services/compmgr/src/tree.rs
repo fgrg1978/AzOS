@@ -1,84 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The component manager's supervision tree: which components start, in which
-//! order, and what happens to them and to the ones that depend on them when
-//! one ends.
-//!
-//! Pure given a [`Host`] (spawn, stop, clock, record, failure contracts): no
-//! syscall, no allocation, fixed tables. `tests/host/compmgr-tests` pulls this
-//! file in with `#[path]`, so the code under test is the code `COMPMGR.ELF`
-//! is built from.
-//!
-//! # Input: the plan
-//!
-//! The kernel publishes the signed topology rows the manager starts in an
-//! introspection tree only its row is granted (`MemObj inspect.components`,
-//! `components/`, `kernel/src/boot/inspect_views.rs`),
-//! one directory per component, in the order to start them (the console
-//! program last): its image, its `restart` key (`always`, `on-failure`, `no`),
-//! the endpoints it serves and needs (comma lists, `-` for none), the
-//! directory of the image when it is not `/fat` (an image an applied package
-//! brought is in `/pkg/APPS`; the manager spawns `dir/image`), and whether
-//! its image is on the volume. `main.rs` reads them into [`Row`]s.
-//!
-//! The plan is whole only when every component fit the tree: the kernel
-//! writes `components/rows` last, and only then. A plan that is not
-//! whole is [`EventKind::ViewRejected`] as a whole, and the rows read are
-//! used: a component that is missing is not started, none is started with
-//! a shorter `needs` list than its row's.
-//!
-//! `serves` are the endpoints the row holds the serving half of, `needs` the
-//! endpoints it holds the calling half of or may import. There is no
-//! `depends_on` key in the topology: **a dependency is a consequence of
-//! authority.** A component depends on every listed component that serves an
-//! endpoint it needs; a need nobody listed serves (the kernel serves it, or
-//! the server is not started) is no dependency. The start order is the view's
-//! order, moved only as far as the dependencies require (a stable
-//! topological sort); components on a cycle cannot be ordered and are
-//! [`EventKind::Blocked`], not started.
-//!
-//! # Lazy rows
-//!
-//! A `lazy` row (`start = "lazy"`) is [`State::Dormant`] after [`Tree::load`];
-//! [`Tree::wake`] makes it `Wanted` and the next [`Tree::tick`] starts it. A
-//! dependent does not wait for a dormant row (its call wakes it). A clean end
-//! makes the row dormant again, whatever its `restart`; a failure is any
-//! component's.
-//!
-//! # The tree
-//!
-//! One supervisor (the manager) over the components, like Erlang/OTP's
-//! `one_for_one` and `rest_for_one` strategies, with two deliberate
-//! differences: the restart intensity is counted **per component** (as the
-//! kernel's supervisor it replaces counted it, and as systemd's
-//! `StartLimitBurst` does), so one flapping service cannot spend the budget
-//! of the others; and a restart is paced, each one after the first in a window
-//! waiting `cooldown` after the previous one.
-//!
-//! * **Strategy, from the failure contract.** The contract is the strongest
-//!   `#[on_failure(..)]` among the ops of the interfaces the component serves
-//!   ([`Host::contract`]). A server that declares nothing promises nothing
-//!   about its callers surviving it, so its dependents are restarted behind it
-//!   ([`Strategy::RestForOne`]: stopped, and started again after it, in
-//!   order). A declared `restart`, `degrade` or `safe_state` is that promise
-//!   (callers ask again, are refused, or find the effect safe): only the
-//!   component itself is restarted ([`Strategy::OneForOne`]).
-//! * **`escalate` is not restarted here.** The failure is handed up; the
-//!   manager is the root, so it records it ([`EventKind::Escalate`]), stops
-//!   the component's dependents and leaves the component down. A
-//!   `safe_state` failure is recorded ([`EventKind::SafeState`]) before the
-//!   restart; driving the effect to its safe state is the device path's.
-//! * **Whether a restart happens at all** is the row's `restart` key, as
-//!   systemd's `Restart=`: `on-failure` restarts a failure (non-zero exit,
-//!   a fault, a stop request, a spawn that was refused), not a clean exit;
-//!   `always` restarts a clean exit too; `no` restarts nothing.
-//! * **Intensity.** At most `burst` restarts within `interval` per component;
-//!   the failure after that is final ([`EventKind::GiveUp`]): the component
-//!   stays down, and so do the ones that depend on it ([`EventKind::Blocked`]).
-//!   A restart older than the interval no longer counts.
-//!
-//! Every start, restart, clean end, give-up, escalation and refusal is one
-//! [`Event`] given to [`Host::record`].
+//! The plan is whole only when the kernel has written `components/rows` last. A partial plan is [`EventKind::ViewRejected`].
+//! A dependency is an endpoint one row needs and another serves. A cycle is [`EventKind::Blocked`].
+//! A dormant row is not waited on. A clean end makes a lazy row dormant again, whatever its `restart`.
+//! Intensity is per component. The first restart in a window is immediate. Later ones wait `cooldown`.
+//! A server that declares no failure contract restarts its dependents ([`Strategy::RestForOne`]). `escalate` is not restarted here.
 
 use azos_idl::OnFailure;
 

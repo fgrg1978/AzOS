@@ -1,28 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A task's capability table, over a slice the kernel carved from the task's
-//! grant. The slot is the main kernel's: 128 bits, the hot word of
-//! `azos_abi::cap::slot_word` (kind, rights, generation, resource) and the
-//! extension word (the badge of a v2 call; nothing here writes it, the
-//! layout is kept so a topology and a capability mean the same on both
-//! kernels). Handles are `azos_abi::cap::CapHandle`, the same 32-bit
-//! packing.
-//!
-//! The rules are the main kernel's, from one place (`slot_word::check`,
-//! `slot_word::next_generation`): a handle is checked for occupancy,
-//! generation, kind and rights in that order; a freed slot keeps its
-//! generation and the next grant takes the next one. A slot parked at the last
-//! generation restarts at once here: no warrant names another table's slot.
+//! A task's capability table, carved from its grant. A handle is checked for occupancy, generation, kind, then rights. A freed slot keeps its generation. A slot parked at the last generation restarts at once: no warrant names another table's slot. The extension word is the v2 badge. Nothing here writes it.
 
 use azos_abi::cap::{slot_word, CapHandle, CapPerms, CapType};
 
-/// One slot: 128 bits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct CapSlot {
-    /// `slot_word`'s word.
+    /// Kind, rights, generation, resource.
     pub hot: u64,
-    /// The extension word.
+    /// v2 call badge. Unwritten here.
     pub ext: u64,
 }
 

@@ -1,19 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for the death hook of `crates/core/sched/src/domain.rs`
-//! (`end_member`, Kconfig DOMAIN_DEATH_NOTICE): the hook is told once, when the
-//! last member of a Domain exits and never for a thread's exit, with the exit
-//! code; the code is kept for a binder that comes late and does not outlive the
-//! Domain.
-//!
-//! **Canaries.** `death-notice-on-thread-exit-canary`: every member's exit
-//! tells, and `a_domains_end_is_told_once_and_a_threads_exit_is_not` goes red.
-//! `domain-last-member-snapshot-canary`: the last member is decided on the
-//! member count as read, and
-//! `two_members_exiting_at_once_are_one_last_member_and_one_notice` goes red.
-//! `domain-exit-code-through-get-canary`: the code is read through the live
-//! check, and `the_exit_code_outlives_the_last_leave_until_the_slot_is_taken_again`
-//! goes red.
+//! Told once, when the last member exits, never for a thread's exit. The code is kept for a late binder and does not outlive the Domain.
+//! `death-notice-on-thread-exit-canary`: every member's exit tells, and `a_domains_end_is_told_once_and_a_threads_exit_is_not` goes red.
+//! `domain-last-member-snapshot-canary`: the last member is decided on the member count as read, and `two_members_exiting_at_once_are_one_last_member_and_one_notice` goes red.
+//! `domain-exit-code-through-get-canary`: the code is read through the live check, and `the_exit_code_outlives_the_last_leave_until_the_slot_is_taken_again` goes red.
 
 use crate::domain::{self, Key};
 use crate::domain_tests::serial;
@@ -35,7 +25,6 @@ fn armed() {
     let _ = told();
 }
 
-/// A member's exit as the exit path makes it: counted out, then told.
 fn exit(k: Key, code: i32) -> bool {
     let last = domain::depart(k);
     domain::end_member(k, last, code);

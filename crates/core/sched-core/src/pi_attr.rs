@@ -1,21 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Order of scheduling attributes: what the wait graph compares and what the
-//! priority ceiling computes an effective priority with. No statics, locks,
-//! or limits.
+//! Most urgent first: `Stop > Dl > Rt > Fair > Idle`.
+//! Inside `Dl`, the earlier deadline. Inside `Rt` and `Fair`, the lower `prio`.
 
-/// What the wait graph compares. Most urgent first: `Stop > Dl > Rt > Fair > Idle`.
-/// Inside `Dl`, the earlier deadline; inside `Rt` and `Fair`, the lower priority
-/// number (for `Fair`, the heavier EEVDF weight a waiter lends its owner).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PiAttr {
     Idle,
-    /// Fair (EEVDF) priority level, lower number heavier weight.
     Fair { prio: u8 },
-    /// Real-time priority, lower number more urgent.
     Rt { prio: u8 },
-    /// Deadline class, absolute deadline in nanoseconds of the monotonic clock.
-    /// A boosted owner inherits this deadline.
+    /// Absolute deadline, nanoseconds of the monotonic clock.
     Dl { deadline_ns: u64 },
     Stop,
 }
@@ -31,16 +24,13 @@ impl PiAttr {
         }
     }
 
-    /// The more urgent of `self` and `o` (the effective-attribute rule).
     #[inline]
     pub fn max_urgent(self, o: PiAttr) -> PiAttr {
         if o > self { o } else { self }
     }
 
-    /// Integer for the lock-free quiet test ([`quiet_le`]): `rank << 8`, plus
-    /// `255 - prio` in `Rt` and `Fair`, so non-`Dl` order matches [`Ord`].
-    /// `Dl` is [`QUIET_DL`]: its order is the deadline, read on the
-    /// reservation's hart, and [`quiet_le`] never treats either side as quiet.
+    /// `rank << 8`, plus `255 - prio` for `Rt` and `Fair`, so that order matches [`Ord`].
+    /// `Dl` is [`QUIET_DL`]. Its deadline is read on the reservation's hart, and [`quiet_le`] never calls it quiet.
     #[inline]
     pub const fn quiet_key(self) -> u32 {
         match self {
@@ -51,19 +41,17 @@ impl PiAttr {
     }
 }
 
-/// [`PiAttr::quiet_key`] of any `Dl` attribute.
 pub const QUIET_DL: u32 = u32::MAX;
 
-/// `waiter <= owner` on two [`PiAttr::quiet_key`]s; false if either is `Dl`.
-/// `owner + 1` wraps to 0 for a `Dl` owner; a `Dl` waiter (`u32::MAX`) is
-/// below no `owner + 1` (`Stop` is 1024).
+/// `waiter <= owner` on quiet keys, false if either is `Dl`.
+/// A `Dl` owner wraps `owner + 1` to 0. A `Dl` waiter (`u32::MAX`) is below no `owner + 1` (`Stop` is 1024).
 #[inline(always)]
 pub const fn quiet_le(waiter: u32, owner: u32) -> bool {
     waiter < owner.wrapping_add(1)
 }
 
 impl Ord for PiAttr {
-    /// `a > b` iff `a` is more urgent than `b`.
+    /// Greater means more urgent.
     fn cmp(&self, o: &Self) -> core::cmp::Ordering {
         use core::cmp::Ordering;
         match self.rank().cmp(&o.rank()) {

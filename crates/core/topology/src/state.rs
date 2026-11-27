@@ -1,19 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kernel-global topology storage.
-//!
-//! `Topology<'static>` lives in a single static slot, set once during
-//! boot via [`init`] and accessed read-only thereafter via [`get`].
-//!
-//! # Concurrency
-//!
-//! `Topology` is `Sync` (all fields are `Copy` and free of interior
-//! mutability). Once `init` returns successfully, the slot is **immutable**;
-//! repeated `init` calls return `Err(InitError::AlreadyInit)` so a buggy
-//! caller cannot replace a loaded topology mid-run.
-//!
-//! On hardware with multiple CPUs, the BootCpu writes the slot before
-//! AP CPUs come online; AP CPUs only read.
+//! One slot, set once at boot, immutable after [`init`] returns. The boot CPU writes it before the APs read.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU8, Ordering};

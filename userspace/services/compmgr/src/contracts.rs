@@ -1,20 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The failure contracts the IDL declares, by the endpoint the interface is
-//! served on.
-//!
-//! The contract of a service is the strongest `#[on_failure(..)]` among the
-//! ops of its interface ([`OpInfo::on_failure`]): the table below names the
-//! interfaces a ring-3 component serves on an endpoint of the signed
-//! topology, and the op tables come straight from the generated
-//! `<Name>Idl::OPS`, so a contract changed in the interface is the contract
-//! the manager acts on. An endpoint not listed has no interface here: no
-//! contract.
-//!
-//! `tests/host/topology-tests` (`compmgr_contracts`) fails when an endpoint
-//! the signed topology serves is neither listed here nor named there as one
-//! without an IDL interface, so a new served interface cannot silently fall
-//! back to `rest_for_one`.
+//! Strongest `#[on_failure(..)]` of the interface served on that endpoint. An endpoint not listed has no contract here, and must not fall back to `rest_for_one`: the `compmgr_contracts` host test fails if a served endpoint is unlisted.
 
 use azos_idl::{OnFailure, OpInfo};
 

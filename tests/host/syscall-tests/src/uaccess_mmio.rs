@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for a user device window used as a buffer (front
-// uaccess-mmio-buffer). A task that holds a `Device` capability maps its
-// registers with `DOMAIN_MMIO_MAP` (`phys_map::map_user`, a
-// `PagePerms::USER_MMIO_*` leaf) and can pass that VA to `read`, `write` or
-// any call taking a buffer. The walk used to accept the leaf: USER and R/W
-// are set. The copy then went through `addr::phys_to_virt` of a device frame,
-// and the kernel's map of RAM does not hold that frame. On aarch64 and x86_64
-// the access is a fatal kernel page fault. On riscv64 it lands on whatever
-// VA == PA maps in the task's table. Here the "device frame" is a host page
-// outside the PMM arena, so the old code reads and writes it instead of
-// faulting, and the tests see that.
-//
-// Canary `uaccess-mmio-canary` (`vmm::kernel_reaches` answers `true`): both
-// tests fail.
+// A device window passed as a buffer must not be copied through the RAM map.
+// Canary `uaccess-mmio-canary`: `vmm::kernel_reaches` answers `true` and both tests fail.
 
 use super::harness::serial;
 use azos_arch::mmu::PAGE_SIZE;

@@ -1,29 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The interfaces the kernel hosts, served from endpoints (D6 part A).
-//!
-//! A task that holds a capability to a kernel-hosted endpoint
-//! (`azos_ipc::endpoint::kernel_endpoint_cap`) calls it like any endpoint:
-//! `SYS_IPC_CALL` with a `MsgDesc` request, or the register form
-//! `SYS_IPC_CALL` (the request's four words in `a1..a4`, the reply's in
-//! `a0..a3`). The kernel does not queue the call or switch to another task: it
-//! decodes the request, runs the interface's implementation on the caller's
-//! own stack and writes the reply (bounded, allocation-free: real-time safe).
-//!
-//! What the implementation is told of the caller ([`Caller`]):
-//!
-//! * the **badge** of the capability the call went through: the resource it
-//!   stands for (a pin, a bus and an address, a wheel pair, a partition: each
-//!   interface says), stamped from the signed topology and not the holder's to
-//!   change;
-//! * its **rights**, the op classes: `READ` observes, `WRITE` acts, `EXEC`
-//!   controls. [`Caller::allows`] is the one check an op makes before it
-//!   touches anything, and it applies the containment rule (a contained system
-//!   refuses the acting class, observation stays live).
-//!
-//! The IDL's generated `<Name>Idl::dispatch` is the decoder, so a ring-3 driver
-//! that serves the same trait from its own endpoint is called with the same
-//! bytes.
+//! Runs on the caller's stack. No queue and no switch. The badge is stamped from the signed topology. [`Caller::allows`] is the check before an op touches anything. Containment refuses the acting class. Observation stays live.
 
 use azos_abi::cap::CapHandle;
 use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};

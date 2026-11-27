@@ -1,27 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The user principal in the built-in (shipped) topology.
-//!
-//! `apply_principal` gives a task the principal its row's CLASS declares. Until
-//! the `session` class existed no shipped class declared anything but `system`,
-//! so no task ever ran as a user and no one could mint a declassification
-//! warrant. These tests read the topology every board and QEMU image is built
-//! from (`default_minimal`, which `topo_emit` writes out as SCHED.TOM and
-//! CAPS.TOM):
-//!
-//! * the interactive shell row sits in the one class whose principal is `user`;
-//! * that class is the only shipped class that declares a principal other than
-//!   `system`, and the shell is its only row (a service in it would be labelled
-//!   as the human);
-//! * the shell's declared priority is inside the class's range, so
-//!   `resolve` applies it (and with it `apply_principal`) unchanged;
-//! * the class survives the emit -> parse round trip with its principal, so a
-//!   signed SCHED.TOM carries it.
-//!
-//! **Canaries.** Move `SH.ELF` back to `best_effort` in `builder.rs`: the first
-//! test is red. Set the `session` class's principal to `System`: the first and
-//! the third are red. Drop the `principal` line from `emit_sched`: the third is
-//! red.
+//! `apply_principal` gives a task the principal its row's CLASS declares. The interactive shell is the one shipped class whose principal is `user`, and that class's only row. Its priority stays inside the class range, and the class survives emit then parse.
 
 #[allow(dead_code)]
 #[path = "../../../../crates/core/sched/src/class.rs"]

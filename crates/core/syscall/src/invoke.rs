@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `SYS_INVOKE` (D6): the one call for every operation on an object the
-//! caller holds a handle to. The wire format, the register and descriptor
-//! forms and the self handles are in `azos_abi::invoke`.
-//!
-//! This file is the entry: it decodes the op word, gathers the op's words
-//! (from `a2..a5`, or from a `MsgDesc` in the caller's memory), reads the type
-//! of the handle and gives the op to the family that owns that type. The
-//! families are the typed handlers that existed as calls of their own; an op
-//! here is the same body behind a handle, so its capability check, its limits
-//! and its records are the ones the call had.
-//!
-//! Replies. The register form returns up to four words in `a1..a4`
-//! ([`SyscallOut`]); a call that replies nothing leaves those registers as the
-//! caller passed them. The descriptor form writes the reply words back into
-//! the descriptor and sets its `n_words`.
+//! Decodes the op word and hands it to the family that owns the handle's type.
+//! A register-form reply that writes nothing leaves `a1..a4` as the caller passed them. The descriptor form writes the reply back and sets `n_words`.
 
 use azos_abi::cap::{ty, CapHandle, CapPerms, CapType};
 use azos_abi::error::Status;

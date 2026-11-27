@@ -1,18 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A kernel task that makes the calls a kernel component has for a ring-3
-//! server, so that a client waits for the answer with a timer.
-//!
-//! The kernel's endpoint call (`azos_syscall::kcall`) waits for the server for
-//! as long as it takes, and the component's callers are tasks on their own
-//! syscall paths. The task owns the server's capabilities (the component's
-//! `run` makes the call from its table), makes one call at a time, and a
-//! client waits for it for at most the budget it names: a server that is alive
-//! and not answering costs a client that budget, never more. The slot's rules
-//! (`azos_devif::call_slot`) are checked on the host.
-//!
-//! A client that is more urgent than the task lends it its priority while it
-//! waits, and takes it back however it leaves.
+//! One call at a time, from the component's own table. A client waits at most the budget it names. A more urgent client lends its priority for the wait and takes it back however it leaves.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 

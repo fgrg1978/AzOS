@@ -1,21 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for what a futex call does under the futex table's lock, which it
-// holds with interrupts off and which an interrupt may take: it faults no page
-// in, and it does not spin on the region table.
-//
-// * The look at a private word reads what is resident. A word on a page not
-//   committed answers "not now" with nothing allocated; the settle, with no
-//   lock held, commits it, and the look then reads it. Canary
-//   `futex-look-faults-canary` (a look that faults the page in) commits under
-//   the look.
-// * A hart that holds the table never spins on the region table. The holder of
-//   the region table, with interrupts on, takes an interrupt that wakes a
-//   futex and spins on the table: with the table's holder spinning on the
-//   region table, neither ever moves. Here two threads stand in for the harts,
-//   and the region table's holder is parked by the word hook, where the
-//   interrupt would land. Canary `memobj-word-spin-canary` deadlocks, which the
-//   test reads as its bound passing.
+// Under the futex table's lock (interrupts off) a call faults no page in and does not spin on the region table.
+// Canary `futex-look-faults-canary`: a look that faults the page in commits under the look.
+// Canary `memobj-word-spin-canary`: the holder of both tables deadlocks, which the test reads as its bound passing.
 
 use super::harness::serial;
 use azos_ipc::memobj::{

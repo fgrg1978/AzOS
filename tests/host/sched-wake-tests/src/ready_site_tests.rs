@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `Task::ready_site` names the site that made a task ready and the hart it
-//! ran on, for every hart below `NR_CPUS` (the field used to hold a hart in
-//! four bits, so hart 16 read as hart 0).
+//! A hart in four bits read hart 16 as hart 0. The tag holds every hart below `NR_CPUS`.
 
 use crate::task::{ready_site, Task};
 use core::sync::atomic::Ordering;

@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! CPU hotplug policy (`crates/core/sched/src/hart_set.rs`, Kconfig
-//! `CPU_HOTPLUG`): which CPU may leave and join, who takes its work, and a
-//! model of the offline sequence driven by those decisions.
-//!
-//! Canary (three buckets). Discriminates: `rt_cpu_is_refused`,
-//! `isolated_cpu_is_refused` and `pinned_task_refuses_the_change` fail if the
-//! refusal is dropped or reordered behind the prefix test; the model's
-//! `no_task_lands_on_the_offline_cpu` fails if the takeover could name the
-//! CPU going down. Does not discriminate: the reason names (documentation).
+//! Which CPU may leave, who takes its work, and a model of the offline sequence. An RT CPU, an isolated CPU, or a pinned task refuses the change. The takeover must not name the CPU going down.
 
 #[allow(dead_code)] // the boot-time half of the file (`stranded`) is the wake tests'
 #[path = "../../../../crates/core/sched/src/hart_set.rs"]

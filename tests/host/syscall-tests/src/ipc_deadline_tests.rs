@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// The deadline a call carries (`ipc_deadline::check`): refused before it is
-// queued when it has passed, with a decision record; a clock the kernel does
-// not serve is refused.
-//
-// The record half is the point: a test that only checked the return code
-// would pass with `record` deleted. Each case reads the ring back, keyed by a
-// tid no other test uses, so a concurrent test's records cannot satisfy it.
+// A call whose deadline has passed is refused before it is queued, with a decision record. A clock the kernel does not serve is refused. Each case reads the ring back under a tid no other test uses.
 
 use super::harness::serial;
 use crate::ipc_deadline::{

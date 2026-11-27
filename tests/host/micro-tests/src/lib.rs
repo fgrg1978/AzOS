@@ -1,19 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the micro kernel (`micro/`).
-//!
-//! The kernel's decisions are pure over [`Hw`](azos_micro::kernel::Hw), so
-//! the suite runs the real [`Kernel`](azos_micro::kernel::Kernel) over a fake
-//! machine: the topology the QEMU image ships is parsed and admitted, tasks
-//! are booted, and syscalls are issued as the running task would issue them
-//! (registers in its frame, then `syscall()`). What the host cannot see is
-//! the CSRs and the trap assembly; those are the QEMU gate's (open_issues).
-//!
-//! The host is 64-bit and the micro kernel's words are 32 bits, so a test
-//! never stands in for a width: layouts are checked by the `const`
-//! assertions the rv32 build evaluates (`sc.rs`, `captable.rs`,
-//! `kernel.rs`), and here by summing field widths (`abi-tests` does the
-//! same for the wire structs).
+//! The host is 64-bit and the micro kernel's words are 32. Layouts are the rv32 `const` asserts, and field widths summed here.
 
 #![allow(clippy::all)]
 

@@ -1,150 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Domains: the unit that owns a capability table, a
-//! memory charge and a security boundary. A task is a thread of execution;
-//! the domain is what its threads share.
-//!
-//! Every task belongs to exactly one domain, named by a [`Key`] kept in
-//! `Task::domain`. A task created on its own (a spawn, a fork, a kernel task)
-//! gets a fresh domain, a child of its creator's (see "Subtree policy"); a
-//! thread joins its creator's (`TaskInit::domain`).
-//! The domain lives until its last member has gone, then its slot is free for
-//! the next one under a new generation, so a key held past its domain's end
-//! answers "no domain" instead of naming the successor.
-//!
-//! What lives here, and who reads it:
-//!
-//! * the capability table: `azos_caps::cap_store` indexes its tables by
-//!   [`index`] (one table per domain slot, wiped when the last member exits),
-//!   so a thread, an exec'ing thread that takes its process over, and the
-//!   process id all reach one table with no hand-over;
-//! * the frame budget ([`PageBudget`]): charged by brk, mmap, page tables, shm
-//!   and fork, whichever thread of whichever Domain runs the call;
-//! * the kernel-memory ledger ([`KmemBudget`], KMEM-CHARGE): what the kernel
-//!   keeps for the domain (its capability table, endpoint queues, MemObj
-//!   metadata, page tables grown at run time), charged per object class and
-//!   bounded by the row's `kmem_kib`; a charge past the limit is refused and
-//!   leaves a `kmem-charge` decision record;
-//! * the pressure Port ([`PressureBind`]): where the reclaim task tells the
-//!   Domain its frame budget changed level (`azos_mm::budget::Pressure`),
-//!   bound by `PORT_BIND` with `PORT_SRC_PRESSURE`. This file only holds the
-//!   reference; `azos_ipc` depends on this crate, so the task that queues the
-//!   event (`kernel/src/tasks/reclaim.rs`) is where both are in sight;
-//! * the write ledger ([`add_written`]): the bytes of block writes the device
-//!   completed for the Domain (`azos_drv_block::write_observer::account`, fed
-//!   by the request layer's completion), the storage side of its energy cost
-//!   (flash wear and write power) as the entries counters are the kernel side;
-//!   the `metrics/storage` subtree publishes them;
-//! * the memory policy (`mem = "locked"`);
-//! * the resource partition (`partition_id`, [`set_partition`], read by
-//!   [`partition_of`]): the hardware tag the Domain's tasks run under (Ssqosid
-//!   `srmcfg`, MPAM PARTID, RDT CLOS; `azos_sched::qos` writes it on every
-//!   context switch). Set from the task row's `partition_id`, inherited by a
-//!   child Domain, 0 (the default partition) otherwise. Atomic, not in
-//!   [`State`]: the switch path of any hart reads it;
-//! * hooks with no logic yet, each named for the decision that fills it:
-//!   `owner_root` (the user root warrant id; 0 for the system), `vm`
-//!   (reserved), `measurement` (DICE);
-//! * the parent link and the subtree policy (below).
-//!
-//! # Subtree policy (SUBTREE-POLICY)
-//!
-//! A Domain created by a task of another Domain is that Domain's **child**
-//! ([`create_child`]; a spawn and a fork are, a kernel task is a root). A
-//! topology `[policy.NAME]` row binds [`Limits`] to the Domain of the task row
-//! it names ([`set_policy`]): with `scope = "self"` they bind that Domain, with
-//! `scope = "subtree"` they bind it and every Domain beneath it. A limit only
-//! narrows: [`check_create`] refuses what the actor's own limits, or the
-//! subtree limits of any ancestor, refuse, whatever the actor was granted.
-//!
-//! **The walk is bounded: at most [`WALK_MAX`] = 8 ancestors.** A bound must
-//! not be a hole, so the chain is kept within it by construction instead of
-//! failing a deep process tree: a Domain created under one already
-//! [`WALK_MAX`] levels deep is attached to that Domain's parent, and the
-//! limits that parent's subtree carried are folded into the new Domain's
-//! `floor`, which the walk applies as part of the Domain itself. The same
-//! fold runs when a Domain ends with children (its last member leaves): they
-//! are re-attached to its parent and take its subtree limits with them, so a
-//! limit outlives the Domain that carried it and an orphan does not escape.
-//! The cost is a scan of the table when a Domain with children ends.
-//! An ancestor's depth is reported in a refusal as it stands when the
-//! refusal is made (0 = the actor's own words, a folded limit included).
-//!
-//! # Kernel entries by case
-//!
-//! Every native syscall is a syscall for one of two foundational reasons (its
-//! case, `azos_abi::syscall_nr::syscall_case`: authority, or block/wake). The
-//! one prologue of the trap layer (`kernel/src/trap`) calls [`enter`] for each,
-//! which counts the entry in the Domain's [`ENTRY_SLOTS`] counters (Kconfig
-//! `DOMAIN_ENTRY_COUNTERS`; slot 0 holds the calls with no case: a Linux
-//! task's, which `seccomp` rules). [`entries`] reads them back: the
-//! kernel-fault report prints what a task did with the kernel before it died,
-//! and the `metrics/syscalls` subtree of the introspection tree publishes them
-//! ([`slot_entries`]): kernel entries per operation is the measure of the
-//! principle that a syscall is for changing authority or for sleeping.
-//! Plain relaxed atomics, written without [`LIFECYCLE`].
-//!
-//! # The pledge (`DOMAIN_PLEDGE`)
-//!
-//! A Domain also holds a **pledge mask** (`azos_abi::invoke::PLEDGE_*`): which
-//! cases, and which op classes of `SYS_INVOKE`, its members may still ask the
-//! kernel for. A program sets up with all of it (it opens, looks up, maps),
-//! then narrows the mask to what its steady state does; [`pledge_narrow`] is the
-//! only setter and only clears bits, so no member can widen what any member
-//! narrowed. A Domain created beneath another starts with its creator's mask
-//! ([`create_child`]); `exec` keeps it. A call outside the mask is not run: the
-//! prologue's [`enter`] says so, the call answers `Denied`, and the refusal is
-//! a `pledge` decision record (`Rule::Pledge`, its subject the calling task and
-//! its action word naming the [`Door`] the call came through), a durable
-//! receipt the first time a mask refuses a bit and a ring record after that (a
-//! loop of refused calls must not flood the medium). This is the per-Domain half of
-//! what a task may call: `seccomp` is per task and fixed by the image, the
-//! pledge is per Domain and chosen by the program, and either one refusing
-//! ends the call. That holds for the operations a `SYS_RING_ENTER` runs in the
-//! kernel as much as for the traps: the ring is one trap of case block/wake,
-//! but each of its entries stands for a typed call, and [`admit`] asks the mask
-//! about that call's bit before the entry runs (the ring's owner's Domain, so
-//! the SQ poller is bound the same).
-//!
-//! # Concurrency
-//!
-//! `gen`, `live`, the parent link, the child count and the three policy words
-//! change under [`LIFECYCLE`] (and are read without it: single words, and a
-//! fold narrows the child before the Domain it came from is marked free); the
-//! rest of a domain is
-//! written while it is being created (by the creator, before any member
-//! runs) and afterwards by its members. **The budget is atomic**
-//! (`azos_mm::budget::PageBudget`): [`charge`] is a compare-and-swap loop, so
-//! charges from different harts, and from other Domains (a MemObj MOVE charges
-//! the receiver from the sender's thread; the last reference to an object gives
-//! its charge back to the holder from whichever task drops it), can neither pass
-//! the limit together nor lose an update. A discharge takes effect at once, from
-//! any context. `LIFECYCLE` is a leaf but for `pressure_port`, which
-//! `create_child` clears under it (a leaf beneath `LIFECYCLE`: nothing holding
-//! it takes `LIFECYCLE`); it is never taken around any other lock.
-//! (`table_hook` charges without the group's memory lock, which is now safe.)
-//!
-//! **Lock order for the kernel-memory ledger.** Neither ledger has a lock:
-//! [`kmem_charge`] is a compare-and-swap loop on atomics and `get` is lock-free
-//! (`LIFECYCLE` is not taken), so charging can never wait for a lock a caller
-//! holds. What can wait is the REFUSAL's decision record: it is lock-free
-//! into the ring, but with durable refusals (Kconfig
-//! `DECISION_REFUSALS_DURABLE`) it goes on to the sink, which pushes to the
-//! logger and flushes to the medium, as for every `Refuse` record. So the rule
-//! for a caller is: **charge before taking a spinlock, never under one**, and
-//! on a failure found under the lock, release it first, then discharge. The
-//! capability store claims a table before it locks it (`claim_table`), the
-//! endpoint pool charges before `ENDPOINTS` (`KmemPrecharge`) and MemObj
-//! before `MEMOBJS` (`charge_region`). A DISCHARGE is two atomic subtractions
-//! and writes nothing, so it may run from under any lock and any context. The
-//! budget is therefore a leaf in every order: nothing is ever taken while it
-//! is held, because it is never held.
-//!
-//! A key's generation is 16 bits: a slot reused 65,535 times can name a key
-//! of a dead domain again, the same class of acceptance as the 2^32 TID wrap.
-//!
-//! This file has no dependency on the task table, a hart or the scheduler, so
-//! `tests/host/sched-wake-tests` compiles it unchanged.
+//! A slot's generation moves on when its last member leaves, so a stale key does not name the next domain. The generation is 16 bits and can collide after 65535 reuses.
+//! The ancestor walk stops at [`WALK_MAX`]. A child past that hangs off the grandparent, and the skipped subtree limits fold into `floor`.
+//! [`pledge_narrow`] only clears bits. Charge kernel memory before taking a spinlock: a durable refusal record can block. A discharge is two atomic subtracts and may run under any lock.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -158,81 +16,57 @@ use azos_sync::spinlock::SpinLock;
 
 use crate::task::MAX_TASKS;
 
-/// Most domains alive at once. One per task slot: a domain needs a member, a
-/// member needs a slot, so a task that got its slot always finds a domain.
+/// A task that got a slot always finds a domain: one domain slot per task slot.
 pub const DOMAINS_MAX: usize = MAX_TASKS;
 
-/// A domain's name: its table index in the low 16 bits and its generation in
-/// the high 16. `0` ([`NONE`]) is no domain.
+/// Index in the low 16 bits, generation in the high 16. `0` is no domain.
 pub type Key = u32;
 
-/// No domain: a slot that holds no task, a key already ended.
 pub const NONE: Key = 0;
 
 const INDEX_BITS: u32 = 16;
 const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
 const _: () = assert!(DOMAINS_MAX <= (INDEX_MASK as usize) + 1);
 
-/// [`Domain::mem_policy`] bit: `mem = "locked"`, refused `SYS_FOREIGN_FORK`
-/// and the demand reservation.
+/// `mem = "locked"`. Refuses `SYS_FOREIGN_FORK` and the demand reservation.
 pub const MEM_LOCKED: u8 = 1;
 
-/// Counters per Domain: slot 0 for calls with no case, slots `1..=CASES` by case.
+/// Slot 0 counts calls with no case. Slots `1..=CASES` are the cases.
 pub const ENTRY_SLOTS: usize = CASES + 1;
 
-/// How many ancestors [`check_create`] looks at. The chain is kept within it
-/// by construction (module doc), so nothing a deeper tree binds is out of
-/// sight of the walk.
 pub const WALK_MAX: usize = 8;
 
-/// What a subtree policy row may forbid a Domain to create (CAPS.TOML format
-/// 7 `[policy.NAME]`). [`Limits::NONE`] forbids nothing and is the identity
-/// of [`Limits::narrow`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// `create_endpoints`: may it create endpoints?
     pub create_endpoints: bool,
-    /// `create_ports`: may it create ports?
     pub create_ports: bool,
-    /// `memobj_max_pages`: the largest MemObj, in 4 KiB pages. 0 = no ceiling.
+    /// Largest MemObj in 4 KiB pages. 0 means no ceiling.
     pub memobj_max_pages: u32,
 }
 
-/// One creation a Domain asks for: what [`check_create`] judges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Create {
-    /// `DOMAIN_CREATE_ENDPOINT`.
     Endpoint,
-    /// `DOMAIN_CREATE_PORT`.
     Port,
-    /// `SYS_MO_CREATE`, of this many 4 KiB pages. A request that does not
-    /// state the size (a clone of an object, size 0 = the source's) is asked
-    /// as `u32::MAX`, so a ceiling refuses it.
+    /// Page count. A clone that does not state a size is passed as `u32::MAX`, so a ceiling refuses it.
     MemObj(u32),
 }
 
-/// The door a call met the pledge mask at: bit 8 of the `action` word of a
-/// `pledge` record (its low byte is what the mask did, 0: refused with the
-/// error), so one rule tells a trapped call from an `io_ring` entry.
+/// Bit 8 of a `pledge` record's `action` word. The low byte is what the mask did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Door {
-    /// The trap's prologue ([`enter`]).
     Trap = 0,
-    /// An `io_ring` entry ([`admit`]).
     Ring = 1,
 }
 
 impl Door {
-    /// The `action` word of a `pledge` record that refused a call at this door.
     pub const fn refused(self) -> u64 {
         (self as u64) << 8
     }
 }
 
 impl Create {
-    /// The `action` word of a `subtree-policy` record: the kind in the low
-    /// byte (1 endpoint, 2 port, 3 MemObj)
-    /// and, for a MemObj, the pages asked in the bits above it.
+    /// Low byte: 1 endpoint, 2 port, 3 MemObj. Pages sit above that.
     pub const fn action(self) -> u64 {
         match self {
             Create::Endpoint => 1,
@@ -243,11 +77,9 @@ impl Create {
 }
 
 impl Limits {
-    /// No limit.
     pub const NONE: Self = Self { create_endpoints: true, create_ports: true, memobj_max_pages: 0 };
 
-    /// Both limits at once: what neither allows is refused. A ceiling of 0 is
-    /// none, so the smaller nonzero one holds.
+    /// A ceiling of 0 means none, so the smaller nonzero ceiling holds.
     pub const fn narrow(self, o: Self) -> Self {
         let pages = match (self.memobj_max_pages, o.memobj_max_pages) {
             (0, b) => b,
@@ -261,7 +93,6 @@ impl Limits {
         }
     }
 
-    /// Do these limits refuse `what`?
     pub const fn refuses(self, what: Create) -> bool {
         match what {
             Create::Endpoint => !self.create_endpoints,
@@ -270,8 +101,7 @@ impl Limits {
         }
     }
 
-    /// Bit 0: no endpoints. Bit 1: no ports. Bits 32..: the ceiling. All zero
-    /// is [`Limits::NONE`], what a fresh Domain's words hold.
+    /// Bit 0: no endpoints. Bit 1: no ports. Bits 32..: the ceiling. Zero is [`Limits::NONE`].
     const fn pack(self) -> u64 {
         (!self.create_endpoints as u64) | (!self.create_ports as u64) << 1 | (self.memobj_max_pages as u64) << 32
     }
@@ -281,21 +111,15 @@ impl Limits {
     }
 }
 
-/// A refused creation: whose limit refused it. What the `subtree-policy`
-/// record carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refusal {
-    /// The Domain whose words hold the limit (the actor's own, or an ancestor).
     pub policy: Key,
-    /// Levels above the actor: 0 = the actor's own limits.
+    /// 0 means the actor's own limits.
     pub depth: u8,
-    /// [`Create::action`] of the refused creation.
     pub action: u64,
 }
 
-/// A Domain's pressure Port: the packed `(index, generation)` reference of the
-/// Port, the epoch of its slot (`azos_ipc::port::port_ref_epoch`, which tells
-/// two incarnations of a wrapped slot apart) and the key the event carries.
+/// `epoch` separates two incarnations of a wrapped port slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PressureBind {
     pub port: u32,
@@ -303,14 +127,12 @@ pub struct PressureBind {
     pub key: u64,
 }
 
-/// The fields only a domain's own members write.
+/// Written only by the domain's own members.
 struct State {
     mem_policy: u8,
-    /// D10 (multi-user): the user root warrant id; 0 for the system.
+    /// User root warrant id. 0 is the system.
     owner_root: u32,
-    /// Reserved: the virtual-machine context, when a domain is a guest.
     vm: Option<u32>,
-    /// DICE: the measurement of the image the domain started from.
     measurement: [u8; 32],
 }
 
@@ -326,73 +148,39 @@ impl State {
 }
 
 struct Domain {
-    /// Generation of the current or last occupant, 1..=0xFFFF (0 = never used).
     gen: AtomicU32,
-    /// Live members; 0 = free.
     live: AtomicU32,
-    /// Members counted out by [`depart`] that have not [`leave`]n yet.
     departing: AtomicU32,
-    /// The frame budget: atomic, shared by every hart that charges the Domain.
     budget: PageBudget,
-    /// The kernel-memory ledger: atomic, shared like `budget`.
     kmem: KmemBudget,
-    /// The Domain that created this one ([`NONE`]: a root). Names a live
-    /// Domain or none; kept so by [`create_child`] and [`leave`].
     parent: AtomicU32,
-    /// Levels below its root, at most [`WALK_MAX`].
     depth: AtomicU8,
-    /// Live Domains whose `parent` is this one.
     kids: AtomicU32,
-    /// [`Limits`] on this Domain itself (its `self` and `subtree` rows).
     own: AtomicU64,
-    /// [`Limits`] on every Domain beneath it (its `subtree` row).
     down: AtomicU64,
-    /// [`Limits`] folded in from ancestors left out of the chain (module doc);
-    /// they bind this Domain and every Domain beneath it. Survives a
-    /// [`set_policy`]: a new image does not shed what an ancestor imposed.
+    /// Folded limits from ancestors the walk skipped. [`set_policy`] does not clear it.
     floor: AtomicU64,
-    /// Kernel entries counted by case ([`count_entry`]).
     entries: [AtomicU64; ENTRY_SLOTS],
-    /// Bytes of block writes the device completed for it ([`add_written`]).
     written: AtomicU64,
-    /// The pledge mask (`azos_abi::invoke::PLEDGE_*`): bits only ever leave it.
     pledge: AtomicU32,
-    /// The mask bits that have refused a call and left their durable receipt.
     refused: AtomicU32,
-    /// Receipts handed back to the Domain's tasks ([`hand_out`]): the last one's id.
     receipts: AtomicU64,
-    /// The Port told when the frame budget changes level (a lock, not atomics:
-    /// the three words go together, set by a member and read by the reclaim
-    /// task; a leaf lock, taken alone and never around another).
+    /// Three words move together. Leaf lock, never taken around another.
     pressure_port: SpinLock<Option<PressureBind>>,
-    /// Console login: the one-shot grant the `keys` interface's `login` op
-    /// armed for this Domain, `(owner_root of the session it admits, the second
-    /// it lapses at)`. Spent by the next `SPAWN_F_USER` spawn
-    /// ([`take_login_grant`]); a slot reused by another Domain starts without.
-    /// Behind a lock of its own (a leaf, taken alone): two members spawning at
-    /// once must not both take the one grant.
+    /// One-shot `(owner_root, lapse second)`. A reused slot starts without one.
     login_grant: SpinLock<Option<(u32, u64)>>,
-    /// The hardware resource partition its tasks run under ([`set_partition`]).
-    /// Atomic: the context-switch path of any hart reads it ([`partition_of`]).
+    /// Any hart's switch path reads this.
     partition: AtomicU16,
-    /// The mechanism sets a `time-protection` record was written for, one bit
-    /// per set ([`note_time_protection`]).
     tp_noted: AtomicU16,
-    /// `FLAG_*` bits.
     flags: AtomicU32,
-    /// The frame page limit a parent narrowed this Domain to ([`narrow`]; 0:
-    /// none). A row's limit set afterwards (an exec) is held to it.
+    /// 0 means no page cap. An exec's own limit is held to it.
     page_cap: AtomicU32,
-    /// The exit code the Domain's last member ended with ([`exit_code`]).
     exit: AtomicI32,
-    /// The Domain's end was told ([`end_member`]); `exit` holds the code.
     ended: AtomicBool,
     state: UnsafeCell<State>,
 }
 
-// SAFETY: `state` follows the discipline in the module doc (it is not
-// race-free against two members charging at once; that is the budget's
-// pre-existing behaviour); the rest is atomic.
+// SAFETY: `state` is not race-free against two members charging at once (the budget's pre-existing behaviour). The rest is atomic.
 unsafe impl Sync for Domain {}
 
 impl Domain {
@@ -463,34 +251,20 @@ const WAKES_LEN: usize = DOMAINS_MAX.next_power_of_two();
 const _: () = assert!(WAKES_LEN <= (INDEX_MASK as usize) + 1);
 static WAKES: [AtomicU64; WAKES_LEN] = [const { AtomicU64::new(0) }; WAKES_LEN];
 
-/// Wakes of tasks with no Domain (the kernel's own), and those of the Domains
-/// that ended, counted in when their slots were taken again: with the slots'
-/// own counters they make the machine's total ([`wakes_total`]).
+/// Kernel wakes, plus the counters of domains whose slots were reused.
 static WAKES_UNOWNED: AtomicU64 = AtomicU64::new(0);
 static WAKES_ENDED: AtomicU64 = AtomicU64::new(0);
 
-/// Serialises create, join and leave.
 static LIFECYCLE: SpinLock<()> = SpinLock::new(());
 
-/// [`Domain::flags`]: the row declared the Domain a security boundary
-/// (`TaskSpec::security_boundary`). Stored and reported; the kernel acts on it
-/// nowhere yet.
+/// Stored and reported. Nothing in the kernel branches on it yet.
 const FLAG_SECURITY_BOUNDARY: u32 = 1;
-/// [`Domain::flags`]: a handle to the Domain was minted by a relationship (a
-/// spawn's `SPAWN_F_DOMAIN_CAP`, or `DOMAIN_CHILD_CAP`), so none is minted by
-/// one again ([`claim_handle`]).
+/// A relationship already minted a handle. [`claim_handle`] will not mint another.
 const FLAG_HANDLE_MINTED: u32 = 2;
-/// [`Domain::flags`]: its partition has a cache share no other partition
-/// holds (`azos_arch_api::qos::isolation` passed when it was installed).
 const FLAG_ISOLATED: u32 = 4;
-/// [`Domain::flags`]: the Domain is time-protected from every other
-/// time-protected Domain ([`set_time_protection`]).
 const FLAG_TIME_PROTECT: u32 = 8;
-/// [`Domain::flags`]: the row lets the Domain's decision records leave the
-/// machine through a gateway (`TaskSpec::export_decisions`, [`exports_decisions`]).
 const FLAG_EXPORT_DECISIONS: u32 = 16;
 
-/// Table index of `key` (what the capability store indexes its tables by).
 #[inline(always)]
 pub const fn index(key: Key) -> usize {
     (key & INDEX_MASK) as usize
@@ -501,7 +275,6 @@ const fn gen_of(key: Key) -> u32 {
     key >> INDEX_BITS
 }
 
-/// The domain `key` names, if it is still alive.
 #[inline(always)]
 fn get(key: Key) -> Option<&'static Domain> {
     let d = DOMAINS.get(index(key))?;
@@ -509,19 +282,13 @@ fn get(key: Key) -> Option<&'static Domain> {
         .then_some(d)
 }
 
-/// Run `f` on the state of the domain `key` names; `None` for a key that
-/// names none.
 #[inline(always)]
 fn with<R>(key: Key, f: impl FnOnce(&Domain, &mut State) -> R) -> Option<R> {
     let d = get(key)?;
-    // SAFETY: the module doc's single-writer discipline.
+    // SAFETY: single writer, the domain's own members.
     Some(f(d, unsafe { &mut *d.state.get() }))
 }
 
-/// The root of `key`'s tree: the Domain a topology row or the kernel made,
-/// whose spawned children (and theirs) are beneath it. [`NONE`] for a key
-/// that names no live Domain. At most [`WALK_MAX`] steps: the tree is no
-/// deeper.
 pub fn root_of(key: Key) -> Key {
     let mut k = key;
     for _ in 0..=WALK_MAX {
@@ -535,16 +302,12 @@ pub fn root_of(key: Key) -> Key {
     k
 }
 
-/// Create a root domain with one member (the creator of the task that will
-/// hold the key): a kernel task's. `None` when every slot is in use.
+/// `None` when every slot is in use.
 pub fn create() -> Option<Key> {
     create_child(NONE)
 }
 
-/// [`create`] a domain beneath `parent`, the Domain of the task creating it (a
-/// spawn, a fork). A `parent` that names no live domain makes a root. Beneath
-/// a Domain already [`WALK_MAX`] levels deep the new one is attached to that
-/// Domain's parent instead, carrying its subtree limits (module doc).
+/// A dead `parent` makes a root. Past [`WALK_MAX`], the new domain hangs off the grandparent.
 pub fn create_child(parent: Key) -> Option<Key> {
     let _g = LIFECYCLE.lock();
     for (i, d) in DOMAINS.iter().enumerate() {
@@ -556,13 +319,8 @@ pub fn create_child(parent: Key) -> Option<Key> {
             gen = 1;
         }
         // SAFETY: a free domain has no member, so nobody else touches its state.
-        // (A late discharge aimed at the old occupant saturates at zero.)
         unsafe { *d.state.get() = State::new() };
-        // A user's session is a subtree: a Domain created beneath one is the
-        // same user's (`owner_root`, D10). Only the login path ever writes a
-        // non-zero root, and only on the session's own Domain
-        // ([`set_owner_root`]); everything below inherits it here, before the
-        // new Domain is visible.
+        // Inherited here, before the domain is visible. Only login writes a non-zero root.
         if let Some(root) = with(parent, |_, s| s.owner_root) {
             // SAFETY: as above.
             unsafe { (*d.state.get()).owner_root = root };
@@ -577,24 +335,19 @@ pub fn create_child(parent: Key) -> Option<Key> {
         for e in &d.entries {
             e.store(0, Ordering::Relaxed);
         }
-        // What the previous occupant wrote stays in the total.
+        // The previous occupant's bytes stay in the machine total.
         WRITTEN_UNOWNED.fetch_add(d.written.swap(0, Ordering::Relaxed), Ordering::Relaxed);
         WAKES_ENDED.fetch_add(WAKES[i].swap(0, Ordering::Relaxed), Ordering::Relaxed);
         d.pledge.store(get(parent).map_or(PLEDGE_ALL, |p| p.pledge.load(Ordering::Acquire)), Ordering::Relaxed);
         d.refused.store(0, Ordering::Relaxed);
         d.receipts.store(0, Ordering::Relaxed);
-        // A child runs where its creator does until its own row says
-        // otherwise, isolated as much as its creator, and time-protected if
-        // its creator is.
         d.partition.store(get(parent).map_or(0, |p| p.partition.load(Ordering::Relaxed)), Ordering::Relaxed);
         *d.pressure_port.lock() = None;
         *d.login_grant.lock() = None;
         let kept = if cfg!(feature = "tp-group-not-inherited-canary") { FLAG_ISOLATED } else { FLAG_ISOLATED | FLAG_TIME_PROTECT };
         d.flags.store(get(parent).map_or(0, |p| p.flags.load(Ordering::Relaxed) & kept), Ordering::Relaxed);
         d.tp_noted.store(0, Ordering::Relaxed);
-        // A narrowed page limit binds every Domain created beneath (each on
-        // its own, not their sum). Canary `narrow-cap-not-inherited-canary`:
-        // a child starts without it.
+        // Each child gets the cap itself, not a share of it. Canary `narrow-cap-not-inherited-canary`: a child starts without it.
         let cap = if cfg!(feature = "narrow-cap-not-inherited-canary") {
             0
         } else {
@@ -609,8 +362,7 @@ pub fn create_child(parent: Key) -> Option<Key> {
         if let Some(p) = get(parent) {
             let (mut up, mut depth) = (parent, p.depth.load(Ordering::Relaxed) + 1);
             if depth as usize > WALK_MAX {
-                // The bound: leave the parent out of the chain, and keep what
-                // binds beneath it.
+                // Drop the parent out of the chain and fold what it imposed into `floor`.
                 d.floor.store(p.reach().pack(), Ordering::Relaxed);
                 up = p.parent.load(Ordering::Relaxed);
                 depth = WALK_MAX as u8;
@@ -628,10 +380,7 @@ pub fn create_child(parent: Key) -> Option<Key> {
     None
 }
 
-/// One more member in the domain `key` names (`thread_create`). `false`,
-/// nothing changed, when the key names no live domain, or one whose every
-/// member is exiting ([`depart`]): its last member has been told it is the
-/// last, and its table and references are going.
+/// False when the key is dead, or every member is already exiting.
 pub fn join(key: Key) -> bool {
     let _g = LIFECYCLE.lock();
     match get(key) {
@@ -643,15 +392,11 @@ pub fn join(key: Key) -> bool {
     }
 }
 
-/// A member of the domain `key` names has gone without an exit (a creation
-/// refused, a swap's successor leaving its own). `true` when it was the last:
-/// the domain is then free and `key` names none. A key that names no live
-/// domain changes nothing and answers `false`.
+/// True when this was the last member and the domain is now free.
 pub fn leave(key: Key) -> bool {
     leave_as(key, false)
 }
 
-/// [`leave`] for a member whose exit counted it out first ([`depart`]).
 pub fn leave_departed(key: Key) -> bool {
     leave_as(key, true)
 }
@@ -792,7 +537,6 @@ pub fn shared(key: Key) -> bool {
     live(key) > 1
 }
 
-// ── The frame budget ───────────────────────────────────────────────────────
 
 /// Charge `pages` to the budget of the domain `key` names, all or nothing
 /// (`PageBudget::charge`, a compare-and-swap loop). `Some(used)` when charged,
@@ -1028,7 +772,6 @@ pub fn peak(key: Key) -> u32 {
     get(key).map_or(0, |d| d.budget.peak())
 }
 
-// ── The kernel-memory ledger ───────────────────────────────────────────────
 
 /// Charge `bytes` of `class` to the kernel-memory ledger of the domain `key`
 /// names, all or nothing. `false`, nothing charged, and a `kmem-charge`
@@ -1147,7 +890,6 @@ pub fn slot_mem_locked(slot: usize) -> bool {
     })
 }
 
-// ── The subtree policy ─────────────────────────────────────────────────────
 
 /// Bind the limits of the Domain `key` names: `self_row` from its `scope =
 /// "self"` row, `subtree_row` from its `scope = "subtree"` row ([`Limits::NONE`]
@@ -1255,7 +997,6 @@ pub fn check_create(key: Key, what: Create) -> Result<(), Refusal> {
     }
 }
 
-// ── Kernel entries by case, and the pledge ──────────────────────────────
 
 /// The syscall prologue's call: count one entry of `case` (`0`: no case) in the
 /// Domain `key` names. A key that names no domain (a kernel task) counts
@@ -1516,7 +1257,6 @@ pub fn slot_written(slot: usize) -> Option<(Key, [u64; 1])> {
     Some((key, [d.written.load(Ordering::Relaxed)]))
 }
 
-// ── The hooks ──────────────────────────────────────────────────────────────
 
 /// A copy of a domain's hook fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

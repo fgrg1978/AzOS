@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Links the image from the Kconfig window: reads the MICRO_* symbols of the
-//! `.config` (`KCONFIG_CONFIG`, `make micro` sets it) and hands them to
-//! `link.ld` as symbols. Everything else Kconfig says reaches the code as
-//! `azos_limits` constants, like the main kernel's.
+//! Reads `MICRO_*` from the Kconfig `.config` (`KCONFIG_CONFIG`) and passes them to `link.ld`. Other Kconfig values arrive as `azos_limits`.
 
 use std::path::PathBuf;
 

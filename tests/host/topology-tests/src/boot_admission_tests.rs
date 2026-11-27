@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The boot admission's pure half (`azos_topology::boot_admission`): the step
-//! `kernel/src/boot/topology.rs` `admit` runs first and the records it
-//! writes, which the host dry boot (`tools/gate/azos_sim`, `make sim`) replays.
-//!
-//! The records are pinned field by field to what the kernel wrote before the
-//! step moved out of it: `DeadlineAdmission` with subject = CPUs and
-//! `[placed, rows, 0]` (`placed` 0 on a refusal), then `RtBandCap` with
-//! `[placed, RT_BAND_CAP_PCT, 0]` only when something was placed. The gate row
-//! "topology: dry boot matches the boot" holds a QEMU boot to the same
-//! records.
+//! `DeadlineAdmission` is subject = CPUs and `[placed, rows, 0]` (`placed` 0 on a refusal). `RtBandCap` is `[placed, RT_BAND_CAP_PCT, 0]` only when something was placed.
 
 use azos_decision::{Rule, Verdict};
 use azos_topology::boot_admission::{

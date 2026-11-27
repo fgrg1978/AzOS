@@ -1,61 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Load balancing of the fair class between CPUs: the policy, pure and
-//! host-tested (`tests/host/sched-policy-tests/src/balance.rs`).
-//!
-//! A child module of `scheduler.rs` (declared with `mod balance;`), but with no
-//! `super::` and no state, so the host runner can compile it. The queue side is
-//! `fairq.rs` (`impl Rq for Queues`): it reads the loads, detaches a queued
-//! task under the sender's lock, and queues it on the receiver. This file
-//! decides *who* gives to *whom*, *which* task may go, and *when to stop*.
-//!
-//! # Two moves
-//!
-//! * [`pull`]: a CPU that is about to idle takes work. It walks the topology
-//!   levels nearest first (the caller passes the last-level cache, then the
-//!   node, then the package, each a superset of the one before), takes from
-//!   the busiest CPU of the first level that has a gap, and stops at the
-//!   first level that gave a task. Cache-warm work is the cheapest to move,
-//!   and a far level is touched only when the near ones have nothing.
-//! * [`push`]: a CPU with fair work queued hands one task to the least loaded
-//!   CPU, with the same walk. The pull cannot do this job: an idle CPU is
-//!   tickless and asleep, so only a busy CPU's tick can see the imbalance. The
-//!   push's enqueue rings the receiver's doorbell, which wakes it.
-//!
-//! # What may move
-//!
-//! The queue side only offers queued, ready fair tasks that are not pinned,
-//! not a reservation and not mid-switch. The rest is here:
-//!
-//! * `eligible` is the set of CPUs that take part, as sender or receiver.
-//!   The caller leaves out the offline CPUs and every CPU with real-time
-//!   state; a pass for a CPU outside it does nothing. So nothing moves onto
-//!   or off an isolated CPU, whichever side starts the pass.
-//! * A move must leave the receiver strictly below where the sender was
-//!   ([`improves`]): `scaled(dst) + w * (1 + hop) < scaled(src)`, with `w` the
-//!   task's weight, `scaled` the load over the CPU's capacity and `hop` the
-//!   topology level the move crosses (0 = within the cache). Two
-//!   consequences: the scaled loads, sorted largest first, fall in lexicographic order with
-//!   every move (the sender drops, the receiver stays below the sender's old
-//!   load), so passes reach a fixed point and never loop; and the reverse
-//!   move of a task just moved never qualifies, so nothing bounces. A CPU is
-//!   never emptied of its last runnable task for a peer that is idle
-//!   (`w + 0 < w` is false).
-//! * At most [`Params::moves`] tasks and [`Params::scan`] queue entries per
-//!   call, whatever the number of CPUs and tasks: the time in the tick and on
-//!   the way to idle is bounded.
-//!
-//! # Load
-//!
-//! [`Load::weight`] is the sum of the EEVDF weights (`eevdf_core::weight_of_prio`)
-//! of the CPU's runnable fair tasks, the running one included; it is read
-//! without a lock and may be stale, which costs one suboptimal move at worst:
-//! the sender's lock decides at `take` whether the task can go.
+//! Fair-class load balance. [`pull`] runs when a CPU is about to idle and stops at the first level that gave a task. [`push`] runs from a busy CPU's tick: an idle CPU is tickless.
+//! A move must leave the receiver strictly below the sender: `scaled(dst) + w * (1 + hop) < scaled(src)`, `hop` 0 within the cache. The reverse never qualifies, and `w + 0 < w` is false, so the last runnable task stays. At most [`Params::moves`] tasks and [`Params::scan`] entries per call.
+//! `eligible` leaves out offline CPUs and CPUs with real-time state. Weight is the runnable fair tasks, running one included, read unlocked. The sender's lock decides at `take`.
 
-/// A set of CPUs, bit `n` is CPU `n` (`topo::Mask`).
+/// Bit `n` is CPU `n`.
 pub type Mask = u64;
 
-/// The capacity of the largest CPU (`topo::CAPACITY_SCALE`).
+/// Capacity of the largest CPU.
 pub const CAPACITY_SCALE: u64 = 1024;
 
 #[inline]
@@ -63,36 +15,30 @@ const fn bit(cpu: usize) -> Mask {
     1u64 << cpu
 }
 
-/// What the policy knows of one CPU, read unlocked.
+/// One CPU, read unlocked. `capacity` 0 is read as 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Load {
-    /// Sum of the weights of the runnable fair tasks (queued and running).
+    /// Runnable fair tasks, the running one included.
     pub weight: u32,
-    /// `topo::capacity`: the CPU's performance, [`CAPACITY_SCALE`] for the
-    /// largest. 0 is read as 1.
+    /// [`CAPACITY_SCALE`] for the largest CPU.
     pub capacity: u16,
 }
 
 impl Load {
-    /// The load over the capacity, in units of [`CAPACITY_SCALE`] per weight
-    /// unit, with `extra` weight added.
+    /// Load over capacity, in [`CAPACITY_SCALE`] units per weight, plus `extra`.
     #[inline]
     pub fn scaled(&self, extra: u32) -> u64 {
         (self.weight as u64 + extra as u64) * CAPACITY_SCALE / self.capacity.max(1) as u64
     }
 }
 
-/// Would moving a task of weight `w` from `src` to `dst` improve the balance?
-/// `hop`: the topology level the move crosses ([`Ring::level`]); a farther
-/// level costs more.
+/// `hop` is the topology level crossed. A farther level costs more.
 #[inline]
 pub fn improves(src: &Load, dst: &Load, w: u32, hop: u32) -> bool {
     dst.scaled(w.saturating_mul(1 + hop)) < src.scaled(0)
 }
 
-/// Where a task running alone on `me` too small for it should go: of the idle
-/// CPUs in `eligible` bigger than `me`, the biggest, the first of equals. Every
-/// other CPU is read once, so the cost is bounded by the CPU count.
+/// Biggest idle CPU in `eligible` that is bigger than `me`, the first of equals. Every other CPU is read once.
 pub fn misfit_target<R: Rq>(rq: &mut R, me: usize, eligible: Mask) -> Option<usize> {
     if eligible >> me & 1 == 0 {
         return None;
@@ -112,38 +58,26 @@ pub fn misfit_target<R: Rq>(rq: &mut R, me: usize, eligible: Mask) -> Option<usi
     to
 }
 
-/// How much one call may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Params {
-    /// Tasks moved.
     pub moves: u32,
-    /// Queue entries examined, over all the queues visited.
     pub scan: u32,
 }
 
-/// What `take` found.
 pub enum Take<T> {
-    /// A task detached from its queue.
     Got(T),
-    /// The sender's queue had no task that may go (all pinned, or none that
-    /// improves the balance), or the scan budget ran out.
+    /// No task may go, or the scan budget ran out.
     Nothing,
-    /// The sender's queue lock was held: not waited for.
+    /// The sender's queue lock was held.
     Busy,
 }
 
-/// The queue side of a balancing pass.
 pub trait Rq {
-    /// A task detached from a queue and not yet on another.
     type Task;
 
-    /// The load of `cpu`.
     fn load(&mut self, cpu: usize) -> Load;
 
-    /// Detach the first queued task of `src` that may run on `dst` and whose
-    /// weight satisfies `want`, looking at no more than `*scan` entries and
-    /// subtracting those it looked at from `*scan`. Never waits for a lock
-    /// another CPU holds.
+    /// First queued task of `src` that may run on `dst` and whose weight satisfies `want`. Looks at no more than `*scan` entries. Never waits for another CPU's lock.
     fn take(
         &mut self,
         src: usize,
@@ -152,33 +86,25 @@ pub trait Rq {
         want: &mut dyn FnMut(u32) -> bool,
     ) -> Take<Self::Task>;
 
-    /// Queue a task [`take`](Rq::take) detached on `dst`.
     fn give(&mut self, dst: usize, t: Self::Task);
 }
 
-/// One ring of a walk: the CPUs at a topology level and that level's true
-/// index (0 = the last-level cache, 1 = the node, 2 = the package), which
-/// stays the same when an equal level before it was dropped.
+/// CPUs at one topology level. `level` 0 is the last-level cache, 1 the node, 2 the package, and it stays when an equal level before it was dropped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ring {
     pub mask: Mask,
     pub level: u32,
 }
 
-/// What a pass did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Moved {
-    /// Tasks moved.
     pub moved: u32,
-    /// The farthest topology level a task crossed ([`Ring::level`]).
+    /// Farthest [`Ring::level`] a task crossed.
     pub hop: u32,
     /// Senders whose lock was busy.
     pub busy: u32,
-    /// Queue entries examined.
     pub scanned: u32,
 }
-
-/// The CPU of `ring` that `better(a, b)` ranks first, `tried` left out.
 fn pick(
     rq: &mut impl Rq,
     mut ring: Mask,
@@ -198,9 +124,7 @@ fn pick(
     best
 }
 
-/// `me` is about to idle: take work from the busiest CPU of the nearest level
-/// that has some. `levels`: the CPUs at each level around `me`, nearest first,
-/// each a superset of the one before.
+/// `levels` nearest first, each a superset of the one before.
 pub fn pull<R: Rq>(rq: &mut R, me: usize, levels: &[Ring], eligible: Mask, p: &Params) -> Moved {
     let mut out = Moved::default();
     if eligible & bit(me) == 0 {
@@ -244,8 +168,7 @@ pub fn pull<R: Rq>(rq: &mut R, me: usize, levels: &[Ring], eligible: Mask, p: &P
     out
 }
 
-/// `me` has fair tasks queued: hand some to the least loaded CPU of the
-/// nearest level where it helps.
+/// Hand work to the least loaded CPU of the nearest level where it helps.
 pub fn push<R: Rq>(rq: &mut R, me: usize, levels: &[Ring], eligible: Mask, p: &Params) -> Moved {
     let mut out = Moved::default();
     if eligible & bit(me) == 0 {
@@ -287,13 +210,7 @@ pub fn push<R: Rq>(rq: &mut R, me: usize, levels: &[Ring], eligible: Mask, p: &P
     out
 }
 
-/// The distinct levels around a CPU, nearest first: `masks` is the CPU's mask
-/// at each topology level from the last-level cache out, `online` the CPUs
-/// that run. A level equal to the one before it is dropped (a machine with
-/// one node has `node == package`), each result is clipped to `online`, and
-/// each keeps its index in `masks`, so a move is charged and counted at the
-/// level it crosses whatever was dropped before it. Returns how many entries
-/// of `out` are set.
+/// Nearest first. A level equal to the previous one is dropped, but each keeps its index in `masks`, so a move is charged at the level it crosses. Returns how many entries of `out` are set.
 pub fn distinct_levels(masks: &[Mask], online: Mask, out: &mut [Ring]) -> usize {
     let mut n = 0;
     let mut last: Mask = 0;

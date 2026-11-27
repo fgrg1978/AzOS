@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host test of `Sensor::bind_vdso` (`crates/core/devhost/src/sensor_host.rs`)
-// against the build of the Robot domain. The rest of the suite drives the robot
-// shims and builds only with `use-robot`; this file also builds without it, so
-// the generic image's answer is asserted by the real `SensorServer`:
-//
-//     cargo test --release --no-default-features --features virtio-snd,personality-linux,board-io a_vdso_bind
+// `Sensor::bind_vdso` also builds without `use-robot`, so the generic image's answer comes from the real `SensorServer`.
 
 use super::harness::serial;
 use crate::khost::Caller;

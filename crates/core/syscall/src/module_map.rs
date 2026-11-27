@@ -1,21 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Which modules an admitted device justifies (Kconfig
-//! `LX_MODULE_MAP_PER_ID`): the pure half of `DOMAIN_MODULE_VERIFY`'s second
-//! rule, beside the digest (`module_tokens.rs`) and the placement
-//! (`module_postreloc.rs`).
-//!
-//! The build writes `MODULE_MAP` (`tools/build/module_hashes.py`): per module
-//! its class and its dependencies, dependencies first. The bus knows the leaves
-//! an admitted device of a class matched (`Bus::foreign_modules_wanted`). A
-//! class server may make executable a leaf of its class that a device wants,
-//! and the modules those leaves depend on, directly or not; nothing else.
-//!
-//! With Kconfig `LX_SERVER_PER_DEVICE` a server serves ONE device: [`Pins`]
-//! pins the first leaf a task verifies, and a second leaf is refused.
-//!
-//! No lock and no kernel call, so `tests/host/syscall-tests` pulls this file in
-//! with `#[path]`.
+//! A class server may make executable a leaf its device wants, plus what that leaf depends on. Nothing else.
+//! With `LX_SERVER_PER_DEVICE`, [`Pins`] keeps the first leaf a task verifies and a second leaf is refused.
 
 /// `(8.3 name, class ("-": no device names the module), dependencies)`.
 pub type Row = (&'static str, &'static str, &'static [&'static str]);

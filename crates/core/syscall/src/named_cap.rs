@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `SYS_CAP_INFO` `CAP_INFO_ENDPOINT`: the caller's capability on the endpoint
-//! called `name`, by the endpoint it names and not by its rights or its slot.
-//! A task whose row grants it more than one endpoint right with the same
-//! rights (the terminal server: the call right it lends jobs from, and the
-//! call right on the login service) tells them apart this way, whatever order
-//! the row lists them in and wherever the pool put them.
-//!
-//! The answer also says whether the row grants such a right at all, so a task
-//! whose row grants one it does not hold (a seeding that was refused) fails
-//! closed instead of reading "no grant" as "nothing asked of me".
-//!
-//! Pure over the capability tables, the endpoint registry and the topology
-//! slot; `tests/host/syscall-tests` pulls this file in with `#[path]`.
+//! Finds the endpoint by name, not by rights or slot, so two grants with the same rights stay distinct.
+//! A row that grants a right the task does not hold fails closed. "No grant" is not "nothing was asked".
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;

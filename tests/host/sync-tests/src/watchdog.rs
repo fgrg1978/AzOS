@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A test that deadlocks ends the run, red and named, instead of hanging it.
-//!
-//! A test arms the watchdog once it holds its suite's serialising lock (armed
-//! before, the tests queued behind a hung one would be blamed too). One
-//! thread checks the armed tests every second; a test armed for longer than
-//! [`LIMIT`] is reported by name and the process exits 101.
+//! Arm after the suite lock. A test armed longer than [`LIMIT`] exits 101 by name.
 
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};

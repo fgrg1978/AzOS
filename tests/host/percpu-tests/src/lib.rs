@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `azos_percpu` (NRCPUS): the CPU masks, the
-//! DTB-count clamp, `nr_cpu_ids`, and the per-CPU area allocator with its
-//! out-of-range refusal. `NR_CPUS` is the `.config`'s (the qemu default, 64,
-//! when this suite is run from a configured tree).
+//! `NR_CPUS` is the `.config`'s.
 
 #[cfg(test)]
 mod tests {

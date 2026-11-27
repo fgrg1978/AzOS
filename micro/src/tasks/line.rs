@@ -5,14 +5,12 @@
 
 use azos_libsys::print;
 
-/// One console line built in a buffer and written with one call.
 pub struct Line {
     buf: [u8; 128],
     n: usize,
 }
 
 impl Line {
-    /// An empty line.
     pub fn new() -> Self {
         Line { buf: [0; 128], n: 0 }
     }

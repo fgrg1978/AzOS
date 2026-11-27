@@ -1,25 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// `mprotect` against the anonymous-page reclaimer, on the real `pager.rs` and
-// `vmm.rs` over the shim arena. A store in flight has the page's leaf swapped
-// for an `InTransit` marker; `mprotect` rewrites leaves in place, so it must
-// neither run through that window (its store would put a valid leaf back on a
-// frame the reclaimer is about to free, and a failed store restores the old
-// permission over the new one) nor let a store start while it runs.
-//
-// * `mprotect_waits_out_a_store_in_flight`: the permission change lands after
-//   the failed store restored the page, so the page ends read-only.
-//   Canary: take `azos_mm::pager::reclaim_pause` out of `sys_mprotect`: the
-//   call returns while the store is in flight and the page ends writable.
-// * `the_reclaimer_takes_nothing_while_mprotect_rewrites`: the pause refuses
-//   `unmap`. Canary: `reclaim_hold` not counting the hold: the unmap succeeds.
-//
-// * `module_map_x_waits_out_a_store_in_flight`: the same for the Linux
-//   personality's module map (`set_user_range_exec`): it waits, then maps the
-//   restored page executable. Canary `exec-reclaim-canary`: it does not hold the
-//   reclaimer off, refuses the marker at once and returns while the store runs.
-//
-// Included into `mod handlers` (see `lib.rs`), so `sys_*` resolve directly.
+// `mprotect` rewrites leaves in place, so it must not run while a store has the page `InTransit`, nor let a store start while it runs.
+// Canary `exec-reclaim-canary`: the module map does not hold the reclaimer off, refuses the marker at once and returns while the store runs.
 
 use super::harness::serial;
 use azos_arch::mmu::PAGE_SIZE;

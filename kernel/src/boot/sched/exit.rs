@@ -23,32 +23,7 @@ fn commander_exit_stop(tid: u32) {
     }
 }
 
-/// Release every per-task resource when a task dies.
-///
-/// The exit hook takes a single `fn(u32)`, and two crates need to clean up:
-/// `azos_ipc` (legacy handles, typed caps, shared-memory references) and
-/// `azos_net` (sockets). Neither can call the other — `crates/net/stack` is
-/// deliberately scheduler-agnostic and `crates/core/ipc` has no business knowing
-/// about sockets — so the kernel is the only place the two can be joined.
-///
-/// **Ordering is deliberate: IPC first, sockets second.** `socket_release_all`
-/// is not pure bookkeeping — for a socket in `Established`/`CloseWait` it
-/// TRANSMITS a FIN synchronously through the NIC. Doing that after the
-/// capability teardown means a task cannot be holding a half-revoked
-/// capability while its connection is still being closed on the wire.
-///
-/// **Do not move this hook later in `task_exit`.** `cap_store::reset` resolves
-/// the TID back to a task-pool slot and only works while `TASK_VALID[idx]` is
-/// still true; the hook fires before the Zombie marking and long before
-/// `do_schedule` frees the slot. Moved past either point it becomes a silent
-/// no-op, which is exactly the failure mode this cleanup exists to prevent.
-///
-/// Shared between both ISAs since `install_sched_hooks` registers this on
-/// both — nothing in the body below is riscv64-specific (every crate it
-/// calls, `azos_syscall`/`azos_ipc`/`azos_net`, is a plain `[dependencies]`
-/// entry in `kernel/Cargo.toml`, not ISA-gated). The `#[cfg(target_arch =
-/// "riscv64")]` this used to carry existed only because aarch64 had no
-/// caller, same as `install_board_hw`'s former gate.
+/// IPC before sockets: a FIN goes out while the task still holds its caps. `cap_store::reset` only works while `TASK_VALID` is still true, before the Zombie mark.
 pub(super) fn task_release_all_resources(tid: u32) {
     let t_ph = azos_sched::prof::t();
     // A ring-3 task that dies commanding a wheel

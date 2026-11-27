@@ -1,37 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kernel-owned regions a topology row grants a task: `input.events` (the
-//! ring the input drivers publish into, whose consumer moves the tail),
-//! `input.focus` (the input server's word saying who holds the keyboard, which
-//! the drivers read) and `console.screen` (the framebuffer console's screen
-//! region, whose reader writes the overlay words), all for reading AND
-//! writing; `fs.share` (the names and data the kernel exchanges with a ring-3
-//! file server, `azos_fs::endpoint`) and `klog.ack` (the log sink's page, where
-//! it says which security records it lost), for reading and writing; and
-//! `usb.hid` (the region of the ring-3 USB HID driver, `azos_usb::ring3`), also
-//! for reading and writing; and `klog.ring` (the structured kernel log, whose readers keep their own
-//! cursors) and `klog.sec` (its security ring alone, the region's last pages)
-//! for reading only.
-//!
-//! Like the introspection regions ([`crate::inspect_region`]): the kernel
-//! creates a contiguous memory object at boot and publishes its packed
-//! reference here ([`publish`]); a row names it (`MemObj input.events`), the
-//! kernel seeds the capability ([`seed_mint`], called from `cap_seed`), and the
-//! task finds the `Cap<Shm>` with `SYS_CAP_INFO(Shm, SHM_INPUT_EVENTS |
-//! SHM_CONSOLE_SCREEN | SHM_KLOG_RING | ...)` ([`lookup_resource`]). After the map
-//! the task's accesses are loads and stores.
-//!
-//! # Authority
-//!
-//! Each region has the one set of rights its row must ask for ([`Region::perms`]).
-//! The input ring and the screen are exactly `READ|WRITE|MAP` ([`RW`]): a
-//! holder reads the region, writes the words its layout leaves to the reader,
-//! and maps it. The kernel log is exactly `READ|MAP` ([`VIEW`]): the kernel is
-//! the only writer. In both cases `DUP` and `TRANSFER` are refused, so the
-//! holder cannot hand the region on. The kernel's writers keep their own copy
-//! of every number they index with (see `azos_input_wire::screen`), so what a
-//! holder writes into a region can make the screen wrong but not the kernel's
-//! memory accesses.
+//! Kernel-owned MemObjs a topology row grants. Rights are exactly [`Region::perms`]: `DUP` and `TRANSFER` are refused.
+//! What a holder writes can make the screen wrong. Kernel writers keep their own index copies, so it cannot change a kernel access.
 
 use crate::cap::{ty, CapHandle, CapPerms};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -47,33 +17,21 @@ static KLOG_ACK: AtomicU32 = AtomicU32::new(NONE);
 static KLOG_SEC: AtomicU32 = AtomicU32::new(NONE);
 static USB_HID: AtomicU32 = AtomicU32::new(NONE);
 
-/// What a row asks for and the capability carries.
 pub const RW: CapPerms = CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP);
 
-/// What a row for a read-only region asks for and the capability carries.
 pub const VIEW: CapPerms = CapPerms::READ.union(CapPerms::MAP);
 
-/// The target of the input event ring's row.
 pub const TARGET_INPUT_EVENTS: &str = "input.events";
-/// The target of the input focus word's row (the input server's alone).
 pub const TARGET_INPUT_FOCUS: &str = "input.focus";
-/// The target of the console screen region's row.
 pub const TARGET_CONSOLE_SCREEN: &str = "console.screen";
-/// The target of the structured kernel log's row.
 pub const TARGET_KLOG_RING: &str = "klog.ring";
-/// The target of the ring-3 file server's shared region's row.
 pub const TARGET_FS_SHARE: &str = "fs.share";
-/// The target of the log sink's page (`logd`'s row alone).
 pub const TARGET_KLOG_ACK: &str = "klog.ack";
-/// The target of the kernel log's security ring alone.
 pub const TARGET_KLOG_SEC: &str = "klog.sec";
-/// The target reserved for the security telemetry region: no producer, no
-/// [`Region`], so a row asking for it is refused until one exists.
+/// No producer and no [`Region`], so a row asking for it is refused until one exists.
 pub const TARGET_KLOG_TEL: &str = "klog.tel";
-/// The target of the region shared with the ring-3 USB HID driver (its row's alone).
 pub const TARGET_USB_HID: &str = "usb.hid";
 
-/// Which region.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Region {
     InputEvents,
@@ -100,7 +58,6 @@ impl Region {
         }
     }
 
-    /// The rights a row for this region asks for, and the capability carries.
     pub const fn perms(self) -> CapPerms {
         match self {
             Region::InputEvents | Region::InputFocus | Region::ConsoleScreen | Region::FsShare | Region::KlogAck | Region::UsbHid => RW,
@@ -123,8 +80,7 @@ impl Region {
     }
 }
 
-/// Publish the packed `Cap<Shm>` reference of `region`. Boot, before any task
-/// is seeded.
+/// Boot, before any task is seeded.
 pub fn publish(region: Region, packed: u32) {
     region.slot().store(packed, Ordering::Release);
 }
@@ -134,14 +90,11 @@ fn published(region: Region) -> Option<u32> {
     (r != NONE).then_some(r)
 }
 
-/// Is `target` one of these regions' names?
 pub fn is_target(target: &str) -> bool {
     Region::of_target(target).is_some()
 }
 
-/// The topology minter. `None` for another target, a region that is not
-/// published, any rights but exactly the region's own ([`Region::perms`]), or
-/// a full table.
+/// `None` for another target, an unpublished region, rights other than [`Region::perms`], or a full table.
 pub fn seed_mint(tid: u32, target: &str, perms: CapPerms) -> Option<CapHandle> {
     let which = Region::of_target(target)?;
     if perms != which.perms() {
@@ -151,9 +104,7 @@ pub fn seed_mint(tid: u32, target: &str, perms: CapPerms) -> Option<CapHandle> {
     crate::cap::objref::grant_packed::<crate::cap::targets::Shm>(tid, perms, region).map(|c| c.raw())
 }
 
-/// The minter the kernel installs for every kernel-owned region target
-/// (`cap_seed::set_shm_inspect_minter`): the regions of this module, else the
-/// introspection regions.
+/// This module's regions, otherwise the introspection regions.
 pub fn seed_mint_any(tid: u32, target: &str, perms: CapPerms) -> Option<CapHandle> {
     if is_target(target) {
         seed_mint(tid, target, perms)
@@ -162,11 +113,7 @@ pub fn seed_mint_any(tid: u32, target: &str, perms: CapPerms) -> Option<CapHandl
     }
 }
 
-/// `SYS_CAP_INFO`'s `Shm` resource, translated: a key (`azos_abi::cap::SHM_*`)
-/// becomes the published region's index, which is what a `Shm` lookup
-/// compares. Any other value, and a key whose region is not published, is
-/// returned as given (it then matches nothing: a key is above every pool
-/// index).
+/// An `SHM_*` key becomes the published region's index. Anything else, including an unpublished key, is returned unchanged.
 pub fn lookup_resource(resource: u32) -> u32 {
     use azos_abi::cap::{SHM_CONSOLE_SCREEN, SHM_FS_SHARE, SHM_INPUT_EVENTS, SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_KLOG_RING, SHM_KLOG_SEC, SHM_USB_HID};
     let region = match resource {
@@ -229,8 +176,6 @@ mod tests {
         assert_eq!(lookup_resource(azos_abi::cap::SHM_FS_SHARE), azos_abi::cap::SHM_FS_SHARE);
     }
 
-    /// The telemetry name and key are reserved: no row can ask for the target
-    /// and the key translates to nothing.
     #[test]
     fn telemetry_target_is_reserved() {
         let _g = serial();
@@ -240,9 +185,6 @@ mod tests {
         assert_eq!(lookup_resource(azos_abi::cap::SHM_KLOG_TEL), azos_abi::cap::SHM_KLOG_TEL);
     }
 
-    /// The log is granted `READ|MAP` and nothing else: a row that asks to
-    /// write it (or for the other regions' rights) is refused, and the other
-    /// regions refuse the log's rights.
     #[test]
     fn the_sinks_page_is_read_write_and_its_own() {
         let _g = serial();
@@ -272,8 +214,6 @@ mod tests {
         clear();
     }
 
-    /// The security ring alone is a view like the log: `READ|MAP` and nothing
-    /// else, under a key of its own that names another region than the log's.
     #[test]
     fn the_security_ring_alone_is_read_only_and_its_own() {
         let _g = serial();
@@ -311,7 +251,6 @@ mod tests {
         assert!(seed_mint(tid, "inspect.public", RW).is_none());
         assert!(seed_mint(tid, TARGET_INPUT_EVENTS, RW).is_some());
         assert!(seed_mint(tid, TARGET_CONSOLE_SCREEN, RW).is_some());
-        // The focus word: unpublished, nothing; published, exactly RW.
         assert!(seed_mint(tid, TARGET_INPUT_FOCUS, RW).is_none());
         publish(Region::InputFocus, 2);
         assert!(seed_mint(tid, TARGET_INPUT_FOCUS, VIEW).is_none());

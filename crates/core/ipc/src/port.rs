@@ -1,91 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Event Ports — multiplex wait on multiple sources (AQ5).
-//!
-//! Inspired by Zircon `zx_port` and macOS `kqueue`.
-//! A port aggregates events from rings, endpoints, timers, and IRQs.
-//! `port_wait()` blocks until ANY bound source has an event.
-//!
-//! # Object generation
-//!
-//! Every port carries a generation, stamped at create from its own slot's
-//! generation source (`SlotGens::next_gen`, per slot, never reset) and
-//! cleared when the slot is freed. A `Cap<Port>`, an IRQ→port binding and the
-//! `SYS_PORT_WAIT` sleeper hold the packed `(index, generation)` reference
-//! (`objref::PORT`), and every `_ref` function compares it inside the port's
-//! lock hold that does the work: a reference to a destroyed port, or to its index
-//! after another port took it, answers `Stale` and touches nothing.
-//!
-//! # Waiters
-//!
-//! A task waiting on a port (`SYS_PORT_WAIT`) registers as a waiter of the
-//! port's packed reference, keyed by its task-pool slot, in the same port
-//! lock hold as its empty poll ([`port_wait_begin_at`]). Queueing an event and
-//! destroying or releasing the port detach the port's waiters under its lock
-//! and wake each by TID after releasing it
-//! (`azos_sched::wait::wake_port_waiter`), which stamps a waiter that has
-//! not blocked yet: an event between the poll and the block is not lost.
-//! [`port_wait_end_at`] deregisters on every exit.
-//!
-//! # Sources (PORTWAIT)
-//!
-//! A port reports these kinds of source; the 16-byte event carries the key the
-//! source was bound with and its type (`PORT_EVENT_*`):
-//!
-//! - **IRQ** (`irq_bind`): every delivery queues one event on the port's
-//!   bounded queue ([`PORT_MAX_SOURCES`] deep; a delivery that finds it full
-//!   is dropped, and still wakes). Edge-triggered, one event per interrupt.
-//! - **io_ring**: a slot of the port's source table, holding
-//!   one `pending` bit. Every submit
-//!   or poller pass that writes at least one completion on the ring, sets the
-//!   bit (`port_signal`, through the object's [`PortLink`]); delivering the
-//!   event clears it. Edge-triggered and coalesced: one event stands for "at
-//!   least one completion arrived since the last event from this
-//!   source", so the receiver drains the CQ until it is empty after
-//!   each event. A completion written after the event was taken sets the bit again,
-//!   which is why that drain cannot lose one. The bit is also set at bind
-//!   time when the object already holds a completion, checked under
-//!   the object's own lock in the hold that stores the link.
-//! - **Timer**: a slot holding an absolute deadline in nanoseconds on the
-//!   time counter (`SYS_SLEEP_UNTIL`'s unit). Evaluated lazily, by every poll
-//!   and wait against the caller's clock; a waiter's sleep is bounded by the
-//!   earliest armed deadline. One-shot: delivering the event frees the slot.
-//!   Binding a timer with a key already armed re-arms it.
-//!
-//! - **Calls** (`PORT_SRC_CALLS`): a slot with a `pending` bit, as an
-//!   io_ring's, whose link the endpoint's call queue keeps (`ep_queue`): a
-//!   call that finds the queue empty sets it (`fastcall::call`, after the
-//!   queue lock is released). The server takes calls with the poll accept
-//!   until none is left, so a call queued behind the one the event announced
-//!   is not lost.
-//! - **Doorbell** (`PORT_SRC_DOORBELL`): a slot with a `pending` bit named by
-//!   a shared-memory word (region, offset), in the binding port's own table
-//!   (its capacity is the port's: no table is shared between tasks). A
-//!   lock-free filter counts the doorbells bound per region bucket, so a wake
-//!   of a word no doorbell can name reads one atomic and takes no lock. Every
-//!   futex wake of that word sets it ([`port_ring_doorbell`],
-//!   called by the wakes' producers after the futex table is released:
-//!   [`wake_word`] and [`ring_word`], the shm pipe
-//!   wakes of `memobj_cap` and the kernel pipe's `kpipe::Bell`), interrupt
-//!   context included. The exit's clear-tid and robust wakes, which the
-//!   scheduler makes, ring none.
-//! - **Pressure** (`PORT_SRC_PRESSURE`): no slot of its own. The Domain holds
-//!   the port's reference (`azos_sched::domain::set_pressure_port`) and the
-//!   reclaim task queues one event per change of the Domain's frame-budget
-//!   level through [`port_queue_event_bound`], before it opens a storm of that
-//!   Domain. A full queue drops the newest.
-//!
-//! - **Domain** (`PORT_SRC_DOMAIN`): a slot with no `pending` bit, bound
-//!   through a `Cap<Domain>` with `READ` (a revoked or wiped handle takes the
-//!   binding with it, like every capability-made one). The last member of the
-//!   Domain to leave ([`port_domain_gone`], the sched crate's death hook) marks
-//!   every such slot gone with `PeerDied` and the exit code as the event's
-//!   `source_id`; a count of bindings keeps that to one atomic load when none
-//!   exists. Never dropped: the event rides in the slot.
-//!
-//! Queued (IRQ) events and table sources alternate when both are ready, so a
-//! storm on one class does not starve the other; the table is scanned
-//! round-robin from the slot after the last one delivered.
+//! Generation alone collides after a slot wraps. `epoch` separates two incarnations that drew the same generation, because bindings and waiters are not cleared by `sweep_index`.
+//! A waiter is registered in the same lock hold as the empty poll, and a wake stamps a waiter that has not blocked yet, so an event between the poll and the block is not lost.
+//! A full IRQ queue drops the delivery and still wakes. An io_ring event is one coalesced edge. A completion after the take sets the bit again, so the drain cannot lose one.
+//! Doorbell wakes are filtered by a per-region count, so a word no doorbell names takes no lock. Clear-tid and robust wakes ring none. A full pressure queue drops the newest. A domain-death event rides in the slot and is not dropped.
+//! IRQ events and table sources alternate, or one class starves the other.
 
 use crate::cap::ty;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering};
@@ -97,20 +16,12 @@ use crate::cap::objref;
 use crate::cap::{CapError, CapPerms, CapType};
 pub use crate::port_link::PortLink;
 
-/// How a `Cap<Port>` packs `(index, generation)`: the smallest index width
-/// holding `0..MAX_PORTS`, the rest generation (`objref::PORT`; edge 5 + 27,
-/// fleet 9 + 23).
+/// `objref::PORT`: edge 5 + 27, fleet 9 + 23.
 const LAYOUT: objref::Layout = objref::PORT;
 const _: () = assert!(MAX_PORTS as u64 <= 1u64 << LAYOUT.idx_bits());
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-/// Maximum sources bound to one port, and the depth of its queue of IRQ
-/// events. Kconfig `MAX_PORT_SOURCES` (default 16, range 2..=64).
+/// Also the IRQ queue depth. A source slot is a `u8`.
 pub const PORT_MAX_SOURCES: usize = azos_limits::MAX_PORT_SOURCES;
-// A source's slot travels in `PortLink::slot`, a `u8`.
 const _: () = assert!(PORT_MAX_SOURCES >= 2 && PORT_MAX_SOURCES <= 64);
 
 // `PortEvent::source_type` values (`azos_abi::syscall_nr`, their one home):
@@ -133,10 +44,6 @@ static CANARY_NO_VANISH: core::sync::atomic::AtomicBool = core::sync::atomic::At
 pub fn canary_no_vanish() {
     CANARY_NO_VANISH.store(true, Ordering::Relaxed);
 }
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
 
 /// What kind of source is bound to the port.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

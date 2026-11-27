@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `pi_owner::PiOwner` against the kernel's real wait graph and wait queue: a
-//! waiter gets the ownership when it ends, a waiter past its bound is told so,
-//! the owner runs at the waiter's priority for the wait and no longer after
-//! it (session end or timeout), a zero bound or an atomic caller is answered
-//! Busy, and a release between the failed attempt and the sleep is not lost.
-//! Threads act as tasks (the thread-local TID answers `caller_tid`), the
-//! scheduler is a recorder of boosts. Its own test binary: the graph and the
-//! callbacks are process globals; one lock for the tests.
+//! A zero bound or an atomic caller is Busy. A release between the failed attempt and the sleep is not lost.
+//! Its own binary: the graph and the callbacks are process globals.
 
 use azos_sync_tests::pi_owner::{set_graph_id, OwnError, PiOwner};
 use azos_sync_tests::waitgraph::*;

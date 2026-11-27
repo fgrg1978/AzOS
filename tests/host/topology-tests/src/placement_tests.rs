@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The placement controller (`azos_topology::placement::Elastic`): when a
-//! driver row moves between hosts, what it is admitted against, and the record
-//! every move leaves.
+//! When a driver row moves, what it is admitted against, and the record the move leaves.
 
 use azos_decision::{ProvenanceRecord, Rule, Verdict};
 use azos_topology::placement::{self, Cause, Decision, Elastic, Host, Move, PlaceSpec, Policy, Reason, Receipt, BUZZER, WINDOW};
@@ -10,7 +8,6 @@ use std::sync::Mutex;
 
 const MS: u64 = 1_000_000;
 const SEC: u64 = 1_000 * MS;
-/// 250 us budget, in ns.
 const BUDGET: u64 = 250_000;
 const ROW: u32 = 6;
 
@@ -21,7 +18,6 @@ fn sink(p: &ProvenanceRecord) {
     SINK.lock().unwrap().push(*p);
 }
 
-/// Take the process-wide statics for one test and empty the sink.
 fn begin() -> std::sync::MutexGuard<'static, ()> {
     let g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
     azos_decision::set_durable_sink(sink);
@@ -43,7 +39,6 @@ fn elastic(host: Host) -> Elastic {
     Elastic::new(BUZZER.driver, ROW, spec(host, true, 250), POLICY)
 }
 
-/// Feed `n` calls of `cost` at `t`; the last decision.
 fn feed(e: &mut Elastic, n: usize, cost: u64, t: u64) -> Decision {
     let mut d = Decision::Stay;
     for _ in 0..n {
@@ -56,13 +51,7 @@ fn mv(from: Host, to: Host, reason: Reason) -> Move {
     Move { from, to, reason }
 }
 
-/// Four slow calls of the last sixteen, a kernel host that fits: the move is
-/// admitted at the fourth, not before, and committing it leaves exactly one
-/// durable `Place` record with the row, the move word, the worst cost seen and
-/// the budget.
-///
-/// **Canary.** Build with `placement-norecord-canary`: `commit` changes the
-/// host and writes nothing; the record assertions go red.
+/// Canary. Build with `placement-norecord-canary`: `commit` changes the host and writes nothing.
 #[test]
 fn a_move_leaves_exactly_one_record() {
     let _g = begin();
@@ -84,12 +73,7 @@ fn a_move_leaves_exactly_one_record() {
     assert_eq!(Move::unpack(p.n[0]), Some((r.mv, None)));
 }
 
-/// A foreign class server's binding is a placement record like a move's: row
-/// `ROW`'s server holds device 3 on the foreign host, and `why` reads the
-/// device and its identity where a move reads its costs.
-///
-/// **Canary.** Build with `placement-bound-norecord-canary`: nothing is
-/// written and the record assertions go red.
+/// Canary. Build with `placement-bound-norecord-canary`: nothing is written.
 #[test]
 fn foreign_binding_is_placement() {
     let _g = begin();
@@ -113,28 +97,20 @@ fn foreign_binding_is_placement() {
     assert!(moved.contains(" measured_ns=1 limit_ns=2") && moved.contains("leave the driver on its host"), "{moved}");
 }
 
-/// Misses must be four of the last sixteen: slow calls spread thin, or
-/// diluted by fast ones, never ask.
 #[test]
 fn the_window_is_the_last_sixteen_calls() {
     let _g = begin();
     let mut e = elastic(Host::Ring3);
     e.set_kernel_cost(40_000);
-    // Three slow, then plenty of fast ones: the slow ones age out.
     feed(&mut e, 3, 900_000, SEC);
     feed(&mut e, WINDOW, 10_000, SEC);
     assert_eq!(feed(&mut e, 3, 900_000, SEC), Decision::Stay, "3 of 16 again");
-    // A call exactly at the budget is not over it.
     let mut e = elastic(Host::Ring3);
     e.set_kernel_cost(40_000);
     assert_eq!(feed(&mut e, 20, BUDGET, SEC), Decision::Stay);
     assert!(records().is_empty());
 }
 
-/// A promotion is admitted against the kernel host's measured cost: an
-/// unmeasured host admits nothing, one that costs more than the budget is
-/// refused with the cost as the counter-offer, and the refusal is a record,
-/// written once per spell over the threshold, not once per call.
 #[test]
 fn a_promotion_is_admitted_against_the_kernel_hosts_measured_cost() {
     let _g = begin();
@@ -147,10 +123,8 @@ fn a_promotion_is_admitted_against_the_kernel_hosts_measured_cost() {
     let (m, cause) = Move::unpack(recs[0].n[0]).unwrap();
     assert_eq!((m, cause), (mv(Host::Ring3, Host::Kernel, Reason::Deadline), Some(Cause::Unmeasured)));
 
-    // The kernel host measured, and slower than the budget: the counter-offer.
     e.set_kernel_cost(400_000);
     SINK.lock().unwrap().clear();
-    // Still latched from the spell above: no second record until it ends.
     assert_eq!(feed(&mut e, 1, 900_000, SEC), Decision::Refused(Cause::HostCost));
     assert!(records().is_empty());
     feed(&mut e, WINDOW, 10_000, SEC); // the spell ends

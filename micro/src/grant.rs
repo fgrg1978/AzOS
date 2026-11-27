@@ -1,22 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Grants: the kernel's own data, kept inside the task it serves.
-//!
-//! A task's Anon region is split once, at boot, into the part the task owns
-//! (`[base, app_break)`, covered by its PMP entries) and the part the kernel
-//! keeps for it (`[kernel_break, end)`, covered by none). The kernel's
-//! per-task state, the capability table and the queue of an endpoint the
-//! task serves, is carved from the top of that second part downwards, the
-//! way Tock allocates a driver's per-process state. Nothing is a static
-//! table sized for the worst case: a task that holds no endpoint pays for
-//! none, a task that is gone takes its state with it, and the memory is
-//! charged to the row's `mem_pages` like the rest of what it uses.
-//!
-//! The task cannot read or write a grant (no entry covers it) and the
-//! kernel, which PMP does not constrain in M-mode, reaches it through the
-//! address [`Grants::alloc`] returns.
+//! Kernel state carved from the top of a task's Anon region, above `kernel_break`. No PMP entry covers it, so the task cannot touch it. M-mode is not constrained by PMP and reaches it through [`Grants::alloc`]. Charged to the row's `mem_pages`.
 
-/// The split of one region and the allocator over its kernel part.
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Grants {
     base: usize,
@@ -26,7 +12,7 @@ pub struct Grants {
 }
 
 impl Grants {
-    /// Nothing split yet.
+
     pub const EMPTY: Self = Self { base: 0, app_break: 0, kernel_break: 0, end: 0 };
 
     /// Split `[base, base + size)`: `reserve` bytes at the top are kept for

@@ -1,47 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Energy stages E1/E2 on the dispatch path (kernel feature `energy`, Kconfig
-//! ENERGY): the per-task and per-CPU utilisation signals, and the energy
-//! model installed at boot. A child module of `scheduler.rs` (pulled in with
-//! `#[path]`, like `rt.rs`) so it reaches the task pool without widening its
-//! visibility; the arithmetic is `azos_energy::util`, which the host
-//! suite tests (`tests/host/energy-tests`).
-//!
-//! # Where the signals are updated
-//!
-//! Says "at enqueue, dequeue and tick". On this dispatch path
-//! that is:
-//!
-//! * **dispatch** (the dequeue that matters: the task starts running) and
-//!   **switch-out** — [`on_switch`], from `do_schedule`'s dispatch tail, from
-//!   the direct IPC hand-off (`ipc_wake_then_block` outcome 4, which bypasses
-//!   `do_schedule`), and from `start()`'s first dispatch. These are the only
-//!   places a task starts or stops running.
-//! * **tick** — [`on_tick`], from `schedule()`, for the running task and the
-//!   CPU.
-//! * **enqueue** (a wake-up) updates nothing: a task that is not running
-//!   accrues no busy time, and the interval since its switch-out is accounted
-//!   as idle by its next update. A reader that needs the value now (wake-up
-//!   placement, stage E5) asks for [`task_util`], which projects the signal to
-//!   the present without writing it. Writing it at the wake would put a second
-//!   writer (the waker's hart) on a task its own hart may still be switching
-//!   away from.
-//!
-//! # Who writes what
-//!
-//! A task's signal is written only by the hart that is switching it in or out
-//! or ticking it — the same ownership `Task::total_runtime` relies on. A task
-//! that migrates is switched out on one hart and in on another; the second
-//! hart waits for `context_saving` to clear (Acquire) before its dispatch
-//! tail runs, and the first hart's switch-out hook ran before the release
-//! that clears it. A CPU's signal is written only by that CPU and published
-//! as a snapshot ([`cpu_util`]) for everyone else.
-//!
-//! A pool slot is reused by later tasks; a signal remembers the TID it
-//! belongs to and starts over when the slot's TID changes.
-//!
-//! Idle tasks are not tracked (their "utilisation" is the absence of work);
-//! a CPU running its idle task counts as idle.
+//! A task's utilisation is written only by the hart switching or ticking it. A wake does not write: that would be a second writer while the old hart is still switching out.
+//! Migration waits for `context_saving` to clear before the new hart's dispatch tail. A reused slot starts over when its TID changes. Idle is not tracked.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -216,7 +176,6 @@ pub fn probe_tick_cost(cpu: usize, idx: usize, n: u32) -> u64 {
     now().saturating_sub(t0)
 }
 
-// ── The installed model (E2) ────────────────────────────────────────────
 
 struct Installed {
     model: EnergyModel,
@@ -301,7 +260,6 @@ pub fn seams() -> Seams {
     }
 }
 
-// ── Stage E5: energy-aware wake placement ───────────────────────────────────
 //
 // `wake_target_cpu` asks [`eas_place`] first for a fair task of this build
 // when [`eas_active`]. The comparison is `azos_energy::EnergyModel::eas_pick`
@@ -375,7 +333,6 @@ pub fn eas_place(idx: usize, prev_cpu: usize, candidates: u64) -> Option<usize> 
     }
 }
 
-// ── Stage E3: the frequency governor ────────────────────────────────────────
 //
 // Evaluated per performance domain, rate-limited (`governor::RATE_LIMIT_US`),
 // from any CPU's tick and idle entry (an idle hart is tick-less, so a domain
@@ -667,7 +624,6 @@ pub fn domain_admitted_ppm(di: usize) -> u32 {
         .unwrap_or(0)
 }
 
-// ── The run-time policy (limit-checked setters) ─────────────────────────────
 //
 // User space owns the policy, the kernel enforces limits: each setter checks
 // its argument against `azos_energy::policy`'s hard floors, refuses and
@@ -772,7 +728,6 @@ pub fn policy_stats(sel: u64) -> Option<u64> {
     })
 }
 
-// ── Stage E4: the idle governor ─────────────────────────────────────────────
 //
 // The sleep bound is the earlier of the nearest timer sleeper
 // (`nearest_timer_deadline`: the timer heap) and what the
@@ -930,7 +885,6 @@ pub fn idle_wait(cpu: usize, enter: impl Fn(u8) -> u64) {
     }
 }
 
-// ── System power assertions ─────────────────────────────────────────────────
 //
 // The ledger of `azos_energy::assertion`, one for the machine, reached from
 // the `powerassert` endpoint (`azos_syscall::power_assert`) and read by the

@@ -1,27 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the `Motor` interface the kernel hosts (D6 part A) --
-// `crates/core/devhost/src/motor_host.rs`. They restate the typed motor calls'
-// tests for the endpoint ops:
-//
-// * the halt rule: while an e-stop is latched or containment is armed, a stop
-//   (speed 0, brake, coast) is CARRIED OUT and forward and backward are refused
-//   in the motor layer, with the pins untouched and duty 0 written; the
-//   capability check in front of it does not refuse the stop first;
-// * the pair rule: a PID op commands the whole drivetrain, so it needs `WRITE`
-//   on BOTH wheels' endpoints and is contained; `pid_enabled` observes and
-//   needs `READ` on any wheel;
-// * the wheel is the badge, there is no id argument that could disagree;
-// * `estop` needs `WRITE` on the wheel used and is never contained;
-// * `command` publishes the drivetrain's command to its effect loop: both
-//   wheels' `WRITE`, both wheels' effects through the gate, never contained
-//   for a stop and refused for motion while halted.
-//
-// Included inside `mod handlers { .. }`. The real motor layer
-// (`crates/domains/robot/robot/src/motor.rs`, `shims/robot`) runs under a halt query
-// and a gate that read the test's e-stop latch together with the containment
-// level, the two conditions the kernel's `actuation_halt` and `actuation_gate`
-// answer on; that wiring is covered by the kernel build.
+// A halt carries a stop and refuses motion. A PID op needs `WRITE` on both wheels. The wheel is the badge.
 
 use super::harness::serial;
 use azos_abi::cap::CapPerms;
@@ -43,7 +22,6 @@ fn fresh_tid() -> u32 {
     NEXT_TID.fetch_add(1, SeqCst)
 }
 
-// ── The halt rule's inputs ────────────────────────────────────────────────
 
 static ESTOP: AtomicBool = AtomicBool::new(false);
 
@@ -70,12 +48,7 @@ fn open_gate(_id: u32, speed_pct: u32) -> u32 {
     speed_pct
 }
 
-// ── The effect gate (write-ahead receipts, B1) ───────────────────────────────
-//
-// A stand-in for the kernel's gate (`azos_actuation::effect_gate`, covered by
-// `actuation-tests`): it keeps what it was asked to record, and, when told to,
-// refuses a motion op the way the real one refuses it on a full ring. A stop
-// (`toward_safe`) is never refused.
+// A stop (`toward_safe`) is never refused.
 
 static GATE_SEEN: Mutex<Vec<MotorEffect>> = Mutex::new(Vec::new());
 static GATE_REFUSES: AtomicBool = AtomicBool::new(false);
@@ -106,7 +79,6 @@ fn install_recording_gate(refuses: bool) {
     set_effect_gate(recording_gate);
 }
 
-// ── Probes ───────────────────────────────────────────────────────────────
 
 static GPIO_CALLS: Mutex<Vec<(GpioOp, u32, u32)>> = Mutex::new(Vec::new());
 static PWM_CALLS: Mutex<Vec<(PwmOp, u32, u32)>> = Mutex::new(Vec::new());
@@ -259,16 +231,8 @@ fn disarm() {
     azos_caps::cap::degraded_set(false);
 }
 
-// ── Per-wheel ops: the halt rule ───────────────────────────────────────────
 
-/// **The kernel's own writes are held to the same rule.** A kernel-context
-/// forward or backward -- `rt_motor_task` asks `Forward` at 0 % every tick
-/// under an e-stop -- is refused without touching the pins, reports duty 0 so
-/// the control loop's readback still reads 0, and leaves the recorded
-/// direction alone.
-///
-/// **Canary.** Delete the refusal branch in `motor_set_reporting`: the call
-/// returns `(0, Some(0))` and the probe sees the pins.
+// Canary: delete the refusal branch in `motor_set_reporting`: the call returns `(0, Some(0))` and the probe sees the pins.
 #[test]
 fn a_kernel_direction_change_is_refused_while_halted() {
     for cause in [Halt::Estop, Halt::Contained] {
@@ -289,16 +253,7 @@ fn a_kernel_direction_change_is_refused_while_halted() {
     }
 }
 
-/// **`speed` gives the halt rule's answer.** While halted: a forward is
-/// `REFUSED` with the pins untouched and duty 0 written, and a stop is carried
-/// out -- while contained too, where a capability resolved WITH containment
-/// would refuse it. Authority is unchanged: a READ-only capability is still
-/// refused the stop.
-///
-/// **Canaries.** Ask `allows(WRITE)` (containment-aware) in `command`: the
-/// contained stop reads `DENIED`. Answer `OK` for the halt rule's refusal: the
-/// forward reads served. Delete the refusal branch in `motor_set_reporting`:
-/// the probe sees the pins.
+// Canaries: ask `allows(WRITE)` (containment-aware) in `command`: the contained stop reads `DENIED`. Answer `OK` for the halt rule's refusal: the forward reads served. Delete the refusal branch in `motor_set_reporting`: the probe sees the pins.
 #[test]
 fn speed_gives_the_halt_rules_answer_while_halted() {
     for cause in [Halt::Estop, Halt::Contained] {
@@ -320,12 +275,7 @@ fn speed_gives_the_halt_rules_answer_while_halted() {
     }
 }
 
-/// **A speed past 100 is refused, not clamped**: the motor layer clamps to
-/// 100, so a reverse written as `u32` (-40 is 4294967256) would run the wheel
-/// forward at full speed. Nothing reaches the PWM.
-///
-/// **Canary.** Delete the `pct > 100` test from `MotorServer::speed`: the
-/// probe sees duty 100.
+// Canary: delete the `pct > 100` test from `MotorServer::speed`: the probe sees duty 100.
 #[test]
 fn a_speed_past_100_is_refused_not_clamped() {
     let _g = serial();
@@ -338,17 +288,7 @@ fn a_speed_past_100_is_refused_not_clamped() {
     assert_eq!(w.speed(100), Out::ok(()));
 }
 
-/// **`direction` applies the halt rule.** After a brake while not halted, a
-/// forward and a reverse are refused without touching the pins, each writing
-/// duty 0, and the motor table still records the brake; a coast and a brake
-/// are carried out at duty 0; a kernel-context brake asking 80 % through a gate
-/// that allows everything still lands at duty 0; once cleared the reverse
-/// writes the pins at duty 50. The endpoint names one wheel and is enough: no
-/// pair rule.
-///
-/// **Canaries.** Resolve with containment: the contained coast reads
-/// `DENIED`. Refuse every direction while halted: the brake reads `REFUSED`.
-/// Take the duty from the gate while halted: the kernel brake reports 80.
+// Canaries: resolve with containment: the contained coast reads `DENIED`. Refuse every direction while halted: the brake reads `REFUSED`. Take the duty from the gate while halted: the kernel brake reports 80.
 #[test]
 fn direction_applies_the_halt_rule() {
     for cause in [Halt::Estop, Halt::Contained] {
@@ -396,13 +336,7 @@ fn direction_applies_the_halt_rule() {
     }
 }
 
-/// **The wheel is the badge, and the class is checked before the argument.**
-/// A READ-only endpoint is refused with one record and reaches no wheel; the
-/// endpoint of wheel 1 drives wheel 1 (its channel and pins) and not wheel 0;
-/// a badge past the drivetrain names no wheel.
-///
-/// **Canaries.** Command wheel 0 whatever the badge names: the wheel-1 line
-/// writes wheel 0's pins. Resolve with `READ`: the READ-only line is served.
+// Canaries: command wheel 0 whatever the badge names: the wheel-1 line writes wheel 0's pins. Resolve with `READ`: the READ-only line is served.
 #[test]
 fn the_wheel_comes_from_the_badge_and_the_class_is_checked_first() {
     let _g = serial();
@@ -425,13 +359,7 @@ fn the_wheel_comes_from_the_badge_and_the_class_is_checked_first() {
     assert!(gpio_calls().is_empty() && pwm_calls().is_empty());
 }
 
-/// **`drive` carries direction and magnitude, and refuses what it cannot
-/// carry out.** A direction past coast or a speed over 100 is `BAD_ARGUMENT`
-/// with no pin, no duty and no motor-table change; an honest reverse at 30 %
-/// writes the pins at duty 30.
-///
-/// **Canary.** Map any other direction to coast: the dir=4 line is served and
-/// the probes see the pins. Clamp instead of refusing the 101: it is served.
+// Canary: map any other direction to coast: the dir=4 line is served and the probes see the pins. Clamp instead of refusing the 101: it is served.
 #[test]
 fn drive_refuses_what_it_cannot_carry_out_and_honours_the_magnitude() {
     let _g = serial();
@@ -453,12 +381,8 @@ fn drive_refuses_what_it_cannot_carry_out_and_honours_the_magnitude() {
     assert!(recorded(0, MotorDir::Backward, 30));
 }
 
-// ── Reading the encoder ───────────────────────────────────────────────────
 
-/// `angle` needs `READ`, reads the wheel the badge names, and stays live while
-/// contained; a refusal reads no encoder at all.
-///
-/// **Canary.** Read before the gate: the refused call counts a read.
+// Canary: read before the gate: the refused call counts a read.
 #[test]
 fn angle_reads_the_named_wheel_and_a_refusal_reads_nothing() {
     let _g = serial();
@@ -475,7 +399,6 @@ fn angle_reads_the_named_wheel_and_a_refusal_reads_nothing() {
     assert_eq!(who(&s, 2, CapPerms::READ).angle(), Out::err(outcome::BAD_ARGUMENT));
 }
 
-// ── The pair-wide ops ──────────────────────────────────────────────────────
 
 fn every_pid_write(m: &mut MotorServer) -> [(&'static str, u32); 5] {
     [
@@ -507,12 +430,7 @@ fn the_pair_holder_drives_the_controller() {
     assert_eq!(denials(), vec![]);
 }
 
-/// **One wheel is not the pair.** `WRITE` on one wheel's endpoint and `READ`
-/// (or nothing) on the other: every pair-wide op is `DENIED`, each refusal
-/// recorded, and the refused `pid_enable(false)` left the controller enabled.
-///
-/// **Canary.** Skip the other wheel's check in `pair`: the lone holder is
-/// served.
+// Canary: skip the other wheel's check in `pair`: the lone holder is served.
 #[test]
 fn one_wheel_is_not_the_pair() {
     let _g = serial();
@@ -548,15 +466,7 @@ fn a_read_only_pair_can_read_and_not_write() {
     assert_eq!(who(&s, 0, CapPerms::WRITE).pid_enabled(), Out::err(outcome::DENIED), "enabled with WRITE only");
 }
 
-/// **The PID ops stay contained, disabling the loop included.** None of them
-/// leaves a wheel stopped: `pid_enable(false)` only clears `PID_ENABLED`,
-/// after which `rt_motor_task` applies the motor command open-loop, and a zero
-/// target or a reset is overwritten by the loop's next tick. The READ stays
-/// live, nothing is recorded (containment is the safety system working), and
-/// the same caller is served once cleared.
-///
-/// **Canary.** Resolve the pair with `holds` instead of `gate`: the contained
-/// disable is served.
+// Canary: resolve the pair with `holds` instead of `gate`: the contained disable is served.
 #[test]
 fn the_pid_ops_stay_contained_disable_included() {
     let _g = serial();
@@ -576,11 +486,7 @@ fn the_pid_ops_stay_contained_disable_included() {
     assert_eq!(l.pid_enable(true), Out::ok(()), "the pair holder was refused once cleared");
 }
 
-/// A target past 100 percent (and past the loop's `i16`) is refused, not
-/// truncated or clamped.
-///
-/// **Canary.** Drop the `> 100` test from `MotorServer::pid_target`: the
-/// 101 and the -32768 are taken.
+// Canary: drop the `> 100` test from `MotorServer::pid_target`: the 101 and the -32768 are taken.
 #[test]
 fn a_pid_target_past_100_percent_is_refused_not_clamped() {
     let _g = serial();
@@ -595,11 +501,7 @@ fn a_pid_target_past_100_percent_is_refused_not_clamped() {
     assert_eq!(l.pid_target(0, 0), Out::ok(()));
 }
 
-/// The register form (four words each way): `pid_tick` is header + three
-/// arguments in, status + outcome + two duties out.
-///
-/// **Canary.** Declare the interface without `words = 4`: the macro refuses to
-/// compile it. Route `key::MOTOR` to the wrong arm: the status word is not 0.
+// Canary: declare the interface without `words = 4`: the macro refuses to compile it. Route `key::MOTOR` to the wrong arm: the status word is not 0.
 #[test]
 fn a_pid_tick_fits_the_register_form() {
     use azos_devif::MotorIdl;
@@ -618,7 +520,6 @@ fn a_pid_tick_fits_the_register_form() {
     assert_eq!((rep[0], rep[1] as u32), (azos_idl::STATUS_OK, outcome::OK));
 }
 
-// ── The emergency stop ─────────────────────────────────────────────────────
 
 static ESTOPS: AtomicU32 = AtomicU32::new(0);
 
@@ -626,16 +527,7 @@ fn count_estop() {
     ESTOPS.fetch_add(1, SeqCst);
 }
 
-/// **An e-stop from a holder of WRITE on a wheel is carried out while
-/// contained.** Containment is armed when something has gone wrong, which is
-/// when a stop is issued; refusing it there would leave a program that may
-/// drive unable to stop. A capability without `WRITE` is one refusal and one
-/// record per call, and no stop. With no handler armed the answer is a fault:
-/// success for an emergency nothing carried out is not an answer.
-///
-/// **Canaries.** Resolve with `gate` (containment-aware): the contained stop
-/// is `DENIED`. Ask `READ`: the READ line is served. Answer `OK` without a
-/// handler: the last line reads served.
+// Canaries: resolve with `gate` (containment-aware): the contained stop is `DENIED`. Ask `READ`: the READ line is served. Answer `OK` without a handler: the last line reads served.
 #[test]
 fn an_estop_is_carried_out_while_contained() {
     let _g = serial();
@@ -660,17 +552,8 @@ fn an_estop_is_carried_out_while_contained() {
     assert_eq!(who(&s, 0, CapPerms::WRITE).estop(), Out::err(outcome::FAULT), "no handler armed");
 }
 
-// ── Write-ahead receipts: the gate in front of the three motion ops ───────
 
-/// **The gate is asked the right question.** Each per-wheel op reaches the
-/// effect gate with the wheel the badge names, the caller's task, the
-/// direction and duty it asked, and whether it moves toward rest: `speed(0)`
-/// is a coast, a brake or coast is toward rest at ANY duty, a duty of 0 is
-/// toward rest in any direction, and `direction` asks a fixed 50.
-///
-/// **Canaries.** Bypass `through_gate` in an op: that op leaves no entry.
-/// Compute `toward_safe` from the direction alone: `drive(FORWARD, 0)` reads
-/// unsafe. Change `direction`'s 50: the last two entries differ.
+// Canaries: bypass `through_gate` in an op: that op leaves no entry. Compute `toward_safe` from the direction alone: `drive(FORWARD, 0)` reads unsafe. Change `direction`'s 50: the last two entries differ.
 #[test]
 fn each_motion_op_asks_the_effect_gate_what_it_does() {
     let _g = serial();
@@ -703,20 +586,7 @@ fn each_motion_op_asks_the_effect_gate_what_it_does() {
     assert!(!gpio_calls().is_empty() && !pwm_calls().is_empty());
 }
 
-/// **Each motion op hands the gate its contract (B2).** The op's IDL
-/// deadline and server bound reach the gate as the deadline and the placement
-/// latency; wheel 1 has no `[device.motor.N]` row, so its safe state defaults
-/// to a coast with no commit time and no inverse. Wheel 0's row (see
-/// `subtree_policy::CAPS`) adds its commit time, its `stop` inverse, the
-/// call budget of its ring-3 driver when that is the larger placement latency,
-/// and a `brake` safe state, which the kernel cannot drive lock-free and so
-/// reaches the gate as the unsupported op (the miss is then recorded as a
-/// safe state not reached). A stop carries no contract at all (it is never
-/// refused or watched).
-///
-/// **Canary.** Hand every op `MotorTiming::NONE`, take the deadline from the
-/// wrong op's row (`OP_DRIVE` in `speed`), or ignore the row: the equality
-/// fails.
+// Canary: hand every op `MotorTiming::NONE`, take the deadline from the wrong op's row (`OP_DRIVE` in `speed`), or ignore the row: the equality fails.
 #[test]
 fn each_motion_op_hands_the_gate_its_contract_and_a_stop_hands_none() {
     use crate::motor_host::{MotorTiming, OP_COAST, OP_STOP, OP_UNSUPPORTED};
@@ -754,12 +624,7 @@ fn each_motion_op_hands_the_gate_its_contract_and_a_stop_hands_none() {
     ]);
 }
 
-/// **The kernel's drive of a wheel to its safe state** writes both direction
-/// pins low and the duty 0 for the ops it implements, whichever wheel; it
-/// refuses an op it does not implement (a row naming `brake`: there is no
-/// lock-free brake) and a wheel the interface does not have, writing nothing.
-///
-/// **Canary.** Accept every op: the unsupported one writes pins.
+// Canary: accept every op: the unsupported one writes pins.
 #[test]
 fn the_kernels_drive_to_a_safe_state_is_a_coast_and_refuses_what_it_cannot_do() {
     use crate::motor_host::{drive_safe, OP_COAST, OP_STOP, OP_UNSUPPORTED};
@@ -779,16 +644,7 @@ fn the_kernels_drive_to_a_safe_state_is_a_coast_and_refuses_what_it_cannot_do() 
     assert!(gpio_calls().is_empty() && pwm_calls().is_empty(), "a refused drive wrote to the wheel");
 }
 
-/// **The kernel's safe-state drive keeps the motor table honest.** A wheel
-/// commanded forward reads back coast at duty 0 after the drive, also when the
-/// drive found the table owned by a command (the update waits for the next
-/// holder), and a wheel that was never initialised is refused, writing
-/// nothing. The drive holds the wheel: the next command is refused and the
-/// table keeps the coast, until the release; then the command is the wheel's.
-///
-/// **Canary.** Drop the table update in `motor_safe_state`: the first read
-/// still says forward 50. Drop the `overtaken` check in
-/// `motor_set_reporting`: the command after the drive reads back backward 30.
+// Canary: drop the table update in `motor_safe_state`: the first read still says forward 50. Drop the `overtaken` check in `motor_set_reporting`: the command after the drive reads back backward 30.
 #[test]
 fn the_kernels_drive_to_a_safe_state_leaves_the_motor_table_saying_coast() {
     use crate::motor_host::{drive_safe, OP_COAST};
@@ -845,14 +701,7 @@ fn gpio_probe_drive_lands(op: GpioOp, pin: u32, arg: u32) -> i32 {
     0
 }
 
-/// **A command the kernel's drive overtook does not re-drive the wheel.** The
-/// drive lands after the command read the table and before its pin and duty
-/// writes: the pins end low, the duty at 0, the table says coast and the
-/// command reports that nothing was applied.
-///
-/// **Canary.** Drop the hold in the GPIO/PWM stand-in's `_panic` writes (or
-/// the `overtaken` check in `motor_set_reporting`): the command answers 0 and
-/// the table, or the duty, says forward 50.
+// Canary: drop the hold in the GPIO/PWM stand-in's `_panic` writes (or the `overtaken` check in `motor_set_reporting`): the command answers 0 and the table, or the duty, says forward 50.
 #[test]
 fn a_command_overtaken_by_the_kernels_drive_leaves_the_wheel_coasting() {
     let _g = serial();
@@ -881,13 +730,7 @@ fn gpio_probe_estop_lands(op: GpioOp, pin: u32, arg: u32) -> i32 {
     0
 }
 
-/// **A motion command the e-stop overtook does not outlast its stop.** The
-/// latch and the e-stop's coast land between the command's halt check and its
-/// writes: the command's duty landed after the coast, so it writes the coast
-/// again and answers the halt refusal.
-///
-/// **Canary.** Drop the re-check of the halt query after the writes in
-/// `motor_set_reporting`: the last duty is 50.
+// Canary: drop the re-check of the halt query after the writes in `motor_set_reporting`: the last duty is 50.
 #[test]
 fn a_motion_command_overtaken_by_the_estop_writes_the_coast_last() {
     let _g = serial();
@@ -903,13 +746,7 @@ fn a_motion_command_overtaken_by_the_estop_writes_the_coast_last() {
         "the command outlasted the e-stop: {:?} {:?}", gpio_calls(), pwm_calls());
 }
 
-/// **A refusal reaches no wheel.** A gate that refuses a motion op: the three
-/// ops answer `REFUSED`, no pin and no duty is written, and the motor table
-/// still holds what it held. A stop is still carried out.
-///
-/// **Canary.** Answer `Ok(())` instead of `REFUSED` where an op's gate
-/// refusal is turned into a reply (`speed`, `drive` or `direction`): that op's
-/// first assertion fails.
+// Canary: answer `Ok(())` instead of `REFUSED` where an op's gate refusal is turned into a reply (`speed`, `drive` or `direction`): that op's first assertion fails.
 #[test]
 fn a_refused_motion_op_reaches_no_wheel_and_a_stop_still_does() {
     let _g = serial();
@@ -931,13 +768,7 @@ fn a_refused_motion_op_reaches_no_wheel_and_a_stop_still_does() {
     assert!(!gpio_calls().is_empty() && matches!(azos_robot::motor_state(0), Some((MotorDir::Coast, _))));
 }
 
-/// **No provider, no wheel.** On an image whose providers own no motor kind,
-/// every op, a stop included, answers `UNSUPPORTED` with a receipt, before the
-/// effect gate is asked and before the motor layer runs: no pin, no duty, no
-/// write-ahead record. With the kind served the same ops are carried out.
-///
-/// **Canary.** Delete the provider check in `through_gate`: the ops reach the
-/// gate and the wheel.
+// Canary: delete the provider check in `through_gate`: the ops reach the gate and the wheel.
 #[test]
 fn an_image_no_provider_gives_wheels_refuses_every_op_with_a_receipt() {
     let _g = serial();
@@ -962,11 +793,7 @@ fn an_image_no_provider_gives_wheels_refuses_every_op_with_a_receipt() {
     assert_eq!(gate_seen().len(), 1);
 }
 
-/// **No provider check, no wheel.** Before the kernel installs the check, a
-/// motor op is refused as no device: the seam fails closed.
-///
-/// **Canary.** Treat an unset check as served in `through_gate`: the op
-/// reaches the gate and the wheel.
+// Canary: treat an unset check as served in `through_gate`: the op reaches the gate and the wheel.
 #[test]
 fn an_unset_provider_check_refuses_every_op() {
     let _g = serial();
@@ -980,15 +807,7 @@ fn an_unset_provider_check_refuses_every_op() {
             "an op with no provider check reached the gate or the wheel");
 }
 
-/// **A halted machine commits no record for a motion op.** While an e-stop is
-/// latched or containment holds, the motor layer refuses forward and backward
-/// itself: nothing moves, so the gate is not asked, the caller still reads
-/// `REFUSED` with duty 0 written, and a task spamming motion ops cannot fill
-/// the recorder's queue with effect records. A stop is still put to the gate
-/// and carried out. Once the halt lifts, motion goes through the gate again.
-///
-/// **Canary.** Delete the `motor_halted()` pre-check in `through_gate`: the
-/// halted motion ops appear in the gate's list.
+// Canary: delete the `motor_halted()` pre-check in `through_gate`: the halted motion ops appear in the gate's list.
 #[test]
 fn a_halted_machine_commits_no_record_for_a_motion_op() {
     for cause in [Halt::Estop, Halt::Contained] {
@@ -1016,16 +835,8 @@ fn a_halted_machine_commits_no_record_for_a_motion_op() {
     }
 }
 
-// ── The drivetrain's command (the effect loop's input) ─────────────────────
 
-/// **A pair holder commands the effect loop through the gate.** Each wheel's
-/// effect is asked of the gate (left, then right, sign as direction), and only
-/// then does the command reach the loop's channel, once and as asked; no wheel
-/// is written directly.
-///
-/// **Canaries.** Publish before the right wheel's gate: the refusing-gate test
-/// below sees a command. Map a negative speed to forward: the gate's entry
-/// for the right wheel differs.
+// Canaries: publish before the right wheel's gate: the refusing-gate test below sees a command. Map a negative speed to forward: the gate's entry for the right wheel differs.
 #[test]
 fn the_drivetrain_command_reaches_the_loop_through_the_gate() {
     let _g = serial();
@@ -1074,12 +885,7 @@ fn refuse_right_gate(e: &MotorEffect, op: &mut dyn FnMut() -> bool) -> bool {
     true
 }
 
-/// **A refused right wheel publishes nothing and compensates nothing.** The
-/// left's op ran and landed (no inverse, so no hold on wheel 0); the right's
-/// refusal is `REFUSED` with nothing on the loop's channel.
-///
-/// **Canary.** Publish from the left wheel's op and report it unlanded when
-/// the right is refused (the nested form): the left wheel reads unlanded.
+// Canary: publish from the left wheel's op and report it unlanded when the right is refused (the nested form): the left wheel reads unlanded.
 #[test]
 fn a_refused_right_wheel_compensates_nothing() {
     let _g = serial();
@@ -1102,12 +908,7 @@ fn refuse_left_gate(e: &MotorEffect, op: &mut dyn FnMut() -> bool) -> bool {
     op()
 }
 
-/// **Each half stands on its own record.** The wheel that is refused leaves
-/// the other wheel's stop applied: the stop half is published with the
-/// partner's last command unchanged, whichever side the refusal is on.
-///
-/// **Canary** (`drivetrain-half-canary`): the left stop is published only
-/// inside the right wheel's op, so a refused right leaves it unapplied.
+// Canary (`drivetrain-half-canary`): the left stop is published only inside the right wheel's op, so a refused right leaves it unapplied.
 #[test]
 fn a_stop_half_is_applied_when_its_partner_is_refused() {
     let _g = serial();
@@ -1134,10 +935,7 @@ fn a_stop_half_is_applied_when_its_partner_is_refused() {
                "the right stop must be applied with the left's last command kept");
 }
 
-/// **A half-publish does not revive a command from before the release.** The
-/// partner's "last command" is read through `motor_cmd_read`, which floors at
-/// the e-stop's last release; the shim models that floor. (The real floor,
-/// `motor_cmd::zero_floor`, has its own canary row, `cleared-at-canary`.)
+// `motor_cmd_read` floors the partner's last command at the e-stop's last release. The real floor, `motor_cmd::zero_floor`, has its own canary row, `cleared-at-canary`.
 #[test]
 fn a_half_publish_does_not_revive_a_command_from_before_the_release() {
     let _g = serial();
@@ -1155,11 +953,7 @@ fn a_half_publish_does_not_revive_a_command_from_before_the_release() {
                "the stale right command must not be re-published with a fresh stamp");
 }
 
-/// **One wheel is not the drivetrain**, and a percentage past 100 is refused,
-/// not clamped: `DENIED` (recorded) or `BAD_ARGUMENT`, nothing published.
-///
-/// **Canary.** Skip the other wheel's check in `command`: the lone holder
-/// publishes.
+// Canary: skip the other wheel's check in `command`: the lone holder publishes.
 #[test]
 fn one_wheel_cannot_command_the_drivetrain() {
     let _g = serial();
@@ -1182,11 +976,7 @@ fn one_wheel_cannot_command_the_drivetrain() {
     assert_eq!(azos_robot::shim_take_motor_cmds(), vec![]);
 }
 
-/// **While halted a stop reaches the loop and motion does not**, under an
-/// e-stop and under containment: `(0, 0)` is published, anything else is
-/// `REFUSED` with nothing published.
-///
-/// **Canary.** Drop the halt check in `command`: the motion is published.
+// Canary: drop the halt check in `command`: the motion is published.
 #[test]
 fn a_halted_drivetrain_takes_the_stop_and_refuses_motion() {
     let _g = serial();
@@ -1203,13 +993,7 @@ fn a_halted_drivetrain_takes_the_stop_and_refuses_motion() {
     }
 }
 
-/// **A dead commander's drivetrain command no longer stands.** The command
-/// names its caller on both wheels; its exit takes them and puts a stop on
-/// the loop's channel, so the loop does not drive the last command until its
-/// watchdog.
-///
-/// **Canary.** Drop `motor_cmd_zero` from `exit_stop`: no stop reaches the
-/// channel.
+// Canary: drop `motor_cmd_zero` from `exit_stop`: no stop reaches the channel.
 #[test]
 fn a_dead_commanders_drivetrain_command_is_stopped() {
     let _g = serial();
@@ -1229,15 +1013,8 @@ fn a_dead_commanders_drivetrain_command_is_stopped() {
     assert_eq!(azos_robot::shim_take_motor_cmds(), want);
 }
 
-// ── The safety layer's live cap on every write ─────────────────────────────
 
-/// **A per-wheel op cannot drive past L0.** With the safety layer's cap at 0
-/// (a fall, an obstacle, or a stale verdict from a stalled enforcer) a
-/// `drive(FORWARD, 100)` and a `speed(80)` write duty 0; at a cap of 30 they
-/// write 30; a stop is a stop. The per-wheel ops write the wheel once and
-/// leave the drivetrain loop out, so the cap must be the motor layer's.
-///
-/// **Canary.** Skip the cap in `gate_speed`: the forward drive writes 100.
+// Canary: skip the cap in `gate_speed`: the forward drive writes 100.
 #[test]
 fn a_per_wheel_op_is_capped_by_the_safety_layer() {
     let _g = serial();
@@ -1258,14 +1035,7 @@ fn a_per_wheel_op_is_capped_by_the_safety_layer() {
     azos_robot::motor::set_motor_gate(test_gate);
 }
 
-/// **A wheel already running is re-capped.** A per-wheel drive admitted while
-/// the safety layer was clear keeps its duty until someone writes again; the
-/// next tick's re-cap brings it to the new cap (0: a stop or a stale verdict, 30:
-/// a slow-down), leaves a wheel within the cap alone and keeps its direction.
-///
-/// **Canary.** Make `motor_recap` do nothing (the wheel keeps 100), or write the
-/// wheel's old direction at the capped duty (it would restart a wheel a stop
-/// reached between the check and the write).
+// Canary: make `motor_recap` do nothing (the wheel keeps 100), or write the wheel's old direction at the capped duty (it would restart a wheel a stop reached between the check and the write).
 #[test]
 fn a_running_wheel_is_recapped_when_the_verdict_tightens() {
     let _g = serial();
@@ -1290,13 +1060,7 @@ fn a_running_wheel_is_recapped_when_the_verdict_tightens() {
     azos_robot::motor::set_motor_gate(test_gate);
 }
 
-// ── Speculative drives (R6): `dry_drive`, `hold_drive`, `spec_end` ────────────
-//
-// The chain and the gate's admission are `actuation-tests`' (the real code
-// there); here the test stands in for them with a list and the recording gate,
-// and holds what `motor_host.rs` itself owns: the op class, the answers, that
-// a stop is carried out at once, and that a commit replays each held drive
-// through the provider check, the halt rule and the gate as they are NOW.
+// A commit replays each held drive through the halt rule and the gate as they are now.
 
 use crate::motor_host::{self, Ended, HoldReply, Receipt, Replayed};
 
@@ -1422,9 +1186,7 @@ fn a_dry_drive_answers_with_the_receipt_and_touches_no_wheel() {
     assert!(HELD.lock().unwrap().is_empty());
 }
 
-/// **Held drives write nothing until the commit, which issues them in order.**
-/// **Canary:** none here (the order is the list's); the commit-time checks
-/// below have theirs.
+// Canary: none here (the order is the list's); the commit-time checks below have theirs.
 #[test]
 fn held_drives_write_no_wheel_until_commit_then_issue_in_order() {
     let _g = serial();
@@ -1446,11 +1208,7 @@ fn held_drives_write_no_wheel_until_commit_then_issue_in_order() {
     assert!(pwm_calls().is_empty());
 }
 
-/// **A stop is carried out at once and never held.** With a gate that would
-/// hold anything, a coast, a brake and a zero duty reach the wheel through
-/// `drive` and the chain stays empty.
-///
-/// **Canary** `spec-hold-stop-canary`: the stop is handed to the hold gate.
+// Canary `spec-hold-stop-canary`: the stop is handed to the hold gate.
 #[test]
 fn a_stop_is_carried_out_at_once_and_never_held() {
     let _g = serial();
@@ -1470,13 +1228,7 @@ fn a_stop_is_carried_out_at_once_and_never_held() {
     assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::err(outcome::REFUSED));
 }
 
-/// **The world at commit decides.** A drive held while running is refused at
-/// commit once an e-stop is latched (nothing is written, the chain ends at
-/// step 0), and once the gate's envelope refuses it (the receipt is the
-/// gate's).
-///
-/// **Canary** `spec-replay-halted-canary`: the commit does not ask the halt
-/// rule, so the first case writes the wheel.
+// Canary `spec-replay-halted-canary`: the commit does not ask the halt rule, so the first case writes the wheel.
 #[test]
 fn an_estop_between_hold_and_commit_refuses_the_commit_and_so_does_a_tightened_envelope() {
     let _g = serial();
@@ -1537,13 +1289,7 @@ fn refused_hold_answers_a_receipt() {
     assert_eq!(w.hold_drive(DIR_FORWARD, 40), Out::new(outcome::REFUSED, 0), "a task with no Domain gets none");
 }
 
-/// **The committer's authority decides, wheel by wheel.** A drive held on
-/// wheel 1 is not issued by a `spec_end` whose caller holds only wheel 0: the
-/// step is denied and the wheel stays still; once the caller holds wheel 1
-/// too, the same chain runs.
-///
-/// **Canary** `spec-end-any-wheel-canary`: the commit asks no capability, so
-/// the first commit drives wheel 1.
+// Canary `spec-end-any-wheel-canary`: the commit asks no capability, so the first commit drives wheel 1.
 #[test]
 fn a_commit_does_not_drive_a_wheel_its_caller_no_longer_holds() {
     let _g = serial();
@@ -1566,10 +1312,7 @@ fn a_commit_does_not_drive_a_wheel_its_caller_no_longer_holds() {
     assert_eq!(REPLAYED.lock().unwrap().as_slice(), [Replayed::Issued]);
 }
 
-/// **The holder must still be here.** A drive held by a task that has since
-/// gone (its tid may be reused under another label) is not replayed.
-///
-/// **Canary** `spec-replay-holder-canary`: the holder is not asked about.
+// Canary `spec-replay-holder-canary`: the holder is not asked about.
 #[test]
 fn a_drive_held_by_a_task_that_is_gone_is_not_replayed() {
     let _g = serial();
@@ -1585,11 +1328,7 @@ fn a_drive_held_by_a_task_that_is_gone_is_not_replayed() {
     assert!(gpio_calls().is_empty() && pwm_calls().is_empty(), "a gone holder's drive reached the wheel");
 }
 
-/// **A dry drive takes no `QUOTA` use; a hold takes one.** A call's use is
-/// taken in `admit`, where the op is known, and an op the IDL declares
-/// `#[idempotent]` (`dry_drive`) takes none.
-///
-/// **Canary** `quota-idempotent-charged-canary`: a dry drive is charged like any op.
+// Canary `quota-idempotent-charged-canary`: a dry drive is charged like any op.
 #[test]
 fn a_dry_drive_takes_no_quota_use_and_a_hold_takes_one() {
     use azos_caps::cap::{caveat, CapExt, Caveat, Caveats, Warrant};
@@ -1627,11 +1366,6 @@ fn a_dry_drive_takes_no_quota_use_and_a_hold_takes_one() {
     assert_eq!(left(), 1);
 }
 
-// ── The capability's QUOTA, charged where the op is known ───────────────────
-//
-// `azos_caps::cap` (`quota`, `charge_hosted`, `charge_effect`) and the two
-// places that call them: `khost::admit` (the call) and `motor_host::through_gate`
-// (the effect).
 
 /// A grant of the hosted interface `key` for `badge` whose warrant carries
 /// `caveats`: the handle (raw) in `s`'s table.
@@ -1670,16 +1404,7 @@ fn config_hdr(op: u16) -> u64 {
     azos_idl::header(C::ID, C::LEVEL, op)
 }
 
-/// **A hosted call is charged where its op is known.** A capability to the
-/// `Config` interface with a quota of 2: each `set` (a write) takes one,
-/// through the resolve and `admit` together (once, not twice); a `get`, which
-/// the IDL declares `#[idempotent]`, takes none and is not refused by a spent
-/// quota; the third `set` is refused with a record that names the caveat.
-///
-/// **Canaries.** `quota-idempotent-charged-canary`: the `get`s take the
-/// counts and the second `set` is refused. Charge at the first resolve
-/// (`Probe::Call` as `Probe::Use`): every call is charged twice and the
-/// second `set` is refused.
+// Canaries: `quota-idempotent-charged-canary`: the `get`s take the counts and the second `set` is refused. Charge at the first resolve (`Probe::Call` as `Probe::Use`): every call is charged twice and the second `set` is refused.
 #[test]
 fn a_hosted_call_takes_one_use_and_a_query_takes_none() {
     use azos_devif::ConfigIdl as C;
@@ -1704,14 +1429,7 @@ fn a_hosted_call_takes_one_use_and_a_query_takes_none() {
     assert_eq!(r[0].n[0], azos_caps::cap::caveat::QUOTA as u64 | azos_caps::cap::QUOTA_SPENT << 16);
 }
 
-/// **An effect is charged where the gate sees it, and a stop never.** A wheel's
-/// capability with a quota of 2 effects per window: two drives pass the gate,
-/// the third is `REFUSED` (and nothing reaches the wheel); `speed(0)` and a
-/// brake still go through the spent quota, and the overrun is a record. The
-/// calls themselves (`admit`) took nothing.
-///
-/// **Canary.** `quota-stop-refused-canary`: the stop is charged like a drive
-/// and refused.
+// Canary `quota-stop-refused-canary`: the stop is charged like a drive and refused.
 #[test]
 fn a_wheels_quota_counts_reversible_effects_and_never_refuses_a_stop() {
     let _g = serial();
@@ -1737,20 +1455,12 @@ fn a_wheels_quota_counts_reversible_effects_and_never_refuses_a_stop() {
     assert!(r.iter().any(|x| x.verdict == azos_decision::Verdict::Admit as u8 && x.n[0] >> 16 & 0xff == azos_caps::cap::QUOTA_OVERRUN), "{r:?}");
 }
 
-// ── The generation of the device a capability names ─────────────────────────
 
 fn motor_hdr() -> u64 {
     azos_idl::header(azos_devif::MotorIdl::ID, azos_devif::MotorIdl::LEVEL, azos_devif::MotorIdl::OP_SPEED)
 }
 
-/// **A wheel initialised again is a new device.** A capability granted for a
-/// wheel, and a copy of it, stop being admitted when the wheel's pins are
-/// wired again (`motor_init`): `Stale`, with a typed denial record. The other
-/// wheel's capability is untouched, and a capability granted after the
-/// re-initialisation is admitted.
-///
-/// **Canary** (`device-gen-unchecked-canary`): `admit` does not compare the
-/// generation, and the old capability is still admitted.
+// Canary (`device-gen-unchecked-canary`): `admit` does not compare the generation, and the old capability is still admitted.
 #[test]
 fn a_wheel_initialised_again_makes_its_old_capabilities_stale() {
     use azos_caps::cap::CapError;
@@ -1771,14 +1481,7 @@ fn a_wheel_initialised_again_makes_its_old_capabilities_stale() {
     assert!(crate::khost::admit(key::MOTOR, s.tid, grant(0), motor_hdr()).is_ok(), "a capability granted after it");
 }
 
-/// **Only the effect ops are charged per effect.** A wheel's capability with a
-/// quota of 2 uses: a PID op (`pid_target`, which moves both wheels through the
-/// motor PID loop and never reaches the effect gate) takes one use in `admit`,
-/// the third is refused; the effect ops (`speed`) and the idempotent `angle`
-/// take none there.
-///
-/// **Canary** (`quota-motor-all-per-effect-canary`): every Motor op is treated
-/// as an effect, and the PID op is free.
+// Canary (`quota-motor-all-per-effect-canary`): every Motor op is treated as an effect, and the PID op is free.
 #[test]
 fn a_motor_pid_op_takes_a_use_and_the_effect_ops_do_not() {
     use azos_devif::MotorIdl as M;
@@ -1796,14 +1499,7 @@ fn a_motor_pid_op_takes_a_use_and_the_effect_ops_do_not() {
     assert!(!call(M::OP_PID_RESET));
 }
 
-/// **A capability of a wheel as it was still stops it.** After the wheel is
-/// wired again, a call through its old capability is refused unless it can be
-/// a stop: `estop` and the effect ops are admitted (recorded), and the effect
-/// gate then carries out a stop (`speed(0)`, a brake) and refuses motion; the
-/// PID ops are refused in `admit`.
-///
-/// **Canary** (`device-gen-stop-refused-canary`): `admit` refuses every op, and
-/// the stop assertions go red.
+// Canary (`device-gen-stop-refused-canary`): `admit` refuses every op, and the stop assertions go red.
 #[test]
 fn a_stale_wheel_capability_still_stops_the_wheel_and_does_nothing_else() {
     use azos_devif::MotorIdl as M;
@@ -1827,14 +1523,7 @@ fn a_stale_wheel_capability_still_stops_the_wheel_and_does_nothing_else() {
     }
 }
 
-/// **Without CAP_SLOT_EXT there is no stamp, so nothing is stale.** The default
-/// build has no extension word: a capability reads as generation 0, and a wheel
-/// wired again must not refuse every capability of it for good. (Under
-/// CAP_SLOT_EXT the stale case is `a_wheel_initialised_again_makes_...`.)
-///
-/// **Canary** (`device-gen-without-ext-canary`, run on a configuration without
-/// CAP_SLOT_EXT): the generation is compared anyway, and the old capability is
-/// refused.
+// Canary (`device-gen-without-ext-canary`, run on a configuration without CAP_SLOT_EXT): the generation is compared anyway, and the old capability is refused.
 #[test]
 fn a_wheel_wired_again_without_slot_ext_keeps_its_capabilities() {
     let _g = serial();
@@ -1874,14 +1563,7 @@ fn admit_cost() {
     eprintln!("ADMIT_COST config.get {:.1} ns, motor.speed {:.1} ns", best[0], best[1]);
 }
 
-/// **A stale partner wheel's capability may only stop.** `command` and the pair
-/// ops need `WRITE` on both wheels. After wheel 1 is wired again its old
-/// capability is a partner as it was: `command(0, 0)` still carries out (a stop
-/// goes toward rest), `command(30, 30)` and the PID ops are `DENIED`; a
-/// partner capability granted after the re-initialisation is accepted.
-///
-/// **Canary** (`device-gen-partner-unchecked-canary`): the partner is accepted
-/// whatever its generation and the motion command goes through.
+// Canary (`device-gen-partner-unchecked-canary`): the partner is accepted whatever its generation and the motion command goes through.
 #[test]
 fn a_stale_partner_wheel_capability_may_only_stop() {
     let _g = serial();

@@ -1,26 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The micro kernel: the static task table built from the signed topology,
-//! the syscall surface, and the switch.
-//!
-//! One hart, no preemption inside the kernel: a trap runs to completion on
-//! the one kernel stack and a task that cannot continue (a call waiting for
-//! its reply, a server waiting for a request, a sleeper) is a saved
-//! [`Frame`] with its state set, never a kernel stack held. Every handler
-//! therefore either writes its result into the caller's frame at once or
-//! leaves the frame for whoever completes the exchange.
-//!
-//! Hardware is behind [`Hw`], so the whole of this file runs on the host
-//! under the test suite (`tests/host/micro-tests`) with a fake: the same
-//! decisions the QEMU image takes.
-//!
-//! The syscall surface is a subset of the main kernel's, at the same
-//! numbers, registers and result codes (`azos_abi`): exit, getpid, yield,
-//! sleep, uptime, console write, capability lookup and typed close, the
-//! four fast-IPC calls over named endpoints, and `SYS_SPAWN_EX` for a row
-//! the caller holds a launch capability for. There is no fork and no exec:
-//! a task exists because the topology declares a row for it. Any other
-//! number answers -1, as in the main kernel.
+//! One hart. A task that cannot continue is a saved [`Frame`], never a kernel stack held across the wait.
+//! A handler either writes the caller's frame now or leaves it for whoever finishes the exchange. No fork and no exec: a task exists because a row declares it. Any other syscall number answers -1.
 
 use core::fmt::Write;
 

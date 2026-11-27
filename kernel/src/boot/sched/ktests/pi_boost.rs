@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-// A wake (or a migration, or a preemption) that reads a task's priority under its
-// queue's lock while a boost is writing it links the task into the old priority's
-// list. The boost that does not find it there leaves it behind every level between
-// the two, and no removal can reach it: unbounded inversion against the waiter.
-// The wake runs here inside `apply_prio`'s window, after its look at the state,
-// with interrupts masked on the task's CPU so nothing dispatches it first. Late.
+// The wake runs inside `apply_prio`'s window, IRQs masked, so nothing dispatches the task first.
 // Canary `pi-boost-stale-bucket`: `not ok`.
 
 use azos_arch::Interrupts;
@@ -28,7 +23,6 @@ fn target(_: usize) {
     while !GO.load(Ordering::Acquire) {
         Q.wait_if(|| !GO.load(Ordering::Acquire));
     }
-    // Only a wake and the boost's return left to prove: it runs at all.
     while ANSWER.load(Ordering::Acquire) == 0 {
         azos_sched::task_yield();
     }

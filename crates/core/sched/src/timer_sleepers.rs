@@ -1,37 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Child module of `scheduler.rs` (pulled in with `#[path]`), moved out of it unchanged.
-
 use super::{TaskState, WaitReason, MAX_TASKS, TASKS, TASK_VALID};
 use crate::timer_heap::TimerHeap;
 use azos_arch::Interrupts;
 use crate::sc::{Class, SlackMode, QOS_LEVELS};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-// `SCHED_TIMER_HEAP_PER_CPU`: one heap per
-// CPU, like Linux's per-CPU hrtimer bases. A sleeper is armed on the
-// heap of the CPU it blocks on, and only that CPU's tick pops it and
-// programs its comparator from it, so each lock below is taken only by
-// its own CPU (interrupts masked) and never waits on another hart.
-// Before (one global lock): 28 contended acquires a boot on riscv64
-// `-icount -smp 2`, the longest spin 50 ms inside the tick ISR, its
-// holder a hart `-icount` was not running. Off, there is one heap
-// (index 0) and the old global lock.
+// One heap per CPU. A sleeper is armed on the CPU it blocks on, and only that CPU's tick pops it, so the lock never waits on another hart. Off: one heap and the global lock.
 const PER_CPU: bool = azos_limits::SCHED_TIMER_HEAP_PER_CPU;
 const NHEAPS: usize = if PER_CPU { super::MAX_CPUS } else { 1 };
 
-/// The heaps, in the per-CPU areas (allocated at boot from the frame
-/// allocator, for the possible CPUs only): RAM scales with the CPUs the
-/// board has, not with `NR_CPUS`. Before `setup_per_cpu_areas` no CPU
-/// has one, and no task can sleep yet; a tick in that window finds no
-/// heap and does nothing (see [`attached`]). Off, only CPU 0's is used.
-///
-/// Scope `PerCpu` (`azos_sync::scope`, the first instance of the owner's
-/// scope types): each heap is touched by its own CPU only, interrupts
-/// masked; lockdep checks both at each access. Off
-/// (SCHED_TIMER_HEAP_PER_CPU=n) the one heap every CPU uses is CPU 0's
-/// instance behind the global lock: a Global scope, reached through
-/// `PerCpu::storage`.
+/// Per-CPU heaps, sized to the CPUs the board has. Before `setup_per_cpu_areas` a tick finds no heap and does nothing. Off, only CPU 0's heap is used, as a global lock.
 pub(crate) static TIMER_HEAPS: azos_sync::scope::PerCpu<TimerHeap<MAX_TASKS>> =
     azos_sync::scope::PerCpu::with_init(init_heap);
 

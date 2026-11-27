@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The per-task vDSO page (`DOMAIN_VDSO_MAP` 594; the `Sensor` interface's
-//! bind is `azos_devhost::sensor_host`'s) and its timer-interrupt
-//! publisher; and the native futex calls (`SYS_FUTEX_WAIT`, `SYS_FUTEX_WAKE`).
-//!
-//! The page itself, its layout and its scoping rules are in
-//! `crates/core/mm/src/vdso.rs`; the waiter table and the lost-wakeup argument are
-//! in `crates/core/sched/src/futex_table.rs`. This file is the syscall edge:
-//! argument checks, the capability check for a sensor binding, and turning a
-//! user address into a futex key (a shm word by its region and offset).
+//! Syscall edge for the vDSO map and the futex calls. A shared-memory futex key is the region plus the word's offset.
 
 #[cfg(not(feature = "use-robot"))]
 use crate::no_robot::{robot as azos_robot};
@@ -17,12 +9,7 @@ use azos_abi::error::Status;
 
 use azos_abi::sensor_sample::instance::{ENCODER, ODOM};
 
-// ── Per-task vDSO page ──────────────────────────────────────────────────────
-
-/// Harts whose previous-interrupt time is kept for the CPU-time charge: every
-/// CPU the kernel is built for. A hart past this (a stray id) charges nothing
-/// rather than indexing out of bounds. Gate canary `vdso-8cpu-canary`: eight,
-/// so the tasks of every later CPU keep a `cpu_time` of 0.
+/// A hart past this charges nothing instead of indexing off the end. Gate canary `vdso-8cpu-canary`: eight, so later CPUs keep `cpu_time` 0.
 const TICK_HARTS: usize = if cfg!(feature = "vdso-8cpu-canary") { 8 } else { azos_limits::NR_CPUS };
 static LAST_TICK: [AtomicU64; TICK_HARTS] = [const { AtomicU64::new(0) }; TICK_HARTS];
 
@@ -130,7 +117,6 @@ pub fn release_task_page(tid: u32) {
     }
 }
 
-// ── Futex words ─────────────────────────────────────────────────────────────
 
 /// The kernel's wake of a shared word and its doorbells (`azos_ipc::port`):
 /// below the device hosts, which wake their queues' readers through it.

@@ -1,60 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! CPU topology: which CPUs share a core, a cluster, a last-level cache, a
-//! node and a package, and how much work each CPU can do (pure, host-tested).
-//!
-//! The balancer, energy-aware placement and core scheduling all ask the same
-//! question ("who is near this CPU?"), so it is answered once, here, at boot,
-//! from whatever the firmware describes:
-//!
-//! * device tree (riscv64, aarch64): `/cpus/cpu-map` (socket, cluster, core,
-//!   thread) and `capacity-dmips-mhz`, read by `azos_dtb::dtb_cpu_topology`;
-//! * ACPI (x86_64, and aarch64 once it boots from ACPI): the PPTT, read by
-//!   `azos_arch_x86_64::firmware::acpi::parse_pptt`;
-//! * CPUID (x86_64 without a PPTT): the extended-topology leaves 0x1F / 0xB,
-//!   the cache leaves 4 / 0x8000001D, and AMD's 0x8000001E, decoded by
-//!   [`CpuidShape`].
-//!
-//! Each source reduces to one [`CpuRaw`] per CPU: opaque labels, equal when
-//! two CPUs share that level, [`NONE`] when the source does not say. [`build`]
-//! turns the labels into masks with one rule for every source, and fixes the
-//! defaults for what a source leaves out.
-//!
-//! # Levels
-//!
-//! Innermost first, each a superset of the one before ([`Level`]):
-//!
-//! | level | CPUs that ... | when the source is silent |
-//! |---|---|---|
-//! | `Smt` | are hardware threads of one core | the CPU alone |
-//! | `Cluster` | share a cluster / module / tile | the core (the level collapses) |
-//! | `Llc` | share the last-level cache | the node |
-//! | `Node` | share a memory node (die, NUMA node) | the package |
-//! | `Package` | sit in one socket | every CPU (one package) |
-//!
-//! "Silent" means the whole source: a CPU whose label is [`NONE`] while its
-//! siblings have one is its own group at the levels with no default above,
-//! never merged with the labelled ones. Every level is a partition of the
-//! CPUs (a mask is the class of each CPU in it). Where a firmware describes
-//! levels that do not nest, the groups are merged until they do and
-//! [`Topology::irregular`] says so, which the boot prints.
-//!
-//! # Capacity
-//!
-//! `capacity-dmips-mhz` is a CPU's performance per MHz, so it is the
-//! microarchitectural part of capacity only (the frequency part is the energy
-//! model's). It is normalised so the largest CPU is [`CAPACITY_SCALE`] (1024,
-//! Linux's `SCHED_CAPACITY_SCALE`). Unless EVERY CPU states it, all CPUs are
-//! 1024 (the same rule `azos_energy::dt` applies): half a table says nothing
-//! about the other half. PPTT and CPUID carry no capacity.
-//!
-//! # Storage
-//!
-//! [`install`] publishes a [`Topology`] in atomics (no lock, no `unsafe`) for
-//! the other harts; [`mask`] and [`capacity`] read it. CPU ids are the kernel's
-//! (hart id on riscv64, logical id on aarch64 and x86_64), at most
-//! [`MAX_CPUS`]: masks are one `u64`, as the Kconfig `NR_CPUS` range ends at
-//! 64 and `hart_set` already assumes.
+//! Device tree `/cpus/cpu-map` plus `capacity-dmips-mhz`, ACPI PPTT, or CPUID leaves 0x1F/0xB, 4/0x8000001D and 0x8000001E. Labels match inside one source only.
+//! A level the whole source omits falls back: cluster on the core, LLC on the node, node on the package, one package if no socket is stated. [`NONE`] beside a stated label stays its own group. Levels that do not nest are merged until they do.
+//! Capacity is believed only when every CPU states `capacity-dmips-mhz`, then scaled so the largest is [`CAPACITY_SCALE`] (1024). PPTT and CPUID carry none. Masks are one `u64`: `NR_CPUS` ends at 64.
 
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -342,8 +290,6 @@ fn summarize(n: usize, mask_of: impl Fn(usize) -> Mask) -> (usize, u32, u32) {
     (groups, if groups == 0 { 0 } else { lo }, hi)
 }
 
-// ── The installed topology ───────────────────────────────────────────────────
-
 static N: AtomicUsize = AtomicUsize::new(0);
 static MASKS: [AtomicU64; LEVELS * MAX_CPUS] = [const { AtomicU64::new(0) }; LEVELS * MAX_CPUS];
 static CAPS: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(CAPACITY_SCALE) }; MAX_CPUS];
@@ -553,28 +499,7 @@ pub fn summary(level: Level) -> (usize, u32, u32) {
     summarize(installed(), |i| mask(level, i))
 }
 
-// ── Core scheduling (Kconfig SCHED_CORE) ─────────────────────────────────────
-//
-// SMT siblings share the core's caches and buffers, so a task that runs next
-// to a task of another Domain can read what it leaves there. With SCHED_CORE
-// the siblings of a core run tasks of one Domain at a time: each hart
-// publishes a [`Claim`] (the cookie of the task it is committed to run, the
-// Domain key; 0 for idle), and the pick of a hart admits a task only when
-// every sibling's claim is compatible with it. A task that is refused is put
-// back and the hart takes another, or idles (force idle).
-//
-// Real-time keeps priority. A refused strong claim (a band task or a
-// reservation) displaces the siblings' non-strong claims at once; a refused
-// fair one only after it has waited `patience` (so a Domain does not starve
-// behind a busy sibling Domain, nor a sibling pair ping-pong). The
-// displacement is a `want` on the core: while it lasts, only claims
-// compatible with it run on the core, and the siblings holding others are
-// told to yield ([`CoreSched::must_yield`]) by the caller's doorbell. A strong
-// claim is never displaced.
-//
-// Every claim is changed under a per-core lock held for a few loads, with
-// interrupts off, taking no other lock, so a pair of harts cannot both pass
-// the check against each other's old claim.
+// SMT siblings share caches, so SCHED_CORE runs one Domain on a core at a time. A refused strong claim displaces non-strong siblings at once. A fair one waits `patience`, then the core is reserved and the others are told to yield. A strong claim is never displaced. The per-core lock covers the check, interrupts off, no other lock: two harts cannot both pass against each other's old claim.
 
 const CLAIM_LIVE: u64 = 1 << 32;
 const CLAIM_STRONG: u64 = 1 << 33;
@@ -900,9 +825,7 @@ pub fn core_pick(
     }
 }
 
-// ── CPUID ────────────────────────────────────────────────────────────────────
-
-/// Level types of leaf 0x1F / 0xB (`ECX[15:8]`), innermost first.
+/// Leaf 0x1F / 0xB level types (`ECX[15:8]`), innermost first.
 pub const CPUID_SMT: u8 = 1;
 pub const CPUID_CORE: u8 = 2;
 pub const CPUID_MODULE: u8 = 3;

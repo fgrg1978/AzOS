@@ -3,9 +3,7 @@
 
 use crate::*;
 
-/// Create one effect loop an extension registered: on the effect loops' CPU
-/// (Kconfig `TASK_CONTROL_PLACE`), exempt from the real-time band's budget,
-/// and a safety task, so a fault in it is never contained.
+/// One effect loop, on the effect-loop CPU, exempt from the real-time band, and a safety task so a fault in it is never contained.
 fn spawn_effect_loop(l: &'static azos_ext_api::EffectLoop) {
     let hart = crate::tasks::place::pin(crate::tasks::place::EFFECT_LOOPS);
     let idx = azos_sched::task_create_affinity(l.name, l.body, 0, l.priority, hart);
@@ -14,23 +12,7 @@ fn spawn_effect_loop(l: &'static azos_ext_api::EffectLoop) {
     kprintln!("[SCHED] Created {} task (effect loop, prio {}) [hart {}]", l.name, l.priority, hart);
 }
 
-/// Create the Phase 16 system watchdog. Both ISAs, one call site each.
-///
-/// `hart` is the pin, and it is a PARAMETER rather than a constant because
-/// the two ISAs do not have the same harts. riscv64 passes a literal 2 — see
-/// `WATCHDOG_PRIORITY`'s measured four-run matrix for why the pin and the
-/// priority are both load-bearing there, and why hart 2 specifically (its
-/// only other resident is `behavior` at 14). aarch64 boots gate rows at
-/// `-smp 2`, where a literal 2 names a hart that never comes online and the
-/// task would sit in a queue nothing drains — the same stale-pin hazard
-/// `net_poll_task`'s own comment documents on that ISA — so it passes
-/// `min(2, dtb_num_cpus - 1)`: hart 2 wherever the board has one, the last
-/// online hart otherwise.
-///
-/// The priority is NOT a parameter. 11 is a property of what the task
-/// carries, not of the board: inside the RT band so a canary sweep is not
-/// cut in half by the tick, and below the two control loops at 8 so the
-/// watchdog can never preempt the actuation it supervises.
+/// `hart` is a parameter. A literal 2 is offline on an aarch64 `-smp 2` boot, and the task would sit in a queue nothing drains. Priority stays `WATCHDOG_PRIORITY`: inside the RT band so a canary sweep is not split by the tick, and below the control loops at 8.
 pub(crate) fn create_sys_wdt_task(hart: i8) {
     let idx = azos_sched::task_create_affinity(
         "sys-wdt", system_wdt_task, 0, azos_sched::WATCHDOG_PRIORITY, hart);

@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// `SYS_STOP` (`crates/core/syscall/src/domain_cap.rs::sys_stop`): the reason
-// word, checked against the native table before anything else, and handed to
-// the scheduler's stop, which records it in every target's stop word (the
-// word itself round trips in `sched-wake-tests`). The scheduler is the shim's:
-// it records each stop it is asked for.
-//
-// **Canary.** `stop-reason-unrecorded-canary` records every stop as
-// `OPERATOR`: `stop_reason_goes_into_the_record` goes red.
+// The reason is checked against the native table before anything else.
+// Canary `stop-reason-unrecorded-canary`: every stop is recorded as `OPERATOR`.
 
 use super::harness::serial;
 use azos_abi::cap::CapPerms;

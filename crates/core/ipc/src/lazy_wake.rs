@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel half of lazy start (Kconfig `LAZY_START`).
-//!
-//! The component manager binds one port source (`PORT_SRC_LAZY`). The first
-//! call, or lend of a capability, that finds the endpoint of a dormant lazy
-//! row unserved ([`request`]) posts one `PORT_EVENT_LAZY` to that port, naming
-//! the row, and no more until the endpoint is claimed ([`claimed`]). A call
-//! waits for the claim registered as a waiter ([`register`]) and is woken by
-//! it: there is no loop that looks again. A request made before the manager
-//! has bound is kept and posted when it does.
+//! Lazy start (`LAZY_START`). The first call to an unserved endpoint posts one `PORT_EVENT_LAZY` until [`claimed`]. A request made before [`bind`] is posted then.
 
 use crate::endpoint::MAX_ENDPOINTS;
 use crate::port::{PortEvent, PORT_EVENT_LAZY};
@@ -47,8 +39,7 @@ fn post(b: Bind, row: u32) -> bool {
     crate::port::port_queue_event_bound(b.port, b.epoch, ev)
 }
 
-/// The manager binds `port` (live at `epoch`) with `key`; what was asked
-/// before is posted now. A second bind replaces the first.
+/// Bind `port` (live at `epoch`) with `key` and post anything asked earlier. A second bind replaces the first.
 pub fn bind(port: u32, epoch: u32, key: u64) {
     let b = Bind { port, epoch, key };
     STATE.lock_irqsave().bind = Some(b);
@@ -79,9 +70,7 @@ pub fn unbind(port: u32, key: u64) -> bool {
     }
 }
 
-/// A call or a lend reached endpoint `ep` of the dormant lazy row `row`:
-/// post the event unless this dormant period already did. `true` when it
-/// posted one.
+/// Endpoint `ep` of dormant row `row` was reached. Posts once per dormant period. `true` when this call posted.
 pub fn request(ep: usize, row: usize) -> bool {
     if !azos_limits::LAZY_START || ep >= MAX_ENDPOINTS {
         return false;
@@ -105,9 +94,8 @@ pub fn request(ep: usize, row: usize) -> bool {
     false
 }
 
-/// A server claimed endpoint `ep`: the next dormant period posts again, and
-/// the calls waiting for it are woken. How many were woken.
-// The canary feature is the host suite's (`tests/host/ipc-tests`).
+/// Endpoint `ep` was claimed. The next dormant period posts again. Returns how many waiters were woken.
+// The canary feature is the host suite's.
 #[allow(unexpected_cfgs)]
 pub fn claimed(ep: usize) -> usize {
     if !azos_limits::LAZY_START || ep >= MAX_ENDPOINTS {
@@ -135,8 +123,7 @@ pub fn claimed(ep: usize) -> usize {
     n
 }
 
-/// Seat the calling task `tid` as a waiter for endpoint `ep`; `false` when
-/// every seat is taken.
+/// Seat `tid` as a waiter for `ep`. `false` when every seat is taken.
 pub fn register(ep: usize, tid: u32) -> bool {
     let mut s = STATE.lock_irqsave();
     match s.waiters.iter_mut().find(|w| w.1 == 0) {
@@ -168,9 +155,7 @@ pub enum Step {
     Sleep,
 }
 
-/// The decision after each wake, in the order the answers matter: a server
-/// wins over a deadline that passed in the same instant, and a stop over
-/// sleeping on.
+/// A server beats a deadline that passed in the same instant, and a stop beats sleeping on.
 pub const fn step(served: bool, now: u64, deadline: u64, stop: bool) -> Step {
     if served {
         Step::Go
@@ -198,12 +183,7 @@ mod tests {
         (g, r, epoch)
     }
 
-    /// **The first call that reaches a dormant row's endpoint posts exactly one
-    /// wake event**, naming the row, however many more come before a server
-    /// claims it; the claim opens the next dormant period.
-    ///
-    /// **Canary** `lazy-claim-keeps-posted-canary`: a claim leaves the period
-    /// open, so the next period's first call posts nothing.
+    /// `lazy-claim-keeps-posted-canary`: a claim leaves the period open, so the next period's first call posts nothing.
     #[test]
     fn first_call_posts_one_wake() {
         if !azos_limits::LAZY_START {
@@ -223,9 +203,6 @@ mod tests {
         let _ = port_destroy_ref(r);
     }
 
-    /// A request made before the manager bound is posted at the bind, once;
-    /// a lazy row with no bound port wakes nothing and the caller waits for its
-    /// deadline.
     #[test]
     fn request_before_bind_is_kept() {
         if !azos_limits::LAZY_START {
@@ -240,7 +217,6 @@ mod tests {
         let _ = port_destroy_ref(r);
     }
 
-    /// A claim wakes the calls waiting for that endpoint and no others.
     #[test]
     fn claim_wakes_its_waiters() {
         if !azos_limits::LAZY_START {
@@ -255,9 +231,6 @@ mod tests {
         let _ = port_destroy_ref(r);
     }
 
-    /// The wait's decisions: a server wins over a deadline reached in the same
-    /// instant, a stop beats sleeping on, and with the deadline passed and no
-    /// server the call expires (`Deadline`, `DeadlineExpired` to a typed client).
     #[test]
     fn wait_steps() {
         assert_eq!(step(true, 10, 10, false), Step::Go);

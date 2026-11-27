@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! IPC syscall handlers: the `Cap<Port>`, `Cap<Shm>` and
-//! `Cap<IoRing>` typed calls. The untyped channel, shared-memory, port and
-//! io_ring calls by index are retired.
-//!
-//! Moved out of `handlers.rs`, so that work on the IPC ABI and work on hardware
-//! authority edit different files. `dispatch.rs` and the host tests import this
-//! module directly. Helpers shared with the other handlers stay in
-//! `handlers.rs`.
+//! Typed `Cap<Port>`, `Cap<Shm>` and `Cap<IoRing>` calls. Shared helpers stay in `handlers.rs`.
 
 use azos_abi::cap::{ty, CapType};
 use azos_abi::invoke::{CLASS_CTL, CLASS_WAIT, CLASS_WRITE};
@@ -32,7 +25,6 @@ pub(crate) const fn sent_desc_kernel_words_clear(d: &azos_abi::ipc_msg::MsgDesc)
     d.flags & !azos_abi::ipc_msg::MSG_KEEP == 0 && (d.badge == 0 || cfg!(feature = "ipc-send-badge-canary")) && d.tail_zero()
 }
 
-// ── Cap<Port> typed handlers ──────────────────────────────────────────────
 
 pub(crate) fn errno_for_port_err(e: azos_ipc::port::PortCapError) -> i64 {
     use azos_abi::error::Status;
@@ -651,7 +643,6 @@ pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64) -> i64 {
     }
 }
 
-// ── Cap<Shm> typed handlers ───────────────────────────────────────────────
 
 /// `shm_acquire_typed` out-blob layout: 8 bytes total.
 /// `[0..4] page_count u32 LE, [4] perms u8 (0=RO,1=RW), [5..8] pad`.
@@ -1211,7 +1202,6 @@ pub fn sys_shm_release_typed(cap_raw: u64) -> i64 {
     }
 }
 
-// ── Cap<IoRing> typed handlers ────────────────────────────────────────────
 
 /// Width in bytes of the phys-addr out-blob for SYS_RING_SETUP.
 const IORING_PHYS_OUT_BYTES: usize = 8;

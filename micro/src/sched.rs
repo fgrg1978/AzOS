@@ -1,20 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The micro kernel's dispatch: three classes in the main kernel's precedence
-//! (`sc::Class::PRECEDENCE`, deadline over real time over idle; there is no
-//! fair class and no stop class on one hart), over the scheduling context
-//! and the CBS arithmetic the main kernel shares (`sc.rs`, `rt_core.rs`).
-//!
-//! * Deadline: a topology row with a `profile` holds a CBS reservation. The
-//!   earliest absolute deadline among the eligible runs; a hard server whose
-//!   budget ran out is throttled until its deadline.
-//! * Real time: fixed priority, lower number first, round robin inside a
-//!   level with a slice of `MICRO_TIMESLICE_TICKS`. A server working under
-//!   an endpoint's ceiling runs at the ceiling's level (`ceiling.rs`).
-//! * Idle: the rows at `MICRO_IDLE_PRIO` or above, run when nothing else is.
-//!
-//! Pure: it decides, the kernel (`kernel.rs`) switches. Time is `mtime`
-//! ticks.
+//! Deadline over real time over idle. No fair class and no stop class. A profiled row is a CBS reservation. A hard server with no budget waits for its deadline. Real time is fixed priority, round robin inside a level. Time is `mtime` ticks.
 
 use core::sync::atomic::Ordering::Relaxed;
 

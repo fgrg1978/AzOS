@@ -1,21 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-// A TID-directed wake resolves its slot, then acts on it. If the addressee
-// exits and its slot goes to a new task in between, the wake must not stamp
-// that task: its next block would return at once (a fast-IPC caller's
-// spurious -1). The new task blocks with no deadline, so only a stamp ends
-// that block before this test wakes it. Two injections, each its own test:
-// the slot is freed and refilled before the wake first reads the word (the
-// TID check stops it), and after it (the reuse's new generation stops the
-// CAS). Canaries `tid-stamp-canary` (both) and `tid-reuse-gen-canary` (the
-// second): `not ok # ... stamped the slot's new task`.
-//
-// The tasks run on CPU 0 at the runner's priority: the old one is `Ready`
-// (never running) while the runner reads the word, and the new one cannot
-// start before the wake's CAS. The slot is taken deterministically:
-// `alloc_slot` hands out the lowest free one, so fillers hold every free
-// slot below the old task's first.
+// A TID wake must not stamp a slot a new task took in between: that task's next block would return at once. Canaries `tid-stamp-canary` and `tid-reuse-gen-canary`.
+// The old task stays `Ready` while the word is read, and the new one cannot start before the CAS. `alloc_slot` hands out the lowest free slot, so fillers hold every slot below the old task's.
 
 use azos_sched::scheduler::{idx_for_tid, ktest_wake_task_by_tid_after_read, ktest_wake_task_by_tid_between};
 use azos_sched::{free_task_slots, try_task_create_affinity, WaitReason, MAX_TASKS};

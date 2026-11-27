@@ -1,28 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// `Cap<Thread>` (`crates/core/syscall/src/thread_cap.rs`): the handle a thread
-// create mints, and `SYS_IPC_REPLY_DELEGATE`, the call that takes one, with
-// the real capability store. `SYS_THREAD_CREATE` itself is not hosted here:
-// `mint` is what its `before_release` hook calls. The warrant move is the
-// ipc shim's stand-in; the real one is tested with its queues in
-// `tests/host/ipc-fast-tests`.
-//
-// No Kconfig option: a Thread handle is the ABI word of the call, not a
-// choice (a "handle or task id" switch would be the compatibility path the
-// native ABI does not keep).
-//
-// **Canaries.** `delegate-by-tid-canary` takes a word naming a thread of the
-// process by its task id as that thread: `a_task_id_is_no_thread_handle` and
-// `the_process_id_is_no_handle_of_any_call` go red. `thread-cap-ended-canary`
-// stops asking whether the thread lives in the holder's process:
-// `a_handle_to_an_ended_thread_is_stale` and
-// `a_thread_handle_names_no_thread_of_another_process` go red.
-// `thread-cap-close-keeps-canary` leaves the slot on a close:
-// `a_closed_thread_handle_is_refused` goes red. `thread-cap-read-only-canary`
-// mints without `WRITE`: `a_delegate_moves_the_warrant_to_the_thread_the_handle_names`
-// goes red. `thread-cap-transferable-canary` mints it with `DUP` and `TRANSFER`:
-// `a_thread_handle_never_leaves_its_process` goes red. `schedctl-any-target-canary` takes
-// any handle the table accepts as the caller: `schedctl_on_another_task_is_refused` goes red.
+// No Kconfig switch: a Thread handle is the ABI word, and `mint` is what create's `before_release` calls.
+// `delegate-by-tid-canary`: a task id is taken as that thread.
+// `thread-cap-ended-canary`: the handle is not checked against the holder's process.
+// `thread-cap-close-keeps-canary`: close leaves the slot.
+// `thread-cap-read-only-canary`: minted without `WRITE`.
+// `thread-cap-transferable-canary`: minted with `DUP` and `TRANSFER`.
+// `schedctl-any-target-canary`: any accepted handle is the caller.
 
 use super::harness::serial;
 use crate::dispatch::SyscallOut;
@@ -42,8 +26,6 @@ static NEXT_TID: AtomicU32 = AtomicU32::new(0x7b50_0001);
 const CALL: u64 = 0x51;
 const CLIENT: u32 = 0x7b5f_0001;
 
-/// A process of one leader in a Domain of its own, made the calling task,
-/// serving one call.
 fn server() -> (u32, Key) {
     let dom = domain::create().unwrap();
     let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
@@ -56,7 +38,6 @@ fn server() -> (u32, Key) {
     (tid, dom)
 }
 
-/// A thread of `leader`'s process, live in its Domain.
 fn thread_of(leader: u32, dom: Key) -> u32 {
     let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     azos_sched::shim_bind_domain(tid, dom);
@@ -95,10 +76,6 @@ fn mint(me: u32, thread: u32) -> CapHandle {
     crate::thread_cap::mint(me, thread).expect("a slot for the handle")
 }
 
-/// **A Thread handle hands the call's reply warrant to the thread it names:**
-/// the delegate answers 0, the worker holds the warrant and the server no
-/// longer does. The handle is `ty::THREAD`, `WRITE` only: it can be neither
-/// copied nor moved out of the process.
 #[test]
 fn a_delegate_moves_the_warrant_to_the_thread_the_handle_names() {
     let _g = serial();
@@ -113,9 +90,6 @@ fn a_delegate_moves_the_warrant_to_the_thread_the_handle_names() {
     done(&[me, worker], &[dom]);
 }
 
-/// **A task id is not a thread handle:** the worker's id, a Thread word no
-/// slot holds, and a handle of another type are refused, and the warrant
-/// stays with the server.
 #[test]
 fn a_task_id_is_no_thread_handle() {
     let _g = serial();
@@ -132,10 +106,6 @@ fn a_task_id_is_no_thread_handle() {
     done(&[me, worker], &[dom]);
 }
 
-/// **The process id (`SYS_GETPID`, the native `self_id`) is a name that
-/// opens nothing:** as a delegate's target, a Domain handle to stop, a handle
-/// to invoke, a handle to close, `SYS_SCHEDCTL`'s target and `DOMAIN_WAIT`'s
-/// handle it is refused, and the warrant stays. No call takes a task id.
 #[test]
 fn the_process_id_is_no_handle_of_any_call() {
     let _g = serial();
@@ -161,11 +131,6 @@ fn the_process_id_is_no_handle_of_any_call() {
     done(&[me], &[dom]);
 }
 
-/// **`SYS_SCHEDCTL` acts on the caller only, named by 0 or by a handle:** a
-/// Thread handle to the caller itself is the caller; one to another thread of
-/// the process, and a `Cap<Domain>` to a child (another process), are
-/// `Refused`; a Domain handle without `WRITE` is `CapPerms`, a forged Thread
-/// word `CapStale`, and a word of another type `CapKind`.
 #[test]
 fn schedctl_on_another_task_is_refused() {
     let _g = serial();
@@ -190,8 +155,6 @@ fn schedctl_on_another_task_is_refused() {
     done(&[me, worker, child], &[cd, dom]);
 }
 
-/// **A closed handle is refused,** and a second close is `CapStale`; the
-/// thread runs on.
 #[test]
 fn a_closed_thread_handle_is_refused() {
     let _g = serial();
@@ -206,8 +169,6 @@ fn a_closed_thread_handle_is_refused() {
     done(&[me, worker], &[dom]);
 }
 
-/// **A handle does not outlive its thread:** a thread that is ending, or has
-/// ended, is `CapStale` while the slot is still held.
 #[test]
 fn a_handle_to_an_ended_thread_is_stale() {
     let _g = serial();
@@ -225,9 +186,6 @@ fn a_handle_to_an_ended_thread_is_stale() {
     done(&[me, worker], &[dom]);
 }
 
-/// **A Thread handle names a thread of the holder's process only:** a slot
-/// that names a live thread of another process (which no mint makes, and no
-/// move can bring, the handle having no `TRANSFER`) is `CapStale`.
 #[test]
 fn a_thread_handle_names_no_thread_of_another_process() {
     let _g = serial();
@@ -242,9 +200,6 @@ fn a_thread_handle_names_no_thread_of_another_process() {
     done(&[me, stranger], &[dom, other_dom]);
 }
 
-/// **A Thread handle never leaves its process:** it is `WRITE` only (no
-/// `DUP`, no `TRANSFER`), so a move to another Domain is refused and the
-/// handle stays.
 #[test]
 fn a_thread_handle_never_leaves_its_process() {
     let _g = serial();

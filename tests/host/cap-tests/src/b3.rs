@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Receipt-conditioned warrants (innovation B3): the `RECEIPT` caveat of
-// `cap.rs` evaluated at resolve against the recorder's receipt index, and the
-// caveated derive (`CapTable::mint_badged_caveated`, the kernel half of
-// `ENDPOINT_DERIVE`) a verified remote token becomes a local capability
-// through.
-//
-// A child module of `cap_store_tests` (`mod b3 { include!("b3.rs"); }`, next
-// to `macaroon`): the module lock, the test clock and the slot helpers are
-// the ones the warrant tests use. The index is a fake probe whose answers the
-// test sets; the real index has its own suite in `logger.rs`
-// (`receipt_index_tests`). Each test names the break that turns it red.
+// `RECEIPT` checked at resolve against the recorder's index, and `mint_badged_caveated`: a verified remote token becomes a local capability. Included from `cap_store_tests`, so the clock is the warrant tests' clock. The index here is a fake probe.
 
 use super::*;
 use crate::cap::targets::{Endpoint, Port};

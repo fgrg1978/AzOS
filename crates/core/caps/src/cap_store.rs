@@ -1,35 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-domain capability tables, indexed by domain slot, not TID.
-//!
-//! TIDs are monotone and wrap only at 2^32, while `MAX_TASKS` is small. A
-//! TID-indexed table would run out at the `MAX_TASKS`-th creation and every
-//! typed call would answer `Invalid`. Threads of a process share one table.
-//! Exec changes TIDs, not the domain, so the table does not move. Domain
-//! slots are recycled: [`OWNER`] records the domain key, and every accessor
-//! wipes on mismatch, so a new domain cannot inherit the previous caps even
-//! if task creation never calls [`reset`]. A thread's exit leaves the table;
-//! the last member's wipes it.
-//!
-//! Delete is not revoke. A close or an exit frees that slot only; copies
-//! stay, re-hung under the freed slot's parent (a root's copies become
-//! roots). A move takes the copies with it. Only [`revoke`] frees the
-//! subtree. A slot knows only its parent, so a delete that leaves copies
-//! records a re-parent row; a full row table revokes the copies instead.
-//!
-//! A weak warrant, and everything derived from it, resolves as `READ|MAP`.
-//! Nothing clears the bit. A weak slot has neither `DUP` nor `TRANSFER`.
-//! [`mark_weak`] makes every later grant into that table weak.
-//!
-//! Caveats only accumulate: a dup, move, or mint copies the source list, and
-//! a transfer may only append. A receiver with no free caveat block is
-//! refused before the sender loses anything.
-//!
-//! A use walks the parent chain while a revocation is in flight
-//! (`WARRANT_DEPTH_MAX` links), and the resolve cache grants nothing then.
-//! The sweep is what frees the slots. It is correct against a concurrent
-//! derive because a derive holds both tables' locks and checks its source
-//! alive. One spinlock per table.
+//! Indexed by domain slot, not TID. A TID-indexed table would exhaust at `MAX_TASKS`, and exec changes the TID without moving the table. A recycled slot is wiped when [`OWNER`] does not match.
+//! Delete frees one slot and re-hangs its copies. Only [`revoke`] frees the subtree. A full re-parent table revokes the copies instead.
+//! Weak resolves as `READ|MAP` and never gains `DUP` or `TRANSFER`. Caveats only grow. A derive holds both table locks, so a sweep cannot free its source underneath it.
 
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 

@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/core/sync/src/qsbr_nohz.rs` with `qsbr_core.rs`: a grace period
-//! with a CPU that has stopped its tick (Kconfig NOHZ_FULL, rule F5).
-//!
-//! The rule (`user_is_eqs`) and the counter arithmetic (`qsbr_core`) are the
-//! kernel's own, pulled by path. The model restates the two things
-//! `qsbr.rs` does with them, which need the per-CPU table and do not compile
-//! for the host: a trap guard (kernel entry, return to user) and the grace
-//! period's snapshot and poll (`Gp::start`, `Gp::poll`).
-//!
-//! Registered in `lib.rs` by `#[cfg(test)] mod nohz;`.
+//! A grace period with a CPU that has stopped its tick (NOHZ_FULL, rule F5).
 
 use super::qsbr_core::*;
 

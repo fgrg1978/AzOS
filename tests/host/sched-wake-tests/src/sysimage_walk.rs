@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The system-image note of the header walk (`elf_bounds::SegWalk`,
-//! `sysimage_served`) on the three machines: a client runs only against the
-//! image its note names, never on a kernel without it, never on the window,
-//! and an unknown critical note is refused; the boot keeps only the
-//! SYSIMG.ELF the build sealed (`sysimage_file`). Canaries:
-//! `sysimage-note-ignored-canary`, `sysimage-digest-unchecked-canary`,
+//! A client runs only against the image its note names.
+//! Canaries: `sysimage-note-ignored-canary`, `sysimage-digest-unchecked-canary`,
 //! `sysimage-overlap-canary`, `note-unknown-ignored-canary`,
 //! `sysimage-boot-unverified-canary`.
 
@@ -69,8 +65,6 @@ fn bound(m: u16, s: SysImage) -> Vec<u8> {
     client(m, &[note_ph(&notes), TEXT, DATA], &notes)
 }
 
-/// **A client runs against the image its note names**, and the walk hands
-/// the loader that image's window.
 #[test]
 fn client_runs_on_its_image() {
     for m in MACHINES {
@@ -80,10 +74,7 @@ fn client_runs_on_its_image() {
     }
 }
 
-/// **A kernel that maps no system image refuses every client**: one built
-/// without the option, or one whose image file was missing or refused.
-///
-/// **Canary.** `sysimage-note-ignored-canary`: the client runs.
+// Canary `sysimage-note-ignored-canary`: the client runs.
 #[test]
 fn no_image_refuses_the_client() {
     for m in MACHINES {
@@ -91,11 +82,7 @@ fn no_image_refuses_the_client() {
     }
 }
 
-/// **A note that names another image is refused**: another digest, base or
-/// length.
-///
-/// **Canary.** `sysimage-digest-unchecked-canary`: a note of another digest
-/// loads.
+// Canary `sysimage-digest-unchecked-canary`: a note of another digest loads.
 #[test]
 fn another_image_is_refused() {
     let mut other = IMG;
@@ -111,9 +98,7 @@ fn another_image_is_refused() {
     }
 }
 
-/// **No segment of a client may sit on the window.**
-///
-/// **Canary.** `sysimage-overlap-canary`: the segment loads.
+// Canary `sysimage-overlap-canary`: the segment loads.
 #[test]
 fn segment_on_window_is_refused() {
     let notes = [(SYSIMAGE_TYPE, desc(IMG, 0))];
@@ -124,8 +109,6 @@ fn segment_on_window_is_refused() {
     }
 }
 
-/// **The note's shape is exact**: 48 bytes, zero flags, one note, before
-/// every loaded segment.
 #[test]
 fn malformed_notes_are_refused() {
     let refusal = |phs: &[Ph], notes: &[(u32, Vec<u8>)], m| run(m, &client(m, phs, notes), Some(IMG)).err();
@@ -142,9 +125,7 @@ fn malformed_notes_are_refused() {
     assert_eq!(sysimage_note(&desc(IMG, 0)), Some(IMG));
 }
 
-/// **An unknown critical note is refused, an unknown optional one is not.**
-///
-/// **Canary.** `note-unknown-ignored-canary`: the critical one loads.
+// Canary `note-unknown-ignored-canary`: the critical one loads.
 #[test]
 fn unknown_critical_note_is_refused() {
     for m in MACHINES {
@@ -159,8 +140,6 @@ fn unknown_critical_note_is_refused() {
 
 const PAGE: usize = 0x1000;
 
-/// SYSIMG.ELF as the packer writes it: a header page, then one page of
-/// read-only data at `IMG.base` and one of text after it, flags as given.
 fn sysimage(m: u16, ro_flags: u32, rx_flags: u32) -> Vec<u8> {
     let base = IMG.base;
     let mut b = image(m, 0, &[
@@ -175,7 +154,6 @@ fn boot(file: &[u8], digest: [u8; 32], expected: Option<[u8; 32]>, m: u16) -> Re
     sysimage_file(file, &digest, expected, m, params(m, true).limits)
 }
 
-/// **The boot maps the image the build sealed**, read-only data then text.
 #[test]
 fn boot_takes_the_sealed_image() {
     for m in MACHINES {
@@ -184,10 +162,7 @@ fn boot_takes_the_sealed_image() {
     }
 }
 
-/// **A tampered SYSIMG.ELF is refused at boot**: its digest is not the one
-/// the build compiled in.
-///
-/// **Canary.** `sysimage-boot-unverified-canary`: the boot keeps it.
+// Canary `sysimage-boot-unverified-canary`: the boot keeps it.
 #[test]
 fn boot_refuses_a_tampered_image() {
     for m in MACHINES {
@@ -195,7 +170,6 @@ fn boot_refuses_a_tampered_image() {
     }
 }
 
-/// **A build without an image maps none**, and its clients are refused.
 #[test]
 fn missing_image_maps_nothing() {
     for m in MACHINES {
@@ -204,8 +178,6 @@ fn missing_image_maps_nothing() {
     }
 }
 
-/// **The image is never writable**: a writable or executable read-only
-/// segment, or a writable text segment, is refused.
 #[test]
 fn writable_image_is_refused() {
     for m in MACHINES {

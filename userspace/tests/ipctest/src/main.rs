@@ -2,117 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Ring-3 IPC probe.
 //!
-//! WHY THIS EXISTS
-//!
-//! `SYS_IPC_FAST_CALL` / `_ACCEPT` / `_REPLY` have existed for months, are
-//! documented, and — until this binary — **had never been executed from ring
-//! 3**. The same was true of the ownership gates added to `shm`, `port` and
-//! `io_ring`, and of the whole `Cap<T>` typed family. Five serious fast-IPC
-//! defects survived in a tree whose CI was green, because green meant "it
-//! compiles", not "it runs".
-//!
-//! This binary runs them. It is the difference between work done and work
-//! verified.
-//!
-//! WHAT IT ASSERTS, AND WHY EACH HALF MATTERS
-//!
-//!   A. **Fast-IPC round trip: 8 clients x 200 calls, under `-smp 4`.** The
-//!      parent is the server and answers in a loop with NO delay between
-//!      accept and reply; eight `fork()`ed children hammer it. Each client
-//!      asserts the word it collects is the *reply*, not its own *request* —
-//!      that is IPC-2, where `fast_ipc_accept` marked a claimed slot
-//!      `Replied` while `words` still held the request, so any wake between
-//!      accept and reply made the client collect its own question as the
-//!      answer.
-//!
-//!      1600 calls, not one. `SYS_IPC_FAST_CALL` allocates the slot, wakes
-//!      the server, and only *then* blocks; on four harts the server can
-//!      reply inside that window and the wake is lost, leaving the client
-//!      asleep for good. A one-shot test passes over that race roughly
-//!      always, and a `sleep` between accept and reply hides it outright.
-//!      Progress is printed every 32 iterations so a hang reads as "child 3
-//!      wedged at seq=137", not as "never started".
-//!
-//!      The server replies through `SYS_IPC_REPLY_ACCEPT`:
-//!      every answer but the last shares its trap with the next accept, so
-//!      the same 1600 calls are the combined call's round trip.
-//!
-//!   B. **Server impersonation.** `slot_idx` is a small integer the caller
-//!      chooses, so a task that is not the server can reply into someone
-//!      else's exchange. Three tasks: a server, a client, and the parent as
-//!      the impostor sweeping all 64 slots with a poison word. BOTH halves
-//!      are asserted — that every impostor reply is *refused*, and that the
-//!      legitimate client still wakes with the *legitimate* word. The sweep
-//!      also issues the combined call on every slot, and each must answer
-//!      -3 and accept nothing.
-//!
-//!      The second half is the one this project keeps skipping. The reflex
-//!      loop was declared verified off a log line saying it had decided to
-//!      back up, while the motors were driving forward into the obstacle at
-//!      full speed. A rejected return code proves a decision; only the
-//!      client's collected payload proves the actuation.
-//!
-//!   C. **Ownership gates nobody executed.** A full typed shm map/write/
-//!      release cycle in one task; 2,100 map/release cycles of a 64-page
-//!      region that must all map at one address, more than the shm/MMIO
-//!      window holds if a release did not give its addresses back; then a
-//!      *different* task sweeping the
-//!      parent's own `Cap<Shm>`, `Cap<Port>` and `Cap<IoRing>` handles looking
-//!      for one that resolves. Both halves again: the owner must succeed where
-//!      the stranger is refused, or the test would also pass against a kernel
-//!      that denies everyone. The stranger uses the parent's exact handle
-//!      values out of shared statics — a forked child holds only its
-//!      inherited descriptors and its row's capabilities, and every
-//!      parent handle on anything else is stale in it, so every one must
-//!      answer `CapStale`.
-//!
-//!   D. **Typed capability past task 64.** `MAX_TASKS` is 64 and TIDs are
-//!      monotone, so a TID-indexed cap table went permanently dead on a
-//!      long-lived board once it had created its 64th task — the exact
-//!      reason the tables were re-indexed by pool slot. This forks and
-//!      reaps enough short-lived tasks to push the TID counter past 64,
-//!      then mints and uses typed caps from a task whose TID is above it.
-//!
-//!   E. **Fast IPC actually carries the request.** Phases A and B prove an
-//!      exchange completes and that an impostor cannot answer it; neither
-//!      proves the server was told *what* was asked, because both reply a
-//!      constant. `SYS_IPC_ACCEPT` returned only the slot index and
-//!      threw away the caller TID and the four request words, so a ring-3
-//!      server could answer but not answer *anything in particular* — a
-//!      wake primitive wearing an RPC's documentation. This phase forks a
-//!      server and a client, the client derives its request from its own
-//!      TID, the server replies a function of all four received words, and
-//!      the parent recomputes that function independently. A kernel that
-//!      delivers nothing, zeros, or a stale payload fails it.
-//!
-//!   G. **Reply+accept on a stale handle.** `SYS_IPC_REPLY_ACCEPT` must
-//!      answer -2 for a stale handle, distinct from phase B's -3, and accept
-//!      nothing. The parent replies to one heartbeat call, holds the next one
-//!      on the same slot, and replies+accepts with the first call's handle;
-//!      the held exchange must still answer afterwards.
-//!
-//!   H. **One `Cap<Shm>` region mapped in two tasks.** A forked client
-//!      creates and maps a region, writes a word into it, and MOVES the
-//!      capability to its parent's endpoint with the call
-//!      (`SYS_IPC_CALL`, `a5`). The server maps the capability that
-//!      arrived and must read the client's word; it writes one of its own
-//!      before replying, and the client must read that through its own
-//!      mapping. Both directions, or a kernel that gave the server a copy of
-//!      the page passes. The client then asks the kernel to map the moved
-//!      handle again and must be told it is stale: the capability moved, it
-//!      was not duplicated.
-//!
-//! WHAT IT DOES NOT DO
-//!
-//!   * No timing. `latbench` owns that, and a wall-clock threshold in a gate
-//!     measures the host's load rather than the kernel.
-//!   * No `wait()`. `sys_wait` is `-1  // Phase 8+`, so children report their
-//!     verdicts to the parent over the fast-IPC mailbox below instead. A
-//!     fast-IPC call is addressed by TID and needs no inherited capability,
-//!     which a forked child — holding only its descriptors and its row's — does not have.
-//!   * No assertion on a specific errno for the fast-IPC path. Denials there
-//!     are `-1` from dispatch; the typed path answers `-Status` and those
-//!     phases DO name the code.
+//! `SYS_IPC_FAST_CALL` allocates, wakes the server, then blocks. On four harts a reply in that window loses the wake, so this is 1600 calls (8 x 200) with no sleep between accept and reply.
+//! An impostor must be refused, and the client must still collect the legitimate word. A stale `SYS_IPC_REPLY_ACCEPT` is -2, distinct from the impostor's -3, and accepts nothing.
+//! Tables are indexed by pool slot. A TID-indexed table died once the board had created its 64th task.
+//! A moved `Cap<Shm>` is mapped in both tasks. Both directions carry the word, and the client's old handle is stale.
 
 #![no_std]
 #![no_main]
@@ -528,20 +421,10 @@ fn post(tag: u8, v: u32) {
     post_to_ep(root_endpoint_handle(), tag, v)
 }
 
-/// Parent side: accept ONE fast-IPC post on this TID and file it into the
-/// mailbox. A non-mailbox call is not expected outside phase A; it is answered
-/// `0` so its sender does not wedge.
-///
-/// One request, not a drain. The register-form `SYS_IPC_ACCEPT` this uses
-/// has no non-blocking form (the descriptor form's `IPC_ACCEPT_F_POLL` does):
-/// with nothing pending it blocks on `FastIpcServer(tid)` for up to eight
-/// wakes, and the only waker is a `SYS_IPC_FAST_CALL` addressed to this TID.
+/// One request, not a drain. Accept blocks when nothing is pending, and the only waker is a fast call to this TID.
 /// A loop that accepts until the queue is empty therefore never returns once
 /// it is: the canary's post was filed, the next accept blocked with every
-/// child gone, and `wait_tag` never read its deadline. Returning after each
-/// request hands control back to the caller's mailbox check. The heartbeat
-/// child (`heartbeat_main`) is what makes that return come in time when no
-/// post is on its way; its call is answered `0`, i.e. one period.
+/// child gone, and `wait_tag` never read its deadline.
 fn pump() {
     if let Some(req) = sys::ipc::accept() {
         file_if_mailbox(req.words[0], req.words[1]);
@@ -549,19 +432,7 @@ fn pump() {
     }
 }
 
-/// A server one hop below root: accept ONE fast-IPC call on this task, and if
-/// it is a mailbox post — as [`post_to_ep`] shapes it — relay it on to root under
-/// the same tag and value. A non-mailbox call is answered `0` and dropped,
-/// same as `pump`'s own rule, and for the same reason (its sender must not
-/// wedge).
-///
-/// Used by `phase_b_server`/`phase_e_server` to pass along a verdict from
-/// their OWN child, who is root's grandchild and — since `SYS_IPC_FAST_CALL`
-/// now only reaches the caller's own parent — cannot post to
-/// root directly any more. The relay costs one extra accept on a path that
-/// already does two (the real exchange plus this), sequenced by the client's
-/// own program order: it posts before the real call and again after, so
-/// there is never more than one pending message here at a time.
+/// Relays one mailbox post to root. A fast call reaches only the caller's parent, so a grandchild cannot post to root itself.
 fn relay_one() {
     if let Some(req) = sys::ipc::accept() {
         reply_word(req.handle, [0, 0, 0, 0]);

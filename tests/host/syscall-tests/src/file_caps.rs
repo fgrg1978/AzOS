@@ -1,25 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// `Cap<File>` (563-566): a file as a capability.
-//
-// What these pin, each one because getting it wrong is silent on a booted
-// machine:
-//
-//   * the permissions an open mints follow the access mode, in both
-//     directions — a read-only open that could write is the obvious failure,
-//     one that could not read is the one nothing else would notice;
-//   * a refused grant closes the descriptor it just opened (the shape of the
-//     port leak `crates/core/ipc/src/port.rs` had);
-//   * `SYS_CAP_CLOSE` revokes before it releases, so a second close of the
-//     same handle is stale rather than a close of whatever reused the number;
-//   * the untyped `close` refuses a descriptor a capability still
-//     names, and still close one nothing names;
-//   * every refusal reaches the typed flight-recorder hook as a File denial.
-//
-// The filesystem is a stand-in that tracks which descriptors are open, so a
-// test asks whether a close actually happened instead of trusting a return
-// code, and it hands out the lowest free number from 0 the way `vfs_open`
-// does — which is what makes a reused number, the hazard itself, observable.
+// Open permissions follow the access mode. A refused grant closes the descriptor it opened. Close revokes before release, so a reused number stays stale.
 
 use super::harness::serial;
 use azos_abi::cap::{ty, CapType};
@@ -28,8 +9,6 @@ use azos_arch_api::PagePerms;
 use azos_caps::cap::targets::{File, Port};
 use azos_caps::cap::{Cap, CapError, CapHandle, CapPerms};
 use std::sync::Mutex;
-
-// ── The stand-in filesystem ───────────────────────────────────────────────
 
 /// Descriptors currently open.
 static OPEN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -84,7 +63,6 @@ impl crate::file_ops::FileOps for Disk {
 
 static DISK: Disk = Disk;
 
-// ── The typed flight-recorder hook ────────────────────────────────────────
 
 static SEEN: Mutex<Vec<(u8, u32)>> = Mutex::new(Vec::new());
 
@@ -100,7 +78,6 @@ fn denial(e: CapError) -> (u8, u32) {
     (ty::FILE.denial_code(), e.code())
 }
 
-// ── The caller ────────────────────────────────────────────────────────────
 
 /// A user VA clear of the one `file_ops_seam.rs` maps.
 const SCRATCH: usize = 0x0070_0000;
@@ -166,14 +143,12 @@ fn file_cap(raw: i64) -> Cap<File> {
     Cap::from_raw(CapHandle::from_raw(raw as u32))
 }
 
-/// The descriptor a live `Cap<File>` names.
 fn fd_of(tid: u32, raw: i64) -> i32 {
     azos_caps::cap_store::with_table(tid, |t| t.get(file_cap(raw), CapPerms::NONE))
         .expect("tid does not resolve")
         .expect("not a live Cap<File>") as i32
 }
 
-// ── Tests ─────────────────────────────────────────────────────────────────
 
 /// Each access mode mints exactly its own permission, and the capability names
 /// the descriptor the filesystem actually opened.
@@ -330,7 +305,6 @@ fn a_forged_handle_is_stale_on_every_call_and_recorded() {
     assert!(closes().is_empty());
 }
 
-// ── Op masks ──────────────────────────────────────────────────────────────
 
 /// **A file capability answers each of its ops through a mask that lists the
 /// op's class and refuses the others with `CapPerms`: `NODE_READ` is

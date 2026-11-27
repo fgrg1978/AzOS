@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `SPAWNEE.ELF`: started by `CAPTEST.ELF` through `SYS_SPAWN_EX`. Calls the
-//! echo server once with its own capability and ends with 7, so a run shows
-//! that a spawned task got the capabilities of its row and nothing else.
+//! Calls the echo server once with its own capability and exits 7. A spawned task has its row's capabilities and nothing else.
 
 use azos_libsys as sys;
 

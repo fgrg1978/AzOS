@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// One serial lock for the whole crate, and the state reset that goes with it.
-//
-// **WHY one lock and not one per test module.** Every target under test reads
-// process-global state: `azos_net::SOCKS`, the `azos_sched` shim's
-// "current task" registers, and — since the mm shim started pulling the real
-// `crates/core/mm` — the frame descriptors, `KERNEL_PT` and the page-table metadata
-// table. `cargo test` runs test fns on several threads. Two modules each
-// holding their own `Mutex` serialise against themselves and race against
-// each other, which is worse than no lock at all: it fails intermittently and
-// only under load.
-//
-// `serial()` also puts the shared state back to a known point, so a test
-// cannot inherit the previous one's task identity, break, or free pages. That
-// is not tidiness — `shim_pages_in_use()` is an assertion target, and a test
-// that inherited a leak would read someone else's.
+// One lock. `cargo test` runs functions on several threads, and the targets share process-global tables.
+// `serial` resets that state. `shim_pages_in_use` is an assertion target.
 
 use std::sync::Mutex;
 

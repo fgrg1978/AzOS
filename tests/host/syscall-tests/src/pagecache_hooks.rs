@@ -1,56 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Storage L11 part B: the file layer's reads and writes through the page cache,
-// against the REAL `file_map.rs` (`cache_read`, `cache_write`, `cache_writeback`,
-// `cache_forget`: what the kernel's `PageCacheHooks` are made of) and the REAL
-// `memobj.rs`, `pager.rs` and `pmm` on the shim arena. A file is a byte vector
-// behind the real `PageBacking` seam, which counts what the cache asked of it.
-// The kernel glue over them (`kernel/src/boot/pagecache.rs`: the filesystem to
-// its backing, the Domain and the clocks) has no host row; it is a boot row.
-//
-// What each row pins, and the mutation that turns it red (by hand;
-// discriminates / does not / did not compile):
-//
-// * `reads_cross_windows_and_a_second_read_is_a_hit`: a range over the edge of
-//   a 64-page window is served from two objects, one backing call per page,
-//   and nothing past the file's end. Mutation: `windows` not splitting at the
-//   window edge -> red; `use_window` creating a new object on every call -> the
-//   hit assert red.
-// * `writes_stay_dirty_until_written_back_and_count_their_pages`: a write is in
-//   the cache, not in the file; it says how many clean pages it dirtied; the
-//   write-back sends the valid part of each dirty page and a second one
-//   nothing. Mutation: `cache_write` returning the pages touched instead of the
-//   pages made dirty -> the second write's count red.
-// * `a_writeback_of_one_file_leaves_the_others_dirty`: `Some(key)` is that
-//   file, `None` is every file of the backing. Mutation: `entry_of` ignoring
-//   the key -> red.
-// * `a_longer_file_keeps_its_pages_and_a_shorter_one_loses_them`: the contract
-//   of `PageCacheHooks::read` over the registry. Mutation: `use_window` not
-//   calling `memobj_paged_set_size_ref` -> the bytes after an append are the
-//   zeros of the old end page: red.
-// * `forgetting_a_file_never_writes_its_dirty_pages`: a forgotten dirty page is
-//   gone, the file keeps its old bytes, and the frames go back. Mutation:
-//   `cache_forget` calling `cache_writeback` first -> red.
-// * `a_forget_from_the_middle_keeps_the_pages_before_it`.
-// * `a_filesystems_files_are_forgotten_without_touching_another`: the backing
-//   identifies the filesystem.
-// * `the_cache_keeps_to_its_share_of_the_object_table_by_giving_idle_windows_back`:
-//   twice `CACHE_OBJECTS` windows, each stored to; every store reaches the file.
-//   Mutation: `use_window` not reaping when the cache is full -> `None`, the
-//   store is not in the cache and the first assert is red; `close_idle` not
-//   writing back (a bare release) -> the lost-store assert red.
-// * `a_forget_that_is_refused_leaves_nothing_stale_to_serve_or_write`: a
-//   holder is pinned, so the forget of a dirty page is refused. Until it goes
-//   through the object is not read (declined to the backend), not written
-//   (declined), not written back (an error) and its dirty page never reaches
-//   the file; once the pin is gone the next call forgets it and the file's
-//   bytes are served. Mutation: `cache_forget` not calling `mark_stale` -> the
-//   read still serves the cached page: red; `settle` not calling
-//   `settle_stale` -> the stale page is written back: red.
-// * `a_failed_writeback_keeps_the_page_dirty_and_is_reported`: the medium says
-//   no; the answer is an error, the page is dirty and goes on the next pass.
-//
-// Included into `mod handlers` (see `lib.rs`).
+// The file layer's cache against the real `PageBacking`. A forgotten dirty page is dropped. A refused forget stays stale until the pin goes.
 
 use super::harness::serial;
 use azos_arch::mmu::PAGE_SIZE;
@@ -218,13 +168,7 @@ fn writes_stay_dirty_until_written_back_and_count_their_pages() {
     clean();
 }
 
-/// **The dirty pages of a destroyed file are discarded, not written and not a
-/// failure**: a sync of the filesystem writes the live file and answers `Ok`
-/// though the dead file's pages (which a mapping dirtied without the file layer
-/// knowing) have nowhere to go.
-///
-/// **Canary.** `cache_writeback` without its `gone` test: the dead file is
-/// written (and, with the medium refusing it, the sync answers `Err`).
+// Canary: `cache_writeback` without its `gone` test: the dead file is written (and, with the medium refusing it, the sync answers `Err`).
 #[test]
 fn a_destroyed_files_pages_are_discarded_by_a_sync() {
     let _g = serial();
@@ -244,11 +188,7 @@ fn a_destroyed_files_pages_are_discarded_by_a_sync() {
     clean();
 }
 
-/// **An idle object of a destroyed file is closed without a write-back**, so a
-/// medium that refuses the write does not keep its table slot for ever.
-///
-/// **Canary.** `close_idle` without its `memobj_paged_gone_ref` forget: the
-/// close writes back, fails, and the entry stays.
+// Canary: `close_idle` without its `memobj_paged_gone_ref` forget: the close writes back, fails, and the entry stays.
 #[test]
 fn an_idle_object_of_a_destroyed_file_is_reaped() {
     let _g = serial();

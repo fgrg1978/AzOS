@@ -1,34 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for handlers whose reject paths run entirely inside real,
-// pulled-in code (`copy_from_user`, size/length ceilings) before reaching a
-// hardware call this crate cannot exercise. Each group below states exactly
-// how far into the handler a test can go before the next call is a
-// `todo!()` stub in one of `shims/*` — see the crate report for the full
-// per-handler trace. None of the "not reachable beyond here" claims below
-// are inferred: each was confirmed by grepping the relevant shim for
-// `todo!()` and reading the call order in `handlers.rs`.
+// Reject paths stop before a hardware call. A `todo!()` in a shim is as far as the host can go.
 
 use super::harness::serial;
 use crate::ipc_handlers::*;
 
 use azos_abi::error::Status;
 
-// ── SYS_RING_SETUP ──────────────────────────────────────────────────
-//
-// **Not reachable beyond its null-pointer guard, for a reason worth
-// recording explicitly.** `sys_ioring_create_typed` (`crates/core/syscall/src/ipc_handlers.rs`)
-// calls `azos_ipc::io_ring::io_ring_create_cap`, whose first action
-// (`crates/core/ipc/src/io_ring.rs`'s `io_ring_create`, pulled in real) is an
-// UNCONDITIONAL `azos_sched::current_user_pt()` call. From inside
-// `shims/ipc`, that name resolves to `shims/ipc_sched`'s OWN
-// `current_user_pt`, which is `todo!()` there (its module doc: reachable
-// only from a `#[cfg(not(test))]` arm of `channel.rs` that never runs under
-// `cargo test` -- but `io_ring.rs`'s call is NOT behind any such cfg, so
-// this path panics unconditionally). This is a real gap in the shim, not in
-// `handlers.rs`, and is flagged separately rather than silently worked
-// around with a fake page-table setup that would not exist on the real
-// path either.
+// `io_ring_create` calls `current_user_pt` unconditionally, and the shim's copy is `todo!()`. Past the null check the path panics.
 #[test]
 fn ioring_create_refuses_a_null_pointer() {
     let _g = serial();

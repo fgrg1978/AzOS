@@ -1,31 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-site counters of bounded sleeps that ended by their expiry with no
-//! wake: the signature of a lost wake.
-//!
-//! A sleep that waits for another task or a device carries a deadline of one
-//! slice ([`SLICE_NS`], Kconfig `WAIT_SLICE_US`): [`WaitQueue::wait_if_for`]
-//! and the block request layer's sleepers. A dropped wake then costs the
-//! sleeper one slice instead of the task. That makes it survivable, and
-//! invisible; these counters make it visible. Per site class, two numbers
-//! that never decrease:
-//!
-//! * **expired**: the sleep ended at its deadline and nobody had woken the
-//!   task (for a `WaitQueue` sleeper: its entry was still on the list, so no
-//!   waker had popped it). A long wait for a slow event ends this way
-//!   legitimately, again and again.
-//! * **lost**: of those, the ones whose condition had **already become true**
-//!   by the time the slice ended. The event happened and the wake did not
-//!   come within a slice: a dropped wake, or a waker that was delayed past
-//!   the slice between publishing the event and waking (so a high count under
-//!   load is a lower-quality signal than a nonzero count on an idle board).
-//!
-//! The kernel exports them through the introspection tree
-//! (`metrics/sync/<site>/{expired, lost}`, `kernel/src/boot/inspect_metrics.rs`),
-//! so a boot can confirm or refute a lost wake at a site by reading two
-//! words, with no probe in the sleeping path beyond one relaxed add on expiry.
-//!
-//! [`WaitQueue::wait_if_for`]: crate::waitqueue::WaitQueue::wait_if_for
+//! Per-site counters of bounded sleeps that hit their deadline with no wake. The deadline is one slice ([`SLICE_NS`]), so a dropped wake costs a slice instead of the task.
+//! `expired`: still queued at the deadline. A slow event ends this way legitimately. `lost`: of those, the condition was already true. The event happened and the wake missed the slice. A high count under load is a weaker signal than a nonzero count on an idle board.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 

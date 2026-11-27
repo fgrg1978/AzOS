@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// The ops that change the tree — mkdirat, unlinkat (and its rmdir form),
-// renameat, truncateat — name an entry beneath a directory handle and need a
-// `Cap<File>` with WRITE naming a directory tree that covers the path the
-// name joins to (`azos_caps::file_cap`, minted only by the topology). Driven from ring 3 (a user page table installed, the paths in
-// mapped user memory) against a recording `FileOps`: "admitted" is the call
-// reaching the filesystem, whose sentinel answer (-77) comes back; "refused"
-// is `Denied` with the filesystem never called and a `File` denial recorded.
+// mkdirat, unlinkat, renameat and truncateat need a `Cap<File>` with WRITE over the directory tree the name joins to. Admitted: the filesystem answers -77. Refused: `Denied`, the filesystem is not called, and a `File` denial is recorded.
 
 use super::harness::serial;
 use azos_abi::cap::{CapKind, CapPerms, ty};

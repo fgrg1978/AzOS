@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host rows for the page tables of a reserved range: `mmap` charges the pages
-// of a range whole, not the tables its first touches build, and a touch of a
-// page the charge covers must not die for a table. The real `handlers.rs`,
-// `vmm.rs` and `pager.rs` on the shim arena, with the shim's table hook
-// charging the budget the way `scheduler/budget.rs` does.
+// `mmap` charges the pages of a range whole, not the tables its first touches build.
 //
 // The slot chunk a page past the object's inline slots needs is charged within
 // the limit: canary `slot-chunk-promised-canary` charges it past the limit and
@@ -13,8 +9,6 @@
 // Canary: `pager::fault_once` walking with `vmm::walk(.., true)` instead of
 // `vmm::walk_level(.., promised)` hands a table to the budget as refusable: the first
 // touch at the limit is refused and `a_touch_at_the_limit_gets_its_tables` fails.
-//
-// Included into `mod handlers` (see `lib.rs`), so `sys_*` resolve directly.
 
 use super::harness::serial;
 use azos_arch::mmu::PAGE_SIZE;

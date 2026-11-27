@@ -1,20 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `Cap<Domain>`: the handle a spawn gives its caller for the child's Domain
-//! (`ty::DOMAIN`) and the ops behind it. Every build that spawns mints it,
-//! stops a Domain through it (`SYS_STOP`), waits for its end (`DOMAIN_WAIT`)
-//! and gives up a dead child's row by it (`DOMAIN_SUP_GIVE_UP`); Kconfig
-//! `DOMAIN_CAP` adds the ops that describe and narrow the Domain
-//! (`DOMAIN_INFO`, `DOMAIN_NARROW`).
-//!
-//! The handle's resource is the Domain's key, so it resolves only while that
-//! Domain is the one the key names ([`azos_sched::domain::held`]): a Domain
-//! that ended answers `Stale`, and so does a slot another Domain has taken
-//! since. The two ops about a Domain's end take the key as it was, since the
-//! end is what they ask about. Holding the handle with the right rights is the
-//! whole authority: no ancestry is looked at, except in `DOMAIN_CHILD_CAP`,
-//! which only a caller hosting a foreign program has, and which mints a live
-//! Domain's handle once.
+//! Resolves only while [`domain::held`] still names that key. End ops keep the key as stored. Rights are the authority, except `DOMAIN_CHILD_CAP`.
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
@@ -28,12 +14,7 @@ use azos_sched::domain::{self, Key};
 
 use crate::invoke::{class_op, errno_cap, Call};
 
-/// Give `me` a handle to the Domain of the task `child` (`READ | WRITE`, no
-/// `DUP`, no `TRANSFER`: a handle is lent by a derive the parent chooses to
-/// make), and mark the Domain as given its one relationship handle, so
-/// `DOMAIN_CHILD_CAP` mints none after it. `None` when `child` has no Domain
-/// or `me`'s table is full. Canary `spawn-mint-unclaimed-canary`: the Domain
-/// is left unmarked.
+/// One relationship handle, so `DOMAIN_CHILD_CAP` mints none after. Canary `spawn-mint-unclaimed-canary`: the Domain is left unmarked.
 pub(crate) fn mint(me: u32, child: u32) -> Option<CapHandle> {
     let key = azos_sched::idx_for_tid(child).map_or(domain::NONE, azos_sched::task_domain);
     if key == domain::NONE {
@@ -45,8 +26,7 @@ pub(crate) fn mint(me: u32, child: u32) -> Option<CapHandle> {
     azos_caps::cap_store::grant::<targets::Domain>(me, CapPerms::RW, key).map(|c| c.raw())
 }
 
-/// The Domain the handle `raw` names in `tid`'s table, with `need` rights, for
-/// the op `op`. The refusal is the errno, recorded as a typed denial.
+/// Refusal is the errno of a typed denial.
 pub(crate) fn resolve(tid: u32, raw: u32, need: CapPerms, op: u16) -> Result<Key, i64> {
     let cap: Cap<targets::Domain> = Cap::from_raw(CapHandle::from_raw(raw));
     let r = azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, need, op)).unwrap_or(Err(CapError::Stale));
@@ -62,11 +42,7 @@ pub(crate) fn resolve(tid: u32, raw: u32, need: CapPerms, op: u16) -> Result<Key
     Err(errno_cap(e))
 }
 
-/// [`resolve`] for the ops that act on a Domain's end ([`wait`], [`give_up`]):
-/// the key the handle holds, also once that Domain has ended. The key keeps
-/// its generation, so it names that Domain and never the one that takes its
-/// slot; what is looked up by it (the exit notice, the manager's row) was
-/// recorded under the same key.
+/// The stored key, including after the Domain ended, so a reused slot is not this one.
 fn resolve_end(tid: u32, raw: u64, need: CapPerms, op: u16) -> Result<Key, i64> {
     let r = match u32::try_from(raw) {
         Ok(raw) => {
@@ -81,13 +57,7 @@ fn resolve_end(tid: u32, raw: u64, need: CapPerms, op: u16) -> Result<Key, i64> 
     })
 }
 
-/// [`DOMAIN_WAIT`] on a Domain handle (`READ`): `w0` how long to wait, the
-/// other words 0. Reaps the child that ran in the Domain the handle names
-/// (and only it): its task id and its exit note in `rep[0]`. A handle that
-/// names no Domain of the caller's table is refused as a capability; one that
-/// names a Domain whose task is not the caller's child, or was reaped, is
-/// `NotChild`. Every build has it: Kconfig DOMAIN_CAP only adds describe and
-/// narrow. Canary `wait-any-domain-canary`: any child's notice answers.
+/// Only the child of the Domain this handle names. Canary `wait-any-domain-canary`: any child's notice answers.
 /// Canary `wait-needs-domain-cap-canary`: a build without DOMAIN_CAP refuses.
 pub(crate) fn wait(c: &mut Call) -> i64 {
     if cfg!(feature = "wait-needs-domain-cap-canary") && !azos_limits::DOMAIN_CAP {
@@ -116,11 +86,7 @@ pub(crate) fn wait(c: &mut Call) -> i64 {
     }
 }
 
-/// `DOMAIN_SUP_GIVE_UP`: `w0` the handle (`WRITE`) of the Domain the
-/// component manager's dead child ran in. The kernel's record that the caller
-/// spawned that child is checked by the supervisor's hook; the handle is what
-/// names it. Canary `give-up-by-tid-canary`: the word is taken as the dead
-/// child's task id.
+/// The supervisor hook checks the caller spawned it. Canary `give-up-by-tid-canary`: the word is the dead child's task id.
 pub(crate) fn give_up(tid: u32, w0: u64) -> i64 {
     let key = if cfg!(feature = "give-up-by-tid-canary") {
         let child = u32::try_from(w0).unwrap_or(0);
@@ -134,11 +100,8 @@ pub(crate) fn give_up(tid: u32, w0: u64) -> i64 {
     crate::ushell::sys_sup_give_up(tid, key)
 }
 
-/// Does the caller host a foreign program's process model: a Linux task, or
-/// a thread that registered a foreign entry (the test `SYS_FOREIGN_FORK`
-/// makes)? A native program has no fork, so it has no child no spawn gave a
-/// handle for. Canary `child-cap-any-caller-canary`: every caller does;
-/// canary `child-cap-linux-only-canary`: the foreign entry is not asked.
+/// A native program has no child a spawn did not hand a handle for. Canary `child-cap-any-caller-canary`: every caller does.
+/// Canary `child-cap-linux-only-canary`: the foreign entry is not asked.
 #[cfg(any(feature = "personality-linux", feature = "domain-child-cap-canary"))]
 fn hosts_foreign_children() -> bool {
     #[cfg(feature = "personality-foreign")]
@@ -148,21 +111,10 @@ fn hosts_foreign_children() -> bool {
     cfg!(feature = "child-cap-any-caller-canary") || azos_sched::scheduler::current_is_linux()
 }
 
-/// `DOMAIN_CHILD_CAP`: a handle to the Domain of `tid`, a child of `me` (its
-/// parent now: the task that forked it, or the subreaper that adopted it),
-/// minted once. Only a caller that hosts a foreign program has it
-/// ([`hosts_foreign_children`]); any other caller, and a build without the
-/// Linux personality, answers `Invalid` before `tid` is looked at. A child
-/// that ended and waits to be reaped gets a handle to the Domain it ran in,
-/// which `DOMAIN_WAIT` takes: the personality's `wait4` of a forked child that
-/// is already gone (the notice is the caller's, so only its parent asks).
-/// Absent, not a child, and a task of the caller's own Domain answer alike
-/// (`NoTask`); a live Domain already given its handle (by this op or by a
-/// `SPAWN_F_DOMAIN_CAP` spawn, closed since or not, to this caller or to a
-/// parent the child had before it was adopted) is `Denied`. Canary
-/// `child-cap-ancestry-canary`: any ancestor within the bound mints; canary
-/// `child-cap-remint-canary`: the mark is not asked; canary
-/// `child-cap-live-only-canary`: an ended child gets none.
+/// Once, and only for a caller hosting a foreign program. An ended unreaped child gets the Domain `DOMAIN_WAIT` takes.
+/// Canary `child-cap-ancestry-canary`: any ancestor within the bound mints.
+/// Canary `child-cap-remint-canary`: the mark is not asked.
+/// Canary `child-cap-live-only-canary`: an ended child gets none.
 #[cfg(any(feature = "personality-linux", feature = "domain-child-cap-canary"))]
 pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
     if !hosts_foreign_children() {
@@ -202,12 +154,8 @@ pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
     }
 }
 
-/// The Domain `SYS_STOP` is asked to stop: the handle `handle` names in
-/// `tid`'s table, which must carry `WRITE`. A handle to the caller's own
-/// Domain is `Invalid` (a task does not stop itself this way) and a word that
-/// is no handle `CapStale`, with or without Kconfig DOMAIN_CAP. Canary
-/// `alert-any-domain-canary`: the rights are not asked. Canary
-/// `alert-needs-domain-cap-canary`: a build without DOMAIN_CAP cannot stop.
+/// The caller's own Domain is `Invalid`. Canary `alert-any-domain-canary`: the rights are not asked.
+/// Canary `alert-needs-domain-cap-canary`: a build without DOMAIN_CAP cannot stop.
 pub(crate) fn resolve_alert(tid: u32, handle: u64) -> Result<Key, i64> {
     if cfg!(feature = "alert-needs-domain-cap-canary") && !azos_limits::DOMAIN_CAP {
         return Err(Status::Unsupported.to_syscall_ret());
@@ -221,10 +169,7 @@ pub(crate) fn resolve_alert(tid: u32, handle: u64) -> Result<Key, i64> {
     Ok(key)
 }
 
-/// `SYS_STOP`: see `azos_abi::syscall_nr::SYS_STOP`. The reason is checked
-/// against the native table before the handle is looked at, and goes into every
-/// target's stop record. Canary `stop-reason-unrecorded-canary`: every stop is
-/// recorded as `OPERATOR`.
+/// Reason is checked before the handle, and stored on every target. Canary `stop-reason-unrecorded-canary`: every stop is recorded as `OPERATOR`.
 pub fn sys_stop(handle: u64, how: u64, reason: u64, flags: u64, a4: u64) -> i64 {
     let einval = Status::Invalid.to_syscall_ret();
     let Some(reason) = StopReason::from_word(reason) else { return einval };
@@ -243,10 +188,7 @@ pub fn sys_stop(handle: u64, how: u64, reason: u64, flags: u64, a4: u64) -> i64 
     }
 }
 
-/// `SYS_CAP_CLOSE` of a Domain handle: the slot is let go, and with the
-/// table's last `READ` handle to the Domain the port bindings made through it
-/// go too (`cap_store::close`). The Domain itself is untouched (closing is not
-/// stopping), and a handle to a Domain that has ended is closed like any other.
+/// Closing drops port bindings with the last `READ`. It does not stop the Domain.
 pub(crate) fn close(raw: CapHandle) -> i64 {
     let tid = azos_sched::current_task_tid();
     if azos_caps::cap_store::close(tid, raw, ty::DOMAIN).is_some() {
@@ -256,8 +198,7 @@ pub(crate) fn close(raw: CapHandle) -> i64 {
     Status::CapStale.to_syscall_ret()
 }
 
-/// The ops on a `ty::DOMAIN` handle: [`DOMAIN_WAIT`] in every build, the
-/// others not without Kconfig DOMAIN_CAP.
+
 pub(crate) fn domain_op(c: &mut Call) -> i64 {
     if c.op == DOMAIN_WAIT {
         return wait(c);
@@ -290,8 +231,7 @@ pub(crate) fn domain_op(c: &mut Call) -> i64 {
     0
 }
 
-/// [`DOMAIN_NARROW`] on the Domain `key`: `w0` the bits to forbid, `w1` the
-/// MemObj ceiling, `w2` the page limit.
+
 fn narrow(key: Key, w: [u64; azos_abi::ipc_msg::MSG_WORDS_MAX]) -> i64 {
     use domain::{Narrow, NarrowError};
     let known = DOMAIN_NARROW_NO_ENDPOINTS | DOMAIN_NARROW_NO_PORTS;

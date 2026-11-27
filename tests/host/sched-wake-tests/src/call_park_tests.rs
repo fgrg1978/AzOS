@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A kernel call task (`kernel/src/call_task.rs`) that finds nothing posted
-//! parks on `Timer(park_reason(now))`, and the client that posts wakes it by
-//! that value. The wake is the scheduler's real transition (`wake_transition`),
-//! so these are the interleavings of the task's look at the slot, the client's
-//! post and wake, and the task's commit to sleep, with the reason each side
-//! computed at its own time.
+//! The call task parks on `Timer(park_reason(now))`. The client wakes that value. Each side computed the reason at its own time.
 
 use crate::task::sched_word::{self, commit_blocked_or_consume_wake, wake_transition, WakeTransition};
 use crate::task::TaskState;
