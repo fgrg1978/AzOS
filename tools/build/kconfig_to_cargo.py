@@ -230,7 +230,7 @@ def baseline_rustflags(cfg: dict[str, str], user: bool = False, skip_base: bool 
     .cargo/config.toml and the riscv64 user target spec (sdk/targets)
     already carry (for a `--config` that merges with them)."""
     base = _baseline_isa_flags(cfg, user, skip_base)
-    extra = cfi_rustflags(cfg) + ([] if user else livepatch_rustflags(cfg) + x86_mitigation_rustflags(cfg)
+    extra = cfi_rustflags(cfg, user) + ([] if user else livepatch_rustflags(cfg) + x86_mitigation_rustflags(cfg)
                                   + kaslr_rustflags(cfg) + kasan_rustflags(cfg)
                                   + x86_soft_crypto_rustflags(cfg))
     if cfg.get("CONFIG_PROFILER") == "y" and "force-frame-pointers=yes" not in extra:
@@ -273,9 +273,9 @@ def cfi_policy(cfg: dict[str, str], symbol: str) -> str:
     return "require" if cfg.get(f"CONFIG_{symbol}_REQUIRE") == "y" else "probe"
 
 
-def cfi_rustflags(cfg: dict[str, str]) -> list[str]:
-    """The hardware control-flow-integrity codegen (plan item I4), kernel and
-    user images alike. The compiler half of each ISA's extension choice: any
+def cfi_rustflags(cfg: dict[str, str], user: bool = False) -> list[str]:
+    """The hardware control-flow-integrity codegen (plan item I4) of the kernel,
+    or of the user images when `user`. The compiler half of each ISA's extension choice: any
     policy but `n` builds the landing pads, because they are architectural
     no-ops on a CPU without the extension (aarch64 `bti`/`paciasp` are HINT
     encodings, x86_64 `endbr64` is a multi-byte NOP, riscv64 `lpad` is
@@ -290,7 +290,8 @@ def cfi_rustflags(cfg: dict[str, str]) -> list[str]:
                (arch/aarch64/src/cpu/cfi.rs).
       x86_64:  X86_CET_IBT -> `-Z cf-protection=branch` (`endbr64` at every
                function entry and indirect-jump target; CR4.CET and
-               IA32_S_CET.ENDBR_EN enforce it, arch-x86_64/src/cpu/cfi.rs).
+               IA32_S_CET.ENDBR_EN enforce it, arch/x86_64/src/cpu/cfi.rs).
+               The kernel adds `-C jump-tables=no`: with NO_TRACK_EN clear its `notrack jmp` would raise #CP.
                The kernel shadow stack (X86_CET_SHSTK) is not a codegen mode.
       riscv64: nothing. RV_ZICFILP and RV_ZICFISS probe and refuse a hart
                but the kernel enables neither; see "Not done" in config/kernel/Kconfig.hardening.
@@ -300,7 +301,9 @@ def cfi_rustflags(cfg: dict[str, str]) -> list[str]:
                  if cfi_policy(cfg, sym) != "never"]
         return ["-Z", f"branch-protection={','.join(modes)}"] if modes else []
     if cfg.get("CONFIG_ARCH_X86_64") == "y":
-        return ["-Z", "cf-protection=branch"] if cfi_policy(cfg, "X86_CET_IBT") != "never" else []
+        if cfi_policy(cfg, "X86_CET_IBT") == "never":
+            return []
+        return ["-Z", "cf-protection=branch"] + ([] if user else ["-C", "jump-tables=no"])
     return []
 
 

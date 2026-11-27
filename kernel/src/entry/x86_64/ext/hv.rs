@@ -267,6 +267,8 @@ mod guest_test {
     ];
     const CODE_GPA: usize = 0x1000;
     const DATA_GPA: usize = 0x5000;
+    const RFLAGS_TF: u64 = 1 << 8;
+    const DR6_BS: u64 = 1 << 14;
 
     /// Frames the test owns, returned to the PMM on drop.
     struct Frames {
@@ -429,11 +431,67 @@ mod guest_test {
         if vmcb(vmcb_pa).rd64(off::EXIT_CODE) != code::HLT {
             return Err("step 5: exit code is not HLT");
         }
+        // Single-step `mov al, 'A'`: its #DB exits (the exception floor), RIP past it, DR6.BS in the VMCB.
+        let v = vmcb(vmcb_pa);
+        v.wr64(off::RIP, (CODE_GPA + 2) as u64);
+        v.wr64(off::RFLAGS, v.rd64(off::RFLAGS) | RFLAGS_TF);
+        if run(vmcb_pa, host_pa, nasid, &mut regs)? != Exit::Other(code::DB) {
+            return Err("step 6: expected a #DB exit");
+        }
+        let v = vmcb(vmcb_pa);
+        if v.rd64(off::RIP) != (CODE_GPA + 4) as u64 || v.rd64(off::DR6) & DR6_BS == 0 {
+            return Err("step 6: #DB exit without the trap RIP or DR6.BS");
+        }
         Ok(())
     }
 
     azos_ktest::ktest! {
         fn hv_svm_guest_exits() {
+            body()
+        }
+    }
+}
+
+/// `with_guest_fp` parks the state live on this CPU in its task area before the guest's comes in.
+#[cfg(feature = "ktest")]
+mod fp_test {
+    use azos_arch::user_fp::{XsaveImage, AREA_BYTES};
+    use azos_arch_api::{Interrupts, UserFp};
+
+    /// `MXCSR` in the legacy region: `0xFFFF_FFFF` is not a value a save can write.
+    const MXCSR: core::ops::Range<usize> = 24..28;
+
+    fn body() -> Result<(), &'static str> {
+        let mut task = XsaveImage([0xFF; AREA_BYTES]);
+        let mut guest = XsaveImage([0; AREA_BYTES]);
+        azos_arch::fp::init_area(&mut guest.0);
+        let irq = azos_arch::ARCH.disable_all();
+        let cpu = azos_arch::cpu::percpu_id();
+        let before = azos_arch::ARCH.fp_live(cpu);
+        if before == 0 {
+            azos_arch::ARCH.fp_set_live(cpu, task.0.as_mut_ptr() as usize);
+            // SAFETY: interrupts are off on this CPU; both areas are 64-aligned `AREA_BYTES` images; the host XCR0.
+            unsafe { azos_arch::hv::hw::with_guest_fp(guest.0.as_mut_ptr(), azos_arch::fp::xcr0(), cpu, || {}) };
+        }
+        let after = azos_arch::ARCH.fp_live(cpu);
+        if after != 0 && before == 0 {
+            azos_arch::ARCH.fp_set_live(cpu, 0);
+        }
+        azos_arch::ARCH.restore(irq);
+        if before != 0 {
+            return Err("a task's FP state is live on a kernel thread");
+        }
+        if after != 0 {
+            return Err("fp_live still names the task: its ring-3 return would keep the guest's registers");
+        }
+        if task.0[MXCSR] == [0xFF; 4] {
+            return Err("the live task state was not saved to its area");
+        }
+        Ok(())
+    }
+
+    azos_ktest::ktest! {
+        fn hv_guest_fp_parks_the_live_task_state() {
             body()
         }
     }

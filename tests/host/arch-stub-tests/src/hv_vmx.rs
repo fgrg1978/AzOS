@@ -577,12 +577,24 @@ mod exits {
         // Interruption information: valid 31, type 10:8 (2 = NMI), vector 7:0.
         let nmi = vmx::RawExit { intr_info: 1 << 31 | 2 << 8 | 2, ..raw(reason::EXCEPTION_NMI, 0) };
         assert_eq!(vmx::decode(&nmi), Exit::Nmi);
-        // A hardware exception (type 3, #PF): nothing we intercept.
-        let pf = vmx::RawExit { intr_info: 1 << 31 | 3 << 8 | 14, ..raw(reason::EXCEPTION_NMI, 0) };
-        assert!(matches!(vmx::decode(&pf), Exit::Other(c) if c == vmx::OTHER_BASE));
         // Not valid: not an NMI whatever the type bits say.
         let junk = vmx::RawExit { intr_info: 2 << 8, ..raw(reason::EXCEPTION_NMI, 0) };
-        assert!(matches!(vmx::decode(&junk), Exit::Other(_)));
+        assert!(matches!(vmx::decode(&junk), Exit::Other(c) if c == vmx::OTHER_BASE));
+    }
+
+    #[test]
+    fn an_exception_exit_is_the_svm_exception_code_of_its_vector() {
+        use azos_arch::hv::svm::code;
+        let exc = |info: u32| vmx::to_svm(&vmx::RawExit { intr_info: 1 << 31 | info, ..raw(reason::EXCEPTION_NMI, 0) }).0;
+        // APM vol. 2 table C-1: VMEXIT_EXCP0 + vector.
+        assert_eq!(exc(3 << 8 | 1), 0x41, "#DB of a single step or a breakpoint");
+        assert_eq!(exc(5 << 8 | 1), 0x41, "#DB of ICEBP");
+        assert_eq!(exc(1 << 11 | 3 << 8 | 17), 0x51, "#AC");
+        assert_eq!(exc(3 << 8 | 14), 0x4E, "#PF");
+        assert_eq!(exc(3 << 8 | 18), code::MC, "#MC");
+        assert_eq!(exc(2 << 8 | 2), code::NMI, "an NMI keeps its own code");
+        assert_eq!((code::DB, code::AC, code::MC), (0x41, 0x51, 0x52));
+        assert_eq!(vmx::decode(&vmx::RawExit { intr_info: 1 << 31 | 3 << 8 | 17, ..raw(reason::EXCEPTION_NMI, 0) }), Exit::Other(0x51));
     }
 
     #[test]
@@ -748,7 +760,7 @@ mod state {
         assert_eq!(io.get(field::EPT_POINTER), 0xABC000 | 3 << 3 | 6);
         assert_eq!(io.get(field::VPID), 3, "the VM's id");
         assert_eq!(io.get(field::MSR_BITMAP), 0x7000);
-        assert_eq!(io.get(field::EXCEPTION_BITMAP), 0);
+        assert_eq!(io.get(field::EXCEPTION_BITMAP), 1 << 1 | 1 << 17 | 1 << 18, "#DB, #AC and #MC always exit");
         assert_eq!(io.get(field::CR3_TARGET_COUNT), 0);
         // Guest MSR list is both the entry load and the exit store; the host list loads at exit.
         let guest = 0x6000 + core::mem::offset_of!(Extra, guest) as u64;
@@ -768,6 +780,33 @@ mod state {
         assert_eq!(io.get(field::HOST_EFER), 0xD01);
         // Host RSP is the stub's to write (it knows its own stack).
         assert!(!io.writes.contains(&field::HOST_RSP));
+    }
+
+    #[test]
+    fn the_exception_bitmap_is_the_images_exception_intercepts() {
+        for word in [1 << 1, 1 << 17, 1 << 18, 1 << 1 | 1 << 14 | 1 << 17] {
+            let mut v = pvh();
+            v.wr32(off::INTERCEPT_EXCEPTIONS, word);
+            assert_eq!(loaded(&v).get(field::EXCEPTION_BITMAP), word as u64, "image word {word:#x}");
+        }
+    }
+
+    #[test]
+    fn a_single_step_in_an_interrupt_shadow_is_pending_at_entry() {
+        // SDM vol. 3 26.3.1.5: STI or MOV SS blocking with RFLAGS.TF needs BS (bit 14) in the pending debug exceptions.
+        let (tf, rflags_if) = (1u64 << 8, 1u64 << 9 | 2);
+        for (state, rflags, want, what) in [
+            (1, rflags_if | tf, 1 << 14, "STI shadow, TF"),
+            (3, 2 | tf, 1 << 14, "MOV SS shadow, TF"),
+            (0, rflags_if | tf, 0, "no shadow, TF"),
+            (1, rflags_if, 0, "STI shadow, no TF"),
+            (8, 2 | tf, 0, "NMI blocking is no shadow"),
+        ] {
+            let mut v = pvh();
+            v.wr32(off::INT_STATE, state);
+            v.wr64(off::RFLAGS, rflags);
+            assert_eq!(loaded(&v).get(field::GUEST_PENDING_DBG), want, "{what}");
+        }
     }
 
     #[test]
@@ -987,6 +1026,52 @@ mod state {
         assert_eq!(img.rd64(off::RIP), before);
         assert_eq!(img.rd64(off::EXIT_CODE), azos_arch::hv::svm::code::INVALID);
         assert_eq!(img.rd64(off::EXIT_INFO_1), 2);
+    }
+
+    #[test]
+    fn an_icebp_exit_resumes_after_it_and_a_hardware_debug_trap_where_it_stopped() {
+        // Interruption type 5 (privileged software exception) is ICEBP: the exit is before it runs.
+        // Type 3 #DB is a trap that already completed: RIP is the next instruction.
+        let store_db = |kind: u64| {
+            let mut io = Vmcs::default();
+            io.f.insert(field::EXIT_REASON, reason::EXCEPTION_NMI as u64);
+            io.f.insert(field::EXIT_INT_INFO, 1 << 31 | kind << 8 | 1);
+            io.f.insert(field::GUEST_RIP, 0x1000);
+            io.f.insert(field::EXIT_INSN_LEN, 1);
+            let mut img = pvh();
+            vmx::store(&mut io, &mut img, &VmxRegs::default(), &ctls(), &mut extra());
+            assert_eq!(img.rd64(off::EXIT_CODE), azos_arch::hv::svm::code::DB);
+            img.rd64(off::RIP)
+        };
+        assert_eq!(store_db(5), 0x1001, "ICEBP");
+        assert_eq!(store_db(3), 0x1000, "single step or breakpoint");
+        // Another exit with an instruction length keeps RIP at the instruction.
+        let mut io = Vmcs::default();
+        io.f.insert(field::EXIT_REASON, reason::HLT as u64);
+        io.f.insert(field::GUEST_RIP, 0x1000);
+        io.f.insert(field::EXIT_INSN_LEN, 1);
+        let mut img = pvh();
+        vmx::store(&mut io, &mut img, &VmxRegs::default(), &ctls(), &mut extra());
+        assert_eq!(img.rd64(off::RIP), 0x1000);
+    }
+
+    #[test]
+    fn dr6_after_a_debug_exit_is_what_native_delivery_leaves() {
+        // SDM vol. 3 table 27-1 (#DB qualification): B0-B3 3:0, BLD 11, BD 13, BS 14, RTM 16.
+        // DR6: B0-B3 replaced, BD and BS set, BLD and RTM active low, bit 12 reads 0.
+        for (dr6, q, want, what) in [
+            (0xFFFF_0FF0, 0x4001, 0xFFFF_4FF1, "BS and B0"),
+            (0xFFFF_0FFF, 0x2, 0xFFFF_0FF2, "B0-B3 are replaced"),
+            (0xFFFF_0FF0, 1 << 16, 0xFFFE_0FF0, "RTM clears bit 16"),
+            (0xFFFF_0FF0, 1 << 11, 0xFFFF_07F0, "BLD clears bit 11"),
+            (0xFFFF_0FF0, 1 << 13, 0xFFFF_2FF0, "BD"),
+            (0xFFFF_1FF0, 0, 0xFFFF_0FF0, "bit 12 cleared"),
+            (0xFFFF_4FF0, 0x8, 0xFFFF_4FF8, "BS of an earlier #DB stays"),
+            (0, 0, 0xFFFF_0FF0, "the active-low bits are set"),
+            (0xFFFF_0FF0, 1 << 12 | 1 << 15 | 1 << 20, 0xFFFF_0FF0, "bits outside the qualification layout are ignored"),
+        ] {
+            assert_eq!(vmx::dr6_after_db(dr6, q), want, "{what}");
+        }
     }
 
     #[test]
@@ -1403,7 +1488,7 @@ mod enter {
     use azos_arch::hv::vmx::{Controls, Extra, HostState, MsrEntry, Site, VmxCpu, VmxRegs};
     use azos_arch::mmu::TableMem;
     use azos_arch_api::{Exit, GuestCtx, MmioAccess, MmioDone, Stage2Root};
-    use std::alloc::{alloc_zeroed, dealloc, Layout};
+    use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard};
 
@@ -1489,9 +1574,12 @@ mod enter {
     impl VmHost for Host {
         fn alloc_pages(&self, pages: usize) -> Option<u64> {
             // SAFETY: a non-zero, page-aligned layout.
-            let pa = unsafe { alloc_zeroed(layout(pages)) } as u64;
-            self.pages.lock().unwrap().push((pa, pages));
-            Some(pa)
+            let p = unsafe { alloc_zeroed(layout(pages)) };
+            if p.is_null() {
+                return None;
+            }
+            self.pages.lock().unwrap().push((p as u64, pages));
+            Some(p as u64)
         }
         fn free_pages(&self, pa: u64, pages: usize) {
             self.pages.lock().unwrap().retain(|(p, _)| *p != pa);
@@ -1518,8 +1606,11 @@ mod enter {
     impl Tables {
         fn frame(&mut self) -> usize {
             // SAFETY: a non-zero, page-aligned layout; freed in `Drop`.
-            let p = unsafe { alloc_zeroed(layout(1)) } as u64;
-            self.0.push(p);
+            let p = unsafe { alloc_zeroed(layout(1)) };
+            if p.is_null() {
+                handle_alloc_error(layout(1));
+            }
+            self.0.push(p as u64);
             p as usize
         }
     }
@@ -1560,6 +1651,7 @@ mod enter {
         log: Vec<String>,
         launched: Vec<bool>,
         cr2: u64,
+        dr6: u64,
         extra: *mut Extra,
         lists: Vec<([MsrEntry; 5], [MsrEntry; 5])>,
         refuse_load: bool,
@@ -1575,6 +1667,7 @@ mod enter {
                 log: Vec::new(),
                 launched: Vec::new(),
                 cr2: 0xC0DE,
+                dr6: 0xFFFF_0FF0,
                 extra: core::ptr::null_mut(),
                 lists: Vec::new(),
                 refuse_load: false,
@@ -1613,6 +1706,13 @@ mod enter {
             self.log.push(format!("cr2={v:#x}"));
             self.cr2 = v;
         }
+        fn dr6(&mut self) -> u64 {
+            self.dr6
+        }
+        fn set_dr6(&mut self, v: u64) {
+            self.log.push(format!("dr6={v:#x}"));
+            self.dr6 = v;
+        }
         fn vmclear(&mut self, pa: u64) -> bool {
             self.log.push(format!("vmclear {}", pa != 0));
             self.vmcs = Vmcs::default();
@@ -1650,6 +1750,9 @@ mod enter {
         }
         fn take_nmi(&mut self) {
             self.log.push("nmi".into());
+        }
+        fn take_machine_check(&mut self) {
+            self.log.push("mc".into());
         }
         fn io_failed(&mut self) -> bool {
             false
@@ -2012,6 +2115,133 @@ mod enter {
         assert_eq!(r.m.cpu.log[n - 1], "after_exit", "the descriptor tables are back before the handler runs");
         assert_eq!(r.enter(), Exit::HostInterrupt);
         assert_eq!(r.m.cpu.log.iter().filter(|s| *s == "nmi").count(), 1, "an external interrupt is not an NMI");
+    }
+
+    fn exception_exit(v: &mut Vmcs, info: u32, q: u64, ilen: u64) {
+        exit_with(v, reason::EXCEPTION_NMI, q, ilen);
+        v.f.insert(field::EXIT_INT_INFO, (1 << 31 | info) as u64);
+    }
+
+    fn mc_runs(c: &Cpu) -> usize {
+        c.log.iter().filter(|s| *s == "mc").count()
+    }
+
+    #[test]
+    fn a_machine_check_exit_runs_the_host_handler_after_the_tables_are_back() {
+        let _g = serial();
+        let mut r = Rig::new(1, &[0xF4]);
+        r.m.cpu.then(|v, _| {
+            exception_exit(v, 3 << 8 | 18, 0, 0);
+            true
+        });
+        assert_eq!(r.enter(), Exit::Other(0x52));
+        assert_eq!(mc_runs(&r.m.cpu), 1);
+        let n = r.m.cpu.log.iter().position(|s| s == "mc").unwrap();
+        assert_eq!(r.m.cpu.log[n - 1], "after_exit", "the descriptor tables are back before the handler runs");
+    }
+
+    #[test]
+    fn a_machine_check_during_entry_runs_the_host_handler_and_other_failures_do_not() {
+        let _g = serial();
+        let mut r = Rig::new(1, &[0xF4]);
+        r.m.cpu.then(|v, _| {
+            exit_with(v, reason::MACHINE_CHECK_ENTRY | reason::ENTRY_FAILURE, 0, 0);
+            true
+        });
+        r.enter();
+        assert_eq!(mc_runs(&r.m.cpu), 1);
+        let mut r = Rig::new(1, &[0xF4]);
+        r.m.cpu.then(|v, _| {
+            exit_with(v, reason::INVALID_GUEST_STATE | reason::ENTRY_FAILURE, 2, 0);
+            true
+        });
+        r.enter();
+        assert_eq!(mc_runs(&r.m.cpu), 0);
+    }
+
+    #[test]
+    fn only_a_machine_check_exception_runs_the_host_handler() {
+        let _g = serial();
+        for info in [3 << 8 | 1, 1 << 11 | 3 << 8 | 17, 3 << 8 | 14, 2 << 8 | 2] {
+            let mut r = Rig::new(1, &[0xF4]);
+            r.m.cpu
+                .then(move |v, _| {
+                    exception_exit(v, info, 0, 0);
+                    true
+                })
+                .then(|v, _| {
+                    exit_with(v, reason::HLT, 0, 1);
+                    true
+                });
+            r.enter();
+            assert_eq!(mc_runs(&r.m.cpu), 0, "info {info:#x}");
+        }
+    }
+
+    fn dr6_writes(c: &Cpu) -> Vec<&str> {
+        c.log.iter().filter(|s| s.starts_with("dr6=")).map(|s| s.as_str()).collect()
+    }
+
+    #[test]
+    fn a_debug_trap_merges_its_cause_into_dr6_and_is_reflected_to_the_guest() {
+        let _g = serial();
+        let mut r = Rig::new(1, &[0x90, 0xF4]);
+        r.m.cpu.dr6 = 0xFFFF_1FF3;
+        r.m.cpu
+            .then(|v, _| {
+                assert_eq!(v.get(field::EXCEPTION_BITMAP), 1 << 1 | 1 << 17 | 1 << 18, "#DB, #AC and #MC exit");
+                // A single step: a trap, RIP already past the instruction; BS in the qualification.
+                exception_exit(v, 3 << 8 | 1, 1 << 14, 0);
+                v.f.insert(field::GUEST_RIP, ENTRY + 1);
+                true
+            })
+            .then(|v, _| {
+                assert_eq!(v.get(field::GUEST_RIP), ENTRY + 1);
+                assert_eq!(v.get(field::ENTRY_INT_INFO), 1 << 31 | 3 << 8 | 1, "#DB back to the guest");
+                exit_with(v, reason::HLT, 0, 1);
+                true
+            });
+        assert_eq!(r.enter(), Exit::Wait);
+        assert_eq!(dr6_writes(&r.m.cpu), ["dr6=0xffff4ff0"], "B0-B3 and bit 12 cleared, BS set");
+    }
+
+    #[test]
+    fn an_icebp_is_reflected_after_the_instruction() {
+        let _g = serial();
+        let mut r = Rig::new(1, &[0xF1, 0xF4]);
+        r.m.cpu
+            .then(|v, _| {
+                exception_exit(v, 5 << 8 | 1, 0, 1);
+                true
+            })
+            .then(|v, _| {
+                assert_eq!(v.get(field::GUEST_RIP), ENTRY + 1, "the #DB of ICEBP is a trap after it");
+                assert_eq!(v.get(field::ENTRY_INT_INFO), 1 << 31 | 3 << 8 | 1);
+                exit_with(v, reason::HLT, 0, 1);
+                true
+            });
+        assert_eq!(r.enter(), Exit::Wait);
+        assert_eq!(dr6_writes(&r.m.cpu), ["dr6=0xffff0ff0"]);
+    }
+
+    #[test]
+    fn an_alignment_check_is_reflected_and_no_other_exit_touches_dr6() {
+        let _g = serial();
+        let mut r = Rig::new(1, &[0xF4]);
+        r.m.cpu
+            .then(|v, _| {
+                exception_exit(v, 1 << 11 | 3 << 8 | 17, 0, 0);
+                true
+            })
+            .then(|v, _| {
+                assert_eq!(v.get(field::GUEST_RIP), ENTRY, "a fault: RIP at the instruction");
+                assert_eq!(v.get(field::ENTRY_INT_INFO), 1 << 31 | 1 << 11 | 3 << 8 | 17, "#AC back, error code 0");
+                assert_eq!(v.get(field::ENTRY_ERROR_CODE), 0);
+                exit_with(v, reason::HLT, 0, 1);
+                true
+            });
+        assert_eq!(r.enter(), Exit::Wait);
+        assert_eq!(dr6_writes(&r.m.cpu), Vec::<&str>::new());
     }
 
     #[test]

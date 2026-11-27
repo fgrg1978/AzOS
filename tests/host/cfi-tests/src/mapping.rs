@@ -43,6 +43,8 @@ const X86: &str = "CONFIG_ARCH_X86_64=y";
 const RV: &str = "CONFIG_ARCH_RISCV64=y";
 const BP: &str = "-Z branch-protection=bti,pac-ret";
 const CF: &str = "-Z cf-protection=branch";
+/// With `NO_TRACK_EN` clear a `notrack jmp` through a jump table raises #CP in the kernel.
+const NO_JT: &str = "-C jump-tables=no";
 
 #[test]
 fn aarch64_probe_builds_bti_and_pac_ret_everywhere() {
@@ -84,12 +86,13 @@ fn the_raspberry_pi_5_has_neither_extension_and_so_no_pads() {
 #[test]
 fn x86_64_ibt_drives_cf_protection_in_the_kernel_and_the_user_images() {
     let (k, u) = both(&expand("x86.config", &[X86]));
-    assert!(k.contains(CF), "kernel: {k}");
-    assert!(u.contains(CF), "user: {u}");
+    assert!(k.contains(CF) && k.contains(NO_JT), "kernel: {k}");
+    assert!(u.contains(CF) && !u.contains("jump-tables"), "user: {u}");
     let (k, u) = both(&expand("x86-never.config", &[X86, "CONFIG_X86_CET_IBT_NEVER=y"]));
     assert!(!k.contains("cf-protection") && !u.contains("cf-protection"), "{k} | {u}");
+    assert!(!k.contains("jump-tables") && !u.contains("jump-tables"), "{k} | {u}");
     let (k, u) = both(&expand("x86-req.config", &[X86, "CONFIG_X86_CET_IBT_REQUIRE=y"]));
-    assert!(k.contains(CF) && u.contains(CF), "{k} | {u}");
+    assert!(k.contains(CF) && k.contains(NO_JT) && u.contains(CF) && !u.contains("jump-tables"), "{k} | {u}");
 }
 
 #[test]

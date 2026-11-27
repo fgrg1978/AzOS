@@ -13,9 +13,13 @@ pub const EXITINTINFO_VALID: u32 = 1 << 31;
 const V_INTR_PRIO_MAX: u32 = 0xF << 16;
 
 pub mod vector {
+    pub const DB: u8 = 1;
     pub const UD: u8 = 6;
     /// Error code 0.
     pub const GP: u8 = 13;
+    /// Error code 0.
+    pub const AC: u8 = 17;
+    pub const MC: u8 = 18;
 }
 
 impl Vmcb {
@@ -52,6 +56,15 @@ impl Vmcb {
             self.wr32(off::EVENT_INJ_ERR, e);
         }
         self.wr32(off::EVENT_INJ, w);
+    }
+
+    /// An intercepted exception back to the guest. A queued interrupt or NMI whose delivery raised it stays queued: delivered again, it raises it again.
+    pub fn reflect_exception(&mut self, vector: u8, error: Option<u32>) {
+        let t = self.rd32(off::EVENT_INJ) & ctl::EVENT_TYPE;
+        if self.event_queued() && (t == ctl::EVENT_INTR || t == ctl::EVENT_NMI) {
+            return;
+        }
+        self.inject_exception(vector, error);
     }
 
     pub fn request_window(&mut self) {

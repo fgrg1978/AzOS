@@ -180,6 +180,14 @@ impl VcpuState {
                     vmcb.inject_exception(vector::UD, None);
                     Served::Resume
                 }
+                code::DB => {
+                    vmcb.reflect_exception(vector::DB, None);
+                    Served::Resume
+                }
+                code::AC => {
+                    vmcb.reflect_exception(vector::AC, Some(0));
+                    Served::Resume
+                }
                 _ => Served::Unserved(e),
             },
             Exit::NestedFault(f) => self.mmio_fault(e, f, vmcb, regs, env),

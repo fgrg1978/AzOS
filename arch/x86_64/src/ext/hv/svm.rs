@@ -118,6 +118,12 @@ pub mod icpt {
     pub const MONITOR: u32 = 1 << 10;
     pub const MWAIT: u32 = 1 << 11;
     pub const XSETBV: u32 = 1 << 13;
+    /// Word 4 bits a guest with `EFER.SVME` would use to load or save host state at a physical address, or to mask host interrupts.
+    pub const W4_FLOOR: u32 = VMRUN | VMLOAD | VMSAVE | STGI | CLGI | SKINIT;
+    /// `#DB` and `#AC`: an exception whose delivery raises itself again loops inside the CPU without an exit (CVE-2015-8104, CVE-2015-5307).
+    /// `#MC`: the host's, never the guest IDT's.
+    pub const EXCEPTION_FLOOR: u32 =
+        1 << super::super::inject::vector::DB | 1 << super::super::inject::vector::AC | 1 << super::super::inject::vector::MC;
 }
 
 pub mod ctl {
@@ -132,6 +138,7 @@ pub mod ctl {
     pub const INT_SHADOW: u32 = 1;
     pub const EVENT_VALID: u32 = 1 << 31;
     pub const EVENT_ERR: u32 = 1 << 11;
+    pub const EVENT_TYPE: u32 = 7 << 8;
     pub const EVENT_INTR: u32 = 0 << 8;
     pub const EVENT_NMI: u32 = 2 << 8;
     pub const EVENT_EXCEPTION: u32 = 3 << 8;
@@ -142,6 +149,11 @@ pub mod ctl {
 }
 
 pub mod code {
+    /// An intercepted exception exits with this plus its vector.
+    pub const EXCEPTION_BASE: u64 = 0x40;
+    pub const DB: u64 = EXCEPTION_BASE + super::super::inject::vector::DB as u64;
+    pub const AC: u64 = EXCEPTION_BASE + super::super::inject::vector::AC as u64;
+    pub const MC: u64 = EXCEPTION_BASE + super::super::inject::vector::MC as u64;
     pub const INTR: u64 = 0x60;
     pub const NMI: u64 = 0x61;
     pub const VINTR: u64 = 0x64;
@@ -257,6 +269,8 @@ pub enum Invalid {
     AsidAboveCount,
     /// I/O or MSR intercept clear would hand the guest the host's ports or MSRs (`VM_HSAVE_PA`, `APIC_BASE`, `SPEC_CTRL`, ...).
     NoProtIntercepts,
+    /// An [`icpt::W4_FLOOR`] or [`icpt::EXCEPTION_FLOOR`] intercept is clear.
+    NoFloorIntercepts,
     BadPermissionMap,
     BadNestedCr3,
 }
@@ -325,8 +339,8 @@ impl Vmcb {
     /// `VMRUN` plus the SVM state instructions. `IOIO_PROT` and `MSR_PROT` or the guest reaches host ports and MSRs. `INVD`, `WBINVD`, `SMI` and `INIT` would touch host caches or the firmware. `HLT` must sleep the vCPU thread. `XSETBV` would write the host `XCR0` (not in the VMCB). `MONITOR`, `MWAIT`, `RDTSCP` and `SKINIT` are not offered by CPUID (`RDTSCP` also reads `TSC_AUX`, which the VMCB does not hold).
     pub fn intercept_minimum(&mut self) {
         self.or32(off::INTERCEPT_W4,
-            icpt::VMRUN | icpt::VMMCALL | icpt::VMLOAD | icpt::VMSAVE | icpt::STGI | icpt::CLGI
-                | icpt::WBINVD | icpt::XSETBV | icpt::MONITOR | icpt::MWAIT | icpt::RDTSCP | icpt::SKINIT);
+            icpt::W4_FLOOR | icpt::VMMCALL | icpt::WBINVD | icpt::XSETBV | icpt::MONITOR | icpt::MWAIT | icpt::RDTSCP);
+        self.or32(off::INTERCEPT_EXCEPTIONS, icpt::EXCEPTION_FLOOR);
         self.or32(off::INTERCEPT_W3,
             icpt::SHUTDOWN | icpt::INTR | icpt::IOIO_PROT | icpt::MSR_PROT | icpt::INVD | icpt::SMI | icpt::INIT
                 | icpt::HLT);
@@ -421,6 +435,11 @@ impl Vmcb {
         let w3 = self.rd32(off::INTERCEPT_W3);
         if w3 & (icpt::IOIO_PROT | icpt::MSR_PROT) != icpt::IOIO_PROT | icpt::MSR_PROT {
             return Err(Invalid::NoProtIntercepts);
+        }
+        if self.rd32(off::INTERCEPT_W4) & icpt::W4_FLOOR != icpt::W4_FLOOR
+            || self.rd32(off::INTERCEPT_EXCEPTIONS) & icpt::EXCEPTION_FLOOR != icpt::EXCEPTION_FLOOR
+        {
+            return Err(Invalid::NoFloorIntercepts);
         }
         let bad = |pa: u64| pa == 0 || pa & (PAGE as u64 - 1) != 0;
         if bad(self.rd64(off::IOPM_BASE_PA)) || bad(self.rd64(off::MSRPM_BASE_PA)) {

@@ -18,7 +18,10 @@
 #     function, by a RIP-relative `lea` (the target is a link-time constant);
 #   - `call`/`jmp *disp(%rip)` whose slot lies in `.got`, a call the linker
 #     could not relax (a static holding a function pointer is not refused);
-#   - a `.plt` section.
+#   - a `.plt` section;
+#   - an indirect call or jmp with the `notrack` prefix (3E, which
+#     llvm-objdump does not print): the kernel builds without jump tables
+#     and clears IA32_S_CET.NO_TRACK_EN, so none is emitted and none is honoured.
 # A call through a function pointer or a vtable keeps the thunk. Not seen: a
 # link-time target first put in another register and copied into %r11.
 #
@@ -74,6 +77,13 @@ check() { # check <ELF>: the verdict on stdout, the exit status as above
             if (op !~ /^(test|cmp|bt|push)/ && (body ~ /,[ \t]*%r11d?$/ || body ~ /^popq?[ \t]+%r11$/)) r11 = ins
         }
         END { printf "summary %d %d\n", bad + 0, thunk + 0 }')"
+    local notrack
+    notrack="$("$OBJDUMP" -d "$elf" 2>/dev/null | grep -E '^ *[0-9a-f]+:[[:space:]]+3e( [0-9a-f]{2})+[[:space:]]+(callq?|jmpq?)[[:space:]]+\*')"
+    if [ -n "$notrack" ]; then
+        echo "x86_64_direct_calls_check: $elf: $(printf '%s\n' "$notrack" | grep -c .) notrack indirect branch(es):"
+        printf '%s\n' "$notrack" | sed -n 1,8p | sed 's|^|    |'
+        return 1
+    fi
     local bad thunks
     bad="$(printf '%s\n' "$verdict" | sed -n 's/^summary \([0-9]*\) .*/\1/p')"
     thunks="$(printf '%s\n' "$verdict" | sed -n 's/^summary [0-9]* \([0-9]*\)$/\1/p')"
@@ -120,11 +130,14 @@ caller: call *slot(%rip)
  ret
 .section .got, \"aw\"
 slot: .quad callee"
+    asm notrack "$thunk
+caller: notrack jmp *%rax"
     fail=0
     check "$t/clean.o" >/dev/null; [ $? -eq 0 ] || { echo "self-test: the clean object was refused"; fail=1; }
     check "$t/lea.o" >/dev/null; [ $? -eq 1 ] || { echo "self-test: a lea-loaded thunk call passed"; fail=1; }
     check "$t/got.o" >/dev/null; [ $? -eq 1 ] || { echo "self-test: a call through a GOT slot passed"; fail=1; }
-    [ "$fail" -eq 0 ] && echo "x86_64_direct_calls_check: self-test ok (pointer calls pass; a lea-loaded thunk call and a GOT-slot call fail)"
+    check "$t/notrack.o" >/dev/null; [ $? -eq 1 ] || { echo "self-test: a notrack jmp passed"; fail=1; }
+    [ "$fail" -eq 0 ] && echo "x86_64_direct_calls_check: self-test ok (pointer calls pass; a lea-loaded thunk call, a GOT-slot call and a notrack jmp fail)"
     exit "$fail"
 fi
 
