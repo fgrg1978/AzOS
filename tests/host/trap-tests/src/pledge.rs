@@ -60,6 +60,7 @@ const AUTHORITY: u32 = pledge_case(CASE_AUTHORITY);
 
 #[test]
 fn a_mask_only_narrows() {
+    let _d = domains();
     reset();
     let k = domain::create().unwrap();
     assert_eq!(domain::pledge_narrow(k, PLEDGE_ALL), Ok(PLEDGE_ALL));
@@ -82,6 +83,7 @@ fn a_mask_only_narrows() {
 /// The first refusal of a bit is a `Refuse`. The next ones are a `Deny`, and only in the ring.
 #[test]
 fn a_call_outside_the_mask_is_refused_with_a_record() {
+    let _d = domains();
     reset();
     let k = running();
     assert_eq!(domain::pledge_narrow(k, BLOCK_WAKE), Ok(BLOCK_WAKE | PLEDGE_ALWAYS));
@@ -128,6 +130,7 @@ fn a_call_outside_the_mask_is_refused_with_a_record() {
 
 #[test]
 fn an_allowed_call_leaves_no_record() {
+    let _d = domains();
     reset();
     let k = running();
     assert_eq!(domain::pledge_narrow(k, BLOCK_WAKE), Ok(BLOCK_WAKE | PLEDGE_ALWAYS));
@@ -143,6 +146,7 @@ fn an_allowed_call_leaves_no_record() {
 /// A Linux number equal to a native exit is not exempt. Bit 0 judges it.
 #[test]
 fn exit_and_thread_exit_are_always_allowed() {
+    let _d = domains();
     reset();
     let k = running();
     assert_eq!(domain::pledge_narrow(k, 0), Ok(PLEDGE_ALWAYS));
@@ -179,6 +183,7 @@ fn exit_and_thread_exit_are_always_allowed() {
 
 #[test]
 fn a_linux_task_is_judged_by_bit_zero() {
+    let _d = domains();
     reset();
     let k = running();
     with(|s| s.kind = EntryKind::Personality);
@@ -196,6 +201,7 @@ fn a_linux_task_is_judged_by_bit_zero() {
 /// A Linux task gets `-EACCES`, not the native word read as an errno.
 #[test]
 fn a_refused_personality_call_answers_in_its_words() {
+    let _d = domains();
     reset();
     let k = running();
     assert_eq!(domain::pledge_narrow(k, BLOCK_WAKE), Ok(BLOCK_WAKE | PLEDGE_ALWAYS));
@@ -212,6 +218,7 @@ fn a_refused_personality_call_answers_in_its_words() {
 /// The class of the op decides. The case bit of authority does not.
 #[test]
 fn an_invoke_is_judged_by_the_class_of_its_op() {
+    let _d = domains();
     reset();
     let k = running();
     let steady = BLOCK_WAKE | pledge_class(CLASS_NET) | pledge_class(CLASS_WRITE);
@@ -244,6 +251,7 @@ fn an_invoke_is_judged_by_the_class_of_its_op() {
 
 #[test]
 fn a_child_domain_inherits_the_mask() {
+    let _d = domains();
     reset();
     let sibling = domain::create().unwrap();
     let parent = domain::create().unwrap();
@@ -271,18 +279,22 @@ fn a_child_domain_inherits_the_mask() {
 
 #[test]
 fn a_reused_slot_starts_with_everything() {
+    let _d = domains();
     reset();
     let k = domain::create().unwrap();
     assert_eq!(domain::pledge_narrow(k, 0), Ok(PLEDGE_ALWAYS));
     domain::leave(k);
     let mut held = Vec::new();
-    let again = loop {
-        let n = domain::create().unwrap();
-        if domain::index(n) == domain::index(k) {
-            break n;
-        }
-        held.push(n);
-    };
+    let again = (0..=domain::DOMAINS_MAX)
+        .find_map(|_| {
+            let n = domain::create().unwrap();
+            if domain::index(n) == domain::index(k) {
+                return Some(n);
+            }
+            held.push(n);
+            None
+        })
+        .expect("the freed slot comes back within one table's worth of creates");
     assert_eq!(domain::pledge_narrow(again, PLEDGE_ALL), Ok(PLEDGE_ALL));
     held.push(again);
     for n in held {
@@ -292,6 +304,7 @@ fn a_reused_slot_starts_with_everything() {
 
 #[test]
 fn a_kernel_task_is_refused_nothing() {
+    let _d = domains();
     reset();
     with(|s| s.domain = domain::NONE);
     let mut f = x86_call(SYS_CAP_INFO, [0, 0]);
@@ -301,6 +314,7 @@ fn a_kernel_task_is_refused_nothing() {
 
 #[test]
 fn the_entries_are_readable_by_slot() {
+    let _d = domains();
     reset();
     let k = running();
     assert_eq!(domain::pledge_narrow(k, BLOCK_WAKE), Ok(BLOCK_WAKE | PLEDGE_ALWAYS));
@@ -333,6 +347,7 @@ fn record_durable_pledges() {
 /// **Canary** `pledge-per-tid-canary`: the bucket is the task, so each tid gets its own burst.
 #[test]
 fn threads_of_one_domain_share_the_pledge_refusal_burst() {
+    let _d = domains();
     reset();
     record_durable_pledges();
     let k = domain::create().unwrap();
@@ -346,11 +361,13 @@ fn threads_of_one_domain_share_the_pledge_refusal_burst() {
     }
     let denies = DURABLE_PLEDGES.lock().unwrap().iter().filter(|r| r.0 == Verdict::Deny as u8 && tids.contains(&r.1)).count() as u64;
     assert!(denies <= azos_decision::DENY_DURABLE_BURST, "{denies} durable denials for one Domain: the bucket was per task");
+    domain::leave(k);
 }
 
 /// **Canary** `pledge-refuse-paced-canary`: the `Refuse` passes the bucket and is dropped.
 #[test]
 fn the_first_refusal_of_a_new_bit_is_durable_after_a_flood() {
+    let _d = domains();
     reset();
     record_durable_pledges();
     let k = domain::create().unwrap();
@@ -359,8 +376,9 @@ fn the_first_refusal_of_a_new_bit_is_durable_after_a_flood() {
     for _ in 0..azos_decision::DENY_DURABLE_BURST * 3 {
         assert!(!domain::admit(k, t, 0, CASE_AUTHORITY));
     }
-    let other = 8 + CLASS_NET;
+    let other = pledge_class(CLASS_NET).trailing_zeros() as u8;
     assert!(!domain::admit(k, t, 0, other));
     let refuses = DURABLE_PLEDGES.lock().unwrap().iter().filter(|r| r.0 == Verdict::Refuse as u8 && r.1 == t).count();
     assert_eq!(refuses, 2, "the first refusal of each of two bits is durable");
+    domain::leave(k);
 }

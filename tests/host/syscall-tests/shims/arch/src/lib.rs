@@ -145,6 +145,14 @@ impl Mmu for Arch {
         NEEDS_BBM.load(core::sync::atomic::Ordering::SeqCst)
     }
 
+    /// The host has no MMU state for the probe to depend on.
+    fn asid_bits_readable(&self) -> bool { true }
+
+    /// Host page tables live at their own address: identity layout, as riscv64.
+    fn table_word(&self, pa: usize) -> *const core::sync::atomic::AtomicU64 {
+        pa as *const core::sync::atomic::AtomicU64
+    }
+
     fn levels(&self) -> usize { 3 }
     fn entries_per_table(&self) -> usize { mmu::PT_ENTRIES }
 

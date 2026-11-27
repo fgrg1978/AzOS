@@ -19,7 +19,7 @@ static BITS: AtomicU32 = AtomicU32::new(0x40_40_40);
 static FIXED_MASK: AtomicU8 = AtomicU8::new(0);
 static PMC_MASK: AtomicU8 = AtomicU8::new(0);
 static GLOBAL: AtomicBool = AtomicBool::new(false);
-static FIXED: AtomicBool = AtomicBool::new(false);
+static INTEL: AtomicBool = AtomicBool::new(false);
 static AMD_EVTSEL0: AtomicU32 = AtomicU32::new(0);
 static AMD_CTR0: AtomicU32 = AtomicU32::new(0);
 static AMD_STRIDE: AtomicU32 = AtomicU32::new(1);
@@ -60,7 +60,7 @@ pub fn adopt(plan: X86Plan) -> bool {
     FIXED_MASK.store(plan.fixed_mask, Ordering::Relaxed);
     PMC_MASK.store(plan.pmc_mask, Ordering::Relaxed);
     GLOBAL.store(plan.global, Ordering::Relaxed);
-    FIXED.store(plan.fixed, Ordering::Relaxed);
+    INTEL.store(plan.intel, Ordering::Relaxed);
     if let Some(a) = plan.amd {
         AMD_EVTSEL0.store(a.evtsel0, Ordering::Relaxed);
         AMD_CTR0.store(a.ctr0, Ordering::Relaxed);
@@ -104,7 +104,7 @@ pub fn start_this_cpu() {
     if cyc == NONE && ins == NONE && EVT_IDX.load(Ordering::Relaxed) == NONE {
         return;
     }
-    if FIXED.load(Ordering::Relaxed) {
+    if INTEL.load(Ordering::Relaxed) {
         if fixed != 0 {
             for n in 0..3u32 {
                 if fixed & (1 << n) != 0 {
@@ -158,7 +158,7 @@ pub fn verify() -> PmuCaps {
     // Through the counters' MSRs, not `rdpmc`: QEMU TCG raises #UD on
     // `rdpmc` and reads these MSRs as 0, so an emulated part whose CPUID
     // names counters is dropped here instead of trapping the boot.
-    let map = if FIXED.load(Ordering::Relaxed) { None } else { Some(amd()) };
+    let map = if INTEL.load(Ordering::Relaxed) { None } else { Some(amd()) };
     let read = |i: u32| if i == NONE { 0 } else { crate::cpu::rdmsr(api::x86_counter_msr(i, map)) };
     let (c0, i0) = (read(cyc), read(ins));
     for _ in 0..4096 {
@@ -208,7 +208,7 @@ fn sample_msrs() -> Option<(u32, u32, u8)> {
     if bits == 0 {
         return None;
     }
-    Some(if FIXED.load(Ordering::Relaxed) {
+    Some(if INTEL.load(Ordering::Relaxed) {
         (api::X86_MSR_PERFEVTSEL0 + index, api::X86_MSR_PMC0 + index, bits)
     } else {
         let a = amd();
@@ -222,16 +222,16 @@ fn clear_overflow_status() {
         return;
     }
     let bit = 1u64 << SMP_IDX.load(Ordering::Relaxed);
-    let msr = if FIXED.load(Ordering::Relaxed) { api::X86_MSR_PERF_GLOBAL_OVF_CTRL } else { api::AMD_MSR_PERF_GLOBAL_STATUS_CLR };
+    let msr = if INTEL.load(Ordering::Relaxed) { api::X86_MSR_PERF_GLOBAL_OVF_CTRL } else { api::AMD_MSR_PERF_GLOBAL_STATUS_CLR };
     crate::cpu::wrmsr(msr, bit);
 }
 
 pub fn branch_miss_event() -> u64 {
-    if FIXED.load(Ordering::Relaxed) { api::INTEL_EV_BR_MISS } else { api::AMD_EV_BR_MISS }
+    if INTEL.load(Ordering::Relaxed) { api::INTEL_EV_BR_MISS } else { api::AMD_EV_BR_MISS }
 }
 
 pub fn user_fixed_indices() -> bool {
-    FIXED.load(Ordering::Relaxed)
+    FIXED_MASK.load(Ordering::Relaxed) != 0
 }
 
 impl azos_arch_api::Pmu for crate::X86_64 {
@@ -279,7 +279,7 @@ impl azos_arch_api::Pmu for crate::X86_64 {
             let irq = self.disable_all();
             let read = EVENT_SEL.get(self.hart_id()).map(|cur| {
                 if cur.load(Ordering::Relaxed) != sel {
-                    let (evtsel, ctr) = if FIXED.load(Ordering::Relaxed) {
+                    let (evtsel, ctr) = if INTEL.load(Ordering::Relaxed) {
                         (api::X86_MSR_PERFEVTSEL0, api::X86_MSR_PMC0)
                     } else {
                         let a = amd();
@@ -308,7 +308,7 @@ impl azos_arch_api::Pmu for crate::X86_64 {
         {
             use crate::irq::{apic, encode};
             let Some((evtsel, ctr, bits)) = sample_msrs() else { return false };
-            let intel = FIXED.load(Ordering::Relaxed);
+            let intel = INTEL.load(Ordering::Relaxed);
             let init = api::sample_init(bits, period);
             // Intel's legacy counter MSR keeps 32 bits and sign-extends them.
             if !api::sample_period_fits(bits, period) || (intel && api::x86_legacy_write(bits, init) != init) {

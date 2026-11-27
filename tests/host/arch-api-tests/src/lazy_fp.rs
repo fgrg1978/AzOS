@@ -188,7 +188,7 @@ fn a_replaced_state_reaches_the_area_and_the_live_registers() {
 
     unsafe { fp.replace(&hw, 0, Some(B), &777) };
     assert!(first_use(&fp, &hw, 0, B));
-    assert_eq!(hw.reg(0), INIT, "B never used the file: nothing to replace");
+    assert_eq!(hw.reg(0), 777, "B never used the file: it takes the state as `adopt` does");
 }
 
 #[test]

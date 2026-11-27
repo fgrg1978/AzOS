@@ -321,8 +321,8 @@ pub struct X86Plan {
     pub pmc_mask: u8,
     /// AMD registers. Intel is `None`.
     pub amd: Option<AmdPmu>,
-    /// Ring 3 reads the fixed counters. The vDSO hwcap `PMU_FIXED` bit.
-    pub fixed: bool,
+    /// Intel's MSR layout, as opposed to AMD's. Ring 3 reads fixed counters when `fixed_mask` is not 0.
+    pub intel: bool,
     /// Intel version 2+ `IA32_PERF_GLOBAL_CTRL`, or AMD PerfMonV2 `PerfCntrGlobalCtl`.
     pub global: bool,
 }
@@ -340,7 +340,7 @@ impl X86Plan {
         fixed_mask: 0,
         pmc_mask: 0,
         amd: None,
-        fixed: false,
+        intel: false,
         global: false,
     };
 }
@@ -368,7 +368,7 @@ pub const fn x86_plan_intel(p: IntelPmu) -> X86Plan {
         plan.sample_bits = p.gp_bits;
         plan.pmc_mask |= 2;
     }
-    plan.fixed = true;
+    plan.intel = true;
     plan.global = p.version >= 2;
     plan
 }
@@ -500,26 +500,21 @@ pub const fn rv_counter_info(value: u64, xlen: u8) -> Option<RvCounter> {
     Some(RvCounter { csr, bits: (((value >> 12) & 0x3F) + 1) as u8 })
 }
 
-/// Bit n is counter index n. Indices 0..=2 are cycle, time, instret and never programmable. 0 when `num <= 3`.
-pub const fn rv_programmable_mask(num: usize) -> usize {
-    if num <= 3 { return 0; }
-    let n = if num > 32 { 32 } else { num };
-    (((1u64 << n) - 1) as usize) & !0b111
-}
-
-/// `None` when every programmable counter is a firmware counter, or `num` covers only cycle, time and instret.
-pub fn rv_first_hw_counter(num: usize, mut info: impl FnMut(usize) -> u64) -> Option<(usize, RvCounter)> {
-    let mask = rv_programmable_mask(num);
-    let mut idx = 3;
-    while idx < 32 {
-        if mask >> idx & 1 != 0 {
-            if let Some(c) = rv_counter_info(info(idx), 64) {
-                return Some((idx, c));
-            }
+/// The programmable hardware counters among the `num` logical SBI counters: bit n of the mask is logical counter n, and the first of them is returned described.
+/// Logical indices are the firmware's, so every one is asked and [`rv_counter_info`] decides: cycle, time, instret and firmware counters are left out.
+/// `None` when there is none.
+pub fn rv_hw_counters(num: usize, mut info: impl FnMut(usize) -> u64) -> Option<(usize, RvCounter)> {
+    let mut mask = 0usize;
+    let mut first = None;
+    let mut idx = 0;
+    while idx < num && idx < usize::BITS as usize {
+        if let Some(c) = rv_counter_info(info(idx), 64) {
+            mask |= 1 << idx;
+            first.get_or_insert(c);
         }
         idx += 1;
     }
-    None
+    first.map(|c| (mask, c))
 }
 
 /// `scounteren` for ring 3: TM (the clock) always; CY and IR only as asked.

@@ -127,6 +127,8 @@ pub enum Outcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
+    /// The policy is `n`: the build does not slide.
+    Off,
     NoEntropy,
     NoSlot,
 }
@@ -134,6 +136,7 @@ pub enum Cause {
 impl Cause {
     pub const fn text(self) -> &'static str {
         match self {
+            Cause::Off => "the build has KASLR off",
             Cause::NoEntropy => "no entropy source (the CPU's random-number source, or a device-tree seed)",
             Cause::NoSlot => "no slot for the image in the window",
         }
@@ -145,7 +148,7 @@ impl Cause {
 pub const fn decide(policy: ExtPolicy, layout: &Layout, phase: u64, bytes: u64, entropy: Option<u64>) -> Outcome {
     if !policy.allowed() {
         // Policy `n` compiles no relocation code. Kept so tests cover every policy.
-        return Outcome::Unslid(Cause::NoSlot);
+        return Outcome::Unslid(Cause::Off);
     }
     let cause = match entropy {
         None => Cause::NoEntropy,
@@ -160,13 +163,14 @@ pub const fn decide(policy: ExtPolicy, layout: &Layout, phase: u64, bytes: u64, 
     }
 }
 
-/// XOR. A readable device-tree seed does not weaken a hardware word it is mixed with.
+/// Two sources through [`crate::splitmix64`] of their sum: commutative, and two equal words keep their entropy where an XOR would cancel to slot 0.
+/// A readable device-tree seed does not weaken a hardware word it is mixed with.
 #[inline(always)]
 pub const fn mix(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (None, None) => None,
         (Some(x), None) | (None, Some(x)) => Some(x),
-        (Some(x), Some(y)) => Some(x ^ y),
+        (Some(x), Some(y)) => Some(crate::splitmix64(x.wrapping_add(y))),
     }
 }
 
@@ -225,6 +229,7 @@ impl Failure {
             Failure::Refused(Cause::NoEntropy) => {
                 b"\r\n[KASLR] FATAL: Kconfig KASLR_REQUIRE, but no entropy source answered (the CPU's random-number source, or a device-tree seed); refusing to boot. Choose probe or n in make config, or boot a CPU or loader that supplies a seed.\r\n"
             }
+            Failure::Refused(Cause::Off) => b"\r\n[KASLR] FATAL: refused with KASLR off in this build; this is a kernel bug.\r\n",
             Failure::Refused(Cause::NoSlot) => {
                 b"\r\n[KASLR] FATAL: Kconfig KASLR_REQUIRE, but the image fits no slot in the image window; refusing to boot.\r\n"
             }
@@ -291,7 +296,7 @@ pub unsafe fn apply_relative(
             )
         };
         let t = info as u32;
-        if t != ty {
+        if t != ty || info >> 32 != 0 {
             return Err(RelocError::UnsupportedType { index: i, ty: t });
         }
         let rel = off.wrapping_sub(link_start);
@@ -407,7 +412,7 @@ pub unsafe fn fdt_size(blob: *const u8, max_bytes: usize) -> Option<usize> {
     }
 }
 
-/// XOR of `kaslr-seed` (8 bytes) and `rng-seed`, then the properties are zeroed in place. A tree damaged after that still returns what was taken.
+/// [`mix`] of `kaslr-seed` (8 bytes) and `rng-seed`, then the properties are zeroed in place. A tree damaged after that still returns what was taken. A zero result is no source: `None`.
 ///
 /// # Safety
 /// `blob` must be readable and writable for the `totalsize` its own header
@@ -420,7 +425,7 @@ pub unsafe fn take_dt_seed(blob: *mut u8, max_bytes: usize) -> Option<u64> {
     let mut taken: Option<u64> = None;
     // SAFETY: `scan` stays inside `total`.
     let _ = unsafe { scan_chosen(blob, total, &mut taken) };
-    taken
+    taken.filter(|&s| s != 0)
 }
 
 /// `None` stops early. What was already taken stays.
@@ -486,7 +491,7 @@ unsafe fn scan_chosen(blob: *mut u8, total: usize, taken: &mut Option<u64>) -> O
                             unsafe { *blob.add(data + i) = 0 };
                             i += 1;
                         }
-                        *taken = Some(taken.unwrap_or(0) ^ acc);
+                        *taken = mix(*taken, Some(acc));
                     }
                 }
                 p = next;

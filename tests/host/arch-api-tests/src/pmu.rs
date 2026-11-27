@@ -68,7 +68,7 @@ fn the_intel_plan_uses_fixed_counters_and_one_pmc() {
     assert_eq!((full.cycle_bits, full.instr_bits, full.event_bits), (48, 48, 48));
     assert_eq!((full.fixed_mask, full.pmc_mask, full.event_idx), (0b11, 0b11, Some(0)));
     assert_eq!((full.sample_idx, full.sample_bits), (Some(1), 48), "PMC1 samples");
-    assert!(full.fixed && full.amd.is_none() && full.global);
+    assert!(full.intel && full.fixed_mask != 0 && full.amd.is_none() && full.global);
     // One fixed counter: instructions only, the cycle counter is the TSC.
     let one = x86_plan_intel(intel_decode(2 | (2 << 8) | (48 << 16), 1 | (40 << 5)));
     assert_eq!((one.instr_idx.is_some(), one.cycle_idx), (true, None));
@@ -77,6 +77,7 @@ fn the_intel_plan_uses_fixed_counters_and_one_pmc() {
     let v1 = x86_plan_intel(intel_decode(1 | (2 << 8) | (40 << 16), 0));
     assert_eq!((v1.instr_idx, v1.cycle_idx, v1.event_idx), (None, None, Some(0)));
     assert!(!v1.global, "version 1 has no global control register");
+    assert!(v1.intel && v1.fixed_mask == 0, "an Intel plan with no fixed counters");
     // None at all.
     let none = x86_plan_intel(intel_decode(0, 0));
     assert_eq!((none.instr_idx, none.cycle_idx, none.event_idx), (None, None, None));
@@ -113,7 +114,7 @@ fn amd_counters_follow_extcore_perfmonv2_and_the_hypervisor() {
 fn the_amd_plan_puts_cycles_on_0_and_instructions_on_1() {
     let p = x86_plan_amd(amd_decode(true, 0, 0, false, 0x17));
     assert_eq!((p.cycle_idx, p.instr_idx, p.event_idx), (Some(0), Some(1), Some(2)));
-    assert_eq!((p.cycle_bits, p.pmc_mask, p.fixed, p.global), (48, 0b1111, false, false));
+    assert_eq!((p.cycle_bits, p.pmc_mask, p.intel, p.global), (48, 0b1111, false, false));
     assert_eq!((p.sample_idx, p.sample_bits), (Some(3), 48), "counter 3 samples");
     let two = x86_plan_amd(AmdPmu { counters: 2, ..amd_decode(true, 0, 0, false, 0x17) });
     assert_eq!((two.event_idx, two.pmc_mask, two.sample_idx), (None, 0b11, None));
@@ -150,15 +151,6 @@ fn sbi_counter_info_tells_hardware_from_firmware() {
 }
 
 #[test]
-fn the_sbi_programmable_mask_skips_cycle_time_instret() {
-    assert_eq!(rv_programmable_mask(0), 0);
-    assert_eq!(rv_programmable_mask(3), 0);
-    assert_eq!(rv_programmable_mask(4), 0b1000);
-    assert_eq!(rv_programmable_mask(8), 0b1111_1000);
-    assert_eq!(rv_programmable_mask(64), 0xFFFF_FFF8, "capped at 32 counters");
-}
-
-#[test]
 fn scounteren_gives_ring_3_the_clock_and_what_is_allowed() {
     assert_eq!(rv_scounteren(false, false), 0b010);
     assert_eq!(rv_scounteren(true, false), 0b011);
@@ -185,8 +177,10 @@ fn aarch64_pmcr_and_user_access() {
     assert_eq!(a64_pmuserenr(true, true), 0b1100);
     // EN (bit 0) and SW (bit 1) would give EL0 write access to the control
     // registers: the kernel's own counters would be at the mercy of any task.
+    // ER (bit 3) does let EL0 write PMSELR_EL0, which the kernel's PMXEV* uses
+    // cope with by selecting and using with interrupts masked.
     for (c, i) in [(false, false), (true, false), (false, true), (true, true)] {
-        assert_eq!(a64_pmuserenr(c, i) & 0b11, 0, "no EL0 write access to the PMU");
+        assert_eq!(a64_pmuserenr(c, i) & 0b11, 0, "EN and SW stay clear: no EL0 write access to the PMU control registers");
     }
 }
 
@@ -239,7 +233,7 @@ fn a_skylake_gets_fixed_counters_and_a_zen_gets_core_counters() {
     ];
     let p = x86_plan(cpuid_of(&SKYLAKE));
     assert_eq!((p.cycle_idx, p.instr_idx), (Some(X86_RDPMC_FIXED | 1), Some(X86_RDPMC_FIXED)));
-    assert!(p.fixed && p.amd.is_none());
+    assert!(p.intel && p.amd.is_none());
 
     // Zen 3 on bare metal: ExtCore, no PerfMonV2.
     static ZEN3: [(u32, u32, [u32; 4]); 4] = [
@@ -250,7 +244,7 @@ fn a_skylake_gets_fixed_counters_and_a_zen_gets_core_counters() {
     ];
     let p = x86_plan(cpuid_of(&ZEN3));
     assert_eq!((p.cycle_idx, p.instr_idx, p.event_idx), (Some(0), Some(1), Some(2)));
-    assert!(!p.fixed && p.amd.unwrap().counters == 6 && !p.amd.unwrap().global_ctl);
+    assert!(!p.intel && p.amd.unwrap().counters == 6 && !p.amd.unwrap().global_ctl);
 
     // Zen 4: PerfMonV2 with six counters.
     static ZEN4: [(u32, u32, [u32; 4]); 5] = [
@@ -299,7 +293,7 @@ fn an_emulator_or_a_hypervisor_without_a_pmu_gets_nothing() {
         (1, 0, [0, 0, 1 << 31, 0]),
         (0xA, 0, [0, 0, 0, 0]),
     ];
-    assert_eq!(x86_plan(cpuid_of(&NO_PMU)), X86Plan { fixed: true, ..X86Plan::NONE });
+    assert_eq!(x86_plan(cpuid_of(&NO_PMU)), X86Plan { intel: true, ..X86Plan::NONE });
     // A max leaf below 0xA never asks for it.
     static OLD_INTEL: [(u32, u32, [u32; 4]); 2] = [
         (0, 0, [0x5, GENUINE_INTEL[0], GENUINE_INTEL[1], GENUINE_INTEL[2]]),
@@ -312,21 +306,34 @@ fn an_emulator_or_a_hypervisor_without_a_pmu_gets_nothing() {
 }
 
 #[test]
-fn the_first_sbi_hardware_counter_skips_firmware_ones() {
+fn the_sbi_hardware_counters_skip_firmware_cycle_time_and_instret() {
     // 8 counters: 0..=2 are cycle, time, instret; 3 is a firmware counter;
-    // 4 is hpmcounter4 (40 bits).
+    // 4 is hpmcounter4 (40 bits); 5 and 6 are hpmcounter5 and 6; 7 is firmware.
     let info = |idx: usize| -> u64 {
         match idx {
-            3 => 1 << 63,
+            3 | 7 => 1 << 63,
             4 => 0xC04 | (39 << 12),
+            5 | 6 => 0xC00 + idx as u64 | (39 << 12),
             _ => 0xC00 + idx as u64,
         }
     };
-    let (idx, c) = rv_first_hw_counter(8, info).unwrap();
-    assert_eq!((idx, c), (4, RvCounter { csr: 0xC04, bits: 40 }));
-    assert_eq!(rv_first_hw_counter(3, info), None, "cycle, time and instret only");
-    assert_eq!(rv_first_hw_counter(4, info), None, "the one extra counter is firmware");
-    assert_eq!(rv_first_hw_counter(8, |_| 1 << 63), None);
+    let (mask, c) = rv_hw_counters(8, info).unwrap();
+    assert_eq!((mask, c), (0b0111_0000, RvCounter { csr: 0xC04, bits: 40 }));
+    assert_eq!(rv_hw_counters(3, info), None, "cycle, time and instret only");
+    assert_eq!(rv_hw_counters(4, info), None, "the one extra counter is firmware");
+    assert_eq!(rv_hw_counters(0, info), None);
+    assert_eq!(rv_hw_counters(8, |_| 1 << 63), None);
+}
+
+#[test]
+fn the_sbi_hardware_counters_are_found_at_any_logical_index() {
+    // A firmware whose hpmcounter3 sits at logical 1, and one with a hardware counter at 40.
+    let early = |idx: usize| -> u64 { if idx == 1 { 0xC03 | (47 << 12) } else { 1 << 63 } };
+    let (mask, c) = rv_hw_counters(4, early).unwrap();
+    assert_eq!((mask, c.csr), (0b10, 0xC03), "logical 1 is programmable and in the mask");
+    let late = |idx: usize| -> u64 { if idx == 40 { 0xC10 | (47 << 12) } else { 1 << 63 } };
+    assert_eq!(rv_hw_counters(64, late).map(|(m, _)| m), Some(1 << 40));
+    assert_eq!(rv_hw_counters(40, late), None, "counter 40 is past `num`");
 }
 
 /// Count a `bits`-wide counter `n` events forward.

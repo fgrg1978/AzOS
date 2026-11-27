@@ -194,7 +194,7 @@ fn an_overflowed_interrupt_stack_is_fatal() {
 }
 
 #[test]
-fn the_fatal_note_takes_the_same_tail_as_a_fault() {
+fn the_fatal_note_takes_the_fault_tail_without_the_trace_dump() {
     reset();
     assert!(matches!(ends(|| fatal_note::<Fake, RvFrame>(format_args!("boom"))), Ended::Halted));
     assert_eq!(logged(), ["stop_actuators", "halt_begin", "error: boom", "halt_report", "fatal_halt"]);

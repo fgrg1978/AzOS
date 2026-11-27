@@ -209,13 +209,11 @@ fn the_walk_rejects_another_isas_relocation_type() {
     );
 }
 
-/// Skipped unless `AZOS_KASLR_ELF` is set. `AZOS_KASLR_ISA` defaults to aarch64.
+/// Run with `--ignored` and `AZOS_KASLR_ELF` naming a built kernel ELF; `AZOS_KASLR_ISA` defaults to aarch64.
 #[test]
+#[ignore = "needs AZOS_KASLR_ELF: a built kernel ELF"]
 fn the_real_kernel_relocates_cleanly_at_several_bases() {
-    let Ok(path) = std::env::var("AZOS_KASLR_ELF") else {
-        eprintln!("AZOS_KASLR_ELF not set: the real-kernel check is skipped");
-        return;
-    };
+    let path = std::env::var("AZOS_KASLR_ELF").expect("AZOS_KASLR_ELF names the kernel ELF to relocate");
     let isa = std::env::var("AZOS_KASLR_ISA").unwrap_or_else(|_| "aarch64".into());
     let elf = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let flat = flatten(&elf);

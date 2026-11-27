@@ -232,6 +232,8 @@ impl<H: UserFp, const N: usize> LazyFp<H, N> {
         // SAFETY: as `make_live`.
         unsafe {
             if (*area).tid != tid {
+                // A task that never used the file takes the state too, as `adopt` does on every ISA.
+                self.adopt(hw, cpu, cur, state);
                 return;
             }
             // Gate canary `lazy-fp-replace-area-canary`: the area keeps the old state.

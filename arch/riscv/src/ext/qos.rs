@@ -48,7 +48,7 @@ pub const fn alloc_word(op: u64, at: u64, rcid: u16) -> u64 {
 /// then `CONFIG_LIMIT` for data and for code. `false` when the data request
 /// failed or never finished.
 pub fn configure(r: &impl Regs, ncblks: u16, rcid: u16, mask: u64) -> bool {
-    let words = (ncblks as usize).div_ceil(64).max(1);
+    let words = mask_words(ncblks);
     for at in [AT_DATA, AT_CODE] {
         for w in 0..words {
             r.write64(CC_BLOCK_MASK + 8 * w, if w == 0 { mask } else { 0 });
@@ -77,9 +77,9 @@ pub fn apply_plan(ctl: &qos::MmioControllers, plan: &qos::Plan) -> bool {
         return true;
     }
     let mut ok = true;
-    ctl.for_each(|base, width, max_id| {
-        // SAFETY: the boot recorded `base` after mapping the node's window.
-        let r = unsafe { qos::Mapped::new(base) };
+    ctl.for_each(|base, size, width, max_id| {
+        // SAFETY: the boot recorded `base` after mapping the node's window `base..base + size`.
+        let r = unsafe { qos::Mapped::new(base, size) };
         let w = width.min(64) as u8;
         plan.for_each(|id, rank, count| {
             // An RCID past the controller's has no limit to set: not isolated, not an error.
@@ -121,12 +121,27 @@ pub fn dt_spec() -> Option<qos::DtSpec> {
     })
 }
 
-fn dt_read(base: usize, rcids: Option<u32>) -> Option<(u16, u16)> {
-    // SAFETY: the boot mapped the node's window at `base` before asking.
-    let r = unsafe { qos::Mapped::new(base) };
+fn mask_words(ncblks: u16) -> usize {
+    (ncblks as usize).div_ceil(64).max(1)
+}
+
+/// The bytes a controller of `ncblks` blocks needs mapped: its last block-mask word ends there.
+pub fn window_end(ncblks: u16) -> usize {
+    CC_BLOCK_MASK + 8 * mask_words(ncblks)
+}
+
+pub(crate) fn dt_read(base: usize, size: usize, rcids: Option<u32>) -> Option<(u16, u16)> {
+    if size < window_end(1) {
+        return None;
+    }
+    // SAFETY: the boot mapped the node's window `base..base + size` before asking.
+    let r = unsafe { qos::Mapped::new(base, size) };
     let blocks = ncblks(r.read64(CC_CAPABILITIES));
+    if blocks == 0 || size < window_end(blocks) {
+        return None;
+    }
     let max_id = rcids.map_or(super::ssqosid::max_partition(), |c| c.saturating_sub(1).min(u16::MAX as u32) as u16);
-    (blocks != 0).then_some((blocks, max_id))
+    Some((blocks, max_id))
 }
 
 /// No flush is architected on RISC-V.

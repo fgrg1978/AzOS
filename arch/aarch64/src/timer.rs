@@ -46,6 +46,12 @@ pub fn counter_to_ticks_mult() -> u64 {
     TO_TICKS.load(Ordering::Relaxed)
 }
 
+/// Does `now_ticks` run at `TICK_HZ`: the multiplier in use is the one `CNTFRQ_EL0` asks for.
+#[cfg(target_arch = "aarch64")]
+pub fn clock_calibrated() -> bool {
+    Scale::new(counter_hz(), TICK_HZ).is_some_and(|s| s.mult == TO_TICKS.load(Ordering::Relaxed))
+}
+
 #[cfg(target_arch = "aarch64")]
 pub fn freq_hz() -> u64 {
     TICK_HZ

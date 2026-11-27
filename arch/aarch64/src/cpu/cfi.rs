@@ -105,6 +105,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 use core::sync::atomic::AtomicBool;
 
+use azos_arch_api::splitmix64;
+
 use crate::sysregs::SCTLR_EL1_ENIA;
 
 /// The kernel's key, `[lo, hi]`, published by the boot CPU for every
@@ -133,15 +135,6 @@ static KEY_READY: AtomicBool = AtomicBool::new(false);
 /// `ID_AA64ISAR0_EL1.RNDR` (bits 63:60): FEAT_RNG.
 pub const fn isar0_has_rng(isar0: u64) -> bool {
     (isar0 >> 60) & 0xf >= 1
-}
-
-/// SplitMix64: the mixer for the key words. Not a cipher: it only has to
-/// spread the few real bits of a poor source over the whole key.
-const fn splitmix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 /// The key from its raw sources. Chained, so every source moves both words

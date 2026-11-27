@@ -15,10 +15,10 @@ use super::frame::{Cow, Demand, Disposition, FaultServices, Frame, KernelFault};
 #[cfg_attr(not(any(feature = "pt-protection", target_arch = "aarch64")), allow(dead_code))]
 pub mod expected {
     use super::Frame;
-    use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     static RESUME: AtomicUsize = AtomicUsize::new(0);
-    static CAUSE: AtomicU32 = AtomicU32::new(0);
+    static CAUSE: AtomicU64 = AtomicU64::new(0);
     /// How far before the resume address the faulting instruction may start.
     const SPAN: usize = 16;
 
@@ -36,7 +36,7 @@ pub mod expected {
 
     pub fn disarm() -> Option<u32> {
         RESUME.store(0, Ordering::Release);
-        CAUSE.swap(0, Ordering::AcqRel).checked_sub(1)
+        CAUSE.swap(0, Ordering::AcqRel).checked_sub(1).map(|c| c as u32)
     }
 
     pub(super) fn take<F: Frame>(frame: &mut F) -> bool {
@@ -50,7 +50,7 @@ pub mod expected {
         if RESUME.compare_exchange(at, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return false;
         }
-        CAUSE.store(frame.fault_cause() + 1, Ordering::Release);
+        CAUSE.store(frame.fault_cause() as u64 + 1, Ordering::Release);
         frame.set_pc(at as u64);
         true
     }
@@ -109,7 +109,7 @@ fn fatal<S: FaultServices<F>, F: Frame>(frame: &F, what: &str, fault: Option<Ker
     S::fatal_halt()
 }
 
-/// Same tail for a fault that is not a trap's own, such as an interrupt stack that overflowed its slot.
+/// The tail of a fault that is not a trap's own, such as an interrupt stack that overflowed its slot: it stops the actuators, reports and halts, and does not dump the trace.
 #[cold]
 #[inline(never)]
 pub fn fatal_note<S: FaultServices<F>, F: Frame>(args: fmt::Arguments<'_>) -> ! {
@@ -137,7 +137,10 @@ pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
                 match S::cow(space, va) {
                     Cow::Resolved => return,
                     // Its own page after its own fork, and an empty allocator. The task still dies. A trap has nothing to hand back to ring 3. The log does not blame a pointer.
-                    Cow::OutOfMemory => S::cow_oom(va),
+                    Cow::OutOfMemory => {
+                        S::cow_oom(va);
+                        kill_user::<S, F>(frame, es::LIMIT_PAGES);
+                    }
                     Cow::No => {}
                 }
             }

@@ -73,16 +73,16 @@ fn plan_sorts_and_bounds_ids() {
 fn dropped_controller_isolates_nothing() {
     let c = MmioControllers::new();
     assert_eq!(c.common(), (0, 0));
-    assert!(c.add(0x1000, 16, 7));
-    assert!(c.add(0x2000, 12, 31));
+    assert!(c.add(0x1000, 0x1000, 16, 7));
+    assert!(c.add(0x2000, 0x1000, 12, 31));
     assert_eq!(c.common(), (12, 7), "the smallest of each");
     c.invalidate();
     assert_eq!(c.common(), (0, 0));
     let full = MmioControllers::new();
     for i in 0..qos::MAX_CONTROLLERS {
-        assert!(full.add(i, 8, 3));
+        assert!(full.add(i, 0x1000, 8, 3));
     }
-    assert!(!full.add(0, 8, 3));
+    assert!(!full.add(0, 0x1000, 8, 3));
     assert_eq!(full.common(), (0, 0), "one left out keeps its whole cache");
 }
 
@@ -92,4 +92,56 @@ fn bandwidth_share_never_zero() {
     assert_eq!(qos::share_of(1, 10), 1);
     assert_eq!(qos::share_of(100, 10), 10);
     assert_eq!(qos::share_of(5, 0), 0);
+}
+
+#[test]
+fn controller_records_its_window() {
+    let c = MmioControllers::new();
+    assert!(c.add(0x4000, 0x2000, 16, 7));
+    let mut seen = Vec::new();
+    c.for_each(|base, size, width, id| seen.push((base, size, width, id)));
+    assert_eq!(seen, [(0x4000, 0x2000, 16, 7)]);
+}
+
+fn window() -> (Box<[u64; 4]>, qos::Mapped) {
+    let mut mem = Box::new([0u64; 4]);
+    mem[1] = 0x1122_3344_5566_7788;
+    // SAFETY: the boxed words outlive the value and are plain memory on the host.
+    let m = unsafe { qos::Mapped::new(mem.as_mut_ptr() as usize, 32) };
+    (mem, m)
+}
+
+#[test]
+fn mapped_reaches_every_word_of_its_window() {
+    use qos::Regs;
+    let (_mem, m) = window();
+    assert_eq!(m.read64(8), 0x1122_3344_5566_7788);
+    assert_eq!(m.read32(8), 0x5566_7788);
+    m.write32(28, 7);
+    m.write64(24, 9);
+    assert_eq!(m.read64(24), 9);
+}
+
+#[test]
+#[should_panic(expected = "past its window")]
+fn mapped_refuses_a_read_past_its_window() {
+    use qos::Regs;
+    let (_mem, m) = window();
+    m.read32(32);
+}
+
+#[test]
+#[should_panic(expected = "past its window")]
+fn mapped_refuses_a_wide_access_straddling_the_end() {
+    use qos::Regs;
+    let (_mem, m) = window();
+    m.write64(28, 1);
+}
+
+#[test]
+#[should_panic(expected = "past its window")]
+fn mapped_refuses_an_offset_that_wraps() {
+    use qos::Regs;
+    let (_mem, m) = window();
+    m.read32(usize::MAX - 1);
 }

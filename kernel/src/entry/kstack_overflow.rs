@@ -4,7 +4,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-const OVF: usize = 16 << 10;
+/// The panic path's own depth is what a task stack of `KERNEL_STACK_SIZE_KB` is sized to hold, never less than 16 KiB.
+const OVF: usize = if azos_mm::kstack::SIZE > 16 << 10 { azos_mm::kstack::SIZE } else { 16 << 10 };
 
 /// 0: no stack yet, and the trap entry stops the CPU where it is.
 #[no_mangle]

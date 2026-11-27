@@ -135,7 +135,13 @@ fn the_policy_decides() {
     assert_eq!(decide(ExtPolicy::Require, &l, 0, 2 * GIB, Some(5)), Outcome::Refuse(Cause::NoSlot));
     // Never does not slide even with entropy.
     assert!(matches!(decide(ExtPolicy::Never, &l, 0, img, Some(5)), Outcome::Unslid(_)));
-    assert!(!Cause::NoEntropy.text().is_empty() && !Cause::NoSlot.text().is_empty());
+    assert!(!Cause::NoEntropy.text().is_empty() && !Cause::NoSlot.text().is_empty() && !Cause::Off.text().is_empty());
+}
+
+#[test]
+fn a_build_with_kaslr_off_says_off_not_no_slot() {
+    assert_eq!(decide(ExtPolicy::Never, &A64_4K, 0, 20 * MIB, Some(5)), Outcome::Unslid(Cause::Off));
+    assert_eq!(decide(ExtPolicy::Never, &A64_4K, 0, 2 * GIB, Some(5)), Outcome::Unslid(Cause::Off));
 }
 
 #[test]
@@ -143,8 +149,17 @@ fn entropy_sources_mix() {
     assert_eq!(mix(None, None), None);
     assert_eq!(mix(Some(3), None), Some(3));
     assert_eq!(mix(None, Some(4)), Some(4));
-    assert_eq!(mix(Some(0xF0), Some(0x0F)), Some(0xFF));
-    assert_eq!(mix(Some(7), Some(7)), Some(0), "xor, by design: independence is assumed");
+    assert_eq!(mix(Some(3), Some(4)), mix(Some(4), Some(3)), "either order in the tree");
+    assert_ne!(mix(Some(0xF0), Some(0x0F)), Some(0xFF), "not an XOR");
+}
+
+#[test]
+fn equal_sources_do_not_cancel() {
+    for x in [1, 7, 0xDEAD_BEEF, 0x0123_4567_89AB_CDEF, u64::MAX] {
+        let m = mix(Some(x), Some(x));
+        assert_ne!(m, Some(0), "{x:#x}: slot 0 every boot");
+        assert_ne!(m, Some(x), "{x:#x}: the second source added nothing");
+    }
 }
 
 
@@ -214,9 +229,24 @@ fn a_symbol_relocation_is_refused_and_earlier_entries_stay_applied() {
     assert_eq!(r, Err(RelocError::UnsupportedType { index: 1, ty: 1025 }));
     assert_eq!(word(&image, 0), link + 0x100 + 1, "entry 0 was applied");
     assert_eq!(word(&image, 16), 0, "entry 1 was not");
-    // A symbol index in the high half of r_info does not make a RELATIVE one acceptable
-    // (the type is the low 32 bits; a nonzero symbol with type RELATIVE still applies,
-    // which is what the linker never emits - the table is checked by type only).
+}
+
+#[test]
+fn a_relative_entry_naming_a_symbol_is_refused() {
+    let (mut image, mut rela, link) = synthetic(R_AARCH64_RELATIVE);
+    let info = (7u64 << 32) | R_AARCH64_RELATIVE as u64;
+    rela[8..16].copy_from_slice(&info.to_le_bytes());
+    let r = unsafe { apply_relative(rela.as_ptr(), rela.len(), image.as_mut_ptr(), 64, link, 1, R_AARCH64_RELATIVE) };
+    assert_eq!(r, Err(RelocError::UnsupportedType { index: 0, ty: R_AARCH64_RELATIVE }));
+    assert_eq!(word(&image, 0), 0, "nothing was applied");
+}
+
+#[test]
+fn a_zero_seed_is_no_source() {
+    let z = [0u8; 8];
+    let mut b = fdt_props(&[("kaslr-seed", &z[..])], "chosen");
+    let n = b.len();
+    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, None);
 }
 
 #[test]
@@ -291,8 +321,8 @@ fn the_dt_seed_is_returned_and_erased() {
     let mut b = fdt(0x0123_4567_89AB_CDEF, 8, "chosen");
     let n = b.len();
     assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, Some(0x0123_4567_89AB_CDEF));
-    // Erased in place: asking again finds a zero seed (still "present"), not the old value.
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, Some(0));
+    // Erased in place: asking again finds a zero seed, which is no source.
+    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, None);
     assert!(!b.windows(8).any(|w| w == 0x0123_4567_89AB_CDEFu64.to_be_bytes()), "the seed is gone from memory");
     assert!(b.windows(8).any(|w| w == 0x1111_1111_1111_1111u64.to_be_bytes()), "the decoy was not touched");
 }
@@ -317,9 +347,15 @@ fn a_damaged_or_foreign_blob_gives_none_without_reading_outside_it() {
     assert_eq!(unsafe { take_dt_seed(z.as_mut_ptr(), 64) }, None);
     // Every truncation of a good tree is None or the seed, never a crash.
     let good = fdt(0xAA, 8, "chosen");
+    // The bytes past the cut are set to two different values: a read past
+    // it would make the two answers differ.
     for cut in 0..good.len() {
-        let mut b = good[..cut].to_vec();
-        let _ = unsafe { take_dt_seed(b.as_mut_ptr(), cut) };
+        let (mut zeros, mut ones) = (good.clone(), good.clone());
+        zeros[cut..].fill(0x00);
+        ones[cut..].fill(0xFF);
+        let a = unsafe { take_dt_seed(zeros.as_mut_ptr(), cut) };
+        let b = unsafe { take_dt_seed(ones.as_mut_ptr(), cut) };
+        assert_eq!(a, b, "cut at {cut}: the answer depends on bytes past the cap");
     }
     // The cap wins over a header that claims more than the caller owns.
     let mut b = good.clone();
@@ -399,7 +435,7 @@ fn rng_seed_of_any_length_is_folded_and_erased() {
     let n = b.len();
     assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, Some(want));
     assert!(!b.windows(8).any(|w| w == &rng[..8]), "the seed is gone from memory");
-    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, Some(0), "erased: a second read finds zeros");
+    assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, None, "erased: a second read finds zeros");
     // A length that is not a multiple of eight: the last word is zero-padded on the right.
     let odd = [0xAAu8, 0xBB, 0xCC];
     let mut b = fdt_props(&[("rng-seed", &odd)], "chosen");
@@ -419,7 +455,7 @@ fn both_properties_are_taken_and_mixed() {
     for props in [[("kaslr-seed", &k[..]), ("rng-seed", &r[..])], [("rng-seed", &r[..]), ("kaslr-seed", &k[..])]] {
         let mut b = fdt_props(&props, "chosen");
         let n = b.len();
-        assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, Some(0x0123_4567_89AB_CDEF ^ 0xFF00_FF00_FF00_FF00));
+        assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, mix(Some(0x0123_4567_89AB_CDEF), Some(0xFF00_FF00_FF00_FF00)));
         assert!(!b.windows(8).any(|w| w == k || w == r), "both are erased");
     }
     // Only /chosen counts; a sibling of that name does not.
@@ -430,6 +466,15 @@ fn both_properties_are_taken_and_mixed() {
     let mut b = fdt_props(&[("kaslr-seed", &k[..4]), ("rng-seed", &r[..])], "chosen");
     let n = b.len();
     assert_eq!(unsafe { take_dt_seed(b.as_mut_ptr(), n) }, Some(0xFF00_FF00_FF00_FF00));
+}
+
+#[test]
+fn a_bootloader_that_copies_one_seed_into_both_properties_keeps_it() {
+    let k = 0x0123_4567_89AB_CDEFu64.to_be_bytes();
+    let mut b = fdt_props(&[("kaslr-seed", &k[..]), ("rng-seed", &k[..])], "chosen");
+    let n = b.len();
+    let got = unsafe { take_dt_seed(b.as_mut_ptr(), n) };
+    assert!(got.is_some_and(|v| v != 0), "{got:?}");
 }
 
 #[test]
@@ -495,7 +540,8 @@ fn the_plan_follows_the_build_policy() {
     }
     // An image that fits nowhere never slides.
     let big = plan(&A64_4K, link, img, 2 * GIB, Some(5));
-    assert!(matches!(big, Ok(Plan { bits: 0, delta: 0, .. }) | Err(Cause::NoSlot)));
+    let unslid = Ok(Plan { delta: 0, image_va: link, bits: 0 });
+    assert_eq!(big, if POLICY == ExtPolicy::Require { Err(Cause::NoSlot) } else { unslid });
 }
 
 #[test]
@@ -658,26 +704,26 @@ mod aarch64_layout {
         let link_va = off | 0x4008_0000;
         let bytes = 12 * MIB;
         let (plan, delta) = a64::run_plan(link_va, 0x8_0000, bytes, None);
-        if let Ok(p) = plan {
+        if POLICY != ExtPolicy::Require {
+            let p = plan.expect("without entropy a probe or n build stays unslid");
             if p.bits == 0 {
                 assert_eq!(p.image_va, off | 0x8_0000, "unslid: the linear map of the load address");
             }
             assert_eq!(p.image_va.wrapping_sub(0x8_0000) & (a64::LAYOUT.align - 1), off & (a64::LAYOUT.align - 1));
             assert_eq!(link_va.wrapping_add(delta), p.image_va, "the relocation moves the link VA to the run VA");
         } else {
-            // `require` without entropy: the refusal still prints from the home.
-            assert_eq!(link_va.wrapping_add(delta), off | 0x8_0000);
+            assert_eq!(plan, Err(Cause::NoEntropy));
+            assert_eq!(link_va.wrapping_add(delta), off | 0x8_0000, "the refusal still prints from the home");
         }
         // Loaded at the link address, the distance is the plan's own.
         let (plan, delta) = a64::run_plan(link_va, 0x4008_0000, bytes, Some(0x1234_5678_9abc_def0));
-        if let Ok(p) = plan {
-            assert_eq!(delta, p.delta);
-            assert_eq!(link_va.wrapping_add(delta), p.image_va);
-        }
+        let p = plan.expect("a seed gives a plan under every policy");
+        assert_eq!(delta, p.delta);
+        assert_eq!(link_va.wrapping_add(delta), p.image_va);
         // With a seed, a slid image still keeps the load address's phase.
-        if let (Ok(p), _) = a64::run_plan(link_va, 0x8_0000, bytes, Some(0x1234_5678_9abc_def0)) {
-            assert_eq!(p.image_va % a64::LAYOUT.align, 0x8_0000 % a64::LAYOUT.align);
-        }
+        let (plan, _) = a64::run_plan(link_va, 0x8_0000, bytes, Some(0x1234_5678_9abc_def0));
+        let p = plan.expect("a seed gives a plan under every policy");
+        assert_eq!(p.image_va % a64::LAYOUT.align, 0x8_0000 % a64::LAYOUT.align);
     }
 
     #[test]
@@ -830,13 +876,19 @@ mod riscv64_layout {
     }
 
     #[test]
-    fn without_a_slide_every_conversion_is_the_identity() {
+    fn riscv_conversions_are_the_identity_unslid_and_lose_the_bias_slid() {
         // The host build's policy is n (or a non-slid boot): bias 0, identity.
         assert!(!rv::image_slid());
         assert_eq!(rv::image_bias(), 0);
         assert_eq!(rv::image_phys(0x8020_1000), 0x8020_1000);
         assert_eq!(rv::phys_of(0x8020_1000), 0x8020_1000);
-        assert_eq!(rv::phys_of(0xFFFF_FFC1_2345_6000), if rv::ENABLED { 0xFFFF_FFC1_2345_6000 } else { 0xFFFF_FFC1_2345_6000 });
+        assert_eq!(rv::phys_of(0xFFFF_FFC1_2345_6000), 0xFFFF_FFC1_2345_6000);
+        if rv::ENABLED {
+            rv::set_image_bias(0x40_0000, 0, 8, 0);
+            assert_eq!(rv::phys_of(0xFFFF_FFC1_2345_6000), 0xFFFF_FFC1_2345_6000 - 0x40_0000, "an image address loses the bias");
+            assert_eq!(rv::phys_of(0x8020_1000), 0x8020_1000, "a RAM address does not");
+            rv::set_image_bias(0, 0, 0, 0);
+        }
     }
 }
 

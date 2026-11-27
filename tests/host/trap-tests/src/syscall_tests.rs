@@ -60,6 +60,7 @@ fn the_tracepoint_is_off_with_the_class() {
 
 #[test]
 fn the_prologue_counts_each_call_under_its_case() {
+    let _d = domains();
     reset();
     let k = running_domain();
     let mut f = x86_call(SYS_CAP_INFO, [0, 0]);
@@ -75,6 +76,7 @@ fn the_prologue_counts_each_call_under_its_case() {
 
 #[test]
 fn an_unnarrowed_domain_is_refused_no_call() {
+    let _d = domains();
     reset();
     let k = running_domain();
     for nr in 1..SYS_NR_RESERVED_UPPER {
@@ -89,6 +91,7 @@ fn an_unnarrowed_domain_is_refused_no_call() {
 
 #[test]
 fn a_linux_task_is_counted_in_slot_0() {
+    let _d = domains();
     reset();
     let k = running_domain();
     with(|s| s.kind = EntryKind::Personality);
@@ -106,6 +109,7 @@ fn a_linux_task_is_counted_in_slot_0() {
 
 #[test]
 fn a_task_with_no_domain_counts_nothing() {
+    let _d = domains();
     reset();
     with(|s| s.domain = domain::NONE);
     let mut f = x86_call(SYS_YIELD, [0, 0]);
