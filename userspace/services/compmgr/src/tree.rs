@@ -82,10 +82,10 @@ pub enum State {
     /// Ended on purpose (clean exit under `on-failure`, any end under `no`).
     /// Final.
     Exited,
-    /// Its budget is spent, or it escalated. Final.
+    /// Its budget is spent, it escalated, or it is lazy and ended for good. Final.
     Down,
     /// Cannot run: it is on a dependency cycle, or a component it depends on
-    /// is down. Final.
+    /// is down or never in the tree. Final.
     Blocked,
 }
 
@@ -120,6 +120,9 @@ pub enum EventKind {
     Wake,
     /// A lazy row ended cleanly and is dormant again: `code` its exit code.
     Dormant,
+    /// The kernel will not start the row (`start = 0` of the view): it is not
+    /// a component, and what needs it is blocked.
+    Unstartable,
 }
 
 /// One record.
@@ -252,11 +255,19 @@ pub struct Row<'a> {
     pub lazy: bool,
 }
 
+/// The directory of a row with an empty `dir`.
+pub const FAT_DIR: &[u8] = b"/fat";
+
+/// The longest spawn path, NUL included; an image is at most 12 bytes there.
+pub const PATH_MAX: usize = DIR_MAX + 1 + 12 + 1;
+
 /// A row that is a component: its restart key, or `None`.
 fn valid(r: &Row<'_>) -> Option<Restart> {
     let restart = Restart::parse(r.restart)?;
     let dir_ok = r.dir.len() <= DIR_MAX && (r.dir.is_empty() || r.dir[0] == b'/');
-    (!r.image.is_empty() && r.image.len() <= NAME_MAX && dir_ok && r.args.len() <= ARGS_MAX).then_some(restart)
+    let path = if r.dir.is_empty() { FAT_DIR.len() } else { r.dir.len() } + 1 + r.image.len() + 1;
+    let fits = r.image.len() <= NAME_MAX && path <= PATH_MAX && r.args.len() <= ARGS_MAX;
+    (!r.image.is_empty() && dir_ok && fits).then_some(restart)
 }
 
 /// The tree.
@@ -290,11 +301,12 @@ impl Tree {
     }
 
     /// Fill the tree from the kernel's plan (`whole`: every component fit
-    /// it). Rows that are not components, or past [`MAX_COMPONENTS`], are
-    /// recorded and skipped; components on a dependency cycle are recorded and
-    /// [`State::Blocked`]. Call once, on a tree from [`Self::new`].
-    #[allow(unexpected_cfgs)]
-    pub fn load(&mut self, rows: &[Row<'_>], whole: bool, host: &mut impl Host) {
+    /// it): `rows` it can start, `unstartable` the rows it will not. Rows that
+    /// are not components, unstartable, or past [`MAX_COMPONENTS`] are recorded
+    /// and skipped; components on a dependency cycle or needing what a skipped
+    /// row serves are recorded and [`State::Blocked`]. Call once, on a tree
+    /// from [`Self::new`].
+    pub fn load_with(&mut self, rows: &[Row<'_>], unstartable: &[Row<'_>], whole: bool, host: &mut impl Host) {
         if !whole {
             host.record(&Event {
                 kind: EventKind::ViewRejected, name: b"(plan cut: rows missing)", tid: 0, code: 0, attempt: 0,
@@ -302,6 +314,10 @@ impl Tree {
         }
         // Components, with their contracts; `kept[i]` the row of component i.
         let mut kept = [0usize; MAX_COMPONENTS];
+        for r in unstartable {
+            let shown = &r.image[..r.image.len().min(NAME_MAX)];
+            host.record(&Event { kind: EventKind::Unstartable, name: shown, tid: 0, code: 0, attempt: 0 });
+        }
         for (k, r) in rows.iter().enumerate() {
             let Some(restart) = valid(r).filter(|_| self.n < MAX_COMPONENTS) else {
                 let shown = &r.image[..r.image.len().min(NAME_MAX)];
@@ -333,13 +349,23 @@ impl Tree {
             self.n += 1;
         }
         // Dependencies: a component waits for the listed servers of what it
-        // needs.
+        // needs. A need nobody serves is a kernel-hosted endpoint; one only a
+        // skipped row serves can never be met.
+        let serves = |r: &Row<'_>, need: &[u8]| split_list(r.serves).any(|s| s == need);
+        let skipped = |k: usize| !kept[..self.n].contains(&k);
+        let mut unmet = 0u32;
         for i in 0..self.n {
             for need in split_list(rows[kept[i]].needs) {
+                let mut met = false;
                 for k in 0..self.n {
-                    if k != i && split_list(rows[kept[k]].serves).any(|s| s == need) {
+                    if k != i && serves(&rows[kept[k]], need) {
                         self.comps[i].deps |= 1 << k;
+                        met = true;
                     }
+                }
+                let refused = rows.iter().enumerate().any(|(k, r)| skipped(k) && serves(r, need));
+                if !met && (refused || unstartable.iter().any(|r| serves(r, need))) {
+                    unmet |= 1 << i;
                 }
             }
         }
@@ -354,10 +380,15 @@ impl Tree {
             placed |= 1 << j;
         }
         for j in 0..self.n {
-            if placed & (1 << j) == 0 {
+            if placed & (1 << j) == 0 || unmet & (1 << j) != 0 {
                 self.comps[j].state = State::Blocked;
                 let c = self.comps[j];
                 host.record(&Event { kind: EventKind::Blocked, name: c.name(), tid: 0, code: 0, attempt: 0 });
+            }
+        }
+        for j in 0..self.n {
+            if unmet & (1 << j) != 0 {
+                self.block_dependents(j, host);
             }
         }
     }
@@ -386,7 +417,6 @@ impl Tree {
 
     /// A call reached the lazy component `name`: start it at the next
     /// [`Self::tick`]. `false` unless it is a dormant lazy component.
-    #[allow(unexpected_cfgs)]
     pub fn wake(&mut self, name: &[u8], host: &mut impl Host) -> bool {
         let now = host.now_ns();
         let Some(c) = self.comps[..self.n].iter_mut().find(|c| c.lazy && c.name() == name) else { return false };
@@ -437,7 +467,6 @@ impl Tree {
 
     // The canary feature is the host suite's (`tests/host/compmgr-tests`); no crate
     // that ships declares it.
-    #[allow(unexpected_cfgs)]
     fn launch(&mut self, i: usize, host: &mut impl Host) {
         let (name, dir, args) = (self.comps[i].name, self.comps[i].dir, self.comps[i].args);
         let name = &name[..self.comps[i].name_len as usize];
@@ -469,7 +498,6 @@ impl Tree {
     /// between their two reaps would be started behind a server that is
     /// already gone, only to be stopped, or to fail on its own and spend the
     /// restart budget of a crash that was not its own.
-    #[allow(unexpected_cfgs)]
     pub fn on_exit(&mut self, tid: u32, code: i32, host: &mut impl Host) -> bool {
         if tid == 0 {
             return false;
@@ -493,10 +521,15 @@ impl Tree {
                     let name = &name[..c.name_len as usize];
                     host.record(&Event { kind: EventKind::Dormant, name, tid, code, attempt: c.window_n });
                 } else if c.restart == Restart::No || (clean && c.restart == Restart::OnFailure) {
-                    c.state = State::Exited;
+                    // A lazy row that will not run again must not read as up to its dependents.
+                    let down = c.lazy;
+                    c.state = if down { State::Down } else { State::Exited };
                     let name = c.name;
                     let name = &name[..c.name_len as usize];
                     host.record(&Event { kind: EventKind::Exit, name, tid, code, attempt: c.window_n });
+                    if down {
+                        self.block_dependents(i, host);
+                    }
                 } else {
                     self.fail(i, code, clean, host);
                 }
@@ -605,6 +638,11 @@ impl Tree {
 /// What the host tests look at; the manager itself never needs it.
 #[cfg(test)]
 impl Tree {
+    /// [`Self::load_with`] a plan whose every row the kernel can start.
+    pub fn load(&mut self, rows: &[Row<'_>], whole: bool, host: &mut impl Host) {
+        self.load_with(rows, &[], whole, host);
+    }
+
     /// Components in the tree (including blocked ones).
     pub fn len(&self) -> usize {
         self.n

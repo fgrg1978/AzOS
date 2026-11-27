@@ -15,9 +15,15 @@ description = "Host-side tests for the W2 topology parser and the P1 topology->c
 # `cap.rs` carries `#[cfg(kani)]` proof harnesses; the kernel's own
 # `crates/core/ipc/Cargo.toml` declares the same check-cfg. Without it the host
 # build emits an `unexpected_cfg` warning, and warnings count as failures in
-# this project (see `tests/host/cap-tests/Cargo.toml`, same reason).
+# this project (see `tests/host/cap-tests/Cargo.toml`, same reason). The
+# component manager's tree (pulled in by path) names its canaries, which
+# tests/host/compmgr-tests owns.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(kani)',
+    'cfg(loom)',
+    'cfg(feature, values("compmgr-args-canary", "compmgr-lazy-nowake-canary", "compmgr-lazy-final-canary", "compmgr-lazy-eager-canary"))',
+] }
 
 [features]
 # `azos_topology::boot_admission::partition_step`: a row is recorded isolated
