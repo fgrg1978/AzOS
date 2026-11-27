@@ -61,12 +61,12 @@ pub fn select() -> bool {
         return false;
     }
     let num = sbi(api::SBI_PMU_NUM_COUNTERS, [0; 6]).unwrap_or(0).max(0) as usize;
-    let Some((_, first)) = api::rv_first_hw_counter(num, |idx| {
+    let Some((mask, first)) = api::rv_hw_counters(num, |idx| {
         sbi(api::SBI_PMU_COUNTER_GET_INFO, [idx, 0, 0, 0, 0, 0]).unwrap_or(isize::MIN) as u64
     }) else {
         return false;
     };
-    EVENT_MASK.store(api::rv_programmable_mask(num), Ordering::Relaxed);
+    EVENT_MASK.store(mask, Ordering::Relaxed);
     EVENT_BITS.store(first.bits, Ordering::Relaxed);
     true
 }

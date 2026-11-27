@@ -392,6 +392,8 @@ mod tests {
         // step, so a test can tell the depth reached the implementation.
         fn cpu_idle(&self, depth: u8) -> u64 { 1 + depth as u64 }
         fn halt(&self) -> ! { loop {} }
+        fn clock_calibrated(&self) -> bool { true }
+        fn timer_freq(&self) -> u64 { azos_limits::TIMER_FREQ as u64 }
         // Monotonic by construction: each read is one higher than the last.
         // A stub returning a constant would let a "time moves forward" test
         // pass against an implementation that never reads the counter.
@@ -450,6 +452,10 @@ mod tests {
         fn levels(&self) -> usize { 3 }
         fn entries_per_table(&self) -> usize { 512 }
         fn block_change_needs_bbm(&self) -> bool { false }
+        fn asid_bits_readable(&self) -> bool { true }
+        fn table_word(&self, pa: usize) -> *const core::sync::atomic::AtomicU64 {
+            pa as *const core::sync::atomic::AtomicU64
+        }
 
         fn vpn(&self, va: usize, level: usize) -> usize {
             (va >> (12 + 9 * level)) & 0x1FF
@@ -1310,6 +1316,32 @@ mod aarch64_psci_fdt_tests {
     /// block + strings block) so tests exercise the exact layout
     /// `select_conduit_from_fdt` expects, rather than a hand-typed byte
     /// dump nobody could audit by eye.
+    /// A blob in `u32` storage: the parser wants a 4-byte-aligned pointer and
+    /// a `Vec<u8>` does not promise one.
+    struct Blob(Vec<u32>, usize);
+
+    impl core::ops::Deref for Blob {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            // SAFETY: `self.1` bytes lie inside the `u32` words.
+            unsafe { core::slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), self.1) }
+        }
+    }
+
+    impl core::ops::DerefMut for Blob {
+        fn deref_mut(&mut self) -> &mut [u8] {
+            // SAFETY: as `deref`.
+            unsafe { core::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast::<u8>(), self.1) }
+        }
+    }
+
+    impl From<Vec<u8>> for Blob {
+        fn from(bytes: Vec<u8>) -> Self {
+            let words = bytes.chunks(4).map(|c| u32::from_ne_bytes([c[0], c.get(1).copied().unwrap_or(0), c.get(2).copied().unwrap_or(0), c.get(3).copied().unwrap_or(0)])).collect();
+            Blob(words, bytes.len())
+        }
+    }
+
     struct Fdt {
         struct_block: Vec<u8>,
         strings: Vec<u8>,
@@ -1382,7 +1414,7 @@ mod aarch64_psci_fdt_tests {
             size_dt_strings_override: Option<u32>,
             size_dt_struct_override: Option<u32>,
             trailer: &[u8],
-        ) -> Vec<u8> {
+        ) -> Blob {
             let off_dt_struct = HEADER_LEN;
             let true_size_dt_struct = self.struct_block.len() as u32;
             let off_dt_strings = off_dt_struct + true_size_dt_struct;
@@ -1408,14 +1440,14 @@ mod aarch64_psci_fdt_tests {
 
             let total = blob.len() as u32;
             blob[4..8].copy_from_slice(&total.to_be_bytes());
-            blob
+            blob.into()
         }
 
         /// A complete, well-formed `root -> psci@0 { method = <value> }`
         /// blob, declared sizes matching what was actually built (the
         /// baseline every canary test below diverges from by exactly one
         /// knob).
-        fn well_formed_psci(method: &[u8]) -> Vec<u8> {
+        fn well_formed_psci(method: &[u8]) -> Blob {
             let mut f = Fdt::new();
             f.begin_node(b"");
             f.begin_node(b"psci@0");
@@ -2060,6 +2092,13 @@ mod entropy_tests {
     }
 }
 
+#[test]
+fn splitmix64_matches_the_reference_stream() {
+    // The reference generator seeded with 0: each output is the step of the state advanced by the golden gamma.
+    assert_eq!(azos_arch_api::splitmix64(0), 0xE220_A839_7B1D_CDAF);
+    assert_eq!(azos_arch_api::splitmix64(0x9E37_79B9_7F4A_7C15), 0x6E78_9E6A_A1B9_65F4);
+}
+
 #[cfg(test)]
 mod tlb_space_mask_tests {
     use azos_arch_api::tlb_gen::{space_targets, SpaceTable, STALE};
@@ -2072,8 +2111,13 @@ mod tlb_space_mask_tests {
     #[test]
     fn the_space_record_is_read_after_the_pte_store() {
         const SRC: &str = include_str!("../../../../arch/api/src/tlb_gen.rs");
-        let body = &SRC[SRC.find("pub fn mark_space_stale(").expect("the function")..];
-        let fence = body.find("fence(Ordering::SeqCst)").expect("a fence");
+        let from = &SRC[SRC.find("pub fn mark_space_stale(").expect("the function")..];
+        let body: String = from[..from.find("\n}\n").expect("the function's end")]
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fence = body.find("fence(Ordering::SeqCst)").expect("a fence in the code of the function");
         let lookup = body.find("SPACES.lookup(").expect("the lookup");
         assert!(fence < lookup, "the fence comes first");
     }
@@ -2169,13 +2213,15 @@ mod tlb_space_mask_tests {
         use core::sync::atomic::Ordering;
         assert!(note_ran(0, 1), "key 0 keeps no record and needs none");
         assert!(note_ran(0x7_7701, 1));
-        if SPACE_MASK {
-            assert_eq!(SPACES.lookup(0x7_7701, SPACE_PROBE).map(|m| m & 0b10), Some(0b10));
-            CANARY_SPACE_MASK_DROP.store(true, Ordering::Relaxed);
-            let dropped = note_ran(0x7_7702, 2);
-            CANARY_SPACE_MASK_DROP.store(false, Ordering::Relaxed);
-            assert!(!dropped, "a dropped note must not be memoised");
+        if !SPACE_MASK {
+            eprintln!("SKIP note_ran_answers_whether_the_hart_is_recorded (mask half): the space mask is off in this build");
+            return;
         }
+        assert_eq!(SPACES.lookup(0x7_7701, SPACE_PROBE).map(|m| m & 0b10), Some(0b10));
+        CANARY_SPACE_MASK_DROP.store(true, Ordering::Relaxed);
+        let dropped = note_ran(0x7_7702, 2);
+        CANARY_SPACE_MASK_DROP.store(false, Ordering::Relaxed);
+        assert!(!dropped, "a dropped note must not be memoised");
     }
 
     #[test]
@@ -2267,7 +2313,8 @@ mod tlb_space_mask_tests {
         };
         use core::sync::atomic::Ordering;
         if !azos_arch_api::tlb_gen::SPACE_RECORD {
-            return; // TLB_RETAIN=n: nothing is tracked
+            eprintln!("SKIP exec_leaves_the_hart_tracked_in_the_spaces_generation: TLB_RETAIN=n, nothing is tracked");
+            return;
         }
         let h = HARTS - 1;
         let g = 0x5eed_u32;

@@ -138,8 +138,9 @@ mod a64 {
         assert_eq!(m, Msc { partid_max: 31, cpbm_wd: 40, mbw_max: true });
         assert_eq!(msc_decode(31, 40, 0).cpbm_wd, 0, "no HAS_CPOR_PART");
         let r = Model::new(|_, _| 0);
-        msc_configure(&r, m, 2, 0xFF00_0000_00FF, 50);
-        assert_eq!(*r.writes.borrow(), [(0x100, 2), (0x1000, 0xFF), (0x1004, 0xFF00), (0x208, 0x8000)]);
+        msc_configure(&r, m, 2, 0xFFFF_0000_00FF, 50);
+        assert_eq!(*r.writes.borrow(), [(0x100, 2), (0x1000, 0xFF), (0x1004, 0xFF), (0x208, 0x8000)], "bits 40-47 are RES0");
+        assert_eq!(cpbm_end(m), 0x1008);
         let r = Model::new(|_, _| 0);
         msc_configure(&r, m, 0, 1, 50);
         assert_eq!(*r.writes.borrow(), [(0x100, 0), (0x1000, 1), (0x1004, 0)], "the default partition is not capped");
@@ -175,6 +176,18 @@ mod rv {
         assert_eq!(alloc_word(OP_CONFIG_LIMIT, AT_CODE, 0xABC), 1 | 1 << 5 | 0xABC << 8);
         assert_eq!(ncblks(0x0010_0010), 0x1000);
         assert_eq!((CC_CAPABILITIES, CC_ALLOC_CTL, CC_BLOCK_MASK), (0, 0x18, 0x20));
+    }
+
+    #[test]
+    fn cbqri_window_holds_every_mask_word() {
+        assert_eq!((window_end(1), window_end(64), window_end(65), window_end(96)), (0x28, 0x28, 0x30, 0x30));
+        assert_eq!(window_end(u16::MAX), 0x20 + 8 * 1024);
+        let mut win = [0u64; 6];
+        let read = |win: &[u64; 6], size| rv_qos::dt_read(win.as_ptr() as usize, size, Some(4));
+        win[0] = 96 << 8;
+        assert_eq!((read(&win, 0x30), read(&win, 0x2F), read(&win, 0x10)), (Some((96, 3)), None, None));
+        win[0] = 0;
+        assert_eq!(read(&win, 0x30), None, "no blocks");
     }
 
     #[test]

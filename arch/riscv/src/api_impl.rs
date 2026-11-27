@@ -43,6 +43,15 @@ impl Riscv64 {
 }
 
 impl Cpu for Riscv64 {
+    fn clock_calibrated(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn timer_freq(&self) -> u64 {
+        azos_limits::TIMER_FREQ as u64
+    }
+
     #[inline]
     fn hart_id(&self) -> usize {
         crate::cpu::hart_id()
@@ -368,6 +377,12 @@ impl Mmu for Riscv64 {
 
     fn asid_bits_readable(&self) -> bool {
         crate::cpu::read_satp() >> 60 != 0
+    }
+
+    /// The kernel reads its page tables through the identity map.
+    #[inline]
+    fn table_word(&self, pa: usize) -> *const core::sync::atomic::AtomicU64 {
+        pa as *const core::sync::atomic::AtomicU64
     }
 
     #[inline]

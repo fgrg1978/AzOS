@@ -28,6 +28,9 @@ fn each_change_takes_a_fresh_key() {
     if RANGES > 1 {
         assert_eq!(a.add(0x61, 0x61, T), Ok(true));
         assert_ne!(a.key(), k1);
+    } else {
+        assert_eq!(a.add(0x61, 0x61, T), Err(GrantFull::Full));
+        assert_eq!(a.key(), k1, "a refused add keeps the key");
     }
     let k2 = a.key();
     a.clear();
@@ -68,7 +71,10 @@ fn the_default_loads_nothing() {
     impl IoPorts for NoPorts {}
     let g = PortGrant::new();
     g.add(1, 2, T).unwrap();
+    let key = g.key();
     NoPorts.io_ports_load(0, &g);
+    let mut out = [(0, 0); RANGES];
+    assert_eq!((g.key(), g.ranges(&mut out), out[0]), (key, 1, (1, 2)), "loading reads the grant, it never changes it");
 }
 
 /// **Canary.** Dropping the key update in `remove_within` leaves the old bitmap showing the closed range.
@@ -78,6 +84,8 @@ fn a_revoked_range_closes_under_a_new_key() {
     assert_eq!(g.add(0x42, 0x43, T), Ok(true));
     if RANGES > 1 {
         assert_eq!(g.add(0x61, 0x61, T), Ok(true));
+    } else {
+        assert_eq!(g.add(0x61, 0x61, T), Err(GrantFull::Full));
     }
     let k = g.key();
     assert!(!g.remove_within(T, 0x44, 0x60), "nothing inside: nothing closes");
@@ -89,6 +97,9 @@ fn a_revoked_range_closes_under_a_new_key() {
         let mut out = [(0, 0); RANGES];
         assert_eq!(g.ranges(&mut out), 1);
         assert_eq!(out[0], (0x42, 0x43), "the range outside stays");
+    } else {
+        assert!(!g.remove_within(T, 0x61, 0x61), "the refused range was never held");
+        assert_eq!(g.key(), k);
     }
     assert!(g.remove_within(T, 0x40, 0x43), "a range inside a wider revoked one closes");
     assert_eq!(g.key(), 0, "nothing open: key 0, the CPU shows no port");
@@ -121,5 +132,25 @@ fn the_port_set_finds_the_first_kernel_port_of_a_range() {
     assert_eq!(k.first_in(0x61, 0x61), None);
     k.insert(0xCF8, 0xCFF);
     assert_eq!(k.first_in(0, 0xFFFF), Some(0x40));
-    assert_eq!(k.first_in(0x400, 0xFFFF), None, "past 1024 ports: not kept, never granted either");
+    assert_eq!(k.first_in(0x400, 0xFFFF), None, "past 1024 ports: not kept (a grant past `PORTS` is refused by `ioport_resolve`)");
+}
+
+#[test]
+fn a_range_from_a_second_table_is_revoked_with_its_own_table_only() {
+    let g = PortGrant::new();
+    assert_eq!(g.add(0x40, 0x43, T), Ok(true));
+    if RANGES < 2 {
+        assert_eq!(g.add(0x80, 0x80, T + 1), Err(GrantFull::Full));
+        assert!(!g.remove_within(T + 1, 0, 0xFFFF), "the refused range is held under no table");
+        assert!(g.remove_within(T, 0, 0xFFFF));
+        return;
+    }
+    assert_eq!(g.add(0x80, 0x80, T + 1), Ok(true));
+    assert!(g.remove_within(T, 0, 0xFFFF), "the first table's range closes");
+    let mut out = [(0, 0); RANGES];
+    assert_eq!(g.ranges(&mut out), 1);
+    assert_eq!(out[0], (0x80, 0x80), "the other table's range stays");
+    assert!(!g.remove_within(T, 0, 0xFFFF));
+    assert!(g.remove_within(T + 1, 0, 0xFFFF), "and closes under its own table");
+    assert_eq!(g.key(), 0);
 }

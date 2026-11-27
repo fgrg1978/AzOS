@@ -66,16 +66,18 @@ pub const fn mbw_max_word(pct: u32) -> u32 {
     if v == 0 { 1 } else if v > 0xFFFF { 0xFFFF } else { v as u32 }
 }
 
+/// The end of the `MPAMCFG_CPBM` words of `m`.
+pub const fn cpbm_end(m: Msc) -> usize {
+    MPAMCFG_CPBM + 4 * (m.cpbm_wd as usize).div_ceil(32)
+}
+
 pub fn msc_configure(r: &impl Regs, m: Msc, partid: u16, mask: u64, bw_pct: u32) {
     r.write32(MPAMCFG_PART_SEL, partid as u32);
-    let words = (m.cpbm_wd as usize).div_ceil(32);
-    for w in 0..words {
-        let v = match w {
-            0 => mask as u32,
-            1 => (mask >> 32) as u32,
-            _ => 0,
-        };
-        r.write32(MPAMCFG_CPBM + 4 * w, v);
+    let wd = m.cpbm_wd as usize;
+    for w in 0..wd.div_ceil(32) {
+        let v = if w < 2 { (mask >> (32 * w)) as u32 } else { 0 };
+        let bits = (wd - 32 * w).min(32);
+        r.write32(MPAMCFG_CPBM + 4 * w, v & (u32::MAX >> (32 - bits)));
     }
     if m.mbw_max && partid != 0 && bw_pct != 0 && bw_pct < 100 {
         r.write32(MPAMCFG_MBW_MAX, mbw_max_word(bw_pct));
@@ -86,9 +88,9 @@ pub fn apply_plan(ctl: &qos::MmioControllers, plan: &qos::Plan) {
     if plan.is_empty() {
         return;
     }
-    ctl.for_each(|base, _, _| {
-        // SAFETY: the boot recorded `base` after mapping the node's window.
-        let r = unsafe { qos::Mapped::new(base) };
+    ctl.for_each(|base, size, _, _| {
+        // SAFETY: the boot recorded `base..base + size` after mapping the node's window.
+        let r = unsafe { qos::Mapped::new(base, size) };
         let m = msc_read(&r);
         let w = m.cpbm_wd.min(64) as u8;
         plan.for_each(|id, rank, count| {
@@ -113,10 +115,13 @@ pub fn dt_spec() -> Option<qos::DtSpec> {
     })
 }
 
-fn dt_read(base: usize, _ids: Option<u32>) -> Option<(u16, u16)> {
-    // SAFETY: the boot mapped the node's window at `base` before asking.
-    let m = msc_read(&unsafe { qos::Mapped::new(base) });
-    (m.cpbm_wd != 0).then_some((m.cpbm_wd, m.partid_max))
+fn dt_read(base: usize, size: usize, _ids: Option<u32>) -> Option<(u16, u16)> {
+    if size < MPAMF_MBW_IDR + 4 {
+        return None;
+    }
+    // SAFETY: the boot mapped the node's window `base..base + size` before asking.
+    let m = msc_read(&unsafe { qos::Mapped::new(base, size) });
+    (m.cpbm_wd != 0 && cpbm_end(m) <= size).then_some((m.cpbm_wd, m.partid_max))
 }
 
 pub static CONTROLLERS: qos::MmioControllers = qos::MmioControllers::new();

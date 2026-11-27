@@ -420,7 +420,7 @@ mod aarch64_monitor_words {
 
     fn all_perms() -> Vec<PagePerms> {
         let mut v = Vec::new();
-        for bits in 0..64u32 {
+        for bits in 0..32u32 {
             for mem in [MemType::WB, MemType::WC, MemType::NC, MemType::Device] {
                 let (write, exec, user) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
                 v.push(PagePerms { read: true, write, exec, user, mem, accessed: bits & 8 != 0, dirty: bits & 16 != 0 });
@@ -774,15 +774,19 @@ mod pmp_encoding {
     #[test]
     fn tor_regions_are_contiguous_with_no_gaps() {
         let rs = pmp_regions(0x8000_0000, 0x8020_0000, 0x8040_0000, 0x0020_0000);
+        let mut overlaps = Vec::new();
         for w in rs.windows(2) {
             let end = w[0].base + w[0].size;
-            // The MMIO entry deliberately restarts at a lower base; every
-            // other boundary must join exactly.
-            if w[1].base < end { continue; }
+            if w[1].base < end {
+                overlaps.push((w[0].name, w[1].name, end - w[1].base));
+                continue;
+            }
             assert_eq!(w[1].base, end,
                        "gap between {:?} and {:?}: {:#x}..{:#x}",
                        w[0].name, w[1].name, end, w[1].base);
         }
+        // The MMIO entry deliberately restarts at a lower base; every other boundary joins exactly.
+        assert_eq!(overlaps, [("ML task heap", "MMIO (deny X)", 0x8060_0000)], "the one deliberate overlap");
     }
 
     /// Every region must be non-empty. A zero-size TOR entry encodes an upper

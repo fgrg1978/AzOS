@@ -224,4 +224,12 @@ mod x86_none {
         assert_eq!(step_pages(4096, 0, 0x4000_0000, &phys), 1);
         assert_eq!(step_pages(4096, 1, 0x4000_0000, &phys), 1, "a run of one page is a page");
     }
+
+    #[test]
+    fn a_run_length_that_is_not_a_power_of_two_is_no_run() {
+        let phys = [0x30_0000usize, 0x30_1000, 0x30_2000, 0x30_3000];
+        assert!(is_run(4096, 4, 0x4000_4000, &phys));
+        assert!(!is_run(4096, 3, 0x4000_0000, &phys), "3 * 4096 - 1 is no alignment mask");
+        assert_eq!(step_pages(4096, 3, 0x4000_0000, &phys), 1);
+    }
 }

@@ -123,6 +123,16 @@ impl Cpu for Aarch64 {
         crate::timer::now_ticks()
     }
 
+    #[inline]
+    fn clock_calibrated(&self) -> bool {
+        crate::timer::clock_calibrated()
+    }
+
+    #[inline]
+    fn timer_freq(&self) -> u64 {
+        azos_limits::TIMER_FREQ as u64
+    }
+
     /// `CNTFRQ_EL0`: `now_ticks` is scaled to `TIMER_FREQ`, the raw
     /// `CNTVCT_EL0` runs at this.
     #[inline]
@@ -354,6 +364,10 @@ impl Mmu for Aarch64 {
         let wide = (crate::sysregs::read_id_aa64mmfr0_el1() >> 4) & 0xF == 0b0010;
         if wide && crate::mmu::tcr_as(crate::sysregs::read_tcr_el1()) == 1 { 16 } else { 8 }
     }
+
+    /// Every CPU has written `TCR_EL1` before it runs kernel code.
+    #[inline]
+    fn asid_bits_readable(&self) -> bool { true }
 
     /// Break-before-make unless every CPU has FEAT_BBM level 2
     /// (`features::BbmSurvey`): the weakest CPU's answer, cached as each CPU

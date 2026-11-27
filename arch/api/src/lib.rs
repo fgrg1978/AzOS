@@ -43,7 +43,7 @@
 
 #![no_std]
 
-pub const API_LEVEL: u16 = 2;
+pub const API_LEVEL: u16 = 3;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Cpu
@@ -154,17 +154,13 @@ pub trait Cpu: Send + Sync {
     fn now_ticks_inline(&self) -> u64 {
         self.now_ticks()
     }
-    /// Does `now_ticks` run at the rate `TIMER_FREQ` names? False only while
-    /// the x86_64 TSC is read before its calibration: those stamps run fast.
-    fn clock_calibrated(&self) -> bool {
-        true
-    }
+    /// Does `now_ticks` run at the rate `TIMER_FREQ` names? False while the
+    /// x86_64 TSC is read before its calibration (those stamps run fast), and
+    /// while the aarch64 counter is read before `clock_init` or unscaled.
+    fn clock_calibrated(&self) -> bool;
     /// Ticks per second of [`Self::now_ticks`]: Kconfig `TIMER_FREQ` on every
     /// ISA (aarch64 and x86_64 scale their counters to it).
-    #[inline]
-    fn timer_freq(&self) -> u64 {
-        azos_limits::TIMER_FREQ as u64
-    }
+    fn timer_freq(&self) -> u64;
     /// Ticks per second of the raw hardware counter, for what reads it
     /// unscaled (the tracer's stamps, a device clocked by it): `CNTFRQ_EL0` on
     /// aarch64, [`Self::timer_freq`] where the counter is not scaled.
@@ -324,6 +320,14 @@ pub fn ticks_to_us(ticks: u64, hz: u64) -> u64 {
         return 0;
     }
     ((ticks as u128 * 1_000_000) / hz as u128).min(u64::MAX as u128) as u64
+}
+
+/// The splitmix64 step: a bijective, non-cryptographic 64-bit mixer.
+pub const fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -566,9 +570,8 @@ pub trait Mmu: Send + Sync {
     /// secondary hart that was not given the boot root (no KASLR) runs with
     /// `satp` Bare, where the ASIDLEN probe has nothing to read: its answer
     /// says nothing about the hart, and the comparison with the boot CPU
-    /// leaves the fact out. The default is an ISA whose answer needs no MMU
-    /// state.
-    fn asid_bits_readable(&self) -> bool { true }
+    /// leaves the fact out. An ISA whose answer needs no MMU state says true.
+    fn asid_bits_readable(&self) -> bool;
 
     /// Does turning a table entry into a block (or a block into a table) at
     /// one translation level need break-before-make: the old entry made
@@ -662,9 +665,7 @@ pub trait Mmu: Send + Sync {
     /// `pa + DIRECT_MAP_BASE` on x86_64 (the same offsets `mm::addr::phys_to_virt`
     /// adds; the aging walk is below `mm`, so it carries its own copy of the
     /// constant per ISA, read from the one place each ISA defines it).
-    fn table_word(&self, pa: usize) -> *const core::sync::atomic::AtomicU64 {
-        pa as *const core::sync::atomic::AtomicU64
-    }
+    fn table_word(&self, pa: usize) -> *const core::sync::atomic::AtomicU64;
 
     /// Does this CPU set the Accessed bit itself when it translates through a
     /// leaf that has it clear? x86_64: always. riscv64: Svadu, found at boot
@@ -690,7 +691,7 @@ pub trait Mmu: Send + Sync {
     ///   reports it for every page of the range it covers; so does a
     ///   contiguous run (aarch64 hint, riscv64 Svnapot), whose members are
     ///   read as one (A is the OR of the members', and cleared in all of
-    ///   them, so the sixteen words stay equal). A caller that wants exact
+    ///   them, so every member gets the same A value). A caller that wants exact
     ///   per-page ages keeps blocks and runs out of the ranges it ages, or
     ///   aligns its ranges to their size.
     /// * The clear is an atomic read-modify-write on the word: a concurrent

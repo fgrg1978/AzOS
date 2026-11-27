@@ -223,6 +223,7 @@ pub const MAX_CONTROLLERS: usize = azos_limits::QOS_CONTROLLERS_MAX as usize;
 /// One that did not fit is counted in `dropped`, and then no partition is isolated. An unprogrammed controller keeps sharing its whole cache.
 pub struct MmioControllers {
     base: [AtomicUsize; MAX_CONTROLLERS],
+    size: [AtomicUsize; MAX_CONTROLLERS],
     width: [AtomicU16; MAX_CONTROLLERS],
     ids: [AtomicU16; MAX_CONTROLLERS],
     len: AtomicUsize,
@@ -233,6 +234,7 @@ impl MmioControllers {
     pub const fn new() -> Self {
         Self {
             base: [const { AtomicUsize::new(0) }; MAX_CONTROLLERS],
+            size: [const { AtomicUsize::new(0) }; MAX_CONTROLLERS],
             width: [const { AtomicU16::new(0) }; MAX_CONTROLLERS],
             ids: [const { AtomicU16::new(0) }; MAX_CONTROLLERS],
             len: AtomicUsize::new(0),
@@ -241,13 +243,14 @@ impl MmioControllers {
     }
 
     /// `false`, and counted, when the table is full. Boot only, one CPU.
-    pub fn add(&self, base: usize, width: u16, max_id: u16) -> bool {
+    pub fn add(&self, base: usize, size: usize, width: u16, max_id: u16) -> bool {
         let n = self.len.load(Ordering::Relaxed);
         if n >= MAX_CONTROLLERS {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         self.base[n].store(base, Ordering::Relaxed);
+        self.size[n].store(size, Ordering::Relaxed);
         self.width[n].store(width, Ordering::Relaxed);
         self.ids[n].store(max_id, Ordering::Relaxed);
         self.len.store(n + 1, Ordering::Release);
@@ -271,9 +274,15 @@ impl MmioControllers {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    pub fn for_each(&self, mut f: impl FnMut(usize, u16, u16)) {
+    /// `(base, window bytes, capacity width, highest id)` of each.
+    pub fn for_each(&self, mut f: impl FnMut(usize, usize, u16, u16)) {
         for i in 0..self.len() {
-            f(self.base[i].load(Ordering::Relaxed), self.width[i].load(Ordering::Relaxed), self.ids[i].load(Ordering::Relaxed));
+            f(
+                self.base[i].load(Ordering::Relaxed),
+                self.size[i].load(Ordering::Relaxed),
+                self.width[i].load(Ordering::Relaxed),
+                self.ids[i].load(Ordering::Relaxed),
+            );
         }
     }
 
@@ -283,7 +292,7 @@ impl MmioControllers {
             return (0, 0);
         }
         let (mut w, mut ids) = (64u16, u16::MAX);
-        self.for_each(|_, cw, ci| {
+        self.for_each(|_, _, cw, ci| {
             w = w.min(cw);
             ids = ids.min(ci);
         });
@@ -304,8 +313,8 @@ pub struct DtSpec {
     pub compat: &'static str,
     /// Where they are recorded.
     pub into: &'static MmioControllers,
-    /// `(capacity width, highest id)` from the registers and `riscv,cbqri-rcid`. `None`: it partitions no cache.
-    pub read: fn(usize, Option<u32>) -> Option<(u16, u16)>,
+    /// `(capacity width, highest id)` from the registers of the window `(base, bytes)` and `riscv,cbqri-rcid`. `None`: it partitions no cache.
+    pub read: fn(usize, usize, Option<u32>) -> Option<(u16, u16)>,
     /// The hart can tag for them; without it nothing is read.
     pub tags: bool,
     /// The Kconfig choice is `require`: a boot with none usable is refused.
@@ -320,33 +329,41 @@ pub trait Regs {
     fn write64(&self, off: usize, v: u64);
 }
 
-/// A controller mapped at a kernel virtual address.
-pub struct Mapped(usize);
+/// A controller mapped at a kernel virtual address. An access past the window panics.
+pub struct Mapped {
+    base: usize,
+    len: usize,
+}
 
 impl Mapped {
     /// # Safety
-    /// `base` is the kernel mapping of a controller window, mapped as device
-    /// memory for as long as the value is used.
-    pub const unsafe fn new(base: usize) -> Self {
-        Self(base)
+    /// `base..base + len` is the kernel mapping of a controller window, mapped
+    /// as device memory for as long as the value is used.
+    pub const unsafe fn new(base: usize, len: usize) -> Self {
+        Self { base, len }
+    }
+
+    fn at(&self, off: usize, width: usize) -> usize {
+        assert!(off.checked_add(width).is_some_and(|end| end <= self.len), "controller register past its window");
+        self.base + off
     }
 }
 
 impl Regs for Mapped {
     fn read32(&self, off: usize) -> u32 {
-        // SAFETY: `Mapped` is built only over a controller window the boot mapped.
-        unsafe { crate::mmio::read32(self.0 + off) }
+        // SAFETY: `at` keeps the access inside the window `new` was given.
+        unsafe { crate::mmio::read32(self.at(off, 4)) }
     }
     fn write32(&self, off: usize, v: u32) {
         // SAFETY: as `read32`.
-        unsafe { crate::mmio::write32(self.0 + off, v) }
+        unsafe { crate::mmio::write32(self.at(off, 4), v) }
     }
     fn read64(&self, off: usize) -> u64 {
         // SAFETY: as `read32`.
-        unsafe { crate::mmio::read64(self.0 + off) }
+        unsafe { crate::mmio::read64(self.at(off, 8)) }
     }
     fn write64(&self, off: usize, v: u64) {
         // SAFETY: as `read32`.
-        unsafe { crate::mmio::write64(self.0 + off, v) }
+        unsafe { crate::mmio::write64(self.at(off, 8), v) }
     }
 }

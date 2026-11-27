@@ -263,6 +263,8 @@ impl azos_arch_api::Cpu for HostArch {
     fn cpu_idle(&self, _depth: u8) -> u64 { unimplemented!("sync-tests never idles") }
     fn halt(&self) -> ! { unimplemented!("sync-tests never halts") }
     fn now_ticks(&self) -> u64 { unimplemented!("sync-tests has no timer") }
+    fn clock_calibrated(&self) -> bool { true }
+    fn timer_freq(&self) -> u64 { azos_limits::TIMER_FREQ as u64 }
     fn percpu_base(&self) -> usize { unimplemented!("sync-tests has no per-CPU base") }
     fn set_percpu_base(&self, _base: usize) { unimplemented!("sync-tests has no per-CPU base") }
 }

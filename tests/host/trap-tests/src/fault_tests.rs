@@ -144,11 +144,12 @@ fn a_suppressed_report_still_kills() {
 }
 
 #[test]
-fn a_cow_out_of_memory_is_named_and_the_task_still_dies() {
+fn a_cow_out_of_memory_is_named_and_killed_as_a_memory_death() {
     on_each_isa!(true, true, 0xA000, |f| {
         with(|s| s.cow = vec![Cow::OutOfMemory]);
-        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::FAULT_SEGV));
+        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::LIMIT_PAGES));
         assert!(saw("cow_oom 0xa000"), "{:?}", logged());
+        assert!(!saw("demand 0x") && !saw("accessed 0x") && !saw("warn"), "{:?}", logged());
     });
 }
 

@@ -7,7 +7,7 @@ pub const A64_HINT: bool = azos_limits::A64_CONTIG_HINT;
 pub const MAX_RUN_PAGES: usize = 128;
 
 pub fn is_run(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> bool {
-    if run_pages < 2 || phys.len() < run_pages {
+    if run_pages < 2 || !run_pages.is_power_of_two() || !page_size.is_power_of_two() || phys.len() < run_pages {
         return false;
     }
     let bytes = run_pages * page_size;

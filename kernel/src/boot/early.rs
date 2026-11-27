@@ -610,8 +610,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     }
 
     // ---- Heap: pages on demand from the page allocator, up to the ceiling.
-    // `heap_start` is only where free RAM starts now (the riscv64 PMP audit
-    // line prints its policy from it); the heap itself has no range.
+    // `heap_start` is only where free RAM starts now; the heap itself has no range.
     let heap_start = azos_mm::pmm::next_free_addr();
     #[cfg(feature = "kasan")]
     match azos_mm::kasan::boot() {
@@ -670,5 +669,5 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     a.boot_selftests();
 
     let ram = (mem_start as u64, crate::mem_range_end(mem_start, mem_size) as u64);
-    EarlyBoot { num_cpus, heap_start, kernel_end_aligned, pci_host, ram }
+    EarlyBoot { num_cpus, pci_host, ram }
 }

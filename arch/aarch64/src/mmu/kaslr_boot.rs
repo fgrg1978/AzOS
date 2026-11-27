@@ -61,8 +61,6 @@ unsafe fn seed(dtb: u64, dtb_bytes: usize, img: u64, img_end: u64) -> (Option<u6
         }
         _ => None,
     };
-    // A zero seed is an erased property, not a source.
-    let dt = match dt { Some(0) => None, other => other };
     let sources = (hw.is_some() as u64) * SEED_HW | (dt.is_some() as u64) * SEED_DT;
     (shared::mix(hw, dt), sources)
 }

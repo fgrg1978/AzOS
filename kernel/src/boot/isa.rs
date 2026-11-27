@@ -71,17 +71,25 @@ fn warn_user_access_fallbacks(exts: &[Ext]) {
     FALLBACK.store(absent, Ordering::Release);
 }
 
+#[cfg(target_arch = "riscv64")]
+const ISA_CODE: u64 = 0;
+#[cfg(target_arch = "aarch64")]
+const ISA_CODE: u64 = 1;
+#[cfg(target_arch = "x86_64")]
+const ISA_CODE: u64 = 2;
+#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
+compile_error!("the hardening-fallback record names the ISA by code: add one for this target");
+
 /// Record each fallback once the decision sink exists. The `[ISA]` line runs first.
 pub(crate) fn record_fallbacks() {
     let absent = FALLBACK.load(Ordering::Acquire);
-    let isa = if cfg!(target_arch = "x86_64") { 2 } else if cfg!(target_arch = "aarch64") { 1 } else { 0 };
     for &(_, subject) in &USER_ACCESS_GUARDS {
         if absent & (1 << subject) != 0 {
             azos_decision::record(
                 azos_decision::Rule::HardeningFallback,
                 azos_decision::Verdict::Refuse,
                 subject,
-                [isa, 0, 0],
+                [ISA_CODE, 0, 0],
             );
         }
     }

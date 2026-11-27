@@ -329,16 +329,9 @@ pub(crate) const ARCH_ENTRY: arch_entry::Entry = arch_entry::Entry;
 use azos_arch::ArchEntry as _;
 
 /// Early-boot output the shared `kernel_main` body needs past
-/// `boot::early_main`'s return. `heap_start`/`kernel_end_aligned` are read
-/// only by the riscv64 PMP audit block (`boot::report_security`), so the other
-/// ISAs leave them unread; an allow on those two rather than a `cfg`, since
-/// the generic early boot computes them on every ISA.
+/// `boot::early_main`'s return.
 pub struct EarlyBoot {
     pub num_cpus: usize,
-    #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
-    pub heap_start: usize,
-    #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
-    pub kernel_end_aligned: usize,
     /// The DTB's `pci-host-ecam-generic` node (`azos_dtb::dtb_pci_host`),
     /// read during early boot. `None`: no DTB, or no such node.
     pub pci_host: Option<azos_dtb::PciHost>,
@@ -427,8 +420,8 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     // reads /fat/POLICY.GGF and runs the three classifications when it
     // starts, printing the same `[GGUF] n/3 tests passed` verdict.
 
-    // Phases D and 16: the crash counter, the PMP policy (riscv64), the stack canary.
-    boot::report_security(&early);
+    // The crash counter, the image-trust line, the stack canary.
+    boot::report_security();
 
     // Phases 17 and G1: the robot hardware, payload and sensors, the behavior banner.
     boot::bring_up_robot(dtb_ptr);

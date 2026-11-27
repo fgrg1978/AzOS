@@ -61,11 +61,11 @@ fn each(dtb_ptr: usize, d: &DtSpec) -> usize {
             d.into.invalidate();
             continue;
         }
-        match (d.read)(base as usize, ids) {
+        match (d.read)(base as usize, size as usize, ids) {
             Some((width, max_id)) => {
-                d.into.add(base as usize, width, max_id);
+                d.into.add(base as usize, size as usize, width, max_id);
             }
-            None => kprintln!("[QOS] {} at {:#x} partitions no cache: skipped", d.compat, base),
+            None => kprintln!("[QOS] {} at {:#x} partitions no cache, or its window is too small: skipped", d.compat, base),
         }
     }
     for _ in 0..extra {

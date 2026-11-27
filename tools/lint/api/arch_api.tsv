@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # arch_api: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 2
+# api_level 3
 aging::const HARVEST_MAX_PAGES	const HARVEST_MAX_PAGES: usize = 64
 clock_scale::const Scale::IDENTITY	const IDENTITY: Scale = Scale { mult: 1 <<32 }
 clock_scale::field Scale.mult	u64
@@ -14,7 +14,7 @@ contig::const A64_HINT	const A64_HINT: bool = azos_limits::A64_CONTIG_HINT
 contig::const MAX_RUN_PAGES	const MAX_RUN_PAGES: usize = 128
 contig::fn is_run	fn is_run(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> bool
 contig::fn step_pages	fn step_pages(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> usize
-crate::const API_LEVEL	const API_LEVEL: u16 = 2
+crate::const API_LEVEL	const API_LEVEL: u16 = 3
 crate::const GUEST_FRAME_WORDS	const GUEST_FRAME_WORDS: usize = 56
 crate::const PAGE_SHIFT	const PAGE_SHIFT: usize = if cfg!(feature = "page-64k") { 16 } else if cfg!(feature = "page-16k") { 14 } else { 12 }
 crate::const PAGE_SIZE	const PAGE_SIZE: usize = 1 <<PAGE_SHIFT
@@ -137,6 +137,7 @@ crate::field StagePerms.write	bool
 crate::fn GuestCtx::new	const fn new(s2: Stage2Root, vmid: u16, vcpu: u8, entry_pc: u64, entry_arg: u64) -> GuestCtx
 crate::fn HvKind::name	const fn name(self) -> &'static str
 crate::fn arch_name	const fn arch_name(id: ArchId) -> &'static str
+crate::fn splitmix64	const fn splitmix64(x: u64) -> u64
 crate::fn ticks_to_us	fn ticks_to_us(ticks: u64, hz: u64) -> u64
 crate::mod aging	
 crate::mod clock_scale	
@@ -168,7 +169,7 @@ crate::trait Boot/fn hart_start	fn hart_start(&self, hart_id: usize, start_pc: u
 crate::trait Boot/fn reboot	fn reboot(&self) -> ! @req
 crate::trait Boot/fn shutdown	fn shutdown(&self) -> ! @req
 crate::trait Cpu	trait Cpu: Send + Sync
-crate::trait Cpu/fn clock_calibrated	fn clock_calibrated(&self) -> bool @dflt
+crate::trait Cpu/fn clock_calibrated	fn clock_calibrated(&self) -> bool @req
 crate::trait Cpu/fn counter_freq	fn counter_freq(&self) -> u64 @dflt
 crate::trait Cpu/fn cpu_idle	fn cpu_idle(&self, depth: u8) -> u64 @req
 crate::trait Cpu/fn halt	fn halt(&self) -> ! @req
@@ -184,7 +185,7 @@ crate::trait Cpu/fn set_percpu_base	fn set_percpu_base(&self, base: usize) @req
 crate::trait Cpu/fn set_qos_tag	fn set_qos_tag(&self, _partition: u16) -> bool @dflt
 crate::trait Cpu/fn time_protect	fn time_protect(&self, _mask: u8) -> u8 @dflt
 crate::trait Cpu/fn time_protect_caps	fn time_protect_caps(&self) -> u8 @dflt
-crate::trait Cpu/fn timer_freq	fn timer_freq(&self) -> u64 @dflt
+crate::trait Cpu/fn timer_freq	fn timer_freq(&self) -> u64 @req
 crate::trait Cpu/fn wait_for_interrupt	fn wait_for_interrupt(&self) @req
 crate::trait HypercallHost	trait HypercallHost
 crate::trait HypercallHost/fn arm_timer	fn arm_timer(&mut self, vcpu: usize, deadline: u64, line: u32) @req
@@ -222,7 +223,7 @@ crate::trait Mmu	trait Mmu: Send + Sync
 crate::trait Mmu/const PAGE_SIZE	const PAGE_SIZE: usize @req
 crate::trait Mmu/fn accessed_in_hardware	fn accessed_in_hardware(&self) -> bool @dflt
 crate::trait Mmu/fn asid_bits	fn asid_bits(&self) -> u32 @dflt
-crate::trait Mmu/fn asid_bits_readable	fn asid_bits_readable(&self) -> bool @dflt
+crate::trait Mmu/fn asid_bits_readable	fn asid_bits_readable(&self) -> bool @req
 crate::trait Mmu/fn block_change_needs_bbm	fn block_change_needs_bbm(&self) -> bool @req
 crate::trait Mmu/fn contig_run_pages	fn contig_run_pages(&self) -> usize @dflt
 crate::trait Mmu/fn entries_per_table	fn entries_per_table(&self) -> usize @req
@@ -254,7 +255,7 @@ crate::trait Mmu/fn root_entries	fn root_entries(&self) -> usize @dflt
 crate::trait Mmu/fn root_holders	fn root_holders(&self, root_phys: usize) -> usize @req
 crate::trait Mmu/fn switch_kernel_pt	fn switch_kernel_pt(&self, root_phys: usize) @req
 crate::trait Mmu/fn switch_pt	fn switch_pt(&self, root_phys: usize, asid: u16) @req
-crate::trait Mmu/fn table_word	fn table_word(&self, pa: usize) -> *const core::sync::atomic::AtomicU64 @dflt
+crate::trait Mmu/fn table_word	fn table_word(&self, pa: usize) -> *const core::sync::atomic::AtomicU64 @req
 crate::trait Mmu/fn tlb_shootdown	fn tlb_shootdown(&self, root_phys: usize, va: usize, len: usize) -> usize @req
 crate::trait Mmu/fn vpn	fn vpn(&self, va: usize, level: usize) -> usize @req
 crate::trait StageTableMem	trait StageTableMem
@@ -298,7 +299,6 @@ entropy::fn fill	fn fill(out: &mut [u8], retries: u32, mut draw: impl FnMut() ->
 entropy::fn rv_seed_decode	const fn rv_seed_decode(csr: u64) -> Draw
 entropy::struct CpuSeed	struct CpuSeed
 ioport::const ISA_DMA_PORTS	const ISA_DMA_PORTS: [(u16, u16); 3] = [(0x00, 0x1f), (0x80, 0x9f), (0xc0, 0xdf)]
-ioport::const NO_TABLE	const NO_TABLE: u32 = u32::MAX
 ioport::const PORTS	const PORTS: u32 = azos_limits::X86_IOPORT_BITMAP_PORTS as u32
 ioport::const RANGES	const RANGES: usize = azos_limits::X86_IOPORT_RANGES as usize
 ioport::enum GrantFull	enum GrantFull
@@ -476,6 +476,7 @@ kaslr::const SEED_HW	const SEED_HW: u64 = 1
 kaslr::enum Cause	enum Cause
 kaslr::enum Cause/NoEntropy	
 kaslr::enum Cause/NoSlot	
+kaslr::enum Cause/Off	
 kaslr::enum Failure	enum Failure
 kaslr::enum Failure/Refused(Cause)	
 kaslr::enum Failure/Relocation(RelocError)	
@@ -614,7 +615,7 @@ pmu::const SBI_PMU_COUNTER_STOP	const SBI_PMU_COUNTER_STOP: usize = 4
 pmu::const SBI_PMU_NUM_COUNTERS	const SBI_PMU_NUM_COUNTERS: usize = 0
 pmu::const SBI_PMU_START_SET_INIT_VALUE	const SBI_PMU_START_SET_INIT_VALUE: usize = 1 <<0
 pmu::const SBI_PMU_STOP_RESET	const SBI_PMU_STOP_RESET: usize = 1 <<0
-pmu::const X86Plan::NONE	const NONE: X86Plan = X86Plan { cycle_idx: None, instr_idx: None, event_idx: None, sample_idx: None,...#3c84882ba1
+pmu::const X86Plan::NONE	const NONE: X86Plan = X86Plan { cycle_idx: None, instr_idx: None, event_idx: None, sample_idx: None,...#12d5089ae5
 pmu::const X86_CR4_PCE	const X86_CR4_PCE: u64 = 1 <<8
 pmu::const X86_EVTSEL_EN	const X86_EVTSEL_EN: u64 = 1 <<22
 pmu::const X86_EVTSEL_INT	const X86_EVTSEL_INT: u64 = 1 <<20
@@ -663,11 +664,11 @@ pmu::field X86Plan.cycle_bits	u8
 pmu::field X86Plan.cycle_idx	Option<u32>
 pmu::field X86Plan.event_bits	u8
 pmu::field X86Plan.event_idx	Option<u32>
-pmu::field X86Plan.fixed	bool
 pmu::field X86Plan.fixed_mask	u8
 pmu::field X86Plan.global	bool
 pmu::field X86Plan.instr_bits	u8
 pmu::field X86Plan.instr_idx	Option<u32>
+pmu::field X86Plan.intel	bool
 pmu::field X86Plan.pmc_mask	u8
 pmu::field X86Plan.sample_bits	u8
 pmu::field X86Plan.sample_idx	Option<u32>
@@ -688,8 +689,7 @@ pmu::fn intel_decode	const fn intel_decode(eax: u32, edx: u32) -> IntelPmu
 pmu::fn mask	const fn mask(bits: u8) -> u64
 pmu::fn rate_per_us	const fn rate_per_us(cycles: u64, elapsed_us: u64) -> u64
 pmu::fn rv_counter_info	const fn rv_counter_info(value: u64, xlen: u8) -> Option<RvCounter>
-pmu::fn rv_first_hw_counter	fn rv_first_hw_counter(num: usize, mut info: impl FnMut(usize) -> u64) -> Option<(usize, RvCounter)>
-pmu::fn rv_programmable_mask	const fn rv_programmable_mask(num: usize) -> usize
+pmu::fn rv_hw_counters	fn rv_hw_counters(num: usize, mut info: impl FnMut(usize) -> u64) -> Option<(usize, RvCounter)>
 pmu::fn rv_scounteren	const fn rv_scounteren(user_cycles: bool, user_instructions: bool) -> usize
 pmu::fn sample_init	const fn sample_init(bits: u8, period: u64) -> u64
 pmu::fn sample_overflowed	const fn sample_overflowed(bits: u8, value: u64) -> bool
@@ -739,15 +739,15 @@ qos::field Controller.kind	Kind
 qos::field Controller.tag_max	u16
 qos::field DtSpec.compat	&'static str
 qos::field DtSpec.into	&'static MmioControllers
-qos::field DtSpec.read	fn(usize, Option<u32>) -> Option<(u16, u16)>
+qos::field DtSpec.read	fn(usize, usize, Option<u32>) -> Option<(u16, u16)>
 qos::field DtSpec.require	bool
 qos::field DtSpec.tags	bool
 qos::fn Controller::isolates	const fn isolates(&self) -> bool
-qos::fn Mapped::new	const unsafe fn new(base: usize) -> Self
-qos::fn MmioControllers::add	fn add(&self, base: usize, width: u16, max_id: u16) -> bool
+qos::fn Mapped::new	const unsafe fn new(base: usize, len: usize) -> Self
+qos::fn MmioControllers::add	fn add(&self, base: usize, size: usize, width: u16, max_id: u16) -> bool
 qos::fn MmioControllers::common	fn common(&self) -> (u8, u16)
 qos::fn MmioControllers::dropped	fn dropped(&self) -> usize
-qos::fn MmioControllers::for_each	fn for_each(&self, mut f: impl FnMut(usize, u16, u16))
+qos::fn MmioControllers::for_each	fn for_each(&self, mut f: impl FnMut(usize, usize, u16, u16))
 qos::fn MmioControllers::invalidate	fn invalidate(&self)
 qos::fn MmioControllers::is_empty	fn is_empty(&self) -> bool
 qos::fn MmioControllers::len	fn len(&self) -> usize

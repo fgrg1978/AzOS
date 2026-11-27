@@ -199,7 +199,7 @@ fn gate_packs_and_round_trips() {
 }
 
 #[test]
-fn kernel_gates_put_df_nmi_mc_on_ist_and_only_int3_into_in_ring3_reach() {
+fn kernel_gates_put_df_nmi_mc_on_ist_and_only_int3_and_into_in_ring3_reach() {
     for v in 0..idt::VECTORS {
         let g = idt::kernel_gate(v, 0x1000 + v as u64, gdt::KERNEL_CS);
         let ist = (g[0] >> 32) & 7;

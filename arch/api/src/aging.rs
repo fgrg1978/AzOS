@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Only user leaves are aged. The kernel half a user root shares is left alone.
 //! Hardware can set D in the same word, so A is cleared with a compare-and-swap. A store would drop a dirty page as clean.
-//! A contiguous run stays equal, so its A is the OR of the members and every member is updated.
+//! A contiguous run reports the OR of its members' A bits, and every member is updated to the same A value.
 //! A block has one A bit, reported for every page it covers.
 
 use crate::Mmu;

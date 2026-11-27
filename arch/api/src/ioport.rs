@@ -18,12 +18,11 @@ pub struct PortGrant {
     key: AtomicU64,
     n: AtomicU8,
     busy: AtomicBool,
-    table: AtomicU32,
     /// `first | last << 16`, the first `n` in use.
     ranges: [AtomicU32; RANGES],
+    /// The table each range was granted from, so a revocation closes only its own.
+    tables: [AtomicU32; RANGES],
 }
-
-pub const NO_TABLE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GrantFull {
@@ -36,8 +35,8 @@ impl PortGrant {
             key: AtomicU64::new(0),
             n: AtomicU8::new(0),
             busy: AtomicBool::new(false),
-            table: AtomicU32::new(NO_TABLE),
             ranges: [const { AtomicU32::new(0) }; RANGES],
+            tables: [const { AtomicU32::new(0) }; RANGES],
         }
     }
 
@@ -77,7 +76,7 @@ impl PortGrant {
             if n == RANGES {
                 return Err(GrantFull::Full);
             }
-            self.table.store(table, Ordering::Relaxed);
+            self.tables[n].store(table, Ordering::Relaxed);
             self.ranges[n].store(first as u32 | (last as u32) << 16, Ordering::Relaxed);
             self.n.store(n as u8 + 1, Ordering::Relaxed);
             self.key.store(NEXT_KEY.fetch_add(1, Ordering::Relaxed), Ordering::Release);
@@ -88,17 +87,16 @@ impl PortGrant {
     /// Kept ranges move down in place, so a switch mid-update never sees a port outside the old set.
     pub fn remove_within(&self, table: u32, first: u16, last: u16) -> bool {
         self.write(|| {
-            if self.table.load(Ordering::Relaxed) != table {
-                return false;
-            }
             let n = (self.n.load(Ordering::Relaxed) as usize).min(RANGES);
             let mut kept = 0;
             for i in 0..n {
                 let w = self.ranges[i].load(Ordering::Relaxed);
-                if first <= w as u16 && (w >> 16) as u16 <= last {
+                let t = self.tables[i].load(Ordering::Relaxed);
+                if t == table && first <= w as u16 && (w >> 16) as u16 <= last {
                     continue;
                 }
                 self.ranges[kept].store(w, Ordering::Relaxed);
+                self.tables[kept].store(t, Ordering::Relaxed);
                 kept += 1;
             }
             if kept == n {
@@ -115,7 +113,6 @@ impl PortGrant {
         self.write(|| {
             self.key.store(0, Ordering::Release);
             self.n.store(0, Ordering::Relaxed);
-            self.table.store(NO_TABLE, Ordering::Relaxed);
         })
     }
 }

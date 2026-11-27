@@ -110,6 +110,13 @@ pub fn logged() -> Vec<String> {
 }
 
 /// Did the policy log a line that contains `needle`?
+static DOMAIN_TABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The domain table is one global: a test that creates or counts Domains holds this for its whole body.
+pub fn domains() -> std::sync::MutexGuard<'static, ()> {
+    DOMAIN_TABLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn saw(needle: &str) -> bool {
     with(|st| st.log.iter().any(|l| l.contains(needle)))
 }
