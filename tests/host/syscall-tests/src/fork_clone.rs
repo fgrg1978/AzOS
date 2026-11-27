@@ -153,6 +153,55 @@ fn a_fork_shares_each_anonymous_frame_read_only_on_both_sides() {
     done(pt);
 }
 
+/// A slot run that reaches the inline window from below is refused: the chunk words there are not those pages' slots.
+#[test]
+fn a_slot_run_reaching_the_inline_window_from_below_is_refused() {
+    use azos_mm::anon_obj::{self, Spare, PER_CHUNK, SLOTS_INLINE};
+    let _g = serial();
+    let pt = space();
+    let first = PER_CHUNK + 8;
+    let after = first + SLOTS_INLINE;
+    let h = anon_obj::create(first, SLOTS_INLINE).expect("object");
+    // SAFETY: `h` lives until the `destroy` below.
+    let o = unsafe { anon_obj::get(h) };
+    let mut spare = Spare::take(pt, o.missing(after + 4)).expect("a chunk");
+    assert!(o.slot_fill(after + 4, &mut spare).is_some(), "the chunk past the window is there");
+    drop(spare);
+
+    assert!(o.run(PER_CHUNK, 64).is_none(), "a run from below over the window answered the chunk's words");
+    assert!(o.run(after, 8).is_some(), "a run wholly past the window is the chunk's");
+    let inside = o.run(first, SLOTS_INLINE).expect("a run wholly inside the window");
+    assert!(core::ptr::eq(&inside[0], o.slot(first).unwrap()), "and it is the inline slots");
+    // SAFETY: nothing else names `h`.
+    unsafe { anon_obj::destroy(h, pt) };
+    done(pt);
+}
+
+/// A fork whose first slot batch starts below the object's inline window gives the child the window's pages.
+#[test]
+fn a_fork_batch_from_below_the_inline_window_clones_the_window_pages() {
+    use azos_mm::anon_obj::{PER_CHUNK, SLOTS_INLINE};
+    let _g = serial();
+    let pt = space();
+    let low = 0x100 * PER_CHUNK * PAGE_SIZE;
+    let base = low + 8 * PAGE_SIZE;
+    let r = azos_sched::shim_space(pt);
+    azos_mm::pager::reserve(r, base, base + 64 * PAGE_SIZE, true).expect("the object's mapping");
+    let records = azos_mm::pager::shim_mappings(r);
+    azos_mm::pager::reserve(r, low, base, true).expect("the mapping below");
+    assert_eq!(azos_mm::pager::shim_mappings(r), records, "the mapping below joins the object");
+    let pages = [0, SLOTS_INLINE - 1, SLOTS_INLINE + 4];
+    let frames: Vec<usize> = pages.iter().map(|&p| write(pt, base + p * PAGE_SIZE, 0x60 + p as u8)).collect();
+
+    let child = fork(pt);
+    for (&p, &f) in pages.iter().zip(&frames) {
+        let va = base + p * PAGE_SIZE;
+        assert_eq!(azos_mm::vmm::translate(child, va), Some(f), "page {p}: the child maps the parent's frame");
+    }
+    exit(child);
+    done(pt);
+}
+
 #[test]
 fn a_child_that_exits_gives_its_share_back_and_the_parent_keeps_its_frames() {
     let _g = serial();

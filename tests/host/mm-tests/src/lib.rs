@@ -47,6 +47,12 @@ mod mapping;
 mod slot;
 
 #[allow(dead_code)]
+#[path = "../../../../crates/core/mm/src/kstack_lists.rs"]
+mod kstack_lists;
+#[cfg(test)]
+mod kstack_tests;
+
+#[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/resv.rs"]
 mod resv;
 #[cfg(test)]

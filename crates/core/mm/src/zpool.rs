@@ -976,10 +976,13 @@ impl<
 
     /// Give `to` the pages of `from` (a fork's child gets the parent's), each
     /// charged to the source's Domain. Blobs are shared; each new entry keeps
-    /// its source's generation. Nothing changes on `Err`.
+    /// its source's generation. `Busy` when `to` already has pages. Nothing changes on `Err`.
     pub fn dup_obj(&mut self, from: u64, to: u64) -> Result<usize, Error> {
         if from == to {
             return Ok(0);
+        }
+        if self.entries.iter().any(|e| e.state != EMPTY && e.obj == to) {
+            return Err(Error::Busy);
         }
         let mut n = 0;
         for i in 0..SLOTS {
