@@ -68,7 +68,8 @@ LANDING_PADS, RETURN_SIGNED, INDIRECT_THUNK = 1 << 0, 1 << 1, 1 << 2
 FLAGS = {
     "riscv64": ["-C", "relocation-model=static"],
     "aarch64": ["-C", "relocation-model=static", "-Z", "branch-protection=bti,pac-ret"],
-    "x86_64": ["-C", "relocation-model=pie", "-Z", "plt=yes", "-Z", "cf-protection=branch", "-Z", "retpoline"],
+    "x86_64": ["-C", "relocation-model=pie", "-Z", "plt=yes", "-Z", "cf-protection=branch", "-C", "jump-tables=no",
+               "-Z", "retpoline"],
 }
 
 

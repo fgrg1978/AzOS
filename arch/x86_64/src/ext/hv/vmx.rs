@@ -5,7 +5,7 @@
 
 use super::ept;
 use super::exit::{self, Exit};
-use super::inject::{EXITINTINFO_VALID, RFLAGS_IF};
+use super::inject::{vector, EXITINTINFO_VALID, RFLAGS_IF};
 use super::mmio::{self, Mode, OFF_INSN_BYTES, OFF_INSN_LEN};
 use super::msr;
 use super::probe::SvmCaps;
@@ -415,6 +415,8 @@ pub trait VmxCpu: VmcsIo {
     fn rdmsr(&mut self, msr: u32) -> u64;
     fn cr2(&mut self) -> u64;
     fn set_cr2(&mut self, v: u64);
+    fn dr6(&mut self) -> u64;
+    fn set_dr6(&mut self, v: u64);
     fn vmclear(&mut self, pa: u64) -> bool;
     fn vmptrld(&mut self, pa: u64) -> bool;
     fn invept(&mut self, single: bool, eptp: u64);
@@ -423,6 +425,7 @@ pub trait VmxCpu: VmcsIo {
     /// The exit sets `GDTR`/`IDTR` limits to `0xFFFF`.
     fn after_exit(&mut self);
     fn take_nmi(&mut self);
+    fn take_machine_check(&mut self);
     fn io_failed(&mut self) -> bool;
 }
 
@@ -560,9 +563,13 @@ fn state_of(interruptibility: u32) -> u32 {
 /// `INT_CTL[7:0]`, SVM's `V_TPR`.
 const TPR_MASK: u32 = 0xFF;
 
+const RFLAGS_TF: u64 = 1 << 8;
+const PENDING_DBG_BS: u64 = 1 << 14;
+
 const EVENT_TYPE_SHIFT: u32 = 8;
-const EVENT_TYPE_MASK: u32 = 7 << EVENT_TYPE_SHIFT;
+const EVENT_TYPE_MASK: u32 = ctl::EVENT_TYPE;
 const EVENT_TYPE_SOFT_INTR: u32 = 4 << EVENT_TYPE_SHIFT;
+const EVENT_TYPE_PRIV_SOFT_EXC: u32 = 5 << EVENT_TYPE_SHIFT;
 const EVENT_TYPE_SOFT_EXC: u32 = 6 << EVENT_TYPE_SHIFT;
 const EVENT_TYPE_NMI: u32 = 2 << EVENT_TYPE_SHIFT;
 /// Vector 7:0, type 10:8, error-code valid 11, valid 31. Shared with SVM `EVENT_INJ`.
@@ -589,7 +596,7 @@ pub fn load<I: VmcsIo + ?Sized>(io: &mut I, k: &Controls, site: &Site, host: &Ho
     w(io, PROC_BASED2, k.proc2 as u64);
     w(io, EXIT_CTLS, k.exit as u64);
     w(io, ENTRY_CTLS, (k.entry | if ia32e { bits::ENTRY_IA32E } else { 0 }) as u64);
-    w(io, EXCEPTION_BITMAP, 0);
+    w(io, EXCEPTION_BITMAP, img.rd32(off::INTERCEPT_EXCEPTIONS) as u64);
     w(io, PF_ERROR_MASK, 0);
     w(io, PF_ERROR_MATCH, 0);
     w(io, CR3_TARGET_COUNT, 0);
@@ -648,14 +655,14 @@ pub fn load<I: VmcsIo + ?Sized>(io: &mut I, k: &Controls, site: &Site, host: &Ho
     w(io, GUEST_EFER, efer_img & !efer::SVME);
     w(io, GUEST_DEBUGCTL, 0);
     w(io, GUEST_ACTIVITY, 0);
-    w(io, GUEST_PENDING_DBG, 0);
     let ev = img.rd32(off::EVENT_INJ);
     let injecting = ev & ctl::EVENT_VALID != 0;
-    w(
-        io,
-        GUEST_INTERRUPTIBILITY,
-        interruptibility_of(img.rd32(off::INT_STATE), img.rd64(off::RFLAGS), injecting && ev & EVENT_TYPE_MASK == EVENT_TYPE_NMI) as u64,
-    );
+    let rflags = img.rd64(off::RFLAGS);
+    let blocking = interruptibility_of(img.rd32(off::INT_STATE), rflags, injecting && ev & EVENT_TYPE_MASK == EVENT_TYPE_NMI);
+    w(io, GUEST_INTERRUPTIBILITY, blocking as u64);
+    // SDM 26.3.1.5: an STI or MOV SS shadow under `RFLAGS.TF` needs the single-step pending, or the entry fails.
+    let single_step = blocking & 3 != 0 && rflags & RFLAGS_TF != 0;
+    w(io, GUEST_PENDING_DBG, if single_step { PENDING_DBG_BS } else { 0 });
     let pae_paging = cr0 & CR0_PG != 0 && cr4 & CR4_PAE != 0 && !ia32e;
     if pae_paging {
         for (f, v) in [GUEST_PDPTE0, GUEST_PDPTE1, GUEST_PDPTE2, GUEST_PDPTE3].into_iter().zip(x.pdpte) {
@@ -726,6 +733,7 @@ pub fn to_svm(e: &RawExit) -> (u64, u64, u64) {
         reason::EXCEPTION_NMI if e.intr_info & ctl::EVENT_VALID != 0 && e.intr_info & EVENT_TYPE_MASK == EVENT_TYPE_NMI => {
             (code::NMI, 0, 0)
         }
+        reason::EXCEPTION_NMI if e.intr_info & ctl::EVENT_VALID != 0 => (code::EXCEPTION_BASE + (e.intr_info & 0xFF) as u64, 0, 0),
         reason::EXTERNAL_INTERRUPT => (code::INTR, 0, 0),
         reason::TRIPLE_FAULT => (code::SHUTDOWN, 0, 0),
         reason::INIT_SIGNAL | reason::STARTUP_IPI => (code::INIT, 0, 0),
@@ -817,7 +825,9 @@ pub fn store<I: VmcsIo + ?Sized>(io: &mut I, img: &mut Vmcb, regs: &VmxRegs, k: 
     img.wr64(off::CR4, real4 & !k.cr4_forced | io.read(CR4_READ_SHADOW) & k.cr4_forced);
     img.wr64(off::DR7, io.read(GUEST_DR7));
     img.wr64(off::RSP, io.read(GUEST_RSP));
-    img.wr64(off::RIP, r.rip);
+    // `ICEBP` exits before it runs; the `#DB` it raises is a trap, after it.
+    let icebp = r.reason == reason::EXCEPTION_NMI && r.intr_info & EVENT_TYPE_MASK == EVENT_TYPE_PRIV_SOFT_EXC;
+    img.wr64(off::RIP, if icebp { r.rip.wrapping_add(r.insn_len as u64) } else { r.rip });
     img.wr64(off::RFLAGS, io.read(GUEST_RFLAGS));
     img.wr64(off::RAX, regs.rax);
     img.wr64(off::SYSENTER_CS, io.read(GUEST_SYSENTER_CS));
@@ -982,6 +992,11 @@ pub fn run(
             if c.io_failed() {
                 failed(img, REFUSED_READ);
             } else {
+                if img.rd64(off::EXIT_CODE) == code::DB {
+                    // VMX leaves `DR6` alone and reports the cause in the qualification; SVM writes the VMCB's.
+                    let dr6 = dr6_after_db(c.dr6(), c.read(field::EXIT_QUALIFICATION));
+                    c.set_dr6(dr6);
+                }
                 record_insn(img, &ept::GuestRam { root: img.rd64(off::NESTED_CR3), read_phys });
                 if yielded {
                     // Hand the hart back as if a physical interrupt had ended the entry.
@@ -994,6 +1009,14 @@ pub fn run(
     }
     // Inactive on this CPU: the thread may be on another one next time.
     c.vmclear(site.vmcs_pa);
+}
+
+/// `DR6` as native `#DB` delivery leaves it (SDM vol. 3, 18.2.3), from a `#DB` exit qualification:
+/// `B0`-`B3` replaced, `BD` and `BS` added, `BLD` and `RTM` (active low) cleared when reported.
+pub const fn dr6_after_db(dr6: u64, qualification: u64) -> u64 {
+    const ACTIVE_LOW: u64 = 0xFFFF_0FF0;
+    let p = qualification & (0xF | 1 << 11 | 1 << 13 | 1 << 14 | 1 << 16);
+    (((dr6 & !0xF) | ACTIVE_LOW | p) ^ (p & ACTIVE_LOW)) & !(1 << 12)
 }
 
 /// Our `INVALID` exit: the VMCS could not be made current or written.
@@ -1022,7 +1045,12 @@ fn enter_loop(c: &mut dyn VmxCpu, img: &mut Vmcb, regs: &mut VmxRegs) -> Outcome
             let info = c.read(field::EXIT_INT_INFO) as u32;
             if info & ctl::EVENT_VALID != 0 && info & EVENT_TYPE_MASK == EVENT_TYPE_NMI {
                 c.take_nmi();
+            } else if info & ctl::EVENT_VALID != 0 && info & 0xFF == vector::MC as u32 {
+                c.take_machine_check();
             }
+        }
+        if r & 0xFFFF == reason::MACHINE_CHECK_ENTRY {
+            c.take_machine_check();
         }
         if r == reason::CR_ACCESS && emulate_cr8(c, img, regs) {
             if n + 1 == MAX_INLINE {

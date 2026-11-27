@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use super::cpuid::Leaf;
 use super::probe::{FC_LOCK, FC_VMXON_OUTSIDE_SMX, MSR_IA32_FEATURE_CONTROL};
+use super::hw::with_guest_fp;
 use super::vcpu::{self, Claim, Machine, Ran, VcpuMem, VmHost, PAGE};
 use super::vmx::{self, Caps, Controls, Extra, HostState, Site, VmcsIo, VmxCpu, VmxRegs};
 use crate::cpu::{self, rdmsr, wrmsr, IA32_EFER, IA32_FS_BASE, IA32_GS_BASE, RFLAGS_IF};
@@ -158,15 +159,6 @@ fn read_cr4() -> u64 {
 fn write_cr4(v: u64) {
     // SAFETY: the caller keeps the bits the kernel runs with and adds VMXE.
     unsafe { asm!("mov cr4, {}", in(reg) v, options(nostack, preserves_flags)) };
-}
-
-fn xsetbv(xcr0: u64) {
-    // SAFETY: CPL 0 with CR4.OSXSAVE set (`fp::init_cpu`); `xcr0` is the
-    // host's own mask or a guest value `cpuid::xcr0_valid` accepted.
-    unsafe {
-        asm!("xsetbv", in("ecx") 0u32, in("eax") xcr0 as u32, in("edx") (xcr0 >> 32) as u32,
-            options(nomem, nostack, preserves_flags));
-    }
 }
 
 
@@ -334,10 +326,8 @@ impl Machine for VmxHw<'_> {
         self.0.map(pa)
     }
 
-    /// `cli`; VMX operation; guest FP state in; the guest's `XCR0`; the
-    /// entry ([`vmx::run`]); the host's `XCR0`; guest FP state out; the
-    /// interrupt flag back (a host interrupt that ended the entry is taken
-    /// here).
+    /// `cli`; VMX operation; the entry ([`vmx::run`]) under [`with_guest_fp`]; the
+    /// interrupt flag back (a host interrupt that ended the entry is taken here).
     fn vmrun(&mut self, v: &mut VcpuMem, fp: *mut u8, guest_xcr0: u64, cpu: usize, claim: &Claim) -> Ran {
         let Some(k) = controls() else { return Ran::NoSvm };
         let Some(bitmap) = msr_bitmap(self.host(), &*self) else { return Ran::NoSvm };
@@ -349,7 +339,6 @@ impl Machine for VmxHw<'_> {
             }
             return Ran::Moved;
         }
-        let host_xcr0 = crate::fp::xcr0();
         let extra = vcpu::extra_offset(self.fp_bytes()) - vcpu::fp_offset();
         let site_pa = v.run.pa + (vcpu::fp_offset() + extra) as u64;
         let site = Site { vmcs_pa: site_pa, extra_pa: site_pa + PAGE as u64, msr_bitmap_pa: bitmap };
@@ -361,20 +350,13 @@ impl Machine for VmxHw<'_> {
             (vmcs as *mut u32, &mut *(vmcs.add(PAGE) as *mut Extra))
         };
         // SAFETY: interrupts are off on a CPU in VMX operation; `fp` is the
-        // vCPU's own area of `fp::area_bytes()` bytes, 64-aligned, holding
-        // `init_area`'s image or a state saved here; the pages are owned and
-        // distinct; the thread does not migrate with interrupts off.
+        // vCPU's own area; the pages are owned and distinct; the thread does
+        // not migrate with interrupts off.
         unsafe {
             vmcs.write_volatile(k.revision);
-            crate::fp::restore_eager(fp);
-            if guest_xcr0 != host_xcr0 {
-                xsetbv(guest_xcr0);
-            }
-            vmx::run(&mut Cpu::new(), &k, &site, v, x, claim, cpu, &|pa, buf| self.0.read_phys(pa, buf));
-            if guest_xcr0 != host_xcr0 {
-                xsetbv(host_xcr0);
-            }
-            crate::fp::save_eager(fp);
+            with_guest_fp(fp, guest_xcr0, cpu, || {
+                vmx::run(&mut Cpu::new(), &k, &site, v, x, claim, cpu, &|pa, buf| self.0.read_phys(pa, buf))
+            });
         }
         if flags & RFLAGS_IF != 0 {
             cpu::sti();
@@ -490,6 +472,18 @@ impl VmxCpu for Cpu {
         unsafe { asm!("mov cr2, {}", in(reg) v, options(nomem, nostack, preserves_flags)) };
     }
 
+    fn dr6(&mut self) -> u64 {
+        let v: u64;
+        // SAFETY: a CPL 0 read of DR6.
+        unsafe { asm!("mov {}, dr6", out(reg) v, options(nomem, nostack, preserves_flags)) };
+        v
+    }
+
+    fn set_dr6(&mut self, v: u64) {
+        // SAFETY: CPL 0; `vmx::dr6_after_db` keeps bits 63:32 of a DR6 read, which are zero.
+        unsafe { asm!("mov dr6, {}", in(reg) v, options(nomem, nostack, preserves_flags)) };
+    }
+
     fn vmclear(&mut self, pa: u64) -> bool {
         vmclear(pa)
     }
@@ -534,6 +528,10 @@ impl VmxCpu for Cpu {
         // host's handler (vector 2) runs as it would have, and its `IRET`
         // ends the NMI blocking the exit left on.
         unsafe { asm!("int 2") };
+    }
+
+    fn take_machine_check(&mut self) {
+        super::hw::raise_host_machine_check();
     }
 
     fn io_failed(&mut self) -> bool {

@@ -871,6 +871,7 @@ def _isa(cfg: Path, *flags: str) -> str:
 
 BP = " -Z branch-protection=bti,pac-ret"   # aarch64 with BTI and PAuth not `n`
 CF = " -Z cf-protection=branch"            # x86_64 with CET IBT not `n`
+KCF = CF + " -C jump-tables=no"           # its kernel: no `notrack jmp` (IA32_S_CET.NO_TRACK_EN clear)
 # The position-independent kernel of a KASLR policy that is not `n` (kernel only):
 # the codegen half; the `-pie` link itself is kernel/build.rs's.
 KASLR_PIE = " -C relocation-model=static"
@@ -959,8 +960,15 @@ def test_cfi_pads_follow_each_isas_extension_choices() -> None:
         _expand(["CONFIG_ARCH_AARCH64=y", NO_SLIDE, "CONFIG_A64_BTI_NEVER=y"], t, "a.config")
         for which in ("--rustflags", "--user-rustflags"):
             assert _isa(t / "a.config", which) == "-Z branch-protection=pac-ret", which
+        for pol in ("PROBE", "REQUIRE"):
+            _expand(["CONFIG_ARCH_X86_64=y", f"CONFIG_X86_CET_IBT_{pol}=y"], t, f"x{pol}.config")
+            assert KCF in _isa(t / f"x{pol}.config", "--rustflags"), pol
+            u = _isa(t / f"x{pol}.config", "--user-rustflags")
+            assert CF in u and "jump-tables" not in u, (pol, u)
         _expand(["CONFIG_ARCH_X86_64=y", "CONFIG_X86_CET_IBT_NEVER=y"], t, "x.config")
-        assert CF.strip() not in _isa(t / "x.config", "--rustflags")
+        for which in ("--rustflags", "--user-rustflags"):
+            f = _isa(t / "x.config", which)
+            assert "cf-protection" not in f and "jump-tables" not in f, (which, f)
         _expand(["CONFIG_ARCH_RISCV64=y"], t, "r.config")
         assert "zicfilp" not in _isa(t / "r.config", "--rustflags")
 
@@ -985,12 +993,12 @@ def test_x86_64_level_and_require_reach_the_codegen() -> None:
         # that has it, for VA nobody here needs.
         assert "CONFIG_X86_LA57_NEVER=y" in out
         # The development defconfig slides (KASLR probe), so its flags end in the PIE link.
-        assert _isa(t / "q.config", "--rustflags") == "-C target-cpu=x86-64-v2" + CF + RT + KASLR_PIE_X86 + SOFT
+        assert _isa(t / "q.config", "--rustflags") == "-C target-cpu=x86-64-v2" + KCF + RT + KASLR_PIE_X86 + SOFT
         assert _isa(t / "q.config", "--target-features").startswith("require=cmpxchg16b,lahfsahf,popcnt\n")
         _expand(["CONFIG_ARCH_X86_64=y", NO_SLIDE, "CONFIG_X86_64_LEVEL_V4=y", "CONFIG_X86_ADX_REQUIRE=y",
                  "CONFIG_X86_AES_REQUIRE=y", "CONFIG_X86_XSAVES_REQUIRE=y"], t, "v4.config")
         assert _isa(t / "v4.config", "--rustflags") == \
-            "-C target-cpu=x86-64-v4 -C target-feature=+adx,+xsaves" + CF + RT + SOFT
+            "-C target-cpu=x86-64-v4 -C target-feature=+adx,+xsaves" + KCF + RT + SOFT
         assert _isa(t / "v4.config", "--user-rustflags") == \
             "-C target-cpu=x86-64-v4 -C target-feature=+aes,+adx,+xsaves" + CF
         tf = _isa(t / "v4.config", "--target-features")
@@ -1008,7 +1016,7 @@ def test_x86_64_level_and_require_reach_the_codegen() -> None:
         # X86_MIT_SPECTRE_V2: the thunk is built only under probe, and only into the kernel.
         for pol, flags in (("NEVER", ""), ("REQUIRE", ""), ("PROBE", RT)):
             _expand(["CONFIG_ARCH_X86_64=y", NO_SLIDE, f"CONFIG_X86_MIT_SPECTRE_V2_{pol}=y"], t, f"m{pol}.config")
-            assert _isa(t / f"m{pol}.config", "--rustflags") == "-C target-cpu=x86-64-v2" + CF + flags + SOFT, pol
+            assert _isa(t / f"m{pol}.config", "--rustflags") == "-C target-cpu=x86-64-v2" + KCF + flags + SOFT, pol
         assert RT not in _isa(t / "mPROBE.config", "--user-rustflags")
 
 
@@ -1898,6 +1906,8 @@ def test_a_module_has_every_kernel_defence() -> None:
         flags, bits = az_module.BUILD[isa]
         assert bits == az_module.hardening_of(flags), isa
         assert kernel & ~bits == 0, f"{isa}: the kernel may have {kernel:#x}, a module is built with {bits:#x}"
+        pairs = lambda fl: set(zip(fl[::2], fl[1::2]))
+        assert pairs(k2c.cfi_rustflags(cfg)) <= pairs(flags), f"{isa}: a module lacks a kernel CFI flag: {flags}"
         want = {"riscv64": 0, "aarch64": az_module.LANDING_PADS | az_module.RETURN_SIGNED,
                 "x86_64": az_module.LANDING_PADS | az_module.INDIRECT_THUNK}[isa]
         assert kernel == want, f"{isa}: kernel defences {kernel:#x}, az_ring0.rs HARDENING reads {want:#x}"

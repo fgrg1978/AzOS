@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use crate::a64_cfi::{derive_key, isar0_has_rng, signing_on};
-use crate::x86_cfi::{CR4_CET, IA32_S_CET, S_CET_ENDBR_EN, S_CET_KERNEL, S_CET_NO_TRACK_EN};
+use crate::x86_cfi::{CR4_CET, IA32_S_CET, S_CET_ENDBR_EN, S_CET_KERNEL};
 
 /// Under `key-canary` the counter is ignored, as a mix that forgot an input would.
 fn key(rng: [u64; 2], counter: u64, ids: u64, addr: u64) -> (u64, u64) {
@@ -68,8 +68,8 @@ fn the_x86_s_cet_word_is_the_documented_bits() {
     // SDM Vol. 4, IA32_S_CET: SH_STK_EN 0, WR_SHSTK_EN 1, ENDBR_EN 2, LEG_IW_EN 3, NO_TRACK_EN 4.
     assert_eq!(IA32_S_CET, 0x6A2);
     assert_eq!(S_CET_ENDBR_EN, 1 << 2);
-    assert_eq!(S_CET_NO_TRACK_EN, 1 << 4);
-    assert_eq!(S_CET_KERNEL, (1 << 2) | (1 << 4));
+    assert_eq!(S_CET_KERNEL, 1 << 2, "the kernel turns on ENDBR_EN and nothing else");
+    assert_eq!(S_CET_KERNEL & (1 << 4), 0, "NO_TRACK_EN would let a `notrack jmp` skip the ENDBR check");
     assert_eq!(S_CET_KERNEL & 0b11, 0, "the kernel turns no shadow-stack bit on");
     assert_eq!(CR4_CET, 1 << 23);
 }

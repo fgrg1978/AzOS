@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `VMRUN` does not switch host FP. The kernel is soft-float, so only the guest XSAVE area moves.
+//! `VMRUN` does not switch FP state. The kernel is soft-float: [`with_guest_fp`] parks the task's live state and moves the guest's XSAVE area in and out.
 
 use core::arch::{asm, global_asm};
 
@@ -97,21 +97,31 @@ unsafe extern "C" {
 /// Enter the guest described by the VMCB at `guest_vmcb_pa` and return when
 /// it exits; the exit code and information are then in that VMCB
 /// (`svm::off::EXIT_CODE`, ...), the guest's general registers in `regs`.
-/// `host_save_pa` is a page the host's FS/GS/TR state is parked in.
+/// `host_save_pa` is a page the host's FS/GS/TR state is parked in. A machine-check exit runs the host's #MC handler.
 ///
 /// # Safety
 /// SVM is enabled on this CPU ([`svm_enable_this_cpu`]); `guest_vmcb_pa` and
 /// `host_save_pa` are physical addresses of distinct, page-aligned, owned
 /// pages (the first a VMCB that passes `Vmcb::check` with every nested page
-/// table it names alive); the caller does not migrate to another CPU, and
-/// saves and restores the host's FP/SIMD state around the call.
+/// table it names alive); the caller does not migrate to another CPU. The
+/// guest runs on the FP/SIMD registers as they are ([`with_guest_fp`]).
 pub unsafe fn svm_run(guest_vmcb_pa: u64, host_save_pa: u64, regs: &mut GuestRegs) {
-    // SAFETY: GIF stays clear across the stub so no handler runs on the guest GS.
-    unsafe {
+    // SAFETY: GIF stays clear across the stub so no handler runs on the guest GS; the VMCB is RAM in the direct map.
+    let exit = unsafe {
         asm!("clgi", options(nostack));
         azos_svm_run(guest_vmcb_pa, host_save_pa, regs);
         asm!("stgi", options(nostack));
+        ((guest_vmcb_pa + crate::mmu::DIRECT_MAP_BASE) as *const u64).add(super::svm::off::EXIT_CODE / 8).read_volatile()
+    };
+    if exit == super::svm::code::MC {
+        raise_host_machine_check();
     }
+}
+
+/// A machine check the guest's run took exited instead of reaching the host's handler.
+pub(super) fn raise_host_machine_check() {
+    // SAFETY: vector 18 is the kernel's #MC gate on its own IST stack.
+    unsafe { asm!("int 18", options(nostack)) };
 }
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -133,6 +143,34 @@ fn xsetbv(xcr0: u64) {
     unsafe {
         asm!("xsetbv", in("ecx") 0u32, in("eax") xcr0 as u32, in("edx") (xcr0 >> 32) as u32,
             options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Runs `enter` on the vCPU's FP state and `XCR0`. The task state live on `cpu` goes to its area first, so the return
+/// to ring 3 reloads it instead of handing the task the guest's registers.
+///
+/// # Safety
+/// Interrupts are off on `cpu`, this CPU; `fp` is the vCPU's 64-aligned area of `fp::area_bytes()` bytes, holding
+/// `init_area`'s image or a state saved here; `guest_xcr0` passed `cpuid::xcr0_valid`.
+pub unsafe fn with_guest_fp(fp: *mut u8, guest_xcr0: u64, cpu: usize, enter: impl FnOnce()) {
+    use azos_arch_api::UserFp;
+    let host_xcr0 = crate::fp::xcr0();
+    let live = crate::X86_64.fp_live(cpu);
+    // SAFETY: `live` is this CPU's `fp_live`, a task area the switch code saves into the same way.
+    unsafe {
+        if live != 0 {
+            crate::X86_64.fp_set_live(cpu, 0);
+            crate::fp::save_eager(live as *mut u8);
+        }
+        crate::fp::restore_eager(fp);
+        if guest_xcr0 != host_xcr0 {
+            xsetbv(guest_xcr0);
+        }
+        enter();
+        if guest_xcr0 != host_xcr0 {
+            xsetbv(host_xcr0);
+        }
+        crate::fp::save_eager(fp);
     }
 }
 
@@ -226,25 +264,16 @@ impl Machine for Hw<'_> {
             }
             return Ran::Moved;
         }
-        let host_xcr0 = crate::fp::xcr0();
         let (vmcb_pa, save_pa) = (v.vmcb_pa(), v.host_save_pa());
         // SAFETY: interrupts are off on a CPU with SVM enabled; `fp` is the
-        // vCPU's own area of `fp::area_bytes()` bytes, 64-aligned (it follows
-        // the page-aligned `VcpuMem`), holding `init_area`'s image or a state
-        // saved here; both pages are owned and distinct; the thread does not
-        // migrate with interrupts off.
+        // vCPU's own area (it follows the page-aligned `VcpuMem`); both pages
+        // are owned and distinct; the thread does not migrate with interrupts off.
         unsafe {
-            crate::fp::restore_eager(fp);
-            if guest_xcr0 != host_xcr0 {
-                xsetbv(guest_xcr0);
-            }
-            claim.enter(v, cpu);
-            svm_run(vmcb_pa, save_pa, &mut v.run.regs);
-            claim.leave(cpu);
-            if guest_xcr0 != host_xcr0 {
-                xsetbv(host_xcr0);
-            }
-            crate::fp::save_eager(fp);
+            with_guest_fp(fp, guest_xcr0, cpu, || {
+                claim.enter(v, cpu);
+                svm_run(vmcb_pa, save_pa, &mut v.run.regs);
+                claim.leave(cpu);
+            });
         }
         if flags & RFLAGS_IF != 0 {
             cpu::sti();

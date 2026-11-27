@@ -109,6 +109,10 @@ mod svm {
         assert_eq!((code::SMI, code::INIT, code::INVD, code::WBINVD), (0x62, 0x63, 0x76, 0x89));
         assert_eq!((code::INTR, code::CPUID, code::HLT, code::IOIO, code::MSR), (0x60, 0x72, 0x78, 0x7B, 0x7C));
         assert_eq!((code::SHUTDOWN, code::VMRUN, code::VMMCALL, code::NPF), (0x7F, 0x80, 0x81, 0x400));
+        assert_eq!((icpt::SKINIT, icpt::RDTSCP, icpt::MONITOR, icpt::MWAIT, icpt::XSETBV), (1 << 6, 1 << 7, 1 << 10, 1 << 11, 1 << 13));
+        assert_eq!(icpt::W4_FLOOR, 0x7D, "VMRUN VMLOAD VMSAVE STGI CLGI SKINIT");
+        assert_eq!(icpt::EXCEPTION_FLOOR, 1 << 1 | 1 << 17 | 1 << 18, "#DB, #AC and #MC");
+        assert_eq!((code::EXCEPTION_BASE, code::DB, code::AC, code::MC), (0x40, 0x41, 0x51, 0x52));
         assert_eq!(code::INVALID, u64::MAX);
         assert_eq!(ctl::V_INTR_MASKING, 1 << 24);
     }
@@ -190,14 +194,13 @@ mod svm {
         assert_eq!(v.rd32(off::GUEST_ASID), 1);
         assert_eq!(v.segment(off::CS), (0, 0x9B, 0xFFFF, 0));
         assert_eq!(v.segment(off::DS), (0, 0x93, 0xFFFF, 0));
-        assert_ne!(v.rd32(off::INTERCEPT_W4) & icpt::VMRUN, 0, "VMRUN intercept");
-        assert_ne!(v.rd32(off::INTERCEPT_W3) & icpt::INTR, 0, "physical interrupts exit");
-        let (w3, w4) = (v.rd32(off::INTERCEPT_W3), v.rd32(off::INTERCEPT_W4));
-        for (bit, what) in [(icpt::IOIO_PROT, "I/O ports"), (icpt::MSR_PROT, "MSRs"), (icpt::INVD, "INVD"),
-                            (icpt::SMI, "SMI"), (icpt::INIT, "INIT")] {
-            assert_ne!(w3 & bit, 0, "{what} exit by default");
-        }
-        assert_ne!(w4 & icpt::WBINVD, 0, "WBINVD exits by default");
+        // APM vol. 2 table B-1: word 3 at 0x0C, word 4 at 0x10, exceptions at 0x08.
+        let w3 = 1 | 1 << 2 | 1 << 3 | 1 << 22 | 1 << 24 | 1 << 27 | 1 << 28 | 1 << 31;
+        assert_eq!(v.rd32(off::INTERCEPT_W3), w3, "INTR SMI INIT INVD HLT IOIO_PROT MSR_PROT SHUTDOWN");
+        let w4 = 1 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13;
+        assert_eq!(v.rd32(off::INTERCEPT_W4), w4, "VMRUN VMMCALL VMLOAD VMSAVE STGI CLGI SKINIT RDTSCP WBINVD MONITOR MWAIT XSETBV");
+        assert_eq!(v.rd32(off::INTERCEPT_EXCEPTIONS), 1 << 1 | 1 << 17 | 1 << 18, "#DB, #AC and #MC exit by default");
+        assert_eq!(v.rd32(off::INTERCEPT_EXCEPTIONS), icpt::EXCEPTION_FLOOR);
         assert_ne!(v.rd32(off::INT_CTL) & ctl::V_INTR_MASKING, 0, "the host's IF masks physical interrupts");
         assert_eq!(v.rd64(off::RFLAGS) & 2, 2, "RFLAGS bit 1");
     }
@@ -266,6 +269,20 @@ mod svm {
             v.wr32(off::INTERCEPT_W3, v.rd32(off::INTERCEPT_W3) & !bit);
             assert_eq!(v.check(NASID), Err(Invalid::NoProtIntercepts), "intercept {bit:#x} cleared");
         }
+        // The floor: a guest never runs with one of these exits off.
+        for bit in [icpt::VMLOAD, icpt::VMSAVE, icpt::STGI, icpt::CLGI, icpt::SKINIT] {
+            let mut v = good();
+            v.wr32(off::INTERCEPT_W4, v.rd32(off::INTERCEPT_W4) & !bit);
+            assert_eq!(v.check(NASID), Err(Invalid::NoFloorIntercepts), "word 4 intercept {bit:#x} cleared");
+        }
+        for vector in [1, 17] {
+            let mut v = good();
+            v.wr32(off::INTERCEPT_EXCEPTIONS, v.rd32(off::INTERCEPT_EXCEPTIONS) & !(1 << vector));
+            assert_eq!(v.check(NASID), Err(Invalid::NoFloorIntercepts), "exception {vector} intercept cleared");
+        }
+        let mut v = good();
+        v.wr32(off::INTERCEPT_W4, icpt::W4_FLOOR & !icpt::VMRUN);
+        assert_eq!(v.check(NASID), Err(Invalid::NoVmrunIntercept), "VMRUN keeps its own verdict");
         // A fresh guest has the intercepts but not the maps: the unset map is
         // the verdict, never a silent pass-through.
         let mut v = Vmcb::new();
@@ -319,6 +336,34 @@ mod svm {
             assert_eq!(exit::svm(c, 0, 0), Exit::Other(c));
         }
         assert_eq!(exit::svm(0x7A, 0, 0), Exit::Other(0x7A));
+        assert_eq!(exit::svm(code::MC, 0, 0), Exit::Other(0x52), "a machine check has no dedicated exit");
+    }
+
+    fn event(v: &Vmcb) -> (u32, u32) {
+        (v.rd32(off::EVENT_INJ), v.rd32(off::EVENT_INJ_ERR))
+    }
+
+    #[test]
+    fn a_queued_interrupt_or_nmi_stays_queued_when_an_exception_is_reflected() {
+        let queue: [fn(&mut Vmcb); 2] = [|v| v.inject_interrupt(0x30), |v| v.inject_nmi()];
+        for q in queue {
+            let mut v = good();
+            q(&mut v);
+            let queued = event(&v);
+            v.reflect_exception(14, Some(5));
+            assert_eq!(event(&v), queued, "delivering it again raises the exception again");
+        }
+    }
+
+    #[test]
+    fn a_reflected_exception_takes_an_empty_queue_or_replaces_a_queued_exception() {
+        let mut v = good();
+        v.reflect_exception(14, Some(5));
+        assert_eq!(event(&v), (ctl::EVENT_VALID | ctl::EVENT_EXCEPTION | ctl::EVENT_ERR | 14, 5));
+        v.inject_exception(13, Some(0));
+        v.reflect_exception(17, None);
+        assert_eq!(v.rd32(off::EVENT_INJ), ctl::EVENT_VALID | ctl::EVENT_EXCEPTION | 17, "the queued exception is replaced, no error code");
+        assert!(v.event_queued());
     }
 }
 
