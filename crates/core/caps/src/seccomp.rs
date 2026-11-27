@@ -1909,10 +1909,11 @@ pub fn image_digest(elf: &[u8]) -> [u8; 32] {
 /// Only a `sysimage` build reads the table's constant: a table made before it
 /// existed still builds every other kernel.
 pub fn sysimage_digest() -> Option<[u8; 32]> {
-    #[cfg(all(feature = "sysimage", any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"), target_os = "none"))]
-    return SYSIMAGE_SHA256;
-    #[allow(unreachable_code)]
-    None
+    #[cfg(all(feature = "sysimage", target_os = "none"))]
+    let digest = SYSIMAGE_SHA256;
+    #[cfg(not(all(feature = "sysimage", target_os = "none")))]
+    let digest = None;
+    digest
 }
 
 /// The profile of the image whose bytes have SHA-256 `digest`, or `None` when
