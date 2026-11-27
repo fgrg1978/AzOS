@@ -1,32 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//
-// x86_64 AP start (AT&T; `global_asm!(.., options(att_syntax))` in smp.rs).
-//
-// INIT-SIPI-SIPI starts an AP in real mode at CS = page << 8, IP = 0, where
-// `smp::install` copied everything between x86_ap_trampoline_start and
-// _end to a RAM page under 1 MiB: the 16-bit stub, the parameter block, the
-// GDT, the 32-bit stage and the 64-bit hop. Nothing in the copy names the
-// kernel image's physical address (the loader put the image wherever it
-// found room): the stages are position independent and every address they
-// need is a parameter `install` patches (the page's own address, the
-// tables' CR3, LA57).
-//
-//   16-bit:  DS = CS; EBP = this page's address; lgdt the GDT below; CR0.PE;
-//            far jump to the 32-bit stage. (No stack: an AP wakes with ESP 0.)
-//   32-bit:  flat segments; CR4.PAE (and LA57 per the parameter); CR3 = the
-//            parameter (X86_AP_PML4 or X86_AP_PML5: the first GiB 1:1, which
-//            holds this page, and the image at its link address);
-//            EFER.LME|NXE; CR0.PG|WP; far jump to the 64-bit hop.
-//   64-bit:  still in this page (1:1): jump to the image's link address, an
-//            absolute virtual address the AP's tables map.
-//   64-bit, in the image (`x86_ap_start64_high`, .text.x86_ap): the boot
-//            CPU's early IDT (boot.S's `x86_early_idtr`: a fault prints
-//            `[EARLY-TRAP]` and parks this CPU), then its
-//            CR3/CR4/EFER/CR0, GDT, CS/SS and IDT from X86_AP_BOOT
-//            (published by `smp::hart_start` before the SIPI); then ack
-//            (arg + 1) and jump to `entry` with %rdi = arg. `entry` sets the
-//            stack.
 
 .pushsection .rodata.x86_ap_trampoline, "a"
 .balign 16
@@ -38,10 +11,7 @@ x86_ap_trampoline_start:
     cld
     movw %cs, %ax
     movw %ax, %ds
-    // This page's address (CS << 4), kept in EBP across the mode switches:
-    // the stages address their parameters off it. An AP wakes with ESP = 0,
-    // and paging is off through the 32-bit stage, so no `call`/`push` may run
-    // before the 64-bit hop's stack is set.
+    // ESP is 0 and paging is off, so no `call` or `push` until the 64-bit stack exists.
     movzwl %ax, %ebp
     shll $4, %ebp
     lgdtl x86_ap_tr_gdtr - x86_ap_trampoline_start
@@ -50,7 +20,7 @@ x86_ap_trampoline_start:
     movl %eax, %cr0
     ljmpl *x86_ap_tr_far32 - x86_ap_trampoline_start
 
-// The parameter block (patched by `smp::install`; zero in the image).
+// Patched by `smp::install`. Zero in the image.
 .balign 8
 .globl x86_ap_tr_gdtr, x86_ap_tr_far32, x86_ap_tr_far64, x86_ap_tr_cr3, x86_ap_tr_la57
 x86_ap_tr_gdtr:                         // limit; base = this page + (gdt - start)
@@ -85,9 +55,7 @@ x86_ap_start32:
     movw %ax, %ss
     movl %cr4, %eax
     orl $(1 << 5), %eax                 // PAE
-    // CR4.LA57 cannot change in long mode: an AP joins a 5-level boot CPU
-    // with LA57 set here and a PML5 above its first PML4 (the CR3 parameter).
-    // The parameters are at EBP (this page) + their offset in it.
+    // CR4.LA57 cannot change in long mode, so a 5-level AP sets it here.
     cmpl $0, (x86_ap_tr_la57 - x86_ap_trampoline_start)(%ebp)
     je 2f
     orl $(1 << 12), %eax                // LA57
@@ -106,8 +74,7 @@ x86_ap_start32:
 .code64
 .globl x86_ap_start64
 x86_ap_start64:
-    // At this page's 1:1 address: go to the image's link address before the
-    // kernel's CR3, which maps no low RAM.
+    // Leave this page before the kernel CR3, which maps no low RAM.
     movabsq $x86_ap_start64_high, %rax
     jmpq *%rax
 x86_ap_trampoline_end:
@@ -117,13 +84,11 @@ x86_ap_trampoline_end:
 .code64
 .globl x86_ap_start64_high
 x86_ap_start64_high:
-    // A SIPI leaves RSP 0: the far return below needs a stack. One AP runs
-    // this at a time (the boot CPU waits for its ack, written after the
-    // last push), and `_secondary_start` loads the CPU's own stack first.
+    // A SIPI leaves RSP 0, and the far return below needs a stack. One shared stack is safe:
+    // one AP runs this at a time, since the boot CPU waits for the ack written after the last push.
     leaq X86_AP_STACK_TOP(%rip), %rsp
     lidt x86_early_idtr(%rip)
     leaq X86_AP_BOOT(%rip), %rsi
-    // The kernel's own tables and control state, as the boot CPU runs.
     movq {off_cr3}(%rsi), %rax
     movq %rax, %cr3
     movq {off_cr4}(%rsi), %rax
@@ -136,7 +101,6 @@ x86_ap_start64_high:
     movq %rax, %cr0
     lgdt {off_gdtr}(%rsi)
     lidt {off_idtr}(%rsi)
-    // Reload CS through a far return, then the data segments.
     pushq {off_cs}(%rsi)
     leaq 1f(%rip), %rax
     pushq %rax

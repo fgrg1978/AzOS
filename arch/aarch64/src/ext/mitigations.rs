@@ -1,46 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Arm speculation mitigations (`A64_MIT_*`): ID registers first, MIDR tables
-//! only where no register bit exists, then what the firmware offers.
-//!
-//! Per core: `boot.S` runs this on every CPU, so a big.LITTLE part is judged
-//! from that core's own MIDR and ID registers.
-//!
-//! | bug (Kconfig)               | the CPU / firmware says                 | the kernel                  |
-//! |-----------------------------|-----------------------------------------|-----------------------------|
-//! | Spectre v2 (`SPECTRE_V2`)   | `ID_AA64PFR0_EL1.CSV2` >= 1: isolated   | nothing to do               |
-//! |                             | no CSV2, in-order core (A35/53/55/510)  | not affected                |
-//! |                             | no CSV2, firmware: WORKAROUND_1 = 1     | not affected                |
-//! |                             | no CSV2, any other                      | firmware call at entry: OPEN|
-//! | Spectre v4 (`SSB`)          | in-order core (A35/53/55/510)           | not affected                |
-//! |                             | `ID_AA64PFR1_EL1.SSBS` >= 1             | `PSTATE.SSBS` = 0: MITIGATED|
-//! |                             | firmware: WORKAROUND_2 = 0              | call once per CPU: MITIGATED|
-//! |                             | firmware: WORKAROUND_2 = 1 / -2         | not affected                |
-//! |                             | no SSBS, no firmware workaround         | OPEN                        |
-//! | Spectre-BHB (`BHB`)         | `ID_AA64MMFR1_EL1.ECBHB` >= 1           | hardware clears it          |
-//! |                             | `ID_AA64ISAR2_EL1.CLRBHB` >= 1          | `clrbhb` at entry: OPEN     |
-//! |                             | MIDR in the k-loop table                | k branches at entry: OPEN   |
-//! |                             | unlisted, firmware: WORKAROUND_3 = 0    | firmware call at entry: OPEN|
-//! |                             | unlisted, WORKAROUND_3 = -2 / absent    | not affected                |
-//! |                             | anything else                           | not affected                |
-//!
-//! OPEN: no mitigation in this tree. `probe` prints vulnerable; `require`
-//! refuses the boot (a secondary powers off). The three OPEN rows run on
-//! every EL0 entry (`ARCH_WORKAROUND_1`, `clrbhb`, the BHB loop or
-//! `ARCH_WORKAROUND_3`) and are not in `trap_entry.S` yet. "Firmware offers
-//! it" and "nothing to call" are different gaps.
-//!
-//! [`apply_this_cpu`], once per CPU: `PSTATE.SSBS` = 0 where FEAT_SSBS exists
-//! (a load must not bypass an older store; EL0 starts at 0 and the bit is not
-//! exposed), else `SMCCC_ARCH_WORKAROUND_2(1)`, left on for the life of the PE.
-//!
-//! The firmware is asked only when a core needs a workaround and has no bit,
-//! and only after `PSCI_FEATURES`: QEMU's PSCI shim treats any other id as an
-//! undefined instruction.
-//!
-//! MIDR lists follow Linux `proton-pack.c` (`spectre_v2_safe_list`,
-//! `spectre_v4_safe_list`, `spectre_bhb_loop_affected`), Arm cores only. A
-//! core on no list reads as unaffected by BHB. The host tests pin the tables.
+//! ID registers first, MIDR tables only where no bit exists, then firmware. Each core is judged from its own registers.
 
 use azos_arch_api::isa::ExtPolicy;
 
@@ -103,9 +63,7 @@ const fn in_order(implementer: u8, part: u16) -> bool {
     false
 }
 
-/// `SMCCC_VERSION`.
 pub const SMCCC_VERSION: u32 = 0x8000_0000;
-/// `SMCCC_ARCH_FEATURES`.
 pub const SMCCC_ARCH_FEATURES: u32 = 0x8000_0001;
 /// `SMCCC_ARCH_WORKAROUND_1`: invalidate the branch predictor (Spectre v2).
 pub const SMCCC_ARCH_WORKAROUND_1: u32 = 0x8000_8000;
@@ -116,7 +74,6 @@ pub const SMCCC_ARCH_WORKAROUND_3: u32 = 0x8000_3FFF;
 /// `SMCCC_VERSION` 1.1: the first with `SMCCC_ARCH_FEATURES`.
 pub const SMCCC_1_1: i32 = 0x1_0001;
 
-/// What the firmware says about one workaround.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum FwState {
     /// Not asked: this core needs no workaround, or has a register bit for it.
@@ -141,14 +98,10 @@ impl FwState {
     }
 }
 
-/// The three workarounds [`FwState`] is asked about.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Workaround {
-    /// `ARCH_WORKAROUND_1`.
     Wa1,
-    /// `ARCH_WORKAROUND_2`.
     Wa2,
-    /// `ARCH_WORKAROUND_3`.
     Wa3,
 }
 
@@ -162,12 +115,7 @@ impl Workaround {
     }
 }
 
-/// `SMCCC_ARCH_FEATURES(workaround)`'s return value `ret` (w0), as Linux reads
-/// it: 0 implemented and required; WORKAROUND_1 and 2 return 1 for "implemented,
-/// this PE is not affected"; WORKAROUND_2 and 3 return -2 (`NOT_REQUIRED`);
-/// everything else, -1 (`NOT_SUPPORTED`) included, is absent. A value the
-/// specification does not define for that workaround reads as absent, never as
-/// "not affected".
+/// 0: required. Wa1 and Wa2 return 1, Wa2 and Wa3 return -2, for not affected. Anything else, including -1, is absent.
 pub const fn fw_state(w: Workaround, ret: i32) -> FwState {
     match (w, ret) {
         (_, 0) => FwState::Offered,
@@ -191,11 +139,8 @@ pub struct Firmware {
 pub struct Probe {
     pub implementer: u8,
     pub part: u16,
-    /// ID_AA64PFR0_EL1.
     pub pfr0: u64,
-    /// ID_AA64PFR1_EL1.
     pub pfr1: u64,
-    /// ID_AA64MMFR1_EL1.
     pub mmfr1: u64,
     /// ID_AA64ISAR2_EL1 (reads 0 on a core that predates it).
     pub isar2: u64,
@@ -229,7 +174,6 @@ impl Probe {
     }
 }
 
-/// The three choices.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Policies {
     pub spectre_v2: ExtPolicy,
@@ -237,15 +181,11 @@ pub struct Policies {
     pub bhb: ExtPolicy,
 }
 
-/// The workarounds whose firmware answer would change a verdict for `pr` under
-/// `pol`, in [`Workaround`] order (1, 2, 3). Pure: [`query_firmware`] asks
-/// exactly these, and a core with every bit it needs asks none.
+/// Which firmware answers would change a verdict, in workaround order. A core with every bit it needs asks none.
 pub const fn wants(pr: &Probe, pol: &Policies) -> [bool; 3] {
     let wa1 = !matches!(pol.spectre_v2, ExtPolicy::Never) && !pr.csv2() && !pr.in_order();
     let wa2 = !matches!(pol.ssb, ExtPolicy::Never) && !pr.in_order() && !pr.ssbs();
-    // Only a core on no loop list: a listed core is affected whatever the
-    // firmware says (Linux asks the firmware only after the lists), and the
-    // firmware may know a core the table has never seen.
+    // A listed core is affected whatever the firmware says. Ask only when the loop table has no `k`.
     let wa3 = !matches!(pol.bhb, ExtPolicy::Never)
         && !pr.ecbhb()
         && !pr.clrbhb()
@@ -253,7 +193,6 @@ pub const fn wants(pr: &Probe, pol: &Policies) -> [bool; 3] {
     [wa1, wa2, wa3]
 }
 
-/// One bug's outcome.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verdict {
     /// Choice `n`: not looked at, nothing done.
@@ -399,9 +338,7 @@ pub fn probe() -> Probe {
     }
 }
 
-/// [`probe`], then the firmware's answers for what [`wants`] says matters.
-/// Needs the PSCI conduit ([`crate::firmware::conduit`]) to be the right one:
-/// on the boot CPU only after `smp_probe` selected it.
+/// [`probe`] plus firmware answers. The boot CPU calls this only after `smp_probe` picked the conduit.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn probe_with_firmware(pol: &Policies) -> Probe {
     let mut pr = probe();
@@ -409,10 +346,7 @@ pub fn probe_with_firmware(pol: &Policies) -> Probe {
     pr
 }
 
-/// Ask the firmware about the workarounds in `want` (see [`wants`]). Nothing
-/// is sent when `want` is all false. `PSCI_FEATURES(SMCCC_VERSION)` goes
-/// first, the one discovery call a PSCI-only shim (QEMU) understands: without
-/// an answer there, or a version below 1.1, every asked workaround is absent.
+/// `PSCI_FEATURES(SMCCC_VERSION)` first: QEMU's PSCI shim treats any other id as undefined. Below 1.1, every asked workaround is absent.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn query_firmware(want: [bool; 3]) -> Firmware {
     use crate::firmware::{features, psci_call};
@@ -441,17 +375,11 @@ pub fn query_firmware(want: [bool; 3]) -> Firmware {
     }
 }
 
-/// Write this CPU's controls for the verdicts in `r`: `PSTATE.SSBS` = 0 now and
-/// for every exception entry (`SCTLR_EL1.DSSBS` = 0) where the core has
-/// FEAT_SSBS, or `ARCH_WORKAROUND_2(1)` where the firmware does it. Idempotent,
-/// so the boot CPU runs it twice: from boot.S with the register-only report
-/// (no conduit yet), and from the boot hooks with the firmware's answers.
+/// `PSTATE.SSBS` = 0 and `SCTLR_EL1.DSSBS` = 0, or `ARCH_WORKAROUND_2(1)`. Idempotent: boot.S has no conduit yet, so the boot CPU runs it again later.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn apply_this_cpu(r: &Report) {
     if r.clear_ssbs {
-        // SAFETY: only reached when ID_AA64PFR1_EL1.SSBS said FEAT_SSBS, so the
-        // PSTATE form `MSR SSBS, #imm` exists (the register form is FEAT_SSBS2,
-        // SSBS == 2, and is UNDEFINED at 1) and DSSBS is not RES0.
+        // SAFETY: ID_AA64PFR1_EL1.SSBS said FEAT_SSBS, so `MSR SSBS, #imm` exists (the register form is FEAT_SSBS2 and UNDEFINED at SSBS == 1) and DSSBS is not RES0.
         unsafe {
             core::arch::asm!(
                 ".arch_extension ssbs",

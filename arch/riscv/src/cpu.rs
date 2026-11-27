@@ -18,8 +18,7 @@ pub fn hart_id() -> usize {
     id
 }
 
-/// Monotonic `rdtime`. Same timebase `set_timer` programs, so a deadline
-/// needs no conversion. Units are platform-defined.
+/// Monotonic `rdtime`, the same timebase `set_timer` programs. Units are platform-defined.
 #[inline(always)]
 pub fn now_ticks() -> u64 {
     let t: u64;
@@ -27,19 +26,13 @@ pub fn now_ticks() -> u64 {
     t
 }
 
-/// Does `time` complete without a trap into S-mode? Boot hart, once.
-///
-/// U-mode reads it when `mcounteren.TM` (firmware) and `scounteren.TM`
-/// (this kernel) allow it. A hart with no `time` CSR is answered by OpenSBI
-/// from `mtime` in M-mode. What neither serves reaches S-mode as illegal,
-/// which this private-`stvec` probe sees.
+/// Does `time` complete without trapping to S-mode? Boot hart, once. A miss reaches this private `stvec`.
 pub fn time_readable() -> bool {
-    // SAFETY: the routine installs its own stvec with interrupts off and
-    // restores both; it reads one CSR; no memory.
+    // SAFETY: the routine installs its own stvec with interrupts off and restores both. It reads one CSR and no memory.
     unsafe { azos_time_probe() != 0 }
 }
 
-// a0 = 1 if `time` read, 0 if it trapped. SIE off, private stvec.
+// a0 = 1 if `time` read, 0 if it trapped.
 core::arch::global_asm!(
     ".pushsection .text.azos_time_probe, \"ax\"",
     ".globl azos_time_probe",
@@ -78,12 +71,10 @@ pub fn read_satp() -> usize {
 /// Install `val` in `satp` and flush this hart's TLB. Publishes the root first.
 #[inline(always)]
 pub fn write_satp(val: usize) {
-    // percpu-hint: callers run with interrupts off (switch, exec install, boot): the published record and the csrw are one hart
+    // percpu-hint: callers run with interrupts off, so the published record and the csrw are one hart.
     let hart = hart_id();
     crate::tlb::publish(hart, val);
-    // Installed outside `azos_sched::asid::prepare_switch`: the hart's TLB
-    // generation is unknown from here on, so its next user switch flushes
-    // (Kconfig `TLB_RETAIN`; nothing with it off).
+    // Outside `prepare_switch` the hart's TLB generation is unknown, so the next user switch flushes under `TLB_RETAIN`.
     azos_arch_api::tlb_gen::mark_stale(hart);
     unsafe {
         core::arch::asm!(
@@ -120,9 +111,7 @@ pub fn sfence_vma_addr_asid(vaddr: usize, asid: usize) {
 #[inline(always)]
 pub fn read_sstatus() -> usize {
     let val: usize;
-    // A compiler barrier on purpose (no `nomem`): `sstatus` holds `SIE`, and
-    // no memory access may move across an interrupt-mask change. The
-    // `irq-nomem-canary` arm exists only for the gate's `irq order` canary.
+    // No `nomem`: `sstatus` holds `SIE`, so no memory access may cross this. The `irq-nomem-canary` arm exists only for the gate's `irq order` canary.
     #[cfg(not(feature = "irq-nomem-canary"))]
     unsafe { core::arch::asm!("csrr {}, sstatus", out(reg) val) };
     #[cfg(feature = "irq-nomem-canary")]
@@ -181,9 +170,7 @@ pub fn clear_sip_ssip() {
 pub const SSTATUS_SIE: usize = 1 << 1;
 pub const SSTATUS_SPIE: usize = 1 << 5;
 pub const SSTATUS_SPP: usize = 1 << 8;
-/// `sstatus.SUM` (bit 18). Left 0: S-mode faults on every `U=1` PTE.
-/// `copy_*` uses the kernel `phys_to_virt` window, so a raw ring-3 VA is
-/// what this catches. Same protection as aarch64 `PAN=1`, opposite polarity.
+/// `sstatus.SUM` (bit 18). Left 0: S-mode faults on a `U=1` PTE. Same idea as aarch64 `PAN=1`, opposite polarity.
 pub const SSTATUS_SUM: usize = 1 << 18;
 /// `sstatus.MXR` (bit 19). Left 0: a load from an execute-only page faults.
 pub const SSTATUS_MXR: usize = 1 << 19;
@@ -196,18 +183,13 @@ const SSTATUS_VS_INITIAL: usize = 1 << 9;
 const SSTATUS_FS_MASK: usize = crate::user_fp::SSTATUS_FS_MASK as usize;
 const SSTATUS_FS_INITIAL: usize = crate::user_fp::SSTATUS_FS_INITIAL as usize;
 
-/// What every hart clears in `sstatus` at its first instruction (`boot.S`),
-/// whatever firmware left there: interrupts masked, no access to user pages,
-/// no MXR, F/D and vector state Off. `user_fp` turns FS on around its own
-/// instructions.
+/// Cleared in `sstatus` at the hart's first instruction, whatever firmware left. `user_fp` turns FS on around its own instructions.
 pub const SSTATUS_ENTRY_CLEAR: usize = SSTATUS_SIE
     | SSTATUS_SUM
     | SSTATUS_MXR
     | SSTATUS_FS_MASK
     | SSTATUS_VS_MASK;
-/// Then sets: the `rvv` kernel runs vector code (`fp.rs`,
-/// `context_switch_rvv.S`) without turning VS on around it, and its vector
-/// floating-point instructions need FS on as well.
+/// With `rvv`, vector code runs without turning VS on around it, and vector FP needs FS on too.
 pub const SSTATUS_ENTRY_SET: usize = if cfg!(feature = "rvv") { SSTATUS_VS_INITIAL | SSTATUS_FS_INITIAL } else { 0 };
 
 /// Sets `sstatus.SUM` for its lifetime (`csrs`/`csrc`, cleared on drop).
@@ -236,9 +218,7 @@ pub const SIE_SSIE: usize = 1 << 1;
 pub const SIE_STIE: usize = 1 << 5;
 pub const SIE_SEIE: usize = 1 << 9;
 
-// Numeric addresses: the `siselect`/`sireg`/`stopei` mnemonics need Ssaia,
-// which this build's RUSTFLAGS do not enable. The only caller is `imsic`,
-// after the DTB named a `riscv,imsics` group.
+// Numeric addresses: the `siselect`/`sireg`/`stopei` mnemonics need Ssaia, which this build's RUSTFLAGS do not enable.
 
 /// `siselect`.
 pub const CSR_SISELECT: usize = 0x150;
@@ -252,9 +232,7 @@ pub const TOPEI_ID_SHIFT: u32 = 16;
 /// Identity mask after the shift (11 bits).
 pub const TOPEI_ID_MASK: u32 = 0x7ff;
 
-/// Select the IMSIC register for the next [`read_sireg`] / [`write_sireg`].
-/// No handler here writes `siselect` (claim uses `stopei`), so a trap in
-/// between leaves the selection intact.
+/// No handler here writes `siselect` (claim uses `stopei`), so a trap in between leaves the selection intact.
 #[inline(always)]
 pub fn write_siselect(val: usize) {
     unsafe { core::arch::asm!("csrw 0x150, {}", in(reg) val, options(nostack)) };

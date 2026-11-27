@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for `azos_arch_api::kaslr`: the slide choice (alignment,
-//! range, uniform coverage, every aarch64 granule), the policy outcomes, the
-//! relocation walk on a synthetic image for each ISA's relative type, and the
-//! device-tree seed. Each ISA's layout numbers and boot tables are tested in
-//! the `*_layout` modules at the end (the real `mmu` sources, pulled in by
-//! path).
-//!
-//! Run with:  cd tests/host/kaslr-tests && cargo test
+//! Slide choice, relocation walk, and the device-tree seed.
 
 #![cfg(test)]
 
@@ -154,7 +147,6 @@ fn entropy_sources_mix() {
     assert_eq!(mix(Some(7), Some(7)), Some(0), "xor, by design: independence is assumed");
 }
 
-// ── relocations ────────────────────────────────────────────────────────
 
 /// A synthetic image: 64 bytes at link address 0xFFFF_FF80_4008_0000 with
 /// three pointer words, and the `.rela.dyn` that fixes them.
@@ -250,7 +242,6 @@ fn out_of_image_and_malformed_tables_are_refused() {
     assert_eq!(r, Err(RelocError::OutsideImage { index: 0 }));
 }
 
-// ── the device-tree seed ───────────────────────────────────────────────
 
 /// A minimal FDT: / { chosen { kaslr-seed = <seed>; bootargs = "x"; }; soc { kaslr-seed = <8 bytes>; }; }
 fn fdt(seed: u64, seed_len: u32, chosen_name: &str) -> Vec<u8> {
@@ -354,7 +345,6 @@ fn a_damaged_or_foreign_blob_gives_none_without_reading_outside_it() {
 }
 
 
-// ── the device-tree seeds, both properties ───────────────────────────────
 
 /// / { chosen { <props> }; } with the given (name, data) properties.
 fn fdt_props(props: &[(&str, &[u8])], chosen_name: &str) -> Vec<u8> {
@@ -466,7 +456,6 @@ fn a_tree_damaged_after_the_seed_still_returns_what_was_erased() {
     assert!(saw_erased, "the property was complete in at least one truncation");
 }
 
-// ── plan, overlap, the table bounds ──────────────────────────────────────
 
 #[test]
 fn the_tree_is_measured_by_its_header_not_by_the_window() {
@@ -575,11 +564,7 @@ fn every_failure_says_why() {
     assert_ne!(empty, Failure::Relocation(RelocError::TableSize).text());
 }
 
-// ── the aarch64 layout ─────────────────────────────────────────────────────
-//
-// `arch/aarch64/src/mmu/mod.rs` is pure arithmetic and pulled by
-// path, as the other aarch64 host suites do; its `kaslr` submodule is the code
-// under test.
+
 #[allow(dead_code)]
 #[path = "../../../../arch/aarch64/src/mmu/mod.rs"]
 mod aarch64_mmu;
@@ -711,11 +696,7 @@ mod aarch64_layout {
     }
 }
 
-// ── the riscv64 layout and boot root ──────────────────────────────────────
-//
-// `arch/riscv/src/mmu.rs` is pure Sv39 arithmetic and pulled by
-// path, as `tests/host/arch-tests` does; its `kaslr` submodule is the code
-// under test (the boot half, `kaslr_boot`, is bare-metal only).
+
 #[allow(dead_code)]
 #[path = "../../../../arch/riscv/src/mmu.rs"]
 mod riscv_mmu;
@@ -859,10 +840,7 @@ mod riscv64_layout {
     }
 }
 
-// ── the x86_64 layout and the image page directory ───────────────────────
-//
-// `arch/x86_64/src/mmu.rs` is pure paging arithmetic and pulled by
-// path; `kaslr` is the code under test.
+
 #[allow(dead_code)]
 #[path = "../../../../arch/x86_64/src/mmu.rs"]
 mod x86_mmu;

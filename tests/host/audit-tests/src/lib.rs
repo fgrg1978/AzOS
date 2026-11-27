@@ -1,16 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The auditor contract's SDK (`userspace/lib/audit`) over a security ring
-//! laid out by the same code the kernel lays it out with
-//! (`azos_rings::region::record`), and over a frozen image of one: the bytes
-//! a vendor's auditor built against this version of the contract reads.
-//!
-//! **Canaries.** `canary-audit-format-unchecked` (the reader opens a ring of
-//! any format): `a_ring_of_another_major_is_refused_by_name` red;
-//! `canary-audit-unknown-class-drop` (an event of an unknown class is not
-//! decoded): `a_later_minor_is_read_and_its_additions_kept` red;
-//! `canary-trust-claim-skipped` (an unknown trust claim is read as if it were
-//! not there): `an_unknown_trust_claim_is_refused_not_skipped` red.
+//! `canary-audit-format-unchecked`: `a_ring_of_another_major_is_refused_by_name` red.
+//! `canary-audit-unknown-class-drop`: `a_later_minor_is_read_and_its_additions_kept` red.
+//! `canary-trust-claim-skipped`: `an_unknown_trust_claim_is_refused_not_skipped` red.
 
 #![cfg(test)]
 
@@ -22,7 +14,6 @@ use azos_audit::{decode, Class, FormatError, OpenError, Reader, Record, Step, Ve
 use azos_rings::region::record::{Envelope, Head, Layout, Region, RingSpec, CLOCK_TIMEBASE, ENV_BYTES, HDR_BYTES};
 use azos_seclog::{kind, Event, Held, Image, Loss, CLASSES, EVENT_HIGH_VALUE, PAYLOAD};
 
-/// The major the ring's descriptor names.
 const MAJOR: u8 = FORMAT.major as u8;
 
 const SECURITY: u8 = azos_rings::region::record::SOURCE_SECURITY;
@@ -32,8 +23,7 @@ const KLOG: u8 = azos_rings::region::record::SOURCE_KLOG;
 #[derive(Clone, Copy)]
 struct Page([u8; 4096]);
 
-/// A security segment as the kernel grants it (`MemObj klog.sec`): a region
-/// of the one ring, of `entries` slots and records of `format`.
+/// One security ring, the shape the kernel grants as `MemObj klog.sec`.
 struct Seg {
     _mem: Vec<Page>,
     region: Region,
@@ -71,8 +61,6 @@ fn event(id: u64, class: azos_seclog::Class) -> Vec<u8> {
         .to_vec()
 }
 
-/// Every record the reader hands out until the ring is empty: `(step,
-/// sequence number, kind)`.
 fn drain(r: &mut Reader) -> Vec<(Step, u64, u16)> {
     let (mut env, mut p, mut out) = (Envelope::default(), [0u8; PAYLOAD], Vec::new());
     loop {
@@ -84,8 +72,6 @@ fn drain(r: &mut Reader) -> Vec<(Step, u64, u16)> {
     }
 }
 
-/// Two readers of one ring: each reads every record with its own cursor,
-/// and neither moves the other or writes the ring.
 #[test]
 fn two_readers_each_read_every_record_with_their_own_cursor() {
     let s = segment(MAJOR, 8);
@@ -100,8 +86,6 @@ fn two_readers_each_read_every_record_with_their_own_cursor() {
     assert_eq!((a.cursor(), b.cursor()), (4, 4));
 }
 
-/// A reader the producers lap is told which records it lost and reads on
-/// from the oldest one left: its own loss, said once, never hidden.
 #[test]
 fn a_lapped_reader_is_told_where_and_how_many() {
     let s = segment(MAJOR, 8);
@@ -114,10 +98,6 @@ fn a_lapped_reader_is_told_where_and_how_many() {
     assert_eq!(got[1..].iter().map(|r| r.1).collect::<Vec<_>>(), (12..20).collect::<Vec<_>>());
 }
 
-/// The records' format is named by the ring's descriptor and checked once,
-/// when the reader opens: a ring of another major, later or earlier, gives
-/// no reader and the refusal names the surface and both versions; a region
-/// without a security ring gives none either.
 #[test]
 fn a_ring_of_another_major_is_refused_by_name() {
     assert_eq!(FORMAT, Version::new(1, 0));
@@ -141,13 +121,10 @@ fn a_ring_of_another_major_is_refused_by_name() {
     assert_eq!(Reader::open(&region).err(), Some(OpenError::NoRing));
 }
 
-/// A record a producer claimed and has not finished holds the reader at it;
-/// the reader may give up on it and read on.
 #[test]
 fn an_unfinished_record_holds_the_reader_until_it_skips_it() {
     let s = segment(MAJOR, 8);
-    // A producer claimed record 0 and has not stored it: the ring's head (its
-    // first word, behind the region's header) moved, the slot's stamp did not.
+    // Claimed but not stored: the head moved, the slot stamp did not.
     // SAFETY: inside the test's region; the head is 8-aligned.
     unsafe { &*(s._mem.as_ptr().cast::<u8>().add(HDR_BYTES) as *const std::sync::atomic::AtomicU64) }
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -163,10 +140,6 @@ fn an_unfinished_record_holds_the_reader_until_it_skips_it() {
     assert_eq!(seen, [1], "a pass over the ring passes the unfinished record over");
 }
 
-/// What a kernel of a later minor of the same major writes: a class this
-/// build does not know (with its high-value flag), a kind it does not know,
-/// records with bytes appended, a count in the last class slot. Each is read
-/// and kept.
 #[test]
 fn a_later_minor_is_read_and_its_additions_kept() {
     let mut e = event(5, azos_seclog::Class::Camera);
@@ -201,7 +174,6 @@ fn a_later_minor_is_read_and_its_additions_kept() {
     }
     let img = Image { digest: [7; 32], package: [0; 32], basis: 1, topology_row_id: 3 };
     assert_eq!(decode(kind::IMAGE, &img.encode()), Record::Image(img));
-    // This build's own records decode as the strict decoders do.
     let ours = event(6, azos_seclog::Class::Microphone);
     assert!(matches!(decode(kind::EVENT, &ours), Record::Event(e) if e.class == Class::Known(azos_seclog::Class::Microphone)));
     let mut loss = Loss { first: 1, count: 2, by_class: [0; CLASSES], sink_alive: false };
@@ -210,9 +182,6 @@ fn a_later_minor_is_read_and_its_additions_kept() {
     assert!(matches!(decode(kind::ANCHOR, &[1, 0, 0]), Record::Opaque { kind: kind::ANCHOR, .. }), "a record too short for its kind is kept, not dropped");
 }
 
-/// A trust claim this build does not know is refused and kept, never read as
-/// if it were not there: a seal with a flag a later minor adds, a kind
-/// marked critical.
 #[test]
 fn an_unknown_trust_claim_is_refused_not_skipped() {
     let mut seal = [0u8; azos_seclog::Seal::LEN];
@@ -221,8 +190,7 @@ fn an_unknown_trust_claim_is_refused_not_skipped() {
     assert_eq!(decode(kind::CRITICAL | 0x40, b"claim"), Record::Refused { kind: kind::CRITICAL | 0x40, bytes: b"claim" });
 }
 
-/// The contract's numbers: what a vendor's auditor compiled against version
-/// 1 of the contract relies on. A change here is a new version, not an edit.
+/// A change here is a new contract version.
 #[test]
 fn the_contracts_numbers_are_frozen() {
     assert_eq!(CONTRACT_VERSION, 1);
@@ -242,8 +210,7 @@ fn the_contracts_numbers_are_frozen() {
     assert_eq!((CLASSES, Event::LEN, Image::LEN, Loss::LEN, Held::LEN, EVENT_HIGH_VALUE), (32, 60, 69, 145, 160, 1));
 }
 
-/// The non-zero bytes of a security segment of 4 slots holding one camera
-/// event, as version 1 of the contract lays them out: `(offset, bytes)`.
+/// Non-zero bytes of a 4-slot segment with one camera event: `(offset, bytes)`.
 const FROZEN: &[(usize, &[u8])] = &[
     // Region header: "REC1", layout 1, one ring, 1000 ticks a second.
     (0, b"REC1"),
@@ -261,8 +228,7 @@ const FROZEN: &[(usize, &[u8])] = &[
     (256, &[2]),
     (272, &[7]),
     (281, &[4, 1, 0, 60, 0, 1]),
-    // The event: id 5, subject 9, rule 3, verdict 1, class 2, flags 1 (high
-    // value), n 1 2 3, image 0xfeed, row 4, parent 0x21, Domain 0x0003_0009.
+    // Event: id 5, subject 9, rule 3, verdict 1, class 2, high-value, n 1 2 3, image 0xfeed, row 4, parent 0x21.
     (288, &[5]),
     (296, &[9, 0, 0, 0, 3, 1, 2, 1]),
     (304, &[1]),
@@ -280,8 +246,6 @@ fn frozen() -> Vec<u8> {
     b
 }
 
-/// The frozen image is what this build writes, byte for byte, and what it
-/// reads: the contract's layout has not moved under a vendor.
 #[test]
 fn the_frozen_segment_is_written_and_read_by_this_build() {
     let s = segment(MAJOR, 4);

@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The relocation walk against ELF files: a synthetic one built here, and the
-//! real kernel when `AZOS_KASLR_ELF` names one.
-//!
-//! The boot never parses an ELF (`boot.S` hands the relocation table's bounds
-//! to Rust as two addresses); this minimal reader exists so the walk can be
-//! run on the bytes the linker produced, the way `llvm-objcopy -O binary`
-//! lays them out (by physical address), and so a synthetic image has the same
-//! shape: loaded segments, a `.rela.dyn` section, a link address that differs
-//! from the load address.
+//! The boot never parses an ELF. This reader lays the linker's bytes out by physical address so the walk can run on them.
 
 use azos_arch_api::kaslr::*;
 
@@ -53,7 +45,6 @@ pub fn flatten(elf: &[u8]) -> Flat {
         let at = (paddr - lo) as usize;
         bytes[at..at + filesz].copy_from_slice(&elf[off..off + filesz]);
     }
-    // The link address of the lowest-loaded byte: its segment's vaddr.
     let link_start = segs.iter().find(|s| s.2 == lo).map(|s| s.1).unwrap();
 
     let sh = |i: usize| shoff + i * shentsize;
@@ -96,9 +87,7 @@ pub fn symbol(elf: &[u8], name: &str) -> Option<u64> {
     None
 }
 
-/// Build a small ELF64 with one PT_LOAD at `vaddr` loaded at `paddr`, holding
-/// `body` (the image bytes, first at `vaddr`), and a `.rela.dyn` section over
-/// the bytes `[rela_at, rela_at + rela_len)` of the body.
+/// One PT_LOAD of `body` at `vaddr`/`paddr`, and a `.rela.dyn` over `[rela_at, rela_at + rela_len)`.
 pub fn synthetic_elf(vaddr: u64, paddr: u64, body: &[u8], rela_at: usize, rela_len: usize) -> Vec<u8> {
     let shstr = b"\0.rela.dyn\0.shstrtab\0";
     let file_body_off = 0x1000usize;
@@ -157,8 +146,6 @@ fn relocate(flat: &mut Flat, delta: u64, ty: u32) -> Result<usize, RelocError> {
 
 fn word(b: &[u8], at: usize) -> u64 { u64le(b, at) }
 
-/// A synthetic image shaped like the kernel: code, a table of pointers into
-/// the image, a RELA table, and a zero tail (bss/stack).
 fn kernel_shaped() -> (Vec<u8>, u64, u64, Vec<(usize, u64)>) {
     const LINK: u64 = 0xFFFF_FF80_4008_0000;
     const PHYS: u64 = 0x4008_0000;
@@ -196,7 +183,6 @@ fn a_synthetic_elf_relocates_to_a_slid_base() {
     for &(off, addend) in &slots {
         let w = word(&flat.bytes, off);
         assert_eq!(w, addend.wrapping_add(delta), "word at {off:#x}");
-        // The property that makes the image run: the pointer lands in the SLID image.
         assert!(w >= image_va && w < image_va + flat.bytes.len() as u64, "{w:#x} is inside the slid image");
     }
 }
@@ -223,13 +209,7 @@ fn the_walk_rejects_another_isas_relocation_type() {
     );
 }
 
-/// The real kernel, when the gate (or a developer) names it:
-/// `AZOS_KASLR_ELF=<elf> AZOS_KASLR_ISA=<aarch64|riscv64|x86_64>` (default
-/// aarch64), e.g. an image `tools/image/kaslr_image.sh <isa> slid` built.
-/// A position-independent kernel link must hold nothing but the ISA's
-/// `R_*_RELATIVE`, every entry inside the image, and every relocated pointer
-/// must land inside the slid image. Skipped (and says so) when unset; fails
-/// when the ELF is not a position-independent link (no `.rela.dyn`).
+/// Skipped unless `AZOS_KASLR_ELF` is set. `AZOS_KASLR_ISA` defaults to aarch64.
 #[test]
 fn the_real_kernel_relocates_cleanly_at_several_bases() {
     let Ok(path) = std::env::var("AZOS_KASLR_ELF") else {

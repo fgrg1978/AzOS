@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Deep idle on aarch64: which `arm,psci-suspend-param` the idle seam may hand
-//! to PSCI `CPU_SUSPEND`, and what it does with the answer.
-//!
-//! The mistake that matters is silent in the bad direction: a power-down state
-//! entered by a kernel with no resume path wakes the CPU at the entry point
-//! with the MMU off and its context gone, and every other test still passes.
-//! StateType is bit 16 in the original `power_state` format and bit 30 in the
-//! extended one, so the decode is pinned on a value that is a power-down in one
-//! format and a standby in the other.
+//! StateType is bit 16 in the original `power_state` format and bit 30 in the extended one.
 
 use crate::aarch64_firmware::*;
 use std::cell::Cell;
@@ -40,7 +32,6 @@ fn state_type_is_bit_16_originally_and_bit_30_extended() {
     assert!(!power_state_loses_context(RETENTION_ORIG, O));
     assert!(power_state_loses_context(POWERDOWN_EXT, X));
     assert!(!power_state_loses_context(RETENTION_EXT, X));
-    // The same words, read in the other format.
     assert!(!power_state_loses_context(POWERDOWN_EXT, O), "bit 30 is a StateID bit originally");
     assert!(power_state_loses_context(0x0001_0000, O));
     assert!(!power_state_loses_context(0x0001_0000, X), "bit 16 is a StateID bit when extended");
@@ -85,7 +76,6 @@ fn return_codes_classify() {
 #[test]
 fn depth_selection_falls_to_the_deepest_enterable_state_below() {
     let l = IdleLadder::EMPTY;
-    // depth 1 standby (0), depth 2 power-down, depth 3 retention.
     let mask = l.install(&[st(Some(STANDBY)), st(Some(POWERDOWN_ORIG)), st(Some(RETENTION_ORIG))], O);
     assert_eq!(mask, 0b101);
     assert_eq!(l.entry(0), None, "depth 0 is wfi");
@@ -137,7 +127,6 @@ fn enter_reports_sleep_and_falls_back_on_refusal() {
     assert!(l.enter(2, |p| { seen.set(p); PSCI_OK }));
     assert_eq!(seen.get(), 9);
     assert!(!l.enter(0, |_| panic!("depth 0 never calls the firmware")));
-    // A transient refusal waits with wfi this time and tries again next time.
     assert!(!l.enter(2, |_| PSCI_DENIED));
     assert_eq!(l.entry(2), Some(9), "DENIED does not retire the state");
 }

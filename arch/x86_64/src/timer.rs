@@ -1,36 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The clock and the per-CPU timer.
-//!
-//! **The clock** (`Cpu::now_ticks`) counts at Kconfig `TIMER_FREQ`, the
-//! rate every `N * TIMER_FREQ` timeout in the tree is written in, so it is
-//! the TSC scaled: `ticks = base_ticks + (tsc - base_tsc) * mult >> 32`
-//! (one `rdtsc`, one 64x64->128 `mul`). The TSC rate comes from
-//! [`calibrate`] (boot CPU, `timer_probe`, before the PMM): CPUID 15H when
-//! it is complete and Kconfig `X86_TSC_FREQ_CPUID` trusts it, else the
-//! hypervisor timing leaf, else measured against the HPET (Kconfig
-//! `X86_HPET`), the ACPI PM timer (FADT, Kconfig `X86_PMTIMER`) or the PIT,
-//! in that order, over `X86_TSC_CALIBRATE_MS`, else CPUID 16H's nominal base
-//! frequency. Until then the scale is 1:1; the switch keeps
-//! the clock continuous (`base_*`), and it happens once, single-threaded.
-//!
-//! **The clocksource.** The clock is the TSC only while the TSC can be
-//! trusted with time ([`encode::tsc_is_clock`], Kconfig `X86_TSC_CLOCK`):
-//! otherwise it is the *reference* ([`find_reference`]: the HPET main
-//! counter, else the ACPI PM timer), its count extended past its wraps
-//! ([`encode::extend`]) and scaled to ticks the same way. While the TSC is
-//! the clock, the `tsc-watchdog` task (Kconfig `X86_TSC_WATCHDOG`,
-//! kernel/src/entry/x86_64/ext/tsc_watchdog.rs) compares it with the
-//! reference ([`watch`]) and on a drift [`demote`]s it, as Linux's
-//! clocksource watchdog does. Either switch keeps the clock continuous and
-//! happens at most once a boot; `now_ticks` pays one load and a branch for
-//! it.
-//!
-//! **The timer** fires `TIMER_VECTOR` at a deadline in clock ticks: the
-//! TSC-deadline MSR when the CPU has it and Kconfig `X86_TSC_DEADLINE`
-//! allows it (the deadline converted back to TSC, rounded up), else the
-//! LAPIC one-shot counter, its rate measured against the TSC by
-//! [`calibrate_lapic`].
+//! `ticks = base_ticks + (tsc - base_tsc) * mult >> 32`. Rate: CPUID 15H, else the hypervisor leaf, else HPET, the ACPI PM timer or the PIT, else CPUID 16H. The switch keeps the clock continuous and happens once.
+//! While the TSC is not the clock, the reference (HPET, else the PM timer) is extended past its wraps. A drift demotes the TSC, at most once.
+//! The deadline is the TSC-deadline MSR when allowed (rounded up), else the LAPIC one-shot.
 
 #![cfg(target_arch = "x86_64")]
 
@@ -54,20 +26,16 @@ static DEADLINE_MODE: AtomicBool = AtomicBool::new(false);
 static LAPIC_HZ: AtomicU64 = AtomicU64::new(0);
 static TO_LAPIC: AtomicU64 = AtomicU64::new(0);
 
-/// The counter `now_ticks` reads (`Clocksource`). Stored with Release after
-/// the `CLK_*` words, so a reader that sees it sees them.
+/// Stored with Release after the `CLK_*` words, so a reader that sees it sees them.
 static CLOCK: AtomicU8 = AtomicU8::new(Clocksource::Tsc as u8);
-/// The reference (`Clocksource::Tsc` = none): what it is, where (the HPET
-/// block's address or the PM timer's port), its rate and its valid bits.
-/// Written once, by `calibrate`.
+/// `Clocksource::Tsc` means none. Written once, by `calibrate`.
 static REF_KIND: AtomicU8 = AtomicU8::new(Clocksource::Tsc as u8);
 static REF_AT: AtomicUsize = AtomicUsize::new(0);
 static REF_HZ: AtomicU64 = AtomicU64::new(0);
 static REF_MASK: AtomicU64 = AtomicU64::new(0);
 /// The newest extended reference count any CPU read (`encode::extend`).
 static REF_LAST: AtomicU64 = AtomicU64::new(0);
-/// The reference as the clock: `ticks = CLK_TICKS + (count - CLK_BASE) *
-/// CLK_MULT >> 32`.
+/// `ticks = CLK_TICKS + (count - CLK_BASE) * CLK_MULT >> 32`.
 static CLK_BASE: AtomicU64 = AtomicU64::new(0);
 static CLK_TICKS: AtomicU64 = AtomicU64::new(0);
 static CLK_MULT: AtomicU64 = AtomicU64::new(0);
@@ -77,10 +45,8 @@ const HPET_GCAP: usize = 0x0;
 const HPET_CONF: usize = 0x10;
 const HPET_COUNTER: usize = 0xF0;
 
-/// IA32_TSC_DEADLINE.
 const TSC_DEADLINE_MSR: u32 = 0x6E0;
 
-/// Where the TSC rate came from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum TscSource {
@@ -131,15 +97,12 @@ pub fn now_ticks() -> u64 {
         .wrapping_add(scale.apply(tsc.wrapping_sub(BASE_TSC.load(Ordering::Relaxed))))
 }
 
-/// The clock's conversion as ring 3 applies it (the vDSO's counter scale):
-/// `(TSC at base, ticks at base, 32.32 multiplier)`, so that
-/// `base_ticks + ((tsc - base_tsc) * mult >> 32)` is [`now_ticks`].
+/// `(TSC at base, ticks at base, 32.32 multiplier)` as ring 3 applies it. `base_ticks + ((tsc - base_tsc) * mult >> 32)` is [`now_ticks`].
 pub fn counter_scale() -> (u64, u64, u64) {
     (BASE_TSC.load(Ordering::Relaxed), BASE_TICKS.load(Ordering::Relaxed), TO_TICKS.load(Ordering::Relaxed))
 }
 
-/// The TSC value at clock tick `ticks` (rounded up; a past tick gives a
-/// past TSC value).
+/// Rounded up. A past tick gives a past TSC value.
 #[inline(always)]
 pub fn ticks_to_tsc(ticks: u64) -> u64 {
     let base_ticks = BASE_TICKS.load(Ordering::Relaxed);
@@ -160,13 +123,11 @@ pub fn source() -> TscSource {
     TscSource::from_u8(SOURCE.load(Ordering::Relaxed))
 }
 
-/// The counter the clock reads.
 pub fn clock() -> Clocksource {
     Clocksource::from_u8(CLOCK.load(Ordering::Acquire))
 }
 
-/// The reference the TSC is checked against and falls back to, if the
-/// board has one.
+/// `None` when the board has no reference (`Clocksource::Tsc` is stored for that).
 pub fn reference() -> Option<Clocksource> {
     match Clocksource::from_u8(REF_KIND.load(Ordering::Relaxed)) {
         Clocksource::Tsc => None,
@@ -174,8 +135,7 @@ pub fn reference() -> Option<Clocksource> {
     }
 }
 
-/// Does the reference wrap within a boot? A 24-bit or 32-bit counter does;
-/// a 64-bit HPET does not.
+/// A 24-bit or 32-bit counter does. A 64-bit HPET does not.
 pub fn reference_wraps() -> bool {
     reference().is_some() && REF_MASK.load(Ordering::Relaxed) != u64::MAX
 }
@@ -184,8 +144,7 @@ pub fn reference_wraps() -> bool {
 fn ref_read() -> u64 {
     let at = REF_AT.load(Ordering::Relaxed);
     let raw = match Clocksource::from_u8(REF_KIND.load(Ordering::Relaxed)) {
-        // SAFETY: the HPET block from the ACPI HPET table, identity-mapped
-        // by boot.S and then by the kernel tables' device windows.
+        // SAFETY: the HPET block from the ACPI HPET table, identity-mapped by boot.S and then by the kernel tables' device windows.
         Clocksource::Hpet => unsafe { core::ptr::read_volatile((at + HPET_COUNTER) as *const u64) },
         Clocksource::PmTimer => cpu::inl(at as u16) as u64,
         Clocksource::Tsc => 0,
@@ -200,8 +159,7 @@ fn ref_count() -> u64 {
         return ref_read();
     }
     loop {
-        // The read after the load: a later CPU's newer count makes this
-        // one's read the older, never the other way round.
+        // The read after the load: a later CPU's newer count makes this one's the older, never the other way round.
         let last = REF_LAST.load(Ordering::Acquire);
         let Some(next) = encode::extend(last, ref_read(), mask) else {
             return last;
@@ -219,14 +177,12 @@ fn reference_ticks() -> u64 {
     CLK_TICKS.load(Ordering::Relaxed).wrapping_add(scale.apply(ref_count().wrapping_sub(CLK_BASE.load(Ordering::Relaxed))))
 }
 
-/// The TSC value `us` microseconds from now (for spin delays before and
-/// after calibration: an uncalibrated TSC is taken at TIMER_FREQ).
+/// An uncalibrated TSC (rate 0) is taken at TIMER_FREQ.
 pub fn tsc_after_us(us: u64) -> u64 {
     let hz = match tsc_hz() { 0 => TICK_HZ, hz => hz };
     cpu::rdtsc().saturating_add((us as u128 * hz as u128 / 1_000_000) as u64)
 }
 
-/// Spin `us` microseconds on the TSC.
 pub fn udelay(us: u64) {
     let end = tsc_after_us(us);
     while cpu::rdtsc() < end {
@@ -265,15 +221,11 @@ fn rate_hypervisor() -> Option<u64> {
 const TSC_HZ_MIN: u64 = 1_000_000;
 const TSC_HZ_MAX: u64 = 100_000_000_000;
 
-/// The PIT's channel 0 data port and its mode register (which every channel
-/// shares: a command's top two bits name its channel).
+/// Channel 0's data port, and the mode register every channel shares (a command's top two bits name its channel).
 const PIT_CH0: u16 = 0x40;
 const PIT_MODE: u16 = 0x43;
 
-/// The TSC against the PIT's channel 0, read through the latch command:
-/// its gate is always on, unlike channel 2's, which hangs off port 0x61 and
-/// a PC speaker QEMU microvm does not have. Mode 0 from 0xFFFF counts down
-/// once; IRQ 0 stays masked (interrupts are off and the IOAPIC pin masked).
+/// Channel 0's gate is always on. Channel 2 hangs off port 0x61, which a microvm has no speaker for. Mode 0 from 0xFFFF counts down once. IRQ 0 stays masked.
 fn rate_pit(ms: u32) -> Option<u64> {
     let want = encode::pit_count_for_ms(ms)? as u64;
     let read = || {
@@ -295,8 +247,7 @@ fn rate_pit(ms: u32) -> Option<u64> {
             break d;
         }
         spins += 1;
-        // A 54 ms window takes a few thousand latch reads even at one VM
-        // exit each; a million means no PIT.
+        // A 54 ms window is a few thousand latch reads. A million means no PIT.
         if spins > 1 << 20 {
             return None;
         }
@@ -306,13 +257,11 @@ fn rate_pit(ms: u32) -> Option<u64> {
         .filter(|hz| (TSC_HZ_MIN..=TSC_HZ_MAX).contains(hz))
 }
 
-/// The TSC against the HPET main counter (boot identity map: called before
-/// the kernel tables exist).
+/// Before the kernel tables exist. The boot identity map holds the HPET.
 fn rate_hpet(ms: u32) -> Option<u64> {
     let hpet = platform().acpi.hpet?;
     let base = hpet.addr as usize;
-    // SAFETY: the HPET block from the ACPI HPET table, identity-mapped by
-    // boot.S (`HPET_*`).
+    // SAFETY: the HPET block from the ACPI HPET table, identity-mapped by boot.S (`HPET_*`).
     let (cap, conf) = unsafe {
         (core::ptr::read_volatile((base + HPET_GCAP) as *const u64), core::ptr::read_volatile((base + HPET_CONF) as *const u64))
     };
@@ -345,18 +294,14 @@ fn rate_hpet(ms: u32) -> Option<u64> {
     encode::rate_from_window(t1 - t0, elapsed, hz).filter(|hz| (TSC_HZ_MIN..=TSC_HZ_MAX).contains(hz))
 }
 
-/// The TSC against the ACPI PM timer (FADT `PM_TMR_BLK`, an I/O port): a
-/// 3.579545 MHz counter, 24 or 32 bits, that runs in every C-state and that
-/// every ACPI PC has when a firmware hides the HPET and the PIT is gone.
-/// Port I/O, so it needs no mapping.
+/// FADT `PM_TMR_BLK`, 3.579545 MHz, 24 or 32 bits, runs in every C-state. Port I/O, so no mapping.
 fn rate_pmtimer(ms: u32) -> Option<u64> {
     let f = platform().acpi.fadt?;
     if f.pm_tmr_port == 0 {
         return None;
     }
     let port = f.pm_tmr_port;
-    // The counter the clock was measured on is the kernel's: no ring-3 grant
-    // may open it (a dword: four ports).
+    // The counter the clock was measured on is the kernel's: no ring-3 grant may open it (a dword: four ports).
     azos_arch_api::ioport::reserve(port, port.saturating_add(3));
     let want = encode::pmtmr_ticks_for_ms(ms)?;
     let read = || cpu::inl(port);
@@ -369,8 +314,7 @@ fn rate_pmtimer(ms: u32) -> Option<u64> {
             break d;
         }
         spins += 1;
-        // A counter that does not move (a port nothing answers reads
-        // all-ones) never reaches the window.
+        // A counter that does not move (a port nothing answers reads all-ones) never reaches the window.
         if spins > 1 << 22 {
             return None;
         }
@@ -386,18 +330,8 @@ pub fn clock_plan() -> encode::ClockPlan {
     encode::clock_plan(P.allowed(), P == ExtPolicy::Require, invariant_tsc())
 }
 
-/// Find the TSC rate and switch the clock to it (boot CPU, once, interrupts
-/// off, before any AP). Without an invariant TSC (or under `n`) the rates
-/// CPUID and the hypervisor state are not taken: HPET, then PIT, measure it,
-/// and CPUID 16H's nominal rate is the last resort ([`encode::ClockPlan`]).
-/// Then the reference is found, and it becomes the clock when the TSC may
-/// not be ([`encode::tsc_is_clock`]).
-///
-/// The PIT's channel 0 is the kernel's whichever source wins (its line, IRQ
-/// 0, stays masked for good): its data port is reserved, and no ring-3 grant
-/// may open it. The mode register (0x43) is not: channel 2, the PC speaker,
-/// is programmed through it too, and nothing reads channel 0 after this
-/// boot-time measurement (`azos_ipc::ioport_cap` has the rule).
+/// Boot CPU, once, interrupts off, before any AP. Without an invariant TSC (or under `n`) a stated rate is not taken: measure, and leaf 16H is the last resort.
+/// Channel 0's data port is reserved whichever source wins. The mode register (0x43) is not: channel 2, the PC speaker, is programmed through it too.
 pub fn calibrate() -> TscSource {
     azos_arch_api::ioport::reserve(PIT_CH0, PIT_CH0);
     let ms = azos_limits::X86_TSC_CALIBRATE_MS as u32;
@@ -420,20 +354,15 @@ pub fn calibrate() -> TscSource {
     src
 }
 
-/// Publish the reference (from `calibrate`): the HPET (Kconfig `X86_HPET`)
-/// with its main counter left running, else the PM timer (`X86_PMTIMER`),
-/// each only if its count moves. The PIT is none: its 16-bit count wraps
-/// every 55 ms.
+/// HPET if its count moves, else the PM timer. The PIT wraps every 55 ms, so it is not a reference.
 fn find_reference() {
     let p = platform();
     let hpet = azos_limits::X86_HPET.then_some(p.acpi.hpet).flatten().and_then(|h| {
         let base = h.addr as usize;
-        // SAFETY: the HPET block from the ACPI HPET table, identity-mapped
-        // by boot.S.
+        // SAFETY: the HPET block from the ACPI HPET table, identity-mapped by boot.S.
         let cap = unsafe { core::ptr::read_volatile((base + HPET_GCAP) as *const u64) };
         let hz = encode::hpet_hz((cap >> 32) as u32)?;
-        // SAFETY: as above; ENABLE_CNF (bit 0) starts the main counter, and
-        // nothing stops it after this.
+        // SAFETY: as above; ENABLE_CNF (bit 0) starts the main counter, and nothing stops it after this.
         unsafe {
             let conf = core::ptr::read_volatile((base + HPET_CONF) as *const u64);
             core::ptr::write_volatile((base + HPET_CONF) as *mut u64, conf | 1);
@@ -449,8 +378,7 @@ fn find_reference() {
         REF_HZ.store(hz, Ordering::Relaxed);
         REF_MASK.store(mask, Ordering::Relaxed);
         REF_KIND.store(kind as u8, Ordering::Relaxed);
-        // A counter that does not move (a port nothing answers reads
-        // all-ones) is no reference.
+        // A counter that does not move (a port nothing answers reads all-ones) is no reference.
         let c0 = ref_read();
         if (0..1u32 << 16).any(|_| ref_read() != c0) {
             return;
@@ -459,8 +387,7 @@ fn find_reference() {
     REF_KIND.store(Clocksource::Tsc as u8, Ordering::Relaxed);
 }
 
-/// Make the reference the clock, going on from the TSC's reading of now.
-/// Interrupts off on this CPU; other CPUs may be reading the clock.
+/// Goes on from the TSC's reading of now. Interrupts off on this CPU. Other CPUs may be reading the clock.
 fn switch_to_reference() {
     let (Some(kind), Some(scale)) = (reference(), Scale::new(REF_HZ.load(Ordering::Relaxed), TICK_HZ)) else {
         return;
@@ -474,9 +401,7 @@ fn switch_to_reference() {
     CLOCK.store(kind as u8, Ordering::Release);
 }
 
-/// Demote the TSC: the reference is the clock for the rest of the boot
-/// (the `tsc-watchdog` task, on a drift). Returns the new clock, or `None`
-/// when the TSC was not the clock or there is no reference.
+/// The reference is the clock for the rest of the boot. `None` when the TSC was not the clock or there is no reference.
 pub fn demote() -> Option<Clocksource> {
     if clock() != Clocksource::Tsc {
         return None;
@@ -490,8 +415,7 @@ pub fn demote() -> Option<Clocksource> {
     Some(clock()).filter(|&c| c != Clocksource::Tsc)
 }
 
-/// The watchdog's state between two checks: the TSC and the reference at
-/// the last good read.
+/// The TSC and the reference at the last good read.
 pub struct Watchdog {
     tsc: u64,
     count: u64,
@@ -515,12 +439,8 @@ pub const fn watch_bound_ppm() -> u64 {
     azos_limits::X86_TSC_WATCHDOG_PPM as u64
 }
 
-/// One watchdog check (Linux's `watchdog_check_freq`): the reference read
-/// on both sides of a TSC read with interrupts off, compared with the last
-/// good read. A read whose window took more than a quarter of the bound
-/// over the interval is retried, three times, then the check is skipped and
-/// the next one starts afresh. `inject_ppm` makes the TSC run that much
-/// fast (the gate's injected skew). `Rebase` for the first check.
+/// Reference reads on both sides of a TSC read, interrupts off. A window over a quarter of the bound is retried three times, then the check is skipped.
+/// `inject_ppm` makes the TSC run that much fast. `Rebase` for the first check.
 pub fn watch(w: &mut Watchdog, inject_ppm: u64) -> Watch {
     let (hz, mask) = (REF_HZ.load(Ordering::Relaxed), REF_MASK.load(Ordering::Relaxed));
     let ppm = watch_bound_ppm();
@@ -577,15 +497,13 @@ pub fn deadline_mode() -> bool {
     DEADLINE_MODE.load(Ordering::Relaxed)
 }
 
-/// The LAPIC divide (Kconfig `X86_LAPIC_TIMER_DIVIDE`).
 const DIVIDE: u32 = azos_limits::X86_LAPIC_TIMER_DIVIDE as u32;
 const TDCR: u32 = match encode::tdcr(DIVIDE) {
     Some(v) => v,
     None => panic!("X86_LAPIC_TIMER_DIVIDE must be a power of two from 1 to 128"),
 };
 
-/// Measure the LAPIC timer's count rate against the TSC (boot CPU, LAPIC
-/// on, one-shot mode only). Returns the rate in Hz.
+/// Against the TSC. Boot CPU, LAPIC on, one-shot mode only.
 pub fn calibrate_lapic() -> Option<u64> {
     use crate::irq::apic;
     use crate::irq::encode::{LAPIC_LVT_TIMER, LAPIC_TIMER_CURRENT, LAPIC_TIMER_DIVIDE, LAPIC_TIMER_INIT};
@@ -623,17 +541,14 @@ pub fn init_local() {
     }
 }
 
-/// Fire `TIMER_VECTOR` on this CPU at clock tick `deadline` (a past one
-/// fires at once). `Interrupts::set_timer_deadline`.
+/// A past deadline fires at once.
 #[inline]
 pub fn set_deadline(deadline: u64) {
     if deadline_mode() {
         let tsc = if clock() == Clocksource::Tsc {
             ticks_to_tsc(deadline)
         } else {
-            // The clock is not the TSC: convert the time left, so a TSC
-            // that drifts misses by its drift over one timeout, not over the
-            // boot (Linux keeps its lapic-deadline timer the same way).
+            // Convert the time left, so a TSC that drifts misses by its drift over one timeout, not over the boot.
             let scale = Scale { mult: TO_TSC.load(Ordering::Relaxed) };
             cpu::rdtsc().saturating_add(scale.apply_ceil(deadline.saturating_sub(now_ticks())))
         };

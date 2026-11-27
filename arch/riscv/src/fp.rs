@@ -1,25 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! RVV 1.0 float32 kernels (`rvv`) and per-task vector context.
-//!
-//! `VecState` is sized for [`MAX_VLEN_BYTES`] (32, VLEN=256). [`init_vector_state`]
-//! reads `vlenb` and refuses a wider hart: `vs8r.v` / `vl8r.v` move `8 * vlenb`
-//! bytes, so a buffer sized for a narrower VLEN overruns. Once that has run,
-//! every context switch saves v0–v31, `vl`, `vtype`, and `vstart`.
-//!
-//! The kernel runs with `sstatus.VS` and `FS` Off; vector code runs inside a
-//! [`VectorAccess`] or a [`VectorFpAccess`], which turn them on.
+//! `vs8r.v` / `vl8r.v` move `8 * vlenb` bytes, so a hart wider than [`MAX_VLEN_BYTES`] is refused.
+//! The kernel runs with `sstatus.VS` and `FS` Off.
 
 use core::arch::asm;
 
 #[cfg(feature = "rvv")]
 use crate::cpu::{SSTATUS_VS_CLEAN, SSTATUS_VS_MASK};
 
-/// The `sstatus` fields a task keeps across a switch: VS and FS.
 #[cfg(feature = "rvv")]
 const UNIT_FIELDS: usize = SSTATUS_VS_MASK | crate::user_fp::SSTATUS_FS_MASK as usize;
 
-/// `rdcycle`.
 #[inline(always)]
 pub fn rdcycle() -> u64 {
     let c: u64;
@@ -27,7 +18,6 @@ pub fn rdcycle() -> u64 {
     c
 }
 
-/// Scalar `a · b`.
 pub fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let mut acc = 0.0f32;
@@ -35,7 +25,6 @@ pub fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     acc
 }
 
-/// Scalar row-major `C[m×n] = A[m×k] × B[k×n]`.
 pub fn matmul_f32_scalar(
     c: &mut [f32], a: &[f32], b: &[f32], m: usize, k: usize, n: usize,
 ) {
@@ -48,15 +37,10 @@ pub fn matmul_f32_scalar(
     }
 }
 
-/// Max K of the stack column buffer in `matmul_f32_rvv`.
 pub const MATMUL_MAX_K: usize = 64;
 
-/// LMUL=m4 dot product.
-///
 /// `.option arch, +v,+f,+d` is local: this target has neither F nor V.
-/// The result is stored with `vse32.v` because the ABI has no `freg`.
-/// `vfredusum.vs` with vd = vs1 is legal (RVV 1.0 §5.1.1).
-/// v0–v3, v4–v7, v8–v11 are the m4 chunks; v16 is the scalar accumulator.
+/// `vse32.v` stores the result: the ABI has no `freg`. `vfredusum.vs` with vd = vs1 is legal (RVV 1.0 §5.1.1).
 #[cfg(feature = "rvv")]
 pub fn dot_f32_rvv(a: &[f32], b: &[f32]) -> f32 {
     VectorFpAccess::enable().map_or_else(|| dot_f32_scalar(a, b), |on| dot(&on, a, b))
@@ -108,8 +92,6 @@ fn dot(_: &VectorFpAccess, a: &[f32], b: &[f32]) -> f32 {
     f32::from_bits(result_bits)
 }
 
-/// Row-major multiply. Each B column is gathered (k ≤ [`MATMUL_MAX_K`])
-/// and reduced with the vector dot product, under one [`VectorFpAccess`].
 #[cfg(feature = "rvv")]
 pub fn matmul_f32_rvv(
     c: &mut [f32], a: &[f32], b: &[f32], m: usize, k: usize, n: usize,
@@ -127,51 +109,32 @@ pub fn matmul_f32_rvv(
     }
 }
 
-// One `VecState` per task slot (`Task.stack_idx`, from `context_switch_rvv.S`
-// through `offset_of!`), tagged with the TID that wrote it.
-// Sized for [`MAX_VLEN_BYTES`], the widest `vlenb` this build allows.
-// A narrower hart uses a prefix of each 8-register group. `vs8r.v` /
-// `vl8r.v` move `8 * vlenb` bytes, so a wider hart is refused at boot
-// rather than overrun the buffer.
-
 /// Widest `vlenb` (CSR 0xC22) `VecState` holds: 32 bytes, VLEN=256.
-/// A wider hart must raise this before `rvv` is enabled on it.
 #[cfg(feature = "rvv")]
 pub const MAX_VLEN_BYTES: usize = 32;
 
-/// 32 registers at [`MAX_VLEN_BYTES`].
 #[cfg(feature = "rvv")]
 const VREGS_BYTES: usize = 32 * MAX_VLEN_BYTES;
 
-/// vregs plus `vl` / `vtype` / `vstart` / `vcsr` / `sstatus` / `tid`, before the `align(64)` pad.
 #[cfg(feature = "rvv")]
 const VEC_STATE_CORE_BYTES: usize = VREGS_BYTES + 48;
 
-/// Pad so the core is a multiple of 64.
 #[cfg(feature = "rvv")]
 const VEC_STATE_PAD: usize = (64 - VEC_STATE_CORE_BYTES % 64) % 64;
 
-/// One task's vector file, sized for [`MAX_VLEN_BYTES`], not the live `vlenb`.
 #[cfg(feature = "rvv")]
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct VecState {
-    /// v0–v31, [`MAX_VLEN_BYTES`] each. Four `vs8r` groups.
     pub vregs:  [u8; VREGS_BYTES],
-    /// `vl` at save.
     pub vl:     u64,
-    /// `vtype` at save.
     pub vtype:  u64,
-    /// `vstart` at save.
     pub vstart: u64,
-    /// `vcsr` (`vxrm`, `vxsat`) at save.
     pub vcsr:   u64,
-    /// The task's VS and FS fields when it left the hart: not Off inside a
-    /// [`VectorAccess`]. The registers are saved only when VS was Dirty.
+    /// Saved only when VS was Dirty.
     pub sstatus: u64,
-    /// The task this record belongs to: another TID in the slot finds it empty.
+    /// Another TID in the slot finds the record empty.
     pub tid:    u64,
-    /// Up to a multiple of 64.
     _pad: [u8; VEC_STATE_PAD],
 }
 
@@ -183,16 +146,11 @@ const ZERO_VEC_STATE: VecState = VecState {
 #[cfg(feature = "rvv")]
 static mut VEC_STATES: [VecState; azos_limits::MAX_TASKS] = [ZERO_VEC_STATE; azos_limits::MAX_TASKS];
 
-/// Cached `vlenb`. 0 means unset or refused (RVV 1.0: VLEN >= 32, so a
-/// real hart never reports 0). Save and restore no-op on 0.
+/// 0 means unset or refused (RVV 1.0: VLEN >= 32, so a real hart never reports 0). Save and restore no-op on 0.
 #[cfg(feature = "rvv")]
 static VLEN_BYTES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// `sstatus.VS` on for its lifetime, Initial unless it already was on; the
-/// drop turns Off again only what was Off. The kernel runs with VS Off, so
-/// every vector instruction here is a method of this type or takes it.
-/// Preemptible: the switch keeps the task's VS and FS fields and, when VS is
-/// Dirty, its vector registers (`rvv_ctx_switch`).
+/// The kernel runs with VS Off, so a vector instruction is a method of this or takes it. Drop turns Off only what was Off.
 #[cfg(feature = "rvv")]
 pub struct VectorAccess {
     off: usize,
@@ -205,8 +163,6 @@ impl VectorAccess {
         Self::with(SSTATUS_VS_MASK).0
     }
 
-    /// Turns on `fields`, whole 2-bit `sstatus` fields (VS, FS); also returns
-    /// the `sstatus` it found.
     #[inline(always)]
     fn with(fields: usize) -> (Self, usize) {
         // Initial is the low bit of each field.
@@ -221,8 +177,6 @@ impl VectorAccess {
         (VectorAccess { off: off | off << 1 }, prev)
     }
 
-    /// Ends the region with the VS and FS fields set to `state` (the next
-    /// task's) instead of those it found.
     #[inline(always)]
     fn hand_over(self, state: usize) {
         core::mem::forget(self);
@@ -231,7 +185,6 @@ impl VectorAccess {
         }
     }
 
-    /// This hart's `vlenb` (CSR 0xC22).
     #[inline(always)]
     fn vlenb(&self) -> usize {
         let v: usize;
@@ -241,7 +194,6 @@ impl VectorAccess {
         v
     }
 
-    /// `vs8r.v` v0–v31 to `base`, `stride` (8 × `vlenb`) bytes per group.
     /// Whole-register moves ignore `vl`/`vtype` and honour `vstart`.
     #[inline(always)]
     unsafe fn store_vregs(&self, base: *mut u8, stride: usize) {
@@ -262,7 +214,6 @@ impl VectorAccess {
         }
     }
 
-    /// `vl8r.v` v0–v31 from `base`, as [`Self::store_vregs`].
     #[inline(always)]
     unsafe fn load_vregs(&self, base: *const u8, stride: usize) {
         unsafe {
@@ -293,11 +244,7 @@ impl Drop for VectorAccess {
     }
 }
 
-/// [`VectorAccess`] for vector floating point: FS on as well and `frm` round
-/// to nearest. `None` while this hart's F/D registers hold a task's state
-/// (`user_fp`): vector FP would change that state's `fcsr`. Preemptible:
-/// with no state held, every `fcsr` writer (this, `user_fp`'s scrub) leaves
-/// `frm` 0, so a region resumes with the rounding it set.
+/// `None` while this hart's F/D registers hold a task's state: vector FP would change that state's `fcsr`.
 #[cfg(feature = "rvv")]
 pub struct VectorFpAccess {
     _on: VectorAccess,
@@ -319,33 +266,27 @@ impl VectorFpAccess {
     }
 }
 
-/// This hart's `vlenb` (CSR 0xC22).
 #[cfg(feature = "rvv")]
 #[inline(always)]
 pub fn read_vlenb() -> usize {
     VectorAccess::enable().vlenb()
 }
 
-/// Boot's verdict on V. Probe-off leaves save/restore as no-ops.
 #[cfg(feature = "rvv")]
 static V_USABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Record the boot's verdict on V, before the first task.
 #[cfg(feature = "rvv")]
 pub fn set_usable(on: bool) {
     V_USABLE.store(on, core::sync::atomic::Ordering::Release);
 }
 
-/// Vector kernels may run on this boot.
 #[cfg(feature = "rvv")]
 #[inline(always)]
 pub fn usable() -> bool {
     V_USABLE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Once, before any task runs. `Ok(vlenb)` enables save/restore.
-/// `Err(vlenb)` (0, or above [`MAX_VLEN_BYTES`]) leaves it disabled:
-/// the returned width is what the caller prints.
+/// `Err` (0, or above [`MAX_VLEN_BYTES`]) leaves save/restore disabled. The returned width is what the caller prints.
 #[cfg(feature = "rvv")]
 pub fn init_vector_state() -> Result<usize, usize> {
     let vlenb = read_vlenb();
@@ -358,8 +299,7 @@ pub fn init_vector_state() -> Result<usize, usize> {
     }
 }
 
-/// This hart's `vlenb` if it matches the boot hart's sizing, else 0.
-/// A mismatch would overrun `VecState` or restore the wrong width.
+/// 0 on a mismatch: that width would overrun `VecState` or restore the wrong one.
 #[cfg(feature = "rvv")]
 pub fn vlen_commitment() -> usize {
     if VLEN_BYTES.load(core::sync::atomic::Ordering::SeqCst) == 0 {
@@ -373,18 +313,13 @@ pub fn vlen_commitment() -> usize {
     0
 }
 
-/// Cached `vlenb`, or 0 if disabled.
 #[cfg(feature = "rvv")]
 #[inline(always)]
 fn vlen_bytes() -> usize {
     VLEN_BYTES.load(core::sync::atomic::Ordering::Relaxed) as usize
 }
 
-/// The context switch's vector half. `old`'s VS and FS fields are kept in its
-/// [`VecState`], and its registers too when VS was Dirty; `new` gets its
-/// fields back, and its registers when they were saved (VS Clean or Dirty),
-/// as VS Clean; a task with no record of its own runs with VS and FS Off.
-/// The first switch on a hart passes `usize::MAX` as `old_slot`.
+/// The context switch's vector half. The first switch on a hart passes `usize::MAX` as `old_slot`.
 ///
 /// # Safety
 /// `Task.stack_idx` and `Task.tid` of each, from `context_switch_rvv.S`
@@ -460,11 +395,9 @@ unsafe fn rvv_ctx_restore(on: &VectorAccess, s: *mut VecState, vlenb: usize) {
     }
 }
 
-// Isolation probe (canary): the context switch's own whole-register moves,
-// inside one region the caller holds across its switches. Kernel side is
-// `rvv-isolation-probe`.
+// Isolation probe (canary): the context switch's own whole-register moves, inside one region the caller holds across its switches. Kernel side is `rvv-isolation-probe`.
 
-/// Fill v0–v31 with `pattern`, `vlenb` bytes each. No-op when vector state is off.
+
 #[cfg(feature = "rvv")]
 pub fn probe_fill_pattern(on: &VectorAccess, pattern: u8) {
     let vlenb = vlen_bytes();
@@ -473,7 +406,6 @@ pub fn probe_fill_pattern(on: &VectorAccess, pattern: u8) {
     unsafe { on.load_vregs(buf.as_ptr(), vlenb * 8) };
 }
 
-/// Every byte `vs8r.v` wrote still equals `pattern`. `true` if vector state is off.
 #[cfg(feature = "rvv")]
 pub fn probe_check_pattern(on: &VectorAccess, pattern: u8) -> bool {
     let vlenb = vlen_bytes();
@@ -484,7 +416,6 @@ pub fn probe_check_pattern(on: &VectorAccess, pattern: u8) -> bool {
     buf[..32 * vlenb].iter().all(|&byte| byte == pattern)
 }
 
-/// `(scalar_cycles, rvv_cycles, scalar, rvv)`. `a` and `b` are the same length.
 #[cfg(feature = "rvv")]
 pub fn bench_dot(a: &[f32], b: &[f32]) -> (u64, u64, f32, f32) {
     let t0 = rdcycle();
@@ -495,7 +426,6 @@ pub fn bench_dot(a: &[f32], b: &[f32]) -> (u64, u64, f32, f32) {
     (t1 - t0, t2 - t1, s, v)
 }
 
-/// `(scalar_cycles, rvv_cycles)`. `cs` and `cv` are each `m * n`.
 #[cfg(feature = "rvv")]
 pub fn bench_matmul(
     cs: &mut [f32], cv: &mut [f32],

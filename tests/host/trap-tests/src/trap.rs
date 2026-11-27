@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's generic trap layer, pulled in unmodified (the module tree
-//! `kernel/src/trap/mod.rs` declares, without `kernel.rs`, which names the
-//! kernel's own types).
-
 #[cfg(feature = "personality-foreign")]
 #[path = "../../../../kernel/src/trap/foreign.rs"]
 pub mod foreign;

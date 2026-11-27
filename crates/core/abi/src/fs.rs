@@ -1,36 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The words of the file calls: how a file is opened ([`OpenFlags`],
-//! `NODE_OPENAT`'s `w1`) and what a name is ([`Stat`], `NODE_STATAT`'s
-//! record). The Linux `O_*` words and `struct stat` are made in
-//! `azos_linux_abi`.
+//! `NODE_OPENAT` flags and the `NODE_STATAT` record. A bit [`OpenFlags`] does not name is `-EINVAL`.
 
 use crate::cap::CapPerms;
 use crate::syscall_nr::{STAT_BYTES, STAT_OFF_ATIME, STAT_OFF_CTIME, STAT_OFF_KIND, STAT_OFF_MTIME, STAT_OFF_RIGHTS, STAT_OFF_SIZE};
 
-/// How `NODE_OPENAT` opens a name: a bit set, at least one of `READ` and
-/// `WRITE`. A bit this type does not name is `-EINVAL`.
+/// `NODE_OPENAT`'s `w1`. At least one of `READ` and `WRITE`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
 pub struct OpenFlags(u64);
 
 impl OpenFlags {
-    /// The handle reads (its `READ` right).
     pub const READ: Self = Self(1);
-    /// The handle writes (its `WRITE` right).
     pub const WRITE: Self = Self(2);
-    /// Make the file when the name does not exist.
     pub const CREATE: Self = Self(4);
-    /// Cut the file to zero bytes at the open.
     pub const TRUNCATE: Self = Self(8);
-    /// Every write lands at the end of the file.
     pub const APPEND: Self = Self(16);
-    /// Read and write.
     pub const READ_WRITE: Self = Self(1 | 2);
-    /// Every bit the type names.
     pub const ALL: Self = Self(1 | 2 | 4 | 8 | 16);
 
-    /// The word, `None` for a bit this type does not name.
     #[inline(always)]
     pub const fn from_bits(w: u64) -> Option<Self> {
         if w & !Self::ALL.0 == 0 {
@@ -40,26 +28,22 @@ impl OpenFlags {
         }
     }
 
-    /// The register word.
     #[inline(always)]
     pub const fn bits(self) -> u64 {
         self.0
     }
 
-    /// Every bit of `other` is set.
     #[inline(always)]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 
-    /// The bits of both (`|` in a `const`).
     #[inline(always)]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
-    /// The rights of the handle the open mints: `READ`, `WRITE` or both.
-    /// `None` when neither is asked: such an open is `-EINVAL`.
+    /// `None` when neither `READ` nor `WRITE` is set: that open is `-EINVAL`.
     #[inline(always)]
     pub const fn perms(self) -> Option<CapPerms> {
         match (self.contains(Self::READ), self.contains(Self::WRITE)) {
@@ -70,8 +54,7 @@ impl OpenFlags {
         }
     }
 
-    /// The open changes the tree or a file: it writes, creates or truncates,
-    /// so it needs write authority over the result.
+    /// Writes, creates, or truncates, so the open needs write authority over the result.
     #[inline(always)]
     pub const fn changes_tree(self) -> bool {
         self.0 & (Self::WRITE.0 | Self::CREATE.0 | Self::TRUNCATE.0) != 0
@@ -86,23 +69,17 @@ impl core::ops::BitOr for OpenFlags {
     }
 }
 
-/// What a name in the tree is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum NodeKind {
-    /// Bytes at offsets: read, written, mapped.
     File,
-    /// A directory: names beneath it.
     Dir,
-    /// A byte stream with no offsets (a device node).
     Stream,
-    /// A kind this ABI does not name: the record's word, kept whole.
+    /// A kind this ABI does not name. The record's word, kept whole.
     Other(u32),
 }
 
 impl NodeKind {
-    /// The record's word: every word decodes, one this ABI does not name as
-    /// [`Other`](Self::Other).
     #[inline(always)]
     pub const fn from_word(w: u32) -> Self {
         match w {
@@ -113,7 +90,6 @@ impl NodeKind {
         }
     }
 
-    /// The word the record carries.
     #[inline(always)]
     pub const fn word(self) -> u32 {
         match self {
@@ -125,19 +101,12 @@ impl NodeKind {
     }
 }
 
-/// The record `NODE_STATAT` writes (`syscall_nr::STAT_BYTES`, the layout
-/// that constant documents): what a name is, how large, when it changed, and
-/// what the caller's trees allow on it. There are no owners and no mode bits:
-/// authority is the capability, and `rights` is the part of it that reaches
-/// this name.
+/// No owners and no mode bits. `rights` is the part of the caller's authority that reaches this name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Stat {
-    /// Bytes.
     pub size: u64,
-    /// What the name is.
     pub kind: NodeKind,
-    /// `READ`, and `WRITE` when a tree the caller holds with `WRITE` covers
-    /// the name (an open for writing would be admitted).
+    /// `WRITE` when a tree the caller holds with `WRITE` covers the name.
     pub rights: CapPerms,
     /// Seconds since the Unix epoch, 0 when the filesystem keeps none.
     pub atime: u64,
@@ -148,7 +117,6 @@ pub struct Stat {
 }
 
 impl Stat {
-    /// The wire record.
     pub fn to_bytes(&self) -> [u8; STAT_BYTES] {
         let mut b = [0u8; STAT_BYTES];
         b[STAT_OFF_SIZE..STAT_OFF_SIZE + 8].copy_from_slice(&self.size.to_le_bytes());
@@ -160,10 +128,7 @@ impl Stat {
         b
     }
 
-    /// The record in `b`. Every record decodes: a kind this ABI does not name
-    /// is [`NodeKind::Other`], and a rights bit outside `READ | WRITE` is
-    /// dropped (a stat reports no other). Canary `stat-unknown-fails-canary`:
-    /// such a record reads as a plain file the caller may only read.
+    /// Canary `stat-unknown-fails-canary`: an unknown kind or a rights bit outside `READ|WRITE` reads as a plain file the caller may only read.
     pub fn from_bytes(b: &[u8; STAT_BYTES]) -> Self {
         let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         let u64_at = |o: usize| {
@@ -185,13 +150,11 @@ impl Stat {
         }
     }
 
-    /// A directory.
     #[inline(always)]
     pub fn is_dir(&self) -> bool {
         self.kind == NodeKind::Dir
     }
 
-    /// An open for writing would be admitted.
     #[inline(always)]
     pub fn writable(&self) -> bool {
         self.rights.contains(CapPerms::WRITE)

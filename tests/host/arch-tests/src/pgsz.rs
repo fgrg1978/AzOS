@@ -1,22 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Variable page size: the encoders of the aarch64 contiguous hint and the
-//! riscv64 Svnapot 64 KiB leaf, the alignment rule, and what breaking a run
-//! leaves behind (the words `ARCH.pte_contig_member` hands `vmm::break_contig_run`).
-//! The page-table half (`vmm::map_contig_range`,
-//! `vmm::break_contig_run`) needs a live MMU and runs in the boot gate; this
-//! file pins the words both write and the rule that picks the runs.
-//!
-//! Canaries (each by hand, red then green):
-//! * `Pte::phys_addr` not masking PPN[3:0] when N is set:
-//!   `a_napot_word_names_the_run_base_and_a_plain_one_keeps_its_low_bits` goes red.
-//! * `aarch64_mmu::clear_contig` returning its argument:
-//!   `a_member_is_its_own_page_plus_bit_52` and `one_page_taken_from_a_run_leaves_the_rest_plain_and_mapped` go red.
-//! * `napot::member` not clearing N: `a_break_leaves_plain_words_naming_the_frames_the_run_did`
-//!   and `one_page_taken_from_a_run_leaves_the_rest_plain_and_mapped` go red.
-//!
-//! x86_64 has no counterpart below a 2 MiB leaf: its `Mmu::contig_run_pages`
-//! is the trait default 0 (see `x86_none`).
+//! aarch64 contiguous hint and riscv64 Svnapot 64 KiB. x86_64 has no run below a 2 MiB leaf (`contig_run_pages` is 0).
 
 use azos_arch_api::contig;
 

@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! PT_PROTECTION on aarch64 (Kconfig `A64_POE`): the pure half of
-//! `arch/aarch64/src/mmu/ptwin.rs`. The register accesses are `msr` and cannot
-//! run on the host; the encodings are written here as literals from the Arm ARM,
-//! so a constant moved by one bit fails.
+//! Encodings are Arm ARM literals. A constant moved by one bit fails.
 
 use crate::aarch64_mmu::ptwin::*;
 
-/// POIndex is leaf bits 62:60, `TCR2_EL1.POE` is bit 3, the overlay encodings are
-/// R=1, X=2, W=4 per index, and the EL2 grants are `HCRX_EL2` bit 14 and
-/// `nPOR_EL1` at bit 60 (bit 59 is `nPOR_EL0`, EL0's, which does not grant EL1
-/// the register). Canary: POIndex shift 60→59 fails the first line, nPOR 60→59
-/// the second.
+/// POIndex bits 62:60, `TCR2_EL1.POE` bit 3, R=1 X=2 W=4, `HCRX_EL2` bit 14, `nPOR_EL1` bit 60. Canary: shift 60→59 fails.
 #[test]
 fn the_poe_encoding_is_the_architectures() {
     assert_eq!((PTE_POINDEX_SHIFT, PTE_POINDEX_MASK), (60, 0x7000_0000_0000_0000));
@@ -21,7 +14,6 @@ fn the_poe_encoding_is_the_architectures() {
     assert_eq!(POR_LOCKED, 0x17, "index 0 RWX (7), index 1 R (1)");
 }
 
-/// Tagging sets the pool's index and nothing else, and retags another index.
 #[test]
 fn tagging_a_leaf_changes_only_the_overlay_index() {
     for w in [0x0060_0000_4000_0743u64, 1 << 63, 0x7000_0000_0000_0003, 0] {
@@ -31,8 +23,6 @@ fn tagging_a_leaf_changes_only_the_overlay_index() {
     }
 }
 
-/// The window gives write back to the pool's index only; the token carries
-/// `POR_EL1` and `DAIF` whole; the readback says locked only for the locked pair.
 /// Canary: `opened` setting W on index 0 fails the first assert.
 #[test]
 fn the_window_lifts_the_pool_indexs_write_only() {
@@ -47,9 +37,7 @@ fn the_window_lifts_the_pool_indexs_write_only() {
     assert!(!denies_writes(TCR2_EL1_POE, 0x07), "index 1 has no permissions at all");
 }
 
-/// A by-VA TLBI operand is the page number in bits 43:0 and nothing else: a kernel
-/// VA (bits 63:48 all ones) must give TTL = 0 and no ASID bits. Canary: drop the
-/// mask in `tlbi_va_operand` and the kernel-VA asserts fail.
+/// Bits 43:0 are the page number. A kernel VA must leave TTL and ASID clear. Canary: drop the mask in `tlbi_va_operand`.
 #[test]
 fn a_tlbi_operand_for_a_kernel_va_has_no_ttl_and_no_asid() {
     use crate::sysregs::tlbi_va_operand;

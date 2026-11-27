@@ -1,27 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! aarch64 secondary-CPU wake (the `wake_secondaries` hook): PSCI
-//! `CPU_ON` per DTB `cpu@` node, the online readback and the cross-core SGI
-//! proof.
+//! PSCI `CPU_ON` per DTB `cpu@` node, then the online readback and a cross-core SGI.
 
 use core::sync::atomic::Ordering;
 use azos_records::kprintln;
 
-/// Start every secondary hart via PSCI `CPU_ON`, correct `NUM_ONLINE_CPUS`
-/// down to the real count, rescue any stranded task, then (aarch64-only:
-/// riscv64 has no equivalent proof) block on each secondary's own
-/// `CORE_ONLINE` publish and prove a cross-core SGI round trip. Verbatim
-/// cut from the former aarch64 `kernel_main`'s own body.
+/// PSCI `CPU_ON` (or the spin table), then the `CORE_ONLINE` readback and a cross-core SGI. riscv64 has no equivalent proof.
 pub(crate) fn wake_secondaries(num_cpus: usize) {
     let dtb_num_cpus = num_cpus;
     azos_console::uart::enable_smp_lock();
     kprintln!("[SMP] UART lock enabled");
 
     kprintln!("[SMP] Starting {} secondary hart(s) via PSCI CPU_ON or the spin table...", dtb_num_cpus - 1);
-    // A secondary reads `AZOS_SECONDARY_SP` and `AZOS_EARLY_UART` and first
-    // uses its boot stack with its MMU (so its caches) off: push the boot
-    // CPU's writes to them out to the point of coherency, and drop any line
-    // of the stacks a later cacheable read could find stale. A no-op on QEMU; required on silicon.
+    // A secondary reads these with the MMU off. Clean to PoC and drop stale stack lines. A no-op on QEMU. Required on silicon.
     for cpu in 0..azos_percpu::nr_cpu_ids() {
         let top = crate::AZOS_SECONDARY_SP[cpu].load(core::sync::atomic::Ordering::Relaxed);
         if top != 0 {
@@ -55,15 +46,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
         }
     }
 
-    // ── Online readback — MARKER, per hart ──────────────────────────────
-    //
-    // Each secondary publishes `CORE_ONLINE`/`CORE_MPIDR`/`CORE_HART_ID`
-    // (`crate::boot::smp::secondary_main`) once its own GIC +
-    // timer bring-up is done. Bounded spin, not a fixed sleep: real
-    // hardware and QEMU both take a variable number of cycles from
-    // `CPU_ON` to a PE's first published word, and a fixed delay would
-    // either flake under load or waste boot time padding for the common
-    // case.
+    // Bounded spin. A fixed delay flakes under load or pads the common case.
     {
         use azos_arch::{Cpu, ARCH};
         let deadline = ARCH.now_ticks().wrapping_add(azos_arch::timer::freq_hz().saturating_mul(2));
@@ -85,24 +68,13 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
                 let got_id = crate::entry::aarch64::CORE_HART_ID[hart].load(Ordering::Acquire);
                 kprintln!("[SMP] hart {} online: MPIDR_EL1={:#x} current_cpu_id()={}",
                     hart, mpidr, got_id);
-                // MARKER, asserted by the gate: `got_id` is `TPIDR_EL1` as
-                // the secondary read it, which `secondary_main` set with
-                // `set_percpu_base`. boot.S's canary (b) (drop its own
-                // TPIDR_EL1 write) passes this line and fails the TTBR and
-                // CPACR_EL1 readbacks below instead.
+                // boot.S's canary (b) (drop its TPIDR_EL1 write) passes this line and fails the TTBR and CPACR readbacks.
                 if got_id != hart as u64 {
                     azos_records::kerr!("[SMP] FAILED: hart {} current_cpu_id() reported {} \
                                (TPIDR_EL1 not set to this core's own id)", hart, got_id);
                 }
 
-                // ── MARKER: this hart's own TTBR0/TTBR1 readback ─────────
-                //
-                // proves this secondary attached the
-                // REAL kernel table into TTBR1 (not the early-boot alias)
-                // and the DEVICE-ONLY root into TTBR0 (not the full kernel
-                // table) — no feature flag needed, this runs on every boot.
-                // Masks off the low 12 bits (ASID/attrs) before comparing,
-                // same as the primary's own `[AARCH64-TTBR1]` marker above.
+                // Bits [11:0] (CnP) are masked off. TTBR1 must be the kernel table, not the boot alias. TTBR0 is the device-only root.
                 let got_ttbr0 = crate::entry::aarch64::CORE_TTBR0[hart].load(Ordering::Acquire);
                 let got_ttbr1 = crate::entry::aarch64::CORE_TTBR1[hart].load(Ordering::Acquire);
                 let want_ttbr0 = crate::entry::aarch64::SECONDARY_TTBR0_PA.load(Ordering::Acquire) as u64;
@@ -121,11 +93,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
                                hart, got_ttbr1, want_ttbr1);
                 }
 
-                // ── MARKER: this hart took at least N ticks ──────────────
-                // A bounded wait, same shape as the online-publish spin
-                // above: this hart's own periodic timer was armed inside
-                // `secondary_main`, right before it published
-                // `CORE_ONLINE`, so a few ticks should already be close.
+                // The periodic timer was armed just before `CORE_ONLINE`, so a few ticks should already be close.
                 const MIN_TICKS: u64 = 3;
                 let tick_deadline = ARCH.now_ticks()
                     .wrapping_add(azos_arch::timer::freq_hz().saturating_mul(2));
@@ -140,22 +108,13 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
                     azos_records::kerr!("[SMP] FAILED: hart {} took only {} tick(s), expected >= {}",
                         hart, ticks, MIN_TICKS);
                 } else {
-                    // MARKER, asserted by the gate.
                     kprintln!("[SMP] hart {} took {} ticks (>= {})", hart, ticks, MIN_TICKS);
                 }
             }
         }
     }
 
-    // ── Cross-core SGI — MARKER: sent by X, received by Y ───────────────
-    //
-    // Only meaningful with a real secondary online; `-smp 1` (or every
-    // `wake_harts` call failing) skips it rather than printing a marker
-    // that never had anything to prove.
-    // Lazy FP resting state on every online hart: CPACR_EL1.FPEN must read
-    // back 0b01 (EL0 traps) after its last boot-time writer. A hart left at
-    // 0b11 would run user FP without ever trapping, so its state would never
-    // be saved on a switch — silent cross-task corruption.
+    // CPACR_EL1.FPEN must read 0b01. Left at 0b11, user FP never traps and is never saved.
     for hart in 0..online {
         let cpacr = crate::entry::aarch64::CORE_CPACR[hart].load(Ordering::Acquire);
         let fpen = (cpacr >> 20) & 0b11;
@@ -186,7 +145,6 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
         }
         let after = crate::entry::aarch64::SGI_RECEIVED[target_hart].load(Ordering::Acquire);
         if after > before {
-            // MARKER, asserted by the gate.
             kprintln!("[SGI] sent by hart 0, received by hart {}: count={}",
                 target_hart, after);
         }

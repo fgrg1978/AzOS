@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The page-fault and exception policy (`kernel/src/trap/fault.rs`) on the
-//! three ISAs' frames. The rule under test: a fault from user mode kills that
-//! task and never the kernel; a fault from the kernel is fatal.
+//! A user fault kills that task. A kernel fault is fatal.
 
 use crate::fakes::*;
 use crate::trap::fault::{exception, page_fault};
@@ -37,8 +35,6 @@ macro_rules! on_each_isa {
     }};
 }
 
-/// **Nearly every fault is a COW break after `fork`: resolved silently, no
-/// banner, no demand attempt, the task resumes.**
 #[test]
 fn a_resolved_cow_break_is_silent() {
     on_each_isa!(true, true, 0x5000, |f| {
@@ -61,10 +57,7 @@ fn a_read_fault_never_tries_cow_and_demand_paging_resolves_it() {
     });
 }
 
-/// **A page the aging scan cleared A on, touched again on a CPU that does not
-/// set A itself, is resolved after COW and demand paging decline it: the task
-/// resumes, nothing is printed.** A write fault asks COW first and demand
-/// second, so a COW page still breaks as before.
+/// A write still asks COW first, so a COW page breaks before the accessed walk.
 #[test]
 fn an_accessed_fault_is_resolved_last_and_silently() {
     for write in [false, true] {
@@ -82,9 +75,7 @@ fn an_accessed_fault_is_resolved_last_and_silently() {
     }
 }
 
-/// **A COW break or a demand page that resolves never asks about A, and a
-/// fault from the kernel never does either** (the kernel reads user frames
-/// through its own map, so it cannot take an Access Flag fault).
+/// A kernel fault cannot be an Access Flag fault: it reads user frames through its own map.
 #[test]
 fn the_accessed_walk_is_not_asked_when_something_else_resolved_the_fault() {
     on_each_isa!(true, true, 0x5000, |f| {
@@ -104,16 +95,13 @@ fn the_accessed_walk_is_not_asked_when_something_else_resolved_the_fault() {
     });
 }
 
-/// **What neither COW nor demand paging resolves is reported and ends the task
-/// with SIGSEGV; the report names the address, the PC and the TID.**
 #[test]
 fn an_unresolved_user_fault_kills_the_task_with_sigsegv() {
     on_each_isa!(true, true, 0x7000, |f| {
         assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::FAULT_SEGV));
         let w = logged().into_iter().find(|l| l.contains("[PAGE FAULT]")).expect("a report");
         assert!(w.contains("write at 0x7000") && w.contains("pc=0x1234") && w.contains("tid=42"), "{w}");
-        // The gate counts a kill as exactly two `PAGE FAULT` lines, the second
-        // of them `[PAGE FAULT] Killing user task`.
+        // The gate counts a kill as exactly two `PAGE FAULT` lines. The second is `[PAGE FAULT] Killing user task`.
         let lines: Vec<String> = logged().into_iter().filter(|l| l.contains("PAGE FAULT")).collect();
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].ends_with("[PAGE FAULT] Killing user task"), "{lines:?}");
@@ -133,9 +121,7 @@ fn a_null_dereference_says_so() {
     });
 }
 
-/// A fault in the area a stack can occupy that nothing resolved is a stack that
-/// outgrew what its image asked for (there is no growth): the report says so,
-/// and a fault anywhere else in user space does not.
+/// There is no stack growth. A fault elsewhere in user space does not say so.
 #[test]
 fn a_fault_below_the_stack_says_so() {
     on_each_isa!(true, true, 0x7fff_b670, |f| {
@@ -148,7 +134,6 @@ fn a_fault_below_the_stack_says_so() {
     });
 }
 
-/// The report is rate limited; the kill and its status are not.
 #[test]
 fn a_suppressed_report_still_kills() {
     on_each_isa!(true, false, 0x9000, |f| {
@@ -158,8 +143,6 @@ fn a_suppressed_report_still_kills() {
     });
 }
 
-/// **A COW that ran out of memory is not a pointer bug: the log says so and
-/// leaves a durable record, and the task still dies.**
 #[test]
 fn a_cow_out_of_memory_is_named_and_the_task_still_dies() {
     on_each_isa!(true, true, 0xA000, |f| {
@@ -169,10 +152,7 @@ fn a_cow_out_of_memory_is_named_and_the_task_still_dies() {
     });
 }
 
-/// **A demand fault the Domain's limit refused is not a pointer bug: it leaves
-/// its own record and the task dies with SIGKILL's status, not SIGSEGV's; no
-/// other resolution is tried.** Canary `mm-quota-as-segv-canary`: a SIGSEGV
-/// death with no record.
+/// Canary `mm-quota-as-segv-canary`: a SIGSEGV death with no record.
 #[test]
 fn a_demand_fault_at_the_memory_limit_is_named_and_killed_as_such() {
     on_each_isa!(true, false, 0xC000, |f| {
@@ -192,8 +172,6 @@ fn a_task_with_no_page_table_is_killed_without_a_resolution_attempt() {
     });
 }
 
-/// **A fault from the kernel is fatal: console bypass first, the report, the
-/// trace, then the halt. Never a kill.**
 #[test]
 fn a_kernel_page_fault_is_fatal_in_a_fixed_order() {
     on_each_isa!(false, true, 0xC000, |f| {
@@ -207,8 +185,6 @@ fn a_kernel_page_fault_is_fatal_in_a_fixed_order() {
     });
 }
 
-/// The report is the ISA's (the gate's boot rows read each ISA's own lines);
-/// the policy hands it everything it resolved, a null dereference included.
 #[test]
 fn the_kernel_fault_report_is_the_isas_and_knows_a_null_dereference() {
     reset();
@@ -225,7 +201,6 @@ fn the_kernel_fault_report_is_the_isas_and_knows_a_null_dereference() {
     assert!(saw("print_kernel_fault riscv64 write at 0x2000 cpu=3 null=false"), "{:?}", logged());
 }
 
-/// The ISA's own cases (x86_64's TLB probe) are asked before the policy.
 #[test]
 fn an_isa_may_resolve_a_page_fault_itself() {
     reset();
@@ -235,10 +210,6 @@ fn an_isa_may_resolve_a_page_fault_itself() {
     assert!(saw("arch_page_fault") && !saw("halt_begin"), "{:?}", logged());
 }
 
-// ── Exceptions ──────────────────────────────────────────────────────────────
-
-/// **A user task that executes something it may not dies with the signal its
-/// ISA's cause decode names, and the machine stays up.**
 #[test]
 fn a_user_exception_kills_with_the_signal_the_cause_names() {
     for (cause, want) in [(2u64, es::FAULT_ILL), (3, es::FAULT_TRAP), (4, es::FAULT_ALIGN), (5, es::FAULT_SEGV)] {
@@ -268,8 +239,6 @@ fn a_suppressed_exception_report_still_kills() {
     assert!(logged().iter().all(|l| !l.contains("print") && !l.contains("Killing")), "{:?}", logged());
 }
 
-/// **An exception from the kernel is fatal on every ISA, and so is one the ISA
-/// says is no task's fault even from user mode (#DF, #MC; SError and FIQ).**
 #[test]
 fn a_kernel_exception_and_the_machines_own_are_fatal() {
     reset();
@@ -290,7 +259,6 @@ fn a_kernel_exception_and_the_machines_own_are_fatal() {
     assert!(matches!(ex(&mut f), Ended::Halted), "an SError is not the task's fault");
 }
 
-/// The ISA's own exception cases are asked first and may resume, kill or end.
 #[test]
 fn an_isa_decides_its_own_exceptions_before_the_policy() {
     // Resume: x86_64's NMI, riscv64's first FP use, aarch64's FP trap.
@@ -316,12 +284,7 @@ fn an_isa_decides_its_own_exceptions_before_the_policy() {
     assert!(saw("arch_exception"));
 }
 
-/// A ktest's expected kernel fault (`trap::fault::expected`, ktest builds only): the
-/// first fault from the kernel just before the target after `arm` resumes at the
-/// target with its cause recorded, and the next one is fatal again; a kernel fault
-/// elsewhere (the fakes' pc, the other tests' faults) stays fatal and leaves it
-/// armed; a fault from user mode never takes it. Canary: make `take` return false
-/// and the first assert fails.
+/// A fault away from the target stays fatal and leaves it armed. A user fault never takes it. The next kernel fault is fatal again.
 #[cfg(feature = "ktest")]
 #[test]
 fn an_armed_kernel_fault_resumes_at_its_target_once() {

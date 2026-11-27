@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! x86_64 deep idle (`arch/x86_64/src/cpu/idle.rs`): the C-state
-//! ladder per CPU model, what CPUID must say before a state is on it, and the
-//! depth `cpu_idle` enters for a depth asked.
-//!
-//! The mistake that matters is silent: a state whose exit latency is smaller
-//! than the real one, or a state that stops the APIC timer on a CPU that
-//! cannot say it keeps running, passes every functional test and then sleeps
-//! through a real-time deadline or never wakes. So each gate has a test that
-//! flips only that gate. The CPU is "bare" (no mwait) until a test says
-//! otherwise.
-//!
-//! Canaries (by hand, each must turn the named test red): drop the ARAT/TSC
-//! test in `build` -> `without_arat_or_invariant_tsc_only_the_c1_family_stays`;
-//! make `pick` clamp upward -> `a_depth_is_never_entered_deeper_than_asked`;
-//! drop the `l5_edx` test -> `a_hint_with_no_listed_substate_is_off_the_ladder`.
+//! A state whose exit latency is too small, or that stops the APIC timer when the CPU cannot say it keeps running, sleeps through a deadline or never wakes.
+//! Canary: drop the ARAT/TSC test in `build` and `without_arat_or_invariant_tsc_only_the_c1_family_stays` goes red. Clamp `pick` upward and `a_depth_is_never_entered_deeper_than_asked` goes red. Drop the `l5_edx` test and `a_hint_with_no_listed_substate_is_off_the_ladder` goes red.
 
 use crate::cpu::features::CpuidLeaves;
 use crate::cpu::idle::*;

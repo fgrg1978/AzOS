@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The interrupt bracket, the tick's shared work and the reschedule gate
-//! (`kernel/src/trap/irq.rs`).
+
 
 use crate::fakes::*;
 use crate::trap::fault::fatal_note;
@@ -15,8 +14,6 @@ fn kernel_frame() -> RvFrame {
     RvFrame { s_mode: true, ..Default::default() }
 }
 
-/// **The QSBR boundary opens before the ISR depth, the body runs inside both,
-/// and they close in the reverse order.**
 #[test]
 fn the_bracket_nests() {
     reset();
@@ -37,7 +34,6 @@ fn the_bracket_reports_a_kernel_interrupt_as_not_from_user() {
     assert!(saw("arm_guard user=false"));
 }
 
-/// The tick's shared work, in the order every ISA's tick had it.
 #[test]
 fn the_tick_does_the_shared_work_in_order() {
     reset();
@@ -52,8 +48,6 @@ fn the_vdso_ticks_with_the_watchdogs_counter_when_the_isa_has_none() {
     assert!(saw("vdso_tick 100 Some(12)"), "{:?}", logged());
 }
 
-/// Before the timer is armed (`now == 0`) nothing can have expired; recovering
-/// a stamped sleeper needs no clock, so it still runs.
 #[test]
 fn an_unarmed_clock_sweeps_no_timers_but_still_reaps() {
     reset();
@@ -61,8 +55,6 @@ fn an_unarmed_clock_sweeps_no_timers_but_still_reaps() {
     assert_eq!(logged(), ["watchdog_tick", "hung_tick 0", "vdso_tick 1 None 0", "reap_stamped"]);
 }
 
-/// **A reschedule raised before the scheduler runs is left raised, not dropped:
-/// the first exit after the gate opens spends it.**
 #[test]
 fn the_gate_leaves_a_raised_flag_raised() {
     reset();
@@ -91,8 +83,6 @@ fn an_exit_without_a_request_does_not_schedule() {
     assert_eq!(r.preempts(), 0);
 }
 
-/// A request lands on the CPU it names; the exit spends its own CPU's flag only
-/// (the fake kernel runs on CPU 3). An out-of-range CPU is ignored.
 #[test]
 fn a_request_is_per_cpu() {
     reset();
@@ -108,8 +98,6 @@ fn a_request_is_per_cpu() {
     assert_eq!(with(|s| s.schedules), 1);
 }
 
-/// **The task work that may park the task (a forced stop, a signal) runs at the
-/// return to user mode only, on the task's own stack, before the reschedule.**
 #[test]
 fn user_return_work_runs_only_for_an_interrupt_taken_from_user_mode() {
     reset();
@@ -128,9 +116,6 @@ fn user_return_work_runs_only_for_an_interrupt_taken_from_user_mode() {
     assert!(!saw("user_return_work"), "a nested kernel interrupt does no task work: {:?}", logged());
 }
 
-/// **Work that arrives while the task is switched out (a forced stop, a
-/// signal) is done before it returns to user mode, not at its next trap**
-/// (K1 M4): the task work runs again after the switch back.
 #[test]
 fn user_return_work_runs_again_after_the_switch_back() {
     reset();
@@ -148,16 +133,13 @@ fn user_return_work_runs_again_after_the_switch_back() {
 
 static REARM: Resched<4> = Resched::new();
 
-/// Each switch-out raises one more reschedule on the CPU the task comes back
-/// on, twice.
+/// Each of the first two schedules raises one more request on the CPU the task comes back on.
 fn rearm_twice() {
     if with(|s| s.schedules) <= 2 {
         REARM.request(with(|s| s.cpu));
     }
 }
 
-/// **The exit loops while a reschedule is pending, the task work before each
-/// return, and ends once none is.**
 #[test]
 fn the_exit_loops_until_no_reschedule_is_pending() {
     reset();
@@ -173,8 +155,7 @@ fn the_exit_loops_until_no_reschedule_is_pending() {
 
 static MOVED: Resched<4> = Resched::new();
 
-/// The task comes back on CPU 1; meanwhile CPU 3 raised a reschedule for the
-/// task it runs now (once: a stale-CPU loop then ends instead of spinning).
+/// The task comes back on CPU 1. CPU 3's request is raised once, so a stale-CPU loop ends.
 fn migrate_to_cpu_1() {
     with(|s| s.cpu = 1);
     if with(|s| s.schedules) == 1 {
@@ -182,8 +163,6 @@ fn migrate_to_cpu_1() {
     }
 }
 
-/// **After a switch the exit spends the flag of the CPU the task came back on,
-/// not the one it left:** CPU 3's request stays CPU 3's.
 #[test]
 fn the_exit_reads_the_cpu_again_after_a_switch() {
     reset();
@@ -201,8 +180,6 @@ fn the_exit_reads_the_cpu_again_after_a_switch() {
     assert_eq!(with(|s| s.schedules), 2, "CPU 3's flag is still there for CPU 3");
 }
 
-/// **A hart whose interrupt stack lost its magic word is fatal before anything
-/// else: a corrupted stack is not a state to keep driving in.**
 #[test]
 fn an_overflowed_interrupt_stack_is_fatal() {
     reset();

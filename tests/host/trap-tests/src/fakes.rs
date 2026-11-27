@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The fake kernel and the three fake frames.
-//!
-//! The services are associated functions (the policy is generic over a type,
-//! not an object), so the fake's state is thread-local: every test runs on its
-//! own thread and starts from [`reset`].
+//! Thread-local. The policy is generic over a type, so each test starts from [`reset`].
 
 use std::cell::RefCell;
 
@@ -19,7 +15,6 @@ use azos_abi::exit_note::code as es;
 /// not the native word, so a flow that ignored the personality shows.
 pub const PERSONALITY_DENIED: i64 = -13;
 
-// ── The fake kernel ─────────────────────────────────────────────────────────
 
 pub struct St {
     pub log: Vec<String>,
@@ -407,7 +402,6 @@ impl<F: Frame> IrqServices<F> for Fake {
     }
 }
 
-// ── Three frames, three conventions ─────────────────────────────────────────
 
 /// riscv64: number in a7 (x17), arguments a0..a5 (x10..), result a0, `ecall`
 /// leaves `sepc` AT the instruction, privilege in `sstatus.SPP`, a store page

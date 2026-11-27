@@ -1,26 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Limine boot protocol's facts and the decisions taken from them,
-//! pure: the request identifiers and response layouts, the base-revision
-//! handshake, the memory map reduced to the E820 entries the platform code
-//! already reads, and the framebuffer / RSDP / SMBIOS / SMP / kernel-address
-//! / module answers validated into one [`Snapshot`]. Limine loads a higher-half
-//! kernel at a physical address of ITS choosing and maps it at the virtual
-//! address the ELF links at; the kernel does not move itself to a fixed
-//! place but records where it is ([`Snapshot::image_phys`], turned into the
-//! slide `mmu::image_phys` applies) and runs there. Host-tested with
-//! `#[path]` (`tests/host/x86-platform-tests`).
-//!
-//! **Provenance.** Written from the Limine protocol specification (PROTOCOL.md,
-//! base revision 3) as the author recalls it, with no Limine binary or
-//! header on hand to compare against. Every identifier and offset below is
-//! therefore `[verify]` against a copy of `limine.h`, and nothing here has
-//! been booted by a real Limine. Fields marked `[verify]` are the ones the
-//! author is least sure of.
-//!
-//! Responses are reached through [`VirtMem`] (the kernel's live view in the
-//! boot environment; a byte buffer in the host tests), never through a
-//! struct cast, so the pointer-chasing is tested too.
+//! Request ids and response layouts. The kernel records the loader's physical base ([`Snapshot::image_phys`]) and runs there.
+//! Identifiers marked `[verify]` were not checked against `limine.h`. Responses are read through [`VirtMem`], never a struct cast.
 
 /// Limine's common request magic. [verify]
 pub const COMMON_MAGIC: [u64; 2] = [0xc7b1_dd30_df4c_8b88, 0x0a82_e883_a194_f07b];
@@ -30,8 +11,7 @@ pub const BASE_REVISION_MAGIC: [u64; 2] = [0xf956_2b2d_5c95_a6c8, 0x6a7b_3849_44
 /// The base revision this kernel is written for. [verify]
 pub const BASE_REVISION: u64 = 3;
 
-/// `.limine_requests_start` marker words (lets the loader scan only the
-/// requests section). [verify]
+/// `.limine_requests_start` marker words. The loader scans only that section. [verify]
 pub const REQUESTS_START_MARKER: [u64; 4] = [
     0xf6b8_f4b3_9de7_d1ae,
     0xfab9_1a69_40fc_b9cf,
@@ -41,7 +21,6 @@ pub const REQUESTS_START_MARKER: [u64; 4] = [
 /// `.limine_requests_end` marker words. [verify]
 pub const REQUESTS_END_MARKER: [u64; 2] = [0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62];
 
-/// A request id: the common magic then the request's own two words.
 pub const fn request_id(a: u64, b: u64) -> [u64; 4] {
     [COMMON_MAGIC[0], COMMON_MAGIC[1], a, b]
 }
@@ -59,8 +38,7 @@ pub const ID_KERNEL_ADDRESS: [u64; 4] = request_id(0x71ba_7686_3cc5_5f63, 0xb264
 /// immediates.
 pub const ID_MODULE: [u64; 4] = request_id(0x3e7e_2797_02be_32af, 0xca1c_4f3b_d128_0cee);
 
-/// Memory-map entry types (`LIMINE_MEMMAP_*`). [verify] (a newer spec adds
-/// a "reserved but mapped" type; any unknown type maps to reserved.)
+/// `LIMINE_MEMMAP_*` types. [verify] A newer spec's unknown type maps to reserved.
 pub const MEMMAP_USABLE: u64 = 0;
 pub const MEMMAP_RESERVED: u64 = 1;
 pub const MEMMAP_ACPI_RECLAIMABLE: u64 = 2;
@@ -70,16 +48,13 @@ pub const MEMMAP_BOOTLOADER_RECLAIMABLE: u64 = 5;
 pub const MEMMAP_EXECUTABLE_AND_MODULES: u64 = 6;
 pub const MEMMAP_FRAMEBUFFER: u64 = 7;
 
-/// How far below the link address the loader's virtual base may be (ELF
-/// headers ahead of the first section).
+/// How far below the link address the loader's virtual base may be. ELF headers sit ahead of the first section.
 pub const MAX_HEADERS_BEFORE_IMAGE: u64 = 0x10_0000;
 
-/// Entries kept from the loader's map (it carries a few dozen on QEMU).
+/// The loader's map is a few dozen entries on QEMU.
 pub const MAX_MMAP: usize = 256;
-/// CPUs kept from the SMP response.
 pub const MAX_CPUS: usize = 64;
 
-/// One memory-map entry as the loader reports it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MmapEntry {
     pub base: u64,
@@ -104,13 +79,11 @@ pub struct FbInfo {
 }
 
 impl FbInfo {
-    /// Bytes the visible surface spans (`pitch * height`).
     pub const fn bytes(&self) -> u64 {
         self.pitch.saturating_mul(self.height)
     }
 }
 
-/// The SMP response, reduced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SmpInfo {
     pub bsp_lapic_id: u32,
@@ -121,11 +94,9 @@ pub struct SmpInfo {
     pub lapic_ids: [u32; MAX_CPUS],
 }
 
-/// Everything the loader's responses said, validated and copied out of
-/// bootloader memory (which the boot gives back or reserves).
+/// Copied out of bootloader memory, which the boot gives back or reserves.
 #[derive(Clone, Copy, Debug)]
 pub struct Snapshot {
-    /// The revision the loader actually provides.
     pub loaded_revision: u64,
     pub hhdm: u64,
     pub kernel_phys: u64,
@@ -143,10 +114,9 @@ pub struct Snapshot {
     /// Framebuffers the loader reported (only the first is kept).
     pub fb_count: u64,
     pub smp: Option<SmpInfo>,
-    /// The modules `(physical address, bytes)`, loader order.
+    /// `(physical address, bytes)`, loader order.
     pub modules: [(u64, u64); super::bootinfo::MAX_MODULES],
     pub n_modules: usize,
-    /// Modules the loader reported past `MAX_MODULES`.
     pub modules_dropped: u64,
     /// Why an optional response was dropped (the boot goes on without it).
     pub fb_error: Option<&'static str>,
@@ -186,25 +156,20 @@ impl Snapshot {
     }
 }
 
-/// Why a response was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The base-revision tag is not Limine's: the loader did not run us.
     NotLimine,
-    /// The loader does not provide the base revision we ask for.
     UnsupportedRevision,
     NoMemmap,
     NoHhdm,
     NoKernelAddress,
-    /// The kernel was loaded at a virtual address that is not its link
-    /// address (a KASLR slide this position-dependent image cannot run at).
+    /// A KASLR slide. This position-dependent image cannot run at it.
     KernelMoved,
-    /// A response, or something it points to, is unreadable or inconsistent.
     Bad(&'static str),
 }
 
-/// A read-only view of the loader's address space. `read` returns `len`
-/// bytes at virtual address `va`, or `None` if they are not all readable.
+/// `read` returns `len` bytes at `va`, or `None` when they are not all readable.
 pub trait VirtMem {
     fn read(&self, va: u64, len: usize) -> Option<&[u8]>;
 }
@@ -225,11 +190,7 @@ fn u8_at<M: VirtMem>(m: &M, va: u64) -> Option<u8> {
     m.read(va, 1).map(|b| b[0])
 }
 
-/// The base-revision handshake. `words` is the three-word tag after the
-/// loader ran: word 2 is zeroed when the revision we asked for is
-/// supported; word 1 is replaced by the revision actually loaded (it keeps
-/// the magic when the loader predates the field, meaning revision 0).
-/// Returns the loaded revision. [verify]
+/// Word 2 is 0 when the asked revision is supported. Word 1 is the loaded revision, or the magic (revision 0) when the loader predates the field. [verify]
 pub fn check_base_revision(words: [u64; 3]) -> Result<u64, Error> {
     if words[0] != BASE_REVISION_MAGIC[0] {
         return Err(Error::NotLimine);
@@ -240,18 +201,12 @@ pub fn check_base_revision(words: [u64; 3]) -> Result<u64, Error> {
     Ok(if words[1] == BASE_REVISION_MAGIC[1] { 0 } else { words[1] })
 }
 
-/// An address the loader reports for a firmware table (RSDP, SMBIOS): a
-/// physical address under base revision 3, an HHDM virtual one before it.
-/// Either way: subtract the HHDM offset when the address is above it.
+/// A firmware-table address is physical at base revision 3 and HHDM-virtual before it. Subtract `hhdm` when the address sits above it.
 pub fn normalize_pa(addr: u64, hhdm: u64) -> u64 {
     if addr != 0 && hhdm != 0 && addr >= hhdm { addr - hhdm } else { addr }
 }
 
-/// Map a Limine memory type to the E820 type the platform code reads.
-///
-/// Bootloader-reclaimable, executable/modules and framebuffer memory stay
-/// RESERVED: the loader's parked APs still run in its memory, and the
-/// framebuffer is device memory. Reclaiming the first two is a later step.
+/// Bootloader-reclaimable, executable/modules and framebuffer stay reserved: parked APs still run there, and the framebuffer is device memory.
 pub fn e820_kind(kind: u64) -> u32 {
     use super::bootinfo::{E820_ACPI, E820_NVS, E820_RAM, E820_RESERVED, E820_UNUSABLE};
     match kind {
@@ -263,9 +218,7 @@ pub fn e820_kind(kind: u64) -> u32 {
     }
 }
 
-/// The loader's map as E820 entries, adjacent same-type ranges merged (the
-/// loader splits RAM around its own allocations; the platform keeps
-/// `MAX_MEM_ENTRIES`). Returns (entries stored, entries dropped).
+/// Adjacent same-type ranges are merged. The loader splits RAM around its own allocations. Returns (entries stored, entries dropped).
 pub fn to_e820(map: &[MmapEntry], out: &mut [super::bootinfo::MemEntry]) -> (usize, usize) {
     use super::bootinfo::MemEntry;
     let (mut n, mut dropped) = (0usize, 0usize);
@@ -283,10 +236,7 @@ pub fn to_e820(map: &[MmapEntry], out: &mut [super::bootinfo::MemEntry]) -> (usi
     (n, dropped)
 }
 
-// ── response parsing ────────────────────────────────────────────────────────
-
-/// The response pointers the request structs hold after the loader ran
-/// (0 = the loader answered nothing), plus the base-revision words.
+/// Response pointers after the loader ran (0 = nothing answered), plus the base-revision words.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Responses {
     pub base_revision: [u64; 3],
@@ -331,8 +281,7 @@ fn parse_framebuffer<M: VirtMem>(m: &M, resp: u64, hhdm: u64, snap: &mut Snapsho
     }
     let arr = u64_at(m, resp + 16).ok_or(Error::Bad("framebuffer response"))?;
     let p = u64_at(m, arr).filter(|&p| p != 0).ok_or(Error::Bad("framebuffer pointer"))?;
-    // framebuffer: address @0, width @8, height @16, pitch @24, bpp (u16) @32,
-    // memory_model @34, red size/shift @35/36, green @37/38, blue @39/40. [verify]
+    // framebuffer: address @0, width @8, height @16, pitch @24, bpp (u16) @32, memory_model @34, red size/shift @35/36, green @37/38, blue @39/40. [verify]
     let rd = |off: u64| u64_at(m, p + off).ok_or(Error::Bad("framebuffer"));
     let (address, width, height, pitch) = (rd(0)?, rd(8)?, rd(16)?, rd(24)?);
     let bpp = u16_at(m, p + 32).ok_or(Error::Bad("framebuffer"))?;
@@ -371,9 +320,7 @@ fn parse_framebuffer<M: VirtMem>(m: &M, resp: u64, hhdm: u64, snap: &mut Snapsho
 }
 
 fn parse_smp<M: VirtMem>(m: &M, resp: u64) -> Result<SmpInfo, Error> {
-    // response: revision @0, flags (u32) @8, bsp_lapic_id (u32) @12,
-    // cpu_count @16, cpus (pointer to pointers) @24. mp_info: processor_id
-    // (u32) @0, lapic_id (u32) @4. [verify]
+    // response: revision @0, flags (u32) @8, bsp_lapic_id (u32) @12, cpu_count @16, cpus (pointer to pointers) @24. mp_info: processor_id (u32) @0, lapic_id (u32) @4. [verify]
     let flags = u32_at(m, resp + 8).ok_or(Error::Bad("smp response"))?;
     let bsp = u32_at(m, resp + 12).ok_or(Error::Bad("smp response"))?;
     let count = u64_at(m, resp + 16).ok_or(Error::Bad("smp response"))?;
@@ -390,9 +337,7 @@ fn parse_smp<M: VirtMem>(m: &M, resp: u64) -> Result<SmpInfo, Error> {
 }
 
 fn parse_modules<M: VirtMem>(m: &M, resp: u64, hhdm: u64, snap: &mut Snapshot) -> Result<(), Error> {
-    // response: revision @0, module_count @8, modules (pointer to pointers)
-    // @16. file: revision @0, address @8, size @16, then the path and the
-    // media fields, unread.
+    // response: revision @0, module_count @8, modules (pointer to pointers) @16. file: revision @0, address @8, size @16, then the path and the media fields, unread.
     let count = u64_at(m, resp + 8).ok_or(Error::Bad("module response"))?;
     if count == 0 {
         return Ok(());
@@ -414,10 +359,8 @@ fn parse_modules<M: VirtMem>(m: &M, resp: u64, hhdm: u64, snap: &mut Snapshot) -
     Ok(())
 }
 
-/// Read every response into one validated [`Snapshot`]. The memory map, the
-/// HHDM and the kernel address are required; the rest are optional (absent
-/// = the field stays empty). `link_virt` is the address the image is linked
-/// to run at (`_text_start`: `KERNEL_VA_OFFSET` + the script's link base).
+/// The memory map, the HHDM and the kernel address are required. The rest stay empty when absent.
+/// `link_virt` is `_text_start`: `KERNEL_VA_OFFSET` plus the script's link base.
 pub fn parse<M: VirtMem>(m: &M, r: &Responses, link_virt: u64) -> Result<Snapshot, Error> {
     let mut snap = Snapshot::EMPTY;
     snap.loaded_revision = check_base_revision(r.base_revision)?;
@@ -433,9 +376,7 @@ pub fn parse<M: VirtMem>(m: &M, r: &Responses, link_virt: u64) -> Result<Snapsho
     // response: revision @0, physical_base @8, virtual_base @16
     snap.kernel_phys = u64_at(m, r.kernel_address + 8).ok_or(Error::Bad("kernel address response"))?;
     snap.kernel_virt = u64_at(m, r.kernel_address + 16).ok_or(Error::Bad("kernel address response"))?;
-    // The loader's virtual base is the lowest address of the first segment:
-    // the link address, or a little below it where the linker put the ELF
-    // headers in front of the first section. Anything else is a slide.
+    // The loader's virtual base is the link address, or a little below it where the ELF headers sit. Anything else is a slide.
     if snap.kernel_virt > link_virt || link_virt - snap.kernel_virt >= MAX_HEADERS_BEFORE_IMAGE {
         return Err(Error::KernelMoved);
     }
@@ -458,8 +399,7 @@ pub fn parse<M: VirtMem>(m: &M, r: &Responses, link_virt: u64) -> Result<Snapsho
         snap.smbios32 = normalize_pa(a32, snap.hhdm);
         snap.smbios64 = normalize_pa(a64, snap.hhdm);
     }
-    // The optional answers never stop the boot: a bad one is dropped and
-    // the reason kept for the log.
+    // A bad optional answer is dropped. The reason is kept for the log.
     if r.framebuffer != 0 {
         if let Err(Error::Bad(why)) = parse_framebuffer(m, r.framebuffer, snap.hhdm, &mut snap) {
             snap.fb = None;

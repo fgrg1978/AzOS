@@ -1,82 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! x86_64 CPU features, in riscv64's three tiers
-//! (`arch/riscv/src/cache.rs`):
-//!
-//! 1. **Baseline** — Kconfig `X86_64_LEVEL` (`-C target-cpu=x86-64[-vN]`),
-//!    the only thing codegen assumes. `boot.S` checks the level's CPUID bits
-//!    before long mode (no Rust compiled for the level has run yet);
-//!    [`check_baseline`] repeats the check from Rust and names the first
-//!    missing feature, and the boot powers off.
-//! 2. **Optional extensions** — [`detect`] reads CPUID once; each user tests
-//!    its bit and falls back. Instructions above the baseline are emitted
-//!    only inside gated `asm!` (or `#[target_feature]` functions reached only
-//!    after the probe), never as a global target-feature.
-//! 3. **Per-extension `X86_*` choice** (config/arch/Kconfig.isa: n / probe /
-//!    require, `azos_arch_api::isa::x86_64`): n never selects the path,
-//!    probe takes this module's answer, require refuses a CPU without it
-//!    (the kernel's `[ISA]` boot line, `boot::isa`).
-//!
-//! The decoding ([`decode`], [`level_missing`]) is pure arithmetic over a
-//! [`CpuidLeaves`] snapshot, so a wrong bit index is a host test failure
-//! (`tests/host/arch-tests`, which `#[path]`-includes this file: it must
-//! name no other crate). Only [`read_cpuid`] executes `cpuid`.
-//!
-//! # XCR0
-//!
-//! AVX and AVX-512 also need their register state in XCR0. The probe asks
-//! CPUID leaf 0xD sub-leaf 0 which XCR0 bits the CPU can enable
-//! ([`CpuidLeaves::xcr0_supported`]), not XGETBV: the kernel programs XCR0
-//! itself (the eager FP switch, `fp.rs`), XGETBV raises #UD until
-//! CR4.OSXSAVE is set, and this probe runs before either. A CPU that
-//! reports AVX2 but cannot enable the YMM state reads as having no AVX2.
-//!
-//! Leaf 7 sub-leaf 1 carries none of the extensions below (its first users
-//! would be AVX-VNNI and LAM), so it is not read.
+//! Baseline is the only thing codegen assumes. `boot.S` checks it before long mode.
+//! XCR0 comes from CPUID leaf 0xD, not XGETBV: XGETBV raises #UD until CR4.OSXSAVE, and this probe runs before that. AVX2 without the YMM state reads as no AVX2.
+//! An out-of-range leaf reads as zero here. Intel returns the highest basic leaf, which must not be decoded as leaf 7.
 
-/// The CPUID words the decoding reads. A leaf above the CPU's maximum reads
-/// as zero (Intel returns the highest basic leaf's data for an out-of-range
-/// leaf, which must not be decoded as leaf 7).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct CpuidLeaves {
-    /// CPUID.0:EBX, EDX, ECX — the vendor string's twelve bytes in that order.
+    /// CPUID.0:EBX, EDX, ECX. Twelve vendor bytes in that order.
     pub l0_vendor: [u32; 3],
-    /// CPUID.1:EAX — stepping, model and family.
     pub l1_eax: u32,
-    /// CPUID.1:ECX.
     pub l1_ecx: u32,
-    /// CPUID.1:EDX.
     pub l1_edx: u32,
-    /// CPUID.(7,0):EBX.
     pub l7_ebx: u32,
-    /// CPUID.(7,0):ECX.
     pub l7_ecx: u32,
-    /// CPUID.(7,0):EDX.
     pub l7_edx: u32,
-    /// CPUID.(7,2):EDX — the Intel mitigation-control bits (BHI_CTRL). Zero
-    /// where the CPU has fewer than three sub-leaves.
+    /// CPUID.(7,2):EDX, BHI_CTRL. Zero when the CPU has fewer than three sub-leaves.
     pub l7_2_edx: u32,
-    /// CPUID.(0xD,0):EDX:EAX — the XCR0 bits the CPU can enable.
+    /// CPUID.(0xD,0):EDX:EAX. The XCR0 bits the CPU can enable.
     pub xcr0_supported: u64,
-    /// CPUID.(0xD,1):EAX.
     pub ld1_eax: u32,
-    /// CPUID.0x80000001:ECX.
     pub e1_ecx: u32,
-    /// CPUID.0x80000001:EDX.
     pub e1_edx: u32,
-    /// CPUID.0x80000007:EDX.
     pub e7_edx: u32,
-    /// CPUID.0x80000008:EBX — AMD's branch-prediction control bits and
-    /// INVLPGB (bit 3).
+    /// CPUID.0x80000008:EBX. INVLPGB is bit 3.
     pub e8_ebx: u32,
-    /// CPUID.0x80000008:EDX — AMD's INVLPGB page-count limit in bits 15:0.
+    /// CPUID.0x80000008:EDX bits 15:0. INVLPGB's page-count limit.
     pub e8_edx: u32,
-    /// CPUID.0x80000021:EAX — AMD's AutoIBRS, SBPB and SRSO bits.
+    /// CPUID.0x80000021:EAX. AutoIBRS, SBPB and SRSO.
     pub e21_eax: u32,
 }
 
 impl CpuidLeaves {
-    /// Every word zero (`Default`, as a constant).
+    /// Every word zero. `Default` as a constant.
     pub const ZERO: Self = Self {
         l0_vendor: [0; 3], l1_eax: 0, l1_ecx: 0, l1_edx: 0, l7_ebx: 0, l7_ecx: 0, l7_edx: 0,
         l7_2_edx: 0, xcr0_supported: 0, ld1_eax: 0, e1_ecx: 0, e1_edx: 0, e7_edx: 0, e8_ebx: 0,
@@ -157,11 +112,10 @@ const fn has(word: u32, b: u32) -> bool {
     word & (1 << b) != 0
 }
 
-/// Who made the CPU, from the CPUID vendor string. Only the vendors whose
-/// documented microarchitecture bugs and controls this tree knows are named.
+/// Only the vendors whose documented bugs and controls this tree knows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Vendor {
-    /// Not read (a host build), or a vendor string the tree does not know.
+    /// Not read, or a string this tree does not know.
     #[default]
     Unknown,
     Intel,
@@ -181,18 +135,13 @@ impl Vendor {
     }
 }
 
-/// The CPU's identity as the SDM and the AMD APM display it: the
-/// family/model/stepping of CPUID.1:EAX with the extended fields folded in.
-/// It is the last resort of a decision: a mitigation is chosen from the
-/// capability bits (CPUID, `IA32_ARCH_CAPABILITIES`) and consults this only
-/// for a bug the architecture publishes no bit for.
+/// Last resort. A mitigation uses a capability bit, and this only for a bug the architecture publishes no bit for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct CpuIdent {
     pub vendor: Vendor,
-    /// Display family: base, plus the extended family when the base is 0xF.
+    /// Base family, plus the extended family when the base is 0xF.
     pub family: u16,
-    /// Display model: the model nibble, with the extended model above it
-    /// for family 6 and 0xF and above (the SDM's DisplayModel).
+    /// The model nibble, with the extended model above it for family 6 and 0xF (the SDM's DisplayModel).
     pub model: u16,
     pub stepping: u8,
 }
@@ -201,7 +150,6 @@ const fn le_word(b: &[u8; 4]) -> u32 {
     u32::from_le_bytes(*b)
 }
 
-/// Decode the vendor string and CPUID.1:EAX.
 pub const fn decode_ident(r: &CpuidLeaves) -> CpuIdent {
     let v = r.l0_vendor; // EBX, EDX, ECX
     let vendor = if v[0] == le_word(b"Genu") && v[1] == le_word(b"ineI") && v[2] == le_word(b"ntel") {
@@ -221,101 +169,80 @@ pub const fn decode_ident(r: &CpuidLeaves) -> CpuIdent {
     CpuIdent { vendor, family: family as u16, model: model as u16, stepping: (a & 0xF) as u8 }
 }
 
-/// What [`detect`] found. One bit per optional extension, with its CPUID
-/// source and the fallback its user takes when clear.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct X86Features {
-    /// Vendor, family, model and stepping (CPUID.0, CPUID.1:EAX).
     pub ident: CpuIdent,
-    /// CPUID.1:ECX[20] (with SSE3/SSSE3/SSE4.1 below it). User codegen only.
+    /// User codegen only.
     pub sse4_2: bool,
-    /// CPUID.1:ECX[23].
     pub popcnt: bool,
-    /// CPUID.1:ECX[28] and XCR0 YMM state. Clear: SSE2.
+    /// Also needs XCR0 YMM. Clear: SSE2.
     pub avx: bool,
-    /// CPUID.(7,0):EBX[5] and AVX. Clear: SSE2 in the Vector impl.
+    /// Clear: SSE2 in the Vector impl.
     pub avx2: bool,
-    /// CPUID.(7,0):EBX[3].
     pub bmi1: bool,
-    /// CPUID.(7,0):EBX[8].
     pub bmi2: bool,
-    /// CPUID.1:ECX[12] and AVX.
+    /// Also needs AVX.
     pub fma: bool,
-    /// CPUID.1:ECX[22].
     pub movbe: bool,
-    /// CPUID.(7,0):EBX[16] and XCR0 opmask/ZMM state.
+    /// Also needs XCR0 opmask and both ZMM components.
     pub avx512f: bool,
-    /// CPUID.(7,0):EBX[30] and AVX-512F.
     pub avx512bw: bool,
-    /// CPUID.(7,0):EBX[28] and AVX-512F.
     pub avx512cd: bool,
-    /// CPUID.(7,0):EBX[17] and AVX-512F.
     pub avx512dq: bool,
-    /// CPUID.(7,0):EBX[31] and AVX-512F.
     pub avx512vl: bool,
-    /// CPUID.1:ECX[25]. Clear: portable AES.
+    /// Clear: portable AES.
     pub aes: bool,
-    /// CPUID.1:ECX[1]. Clear: table-driven GF(2) multiply.
+    /// Clear: table-driven GF(2) multiply.
     pub pclmulqdq: bool,
-    /// CPUID.(7,0):EBX[29]. Clear: portable SHA-256.
+    /// Clear: portable SHA-256.
     pub sha_ni: bool,
-    /// CPUID.1:ECX[30]. Clear: the entropy pool's other sources.
+    /// Clear: the entropy pool's other sources.
     pub rdrand: bool,
-    /// CPUID.(7,0):EBX[18].
     pub rdseed: bool,
-    /// CPUID.(7,0):EBX[19].
     pub adx: bool,
-    /// CPUID.(7,0):EBX[0]. Clear: rdmsr/wrmsr IA32_GS_BASE.
+    /// Clear: rdmsr/wrmsr `IA32_GS_BASE`.
     pub fsgsbase: bool,
-    /// CPUID.1:ECX[17]. Clear: full TLB flush on every CR3 write.
+    /// Clear: a full TLB flush on every CR3 write.
     pub pcid: bool,
-    /// CPUID.(7,0):EBX[10]. Clear: CR4.PGE toggle / CR3 reload.
+    /// Clear: a CR4.PGE toggle or a CR3 reload.
     pub invpcid: bool,
-    /// CPUID.(7,0):EBX[7]. Clear: CR4.SMEP stays off.
+    /// Clear: CR4.SMEP stays off.
     pub smep: bool,
-    /// CPUID.(7,0):EBX[20]. Clear: no stac/clac window.
+    /// Clear: no `stac`/`clac` window.
     pub smap: bool,
-    /// CPUID.(7,0):ECX[2]. Clear: SGDT/SIDT/SLDT/SMSW/STR stay legal in ring 3.
+    /// Clear: SGDT/SIDT/SLDT/SMSW/STR stay legal in ring 3.
     pub umip: bool,
-    /// CPUID.(7,0):ECX[3]. Clear: no protection keys.
     pub pku: bool,
-    /// CPUID.(7,0):ECX[31]. Clear: no supervisor protection keys.
     pub pks: bool,
-    /// CPUID.(7,0):ECX[16]. Clear: 4-level paging (48-bit VA).
+    /// Clear: 4-level paging (48-bit VA).
     pub la57: bool,
-    /// CPUID.(7,0):ECX[5]. Clear: PAUSE loops in `SpinWait` (`spin`).
+    /// Clear: PAUSE loops in `SpinWait`.
     pub waitpkg: bool,
-    /// CPUID.0x80000001:EDX[26]. Clear: no 1 GiB leaves (2 MiB ones only).
+    /// Clear: no 1 GiB leaves.
     pub gbpages: bool,
-    /// CPUID.(7,0):EDX[20]. Clear: no ENDBR64 enforcement.
+    /// Clear: no ENDBR64 enforcement.
     pub cet_ibt: bool,
-    /// CPUID.(7,0):ECX[7]. Clear: no shadow stack.
+    /// Clear: no shadow stack.
     pub cet_shstk: bool,
-    /// CPUID.(7,0):EDX[30]: IA32_CORE_CAPABILITIES (MSR 0xCF) exists. Only the
-    /// MSR's bit 5 says split-lock detection does ([`split_lock_supported`]).
+    /// The MSR exists. Bit 5 of it, not this, is split-lock detection.
     pub core_capabilities: bool,
-    /// CPUID.1:ECX[26]. Clear: FXSAVE.
+    /// Clear: FXSAVE.
     pub xsave: bool,
-    /// CPUID.(0xD,1):EAX[0] and XSAVE. Clear: XSAVE.
+    /// Clear: XSAVE.
     pub xsaveopt: bool,
-    /// CPUID.(0xD,1):EAX[3] and XSAVE. Clear: XSAVEOPT / XSAVE.
+    /// Clear: XSAVEOPT or XSAVE.
     pub xsaves: bool,
-    /// CPUID.1:ECX[21]. Clear: xAPIC MMIO.
+    /// Clear: xAPIC MMIO.
     pub x2apic: bool,
-    /// CPUID.1:ECX[24]. Clear: LAPIC one-shot count.
+    /// Clear: the LAPIC one-shot count.
     pub tsc_deadline: bool,
-    /// CPUID.0x80000001:EDX[27] (RDTSCP) or CPUID.(7,0):ECX[22] (RDPID):
-    /// IA32_TSC_AUX exists, and ring 3 reads it with either instruction.
-    /// Clear: the MSR is a #GP.
+    /// RDTSCP or RDPID. Clear: `IA32_TSC_AUX` is a #GP.
     pub tsc_aux: bool,
-    /// CPUID.0x80000007:EDX[8]. Clear: the TSC may stop or change rate in
-    /// deep C/P-states; the clock source must be recalibrated (HPET).
+    /// Clear: the TSC may stop or change rate in a deep C or P state. Recalibrate from the HPET.
     pub invariant_tsc: bool,
-    /// CPUID.0x80000008:EBX[3]: INVLPGB and TLBSYNC (AMD Zen 3 and later).
-    /// Clear: TLB shootdowns are IPIs (`tlb`).
+    /// INVLPGB and TLBSYNC. Clear: shootdowns are IPIs.
     pub invlpgb: bool,
-    /// CPUID.0x80000008:EDX[15:0] + 1: the most pages one INVLPGB names
-    /// (the field is the count of ADDITIONAL pages). 0 when `invlpgb` is clear.
+    /// EDX[15:0] counts additional pages, so the limit is that field plus 1. 0 when `invlpgb` is clear.
     pub invlpgb_max_pages: u32,
 }
 
@@ -324,15 +251,11 @@ impl X86Features {
     pub const NONE: Self = decode(&CpuidLeaves::ZERO);
 }
 
-/// The extensions a CPUID snapshot reports. The vector extensions also need
-/// their register state in [`CpuidLeaves::xcr0_supported`], and each one
-/// the extension it builds on (AVX2 and FMA on AVX, every AVX-512 subset on
-/// AVX-512F): a CPU reporting a bit the OS can never enable reads as absent.
+/// A bit the OS can never enable reads as absent. AVX2 and FMA need AVX. Every AVX-512 subset needs AVX-512F. The vector extensions also need their XCR0 state.
 pub const fn decode(r: &CpuidLeaves) -> X86Features {
     let (c1, b7, c7, d7) = (r.l1_ecx, r.l7_ebx, r.l7_ecx, r.l7_edx);
     let xsave = has(c1, bit::XSAVE);
-    // Canary (`x86-cpuid-canary`): forget the XCR0 YMM state check, so a
-    // CPU that cannot enable YMM still reads as having AVX.
+    // Canary (`x86-cpuid-canary`): forget the XCR0 YMM state check, so a CPU that cannot enable YMM still reads as having AVX.
     let ymm = cfg!(feature = "x86-cpuid-canary") || r.xcr0_supported & XCR0_YMM == XCR0_YMM;
     let avx = xsave && ymm && has(c1, bit::AVX);
     let avx512f = avx && r.xcr0_supported & XCR0_ZMM == XCR0_ZMM && has(b7, bit::AVX512F);
@@ -395,12 +318,9 @@ pub const MSR_TEST_CTRL: u32 = 0x33;
 pub const TEST_CTRL_SPLIT_LOCK_DETECT: u64 = 1 << 29;
 /// CR0.AM (alignment mask): with RFLAGS.AC it enables the ordinary ring-3 #AC.
 pub const CR0_AM: u64 = 1 << 18;
-/// RFLAGS.AC.
 pub const RFLAGS_AC: u64 = 1 << 18;
 
-/// Does this CPU have split-lock detection: the CPUID bit for the MSR, then
-/// the MSR's bit 5. `core_caps_msr` is read only when `cpuid_bit` is set (the
-/// caller's guard), so an absent MSR never reaches here as a value.
+/// `core_caps_msr` is read only when `cpuid_bit` is set, so an absent MSR never arrives here as a value.
 pub const fn split_lock_supported(cpuid_bit: bool, core_caps_msr: u64) -> bool {
     cpuid_bit && core_caps_msr & CORE_CAPS_SPLIT_LOCK_DETECT != 0
 }
@@ -410,22 +330,15 @@ pub const fn test_ctrl_with_split_lock(v: u64, on: bool) -> u64 {
     if on { v | TEST_CTRL_SPLIT_LOCK_DETECT } else { v & !TEST_CTRL_SPLIT_LOCK_DETECT }
 }
 
-/// What an #AC (vector 17) is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AcKind {
     /// An atomic that crosses a cache line, caught by `MSR_TEST_CTRL`.
     SplitLock,
-    /// The ordinary alignment check (CR0.AM with RFLAGS.AC), or any #AC when
-    /// detection is off.
+    /// CR0.AM with RFLAGS.AC, or any #AC when detection is off.
     Alignment,
 }
 
-/// Classify an #AC. With detection off it is the ordinary check. With it on
-/// it is a split lock unless the interrupted code had the ordinary check
-/// armed (CR0.AM and RFLAGS.AC both set), where the two cannot be told apart
-/// and the architecture's own meaning wins (Linux's rule). The kernel keeps
-/// CR0.AM clear, so there every #AC with detection on is a split lock, even
-/// inside a stac/clac window (RFLAGS.AC set).
+/// With both CR0.AM and RFLAGS.AC set the two causes cannot be told apart, and the ordinary check wins. The kernel keeps CR0.AM clear, so a `stac` window is still a split lock.
 pub const fn classify_ac(detect_on: bool, cr0: u64, rflags: u64) -> AcKind {
     if detect_on && !(cr0 & CR0_AM != 0 && rflags & RFLAGS_AC != 0) {
         AcKind::SplitLock
@@ -434,7 +347,6 @@ pub const fn classify_ac(detect_on: bool, cr0: u64, rflags: u64) -> AcKind {
     }
 }
 
-/// The first entry of `list` whose feature is absent.
 const fn first_absent(list: &[(bool, &'static str)]) -> Option<&'static str> {
     let mut i = 0;
     while i < list.len() {
@@ -446,12 +358,7 @@ const fn first_absent(list: &[(bool, &'static str)]) -> Option<&'static str> {
     None
 }
 
-/// The first feature of psABI level `level` (1..=4) the snapshot lacks, as
-/// the refusal names it; `None` when the CPU meets the level. v1 is every
-/// x86_64 CPU (SSE2 is part of long mode); v2 adds CMPXCHG16B, LAHF/SAHF,
-/// POPCNT, SSE3, SSSE3, SSE4.1, SSE4.2; v3 adds XSAVE, AVX, AVX2, BMI1, BMI2,
-/// F16C, FMA, LZCNT, MOVBE; v4 adds AVX-512 F, BW, CD, DQ, VL. The same bits
-/// `boot.S` tests before long mode.
+/// `None` when the CPU meets the level. v1 is SSE2, which long mode already requires. The same bits `boot.S` tests before long mode.
 pub const fn level_missing(r: &CpuidLeaves, level: u8) -> Option<&'static str> {
     let f = decode(r);
     let c1 = r.l1_ecx;
@@ -500,17 +407,12 @@ pub const fn level_missing(r: &CpuidLeaves, level: u8) -> Option<&'static str> {
     None
 }
 
-/// Execute `cpuid` for every leaf [`CpuidLeaves`] holds, each guarded by the
-/// CPU's maximum basic / extended leaf. Zero everywhere on a host build
-/// (`target_os = "none"` is what means "we are the kernel"; a host x86_64
-/// test process must not mistake its own CPU for the target's).
+/// Zero on a host build. `target_os = "none"` is what means this is the kernel, so a host test does not report its own CPU.
 pub fn read_cpuid() -> CpuidLeaves {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     {
         use core::arch::x86_64::__cpuid_count;
-        // CPUID is unprivileged, has no side effects and exists on every
-        // x86_64 CPU (a safe intrinsic); leaves above the reported maximum
-        // are skipped.
+        // Unprivileged and present on every x86_64 CPU. Leaves above the reported maximum are skipped. Intel would alias them to the highest basic leaf.
         let q = |leaf: u32, sub: u32| __cpuid_count(leaf, sub);
         let l0 = q(0, 0);
         let max = l0.eax;
@@ -554,15 +456,12 @@ pub fn read_cpuid() -> CpuidLeaves {
     }
 }
 
-/// Probe every optional extension once (boot CPU; APs must match).
+/// Boot CPU. The APs must match.
 pub fn detect() -> X86Features {
     decode(&read_cpuid())
 }
 
-/// The psABI level the kernel was configured for (Kconfig `X86_64_LEVEL`,
-/// passed in by the caller so this file names no other crate), checked on
-/// this CPU. `Err` names the first missing feature; the boot path prints it
-/// and powers off.
+/// `level` is Kconfig `X86_64_LEVEL`, passed in so this file names no other crate. `Err` is the first missing feature.
 pub fn check_baseline(level: u8) -> Result<(), &'static str> {
     match level_missing(&read_cpuid(), level) {
         None => Ok(()),
@@ -574,8 +473,6 @@ pub fn check_baseline(level: u8) -> Result<(), &'static str> {
 mod tests {
     use super::*;
 
-    /// CPUID.(7,0):EDX[30] only says the MSR exists; bit 5 of the MSR is the
-    /// capability, and an absent MSR (cpuid bit clear) never counts.
     #[test]
     fn split_lock_needs_the_cpuid_bit_and_the_msr_bit() {
         let mut r = CpuidLeaves::default();
@@ -591,7 +488,6 @@ mod tests {
         assert!(!split_lock_supported(false, 1 << 5), "the MSR was believed without its CPUID bit");
     }
 
-    /// MSR_TEST_CTRL bit 29 only; the rest of the register is preserved.
     #[test]
     fn test_ctrl_split_lock_is_bit_29_and_touches_nothing_else() {
         assert_eq!(TEST_CTRL_SPLIT_LOCK_DETECT, 1 << 29);
@@ -605,8 +501,6 @@ mod tests {
         assert_eq!(test_ctrl_with_split_lock(u64::MAX, false), u64::MAX & !(1 << 29));
     }
 
-    /// The #AC decision: off is always the ordinary check; on is a split lock
-    /// unless the ordinary check was armed (both CR0.AM and RFLAGS.AC).
     #[test]
     fn an_ac_is_a_split_lock_only_with_detection_on_and_no_armed_alignment_check() {
         use AcKind::*;
@@ -622,7 +516,6 @@ mod tests {
         assert_eq!(classify_ac(true, u64::MAX, u64::MAX), Alignment);
     }
 
-    /// A v2 CPU: Nehalem-class leaf 1, nothing in leaf 7.
     fn nehalem() -> CpuidLeaves {
         CpuidLeaves {
             l1_ecx: (1 << bit::SSE3) | (1 << bit::SSSE3) | (1 << bit::CX16) | (1 << bit::SSE4_1)
@@ -633,7 +526,6 @@ mod tests {
         }
     }
 
-    /// A v3 CPU (Haswell-class) with YMM state.
     fn haswell() -> CpuidLeaves {
         let mut r = nehalem();
         r.l1_ecx |= (1 << bit::FMA) | (1 << bit::MOVBE) | (1 << bit::XSAVE) | (1 << bit::AVX)
@@ -644,7 +536,6 @@ mod tests {
         r
     }
 
-    /// A v4 CPU (Skylake-SP-class) with opmask/ZMM state.
     fn skylake_sp() -> CpuidLeaves {
         let mut r = haswell();
         r.l7_ebx |= (1 << bit::AVX512F) | (1 << bit::AVX512DQ) | (1 << bit::AVX512CD)
@@ -706,9 +597,6 @@ mod tests {
         one(|r| r.l7_ecx = 1 << 22, |f| f.tsc_aux, "rdpid");
     }
 
-    /// INVLPGB is CPUID.0x80000008:EBX[3]. EDX[15:0] is the page-count limit
-    /// (additional pages, so +1), never the feature flag: a CPU whose EDX
-    /// has bit 3 set but whose EBX does not has no INVLPGB.
     #[test]
     fn invlpgb_is_read_from_ebx_and_its_limit_from_edx() {
         let f = decode(&CpuidLeaves { e8_edx: 1 << 3, ..CpuidLeaves::default() });
@@ -728,12 +616,11 @@ mod tests {
         let h = haswell();
         assert!(decode(&h).avx && decode(&h).avx2 && decode(&h).fma);
         assert_eq!(decode(&h).avx512f, false);
-        // AVX2 reported, but the YMM component cannot be enabled in XCR0:
-        // an OS cannot run AVX code, so AVX, AVX2 and FMA read absent.
+        // YMM cannot be enabled, so an OS cannot run AVX code. AVX, AVX2 and FMA read absent.
         let f = decode(&CpuidLeaves { xcr0_supported: 0b011, ..h });
         assert!(!f.avx && !f.avx2 && !f.fma, "AVX without its XCR0 state: {f:?}");
         assert!(f.bmi1 && f.bmi2 && f.movbe, "the integer v3 extensions do not need XCR0");
-        // No XSAVE at all: no AVX either, and XSAVEOPT/XSAVES read absent.
+        // No XSAVE: AVX, XSAVEOPT and XSAVES read absent.
         let f = decode(&CpuidLeaves { l1_ecx: h.l1_ecx & !(1 << bit::XSAVE), ld1_eax: 0b1001, ..h });
         assert!(!f.avx && !f.xsaveopt && !f.xsaves, "{f:?}");
         let f = decode(&CpuidLeaves { ld1_eax: 0b1001, ..h });
@@ -769,11 +656,6 @@ mod tests {
         assert_eq!(level_missing(&no_vl, 4), Some("AVX-512VL"));
     }
 
-    /// The vendor string is EBX, EDX, ECX (in that order) and CPUID.1:EAX packs
-    /// stepping, model and family with the extended fields: the extended
-    /// family adds only when the base family is 0xF, the extended model joins
-    /// only for family 6 and 0xF. The EAX values are those of the CPU models
-    /// the q35 gate boots.
     #[test]
     fn the_identity_decodes_vendor_family_model_and_stepping() {
         const INTEL: [u32; 3] = [0x756e_6547, 0x4965_6e69, 0x6c65_746e]; // "Genu" "ineI" "ntel"

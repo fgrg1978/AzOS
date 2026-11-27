@@ -1,18 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Stage-1 indirect permissions on aarch64 (Kconfig `A64_S1PIE`): the pure half
-//! of `arch/aarch64/src/mmu/pie.rs` and the leaf encoding of `mmu/mod.rs` that
-//! it depends on. The encodings are literals from Linux's headers (cited per
-//! assert), so a constant moved by one bit fails; the scheme is checked by
-//! enumerating every leaf the page-table code builds, in the `A64_S1PIE`
-//! encoding whatever this host's Kconfig, against the direct permissions.
+//! Stage-1 indirect permissions (`A64_S1PIE`). Encodings are literals from Linux's headers, so a constant moved by one bit fails.
 
 use crate::aarch64_mmu::pie::*;
 use crate::aarch64_mmu::pte_fmt::{AF, AP_EL0, AP_RO, CONT, DBM, PXN, UXN, VALID, TYPE_TABLE_OR_PAGE};
 use crate::aarch64_mmu::{attr_bits_with, break_cow_with, guarded, make_table, perms_of, ptwin, share_cow_with, tcr_with_ha};
 use azos_arch_api::{MemType, PagePerms};
 
-/// Every `PagePerms` `attr_bits` accepts (read is always set on aarch64).
+/// Read is always set on aarch64.
 fn all_perms() -> Vec<PagePerms> {
     let mut v = Vec::new();
     for bits in 0..32u32 {
@@ -24,10 +19,7 @@ fn all_perms() -> Vec<PagePerms> {
     v
 }
 
-/// Every word the page-table code builds or rewrites a leaf into, in the
-/// `A64_S1PIE` encoding: each `make_leaf` (page and block type), its
-/// copy-on-write share and break, the BTI guard, the POE pool tag and the
-/// contiguous hint.
+/// Each leaf, its COW share and break, the BTI guard, the POE tag and the contiguous hint.
 fn produced_words() -> Vec<u64> {
     let mut v = Vec::new();
     for p in all_perms() {
@@ -40,13 +32,7 @@ fn produced_words() -> Vec<u64> {
     v
 }
 
-/// The index is UXN, PXN, DBM, AP[1] from high to low bit (Linux
-/// pgtable-hwdef.h `PTE_PI_IDX_0` 6 /* AP[1] */, `_1` 51 /* DBM */, `_2` 53
-/// /* PXN */, `_3` 54 /* UXN */); the nibbles are Linux sysreg.h's `PIE_*`;
-/// `TCR2_EL1.PIE` is bit 1 and nPIR_EL1 / nPIRE0_EL1 bits 58 / 57 of
-/// HFGRTR_EL2 and HFGWTR_EL2 (arch/arm64/tools/sysreg). Canary: swap two
-/// entries of `PI_BITS` and the first assert fails; nPIR at 59 (nPOR_EL0) the
-/// third.
+/// Linux pgtable-hwdef.h `PTE_PI_IDX` bits 6, 51, 53, 54. `TCR2_EL1.PIE` is bit 1. nPIR_EL1 / nPIRE0_EL1 are bits 58 / 57 (arch/arm64/tools/sysreg).
 #[test]
 fn the_pie_encodings_are_linuxs() {
     assert_eq!(PI_BITS, [6, 51, 53, 54]);
@@ -56,8 +42,7 @@ fn the_pie_encodings_are_linuxs() {
     );
     assert_eq!((TCR2_EL1_PIE, HFGXTR_NPIR_EL1, HFGXTR_NPIRE0_EL1), (1 << 1, 1 << 58, 1 << 57));
     assert_eq!(HFGXTR_NPIR_EL1 & !(0xFFFF << 48), 0, "the trampoline ORs it in as a 64-bit logical immediate");
-    // Linux's own page types land where its table says (pgtable-prot.h,
-    // `/* e: PAGE_KERNEL PTE_UXN | PTE_PXN | PTE_WRITE */` and the rest).
+    // Linux pgtable-prot.h: `PAGE_KERNEL` is UXN|PXN|WRITE, index 0xe.
     assert_eq!(pi_index(UXN | PXN | DBM), 0xe);
     assert_eq!(pi_index(UXN), 0x8);
     assert_eq!(pi_index(PXN | AP_EL0), 0x5);
@@ -66,10 +51,7 @@ fn the_pie_encodings_are_linuxs() {
     assert_eq!(pi_index(AP_RO | AF | (1 << 50) | (7 << 60) | 0xFFFF_F000), 0, "no other bit is part of the index");
 }
 
-/// The two registers, written out: EL1 RX/RWX/R/RW for the kernel indices 8, a,
-/// c, e and R/RW for the user ones 5, 7, d, f, the GCS permission at 4; EL0 the
-/// user indices only. Canary: give `GCS_INDEX` 0xb (Linux's user GCS) and the
-/// first assert fails.
+/// EL1 holds kernel indices 8, a, c, e and user 5, 7, d, f. GCS permission is index 4. EL0 holds the user indices only.
 #[test]
 fn the_registers_hold_the_scheme() {
     assert_eq!(GCS_INDEX, 4);
@@ -84,12 +66,7 @@ fn the_registers_hold_the_scheme() {
     assert_eq!(seen, [0x5, 0x7, 0x8, 0xa, 0xc, 0xd, 0xe, 0xf]);
 }
 
-/// **Every leaf keeps its exact permissions with PIE on.** Each word the
-/// page-table code builds has a produced index, AP[2] set exactly when DBM is
-/// clear, and grants with `PIR_EL1`/`PIRE0_EL1` what the direct bits grant,
-/// whether or not bit 7 removes write under PIE. Canaries: `attr_bits` not
-/// setting the write bit (`write_dbm` ignored) fails the index check of a
-/// writable page; `share_cow` keeping DBM fails the AP[2]/DBM check.
+/// AP[2] is set exactly when DBM is clear. `PIR_EL1`/`PIRE0_EL1` grant what the direct bits grant, bit 7 or not.
 #[test]
 fn every_produced_leaf_has_the_same_permissions_with_and_without_pie() {
     let words = produced_words();
@@ -104,10 +81,7 @@ fn every_produced_leaf_has_the_same_permissions_with_and_without_pie() {
     }
 }
 
-/// All 16 indices: a produced one means under PIE what its leaf means under
-/// the direct bits; every other grants nothing at either level, but the GCS
-/// index, which EL1 reads and the GCS instructions read and write (no plain
-/// store) and EL0 cannot touch.
+/// A produced index matches its direct leaf. The GCS index is EL1 read plus GCS load/store, and EL0 cannot touch it. Every other index grants nothing.
 #[test]
 fn every_index_is_the_direct_meaning_nothing_or_the_gcs_page() {
     for i in 0..16 {
@@ -127,10 +101,7 @@ fn every_index_is_the_direct_meaning_nothing_or_the_gcs_page() {
     }
 }
 
-/// The overlay applies to every produced index at EL1 (the `_O` encodings), so
-/// `A64_POE`'s write-deny on the pool (index 1 of `POR_EL1`) still holds with
-/// PIE on. Canary: build the kernel indices with Linux's `PIE_RW` (0xc, no
-/// overlay) and this fails while the permission checks above still pass.
+/// Every produced index uses an `_O` encoding, so `POR_EL1` index 1 still denies writes with PIE on. Linux `PIE_RW` is 0xc and has no overlay.
 #[test]
 fn the_overlay_still_applies_to_every_produced_index() {
     for i in (0..16).filter(|&i| produced(i)) {
@@ -139,9 +110,7 @@ fn the_overlay_still_applies_to_every_produced_index() {
     }
 }
 
-/// A GCS leaf is a kernel read-write leaf with the GCS index and nothing else
-/// changed: PXN set; UXN, DBM, AP[1] and AP[2] clear; frame, AF, shareability,
-/// memory type and the software bits as they were.
+/// PXN set. UXN, DBM, AP[1] and AP[2] clear. Frame, AF, shareability, memory type and the software bits unchanged.
 #[test]
 fn a_gcs_leaf_changes_only_the_index_bits() {
     let rw = 0x4000_3000 | VALID | TYPE_TABLE_OR_PAGE | attr_bits_with(PagePerms::KERNEL_RW, DBM).unwrap();
@@ -153,9 +122,7 @@ fn a_gcs_leaf_changes_only_the_index_bits() {
     assert_eq!(gcs_leaf(rw | AP_EL0 | AP_RO), g, "a user or read-only source still makes the kernel GCS page");
 }
 
-/// Outside an `A64_S1PIE` build the encoding is what it was: no leaf carries
-/// DBM (the split monitor refuses one), a share sets AP[2] and the COW mark, a
-/// break clears both and sets the software dirty bit.
+/// No leaf carries DBM. A share sets AP[2] and the COW mark. A break clears both and sets the software dirty bit.
 #[test]
 fn without_s1pie_no_leaf_carries_dbm() {
     for p in all_perms() {
@@ -168,10 +135,7 @@ fn without_s1pie_no_leaf_carries_dbm() {
     }
 }
 
-/// One `TCR2_EL1` value for both features, every other field 0; the POE
-/// readback still sees the pool locked with PIE on; and `TCR_EL1.HD` (bit 40)
-/// is never what `tcr_with_ha` sets, so DBM stays inert under the direct
-/// permissions.
+/// `TCR_EL1.HD` is bit 40, and `tcr_with_ha` never sets it, so DBM stays inert under the direct permissions.
 #[test]
 fn tcr2_is_composed_and_hd_stays_off() {
     assert_eq!(tcr2_value(false, false), 0);
@@ -182,10 +146,7 @@ fn tcr2_is_composed_and_hd_stays_off() {
     assert_eq!(tcr_with_ha(0), 1 << 39);
 }
 
-/// No table descriptor carries hierarchical permissions (APTable 62:61,
-/// UXNTable 60, PXNTable 59, NSTable 63), so the indirect scheme's handling of
-/// them cannot change what a leaf grants. Canary: OR APTable into `make_table`
-/// and this fails.
+/// APTable 62:61, UXNTable 60, PXNTable 59, NSTable 63 stay clear, so they cannot change what a leaf grants.
 #[test]
 fn table_descriptors_carry_no_hierarchical_permissions() {
     for pa in [0usize, 0x4000_0000, 0x0000_FFFF_FFFF_F000, 0x1234_5000] {
@@ -193,11 +154,7 @@ fn table_descriptors_carry_no_hierarchical_permissions() {
     }
 }
 
-/// The generic decoder reads a kernel GCS leaf read-only (and not executable,
-/// not user), so rebuilding a leaf from its decoded permissions turns a GCS
-/// page into a read-only one, never a writable one; and no leaf the
-/// page-table code builds is mistaken for one. Canary: drop `is_gcs_leaf`
-/// from `perms_from_attr_bits` and the first assert fails.
+/// A decoded GCS leaf is read-only, so rebuilding it never comes back writable. No leaf the page-table code builds carries the GCS index.
 #[test]
 fn a_gcs_leaf_decodes_read_only_and_never_rebuilds_writable() {
     let rw = 0x4000_3000 | VALID | TYPE_TABLE_OR_PAGE | attr_bits_with(PagePerms::KERNEL_RW, DBM).unwrap();

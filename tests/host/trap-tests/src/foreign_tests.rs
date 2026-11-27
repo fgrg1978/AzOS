@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The foreign-ABI family's return work (`kernel/src/trap/foreign.rs`) on a
-//! fake frame: a reflect saves the registers with the call's number and first
-//! argument at the ABI's places and enters the runtime; a resume loads the
-//! frame it names; a request that cannot be finished ends the thread.
-//!
 //! Canary: `foreign-resume-skips-load-canary` (a resume validates the frame
 //! and never loads it) turns `a_resume_loads_the_frame_it_names` red.
 
@@ -19,10 +14,8 @@ use crate::trap::foreign::{foreign_return, ForeignRegs, ForeignServices, Pending
 #[derive(Default)]
 struct St {
     pending: Option<Pending>,
-    /// What `reflect` answers, and the frame it was handed.
     reflect: Option<(u64, u64)>,
     reflected: Option<ForeignFrame>,
-    /// What `resume` answers for the address it was asked.
     resume: Option<ForeignFrame>,
     resumed_at: Option<u64>,
 }
@@ -58,8 +51,6 @@ impl ForeignServices for Fake {
     }
 }
 
-/// A frame whose layout is the foreign frame's own: what an ISA maps is its
-/// business, the order of the work is the layer's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Regs {
     gpr: [u64; 32],
@@ -108,9 +99,6 @@ fn nothing_pending_leaves_the_frame_alone() {
     assert!(with(|s| s.reflected.is_none() && s.resumed_at.is_none()));
 }
 
-/// **A reflected trap's frame carries every register, the call's number and
-/// the first argument as the program left them (the result has overwritten
-/// the register by now), and the thread returns into the runtime's entry.**
 #[test]
 fn a_reflect_saves_the_registers_and_enters_the_runtime() {
     reset(Some(Pending::Reflect { num: 0x7001, arg0: 20 }));
@@ -127,8 +115,6 @@ fn a_reflect_saves_the_registers_and_enters_the_runtime() {
     assert_eq!(r.entered, Some((0x9000, 0x7ff0)), "the runtime's entry, the frame as its stack and argument");
 }
 
-/// **A `SYS_FOREIGN_RESUME` puts the thread back on the frame it names:
-/// every register and the program counter come from it.**
 #[test]
 fn a_resume_loads_the_frame_it_names() {
     let mut target = ForeignFrame::ZERO;
@@ -145,8 +131,6 @@ fn a_resume_loads_the_frame_it_names() {
     assert_eq!(r.entered, None);
 }
 
-/// A stack that cannot take the frame, and a frame that cannot be read, end
-/// the thread as a fault would.
 #[test]
 fn a_request_that_cannot_be_finished_ends_the_thread() {
     reset(Some(Pending::Reflect { num: 1, arg0: 2 }));
@@ -155,7 +139,6 @@ fn a_request_that_cannot_be_finished_ends_the_thread() {
     assert!(matches!(ends(|| { run(&mut Regs::new()); }), Ended::Killed(s) if s == es::FAULT_SEGV));
 }
 
-/// A request is finished once: the next return finds nothing.
 #[test]
 fn a_request_is_taken_once() {
     reset(Some(Pending::Reflect { num: 1, arg0: 2 }));

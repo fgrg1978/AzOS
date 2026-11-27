@@ -59,8 +59,6 @@ mod tests {
     use azos_rings::{Doorbell, Full, Log, Next, Push, Queue};
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-    // ---------------------------------------------------------------- Queue
-
     #[test]
     fn queue_fifo_order_and_each_item_once() {
         let q = Queue::<u32, 8>::new(Full::Backpressure);
@@ -86,7 +84,6 @@ mod tests {
             assert_eq!(p.push(i), Push::Pushed);
         }
         assert_eq!(q.len(), 4);
-        // Backpressure hands the item back and loses nothing already queued.
         assert_eq!(p.push(99), Push::Full(99));
         assert_eq!(q.dropped(), 0);
         assert_eq!(c.pop(), Some(0));
@@ -125,7 +122,6 @@ mod tests {
         let mut c = q.consumer().unwrap();
         p.push(1);
         let mut waits = 0;
-        // The wait callback is where the producer would sleep; here it pops.
         let r = p.push_wait(2, || {
             waits += 1;
             assert_eq!(c.pop(), Some(1));
@@ -158,8 +154,6 @@ mod tests {
             });
         });
     }
-
-    // ------------------------------------------------------------------ Log
 
     #[test]
     fn log_one_is_latest_value() {
@@ -196,7 +190,6 @@ mod tests {
         }
         assert_eq!(a.next(), Next::Item(10));
         assert_eq!(a.next(), Next::Item(20));
-        // b has not moved: a's reads did not consume anything.
         assert_eq!(b.next(), Next::Item(10));
         assert_eq!(a.next(), Next::Item(30));
         assert_eq!(a.next(), Next::Empty);
@@ -210,10 +203,6 @@ mod tests {
         assert_eq!(late.next(), Next::Item(40));
     }
 
-    /// **A reader made at an item continues exactly there**: the consumer that
-    /// took items up to `n` gets `n + 1` next, an item already overwritten is
-    /// told as a loss, and item 0 is item 1.
-    ///
     /// Canary: start `reader_at` one item late: red.
     #[test]
     fn a_reader_at_an_item_continues_there() {
@@ -228,7 +217,6 @@ mod tests {
         for i in 4..=10 {
             w.publish(i * 10);
         }
-        // Items 1..=6 are overwritten; 7..=10 are retained.
         assert_eq!(log.reader_at(2).next(), Next::Overrun(5));
     }
 
@@ -242,7 +230,6 @@ mod tests {
             w.publish(i);
             assert_eq!(keen.next(), Next::Item(i), "a reader that keeps up never overruns");
         }
-        // Items 1..=6 were overwritten; 7..=10 are retained.
         assert_eq!(slow.next(), Next::Overrun(6));
         assert_eq!(slow.cursor(), 7);
         assert_eq!((slow.next(), slow.next()), (Next::Item(7), Next::Item(8)));
@@ -292,8 +279,6 @@ mod tests {
         assert_eq!(c.pop(), Some(0));
     }
 
-    // ------------------------------------------------------------- Doorbell
-
     struct Counting<'a>(&'a AtomicU64, &'a AtomicU64);
     impl Doorbell for Counting<'_> {
         fn ring(&self, head: u64) {
@@ -330,8 +315,6 @@ mod tests {
         assert_eq!(q.dropped(), 1);
         assert_eq!(rings.load(Ordering::Relaxed), 4);
     }
-
-    // ------------------------------------------------------------ Torn read
 
     /// A payload whose eight words are always equal. A copy that mixes two
     /// stores shows two different words.
@@ -435,8 +418,6 @@ mod tests {
     fn torn_read_and_gaps_in_a_four_slot_log() {
         assert!(stress(false) > 100_000);
     }
-
-    // ------------------------------------------------------- byte ring
 
     /// A 64-byte-aligned region for a byte ring of `cap` bytes.
     fn stream(cap: u32) -> (Vec<u64>, azos_rings::region::SpscStream) {

@@ -1,22 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! riscv64 saved context (`arch/riscv/src/firmware.rs`, Kconfig
-//! `CPU_IDLE_POWERDOWN` and `CPU_HOTPLUG`): the layout the resume asm reads, the slot
-//! that is taken once, and what the idle ladder does with a non-retentive state before and after the
-//! kernel has a resume entry.
-//!
-//! The layout is pinned field by field because `azos_cpu_save_run` and
-//! `azos_cpu_resume_restore` (`kernel/src/entry/riscv64/resume.rs`) take their
-//! offsets from `offset_of!` of this struct: a field added, reordered or
-//! retyped moves them with the asm, but a padding hole or a 4-byte field would
-//! make the asm's 8-byte `sd`/`ld` hit the wrong word without a build error.
-//!
-//! Canary (three buckets). Discriminates: `the_layout_is_all_words_in_asm_order`
-//! (a reordered field), `a_non_retentive_state_waits_for_the_resume_entry`
-//! (`entry_kind` that ignores the resume entry enters the state on a kernel
-//! with no way back: red before `set_resume`). Does not discriminate: the
-//! host `hart_suspend_nonretentive` returns `ERR_NOT_SUPPORTED` for want of a
-//! hart to save, which the asm path replaces; booting is the testing week.
+//! A padding hole or a 4-byte field makes the resume asm's 8-byte `sd`/`ld` hit the wrong word, with no build error.
+//! Canary: a reordered field fails `the_layout_is_all_words_in_asm_order`. An `entry_kind` that ignores the resume entry fails `a_non_retentive_state_waits_for_the_resume_entry` before `set_resume`.
+//! The host `hart_suspend_nonretentive` returns `ERR_NOT_SUPPORTED` for want of a hart. The asm path replaces it.
 
 #[allow(dead_code)]
 #[path = "../../../../arch/riscv/src/firmware.rs"]
@@ -84,14 +70,12 @@ fn a_non_retentive_state_waits_for_the_resume_entry() {
         st(Some(NON_RETENTIVE_PLATFORM), true), // timer stops: never
     ];
     assert_eq!(l.install(&states), 0b001, "only the retentive state is enterable on its own");
-    // No resume entry yet: the deeper depths fall back to the retentive one.
     assert_eq!(resume_entry(), None);
     assert_eq!(l.entry(2), Some(RETENTIVE));
     assert_eq!(l.entry(3), Some(RETENTIVE));
     assert_eq!(hart_suspend_nonretentive(NON_RETENTIVE), ERR_NOT_SUPPORTED);
     assert_eq!(hart_suspend_nonretentive(RETENTIVE), ERR_INVALID_PARAM);
 
-    // No slots either: a hart cannot be saved, and nothing is pending to restore.
     assert!(resume_area(0).is_null());
 
     fn hook(_: usize) {}
@@ -114,13 +98,7 @@ fn a_non_retentive_state_waits_for_the_resume_entry() {
     assert_eq!(l.entry(2), Some(RETENTIVE), "retired for good");
 }
 
-/// The mask the boot hands the energy model (`idle_powerdown_depths`): bit
-/// `d - 1` is a state that loses the hart's context and that the kernel can
-/// enter. It must name exactly the depths whose entry is the saved-context
-/// path, in every order they are listed: a bit missing lets a real-time hart
-/// into a state that loses its context; a bit too many only costs a depth.
-/// Discriminates: a mask taken from `live` (the retentive states) instead of
-/// `deep` reads 0b001 here.
+/// Bit `d - 1` is a depth that loses the hart's context. A bit missing lets a real-time hart into that state. A mask taken from the retentive states reads 0b001 here.
 #[test]
 fn the_powerdown_mask_names_the_states_that_lose_the_context() {
     let l = IdleLadder::EMPTY;
@@ -133,12 +111,9 @@ fn the_powerdown_mask_names_the_states_that_lose_the_context() {
     ];
     assert_eq!(l.install(&states), 0b0001);
     assert_eq!(l.powerdown_mask(), 0b1010);
-    // The mask does not wait for the resume entry: a real-time hart is kept
-    // out of these depths whether or not the kernel can enter them yet.
-    // A retired state leaves the mask, as it leaves the ladder.
+    // The mask does not wait for the resume entry: a real-time hart is kept out whether the kernel can enter yet.
     l.retire(NON_RETENTIVE);
     assert_eq!(l.powerdown_mask(), 0b1000);
-    // A reinstall replaces it.
     l.install(&[st(Some(RETENTIVE), false)]);
     assert_eq!(l.powerdown_mask(), 0);
 }

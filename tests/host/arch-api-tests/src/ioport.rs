@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `azos_arch_api::ioport`: a thread's open port ranges and the key that
-//! names each set (the TSS bitmap cache of x86_64 trusts it).
+//! The x86_64 TSS bitmap cache trusts the key of a thread's open port set.
 
 use azos_arch_api::ioport::{GrantFull, PortGrant, PortSet, RANGES};
 use azos_arch_api::IoPorts;
 
-/// The capability table the tests' ranges are opened through.
 const T: u32 = 7;
 
 #[test]
@@ -17,8 +15,7 @@ fn a_new_grant_is_empty() {
     assert_eq!(g.ranges(&mut out), 0);
 }
 
-/// Every change of the set takes a key no other set had: a CPU that holds
-/// key K's bitmap never mistakes another set for it.
+/// A CPU holding key K's bitmap must not mistake another set for it.
 #[test]
 fn each_change_takes_a_fresh_key() {
     let a = PortGrant::new();
@@ -39,7 +36,6 @@ fn each_change_takes_a_fresh_key() {
     assert!(a.key() != k1 && a.key() != k2, "a cleared slot never reuses a key");
 }
 
-/// A range an open one already holds changes nothing, the key included.
 #[test]
 fn a_covered_range_keeps_the_key() {
     let g = PortGrant::new();
@@ -66,7 +62,6 @@ fn full_at_ranges() {
     assert_eq!(g.ranges(&mut out), RANGES);
 }
 
-/// The trait's defaults are the ISAs without a port space: nothing loads.
 #[test]
 fn the_default_loads_nothing() {
     struct NoPorts;
@@ -76,12 +71,7 @@ fn the_default_loads_nothing() {
     NoPorts.io_ports_load(0, &g);
 }
 
-/// A capability that leaves the table closes the ranges inside its range,
-/// and only those, under a new key; the last one closed is key 0.
-///
-/// **Canary.** Keep the key in `remove_within`: the key after the first
-/// close equals the key before it (a CPU holding that bitmap would keep
-/// showing the closed range).
+/// **Canary.** Dropping the key update in `remove_within` leaves the old bitmap showing the closed range.
 #[test]
 fn a_revoked_range_closes_under_a_new_key() {
     let g = PortGrant::new();
@@ -106,8 +96,6 @@ fn a_revoked_range_closes_under_a_new_key() {
     assert_eq!(g.ranges(&mut out), 0);
 }
 
-/// Only the table the set was opened through closes it: another domain's
-/// capability over the same ports is not this thread's.
 #[test]
 fn another_tables_revocation_closes_nothing() {
     let g = PortGrant::new();
@@ -120,11 +108,7 @@ fn another_tables_revocation_closes_nothing() {
     assert!(!g.remove_within(T, 0, 0xFFFF), "a cleared set belongs to no table");
 }
 
-/// The kernel's ports: a range holds one when any of its ports is in the
-/// set; a port past the set's reach is never in it.
-///
-/// **Canary.** Test only the first port of the range in `first_in`: COM1's
-/// range found from 0x3F0 goes unseen.
+/// **Canary.** `first_in` checking only the range's first port misses COM1 found from 0x3F0.
 #[test]
 fn the_port_set_finds_the_first_kernel_port_of_a_range() {
     let k: PortSet<32> = PortSet::new();

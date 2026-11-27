@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! aarch64's clock arithmetic (`arch/aarch64/src/timer.rs`) at the counter
-//! rates it meets: HVF's host rate, the Pi 3's, the Pi 5's and TCG's.
+//! HVF's host rate, the Pi 3, the Pi 5, and TCG.
 
 use azos_arch_api::clock_scale::Scale;
 

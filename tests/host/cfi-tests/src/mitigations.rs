@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Arm speculation mitigations (`A64_MIT_*`), host side: the MIDR and ID
-//! register -> verdict table of `ext/mitigations.rs`, and the Kconfig choices
-//! -> policy path that feeds it. The table is pinned as the code states it
-//! (Linux's lists as remembered), not as Arm does.
+//! Pinned to this tree's tables, Linux's lists as remembered, not Arm's current ones.
 
 use crate::a64_mitigations::*;
 use azos_arch_api::isa::ExtPolicy;
@@ -108,31 +105,26 @@ fn a_core_on_no_list_reads_as_not_affected_by_bhb() {
 #[test]
 fn the_firmware_answers_decide_the_gaps() {
     let wa = |a, b, c| Firmware { wa1: a, wa2: b, wa3: c };
-    // WORKAROUND_2 offered: the kernel calls it, once per CPU, and the bug is closed.
     let p = Probe { fw: wa(FwState::Absent, FwState::Offered, FwState::Absent), ..arm(A72) };
     let r = decide(&p, &PROBE);
     assert_eq!(r.ssb, Verdict::Mitigated);
     assert!(r.fw_ssbd && !r.clear_ssbs);
-    // Offered but not issued at EL0 entry is a gap whose line says so.
+    // Offered but not issued at EL0 entry stays a gap.
     let p = Probe { fw: wa(FwState::Offered, FwState::Offered, FwState::Offered), ..arm(A72) };
     let r = decide(&p, &PROBE);
     let Verdict::Vulnerable(v2) = r.spectre_v2 else { panic!("{r:?}") };
     assert!(v2.contains("offers ARCH_WORKAROUND_1"));
-    // An unlisted core the firmware flags: the WORKAROUND_3 line.
     let p = Probe { fw: wa(FwState::Unasked, FwState::Unasked, FwState::Offered), ..arm(0xD4F) };
     let Verdict::Vulnerable(b) = decide(&p, &PROBE).bhb else { panic!() };
     assert!(b.contains("offers ARCH_WORKAROUND_3"));
-    // Absent: the other line.
     let r = decide(&arm(A72), &PROBE);
     let Verdict::Vulnerable(v2) = r.spectre_v2 else { panic!() };
     assert!(v2.contains("no ARCH_WORKAROUND_1"));
-    // Not required on this PE: not affected, nothing to call.
     let p = Probe { fw: wa(FwState::NotRequired, FwState::NotRequired, FwState::NotRequired), ..arm(A76) };
     let r = decide(&p, &PROBE);
     assert_eq!((r.spectre_v2, r.ssb), (Verdict::NotAffected, Verdict::NotAffected));
     assert!(!r.fw_ssbd);
-    // Canary: a listed core stays vulnerable to BHB whatever the firmware answers
-    // (Linux consults the loop table first); an unlisted one takes the answer.
+    // Canary: a listed core stays vulnerable to BHB whatever the firmware answers.
     assert!(is_vulnerable(r.bhb), "the firmware cannot switch BHB off for an A76");
     for part in [A72, A76, A78, N2] {
         let p = Probe { fw: wa(FwState::NotRequired, FwState::NotRequired, FwState::NotRequired), ..arm(part) };
@@ -179,9 +171,7 @@ fn require_refuses_what_stays_vulnerable_and_names_the_symbol() {
     let r = decide(&arm(A72), &REQUIRE);
     let f = r.refusal(&REQUIRE).expect("an A72 stays vulnerable");
     assert_eq!((f.name, f.symbol), ("spectre_v2", "A64_MIT_SPECTRE_V2"));
-    // Probe does not refuse, whatever the verdict.
     assert_eq!(r.refusal(&PROBE), None);
-    // Only the required choice counts: v2 and bhb are open, ssb is required and closed.
     let pol = Policies { spectre_v2: ExtPolicy::Probe, ssb: ExtPolicy::Require, bhb: ExtPolicy::Probe };
     let p = Probe { pfr1: SSBS, ..arm(A72) };
     assert_eq!(decide(&p, &pol).refusal(&pol), None);
@@ -195,8 +185,6 @@ fn require_refuses_what_stays_vulnerable_and_names_the_symbol() {
     assert_eq!(decide(&all, &REQUIRE).refusal(&REQUIRE), None);
 }
 
-// ---- Kconfig -> policy --------------------------------------------------
-
 const BUGS: [(&str, &str); 3] = [
     ("SPECTRE_V2", "MIT_SPECTRE_V2"),
     ("SSB", "MIT_SSB"),
@@ -207,8 +195,6 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(crate::repo().join(rel)).unwrap()
 }
 
-/// The policy `azos_limits` builds for `bug` from an expanded `.config`: the
-/// `_NEVER` and `_REQUIRE` members, `ExtPolicy::from_kconfig`.
 fn policy(cfg: &str, bug: &str) -> ExtPolicy {
     let on = |m: &str| cfg.lines().any(|l| l == format!("CONFIG_A64_MIT_{bug}_{m}=y"));
     ExtPolicy::from_kconfig(on("NEVER"), on("REQUIRE"))

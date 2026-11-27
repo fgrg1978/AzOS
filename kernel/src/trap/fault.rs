@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Page-fault, exception and fatal-fault policy, written once for every ISA.
-//!
-//! The rule is the same everywhere: **a fault from user mode kills that task
-//! and never the kernel; a fault from the kernel is fatal.** A page fault
-//! first tries copy-on-write (a write), then demand paging; only what neither
-//! resolves is reported and ends the task (`Faulted(Segv)`). Any other synchronous
-//! exception from user mode ends the task with the fault the ISA's cause
-//! decode names ([`Frame::user_kill_status`]); one the ISA says is no task's
-//! fault, and any from the kernel, takes the fatal tail.
-//!
-//! The ISA keeps only its own special cases ([`FaultServices::arch_page_fault`],
-//! [`FaultServices::arch_exception`]: x86_64's NMI and split-lock, riscv64's
-//! first FP use and transactional rollback, aarch64's FP trap and the
-//! transactional rollback of an EL1 Alignment fault, which arrives as a data
-//! abort) and the register dump of its frame ([`Frame::print`]).
+//! A user fault kills that task. A kernel fault is fatal. A page fault tries copy-on-write, then demand paging.
+//! Each ISA keeps its own special cases: NMI, split-lock, first FP use, transactional rollback. An EL1 alignment fault arrives as a data abort.
 
 use azos_abi::fault::Access;
 use core::fmt;
@@ -23,11 +10,7 @@ use azos_abi::exit_note::code as es;
 
 use super::frame::{Cow, Demand, Disposition, FaultServices, Frame, KernelFault};
 
-/// A ktest's expected kernel fault: `arm` names where to resume, the first
-/// fault from the kernel at an instruction just before that address (the asm
-/// block's own store or branch target) then steps there instead of ending the
-/// kernel, and `disarm` says whether one was taken and its cause. A kernel
-/// fault anywhere else stays fatal while armed. Only ktest builds have it.
+/// Armed, the first kernel fault in the `SPAN` bytes before `resume` steps there. Anywhere else stays fatal.
 #[cfg(feature = "ktest")]
 #[cfg_attr(not(any(feature = "pt-protection", target_arch = "aarch64")), allow(dead_code))]
 pub mod expected {
@@ -45,13 +28,12 @@ pub mod expected {
         RESUME.store(resume, Ordering::Release);
     }
 
-    /// Where the next expected fault's resume address goes (for an asm block
-    /// that stores its own label there).
+    /// An asm block stores its own label here.
     pub fn resume_slot() -> *mut usize {
         RESUME.as_ptr()
     }
 
-    /// Stop expecting; the cause of the fault taken since `arm`, if any.
+
     pub fn disarm() -> Option<u32> {
         RESUME.store(0, Ordering::Release);
         CAUSE.swap(0, Ordering::AcqRel).checked_sub(1)
@@ -74,11 +56,7 @@ pub mod expected {
     }
 }
 
-/// The console report of a user task killed by an unresolved page fault: the
-/// banner, what else is worth knowing, and the kill. Exactly two lines carry
-/// `PAGE FAULT` (the gate counts them against its kills). The kill and its
-/// exit status are not rate limited; the report is
-/// ([`FaultServices::user_fault_report`]).
+/// Exactly two lines carry `PAGE FAULT`. The gate counts them. The kill is not rate limited. The report is.
 #[inline(never)]
 fn report_user_fault<S: FaultServices<F>, F: Frame>(frame: &F, va: u64, write: bool) {
     if !S::user_fault_report() {
@@ -103,30 +81,22 @@ fn report_user_fault<S: FaultServices<F>, F: Frame>(frame: &F, va: u64, write: b
     S::warn(format_args!("[PAGE FAULT] Killing user task"));
 }
 
-/// The kill of a user task a fault ended: its minidump first
-/// ([`FaultServices::crashdump`], for a trap that came from ring 3), then the
-/// kill, which tears the task down.
-/// The one place a fault kills a task, so no kill goes without its dump.
 fn kill_user<S: FaultServices<F>, F: Frame>(frame: &F, status: i32) -> ! {
-    // Only what ring 3 did: an ISA's own kill can come from the kernel's frame
-    // (a split lock in a system call), whose registers are the kernel's.
+    // A split lock in a syscall arrives on the kernel's frame. Dump only what ring 3 did.
     if frame.came_from_user() {
         S::crashdump(frame, status);
     }
     S::kill(status)
 }
 
-/// The fatal tail every unrecoverable trap shares: stop the actuators, stop
-/// console contention, say what happened, dump the trace, then mark the system
-/// panicked and shut down (`set_panicked` first: every other CPU's timer
-/// interrupt then parks itself without feeding the watchdog).
+/// `set_panicked` first: every other CPU's timer then parks without feeding the watchdog.
 #[cold]
 #[inline(never)]
 fn fatal<S: FaultServices<F>, F: Frame>(frame: &F, what: &str, fault: Option<KernelFault>) -> ! {
     S::stop_actuators();
     S::halt_begin();
     match fault {
-        // A kernel page fault: where, and who called.
+
         Some(f) => frame.print_kernel_fault(&f),
         None => {
             frame.print(what);
@@ -134,13 +104,12 @@ fn fatal<S: FaultServices<F>, F: Frame>(frame: &F, what: &str, fault: Option<Ker
         }
     }
     S::halt_report();
-    // Last chance for debugging: the trace buffer.
+
     S::trace_dump();
     S::fatal_halt()
 }
 
-/// A fatal condition that is not a trap's own (an interrupt stack that
-/// overflowed its slot): the same tail, with `args` as the report.
+/// Same tail for a fault that is not a trap's own, such as an interrupt stack that overflowed its slot.
 #[cold]
 #[inline(never)]
 pub fn fatal_note<S: FaultServices<F>, F: Frame>(args: fmt::Arguments<'_>) -> ! {
@@ -151,8 +120,7 @@ pub fn fatal_note<S: FaultServices<F>, F: Frame>(args: fmt::Arguments<'_>) -> ! 
     S::fatal_halt()
 }
 
-/// The page-fault arm of every trap (`TrapClass::PageFault`). Out of line: inlined,
-/// it grew the trap entry every syscall runs through (the trap path size rows).
+/// Out of line. Inlined, it grew the trap entry every syscall runs through.
 #[inline(never)]
 pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
     let va = frame.fault_addr();
@@ -163,17 +131,12 @@ pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
         return;
     }
     if frame.came_from_user() {
-        // Resolve first, report only what could NOT be resolved: nearly every
-        // fault is a COW break after `fork` that resolves, and a banner for
-        // each of those reads exactly like a crash.
+        // Nearly every fault is a COW break after `fork`. A banner for each of those reads like a crash, so report only what did not resolve.
         if let Some(space) = S::user_space() {
             if write {
                 match S::cow(space, va) {
                     Cow::Resolved => return,
-                    // The one failure where the program did nothing wrong:
-                    // its own page after its own fork and an empty allocator.
-                    // The task still dies (a trap has no return value to
-                    // hand ring 3), but the log stops blaming a pointer.
+                    // Its own page after its own fork, and an empty allocator. The task still dies. A trap has nothing to hand back to ring 3. The log does not blame a pointer.
                     Cow::OutOfMemory => S::cow_oom(va),
                     Cow::No => {}
                 }
@@ -187,19 +150,14 @@ pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
             };
             match S::demand(space, va, access) {
                 Demand::Resolved => return,
-                // The task is at its Domain's limit, not at a bad pointer: a
-                // record of its own and the note `Limit(Pages)`, as an out-of-memory
-                // kill. Canary `mm-quota-as-segv-canary`: a `Faulted(Segv)` death.
+                // At its Domain's limit, not a bad pointer. The note is `Limit(Pages)`. Canary `mm-quota-as-segv-canary`: a `Faulted(Segv)` death.
                 Demand::QuotaRefused if !cfg!(feature = "mm-quota-as-segv-canary") => {
                     S::mm_quota(va);
                     kill_user::<S, F>(frame, es::LIMIT_PAGES);
                 }
                 Demand::QuotaRefused | Demand::No => {}
             }
-            // A page the aging scan cleared A on, touched again on a CPU that
-            // does not set A itself (Svade, an aarch64 core without HAFDBS):
-            // the leaf is valid and allows the access, so COW and demand paging
-            // declined it above. Set A and retry; anything else is a real fault.
+            // Svade, or an aarch64 core without HAFDBS, does not set A. The leaf is valid, so COW and demand paging declined it. Set A and retry.
             if S::accessed(space, va) {
                 return;
             }
@@ -236,9 +194,7 @@ pub fn exception<S: FaultServices<F>, F: Frame>(frame: &mut F) {
     }
     if frame.came_from_user() {
         if let Some(status) = frame.user_kill_status() {
-            // Ring 3 executed something it had no business executing: kill
-            // just that task. Deliberately no motor stop: the control loop is
-            // still running and did not ask for one.
+            // Kill that task only. No motor stop. The control loop is still running and did not ask for one.
             if S::user_fault_report() {
                 frame.print("user fault");
                 S::warn(format_args!("[TRAP] Killing user task '{}' (tid {})", S::task_name(), S::tid()));

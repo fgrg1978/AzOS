@@ -1,19 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `[ISA]` boot line and the refusals (config/arch/Kconfig.isa, "Hardware
-//! support model"; `azos_arch_api::isa`). Each ISA's boot hooks resolve
-//! their extensions and call [`report`] once.
-//!
-//! Written straight to the UART, byte by byte, with no console lock and no
-//! atomic read-modify-write: aarch64 calls it before the first lock, where
-//! a level above the CPU (e.g. `+lse` codegen on an Armv8.0 core) would
-//! fault on the lock's first LSE instruction instead of printing why.
+//! The `[ISA]` line. Byte-wise UART, no lock and no atomic: aarch64 calls it
+//! before the first lock, where an LSE op on an Armv8.0 core would fault.
 
 use azos_arch_api::isa::{self, Ext};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// The UART, unlocked.
+/// Unlocked UART. A lock here can fault before the first lock exists.
 pub(crate) struct Raw;
 
 impl Write for Raw {
@@ -25,30 +19,25 @@ impl Write for Raw {
     }
 }
 
-/// Print the refusal and power off (PSCI SYSTEM_OFF / SBI shutdown), so a
-/// QEMU run ends with the message as its last line.
+/// Print the refusal and power off, so the message is the run's last line.
 pub(crate) fn refuse(f: impl FnOnce(&mut Raw) -> core::fmt::Result) -> ! {
     let _ = f(&mut Raw);
     let _ = Raw.write_str("\n");
     azos_arch_api::Boot::shutdown(&azos_arch::ARCH)
 }
 
-/// Print `msg` and power off: a configuration this machine cannot honour.
+/// Print `msg` and power off.
 pub(crate) fn refuse_text(msg: &str) -> ! {
     refuse(|w| w.write_str(msg))
 }
 
-/// The CPU is below the baseline level: `missing` names the first feature
-/// of the level it lacks. Never returns. Brings the UART up itself: on
-/// aarch64 this runs before `uart::init` (register writes only, no lock),
-/// and a second init right before the power-off is harmless elsewhere.
+/// Never returns. Brings the UART up: on aarch64 this runs before `uart::init`.
 pub(crate) fn refuse_level(level: &str, missing: &str) -> ! {
     azos_console::uart::init();
     refuse(|w| isa::write_level_refusal(w, level, missing))
 }
 
-/// Print `[ISA] baseline=<level> <ext>=<state> ...`; refuse to boot when a
-/// `require`d extension is missing.
+/// Print the line and refuse when a `require`d extension is missing.
 pub(crate) fn report(level: &str, exts: &[Ext]) {
     let _ = isa::write_report(&mut Raw, level, exts);
     let _ = Raw.write_str("\n");
@@ -59,19 +48,13 @@ pub(crate) fn report(level: &str, exts: &[Ext]) {
     report_patch();
 }
 
-/// The hardware guards on the kernel's own access to user memory the `[ISA]`
-/// report names: `(Ext::name, subject of the decision record)`. RISC-V has none
-/// to probe: `sstatus.SUM` is architectural and always in use.
+/// `(extension, decision-record subject)`. RISC-V has none: `sstatus.SUM` is always on.
 const USER_ACCESS_GUARDS: [(&str, u32); 3] = [("smep", 1), ("smap", 2), ("pan", 3)];
 
-/// Bit `subject` is set for each guard in [`USER_ACCESS_GUARDS`] that Kconfig
-/// left at `probe` and the CPU lacks; read by [`record_fallbacks`].
+/// Bits for `probe` guards this CPU lacks. One store: no read-modify-write this early.
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
 
-/// A `probe`d guard the CPU lacks is a quiet fallback to "every kernel access
-/// to user memory is allowed" (an Armv8.0 Cortex-A53 has no PAN): say so on
-/// the console, and keep the set for [`record_fallbacks`]. A single plain
-/// store, as [`BUILD_ID`]: no read-modify-write this early on aarch64.
+/// A missing `probe` guard means kernel access to user memory is not blocked in hardware.
 fn warn_user_access_fallbacks(exts: &[Ext]) {
     let mut absent = 0u64;
     for e in exts {
@@ -88,10 +71,7 @@ fn warn_user_access_fallbacks(exts: &[Ext]) {
     FALLBACK.store(absent, Ordering::Release);
 }
 
-/// Write the decision record of each fallback [`warn_user_access_fallbacks`]
-/// found (rule `hardening-fallback`, a refusal, so a durable receipt): called
-/// once the decision sink and clock are installed, which the `[ISA]` report
-/// precedes.
+/// Record each fallback once the decision sink exists. The `[ISA]` line runs first.
 pub(crate) fn record_fallbacks() {
     let absent = FALLBACK.load(Ordering::Acquire);
     let isa = if cfg!(target_arch = "x86_64") { 2 } else if cfg!(target_arch = "aarch64") { 1 } else { 0 };
@@ -107,11 +87,7 @@ pub(crate) fn record_fallbacks() {
     }
 }
 
-// An empty executable input section for the `.text.patch_pool` output section
-// of every linker script to collect: the linker gives an output section the
-// flags of its inputs, and the pool has no input of its own, so without this it
-// would be a non-executable ALLOC section. It sits apart from `.text.*` so the
-// `.text` output section's `*(.text .text.*)` does not take it.
+// Empty `"ax"` input so the pool is executable. Kept out of `.text.*` so `*(.text .text.*)` does not swallow it.
 core::arch::global_asm!(".pushsection .patch_pool_anchor,\"ax\",%progbits", ".popsection");
 
 extern "C" {
@@ -123,36 +99,28 @@ extern "C" {
     static __azos_patch_end: u8;
 }
 
-/// The kernel text `[start, end)`, the patch pool inside it.
+/// Kernel text `[start, end)`.
 pub(crate) fn text_range() -> (usize, usize) {
     (&raw const _text_start as usize, &raw const _text_end as usize)
 }
 
-/// The live-update patch pool `[start, end)` the linker laid out
-/// (`LIVEPATCH_POOL_KIB`).
+/// Live-update patch pool `[start, end)`, from the linker symbols.
 pub(crate) fn patch_pool() -> (usize, usize) {
     (&raw const __patch_pool_start as usize, &raw const __patch_pool_end as usize)
 }
 
-/// The `.azos_patch` table: the address of every function entry the
-/// compiler left an entry slot at (`LIVEPATCH_ENTRY_NOPS`).
+/// Addresses of function entries the compiler left a patch slot at.
 pub(crate) fn patch_sites() -> &'static [u64] {
     let (s, e) = (&raw const __azos_patch_start as usize, &raw const __azos_patch_end as usize);
-    // SAFETY: the linker script aligns the section to 8 and fills it with
-    // whole 8-byte entries (`tools/lint/check_livepatch_layout.py` checks both);
-    // it is read-only data for the life of the kernel.
+    // SAFETY: the linker script aligns the section to 8 and fills it with whole 8-byte entries; read-only for the kernel's life.
     unsafe { core::slice::from_raw_parts(s as *const u64, (e - s) / azos_arch_api::isa::PATCH_SITE_BYTES) }
 }
 
-/// The kernel build-id, once [`report`] has computed it (four words, little
-/// endian). Zero until then and always with Kconfig `LIVEPATCH` off.
+/// Build id, little-endian words. Zero until [`report`], and with `LIVEPATCH` off.
 static BUILD_ID: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// The kernel build-id: SHA-256 of `[_text_start, _text_end)` as linked
-/// (`tools/lint/check_livepatch_layout.py elf` computes the same from the ELF).
-/// The text is hashed in `report`, before the first boot-time rewrite
-/// (the PAN and spin sites, the static keys), so what is hashed is what the
-/// linker wrote, whatever the CPU and the mask. `None` without `LIVEPATCH`.
+/// SHA-256 of the linked text. Hashed in `report`, before any boot rewrite, so it matches the ELF.
+/// `None` with `LIVEPATCH` off.
 pub(crate) fn build_id() -> Option<[u8; 32]> {
     let mut id = [0u8; 32];
     for (i, w) in BUILD_ID.iter().enumerate() {
@@ -161,8 +129,7 @@ pub(crate) fn build_id() -> Option<[u8; 32]> {
     id.iter().any(|&b| b != 0).then_some(id)
 }
 
-/// Hash the text into [`BUILD_ID`] and print `[PATCH] build=<32 hex>` (the
-/// first 16 bytes: a topology row pins 8 to 32).
+/// Hash the text. The line prints 16 bytes; a topology row pins 8 to 32.
 fn compute_build_id() {
     if !azos_limits::LIVEPATCH {
         return;
@@ -182,11 +149,7 @@ fn compute_build_id() {
     let _ = Raw.write_str("\n");
 }
 
-/// `[PATCH] pool=<KiB> sites=<n> entry_nops=<n>`: the live-update build hooks
-/// (config/kernel/Kconfig.livepatch) as the linker laid them out. The pool and site
-/// table sizes come from the linker symbols, not from the Kconfig, so a
-/// script that lost the section shows here; `entry_nops` is the Kconfig value
-/// the compiler was given. With `LIVEPATCH`, the build-id line follows.
+/// Pool and site sizes come from the linker, so a script that dropped the section shows up here.
 fn report_patch() {
     let (ps, pe) = patch_pool();
     let _ = isa::write_patch_line(

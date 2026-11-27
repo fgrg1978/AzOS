@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The partition contract (`azos_arch_api::qos`): a tag that does not fit is
-//! refused, isolation needs a tag, a controller and a slice of the plan, and
-//! the plan's slices are disjoint and cover the bitmask.
 
 use azos_arch_api::qos::{self, Controller, Kind, MmioControllers, Plan, Refusal};
 

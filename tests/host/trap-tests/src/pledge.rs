@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The pledge mask (`DOMAIN_PLEDGE`): the Domain's one-way narrowing of what its
-//! members may ask of the kernel, through the real prologue (`syscall.rs`) and
-//! the real Domain table (`domain.rs`) on the three ISAs' frames.
-//!
+//! One-way narrowing. A mask only loses bits.
 //! **Canaries** (each turns the named tests red, run by hand when written):
 //! make `pledge_narrow` store `req` without the `req & !cur` check (the
 //! widening and inheritance tests); drop the `PLEDGE_ALWAYS` exemption in
@@ -28,14 +25,12 @@ fn eacces() -> u64 {
     Status::Denied.to_syscall_ret() as u64
 }
 
-/// A fresh task id: the decision ring outlives a test, so every task a test
-/// runs is one no other test's receipts name.
+/// The decision ring outlives a test, so each task is one no other test's receipts name.
 fn fresh_tid() -> u32 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x7e57_0001);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A Domain the fake kernel runs, with a task of its own in it.
 fn running() -> u32 {
     let k = domain::create().unwrap();
     with(|s| {
@@ -45,7 +40,6 @@ fn running() -> u32 {
     k
 }
 
-/// The `pledge` records the running task has, oldest first.
 fn refusals() -> Vec<azos_decision::Record> {
     let subject = with(|s| s.tid);
     let mut v = Vec::new();
@@ -57,7 +51,6 @@ fn refusals() -> Vec<azos_decision::Record> {
     v
 }
 
-/// `SYS_INVOKE` with an op of `class` in the op word.
 fn invoke_of(class: u8) -> u64 {
     op(azos_abi::cap::CapKind::Domain, class, 1) as u64
 }
@@ -65,28 +58,20 @@ fn invoke_of(class: u8) -> u64 {
 const BLOCK_WAKE: u32 = pledge_case(CASE_BLOCK_WAKE);
 const AUTHORITY: u32 = pledge_case(CASE_AUTHORITY);
 
-/// **A mask only loses bits.** Every request that keeps a subset is taken (and
-/// `PLEDGE_ALWAYS` stays whatever the request says); one bit the mask no longer
-/// has refuses the whole request and changes none; a bit that names nothing is
-/// refused as unknown; a key that names no Domain is refused.
 #[test]
 fn a_mask_only_narrows() {
     reset();
     let k = domain::create().unwrap();
-    // Nothing narrowed yet: the whole mask is a subset of itself.
     assert_eq!(domain::pledge_narrow(k, PLEDGE_ALL), Ok(PLEDGE_ALL));
     let steady = BLOCK_WAKE | pledge_class(CLASS_NET);
     assert_eq!(domain::pledge_narrow(k, steady), Ok(steady | PLEDGE_ALWAYS), "exit stays in whatever is asked");
-    // Narrower again is fine; the same again is fine.
     assert_eq!(domain::pledge_narrow(k, BLOCK_WAKE), Ok(BLOCK_WAKE | PLEDGE_ALWAYS));
     assert_eq!(domain::pledge_narrow(k, BLOCK_WAKE), Ok(BLOCK_WAKE | PLEDGE_ALWAYS));
-    // Wider is refused, whole: the request that mixes a kept bit and a lost one
-    // changes nothing.
+    // A request that mixes a kept bit and a lost one changes nothing.
     assert_eq!(domain::pledge_narrow(k, steady), Err(PledgeError::Widen));
     assert_eq!(domain::pledge_narrow(k, BLOCK_WAKE | AUTHORITY), Err(PledgeError::Widen));
     assert_eq!(domain::pledge_narrow(k, PLEDGE_ALL), Err(PledgeError::Widen));
     assert_eq!(domain::pledge_narrow(k, 0), Ok(PLEDGE_ALWAYS), "the refusals changed nothing: narrowing to nothing is still allowed");
-    // A bit no mask has.
     assert_eq!(domain::pledge_narrow(k, 1 << 30), Err(PledgeError::Unknown));
     assert_eq!(domain::pledge_narrow(k, 1 << 5), Err(PledgeError::Unknown));
     assert_eq!(domain::pledge_narrow(k, 1 << (CASES + 1)), Err(PledgeError::Unknown));
@@ -94,18 +79,13 @@ fn a_mask_only_narrows() {
     assert_eq!(domain::pledge_narrow(k, 0), Err(PledgeError::NoDomain), "a dead key names nothing");
 }
 
-/// **A call outside the mask is not run, answers `Denied` on every ISA, is
-/// counted (it entered the kernel) and leaves a record; a call inside runs.**
-/// The first refusal of a mask bit is a `Refuse` (a durable receipt), the next
-/// ones a `Deny` (the ring only). The record names the Domain, the bit and the
-/// number.
+/// The first refusal of a bit is a `Refuse`. The next ones are a `Deny`, and only in the ring.
 #[test]
 fn a_call_outside_the_mask_is_refused_with_a_record() {
     reset();
     let k = running();
     assert_eq!(domain::pledge_narrow(k, BLOCK_WAKE), Ok(BLOCK_WAKE | PLEDGE_ALWAYS));
 
-    // Authority is gone: `SYS_CAP_INFO` is answered by the prologue.
     let mut rv = rv_call(SYS_CAP_INFO, [7, 8]);
     assert_eq!(enter::<_, false>(&mut rv), 0);
     assert_eq!(rv.regs[10], eacces(), "riscv64: a0");
@@ -119,8 +99,6 @@ fn a_call_outside_the_mask_is_refused_with_a_record() {
     assert!(with(|s| s.dispatches.is_empty()), "nothing ran: {:?}", logged());
     assert!(!saw("dispatch") && !saw("shortcut"), "the call is not even asked for its answer: {:?}", logged());
 
-    // The shortcut call (`getpid`, authority) and the lean entry's IPC branch
-    // (block/wake: allowed) keep their places.
     let mut g = rv_call(SYS_GETPID, [0, 0]);
     enter::<_, false>(&mut g);
     assert_eq!(g.regs[10], eacces(), "getpid is authority, and its answer comes from the number: still refused");
@@ -131,12 +109,10 @@ fn a_call_outside_the_mask_is_refused_with_a_record() {
     enter::<_, false>(&mut y);
     assert_eq!(y.regs[10], 1000);
 
-    // Counted: the four authority calls above entered, the two block/wake too.
     if azos_limits::DOMAIN_ENTRY_COUNTERS {
         assert_eq!(domain::entries(k), [0, 4, 2], "[no case, authority, block/wake]");
     }
 
-    // The record: one Refuse for the authority bit, then Denys.
     let rs = refusals();
     assert_eq!(rs.len(), 4, "{rs:?}");
     assert_eq!(rs[0].verdict, Verdict::Refuse as u8);
@@ -150,7 +126,6 @@ fn a_call_outside_the_mask_is_refused_with_a_record() {
     domain::leave(k);
 }
 
-/// **A call inside the mask leaves no record.**
 #[test]
 fn an_allowed_call_leaves_no_record() {
     reset();
@@ -165,10 +140,7 @@ fn an_allowed_call_leaves_no_record() {
     domain::leave(k);
 }
 
-/// **`exit` and `thread_exit` are in every mask**, on every ISA's frame, even a
-/// mask narrowed to nothing; every other native number is refused then. A Linux
-/// task's number that equals a native exit number is NOT exempt (it is another
-/// call).
+/// A Linux number equal to a native exit is not exempt. Bit 0 judges it.
 #[test]
 fn exit_and_thread_exit_are_always_allowed() {
     reset();
@@ -187,7 +159,6 @@ fn exit_and_thread_exit_are_always_allowed() {
     }
     let ran: Vec<u64> = with(|s| s.dispatches.iter().map(|d| d.0).collect());
     assert_eq!(ran, vec![SYS_EXIT, SYS_EXIT, SYS_EXIT, SYS_THREAD_EXIT, SYS_THREAD_EXIT, SYS_THREAD_EXIT]);
-    // Every other number is refused.
     let before = ran.len();
     for nr in 1..SYS_NR_RESERVED_UPPER {
         if nr == SYS_EXIT || nr == SYS_THREAD_EXIT {
@@ -199,7 +170,6 @@ fn exit_and_thread_exit_are_always_allowed() {
     }
     assert_eq!(with(|s| s.dispatches.len()), before, "none of them ran");
 
-    // A Linux task: the mask's bit 0 judges every call of it, exit's number included.
     with(|s| s.kind = EntryKind::Personality);
     let mut f = arm_call(SYS_EXIT, [0, 0]);
     enter::<_, false>(&mut f);
@@ -207,9 +177,6 @@ fn exit_and_thread_exit_are_always_allowed() {
     domain::leave(k);
 }
 
-/// **A Linux task is judged by bit 0 alone.** With the bit in the mask its
-/// calls run (and are counted in slot 0); a mask without it refuses them all,
-/// whatever native number they equal.
 #[test]
 fn a_linux_task_is_judged_by_bit_zero() {
     reset();
@@ -226,9 +193,7 @@ fn a_linux_task_is_judged_by_bit_zero() {
     domain::leave(k);
 }
 
-/// **A call the mask refuses answers in the task's personality's words**: a
-/// native task gets the native `Denied`, a Linux task its personality's
-/// encoding of it (`-EACCES`), never the native word read as an errno.
+/// A Linux task gets `-EACCES`, not the native word read as an errno.
 #[test]
 fn a_refused_personality_call_answers_in_its_words() {
     reset();
@@ -244,23 +209,18 @@ fn a_refused_personality_call_answers_in_its_words() {
     domain::leave(k);
 }
 
-/// **`SYS_INVOKE` is judged by the class of its op, not by its case.** A mask
-/// with the network class and no authority case lets a socket op through and
-/// refuses an `openat`; the case bit of authority neither admits an op of an
-/// unlisted class nor refuses one of a listed class.
+/// The class of the op decides. The case bit of authority does not.
 #[test]
 fn an_invoke_is_judged_by_the_class_of_its_op() {
     reset();
     let k = running();
     let steady = BLOCK_WAKE | pledge_class(CLASS_NET) | pledge_class(CLASS_WRITE);
     assert_eq!(domain::pledge_narrow(k, steady), Ok(steady | PLEDGE_ALWAYS));
-    // The op word is the call's second argument, in the op's low 16 bits.
     for (class, ok) in [(CLASS_NET, true), (CLASS_WRITE, true), (CLASS_FS_OPEN, false), (CLASS_ADMIN, false), (CLASS_CTL, false), (CLASS_READ, false)] {
         let mut f = rv_call(SYS_INVOKE, [0, invoke_of(class)]);
         enter::<_, false>(&mut f);
         assert_eq!(f.regs[10], if ok { 1000 } else { eacces() }, "class {class}");
     }
-    // And with the authority case in the mask but not the class, it is still refused.
     let k2 = domain::create().unwrap();
     with(|s| {
         s.domain = k2;
@@ -274,7 +234,6 @@ fn an_invoke_is_judged_by_the_class_of_its_op() {
     let mut f = x86_call(SYS_CAP_DERIVE, [0, 0]);
     enter::<_, false>(&mut f);
     assert_eq!(f.rax, 1000);
-    // The refusal names the call and the mask that refused it.
     let rs = refusals();
     assert_eq!(rs.len(), 1);
     assert_eq!(rs[0].n[0], u64::from(m | PLEDGE_ALWAYS));
@@ -283,10 +242,6 @@ fn an_invoke_is_judged_by_the_class_of_its_op() {
     domain::leave(k);
 }
 
-/// **A Domain created beneath another starts with its creator's mask**, can
-/// narrow it further and never widen it; the creator's own mask and a sibling
-/// made before the narrowing are not touched by the child; a Domain whose
-/// creator names no Domain starts with everything.
 #[test]
 fn a_child_domain_inherits_the_mask() {
     reset();
@@ -302,14 +257,11 @@ fn a_child_domain_inherits_the_mask() {
     assert_eq!(f.regs[10], eacces(), "the child begins as narrow as its creator");
     assert_eq!(domain::pledge_narrow(child, steady | AUTHORITY), Err(PledgeError::Widen), "and cannot widen");
     assert_eq!(domain::pledge_narrow(child, BLOCK_WAKE), Ok(BLOCK_WAKE | PLEDGE_ALWAYS), "but narrows further");
-    // The creator keeps its own mask: a grandchild made now inherits the child's.
     let grandchild = domain::create_child(child).unwrap();
     assert_eq!(domain::pledge_narrow(grandchild, steady), Err(PledgeError::Widen), "the grandchild has the child's mask");
     let again = domain::create_child(parent).unwrap();
     assert_eq!(domain::pledge_narrow(again, steady), Ok(steady | PLEDGE_ALWAYS), "the parent's is as it was");
-    // The sibling was never narrowed.
     assert_eq!(domain::pledge_narrow(sibling, PLEDGE_ALL), Ok(PLEDGE_ALL));
-    // A creator that names no Domain (a kernel task's, a dead key) makes a root with everything.
     let root = domain::create_child(domain::NONE).unwrap();
     assert_eq!(domain::pledge_narrow(root, PLEDGE_ALL), Ok(PLEDGE_ALL));
     for d in [root, again, grandchild, child, parent, sibling] {
@@ -317,8 +269,6 @@ fn a_child_domain_inherits_the_mask() {
     }
 }
 
-/// **A slot taken again starts with everything**: the narrowing died with the
-/// Domain that made it.
 #[test]
 fn a_reused_slot_starts_with_everything() {
     reset();
@@ -340,7 +290,6 @@ fn a_reused_slot_starts_with_everything() {
     }
 }
 
-/// A task with no Domain (a kernel task) is refused nothing.
 #[test]
 fn a_kernel_task_is_refused_nothing() {
     reset();
@@ -350,9 +299,6 @@ fn a_kernel_task_is_refused_nothing() {
     assert_eq!(f.rax, 1000);
 }
 
-/// **The kernel entries by case are what the metric reads**: the Domain table
-/// hands back, by slot, the key and the counts the prologue made, refused calls
-/// included.
 #[test]
 fn the_entries_are_readable_by_slot() {
     reset();
@@ -378,19 +324,12 @@ fn pledge_sink(p: &azos_decision::ProvenanceRecord) {
     }
 }
 
-/// The durable sink is process-wide and the tests run in parallel: it is
-/// installed once and stays, and a test reads only the receipts of the tids it
-/// made (`fresh_tid`), so a sibling can neither swap the sink out from under a
-/// test nor clear what it recorded.
+/// The sink is process-wide and the tests run in parallel, so it stays installed and each test reads only its own tids.
 fn record_durable_pledges() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| azos_decision::set_durable_sink(pledge_sink));
 }
 
-/// **The durable bucket is the Domain's.** Threads of one Domain, each refused
-/// the same call over and over, share one burst of durable `Deny` receipts: the
-/// count does not grow with the number of tids.
-///
 /// **Canary** `pledge-per-tid-canary`: the bucket is the task, so each tid gets its own burst.
 #[test]
 fn threads_of_one_domain_share_the_pledge_refusal_burst() {
@@ -409,10 +348,6 @@ fn threads_of_one_domain_share_the_pledge_refusal_burst() {
     assert!(denies <= azos_decision::DENY_DURABLE_BURST, "{denies} durable denials for one Domain: the bucket was per task");
 }
 
-/// **A first refusal is not held back by a flood.** After a `Deny` flood has
-/// emptied the Domain's bucket, the first refusal of another mask bit is a
-/// durable `Refuse`.
-///
 /// **Canary** `pledge-refuse-paced-canary`: the `Refuse` passes the bucket and is dropped.
 #[test]
 fn the_first_refusal_of_a_new_bit_is_durable_after_a_flood() {

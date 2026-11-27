@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 /// SBI wrappers. Every call is an `ecall` into M-mode firmware.
 
-/// Error code and value.
+
 #[repr(C)]
 pub struct SbiRet {
     pub error: isize,
@@ -16,8 +16,7 @@ pub const EXT_RFENCE: usize = 0x5246_4E43; // "RFNC"
 pub const EXT_HSM: usize = 0x0048_534D; // "HSM"
 pub const EXT_SRST: usize = 0x5352_5354; // "SRST"
 pub const EXT_SUSP: usize = 0x5355_5350; // "SUSP"
-/// Legacy console putchar (SBI v0.1): a0 = the byte. The only console
-/// before the kernel has one, and it keeps every register but a0 and a1.
+/// SBI v0.1. `a0` is the byte. Keeps every register but `a0` and `a1`.
 pub const EXT_LEGACY_PUTCHAR: usize = 0x01;
 
 pub const BASE_GET_SPEC_VERSION: usize = 0;
@@ -44,24 +43,22 @@ pub const ERR_INVALID_PARAM: isize = -3;
 pub const ERR_DENIED: isize = -4;
 pub const ERR_INVALID_ADDRESS: isize = -5;
 
-// SUSP (SBI 2.0): the calling hart must be the only one running. Success
-// does not return: the hart restarts at `resume_addr` (physical) with
-// `a0` = hart id, `a1` = opaque, `satp` = 0, `SIE` = 0, context gone.
-// A return is the error. No [`RESUME_ENTRY`] yet, so the kernel refuses.
+// Success does not return. The hart restarts at a physical address with `a0` = hart id, `a1` = opaque, `satp` = 0, `SIE` = 0.
+// No `RESUME_ENTRY` yet, so the kernel refuses.
 
 pub const SUSP_SYSTEM_SUSPEND: usize = 0;
-/// Suspend to RAM. The only `sleep_type` the spec defines.
+/// The only `sleep_type` the spec defines.
 pub const SLEEP_TYPE_SUSPEND_TO_RAM: u32 = 0;
 
-/// `SUSP` exists from SBI 2.0 (`major << 24 | minor`).
+/// `major << 24 | minor`. `SUSP` exists from SBI 2.0.
 pub const fn spec_has_system_suspend(spec_version: usize) -> bool {
     spec_version >= 2 << 24
 }
 
-/// Physical resume trampoline. None yet.
+
 pub const RESUME_ENTRY: Option<usize> = None;
 
-/// Why system suspend cannot be used.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemSuspendMissing {
     /// No `SUSP`: SBI older than 2.0, or the probe answered 0.
@@ -70,9 +67,7 @@ pub enum SystemSuspendMissing {
     ResumeEntry,
 }
 
-/// `spec_version` is the SBI version (0 if the base call failed), `probe`
-/// is the extension probe, `entry` is [`RESUME_ENTRY`]. Firmware first:
-/// no call means no resume address is required.
+/// Firmware first. No call means no resume address is required.
 pub fn system_suspend_available(
     spec_version: usize,
     probe: impl FnOnce() -> usize,
@@ -84,13 +79,12 @@ pub fn system_suspend_available(
     entry.map(|_| ()).ok_or(SystemSuspendMissing::ResumeEntry)
 }
 
-/// Whether the firmware and the kernel can suspend.
+
 pub fn system_suspend_support() -> Result<(), SystemSuspendMissing> {
     system_suspend_available(get_spec_version(), || probe_extension(EXT_SUSP), RESUME_ENTRY)
 }
 
-/// Suspend to RAM. Returns only the firmware's error: success resumes
-/// at `resume_addr` with `opaque` in `a1`. Other harts are already stopped.
+/// Returns only the error. Success resumes at `resume_addr` with `opaque` in `a1`.
 pub fn system_suspend(resume_addr: usize, opaque: usize) -> isize {
     call(EXT_SUSP, SUSP_SYSTEM_SUSPEND, SLEEP_TYPE_SUSPEND_TO_RAM as usize, firmware_addr(resume_addr), opaque).error
 }
@@ -99,7 +93,7 @@ pub const SRST_SYSTEM_RESET: usize = 0;
 pub const SRST_TYPE_SHUTDOWN: usize = 0;
 pub const SRST_TYPE_COLD_REBOOT: usize = 1;
 
-/// `ecall` with up to six arguments.
+
 #[cfg(target_arch = "riscv64")]
 #[inline(always)]
 pub fn sbi_call(ext: usize, fid: usize, args: [usize; 6]) -> SbiRet {
@@ -130,43 +124,43 @@ pub fn sbi_call(_ext: usize, _fid: usize, _args: [usize; 6]) -> SbiRet {
     SbiRet { error: ERR_NOT_SUPPORTED, value: 0 }
 }
 
-/// `ecall` with three arguments.
+
 #[inline(always)]
 fn call(ext: usize, fid: usize, a0: usize, a1: usize, a2: usize) -> SbiRet {
     sbi_call(ext, fid, [a0, a1, a2, 0, 0, 0])
 }
 
-/// SBI specification version, or 0 on error.
+
 pub fn get_spec_version() -> usize {
     let ret = call(EXT_BASE, BASE_GET_SPEC_VERSION, 0, 0, 0);
     if ret.error == 0 { ret.value as usize } else { 0 }
 }
 
-/// Implementation ID, or 0 on error.
+
 pub fn get_impl_id() -> usize {
     let ret = call(EXT_BASE, BASE_GET_IMPL_ID, 0, 0, 0);
     if ret.error == 0 { ret.value as usize } else { 0 }
 }
 
-/// Implementation version, or 0 on error.
+
 pub fn get_impl_version() -> usize {
     let ret = call(EXT_BASE, BASE_GET_IMPL_VERSION, 0, 0, 0);
     if ret.error == 0 { ret.value as usize } else { 0 }
 }
 
-/// Non-zero when the extension is present.
+
 pub fn probe_extension(ext_id: usize) -> usize {
     let ret = call(EXT_BASE, BASE_PROBE_EXTENSION, ext_id, 0, 0);
     if ret.error == 0 { ret.value as usize } else { 0 }
 }
 
-/// Program this hart's timer.
+
 #[inline(always)]
 pub fn set_timer(stime_value: u64) {
     call(EXT_TIME, TIME_SET_TIMER, stime_value as usize, 0, 0);
 }
 
-/// IPI to logical CPU `cpu`. SBI takes `mhartid`; `ERR_INVALID_PARAM` if unmapped.
+/// SBI takes `mhartid`. `ERR_INVALID_PARAM` if the CPU is unmapped.
 pub fn send_ipi(cpu: usize) -> isize {
     match azos_percpu::hw_id(cpu) {
         Some(hart) => call(EXT_IPI, IPI_SEND, 1, hart, 0).error,
@@ -174,12 +168,12 @@ pub fn send_ipi(cpu: usize) -> isize {
     }
 }
 
-/// Remote `fence.i`. Mask and base are hardware hart ids; base `usize::MAX` is every hart.
+/// Base `usize::MAX` is every hart. Mask and base are hardware ids.
 pub fn remote_fence_i(hart_mask: usize, hart_mask_base: usize) -> isize {
     call(EXT_RFENCE, RFENCE_I, hart_mask, hart_mask_base, 0).error
 }
 
-/// Remote `sfence.vma` (hardware hart ids).
+
 pub fn remote_sfence_vma(
     hart_mask: usize,
     hart_mask_base: usize,
@@ -190,7 +184,7 @@ pub fn remote_sfence_vma(
         [hart_mask, hart_mask_base, start_addr, size, 0, 0]).error
 }
 
-/// Remote `sfence.vma` of `[start_addr, start_addr + size)` tagged `asid`. Waits.
+/// Waits. Range is `[start_addr, start_addr + size)` tagged `asid`.
 pub fn remote_sfence_vma_asid(
     hart_mask: usize,
     hart_mask_base: usize,
@@ -202,8 +196,7 @@ pub fn remote_sfence_vma_asid(
         [hart_mask, hart_mask_base, start_addr, size, asid, 0]).error
 }
 
-/// [`remote_sfence_vma`] for logical CPUs in `cpus` (bit `i` = CPU `i`),
-/// one SBI call per hardware-id group. First error, or 0.
+/// One SBI call per hardware-id group. First error, or 0.
 pub fn remote_sfence_vma_cpus(cpus: usize, start_addr: usize, size: usize) -> isize {
     let mut rc = 0;
     azos_percpu::for_each_hw_group(cpus, |mask, base| {
@@ -215,7 +208,7 @@ pub fn remote_sfence_vma_cpus(cpus: usize, start_addr: usize, size: usize) -> is
     rc
 }
 
-/// [`remote_sfence_vma_asid`] for logical CPUs, as [`remote_sfence_vma_cpus`].
+
 pub fn remote_sfence_vma_asid_cpus(cpus: usize, start_addr: usize, size: usize, asid: usize) -> isize {
     let mut rc = 0;
     azos_percpu::for_each_hw_group(cpus, |mask, base| {
@@ -227,16 +220,13 @@ pub fn remote_sfence_vma_asid_cpus(cpus: usize, start_addr: usize, size: usize, 
     rc
 }
 
-/// Physical address of a kernel VA. SBI takes physical code addresses;
-/// a slid image (KASLR) does not run at its physical address.
+/// SBI takes a physical address. A slid image does not run at its physical address.
 #[inline]
 fn firmware_addr(va: usize) -> usize {
     crate::mmu::kaslr::phys_of(va as u64) as usize
 }
 
-/// Start logical CPU `cpu` at a kernel address (firmware gets the physical
-/// one). SBI takes the hardware id and passes it in `a0`; `opaque` is `a1`,
-/// the logical id the entry stores in `tp`. `ERR_INVALID_PARAM` if unmapped.
+/// `opaque` is `a1`, the logical id the entry stores in `tp`. `ERR_INVALID_PARAM` if unmapped.
 pub fn hart_start(cpu: usize, start_addr: usize, opaque: usize) -> isize {
     match azos_percpu::hw_id(cpu) {
         Some(hart) => call(EXT_HSM, HSM_HART_START, hart, firmware_addr(start_addr), opaque).error,
@@ -244,12 +234,12 @@ pub fn hart_start(cpu: usize, start_addr: usize, opaque: usize) -> isize {
     }
 }
 
-/// Stop this hart.
+
 pub fn hart_stop() -> isize {
     call(EXT_HSM, HSM_HART_STOP, 0, 0, 0).error
 }
 
-/// HSM status of logical CPU `cpu`, or the error.
+
 pub fn hart_get_status(cpu: usize) -> isize {
     let Some(hart) = azos_percpu::hw_id(cpu) else { return ERR_INVALID_PARAM };
     let ret = call(EXT_HSM, HSM_HART_GET_STATUS, hart, 0, 0);
@@ -278,8 +268,7 @@ extern "C" fn finish_hart_stop(_arg: usize) -> isize {
     hart_stop()
 }
 
-/// Stop this hart after saving its context. Returns [`RESUMED`] when a
-/// later `hart_start` brings it back, or the firmware's error if it never stopped.
+/// Returns [`RESUMED`] when a later `hart_start` brings it back, or the firmware's error if it never stopped.
 ///
 /// # Safety
 /// Interrupts masked. Other harts no longer need this hart's queues or timers.
@@ -288,12 +277,8 @@ pub unsafe fn stop_current() -> isize {
     unsafe { save_and_run(hart_now(), finish_hart_stop, 0) }
 }
 
-// Retentive `hart_suspend` (bit 31 clear) returns like `wfi`. Non-retentive
-// (bit 31 set) resumes at a firmware address with only `a0`/`a1` and `satp` = 0,
-// so the hart saves a [`SaveArea`] and comes back through the secondary entry.
-// Until [`set_resume`], a non-retentive state is skipped for the deepest
-// retentive one, else `wfi`. `local-timer-stop` is never entered: nothing
-// else wakes the hart for its own deadline.
+// Retentive `hart_suspend` (bit 31 clear) returns like `wfi`. Non-retentive (bit 31 set) resumes with only `a0`/`a1` and `satp` = 0, through the secondary entry.
+// Until [`set_resume`], a non-retentive state is skipped for the deepest retentive one, else `wfi`. `local-timer-stop` is never entered: nothing else wakes the hart.
 
 /// Depths the ladder keeps (`azos_dtb::DT_ENERGY_CPU_IDLE`).
 pub const IDLE_DEPTHS: usize = 4;
@@ -459,12 +444,8 @@ impl IdleLadder {
     }
 }
 
-// A hart that loses its context saves a slot and is restarted at
-// `_secondary_start`. [`resume_area`] returns the slot, or null so the hart
-// continues into `secondary_main`. Restore publishes `satp` before the
-// `csrw` (same order as a switch) and returns [`RESUMED`]. The resume hook
-// redoes the interrupt controller and the timer; `FS` stays Off for native
-// tasks, and a Linux task's file is the context switch's.
+// A hart that loses its context saves a slot and restarts at `_secondary_start`. [`resume_area`] returns the slot, or null so the hart continues into `secondary_main`.
+// Restore publishes `satp` before the `csrw` (same order as a switch) and returns [`RESUMED`]. The hook redoes the controller and the timer. `FS` stays Off for native tasks. A Linux task's file is the context switch's.
 
 /// Return of `azos_cpu_save_run` on the resume path. No SBI error equals it.
 pub const RESUMED: isize = isize::MAX;
@@ -503,8 +484,7 @@ static SAVE_SLOTS: core::sync::atomic::AtomicPtr<SaveArea> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 static SAVE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// `entry` is the secondary entry (`hart_suspend`'s resume address). `hook`
-/// redoes the controller and timer. `slots` is one [`SaveArea`] per hart.
+/// `entry` is the secondary entry (`hart_suspend`'s resume address). `hook` redoes the controller and timer. `slots` is one [`SaveArea`] per hart.
 ///
 /// # Safety
 /// `slots` stays valid for `count` areas, and nothing else uses them.
@@ -545,8 +525,7 @@ pub fn resume_area(hart: usize) -> *mut SaveArea {
     }
 }
 
-/// Save this hart and call `finisher`. The finisher returns only on failure.
-/// A later start at the secondary entry restores the context and returns [`RESUMED`].
+/// The finisher returns only on failure. A later start at the secondary entry restores the context and returns [`RESUMED`].
 ///
 /// # Safety
 /// `hart` is the caller. This masks interrupts and restores them. A resume entry is set.

@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests of the riscv64 H-extension primitives
-//! (`arch/riscv/src/ext/hv/`): the G-stage PTE encoder and
-//! table builder, the CSR addresses and save/restore lists, the guest frame
-//! layout the entry assembly indexes, and the VM-exit decode.
-//!
-//! WHY. Every one of these is a bit position or an offset, and a wrong one is
-//! silent until a guest runs: a missing `U` on a G-stage leaf is a guest page
-//! fault on every access; a 9-bit root index aliases the top three quarters
-//! of the guest-physical space onto the bottom quarter; a CSR number off by
-//! one saves the neighbouring register. No guest runs before S6 (QEMU
-//! `-cpu rv64,h=true`), so these are the only check until then.
-//!
-//! The expected values are written out from the privileged spec 1.12 here,
-//! not derived from the constants under test.
+//! Bit positions from privileged spec 1.12, not from the constants under test.
+//! A missing `U` on a G-stage leaf faults every access. A 9-bit root index aliases the top three quarters.
 
 #[allow(dead_code)]
 #[path = "../../../../arch/riscv/src/ext/hv/mod.rs"]

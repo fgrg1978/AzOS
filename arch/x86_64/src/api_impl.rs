@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! arch-api trait impls for x86_64: [`Cpu`], [`Interrupts`], [`Mmu`], [`Boot`]
-//! and [`Vector`]. Off x86_64 (the facade's host-side fake ISA) each body
-//! that touches the CPU is the `todo!()` naming its mechanism (`on_x86!`).
+//! Off x86_64 each CPU-touching body is the `todo!()` from `on_x86!`.
 
 #[cfg(target_arch = "x86_64")]
 use crate::{cpu, firmware, irq, smp, timer};
@@ -10,40 +8,30 @@ use crate::{mmu, tlb, Boot, Cpu, HartStartError, InterruptState, Interrupts, Mmu
 #[cfg(all(feature = "lat-trace", target_arch = "x86_64"))]
 use crate::lat_hook;
 
-/// The x86_64 zero-sized singleton type (`azos_arch::ArchImpl`).
 pub struct X86_64;
 
-/// The singleton (`azos_arch::ARCH`).
 pub static X86_64_ARCH: X86_64 = X86_64;
 
 impl Cpu for X86_64 {
-    /// This CPU's index: the LAPIC/x2APIC ID mapped to a dense CPU number
-    /// (`CPUID.0BH`/`1FH`, or the GS-relative per-CPU slot once it exists).
+    /// LAPIC id via `CPUID.0BH`/`1FH`, or the slot at `%gs:0`.
     #[inline]
     fn hart_id(&self) -> usize {
         on_x86!(cpu::percpu_id(), "x86_64: hart_id: the dense CPU id at %gs:0 (cpu::PerCpu)")
     }
-    /// `hlt`, with interrupts in the state the caller left them: with them
-    /// masked nothing but an NMI ends it, the panic path's final stop.
+    /// With IF clear, only an NMI ends `hlt`.
     #[inline]
     fn wait_for_interrupt(&self) {
         on_x86!(cpu::hlt(), "x86_64: wfi: hlt (mwait where the idle governor allows)")
     }
-    /// Depth 0 is [`Self::wait_for_interrupt`] (`hlt`); depth `d` is the `d`-th state of
-    /// `cpu::idle::ladder()` entered by `mwait` (`mwaitx` on AMD), and a depth
-    /// past the ladder, or past the cap the boot set from the model's latencies, is
-    /// the deepest state allowed, never a deeper one. No
-    /// ladder (a model with no table, a hypervisor without `mwait`) or `IF`
-    /// clear is `hlt` at every depth. The clock is `timer::now_ticks`, in
-    /// `TIMER_FREQ` ticks.
+    /// A depth past the ladder or the boot cap is the deepest state, never a deeper one.
+    /// No ladder, or IF clear, is `hlt`. Clock is `timer::now_ticks`.
     #[inline]
     fn cpu_idle(&self, _depth: u8) -> u64 {
         on_x86!({
             let t0 = timer::now_ticks();
             let ladder = cpu::idle::ladder();
             match ladder.pick(_depth.min(cpu::idle::depth_cap())) {
-                // `mwait` is entered with `sti`, so only with `IF` set: an
-                // `IF`-clear wait is `hlt`.
+                // `mwait` is entered with `sti`, so an IF-clear wait is `hlt`.
                 Some(s) if cpu::rflags() & cpu::RFLAGS_IF != 0 => {
                     // percpu-hint: the idle task is pinned to its CPU
                     cpu::idle::enter(ladder.wait(), s.hint, cpu::percpu_area(cpu::percpu_id()) as *const u8)
@@ -53,16 +41,11 @@ impl Cpu for X86_64 {
             azos_arch_api::ticks_to_us(timer::now_ticks().wrapping_sub(t0), timer::TICK_HZ)
         }, "x86_64: cpu_idle: hlt, or mwait at the depth the idle governor picked")
     }
-    /// `cli; hlt` forever.
     #[inline]
     fn halt(&self) -> ! {
         on_x86!(cpu::halt_forever(), "x86_64: halt: cli; hlt loop")
     }
-    /// Invariant TSC (`rdtsc`, `CPUID.80000007H:EDX[8]`), frequency from
-    /// `CPUID.15H` or calibrated against the HPET/PIT.
-    ///
-    /// Out of line, unlike the twins' single `rdtime` / `mrs`: the scaled read
-    /// is some 80 bytes and has about 300 callers.
+    /// Invariant TSC (`rdtsc`, `CPUID.80000007H:EDX[8]`). Out of line: ~80 bytes, ~300 callers.
     fn now_ticks(&self) -> u64 {
         on_x86!(timer::now_ticks(), "x86_64: now_ticks: invariant TSC via rdtsc")
     }
@@ -74,14 +57,11 @@ impl Cpu for X86_64 {
     fn clock_calibrated(&self) -> bool {
         on_x86!(timer::tsc_hz() != 0, "x86_64: clock_calibrated")
     }
-    /// The CPU id stored at `%gs:0`: the kernel GS base is this CPU's
-    /// `cpu::PerCpu` (swapped with `IA32_KERNEL_GS_BASE` by `swapgs` on
-    /// every user/kernel transition), whose first word is the id.
+    /// `%gs:0` is the id. `swapgs` exchanges it with `IA32_KERNEL_GS_BASE`.
     #[inline(always)]
     fn percpu_base(&self) -> usize {
         on_x86!(cpu::percpu_id(), "x86_64: percpu_base: the CPU id at %gs:0")
     }
-    /// `wrmsr IA32_GS_BASE` = CPU `_base`'s `PerCpu`, stamped with the id.
     #[inline(always)]
     fn set_percpu_base(&self, _base: usize) {
         on_x86!(cpu::set_percpu(_base), "x86_64: set_percpu_base: IA32_GS_BASE = &PerCpu[id]")
@@ -115,7 +95,6 @@ impl Cpu for X86_64 {
 }
 
 impl Interrupts for X86_64 {
-    /// `pushfq; cli`, returning RFLAGS.IF.
     #[cfg_attr(feature = "lat-trace", track_caller)]
     fn disable_all(&self) -> InterruptState {
         on_x86!({
@@ -128,7 +107,6 @@ impl Interrupts for X86_64 {
             InterruptState(f & cpu::RFLAGS_IF)
         }, "x86_64: disable_all: pushfq; cli -> RFLAGS.IF")
     }
-    /// Writes the saved RFLAGS.IF back: `sti` if it was set, `cli` if not.
     #[cfg_attr(feature = "lat-trace", track_caller)]
     fn restore(&self, _prev: InterruptState) {
         on_x86!({
@@ -139,7 +117,6 @@ impl Interrupts for X86_64 {
             if _prev.0 & cpu::RFLAGS_IF != 0 { cpu::sti() } else { cpu::cli() }
         }, "x86_64: restore: write the saved IF back")
     }
-    /// `sti`.
     #[cfg_attr(feature = "lat-trace", track_caller)]
     fn enable_all(&self) {
         on_x86!({
@@ -150,7 +127,6 @@ impl Interrupts for X86_64 {
             cpu::sti()
         }, "x86_64: enable_all: sti")
     }
-    /// RFLAGS.IF.
     fn interrupts_enabled(&self) -> bool {
         on_x86!(cpu::rflags() & cpu::RFLAGS_IF != 0, "x86_64: interrupts_enabled: pushfq, test IF")
     }
@@ -165,18 +141,15 @@ impl Interrupts for X86_64 {
 }
 
 impl Mmu for X86_64 {
-    /// 4 KiB base pages (2 MiB / 1 GiB leaves at levels 1 and 2).
     const PAGE_SIZE: usize = PAGE_SIZE;
-    /// 4-level paging (PML4), 5 under LA57 (boot.S's choice, Kconfig `X86_LA57`).
+    /// PML4, or 5 levels when boot.S set LA57 (`X86_LA57`).
     #[inline]
     fn levels(&self) -> usize { mmu::levels() }
     #[inline]
     fn entries_per_table(&self) -> usize { mmu::PT_ENTRIES }
     #[inline]
     fn vpn(&self, va: usize, level: usize) -> usize { mmu::vpn(va, level) }
-    /// No break-before-make: x86 defines no TLB conflict abort for a
-    /// table-to-large-page change of the same map; `INVLPG`/the shootdown
-    /// after it is what the architecture asks for.
+    /// No TLB conflict abort on a same-map table-to-leaf change. `INVLPG` (or the shootdown) after the store is enough.
     #[inline]
     fn block_change_needs_bbm(&self) -> bool { false }
     #[inline]
@@ -203,14 +176,12 @@ impl Mmu for X86_64 {
     fn pte_share_cow(&self, word: u64) -> u64 { mmu::share_cow(word) }
     #[inline]
     fn pte_break_cow(&self, word: u64) -> u64 { mmu::break_cow(word) }
-    /// Publish, then `mov cr3, root|PCID` (no-flush clear: the incoming
-    /// PCID's entries go, as every switch flushes on the other ISAs).
+    /// `mov cr3` with the no-flush bit clear, so the incoming PCID's entries go.
     fn switch_pt(&self, _root_phys: usize, _asid: u16) {
         // percpu-hint: the arch contract: the switch path and boot, interrupts off
         on_x86!(tlb::switch_root(self.hart_id(), _root_phys, _asid), "x86_64: switch_pt: mov cr3, root|PCID")
     }
-    /// The kernel half lives in every root (shared upper PML4 entries); a
-    /// kernel-only root is a CR3 write with PCID 0.
+    /// The kernel half is in every root. PCID 0 is the kernel-only write.
     fn switch_kernel_pt(&self, _root_phys: usize) {
         // percpu-hint: the arch contract: the switch path and boot, interrupts off
         on_x86!(tlb::switch_root(self.hart_id(), _root_phys, 0), "x86_64: switch_kernel_pt: mov cr3, PCID 0")
@@ -218,8 +189,7 @@ impl Mmu for X86_64 {
     /// `invpcid` type 2 (globals too), else a CR4.PGE toggle.
     fn flush_tlb_all(&self) {
         on_x86!({
-            // The flush and the CPU left out of the stale marks are one
-            // window: the CPU that did not flush must not be the one skipped.
+            // The flush and the CPU left out of the stale marks are one window.
             let irq = self.disable_all();
             mmu::cpu::flush_all();
             // Local only: other CPUs keep retained PCIDs (Kconfig `TLB_RETAIN`).
@@ -231,17 +201,14 @@ impl Mmu for X86_64 {
     fn asid_bits(&self) -> u32 {
         if mmu::pcid_on() { mmu::PCID_BITS } else { 0 }
     }
-    /// `invlpg`.
     fn flush_tlb_page(&self, _va: usize) {
         on_x86!({
             mmu::cpu::invlpg(_va);
-            // `invlpg` drops the CURRENT PCID's entry only: every CPU, this
-            // one included, may hold it under a retained PCID (`TLB_RETAIN`).
+            // `invlpg` drops the current PCID only. Retained PCIDs stay (`TLB_RETAIN`).
             azos_arch_api::tlb_gen::mark_all_stale(usize::MAX);
         }, "x86_64: flush_tlb_page: invlpg")
     }
-    /// No broadcast invalidate on x86: an IPI to every CPU holding the root,
-    /// each running `invlpg` (`tlb.rs`; Linux `flush_tlb_mm_range`).
+    /// No broadcast invalidate. An IPI runs `invlpg` on each CPU that holds the root.
     fn tlb_shootdown(&self, _root_phys: usize, _va: usize, _len: usize) -> usize {
         on_x86!(tlb::shootdown(_root_phys, _va, _len), "x86_64: tlb_shootdown: IPI to holders + invlpg each")
     }
@@ -250,7 +217,7 @@ impl Mmu for X86_64 {
     /// The A bit, bit 5 of every paging-structure entry.
     #[inline]
     fn pte_accessed_bit(&self) -> u64 { mmu::A }
-    /// Through the direct map, as `mm::addr::phys_to_virt` (identity in a host build).
+    /// Direct map (`mm::addr::phys_to_virt`; identity on the host).
     #[inline]
     fn table_word(&self, pa: usize) -> *const core::sync::atomic::AtomicU64 {
         #[cfg(target_os = "none")]
@@ -258,18 +225,14 @@ impl Mmu for X86_64 {
         #[cfg(not(target_os = "none"))]
         { pa as *const core::sync::atomic::AtomicU64 }
     }
-    /// The CPU sets A on every walk through a leaf that has it clear; there
-    /// is no mode to turn off, so a harvest never costs a fault.
+    /// The walker always sets A. There is no mode to turn off, so a harvest never faults.
     #[inline]
     fn accessed_in_hardware(&self) -> bool { true }
 }
 
 impl Boot for X86_64 {
-    /// ACPI S5 from the FADT and the DSDT's `\_S5` (`firmware::power::
-    /// power_off`); where it is refused (no `\_S5` the boot could read
-    /// without AML, no register) or does not take, the CPU stops with the
-    /// machine on. Under QEMU with Kconfig `X86_QEMU_DEBUG_EXIT`, first
-    /// isa-debug-exit (status 1): the gate's rows read that status.
+    /// ACPI S5 (`\_S5`). If that is refused, the CPU stops with the machine on.
+    /// QEMU `X86_QEMU_DEBUG_EXIT`: isa-debug-exit status 1.
     fn shutdown(&self) -> ! {
         on_x86!({
             cpu::cli();
@@ -278,9 +241,8 @@ impl Boot for X86_64 {
             cpu::halt_forever()
         }, "x86_64: shutdown: ACPI S5 via FADT PM1a_CNT")
     }
-    /// The reset ladder (`firmware::power::reset`): FADT `RESET_REG`, port
-    /// 0xCF9, the 8042, then a triple fault. Under QEMU with Kconfig
-    /// `X86_QEMU_DEBUG_EXIT`, first isa-debug-exit (status 5).
+    /// FADT `RESET_REG`, port 0xCF9, the 8042, then a triple fault.
+    /// QEMU `X86_QEMU_DEBUG_EXIT`: isa-debug-exit status 5.
     fn reboot(&self) -> ! {
         on_x86!({
             cpu::cli();
@@ -289,20 +251,14 @@ impl Boot for X86_64 {
             cpu::triple_fault()
         }, "x86_64: reboot: FADT RESET_REG / port 0xCF9")
     }
-    /// INIT-SIPI-SIPI through the LAPIC ICR to the APIC ID from the MADT,
-    /// with a real-mode trampoline below 1 MiB (`kernel/src/entry/x86_64/asm/boot.S`).
+    /// INIT-SIPI-SIPI to the MADT APIC id, trampoline below 1 MiB.
     fn hart_start(&self, _hart_id: usize, _start_pc: usize, _opaque: usize) -> Result<(), HartStartError> {
         on_x86!(smp::hart_start(_hart_id, _start_pc, _opaque), "x86_64: hart_start: INIT-SIPI-SIPI to the MADT APIC ID")
     }
 }
 
 impl Vector for X86_64 {
-    /// SSE2 is baseline on x86_64; AVX2 only behind `features::detect().avx2`
-    /// (Kconfig `X86_AVX2`), inside a kernel FPU section that saves the
-    /// interrupted task's state eagerly (`fpu`).
-    ///
-    /// The kernel is built soft-float (`x86_64-unknown-none`), so this is the
-    /// portable loop until a kernel FPU section exists.
+    /// Soft-float kernel (`x86_64-unknown-none`): scalar loop.
     fn dot_f32(&self, a: &[f32], b: &[f32]) -> f32 {
         let mut acc = 0.0f32;
         for (x, y) in a.iter().zip(b.iter()) {
@@ -312,8 +268,7 @@ impl Vector for X86_64 {
     }
 }
 
-/// The user-access window: `stac` on open, `clac` on drop, both only with
-/// CR4.SMAP set (they are #UD on a CPU without SMAP).
+/// `stac` / `clac` only with CR4.SMAP set. They are #UD on a CPU without SMAP.
 pub struct UserAccess;
 
 impl Drop for UserAccess {

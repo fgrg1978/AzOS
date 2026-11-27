@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! riscv64 boot hooks: the ISA-specific steps of the generic early boot
-//! (`boot::early_main`, kernel/src/boot/early.rs), which calls them through
-//! this ISA's `ArchEntry` (`arch_entry.rs`), plus the SBI HSM secondary-hart
-//! wake and the hand-off to the scheduler.
-//!
-//! What is riscv64's own here: `stvec` and the interrupt stacks, the
-//! PLIC/AIA choice and its init, Sstc vs SBI `set_timer`, Zicboz, the QEMU
-//! and board MMIO windows, the PMP audit log, the `sie` enables. The common
-//! steps (console, memory map, page tables, W^X/NX, guards, heap) are in
-//! `early_main` (`tools/lint/boot_seq_lint.py` keeps them there).
+//! `stvec`, the PLIC or AIA, Sstc against SBI `set_timer`, Zicboz, the MMIO windows, and the `sie` enables.
 
 use azos_records::kprintln;
 use azos_arch::cpu;
@@ -19,20 +10,16 @@ use azos_arch_api::isa::riscv64 as policy;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 
-/// What cpu@0's device tree declares, for the `[ISA]` line `firmware_done`
-/// prints (no DTB: nothing declared). One bit per [`Dt`] entry.
+/// One bit per [`Dt`] entry. No DTB leaves it zero.
 static DT_ISA: AtomicU32 = AtomicU32::new(0);
 
-/// The `DT_ISA` bits.
 #[derive(Clone, Copy)]
 #[repr(u32)]
 enum Dt { Zicboz = 1, Sstc = 2, Svpbmt = 4, Zba = 8, Zbb = 16, Zbs = 32, V = 64, Aia = 128, F = 256, D = 512,
          Zawrs = 1024, Zacas = 2048, Zihintpause = 4096, H = 8192, Svnapot = 16384, Svadu = 32768, Ssqosid = 65536,
          Sscofpmf = 131072, Zicfiss = 262144, Zicfilp = 524288 }
 
-/// Kconfig RV_V, except that a build given `--features rvv` by hand (`make
-/// build-rvv`, `qemu-rvv`) on a config whose RV_V
-/// is n means probe: the feature compiled the vector code in to be used.
+/// `--features rvv` on a config with RV_V = n means probe. The feature compiled the vector code in.
 const V_POLICY: azos_arch_api::isa::ExtPolicy =
     if cfg!(feature = "rvv") && !policy::V.allowed() {
         azos_arch_api::isa::ExtPolicy::Probe
@@ -44,20 +31,13 @@ fn dt_has(bit: Dt) -> bool {
     DT_ISA.load(Ordering::Relaxed) & bit as u32 != 0
 }
 
-/// The parsed device tree (`None`: no pointer, or one that did not parse).
 pub struct Firmware {
     info: Option<azos_dtb::DtbInfo>,
-    /// The logical CPUs and their hart ids: the boot hart (the one this
-    /// parse ran on) is CPU 0, then `/cpus` in document order.
+    /// The boot hart is CPU 0, then `/cpus` in document order.
     cpus: azos_percpu::CpuMap,
 }
 
-/// The board from the device tree, published before the first byte is
-/// printed, and its console: the UART `/chosen/stdout-path` names, at the
-/// stride, width and line its node gives. Without a tree, or with a console
-/// this kernel has no 16550 model for, the console stays QEMU virt's. A
-/// window in the vDSO page's 2 MiB slot is refused, as the hardware bus
-/// refuses one.
+/// A window in the vDSO page's 2 MiB slot is refused. The bus refuses one.
 #[inline(always)]
 pub fn pre_console(fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) {
     use azos_board::{BoardSource, ConsoleKind};
@@ -85,19 +65,13 @@ pub fn pre_console(fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) {
     }
 }
 
-/// The trap vector, installed before any code that could fault: until
-/// `stvec` is set, an exception jumps to address 0. `trap_init` needs only
-/// the UART (for `kprintln`) and CSRs: no heap, no MMU. The interrupt stacks
-/// are armed FIRST: from the instant `stvec` is live a trap can arrive, and
-/// the exit path reads the magic word of the slot it ran on. Secondaries
-/// share these slots by hart id, so arming them here covers every hart.
+/// Until `stvec` is set, an exception jumps to 0. The exit reads the slot's magic word, so the stacks are armed first.
 #[inline(always)]
 pub fn trap_init() {
     crate::irq_stacks_arm();
     crate::trap_init();
 }
 
-/// The banner, then a boot hart at or past `NR_CPUS` halts.
 #[inline(always)]
 pub fn boot_banner(hart_id: usize, dtb_ptr: usize) {
     kprintln!();
@@ -105,13 +79,11 @@ pub fn boot_banner(hart_id: usize, dtb_ptr: usize) {
     kprintln!("  AzOS Rust kernel booted!");
     kprintln!("========================================");
     kprintln!();
-    // The hardware hart id; the boot hart is logical CPU 0 whatever it is.
     kprintln!("[BOOT] Hart ID:  {}", hart_id);
     kprintln!("[BOOT] DTB addr: {:#x}", dtb_ptr);
 
 }
 
-/// `/chosen/bootargs` of the device tree at `dtb_ptr` (`ArchEntry::kernel_cmdline`).
 pub fn kernel_cmdline(dtb_ptr: usize, out: &mut [u8]) -> Option<usize> {
     if dtb_ptr == 0 {
         return None;
@@ -120,7 +92,6 @@ pub fn kernel_cmdline(dtb_ptr: usize, out: &mut [u8]) -> Option<usize> {
     unsafe { azos_dtb::dtb_bootargs(dtb_ptr as *const u8, out) }
 }
 
-/// Print what the DTB says (`dt`: `early_main`'s parse of it).
 #[inline(always)]
 pub fn firmware_table(hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbInfo>) -> Firmware {
     match &dt {
@@ -142,16 +113,11 @@ pub fn firmware_table(hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbIn
     Firmware { info: dt, cpus }
 }
 
-/// An S-domain APLIC plus an S-level IMSIC group in the
-/// DTB (`virt,aia=aplic-imsic`) selects the AIA path of `irqchip`; plain
-/// `virt` keeps the PLIC. Must run before the MMIO mapping and the IRQ init,
-/// which both consult the selection.
+/// Before the MMIO mapping and the IRQ init. Both consult the selection.
 #[inline(always)]
 pub fn irqchip_probe(fw: &Firmware) {
     let Some(info) = &fw.info else { return };
-    // The PLIC's window and contexts are the board's; a window in the vDSO
-    // page's 2 MiB slot is not taken. With a tree, QEMU virt's PLIC window is
-    // only a fallback where it is not RAM.
+    // A window in the vDSO page's 2 MiB slot is not taken. QEMU virt's window is a fallback only where it is not RAM.
     let b = azos_board::board();
     match b.plic {
         Some(p) if azos_abi::vdso::vdso_shares_a_2mib_slot_with(p.base as usize, 0x40_0000) => {
@@ -187,10 +153,7 @@ pub fn irqchip_probe(fw: &Firmware) {
     }
 }
 
-/// `stimecmp` when cpu@0 declares Sstc and S-mode can read the
-/// CSR (`clint::timer_select` probes it); SBI otherwise. Then the DTB's
-/// timebase against the kernel's fixed `TIMER_FREQ`: if they disagree, every
-/// µs/ms calculation (WCET, sleeps, timeouts) is off, so say so loudly.
+/// A timebase that disagrees with `TIMER_FREQ` throws off every µs and ms calculation.
 #[inline(always)]
 pub fn timer_probe(fw: &Firmware) {
     let Some(info) = &fw.info else { return };
@@ -205,13 +168,8 @@ pub fn timer_probe(fw: &Firmware) {
     }
 }
 
-/// `cbo.zero` for the page allocator's zero-fill
-/// when cpu@0 declares Zicboz and a trap-safe probe confirms it executes and
-/// zeroes correctly on this hart (`cache::zicboz_select`; the same "the DTB
-/// claims it, then verify on the real hart" shape as Sstc). Before
-/// `pmm::init`: `alloc_page`'s zero-fill consults it on its first call.
-/// Runtime gate canary `canary=zicboz-skip`: the DTB's Zicboz is ignored. Then the
-/// vDSO `hwcap` inputs (published by `install_vdso`).
+/// Before `pmm::init`. `alloc_page`'s first zero-fill consults the choice.
+/// Runtime gate canary `canary=zicboz-skip`: the DTB's Zicboz is ignored.
 #[inline(always)]
 pub fn cpu_features(fw: &Firmware) {
     let Some(info) = &fw.info else { return };
@@ -235,20 +193,13 @@ pub fn cpu_features(fw: &Firmware) {
     if !canary!("zicboz-skip") {
         azos_arch::cache::zicboz_select(policy::ZICBOZ.gate(info.isa_zicboz), info.cboz_block_size);
     }
-    // Kconfig RV_ZICBOM = n: likewise for `cbo.clean` / `cbo.flush`, the cache
-    // maintenance a non-coherent DMA master needs (`boot::dma`).
+    // Kconfig RV_ZICBOM = n leaves `cbo.clean` / `cbo.flush` off. A non-coherent DMA master needs them.
     azos_arch::cache::zicbom_select(policy::ZICBOM.gate(info.isa_zicbom), info.cbom_block_size);
-    // Kconfig RV_ZKR = n: the `seed` CSR is never read. Otherwise cpu@0's
-    // claim, then one trap-safe read (M-mode may leave mseccfg.SSEED
-    // clear); `install_entropy` draws from it.
+    // Kconfig RV_ZKR = n never reads `seed`. M-mode may leave mseccfg.SSEED clear.
     azos_arch::seed::select(policy::ZKR.gate(info.isa_zkr));
-    // Kconfig RV_PMU: `cycle` and `instret` under a trap-safe probe, the SBI PMU
-    // extension for a programmable counter; ring 3's `scounteren` follows.
-    // The `[ISA]` line's `pmu` row (`present`) is the programmable counter.
+    // `present` on the `[ISA]` `pmu` row is the programmable counter, not `cycle`.
     azos_arch::pmu::select();
-    // Sscofpmf (Kconfig RV_SSCOFPMF): cpu@0's `sscofpmf`, then one trap-safe
-    // `scountovf` read; the profiler's overflow sampling (`sample=` on the
-    // `[PMU]` line) needs it and the programmable counter above.
+    // Overflow sampling (`sample=` on the `[PMU]` line) needs `scountovf` and the programmable counter.
     azos_arch::pmu::sscofpmf_select(policy::SSCOFPMF.allowed(), dt_has(Dt::Sscofpmf));
     crate::boot::pmu_report("riscv64", azos_arch::pmu::verify());
     // Kconfig n hides Zbb / V from the kernel's own users and from the vDSO hwcap.
@@ -259,13 +210,8 @@ pub fn cpu_features(fw: &Firmware) {
     spin_select(info.isa_zacas, info.isa_zawrs, info.isa_zihintpause);
 }
 
-/// `SpinWait`'s extensions: cpu@0's claim, masked by Kconfig
-/// RV_ZACAS / RV_ZAWRS / RV_ZIHINTPAUSE, then Zacas and Zawrs executed once
-/// under a private trap vector (`azos_arch::spin::select`). The `probe`
-/// sites take the verdict at `boot_patch` (`boot/spin_patch.rs`). Canary
-/// `spin-ext-claim`: claim Zacas and Zawrs whatever the device tree says;
-/// the execution probe must refute a false claim and the locks stay on
-/// LR/SC.
+/// Canary `spin-ext-claim`: claim Zacas and Zawrs whatever the device tree says.
+/// The execution probe must refute a false claim and the locks stay on LR/SC.
 fn spin_select(dt_zacas: bool, dt_zawrs: bool, dt_pause: bool) {
     let claim = canary!("spin-ext-claim");
     let v = azos_arch::spin::select(policy::ZACAS.gate(dt_zacas || claim),
@@ -279,8 +225,6 @@ fn spin_select(dt_zacas: bool, dt_zawrs: bool, dt_pause: bool) {
         if v.zawrs_refuted { " (zawrs claimed, refuted by the execution probe)" } else { "" });
 }
 
-/// RAM from the DTB's `/memory` node, or the platform fallback, and the
-/// logical-CPU map (`/cpus`; the boot hart is CPU 0).
 #[inline(always)]
 pub fn firmware_memory(fw: &Firmware) -> FirmwareMemory {
     use azos_drv_base::platform::hw;
@@ -295,15 +239,12 @@ pub fn firmware_memory(fw: &Firmware) -> FirmwareMemory {
     FirmwareMemory { mem_start, mem_size, from_firmware, cpu_count, cpu_map: fw.cpus, cpu_source }
 }
 
-/// Ring-3 trigger types come only from an APLIC (`sourcecfg`); a PLIC has
-/// no trigger configuration and its binding (`#interrupt-cells = 1`) carries
-/// none, so plain `virt` reads nothing.
+/// A PLIC binding is `#interrupt-cells = 1` and carries no trigger. Only an APLIC `sourcecfg` does.
 #[inline(always)]
 pub fn irq_trigger_controller() -> Option<azos_dtb::IrqController> {
     azos_irq::irqchip::is_aia().then_some(azos_dtb::IrqController::AplicS)
 }
 
-/// The APLIC's trigger types, noted for `user_irq`.
 #[inline(always)]
 pub fn irq_triggers(found: Option<azos_dtb::IrqTriggers>) {
     match found {
@@ -320,52 +261,37 @@ pub fn irq_triggers(found: Option<azos_dtb::IrqTriggers>) {
     }
 }
 
-/// The final timer and Zicboz choices, each finalized here when the DTB
-/// made none, and the CPU count.
 #[inline(always)]
 pub fn firmware_done(_dtb_ptr: usize, num_cpus: usize) {
-    // Selects SBI when nothing above did (no DTB, or one that did not parse);
-    // otherwise returns the choice already made.
     let sstc_on = match azos_arch::irq::clint::timer_select(false) {
         azos_arch::irq::clint::TimerMode::Sstc => { kprintln!("[TIMER] stimecmp (Sstc)"); true }
         azos_arch::irq::clint::TimerMode::Sbi => { kprintln!("[TIMER] SBI set_timer"); false }
     };
-    // The probe's own trap path, taken on purpose: under `-cpu rv64,sstc=off`
-    // the read traps, and the boot must carry on past this line.
+    // Under `-cpu rv64,sstc=off` the read traps. The boot carries on.
     #[cfg(feature = "qemu")]
     kprintln!("[TIMER] stimecmp probe: {}",
         if azos_arch::irq::clint::stimecmp_probe() { "readable" } else { "trapped" });
-    // Selects "absent" when nothing above did; same "finalize the decision"
-    // role as `timer_select(false)` just above.
     let zicboz_on = azos_arch::cache::zicboz_select(false, 0);
     kprintln!("[MM] Zicboz cbo.zero fast path: {}",
         if zicboz_on { "enabled" } else { "scalar fallback" });
     let zicbom_on = azos_arch::cache::zicbom_select(false, 0);
-    // Svpbmt: the memory-type field of a leaf (framebuffer write-combining).
+    // The memory-type field of a leaf. Framebuffer write-combining.
     let svpbmt_on = azos_arch::mmu::svpbmt_select(policy::SVPBMT.allowed(), dt_has(Dt::Svpbmt));
-    // Svnapot: 64 KiB leaves for the aligned runs of a MemObj mapping
-    // (`vmm::map_contig_range`, Kconfig RV_SVNAPOT); no enable bit, the device tree is the probe.
+    // 64 KiB leaves. No enable bit. The device tree is the probe.
     let svnapot_on = azos_arch::ext::napot::select(policy::SVNAPOT.allowed(), dt_has(Dt::Svnapot));
-    // Svadu: whether the hart sets the A bit itself, which decides what page aging
-    // costs (`Mmu::accessed_in_hardware`, Kconfig RV_SVADU); the firmware enables it, the device tree is the probe.
+    // Whether the hart sets the A bit itself. The firmware enables it.
     let svadu_on = azos_arch::mmu::svadu_select(policy::SVADU.allowed(), dt_has(Dt::Svadu));
-    // Svinval: the local part of a ranged TLB shootdown (Kconfig RV_SVINVAL);
-    // an execution probe, `n` executes nothing.
+    // `n` executes nothing.
     azos_arch::tlb::svinval_select(policy::SVINVAL.allowed(), azos_arch::tlb::svinval_probe);
-    // H (Kconfig RV_H): cpu@0's `h`, then one trap-safe `hstatus` access; `n` executes nothing.
     crate::entry::riscv64::ext::hv::select(dt_has(Dt::H));
-    // Ssqosid (Kconfig RV_SSQOSID): cpu@0's `ssqosid`, then one trap-safe `srmcfg` access
-    // that also reads the RCID/MCID widths; `n` executes nothing. Before the first task is switched in.
+    // Before the first task is switched in. The probe also reads the RCID/MCID widths.
     if azos_arch::ext::ssqosid::select(policy::SSQOSID.allowed(), dt_has(Dt::Ssqosid),
                                        azos_arch::ext::ssqosid::trap_probe) {
         kprintln!("[QOS] Ssqosid srmcfg: partitions 1..={} (RCID = MCID = partition id)",
             azos_arch::ext::ssqosid::max_partition());
     }
-    // senvcfg (Kconfig RV_SENVCFG): one trap-safe read (a hart before Priv 1.12
-    // has none); `n` executes nothing. This hart's U-mode environment is
-    // written here, each secondary's in `secondary_irq_init`.
+    // A hart before Priv 1.12 has none. Each secondary writes its own in `secondary_irq_init`.
     azos_arch::ext::senvcfg::select(policy::SENVCFG.allowed(), azos_arch::ext::senvcfg::trap_probe);
-    // What the guest entry builds on (Sstc, Smstateen, the IMSIC's guest files).
     #[cfg(feature = "hv")]
     crate::entry::riscv64::ext::hv::wire(sstc_on);
     isa_report(zicboz_on, zicbom_on, sstc_on, svpbmt_on, svnapot_on, svadu_on);
@@ -373,11 +299,7 @@ pub fn firmware_done(_dtb_ptr: usize, num_cpus: usize) {
     kprintln!();
 }
 
-/// The baseline check and the `[ISA]` line (config/arch/Kconfig.isa): Zicboz,
-/// Sstc, the spin extensions and Zkr as the probes resolved them (DTB plus
-/// a trap-safe execution probe), the rest as cpu@0's device tree declares
-/// them. A level above
-/// the hart, or a `require`d extension it lacks, refuses the boot.
+/// A level above the hart, or a `require`d extension it lacks, refuses the boot.
 fn isa_report(zicboz_on: bool, zicbom_on: bool, sstc_on: bool, svpbmt_on: bool, svnapot_on: bool, svadu_on: bool) {
     use azos_arch_api::isa::Ext;
     if policy::LEVEL_NEEDS_FD && !(dt_has(Dt::F) && dt_has(Dt::D)) {
@@ -414,33 +336,24 @@ fn isa_report(zicboz_on: bool, zicbom_on: bool, sstc_on: bool, svpbmt_on: bool, 
     ]);
 }
 
-/// `satp` now holds the kernel table.
 #[inline(always)]
 pub fn mmu_enabled() {
     kprintln!("[MM] Sv39 paging ENABLED");
 }
 
-/// Nothing to restrict: user tables copy only the kernel's own half on
-/// riscv64, and RAM is not mapped in the user range.
+/// User tables copy only the kernel half. RAM is not mapped in the user range.
 #[inline(always)]
 pub fn restrict_low_half() {}
 
-/// The guards' "active" lines are the riscv64 report; its fault probes are
-/// the generic ones (`early_main`).
 #[inline(always)]
 pub fn verify_guards() {}
 
-/// The Zicboz zero-fill self-check and bench (QEMU), and the PMP audit log.
 #[inline(always)]
 pub fn post_heap(heap_start: usize, kernel_end_aligned: usize) {
     crate::entry::riscv64::ext::zicboz::selfcheck();
     kprintln!();
 
-    // F04: PMP policy audit log. The kernel runs in S-mode and cannot write
-    // PMP CSRs (M-mode only); every boot path runs under OpenSBI, which sets
-    // a permissive PMP, and W^X is enforced by the page tables. (B2-02: the
-    // no-OpenSBI M-mode stub that once called pmp_early_init() was deleted.)
-    // Log the intended stricter policy for operator audit.
+    // S-mode cannot write PMP CSRs. OpenSBI sets a permissive PMP. W^X is the page tables.
     {
         use azos_arch::ext::pmp::{pmp_regions, N_PMP_REGIONS};
         use azos_drv_base::platform::hw::KERNEL_LOAD;
@@ -463,8 +376,6 @@ pub fn post_heap(heap_start: usize, kernel_end_aligned: usize) {
 
 }
 
-/// `irqchip` dispatches to `plic::init` on plain `virt`, or to this hart's
-/// IMSIC file plus the APLIC domain (MSI mode) on AIA.
 #[inline(always)]
 pub fn irqchip_init(hart_id: usize, _dtb_ptr: usize) {
     if azos_irq::irqchip::is_aia() {
@@ -476,10 +387,7 @@ pub fn irqchip_init(hart_id: usize, _dtb_ptr: usize) {
     azos_irq::irqchip::init_aia_domain();
 }
 
-/// EXTERNAL + SOFTWARE interrupts (PLIC, IPI). The timer (STIE) waits until
-/// just before `scheduler::start()`: otherwise the timer ISR preempts
-/// `kernel_main` with already-created RT tasks and the boot CPU never
-/// reaches `wake_harts()`, starving every secondary.
+/// STIE waits until `scheduler::start`. Earlier, the tick preempts `kernel_main` and the boot CPU never reaches `wake_harts`.
 #[inline(always)]
 pub fn irq_enable_early() {
     let sie = cpu::read_sie();
@@ -487,10 +395,7 @@ pub fn irq_enable_early() {
     azos_arch::ARCH.enable_all();
 }
 
-/// The interrupt line of virtio-mmio transport `slot`, any device class
-/// (Kconfig `NET_RX_IRQ`, virtio-blk completions; Kconfig
-/// `NET_RX_IRQ`): QEMU `virt` wires slot `n` to PLIC source
-/// `VIRTIO_IRQ_BASE + n`. VF2/K1 have no virtio-mmio window.
+/// QEMU `virt` wires slot `n` to `VIRTIO_IRQ_BASE + n`. VF2 and K1 have no virtio-mmio window.
 #[inline(always)]
 pub fn virtio_mmio_line(slot: usize, _base: usize) -> Option<u32> {
     #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
@@ -499,9 +404,7 @@ pub fn virtio_mmio_line(slot: usize, _base: usize) -> Option<u32> {
     { let _ = slot; None }
 }
 
-/// Enable a kernel driver's line (`boot::blk_irq`): routed to this hart and
-/// enabled in its context. The hart is returned: it is the context
-/// [`kernel_line_release`] masks the line on, whichever hart that runs on.
+/// The returned hart is the context [`kernel_line_release`] masks, whichever hart that runs on.
 pub fn kernel_line_enable(irq: u32) -> Option<u32> {
     let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH) as u32;
     let _ = azos_irq::irqchip::wire_aia_source(irq, hart);
@@ -509,15 +412,10 @@ pub fn kernel_line_enable(irq: u32) -> Option<u32> {
     Some(hart)
 }
 
-/// Give back a line [`kernel_line_enable`] enabled for `hart`: masked there
-/// (the APLIC source, or the PLIC context) and no longer the kernel's.
 pub fn kernel_line_release(irq: u32, hart: u32) {
     azos_irq::irqchip::release_wired(hart, irq);
 }
 
-/// Route (AIA: APLIC source -> this hart's IMSIC) and enable `line` for
-/// `hart`, as [`console_irq`] does for the UART.
-// Kconfig NET: the network bring-up (`boot::net`) is its only caller.
 #[cfg(feature = "net")]
 #[inline(always)]
 pub fn net_mmio_unmask(hart: usize, line: u32) {
@@ -527,8 +425,6 @@ pub fn net_mmio_unmask(hart: usize, line: u32) {
     azos_irq::irqchip::enable_irq(hart as u32, line);
 }
 
-/// UART RX interrupt (IRQ 10): characters go to the ring buffer. On AIA the
-/// APLIC source is first routed to this hart, identity 10.
 #[inline(always)]
 pub fn console_irq(hart_id: usize, _dtb_ptr: usize) {
     if let Some(cfg) = azos_irq::irqchip::wire_aia_source(
@@ -539,27 +435,19 @@ pub fn console_irq(hart_id: usize, _dtb_ptr: usize) {
     }
     azos_irq::irqchip::enable_irq(hart_id as u32, azos_console::uart::console_irq());
     azos_console::uart::enable_irq();
-    // The PLIC arm (`irq`) wakes a reader parked on
-    // console input, as aarch64's PL011 arm does.
     azos_console::uart::set_rx_wake_wired();
     kprintln!("[IRQ] UART IRQ enabled (ring buffer RX)");
-    // The same line now feeds the UART from the console's TX ring.
     azos_console::uart::enable_tx_irq();
-    // Kconfig IRQ_THREADED: the line's handler may move to the IRQ thread.
     crate::irq_thread::register(azos_console::uart::console_irq());
 }
 
-/// The fixed `TIMER_FREQ`. `rdtime` from U-mode is enabled
-/// (`scounteren.TM`), so libsys reads the counter instead of trapping for
-/// DOMAIN_UPTIME when the vDSO flag says the read works (`install_vdso`'s
-/// trap-probe); `vdso-force-syscall` keeps the trap.
+/// `scounteren.TM` lets U-mode read the counter. `vdso-force-syscall` keeps the trap.
 #[inline(always)]
 pub fn timebase_hz() -> u64 {
     azos_time::TIMER_FREQ
 }
 
-/// MSI for ring 3 only with AIA: the IMSIC identity, enabled in the file of
-/// the hart that binds it.
+/// An IMSIC file is enabled by CSR, and only from its own hart.
 #[inline(always)]
 pub fn msi_hooks() -> azos_arch_api::MsiHooks {
     azos_arch_api::MsiHooks {
@@ -567,7 +455,6 @@ pub fn msi_hooks() -> azos_arch_api::MsiHooks {
         alloc: azos_irq::irqchip::user_msi_alloc,
         free: azos_irq::irqchip::user_msi_free,
         enable: |id, hart| {
-            // An IMSIC file is enabled by CSR, from its own hart.
             if hart as usize != azos_arch::Cpu::hart_id(&azos_arch::ARCH) {
                 return false;
             }
@@ -580,9 +467,7 @@ pub fn msi_hooks() -> azos_arch_api::MsiHooks {
     }
 }
 
-/// The boot hart: the kernel's own lines are routed here, and it is the
-/// first hart a ring-3 line may be routed to; each secondary joins in
-/// `secondary_main` (`user_irq::hart_ready`).
+/// The first hart a ring-3 line may be routed to. Each secondary joins in `secondary_main`.
 #[inline(always)]
 pub fn irq_routing_init(hart_id: usize) {
     azos_irq::user_irq::set_boot_hart(hart_id as u32);
@@ -590,42 +475,22 @@ pub fn irq_routing_init(hart_id: usize) {
     kprintln!();
 }
 
-/// SBI HSM needs no probe: `hart_start` is the interface on every board.
 #[inline(always)]
 pub fn smp_probe(_dtb_ptr: usize) {}
 
-/// The tick is armed in `arch_enter_scheduler` (see `irq_enable_early`).
 #[inline(always)]
 pub fn timer_init() {}
 
-/// riscv64's boot self-checks run where their subject comes up
-/// (`[MM] Zicboz`, `[TIMER] stimecmp probe`).
 #[inline(always)]
 pub fn boot_selftests() {}
 
-/// No-op on riscv64: nothing this ISA maps late. See
-/// `entry::aarch64::boot_hooks::arch_map_late_mmio` for why aarch64 needs
-/// one (VirtIO-MMIO is not live before this point on that ISA).
 pub fn arch_map_late_mmio() {}
 
-/// Final hand-off to the scheduler: boot-stack usage report, the SIE-armed-
-/// too-early canary, the shared "[SCHED] Starting scheduler..." line, arm
-/// the timer, re-establish `tp = hart_id` (Rust calls up to this point may
-/// have clobbered it as a caller-saved scratch register), then
-/// `azos_sched::start()` — never returns. Verbatim cut from the former
-/// riscv64 `kernel_main`'s own tail.
+/// Never returns: arms the tick, restates `tp`, and starts the scheduler.
 pub fn arch_enter_scheduler(hart_id: usize) -> ! {
     crate::boot_stack_report();
 
-    // Only now may a tick switch the boot hart to a task. kernel_main is no
-    // task, so `do_schedule` saves nothing when it switches away from it:
-    // with the timer enabled any earlier, the first switching tick discards
-    // the rest of this function, hw_init above included. SIE stays clear
-    // until the first task's entry wrapper sets it, so no tick lands before
-    // sched::start() either. The "Starting scheduler" line is the gate's proof
-    // that this point was reached. Losing the tail is a race (it takes a tick
-    // that finds a ready task on this hart), so a timer enabled too early can
-    // also get here by luck; the check below turns that case red as well.
+    // `kernel_main` is no task. A tick that switches away saves nothing and drops the rest of this function.
     if cpu::read_sie() & cpu::SIE_STIE != 0 {
         azos_records::kerr!("[SCHED] Boot hart FAILED: timer interrupt enabled before the end of kernel_main");
     }
@@ -633,48 +498,28 @@ pub fn arch_enter_scheduler(hart_id: usize) -> ! {
     kprintln!();
     let _ = azos_arch::ARCH.disable_all();
 
-    // open the SCHED_LIVE gate before anything re-enables interrupts
-    // below — same ordering as `entry::aarch64::boot_hooks::arch_enter_
-    // scheduler`. `trap_resched()` (kernel/src/entry/riscv64/irq.rs) now checks this
-    // first and returns early while it is false, so SIE_SEIE/SIE_SSIE
-    // having been live since Phase 3 (arch_hardware_init) can no longer
-    // walk a cross-hart IPI into `schedule()` on a hart that has not
-    // called `sched::start()` yet.
+    // Before STIE. An IPI can already arrive, and `trap_resched` returns while this is false.
     crate::trap::RESCHED.set_live();
 
     azos_time::set_next_tick(hart_id as u32);
     cpu::write_sie(cpu::read_sie() | cpu::SIE_STIE);
 
-    // tp = this hart's logical id, restated before the scheduler takes over.
-    // Rust never allocates tp (the riscv64 ABI reserves it as the thread
-    // pointer) and boot.S already set it, so this only makes the invariant
-    // explicit: from here context_switch.S keeps the hart's tp across every
-    // switch (it saves `context.tp` as bookkeeping and never loads it).
+    // From here `context_switch` keeps `tp`: it saves `context.tp` as bookkeeping and never loads it.
     unsafe { core::arch::asm!("mv tp, {}", in(reg) hart_id, options(nostack, nomem)); }
 
-    // Start the scheduler on the boot CPU (never returns).
     azos_sched::start()
 }
 
-/// The saved-context path (CPU hotplug, power-down idle states): hands the
-/// arch crate its resume hook and the save slots. Boot CPU, before the
-/// `.data.ro_after_init` seal (the hook is a set-once `azos_common::ro_hook!`)
-/// and so before any CPU can use the path.
+/// Before the `.data.ro_after_init` seal. The hook is a set-once `azos_common::ro_hook!`.
 pub fn install_resume() {
     crate::entry::riscv64::resume::install();
 }
 
-/// ktest `user_visible_state_is_set_on_every_cpu` (`boot/sched/ktests/user_state.rs`): the
-/// registers [`user_visible_state_wrong`] reads, by its `bad` index.
+
 #[cfg(feature = "ktest")]
 pub(crate) const USER_STATE: &[&str] = &["scounteren", "senvcfg"];
 
-/// ktest `user_visible_state_is_set_on_every_cpu`: `bad(i, value)` for each
-/// register of [`USER_STATE`] this hart holds at a value ring 3 can reach and
-/// no task was given. riscv64: `scounteren` opens the clock and at most the
-/// cycle and instret counters, never an `hpmcounter`
-/// (`azos_arch::pmu::start_this_cpu`); `senvcfg` is the kernel's U-mode
-/// environment where the boot found the CSR (`azos_arch::ext::senvcfg`).
+/// `scounteren` opens the clock and at most `cycle` and `instret`, never an `hpmcounter`.
 #[cfg(feature = "ktest")]
 pub(crate) fn user_visible_state_wrong(_cpu: usize, bad: &mut dyn FnMut(usize, u64)) {
     let en: u64;

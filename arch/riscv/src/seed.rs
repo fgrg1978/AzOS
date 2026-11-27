@@ -1,33 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Zkr `seed` CSR (0x015), the CPU entropy source.
-//!
-//! [`select`] runs only when cpu@0 claims `zkr` (Kconfig RV_ZKR) and a
-//! private-`stvec` read succeeds. S-mode sees `seed` only if M-mode set
-//! `mseccfg.SSEED`; otherwise the access is illegal and the kernel's
-//! S-mode illegal-instruction path stops the board. Later reads use the
-//! same routine. The access is `csrrw rd, seed, x0` (`csrr` is illegal).
-//! Only ES16 (bits 15:0) is entropy.
+//! Zkr `seed` (0x015). S-mode sees it only if `mseccfg.SSEED` is set. Otherwise the access is illegal and stops the board. The read is `csrrw` (`csrr` is illegal). Only ES16 (bits 15:0) is entropy.
 
 use azos_arch_api::entropy::{self, CpuSeed, Draw, Source};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 static SELECTED: AtomicBool = AtomicBool::new(false);
 
-/// Once, on the boot hart. `dt_zkr` is cpu@0's claim masked by RV_ZKR.
-/// A trap or DEAD refutes it.
+/// Once, on the boot hart. A trap or `DEAD` refutes `dt_zkr`.
 pub fn select(dt_zkr: bool) -> bool {
     let ok = dt_zkr && !matches!(read(), Draw::Dead);
     SELECTED.store(ok, Ordering::Release);
     ok
 }
 
-/// What [`select`] decided.
 pub fn available() -> bool {
     SELECTED.load(Ordering::Acquire)
 }
 
-/// Fill `out` from `seed`, or [`CpuSeed::NONE`] when it was not selected.
 pub fn fill(out: &mut [u8]) -> CpuSeed {
     if !available() {
         return CpuSeed::NONE;
@@ -36,13 +26,11 @@ pub fn fill(out: &mut [u8]) -> CpuSeed {
     CpuSeed { bytes, source: Source::ZkrSeed }
 }
 
-/// One trap-safe `csrrw rd, seed, x0`; a trap is DEAD.
-/// Also KASLR's draw, which runs before [`select`].
+/// Trap-safe `csrrw`. A trap is `DEAD`. KASLR calls this before [`select`].
 pub(crate) fn read() -> Draw {
     #[cfg(target_arch = "riscv64")]
     {
-        // SAFETY: the routine installs its own stvec with interrupts off and
-        // restores both; it touches no memory.
+        // SAFETY: the routine installs its own stvec with interrupts off and restores both. It touches no memory.
         let r = unsafe { azos_zkr_seed_read() };
         if r.ok == 0 { Draw::Dead } else { entropy::rv_seed_decode(r.value as u64) }
     }
@@ -52,15 +40,13 @@ pub(crate) fn read() -> Draw {
     }
 }
 
-/// `(a0, a1)` from `azos_zkr_seed_read`.
 #[repr(C)]
 struct SeedRead {
     ok: usize,
     value: usize,
 }
 
-// a0 = 1 if read, 0 if trapped; a1 = the CSR value.
-// SIE off, private stvec: the handler zeroes a0 and resumes after the access.
+// a0 = 1 if read, 0 if trapped. The handler resumes at `2:` so the saved `stvec` is restored.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     ".pushsection .text.azos_zkr_seed_read, \"ax\"",

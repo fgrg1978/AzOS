@@ -1,19 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-process pointer-authentication keys (Kconfig `A64_PAUTH_PROC_KEYS`):
-//! the pure half of `arch/aarch64/src/cpu/cfi.rs`.
-//!
-//! The kernel's production caller is `azos_sched::pac`, which composes these
-//! calls on the events below; [`Kernel`] repeats that composition so the
-//! lifecycle is pinned here (the register writes and the swap at the EL0
-//! boundary are `msr` and cannot run on the host):
-//!
-//! * `spawn` and `exec` draw fresh keys;
-//! * a `fork` child and a thread copy their creator's keys;
-//! * a slot that is created again has no keys;
-//! * no process's key is the kernel's, and no key is the zero a missing
-//!   draw would read.
-//!
+//! Spawn and exec draw fresh keys. A fork child and a thread copy their creator's. A reused slot has none.
 //! Canary: `--features pac-canary` makes the exec model keep the old keys and
 //! the fork model draw fresh ones: `an_exec_changes_every_key` and
 //! `a_fork_child_and_a_thread_have_their_creators_keys` must fail.

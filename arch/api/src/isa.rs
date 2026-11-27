@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The hardware-support model every ISA shares (config/arch/Kconfig.isa):
-//! a baseline level per ISA, then each optional extension a three-way
-//! `make config` choice — [`ExtPolicy`] — resolved at boot against what
-//! the CPU reports into an [`ExtState`]. The boot prints one `[ISA]` line
-//! ([`write_report`]) and refuses a CPU that lacks a `require`d extension.
+//! Per-ISA baseline plus an n / probe / require choice per extension, resolved at boot.
 //!
-//! The per-ISA policy tables ([`riscv64`], [`aarch64`], [`x86_64`]) come
-//! from the generated `azos_limits` consts, so every ISA's table compiles
-//! on every build (a choice hidden by `if ARCH_*` reads as all-`n`
-//! members, i.e. [`ExtPolicy::Probe`]; nothing reads another ISA's table).
+//! A choice hidden by `if ARCH_*` reads as all-`n`, which is [`ExtPolicy::Probe`]. Nothing reads another ISA's table.
 
 use core::fmt;
 
@@ -18,15 +11,14 @@ use core::fmt;
 pub enum ExtPolicy {
     /// `n`: never used, even when the CPU has it.
     Never,
-    /// `probe`: compiled in, used only when the boot probe finds it.
+    /// `probe`: used only when the boot probe finds it.
     Probe,
-    /// `require`: baseline; the boot refuses a CPU without it.
+    /// `require`: the boot refuses a CPU without it.
     Require,
 }
 
 impl ExtPolicy {
-    /// From the choice's `_NEVER` and `_REQUIRE` members (`_PROBE` is the
-    /// remaining case, and what an unset choice reads as).
+    /// `_PROBE` is the remaining case, and what an unset choice reads as.
     pub const fn from_kconfig(never: bool, require: bool) -> Self {
         if never {
             ExtPolicy::Never
@@ -37,18 +29,15 @@ impl ExtPolicy {
         }
     }
 
-    /// May the boot select the extension's path at all?
     pub const fn allowed(self) -> bool {
         !matches!(self, ExtPolicy::Never)
     }
 
-    /// The selection input for a path: the hardware's answer, unless the
-    /// policy is `n`.
+    /// Hardware's answer, unless the policy is `n`.
     pub const fn gate(self, present: bool) -> bool {
         self.allowed() && present
     }
 
-    /// What `present` means under this policy.
     pub const fn resolve(self, present: bool) -> ExtState {
         match (self, present) {
             (ExtPolicy::Never, _) => ExtState::Off,
@@ -63,20 +52,19 @@ impl ExtPolicy {
 /// An extension after the boot probe.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExtState {
-    /// `n`: not used, whatever the CPU has.
+    /// Policy `n`.
     Off,
-    /// `probe`, and the CPU has it: in use.
+    /// `probe`, and the CPU has it.
     Present,
-    /// `probe`, and the CPU lacks it: the fallback.
+    /// `probe`, and the CPU lacks it.
     Absent,
     /// `require`, and the CPU has it.
     Required,
-    /// `require`, and the CPU lacks it: the boot refuses.
+    /// `require`, and the CPU lacks it. The boot refuses.
     Missing,
 }
 
 impl ExtState {
-    /// The word the `[ISA]` boot line prints.
     pub const fn label(self) -> &'static str {
         match self {
             ExtState::Off => "n",
@@ -87,15 +75,12 @@ impl ExtState {
         }
     }
 
-    /// In use on this boot.
     pub const fn in_use(self) -> bool {
         matches!(self, ExtState::Present | ExtState::Required)
     }
 }
 
-/// One row of an ISA's report: the name the boot line prints, the Kconfig
-/// choice it comes from (named in the refusal), the policy, and what the
-/// probe found.
+/// One row of an ISA's boot report.
 #[derive(Clone, Copy, Debug)]
 pub struct Ext {
     pub name: &'static str,
@@ -110,12 +95,11 @@ impl Ext {
     }
 }
 
-/// The first `require`d extension the CPU lacks.
 pub fn first_missing(exts: &[Ext]) -> Option<&Ext> {
     exts.iter().find(|e| e.state() == ExtState::Missing)
 }
 
-/// `[ISA] baseline=<level> <name>=<state> ...` — one line, no newline.
+/// `[ISA] baseline=<level> <name>=<state> ...`, no newline.
 pub fn write_report<W: fmt::Write>(w: &mut W, baseline: &str, exts: &[Ext]) -> fmt::Result {
     write!(w, "[ISA] baseline={}", baseline)?;
     for e in exts {
@@ -124,14 +108,10 @@ pub fn write_report<W: fmt::Write>(w: &mut W, baseline: &str, exts: &[Ext]) -> f
     Ok(())
 }
 
-/// Bytes per `.azos_patch` entry: the 8-byte address of a patchable function
-/// entry (the compiler's `__patchable_function_entries`) or of a registered
-/// site (config/kernel/Kconfig.livepatch, "Live-update build hooks").
+/// Bytes of one `.azos_patch` address (`__patchable_function_entries` or a registered site).
 pub const PATCH_SITE_BYTES: usize = 8;
 
-/// `[PATCH] pool=<KiB> sites=<n> entry_nops=<n>` — one line, no newline.
-/// `pool_bytes` is `__patch_pool_end - __patch_pool_start`, `site_bytes` is
-/// `__azos_patch_end - __azos_patch_start`; the linker laid both out.
+/// `[PATCH] pool=<KiB> sites=<n> entry_nops=<n>`, no newline. Sizes are the linker spans.
 pub fn write_patch_line<W: fmt::Write>(
     w: &mut W,
     pool_bytes: usize,
@@ -147,31 +127,26 @@ pub fn write_patch_line<W: fmt::Write>(
     )
 }
 
-/// The refusal line for a `require`d extension the CPU lacks, no newline.
 pub fn write_refusal<W: fmt::Write>(w: &mut W, e: &Ext) -> fmt::Result {
     write!(w, "[ISA] FATAL: {} is `require` (Kconfig {}_REQUIRE) but this CPU does not \
                implement it; refusing to boot. Choose probe or n in make config, or \
                boot a CPU that has it.", e.name, e.symbol)
 }
 
-/// The refusal line for a CPU below the baseline level, no newline.
 pub fn write_level_refusal<W: fmt::Write>(w: &mut W, level: &str, missing: &str) -> fmt::Result {
     write!(w, "[ISA] FATAL: the baseline is {} but this CPU lacks {}; refusing to boot. \
                Lower the level in make config, or boot a CPU that implements it.", level, missing)
 }
 
-/// `ExtPolicy` of a Kconfig choice from its generated `_NEVER`/`_REQUIRE` members.
 macro_rules! ext_policy {
     ($never:ident, $require:ident) => {
         $crate::isa::ExtPolicy::from_kconfig(azos_limits::$never, azos_limits::$require)
     };
 }
 
-/// riscv64 (config/arch/Kconfig.isa-riscv64 `RISCV64_LEVEL`, `RV_*`).
 pub mod riscv64 {
     use super::ExtPolicy;
 
-    /// The baseline's name, as the boot line prints it.
     pub const LEVEL: &str = if azos_limits::RISCV64_LEVEL_RV64GCV {
         "rv64gcv"
     } else if azos_limits::RISCV64_LEVEL_RV64GC {
@@ -179,8 +154,7 @@ pub mod riscv64 {
     } else {
         "rv64imac"
     };
-    /// The level's single-letter extensions beyond `imac` the boot checks
-    /// in cpu@0's `riscv,isa`.
+    /// Beyond `imac`, checked in cpu@0's `riscv,isa`.
     pub const LEVEL_NEEDS_FD: bool = azos_limits::RISCV64_LEVEL_RV64GC || azos_limits::RISCV64_LEVEL_RV64GCV;
     pub const LEVEL_NEEDS_V: bool = azos_limits::RISCV64_LEVEL_RV64GCV;
 
@@ -210,11 +184,10 @@ pub mod riscv64 {
     pub const SSCOFPMF: ExtPolicy = ext_policy!(RV_SSCOFPMF_NEVER, RV_SSCOFPMF_REQUIRE);
 }
 
-/// aarch64 (config/arch/Kconfig.isa-aarch64 `AARCH64_LEVEL`, `A64_*`).
 pub mod aarch64 {
     use super::ExtPolicy;
 
-    /// The baseline as a minor version of Armv8 (0..=5).
+    /// Armv8 minor, 0..=5.
     pub const LEVEL_MINOR: u8 = if azos_limits::AARCH64_LEVEL_8_5 {
         5
     } else if azos_limits::AARCH64_LEVEL_8_4 {
@@ -228,7 +201,6 @@ pub mod aarch64 {
     } else {
         0
     };
-    /// The baseline's name, as the boot line prints it.
     pub const LEVEL: &str = ["armv8.0", "armv8.1", "armv8.2", "armv8.3", "armv8.4", "armv8.5"]
         [LEVEL_MINOR as usize];
 
@@ -254,23 +226,20 @@ pub mod aarch64 {
     pub const MPAM: ExtPolicy = ext_policy!(A64_MPAM_NEVER, A64_MPAM_REQUIRE);
     pub const SPECRES: ExtPolicy = ext_policy!(A64_SPECRES_NEVER, A64_SPECRES_REQUIRE);
 
-    // Speculation mitigations (config/axes/Kconfig.security, `A64_MIT_*`).
     pub const MIT_SPECTRE_V2: ExtPolicy = ext_policy!(A64_MIT_SPECTRE_V2_NEVER, A64_MIT_SPECTRE_V2_REQUIRE);
     pub const MIT_SSB: ExtPolicy = ext_policy!(A64_MIT_SSB_NEVER, A64_MIT_SSB_REQUIRE);
     pub const MIT_BHB: ExtPolicy = ext_policy!(A64_MIT_BHB_NEVER, A64_MIT_BHB_REQUIRE);
 
     /// Generic-counter ticks one WFET step may sleep (Kconfig `A64_WFET_TICKS`).
     pub const WFET_TICKS: u64 = azos_limits::A64_WFET_TICKS as u64;
-    /// The shortest shootdown that takes the range form (Kconfig
-    /// `A64_TLBIRANGE_MIN_PAGES`).
+    /// Shortest shootdown that takes the range form (Kconfig `A64_TLBIRANGE_MIN_PAGES`).
     pub const TLBIRANGE_MIN_PAGES: usize = azos_limits::A64_TLBIRANGE_MIN_PAGES as usize;
 }
 
-/// x86_64 (config/arch/Kconfig.isa-x86_64 `X86_64_LEVEL`, `X86_*`).
 pub mod x86_64 {
     use super::ExtPolicy;
 
-    /// The baseline as a psABI level number (1..=4).
+    /// psABI level number, 1..=4.
     pub const LEVEL_NUM: u8 = if azos_limits::X86_64_LEVEL_V4 {
         4
     } else if azos_limits::X86_64_LEVEL_V3 {
@@ -280,7 +249,6 @@ pub mod x86_64 {
     } else {
         2
     };
-    /// The baseline's name, as the boot line prints it.
     pub const LEVEL: &str = ["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4"][LEVEL_NUM as usize - 1];
 
     pub const SSE4_2: ExtPolicy = ext_policy!(X86_SSE4_2_NEVER, X86_SSE4_2_REQUIRE);
@@ -330,8 +298,6 @@ pub mod x86_64 {
     pub const IBPB: ExtPolicy = ext_policy!(X86_IBPB_NEVER, X86_IBPB_REQUIRE);
     pub const L1D_FLUSH: ExtPolicy = ext_policy!(X86_L1D_FLUSH_NEVER, X86_L1D_FLUSH_REQUIRE);
 
-    // Speculation mitigations (config/axes/Kconfig.security, `X86_MIT_*`): the
-    // same n / probe / require choice, decided by `azos_arch::mitigations`.
     pub const MIT_MELTDOWN: ExtPolicy = ext_policy!(X86_MIT_MELTDOWN_NEVER, X86_MIT_MELTDOWN_REQUIRE);
     pub const MIT_L1TF: ExtPolicy = ext_policy!(X86_MIT_L1TF_NEVER, X86_MIT_L1TF_REQUIRE);
     pub const MIT_MDS_TAA: ExtPolicy = ext_policy!(X86_MIT_MDS_TAA_NEVER, X86_MIT_MDS_TAA_REQUIRE);

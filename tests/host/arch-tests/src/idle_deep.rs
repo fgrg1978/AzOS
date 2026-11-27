@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Deep idle on riscv64: which `riscv,sbi-suspend-param` the idle seam may
-//! hand to SBI HSM `hart_suspend`, and what it does with the answer.
-//!
-//! The one mistake that matters here is silent in the bad direction: a
-//! non-retentive suspend type entered by a kernel with no resume path wakes the
-//! hart at a firmware-chosen address with its context gone, and every other
-//! test still passes. So the retentive test is pinned from both sides (bit 31
-//! set is refused, bit 31 clear is not), and the refusal is checked at the
-//! firmware wrapper too, not only at the ladder in front of it.
+//! A non-retentive suspend (bit 31 set) wakes at a firmware address with the context gone, and every other test still passes.
 
 #[allow(dead_code)]
 #[path = "../../../../arch/riscv/src/firmware.rs"]

@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The memory-mapped cache controllers the partition plan programs, from the
-//! device tree. Which nodes, and how one is read, is the ISA's
-//! (`Cpu::qos_dt_controllers`: riscv64 CBQRI, aarch64 MPAM MSC; x86_64 has
-//! MSRs, found by CPUID). Before the topology's admission, which publishes
-//! the plan.
+//! Cache controllers from the device tree, before partition admission.
+//! x86_64 finds its controller by CPUID, not here.
 
 use azos_arch::Cpu;
 use azos_arch_api::qos::DtSpec;
 
 use crate::kprintln;
 
-/// Record every available controller node of this ISA, its window mapped.
+/// Map and record every controller node this ISA knows.
 pub(crate) fn discover(dtb_ptr: usize) {
     let Some(d) = azos_arch::ARCH.qos_dt_controllers() else { return };
     if !d.tags {
@@ -33,16 +30,14 @@ pub(crate) fn discover(dtb_ptr: usize) {
     }
 }
 
-/// A build with no device-tree reader (`azos_soc`, features `soc`, `usb-hc`,
-/// `can-mcp2515`) looks for no controller, and says so: every partition is
-/// then recorded not isolated.
+/// No device-tree reader in this build, so nothing is recorded isolated.
 #[cfg(not(any(feature = "usb-hc", feature = "can-mcp2515", feature = "soc")))]
 fn each(_dtb_ptr: usize, d: &DtSpec) -> usize {
     azos_records::kwarn!("[QOS] {} controllers not looked for: this build has no device-tree reader", d.compat);
     0
 }
 
-/// Map and record each available node of `d`; how many were found.
+/// How many available nodes of `d` were found.
 #[cfg(any(feature = "usb-hc", feature = "can-mcp2515", feature = "soc"))]
 fn each(dtb_ptr: usize, d: &DtSpec) -> usize {
     let mut found = [(0u64, 0u64, None); azos_arch_api::qos::MAX_CONTROLLERS];

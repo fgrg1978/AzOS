@@ -10,25 +10,20 @@ use azos_arch_api::{
 /// ZST for every arch-api trait. Pass `&RISCV64`.
 pub struct Riscv64;
 
-/// The singleton.
 pub static RISCV64: Riscv64 = Riscv64;
 
-/// This ISA's [`ArchId`].
 pub const ARCH_ID: ArchId = ArchId::Riscv64;
 
 use crate::firmware::{IdleLadder, SuspendState};
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// Per logical CPU. Empty until `install_idle_states`.
 static IDLE_LADDERS: [IdleLadder; azos_limits::NR_CPUS] = [const { IdleLadder::EMPTY }; azos_limits::NR_CPUS];
 
 /// 0 not asked, 1 no `hart_suspend`, 2 yes.
 static HART_SUSPEND: AtomicU8 = AtomicU8::new(0);
 
 impl Riscv64 {
-    /// Install CPU `cpu`'s `cpu-idle-states` (depth 1 is `states[0]`).
-    /// Returns depths entered as themselves (bit `d - 1`). 0 if the firmware
-    /// has no `hart_suspend` or `cpu` has no slot.
+    /// Bit `d - 1` if depth `d` is entered as itself. 0 with no `hart_suspend` or no slot.
     pub fn install_idle_states(&self, cpu: usize, states: &[SuspendState]) -> u8 {
         let Some(ladder) = IDLE_LADDERS.get(cpu) else { return 0 };
         if HART_SUSPEND.load(Ordering::Relaxed) == 0 {
@@ -167,7 +162,6 @@ impl Interrupts for Riscv64 {
             crate::lat_hook::irq_on(core::panic::Location::caller());
         }
         // One `csrsi`: sets the bit and writes no other `sstatus` field.
-        // This runs on every syscall.
         unsafe {
             core::arch::asm!("csrsi sstatus, {0}", const crate::cpu::SSTATUS_SIE, options(nostack));
         }
@@ -331,7 +325,6 @@ impl Mmu for Riscv64 {
         crate::cpu::write_satp(satp);
     }
 
-    /// Same `satp` as a task root: `switch_pt` with ASID 0.
     #[inline]
     fn switch_kernel_pt(&self, root_phys: usize) {
         self.switch_pt(root_phys, 0);
@@ -348,9 +341,8 @@ impl Mmu for Riscv64 {
         self.restore(irq);
     }
 
-    /// `satp.ASID` (bits 59:44) is WARL: all-ones reads back as the implemented
-    /// bits. Root and mode stay; the old word is restored and the TLB flushed.
-    /// The root does not change, so it is not republished.
+    /// `satp.ASID` (bits 59:44) is WARL: all-ones reads back as the implemented bits.
+    /// Root and mode stay; the old word is restored and the TLB flushed.
     fn asid_bits(&self) -> u32 {
         let old = crate::cpu::read_satp();
         if old >> 60 == 0 {
@@ -454,8 +446,7 @@ impl Boot for Riscv64 {
         start_pc: usize,
         opaque: usize,
     ) -> Result<(), HartStartError> {
-        // Logical id. SBI has no AlreadyOn/InvalidHartId split, so every
-        // error is `Other` with the raw code.
+        // Logical id. SBI has no AlreadyOn/InvalidHartId split, so every error is `Other`.
         let rc = crate::firmware::hart_start(hart_id, start_pc, opaque);
         if rc == 0 {
             Ok(())
@@ -465,8 +456,7 @@ impl Boot for Riscv64 {
     }
 }
 
-// `rvv` is per platform. Off: the scalar kernels. `usable()` is the
-// boot's runtime verdict inside an `rvv` build.
+// `rvv` is per platform. Off, or `usable()` false: the scalar kernels.
 impl Vector for Riscv64 {
     #[inline]
     fn dot_f32(&self, a: &[f32], b: &[f32]) -> f32 {

@@ -1,55 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The anti-Unix lint of `#[azos_interface]` (owner rule, strategic plan L13).
-//!
-//! The macro cannot know what a value *means*; it sees names and types. The
-//! rules below approximate the owner's three prohibitions with both, and
-//! every one is a compile error with the offending span:
-//!
-//! 1. **No raw integer fds.** A parameter whose name is an fd (a `_`-separated
-//!    segment `fd`, `fds` or `fildes`) and whose type is an integer
-//!    (`i8..i64`, `u8..u64`, `isize`, `usize`, `c_int`, `RawFd`, or an array of
-//!    them); a method named like an fd that returns an integer; and any use of
-//!    the types `RawFd` or `Fd`. A `Cap<T>` named `fd` is typed authority and
-//!    passes.
-//! 2. **No errno.** A method, parameter or return type named `errno`/`Errno`,
-//!    and any return type `Result<..>` (transport failure is [`IdlError`] on
-//!    the stub; an op's own outcomes are values of the interface).
-//! 3. **No text or path as authority.** Any `str`, `String`, `Path`,
-//!    `PathBuf`, `OsStr`, `OsString`, `CStr` or `CString` anywhere in a type
-//!    (so `&str`, `Box<str>`, `Option<String>` too); any reference or raw
-//!    pointer (nothing crosses a call by address); and a parameter named like a
-//!    path (segment `path`, `paths`, `pathname`, `filename`, `fname`, `dirname`)
-//!    unless it is a float or an array of floats (a trajectory is not a name).
-//! 4. **No ioctl.** A method named `ioctl` or `fcntl`: a device is an endpoint
-//!    with typed ops.
-//!
-//! 5. **An irreversible op names its failure.** An op marked `#[once_only]`
-//!    (the marker of an effect that cannot be taken back: an actuation, a
-//!    power-off, an install) must carry `#[on_failure(..)]`: when the service
-//!    that runs it fails, what the system does is part of the interface, not
-//!    left to the caller to guess.
-//! 6. **No address as an integer** (CHERI-clean wire; strategic plan, CHERI
-//!    row: the ABI passes handles and explicit `(base, len, perms)` extents,
-//!    never a pointer). The integer types whose width is the machine's address
-//!    width (`usize`, `isize`, `uintptr_t`, `intptr_t`, `ptrdiff_t`) anywhere
-//!    in a type; a 64-bit integer (or array of them) parameter named like an
-//!    address (a segment `addr`, `addrs`, `address`, `addresses`, `vaddr`,
-//!    `paddr`, `ptr`, `ptrs`, `pointer`, `pointers`, `va` or `pa`); a method
-//!    named like one that returns a 64-bit integer; and the pointers in
-//!    disguise `NonNull<T>` and `fn(..)`. What names memory is a `Cap<T>`; a
-//!    range inside it is explicit scalar parameters (`offset`, `len`, rights
-//!    as a `CapPerms` word), the `(base, len, perms)` triple. `base` and
-//!    `len` are not address names: an extent is what the rule asks for, and a
-//!    guest-physical or bus address is a value in another address space, not a
-//!    pointer of this one. Integers narrower than 64 bits (a 7-bit bus
-//!    address) pass.
-//!
-//! Names are matched case-insensitively. These are approximations: a path
-//! carried as `[u8; 64]` named `p` passes. The lint catches the habit, not the
-//! determined; review catches the rest.
-//!
-//! [`IdlError`]: ../../azos_idl/enum.IdlError.html
+//! `#[azos_interface]` rejects fds, errno, paths, ioctl and address-width integers. Names are matched case-insensitively.
 
 use syn::{GenericArgument, PathArguments, ReturnType, Type};
 
@@ -58,11 +9,8 @@ const INT_TYPES: &[&str] = &[
 ];
 const TEXT_TYPES: &[&str] = &["str", "String", "Path", "PathBuf", "OsStr", "OsString", "CStr", "CString"];
 const FD_TYPES: &[&str] = &["RawFd", "Fd"];
-/// Integer types whose width is the machine's address width.
 const ADDR_WIDTH_TYPES: &[&str] = &["usize", "isize", "uintptr_t", "intptr_t", "ptrdiff_t"];
-/// Integers that hold a pointer on every ISA AzOS targets (64-bit).
 const WIDE_INT_TYPES: &[&str] = &["u64", "i64", "usize", "isize", "uintptr_t", "intptr_t", "ptrdiff_t"];
-/// Pointers in disguise.
 const POINTER_TYPES: &[&str] = &["NonNull"];
 
 fn segments(name: &str) -> impl Iterator<Item = String> + '_ {
@@ -97,7 +45,6 @@ fn last_ident(ty: &Type) -> Option<String> {
     }
 }
 
-/// The element type under arrays.
 fn base(ty: &Type) -> &Type {
     match ty {
         Type::Array(a) => base(&a.elem),
@@ -110,7 +57,6 @@ fn base(ty: &Type) -> &Type {
 fn is_int(ty: &Type) -> bool {
     last_ident(base(ty)).map_or(false, |n| INT_TYPES.contains(&n.as_str()))
 }
-/// A 64-bit (pointer-wide) integer, or an array of them.
 fn is_wide_int(ty: &Type) -> bool {
     last_ident(base(ty)).map_or(false, |n| WIDE_INT_TYPES.contains(&n.as_str()))
 }
@@ -118,7 +64,6 @@ fn is_float(ty: &Type) -> bool {
     last_ident(base(ty)).map_or(false, |n| n == "f32" || n == "f64")
 }
 
-/// What kind of by-name or by-address thing a type contains, if any.
 fn forbidden_in(ty: &Type) -> Option<String> {
     match ty {
         Type::Reference(r) => {
@@ -160,7 +105,6 @@ fn forbidden_in(ty: &Type) -> Option<String> {
     }
 }
 
-/// The first address-width integer type anywhere in `ty`.
 fn addr_width_in(ty: &Type) -> Option<String> {
     match ty {
         Type::Path(p) => {
@@ -192,7 +136,6 @@ fn err(span: impl quote::ToTokens, msg: String) -> syn::Error {
     syn::Error::new_spanned(span, format!("azos_interface (anti-Unix lint): {msg}"))
 }
 
-/// The lint on a method's name.
 pub(crate) fn check_method_name(ident: &syn::Ident, ret: &ReturnType) -> Vec<syn::Error> {
     let n = ident.to_string();
     let mut e = Vec::new();
@@ -219,8 +162,6 @@ pub(crate) fn check_method_name(ident: &syn::Ident, ret: &ReturnType) -> Vec<syn
     e
 }
 
-/// The failure-contract lint: an op that cannot be undone (`#[once_only]`)
-/// declares `#[on_failure(..)]`.
 pub(crate) fn check_contract(ident: &syn::Ident, once_only: bool, has_on_failure: bool) -> Vec<syn::Error> {
     if once_only && !has_on_failure {
         return vec![syn::Error::new_spanned(
@@ -231,7 +172,6 @@ pub(crate) fn check_contract(ident: &syn::Ident, once_only: bool, has_on_failure
     Vec::new()
 }
 
-/// The lint on one parameter.
 pub(crate) fn check_param(name: &syn::Ident, ty: &Type) -> Vec<syn::Error> {
     let n = name.to_string();
     let mut e = Vec::new();
@@ -251,7 +191,6 @@ pub(crate) fn check_param(name: &syn::Ident, ty: &Type) -> Vec<syn::Error> {
     e
 }
 
-/// The lint on a type (a parameter's, or the return's).
 pub(crate) fn check_type(ty: &Type, what: &str) -> Vec<syn::Error> {
     let mut e = Vec::new();
     if let Some(f) = forbidden_in(ty) {
@@ -271,7 +210,6 @@ pub(crate) fn check_type(ty: &Type, what: &str) -> Vec<syn::Error> {
     e
 }
 
-/// The lint on the return type.
 pub(crate) fn check_return(ret: &ReturnType) -> Vec<syn::Error> {
     let ReturnType::Type(_, ty) = ret else { return Vec::new() };
     let mut e = check_type(ty, "the return type");

@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! x86_64 paging (`arch/x86_64/src/{mmu,tlb}.rs`): PTE encode and
-//! decode, the CR3 word, the table walker, the shootdown's target mask and
-//! local-flush choice. A wrong bit here is silent until real hardware walks
-//! it (a PAT bit read as PS maps 2 MiB where 4 KiB was meant; a missing NX
-//! makes data executable), so each property has an assertion that goes red
-//! when that one bit is dropped.
+//! A wrong PTE bit stays quiet until hardware walks it (PAT read as PS, a dropped NX).
 
 #[allow(dead_code)]
 #[path = "../../../../arch/x86_64/src/mmu.rs"]
@@ -48,10 +43,8 @@ mod tests {
         assert_eq!(k(PagePerms::USER_RX) & (RW | US | NX), US);
         assert_eq!(k(PagePerms::KERNEL_RX) & (RW | US | NX | G), G);
         assert_eq!(k(PagePerms::KERNEL_RW) & (RW | NX | A | D), RW | NX | A | D);
-        // Bit positions, not just names: P0 RW1 US2 PWT3 PCD4 A5 D6 PS7 G8 NX63.
         assert_eq!([P, RW, US, PWT, PCD, A, D, PS, G, NX],
                    [1, 2, 4, 8, 16, 32, 64, 128, 256, 1 << 63]);
-        // G only with the policy on, and never on a user leaf.
         assert_eq!(attr_bits_with(PagePerms::KERNEL_RW, false).unwrap() & G, 0);
         assert_eq!(attr_bits_with(PagePerms::USER_RW, true).unwrap() & G, 0);
     }
@@ -66,7 +59,6 @@ mod tests {
         assert_eq!(memory_type(n), PAT_WB);
         assert_eq!(n & PAT_HUGE, 0);
         assert!(perms_of(w).mem == MemType::Device && perms_of(n).mem == MemType::WB);
-        // Each memory type selects its own PAT index and round-trips.
         for (mem, want) in [(MemType::WB, PAT_WB), (MemType::WC, PAT_WC),
                             (MemType::NC, PAT_UC_MINUS), (MemType::Device, PAT_UC)] {
             let w = make_leaf_with(0x4000, PagePerms { mem, ..PagePerms::KERNEL_RW }, 0, false).unwrap();
@@ -74,7 +66,7 @@ mod tests {
             assert_eq!(perms_of(w).mem, mem, "{mem:?}");
             assert_eq!(w & PAT_4K, 0);
         }
-        // Linux's PAT layout.
+        // Linux's PAT MSR layout.
         assert_eq!(PAT_VALUE, 0x0407_0506_0007_0106);
     }
 
@@ -84,16 +76,11 @@ mod tests {
         assert_eq!(pt & PS, 0);
         let pd = make_leaf_with(0x20_0000, PagePerms::KERNEL_RW, 1, false).unwrap();
         assert_ne!(pd & PS, 0);
-        // A level-0 word with bit 7 (PAT) is still a 4 KiB leaf, and a
-        // level-0 word is never a table pointer, PS or not.
         assert!(is_leaf(pt | PAT_4K, 0));
         assert!(!is_table(pt, 0) && !is_table(pt | PAT_4K, 0));
-        // A table pointer is never a leaf above level 0, and a PS word is
-        // never a table.
         let t = make_table(0x9000);
         for l in 1..=4 { assert!(is_table(t, l) && !is_leaf(t, l)); }
         assert!(!is_table(pd, 1));
-        // No leaf at PML4 / PML5, even with PS set.
         assert!(!is_leaf(t | PS, 3) && !is_leaf(t | PS, 4));
         assert_eq!(make_leaf_with(0, PagePerms::KERNEL_RW, 3, true), Err(MmuError::UnrepresentablePerms));
     }
@@ -136,9 +123,7 @@ mod tests {
         assert!(!is_canonical(0x0100_0000_0000_0000, 5));
         assert_eq!(user_top(4), 0x0000_8000_0000_0000);
         assert_eq!(user_top(5), 0x0100_0000_0000_0000);
-        // The image links in the top 2 GiB (-mcmodel=kernel): PML4 slot 511,
-        // PDPT slot 510; PML5 slot 511 under LA57. RAM is in the direct map,
-        // Linux's physmap: PML4 slot 273, 64 TiB, the same PML5 slot.
+        // -mcmodel=kernel: image in PML4[511]/PDPT[510]. Linux physmap is PML4[273].
         assert_eq!(KERNEL_VA_OFFSET, 0xFFFF_FFFF_8000_0000);
         assert_eq!((vpn(KERNEL_VA_OFFSET as usize, 3), vpn(KERNEL_VA_OFFSET as usize, 2)), (511, 510));
         assert_eq!(vpn(KERNEL_VA_OFFSET as usize, 4), 511);
@@ -155,11 +140,10 @@ mod tests {
         assert_eq!(make_cr3(0x1000, 0x1ABC, false), 0x1000);
         assert_eq!(cr3_root(0x1000 | 0xABC), 0x1000);
         assert_eq!(cr3_pcid(0x1000 | 0xABC), 0xABC);
-        // The switch never asks to keep the incoming PCID's entries.
+        // `make_cr3` never sets NOFLUSH; the switch sets it when its flush word is 0.
         assert_eq!(make_cr3(0x1000, 0xFFFF, true) & CR3_NOFLUSH, 0);
     }
 
-    /// Table memory: frames by PA.
     struct Mem { tables: HashMap<usize, [u64; 512]>, next: usize, limit: usize }
     impl Mem {
         fn new(limit: usize) -> (Self, usize) {
@@ -264,8 +248,7 @@ mod tests {
 
     #[test]
     fn shootdown_targets_cpus_on_the_root_whatever_their_pcid() {
-        // The scan stops at the table (`tlb::TLB_MAX_HARTS`, Kconfig `NR_CPUS`):
-        // a CPU the table does not have is not in the mask.
+        // The mask stops at TLB_MAX_HARTS (Kconfig NR_CPUS).
         let real = |mask: usize| {
             if tlb::TLB_MAX_HARTS >= usize::BITS as usize { mask } else { mask & ((1usize << tlb::TLB_MAX_HARTS) - 1) }
         };
@@ -274,7 +257,7 @@ mod tests {
         assert_eq!(tlb::remote_mask(published, 5, 4, 0x5000), real(0b00101));
         assert_eq!(tlb::remote_mask(published, 3, 0, 0x5000), real(0b00100), "scan bound");
         assert_eq!(tlb::remote_mask(published, 5, 0, 0), 0, "root 0 is nobody");
-        // Kernel-wide: every other CPU that has published a root.
+        // usize::MAX means every other CPU that has published a root.
         assert_eq!(tlb::remote_mask(published, 5, 0, usize::MAX), real(0b10110));
     }
 
@@ -290,24 +273,18 @@ mod tests {
         assert_eq!(f(0, ALL, true, 33), Everything);
     }
 
-    // ── where the image is ───────────────────────────────────────────────
-
-    /// The slide is the loader's physical address minus the one the link
-    /// address implies, wrapping, and `image_phys_with` undoes it.
     #[test]
     fn the_slide_maps_image_addresses_onto_the_frames_the_loader_chose() {
         let link = KERNEL_VA_OFFSET + 0x20_0000; // the Limine script's link base
-        // Loaded above the link-time place, below it, and far above 4 GiB.
         for phys in [0x20_0000u64, 0x1000_0000, 0x10_0000, 0x1_2345_6000] {
             let slide = slide_for(link, phys);
             assert_eq!(image_phys_with(link, slide), phys, "the link address lands on the loaded frame");
             assert_eq!(image_phys_with(link + 0x5123, slide), phys + 0x5123, "offsets are kept");
             assert_eq!(slide & 0xFFF, phys & 0xFFF, "page-aligned in, page-aligned out");
         }
-        // PVH: the loader honours the script, the slide is 0.
+        // PVH: the loader honours the script, so the slide is 0.
         assert_eq!(slide_for(KERNEL_VA_OFFSET + 0x10_0000, 0x10_0000), 0);
         assert_eq!(image_phys_with(KERNEL_VA_OFFSET + 0x10_1000, 0), 0x10_1000);
-        // Nothing recorded: the translation is the identity-offset one.
         assert_eq!(image_slide(), 0);
         assert_eq!(image_phys(KERNEL_VA_OFFSET + 0x4000), 0x4000);
         set_image_slide(0x1000_0000);
@@ -328,7 +305,6 @@ mod tests {
         let pt_pa = |k: usize| 0x500_0000 + 0x1000 * k as u64;
         let n = fill_image_map(&mut pd, &mut pts, pt_pa, link, link + len, slide).unwrap();
         assert_eq!(n, 5);
-        // The directory: slots 1..=5 (the image starts at 2 MiB), nothing else.
         for (i, e) in pd.iter().enumerate() {
             if (1..=5).contains(&i) {
                 assert_eq!(*e, pt_pa(i - 1) | P | RW, "pd[{i}]");
@@ -336,7 +312,6 @@ mod tests {
                 assert_eq!(*e, 0, "pd[{i}]");
             }
         }
-        // Every page of the image maps to its frame; the bytes past it do not.
         for off in (0..len).step_by(4096) {
             let va = link + off;
             let (slot, j) = ((((va - KERNEL_VA_OFFSET) >> 21) as usize), ((va >> 12) & 511) as usize);
@@ -345,8 +320,7 @@ mod tests {
         let mapped: usize = pts.iter().flatten().filter(|&&e| e != 0).count();
         assert_eq!(mapped as u64, len / 4096, "no page outside the image is mapped");
         assert!(pts[5..].iter().all(|t| t.iter().all(|&e| e == 0)), "tables past the last slot are untouched");
-        // Building it again over itself changes nothing (the Limine entry's map is
-        // rebuilt by the AP start while a CPU runs on it).
+        // AP start rebuilds this map while a CPU is running on it.
         let (pd2, pts2) = (pd, pts.clone());
         fill_image_map(&mut pd, &mut pts, pt_pa, link, link + len, slide).unwrap();
         assert_eq!((pd, pts), (pd2, pts2));
@@ -366,7 +340,6 @@ mod tests {
         assert_eq!(f(KERNEL_VA_OFFSET - 0x1000, link, 0), Err(ImageMapError::OutsideWindow), "below the top 2 GiB");
         assert_eq!(f(KERNEL_VA_OFFSET + IMAGE_WINDOW - 0x1000, KERNEL_VA_OFFSET + IMAGE_WINDOW + 0x1000, 0),
                    Err(ImageMapError::OutsideWindow), "past the first GiB");
-        // An image that ends exactly on the window's last page fits (given the tables).
         let (mut pd, mut pts) = image_tables(1);
         assert_eq!(fill_image_map(&mut pd, &mut pts, pa, KERNEL_VA_OFFSET + IMAGE_WINDOW - 0x1000,
                                   KERNEL_VA_OFFSET + IMAGE_WINDOW, 0x4000), Ok(1));
@@ -374,10 +347,7 @@ mod tests {
         assert_eq!(pts[0][511], 0x4000 + IMAGE_WINDOW - 0x1000 | P | RW);
     }
 
-    /// PT_PROTECTION's constants are the SDM's, written here as literals: the
-    /// key field is PTE bits 62:59, IA32_PKRS is MSR 0x6E1 with AD then WD per
-    /// key, and CR4.PKS is bit 24. Canary: shift the key field by one (58) and
-    /// `tag` lands in a neighbour bit.
+    /// Canary: shift the key field by one (58) and `tag` lands in a neighbour bit.
     #[test]
     fn the_pks_encoding_is_the_sdms() {
         use super::mmu::ptwin::*;
@@ -387,8 +357,6 @@ mod tests {
         assert_eq!(key_bits(), 1 << 59);
     }
 
-    /// Tagging sets the pool's key and nothing else (permissions, NX, the frame
-    /// and the other keys' bits stay), and a leaf of another key is retagged.
     #[test]
     fn tagging_a_leaf_changes_only_the_key_field() {
         use super::mmu::ptwin::tag;
@@ -402,8 +370,6 @@ mod tests {
         assert_eq!((tag(0x7800_0000_0000_0000 | 0x63) >> 59) & 0xF, 1, "another key is replaced");
     }
 
-    /// The window lifts the write-deny of the pool's key and no other bit of
-    /// PKRS, and its token carries PKRS and the interrupt flag back whole.
     #[test]
     fn the_window_lifts_the_pool_keys_write_deny_only() {
         use super::mmu::ptwin::*;
@@ -414,7 +380,7 @@ mod tests {
             assert_eq!(unpack(pack(pkrs, on)), (pkrs, on));
         }
         assert_ne!(pack(0, true), pack(0, false), "the interrupt flag is in the token");
-        // A shut (NMI, #MC) never turns interrupts on when it is closed.
+        // NMI and #MC shut the window with interrupts left off.
         for pkrs in [0u64, PKRS_LOCKED, 0xFFFF_FFFF] {
             assert_eq!(unpack(shut_token(pkrs)), (pkrs, false));
         }

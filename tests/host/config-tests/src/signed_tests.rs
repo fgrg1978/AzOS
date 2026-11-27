@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for `azos_config::signed::cfg_load_verified` —
-//! W2-B5.
-//!
-//! Shares `crate::tests::TEST_LOCK` (see that module's doc) instead of a
-//! lock of its own: every test here, like every test in `crate::tests`,
-//! touches `azos_config`'s one `static mut` entry table, so two
-//! independent locks would let a test from each file run concurrently and
-//! corrupt each other's view of that table.
+//! Shares `crate::tests::TEST_LOCK`. Every test touches `azos_config`'s one `static mut` entry table.
 
 use std::sync::atomic::Ordering;
 
@@ -17,10 +10,7 @@ use azos_config::{
     CFG_OTA_AUTO_RECV_PORT,
 };
 
-/// Acquire the shared lock and reset the table, same contract as
-/// `crate::tests::fresh()` (not reused directly: it returns a guard typed
-/// to that module's own lifetime elision, and re-deriving it here is one
-/// line versus changing that function's signature).
+/// `crate::tests::fresh` returns a guard whose lifetime is that module's. This one is local.
 fn fresh() -> std::sync::MutexGuard<'static, ()> {
     let g = crate::tests::TEST_LOCK
         .lock()
@@ -29,21 +19,11 @@ fn fresh() -> std::sync::MutexGuard<'static, ()> {
     g
 }
 
-/// RED before `cfg_load_verified` existed: `kernel/src/boot/config_auth.rs` called
-/// `azos_config::cfg_load(&buf[..n])` on whatever bytes it read back
-/// from `/fat/CONFIG.INI`, unconditionally — this exact "hostile" INI
-/// would have armed every one of the four keys below. GREEN now: with
-/// `sig_ok = false`, none of the untrusted bytes ever reach `cfg_load`,
-/// and every dangerous key reads back at its safe value.
+/// `sig_ok = false` must not let the file's keys through.
 #[test]
 fn fail_closed_disarms_every_dangerous_key() {
     let _g = fresh();
-    // `estop_gpio_pin=5`, not `255`: this crate's `ESTOP_GPIO_PIN_FAIL_CLOSED`
-    // constant IS `255` today (no board in this tree wires a real switch —
-    // see that constant's doc), so a hostile value of `255` would pass this
-    // assertion whether or not the authority check ran at all. `5` proves
-    // the untrusted file's request is IGNORED, not merely that it happens
-    // to coincide with the safe value.
+    // `5`, not `255`: `ESTOP_GPIO_PIN_FAIL_CLOSED` is 255, so a hostile 255 would pass whether or not the check ran.
     let hostile: &[u8] = b"estop_gpio_pin=5\n\
                             bench_boot=1\n\
                             ota_auto_recv_port=4444\n\
@@ -82,9 +62,6 @@ fn fail_closed_disarms_every_dangerous_key() {
     );
 }
 
-/// A verified INI is loaded and applied exactly as `cfg_load`+`cfg_apply`
-/// always have — the signature check must not change ordinary behaviour
-/// for a signature that DOES verify.
 #[test]
 fn verified_ini_loads_normally() {
     let _g = fresh();
@@ -95,12 +72,7 @@ fn verified_ini_loads_normally() {
     assert_eq!(cfg_get_u32(b"sched_hz", 0), 50);
 }
 
-/// `sig_ok = true` with an empty file (nothing was meaningfully signed
-/// either way) still falls back to defaults rather than clearing the
-/// store to nothing — matches the pre-existing "empty CONFIG.INI ⇒
-/// generate defaults" boot behaviour verbatim (`kernel/src/boot/config_auth.rs`'s
-/// `n > 0` check), now inside `cfg_load_verified` instead of duplicated
-/// at the call site.
+/// An empty file still falls back to defaults. `config_auth.rs` used to special-case `n > 0`.
 #[test]
 fn verified_but_empty_falls_back_to_defaults() {
     let _g = fresh();
@@ -112,33 +84,11 @@ fn verified_but_empty_falls_back_to_defaults() {
     );
 }
 
-/// End-to-end proof that the SIGNING half (`tools/sign/gen_config_sig.py`) and
-/// the VERIFYING half (`azos_topology::verify_signature`, which
-/// `kernel/src/boot/config_auth.rs` calls before ever calling
-/// `cfg_load_verified`) actually agree.
-///
-/// Fixture: `python3 tools/sign/gen_config_sig.py` was run once, by hand, over
-/// the exact 37 bytes below, with a fixed fixture seed (32 bytes of 0x42; not
-/// `tools/keys/test_priv.bin`, which is generated per clone). The resulting
-/// signature is pasted as a hex literal so this test has no runtime
-/// dependency on Python or the key files being present —
-/// it proves the WIRE FORMAT the two tools agree on, not that the tool
-/// still runs today. If this test ever needs regenerating: change
-/// `INI_FIXTURE`, re-run the command in the comment below, and paste the
-/// new hex. The sidecar is a `DSIG` (`azos_crypto::sig`): "DSIG", the
-/// algorithm id (1, Ed25519), the signature length (64), the signature.
-///
-/// `azos_config` itself takes no dependency on
-/// `azos_topology`/`azos_crypto` (see `signed.rs`'s module doc) —
-/// this crate (`config-tests`) already depends on neither, so this test
-/// pulls `azos_topology` in directly rather than asking the crate
-/// under test to.
+/// Sidecar is `DSIG`: "DSIG", algorithm id 1 (Ed25519), length 64, then the signature. Seed is 32 bytes of 0x42.
 #[test]
 fn topology_key_verifies_a_python_signed_config_ini() {
     const INI_FIXTURE: &[u8] = b"sched_hz=42\nautorun=/fat/GPIODRV.ELF\n";
-    // Generated by:
-    //   python3 tools/sign/gen_config_sig.py <fixture written to INI_FIXTURE's
-    //   exact bytes> --priv <file holding 32 bytes of 0x42>
+    // python3 tools/sign/gen_config_sig.py over INI_FIXTURE, priv 32 bytes of 0x42.
     const SIDECAR_HEX: &str =
         "44534947010040009dea6d19f7df00cb36abeeab6f087971af94a3aa96b15210\
          5066ad87a9c8f0979295244b958bafe3683efb7309a8e97968fc51126e1a02c1\
@@ -166,8 +116,7 @@ fn topology_key_verifies_a_python_signed_config_ini() {
          DSIG wire format changed"
     );
 
-    // And the fail-closed direction: one flipped bit must NOT verify —
-    // otherwise this test would pass for a verifier that accepts anything.
+    // One flipped bit must not verify. A verifier that accepts anything would still pass the assert above.
     let mut corrupted = sig_bytes.clone();
     corrupted[8] ^= 0x01; // the first byte of the signature
     assert!(azos_topology::verify_signature(
@@ -177,9 +126,7 @@ fn topology_key_verifies_a_python_signed_config_ini() {
     )
     .is_err());
 
-    // And a byte-flip in the PAYLOAD must not verify either — the
-    // signature covers the exact bytes, not a hash the parser could be
-    // fooled about.
+    // The signature covers these exact bytes.
     let mut tampered_ini = INI_FIXTURE.to_vec();
     tampered_ini[0] ^= 0x01;
     assert!(azos_topology::verify_signature(
@@ -198,12 +145,7 @@ fn decode_hex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// A signed file that repeats a key is ambiguous: it is NOT loaded, the store
-/// holds the factory defaults, and the kill switch is forced to its
-/// fail-closed pin, exactly as for an unverified file (HERM).
-/// Anchored on values only the refusal can produce: `autorun` absent although
-/// the first (and second) line set it, and the pin 255 although both lines
-/// asked for 5 or 6.
+/// A repeated key is not loaded. `autorun` stays absent and the pin stays 255.
 #[test]
 fn verified_but_ambiguous_fails_closed() {
     let _g = fresh();
@@ -221,11 +163,7 @@ fn verified_but_ambiguous_fails_closed() {
     assert_eq!(cfg_get(b"autorun"), None, "no line of an ambiguous file runs");
 }
 
-// ── Replay protection and a fail-closed that latches ─────────────
-//
-// `config_authority_decision` is the whole policy (hardware root of trust: the config authority is one decision); the
-// kernel only gathers its two inputs. These pin every cell of the table.
-
+// `config_authority_decision` is the whole policy. The kernel only gathers its two inputs.
 mod authority {
     use azos_config::{
         config_after_rejected, config_authority_decision, AuthorityLoss as L, ConfigDecision as D,
@@ -235,9 +173,7 @@ mod authority {
     const NOT_VALID: [C; 8] =
         [C::NoIni, C::NoSig, C::NoDeviceId, C::V1, C::BadFormat, C::WrongDevice, C::BadSignature, C::TooLarge];
 
-    /// No device record: nothing can be loaded (there is no id to bind a
-    /// signature to) and nothing latches (no record says a signed file was
-    /// ever accepted) — the earlier defaults.
+    /// No id to bind a signature to, and no record that a signed file was ever accepted.
     #[test]
     fn an_unprovisioned_device_takes_defaults_and_never_latches() {
         for c in NOT_VALID.iter().copied().chain([C::Valid(5)]) {
@@ -247,8 +183,7 @@ mod authority {
         assert_eq!(config_after_rejected(F::Unprovisioned), None);
     }
 
-    /// Floor 0 (provisioned, nothing accepted yet): a valid sidecar loads and
-    /// raises the floor to its counter; anything else is defaults, no latch.
+    /// Floor 0: a valid sidecar loads and raises the floor. Anything else is defaults.
     #[test]
     fn a_fresh_device_loads_a_valid_file_and_raises_the_floor() {
         assert_eq!(config_authority_decision(F::Provisioned(0), C::Valid(1)), D::Load { counter: 1, raise_floor: true });
@@ -258,11 +193,7 @@ mod authority {
         assert_eq!(config_after_rejected(F::Provisioned(0)), None);
     }
 
-    /// **The replay.** Floor 5: counter 5 loads without raising, 6 loads and
-    /// raises, 4 — an older, validly signed file — latches as a replay.
-    ///
-    /// **Canary (by hand).** Change the `c >= f` guard to `true`:
-    /// red on the counter-4 assertion (it loads).
+    /// Floor 5: counter 5 loads, 6 loads and raises, 4 latches as a replay.
     #[test]
     fn an_older_counter_is_a_replay_and_latches() {
         assert_eq!(config_authority_decision(F::Provisioned(5), C::Valid(5)), D::Load { counter: 5, raise_floor: false });
@@ -270,13 +201,7 @@ mod authority {
         assert_eq!(config_authority_decision(F::Provisioned(5), C::Valid(4)), D::LatchEstop(L::Replay));
     }
 
-    /// **The deletion.** A device that accepted a signed file before (floor
-    /// >= 1) latches on every way of losing it — CONFIG.SIG deleted,
-    /// CONFIG.INI deleted, tampered, v1, malformed, another device's — and on
-    /// a signed file that repeats a key.
-    ///
-    /// **Canary (by hand).** Make the `_ if f == 0` arm `_ =>`
-    /// (always defaults): red on "NoSig did not latch".
+    /// Floor >= 1 latches on every way of losing the file, and on a repeated key.
     #[test]
     fn a_lost_signature_on_a_provisioned_device_latches() {
         assert_eq!(config_authority_decision(F::Provisioned(1), C::NoSig), D::LatchEstop(L::NoSig), "NoSig did not latch");
@@ -287,15 +212,7 @@ mod authority {
         assert_eq!(config_after_rejected(F::Provisioned(1)), Some(L::Ambiguous));
     }
 
-    /// **The oversized file**. A CONFIG.INI larger than the
-    /// boot reads was not verified at all: on a provisioned device it still
-    /// latches (the authority is gone), but the durable record and the log
-    /// say `TooLarge`, not a signature that failed, so it does not read as
-    /// tampering. The code is new (10): existing codes keep their numbers.
-    ///
-    /// **Canary.** Map `ConfigSigCheck::TooLarge` to
-    /// `AuthorityLoss::BadSignature` in `loss_of` (what a truncated read
-    /// used to produce): red on the first assertion.
+    /// `TooLarge` is code 10. Existing codes keep their numbers, so a truncated read does not look like a bad signature.
     #[test]
     fn an_oversized_file_latches_as_too_large_not_as_tampering() {
         assert_eq!(config_authority_decision(F::Provisioned(1), C::TooLarge), D::LatchEstop(L::TooLarge));
@@ -304,7 +221,6 @@ mod authority {
         assert_eq!(L::BadSignature.code(), 7);
     }
 
-    /// The durable record's `detail` codes are distinct and never 0.
     #[test]
     fn every_loss_has_its_own_nonzero_code() {
         let all = [L::NoIni, L::NoSig, L::Unprovisioned, L::V1, L::BadFormat, L::WrongDevice,

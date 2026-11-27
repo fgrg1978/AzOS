@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The x86_64 hypervisor primitives (`arch/x86_64/src/ext/hv`),
-//! checked on the host against independent oracles: the AMD APM / Linux
-//! `svm.h` offsets and exit codes, and the kernel's own x86 PTE builder.
-//!
-//! A wrong constant here is a silent `VMEXIT_INVALID` on hardware, with no
-//! message: each property below has a number from the manual, not one
-//! computed by the code under test. The AMD half (`svm`, `npt`) and the
-//! probe of both vendors (`probe_tests`); the Intel half is probe-only.
+//! Numbers come from the AMD APM, not from the code under test. A wrong one is a silent `VMEXIT_INVALID`.
 
 use azos_arch::hv::probe::{self, Choice, Kind, Status};
 use azos_arch::mmu::TableMem;

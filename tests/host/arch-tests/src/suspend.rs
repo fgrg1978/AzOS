@@ -1,17 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! System suspend on riscv64 (SBI `SUSP`) and x86_64 (ACPI S3): when the kernel
-//! may call the firmware, and why not.
-//!
-//! The SBI call loses the hart's context and resumes at a physical address with
-//! `satp` = 0, so a kernel that says "available" without a resume address
-//! suspends and never comes back. The x86 half is the opposite case: S3 needs
-//! the `\_S3` object of the DSDT, which only AML gives, so the answer is "not
-//! available" with the reason and never a guessed `SLP_TYP`.
+//! SBI suspend resumes at a physical address with `satp` = 0. Without a resume address the hart does not come back.
+//! S3's `SLP_TYP` is in the DSDT. There is no AML here, so the answer stays unavailable.
 
-// The two firmware files are pulled in by path at this level (an inline
-// module would move the `#[path]` base into directories that do not exist).
-// `x86_s3` reads the FADT as `super::acpi`, so the parser is `acpi` here.
 #[allow(dead_code)]
 #[path = "../../../../arch/riscv/src/firmware.rs"]
 mod rv_firmware;
@@ -64,16 +55,14 @@ mod rv {
         assert_eq!(system_suspend_available(V2, || 1, Some(0x8020_0000)), Ok(()));
     }
 
-    /// The kernel has no resume address yet. This pins that it does not claim
-    /// one: when the trampoline lands, the constant and this test move together.
+    /// When a trampoline lands, this constant and the test move together.
     #[test]
     fn the_kernel_names_no_entry_it_does_not_have() {
         assert_eq!(RESUME_ENTRY, None);
         assert_eq!(system_suspend_available(V2, || 1, RESUME_ENTRY), Err(SystemSuspendMissing::ResumeEntry));
     }
 
-    /// Off riscv64 there is no firmware and every call answers `NOT_SUPPORTED`
-    /// (the file's stand-in), which is what an SBI without the extension says.
+    /// Off riscv64 every call answers `NOT_SUPPORTED`, the same as an SBI without the extension.
     #[test]
     fn the_call_off_target_answers_not_supported() {
         assert_eq!(system_suspend(0x8020_0000, 0), ERR_NOT_SUPPORTED);
@@ -104,10 +93,7 @@ mod x86 {
         assert_eq!(s3_available(Some(&fadt(0, 0))), Err(SystemSuspendMissing::NoPm1Control));
     }
 
-    /// Everything the FADT can say is in order, and S3 is still not available:
-    /// `SLP_TYPa` is in the DSDT's `\_S3` package, and the kernel has no AML.
-    /// No FADT makes this `Ok`; when an interpreter exists the answer changes
-    /// here, in one place, with this test.
+    /// `SLP_TYPa` is in the DSDT's `\_S3` package. There is no AML.
     #[test]
     fn a_complete_fadt_still_needs_aml() {
         for flags in [0, 1 << 10, 1 << 8 | 1 << 10] {
@@ -115,7 +101,6 @@ mod x86 {
         }
     }
 
-    /// The FADT the parser reads off a real table feeds the same answer.
     #[test]
     fn a_parsed_table_gives_the_same_answer() {
         let mut t = vec![0u8; 244];

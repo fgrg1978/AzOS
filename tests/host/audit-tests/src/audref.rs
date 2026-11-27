@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The reference auditor's sink (`userspace/services/audref/src/sink.rs`, as
-//! it ships) over a security ring the kernel's own sealer pass writes
-//! (`azos_seclog::pass`, a TPM of the test's), its files read back by the
-//! forensic verifier `make seclog-verify` runs (`tools/forensic/seclog_verify`).
-//!
-//! **Canaries.** `audref-shares-klog-files-canary` (the files are logd's
-//! `KLOGn.TXT`): `the_auditors_files_verify_whole_against_the_tpm` red;
-//! `audref-resume-fresh-canary` (a restart always reads the ring afresh):
-//! `a_restart_writes_no_record_twice_and_skips_none` red; `canary-no-overrun`
-//! (the ring hands no reader its lap): the lapped auditor's test red.
+//! `audref-shares-klog-files-canary`: `the_auditors_files_verify_whole_against_the_tpm` red.
+//! `audref-resume-fresh-canary`: `a_restart_writes_no_record_twice_and_skips_none` red.
+//! `canary-no-overrun`: the lapped auditor's test red.
 
 use crate::sink::{Sink, MODULE};
 use azos_audit::Reader;
@@ -29,7 +22,6 @@ const CFG: Config = Config { hz: HZ, seal_s: 60, urgent_s: 5, urgent_per_day: 3,
 const KEEP: u8 = 4;
 const LIMIT: u64 = 64 * 1024;
 
-/// The volume: files by name.
 #[derive(Default)]
 struct Mem {
     files: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -67,12 +59,11 @@ impl Vol for &mut Mem {
 }
 
 impl Mem {
-    /// The files whose name begins with `stem`.
     fn of(&self, stem: &str) -> Vec<Vec<u8>> {
         self.files.iter().filter(|(n, _)| n.starts_with(stem.as_bytes())).map(|(_, b)| b.clone()).collect()
     }
 
-    /// The sequence numbers of the security lines, in file order of serials.
+    /// Security-line sequence numbers, files ordered by their first serial.
     fn security_seqs(&self) -> Vec<u64> {
         let mut files: Vec<(u64, &Vec<u8>)> = self
             .files
@@ -112,7 +103,6 @@ impl Mem {
     }
 }
 
-/// A boot's security ring, its producer the test.
 struct Ring {
     _mem: Vec<u64>,
     region: Region,
@@ -136,7 +126,7 @@ impl Ring {
     }
 }
 
-/// A TPM: the extend index and the counter, kept across boots.
+/// Extend index and counter, kept across boots.
 struct Tpm {
     anchor: Hash,
     counter: u64,
@@ -156,7 +146,6 @@ impl Hw for Tpm {
     }
 }
 
-/// One boot: its ring, the clock, what the producers copied, and the sealer.
 struct Boot {
     ring: Ring,
     now: u64,
@@ -186,8 +175,6 @@ fn publish(r: &Ring, ts: u64, k: u16, p: &[u8]) -> u64 {
 }
 
 impl Boot {
-    /// A boot: a fresh ring of `entries`, its anchor (the TPM's value now),
-    /// and its sealer.
     fn new(entries: u32, tpm: &Tpm, nonce: u64) -> Boot {
         let ring = Ring::new(entries);
         let a = azos_seclog::Anchor {
@@ -211,8 +198,6 @@ impl Boot {
         }
     }
 
-    /// A pass of the sealer, `secs` later: it folds what came, and seals
-    /// when it is due.
     fn pass(&mut self, tpm: &mut Tpm, secs: u64) {
         self.now += secs * HZ;
         let ring = self.ring.region.ring(0).unwrap();
@@ -227,7 +212,7 @@ impl Boot {
     }
 }
 
-/// A period's lines (the image's are in `.bss`).
+/// Leaked for the process: the image keeps this buffer in `.bss`.
 fn lines() -> &'static mut [u8; crate::sink::BATCH] {
     Box::leak(Box::new([0; crate::sink::BATCH]))
 }
@@ -236,9 +221,6 @@ fn anchored(tpm: &Tpm) -> Options {
     Options { tpm_anchor: Some(tpm.anchor), tpm_counter: Some(tpm.counter), ..Options::default() }
 }
 
-/// **The auditor's files are the security log, whole**: every record of the
-/// ring in its own files `SECn.TXT`, none in logd's, and the verifier finds
-/// the export intact against the TPM.
 #[test]
 fn the_auditors_files_verify_whole_against_the_tpm() {
     let mut tpm = Tpm { anchor: [0; 32], counter: 0 };
@@ -263,9 +245,6 @@ fn the_auditors_files_verify_whole_against_the_tpm() {
     assert!(r.summary.seals >= 2);
 }
 
-/// **A restart in the same boot writes no record twice and skips none**: the
-/// auditor resumes after its files' last record, and the export still
-/// verifies.
 #[test]
 fn a_restart_writes_no_record_twice_and_skips_none() {
     let mut tpm = Tpm { anchor: [0; 32], counter: 0 };
@@ -290,9 +269,6 @@ fn a_restart_writes_no_record_twice_and_skips_none() {
     assert_eq!(r.verdict, Verdict::Intact, "{}", seclog_verify::render(&r));
 }
 
-/// **A new boot starts behind a seam**: the files' last record is not the
-/// new ring's, so the auditor reads it from its oldest record, and the
-/// verifier sees two boots linked through the TPM.
 #[test]
 fn a_new_boot_is_read_from_its_first_record_behind_a_seam() {
     let mut tpm = Tpm { anchor: [0; 32], counter: 0 };
@@ -316,11 +292,6 @@ fn a_new_boot_is_read_from_its_first_record_behind_a_seam() {
     assert_eq!((r.verdict, r.summary.boots), (Verdict::Intact, 2), "{}", seclog_verify::render(&r));
 }
 
-/// **What the producers lap is the auditor's own loss, said where and how
-/// many**: the auditor writes `lapped from N count M` and reads on from the
-/// oldest record left. The chain declares the losses of logd alone, so the
-/// unchanged verifier reports exactly those records as missing with nobody
-/// declaring them: evidence, by its rules.
 #[test]
 fn a_lapped_auditor_says_which_records_and_the_verifier_reports_them_missing() {
     let mut tpm = Tpm { anchor: [0; 32], counter: 0 };
@@ -350,8 +321,6 @@ fn a_lapped_auditor_says_which_records_and_the_verifier_reports_them_missing() {
     assert_eq!(r.verdict, Verdict::Evidence);
 }
 
-/// **A write the volume refuses leaves the records in the ring**: the
-/// reader goes back, and the next period writes them, once.
 #[test]
 fn a_refused_write_is_written_again_and_once() {
     let mut tpm = Tpm { anchor: [0; 32], counter: 0 };
