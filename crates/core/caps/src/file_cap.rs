@@ -1,24 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `Cap<File>` naming a directory tree: authority for calls that change it.
-//!
-//! Create, remove, and rename require the directory strictly under the tree
-//! root (a grant on `/fat` cannot remove `/fat`). Truncate may name the root
-//! itself. `NODE_OPENAT` opens relative to that root and cannot leave it;
-//! a task with no tree opens nothing. [`ROOT_TREE_RESOURCE`] is the root
-//! `Cap<Dir>`. `READ` looks names up; a change needs `WRITE` on a covering tree.
-//!
-//! A tree is the same kind as an open file, with resource at or above
-//! [`TREE_RESOURCE_BASE`] (an index here, never a descriptor below `MAX_FDS`).
-//! FAT32 keeps no inode the VFS can name, so the tree is an absolute path
-//! interned once; the capability carries the index.
-//!
-//! Topology targets are refused when relative, containing `.` or `..`, longer
-//! than [`TREE_PATH_MAX`], or asking for anything but read and/or write (no
-//! `DUP`). `NODE_SUBDIR` mints a strict subdirectory into [`MINTED_BASE`]..,
-//! rights and warrant narrowed from the parent, freed when the last handle
-//! goes ([`tree_delta`]). A minted tree has neither `DUP` nor `TRANSFER`
-//! (lent only at spawn, `Role::Dir`).
+//! `Cap<File>` over a directory tree. Create, remove and rename stay strictly under the root. Truncate may name the root. `NODE_OPENAT` cannot leave it.
 
 use crate::cap::{targets, Cap, CapPerms};
 use azos_sync::SpinLock;
@@ -26,25 +8,19 @@ use azos_sync::SpinLock;
 /// First resource value that names a tree rather than a descriptor.
 pub const TREE_RESOURCE_BASE: u32 = 0x4000_0000;
 
-/// The tree rooted at `/`: always interned first, so its resource is a
-/// constant a ring-3 program can look up (`SYS_CAP_INFO` by type and
-/// resource) without knowing the order the topology interned the others in.
-/// A task holds it only if its signed row grants the target `/`; it is the
-/// task's root `Cap<Dir>` (Storage L12).
+/// Resource of the `/` tree, interned first. Held only when the signed row grants `/`.
 pub const ROOT_TREE_RESOURCE: u32 = azos_abi::invoke::ROOT_DIR_RESOURCE;
 const _: () = assert!(ROOT_TREE_RESOURCE == TREE_RESOURCE_BASE);
 
 /// Distinct trees the topology can name, across all tasks.
 pub const MAX_TREES: usize = 16;
 
-/// Trees tasks can mint beneath the ones they hold (Kconfig
-/// `FS_SUBDIR_CAP_SLOTS`; none without `FS_SUBDIR_CAPS`).
+/// Minted trees under the ones a task holds. None without `FS_SUBDIR_CAPS`.
 pub const MINT_SLOTS: usize = if azos_limits::FS_SUBDIR_CAPS { azos_limits::FS_SUBDIR_CAP_SLOTS as usize } else { 0 };
 
 /// The first index of the minted trees: the topology's come before it.
 pub const MINTED_BASE: usize = MAX_TREES;
 
-/// Entries of the table: the topology's, then the minted ones.
 const TABLE: usize = MAX_TREES + MINT_SLOTS;
 
 /// Longest tree root, in bytes (after normalisation).
@@ -60,16 +36,13 @@ struct Trees {
     count: usize,
     /// The minted entries in use, a bit per slot from [`MINTED_BASE`].
     minted: u64,
-    /// The references to each minted entry: the handles that name it, and a
-    /// mint's own while it grants one.
+    /// Handles naming the entry, plus the mint's own until that handle holds one.
     refs: [u32; MINT_SLOTS],
 }
 
 static TREES: SpinLock<Trees> = SpinLock::new(Trees::with_root());
 
 impl Trees {
-    /// The table with its first entry, the tree at `/`
-    /// ([`ROOT_TREE_RESOURCE`]).
     const fn with_root() -> Self {
         let mut paths = [[0u8; TREE_PATH_MAX]; TABLE];
         paths[0][0] = b'/';
@@ -78,21 +51,17 @@ impl Trees {
         Trees { paths, lens, count: 1, minted: 0, refs: [0; MINT_SLOTS] }
     }
 
-    /// The indices of the interned trees: the topology's, then the minted.
     fn live(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.count).chain((0..MINT_SLOTS).filter(|k| self.minted >> k & 1 != 0).map(|k| MINTED_BASE + k))
     }
 }
 
-/// Does `resource` name a tree rather than a descriptor?
 #[inline]
 pub const fn is_tree_resource(resource: u32) -> bool {
     resource >= TREE_RESOURCE_BASE
 }
 
-/// Components of an absolute path, `//` collapsed. `None` if relative or if a
-/// component is `.` or `..` (not resolved here: FAT32 directories carry `..`).
-/// A trailing `/` is allowed.
+/// `None` when relative or a component is `.` or `..`. FAT32 directories carry `..`, so those are not resolved here.
 fn components(path: &[u8]) -> Option<impl Iterator<Item = &[u8]> + Clone> {
     if path.first() != Some(&b'/') { return None; }
     let it = path.split(|&b| b == b'/').filter(|c| !c.is_empty());
@@ -100,16 +69,12 @@ fn components(path: &[u8]) -> Option<impl Iterator<Item = &[u8]> + Clone> {
     Some(it)
 }
 
-/// Is `path` a path the tree calls accept from ring 3: absolute, with no
-/// `.`/`..` component?
+/// Absolute, and no `.` or `..` component.
 pub fn path_is_plain(path: &[u8]) -> bool {
     components(path).is_some()
 }
 
-/// Does the tree rooted at `root` cover `path`? `strict`: `path` must lie
-/// under the root (an entry of the tree); otherwise the root itself counts
-/// too. Component-wise, so `/fatx` is not under `/fat`. A path that is not
-/// plain is covered by nothing.
+/// `strict` requires `path` strictly under `root`. Component-wise, so `/fatx` is not under `/fat`. A path that is not plain is covered by nothing.
 pub fn tree_covers_path(root: &[u8], path: &[u8], strict: bool) -> bool {
     let (Some(mut r), Some(mut p)) = (components(root), components(path)) else {
         return false;
@@ -125,8 +90,7 @@ pub fn tree_covers_path(root: &[u8], path: &[u8], strict: bool) -> bool {
     }
 }
 
-/// Normalise a topology target into `out`: `//` collapsed, no trailing `/`
-/// (`/` alone for the root). `None` for a target this module refuses.
+/// Collapse `//` and drop a trailing `/`. `None` when the target is refused.
 fn normalise(target: &[u8], out: &mut [u8; TREE_PATH_MAX]) -> Option<usize> {
     let comps = components(target)?;
     let mut n = 0usize;
@@ -144,8 +108,7 @@ fn normalise(target: &[u8], out: &mut [u8; TREE_PATH_MAX]) -> Option<usize> {
     Some(n)
 }
 
-/// Root path of the tree `resource` names, written to `out`. `None` if it is
-/// not an interned tree. This is the directory an open is made beneath.
+/// Root of `resource` into `out`, or `None` if it is not an interned tree.
 pub fn tree_path(resource: u32, out: &mut [u8; TREE_PATH_MAX]) -> Option<usize> {
     if !is_tree_resource(resource) { return None; }
     let i = (resource - TREE_RESOURCE_BASE) as usize;
@@ -157,9 +120,7 @@ pub fn tree_path(resource: u32, out: &mut [u8; TREE_PATH_MAX]) -> Option<usize> 
     Some(n)
 }
 
-/// Intern `target` and return its resource, or `None` when the target is
-/// refused or the table is full. The same tree named twice (by two tasks,
-/// or spelt `/fat/` and `/fat`) is one entry.
+/// Intern `target`. The same path is one entry. `None` if refused or the table is full.
 pub fn tree_resource(target: &[u8]) -> Option<u32> {
     let mut norm = [0u8; TREE_PATH_MAX];
     let n = normalise(target, &mut norm)?;
@@ -177,11 +138,8 @@ pub fn tree_resource(target: &[u8]) -> Option<u32> {
     Some(TREE_RESOURCE_BASE + i as u32)
 }
 
-/// Intern `path` as a minted tree and return its resource with one reference
-/// held for the caller (an existing entry, or a new one in the minted region).
-/// Give it back with [`tree_put`] once the minted handle holds its own, or the
-/// mint failed. `None` if the region is full, `FS_SUBDIR_CAPS` is off, or the
-/// path is refused.
+/// Intern a minted tree and hold one reference for the caller. Give it back with [`tree_put`] once the handle holds its own, or the mint failed.
+/// `None` if the region is full, `FS_SUBDIR_CAPS` is off, or the path is refused.
 pub fn mint_tree(path: &[u8]) -> Option<u32> {
     let mut norm = [0u8; TREE_PATH_MAX];
     let n = normalise(path, &mut norm)?;
@@ -203,10 +161,7 @@ pub fn mint_tree(path: &[u8]) -> Option<u32> {
     Some(TREE_RESOURCE_BASE + i as u32)
 }
 
-/// A reference to the minted tree `resource` came (`d = 1`) or went
-/// (`d = -1`). Freed at zero, so [`mint_tree`] may reuse the entry. Called
-/// from every slot write or clear, O(1) under this table's lock (innermost:
-/// nothing else is taken). Other resources are ignored. Canary
+/// `d = 1` a reference arrived, `d = -1` one left. Freed at zero. This lock is innermost.
 /// `minted-tree-never-freed-canary`: an entry is never freed.
 pub fn tree_delta(resource: u32, d: i32) {
     if !is_minted_resource(resource) {
@@ -235,10 +190,7 @@ pub const fn is_minted_resource(resource: u32) -> bool {
     resource >= TREE_RESOURCE_BASE + MINTED_BASE as u32 && resource < TREE_RESOURCE_BASE + TABLE as u32
 }
 
-/// The set of interned trees that cover `path`, as a bit per tree index
-/// (bit `i` = resource `TREE_RESOURCE_BASE + i`). Taken under the table's
-/// lock and returned by value, so a caller then asks its capability table
-/// without holding this one.
+/// Bit `i` is the tree at `TREE_RESOURCE_BASE + i`. Returned by value so the caller can take the cap table next.
 pub fn trees_covering(path: &[u8], strict: bool) -> u64 {
     let t = TREES.lock();
     let mut mask = 0u64;
@@ -251,15 +203,10 @@ pub fn trees_covering(path: &[u8], strict: bool) -> u64 {
     mask
 }
 
-/// The tmpfs the rows' private scratch directories are in
-/// (`azos_topology::builder::SCRATCH_ROOT`, Kconfig `SHARED_TMP` off).
+/// Private scratch root. Unused while `SHARED_TMP` is on.
 pub const SCRATCH_ROOT: &[u8] = b"/tmp";
 
-/// Is `path`, reached through a directory rooted at `root`, inside a row's
-/// private scratch (beneath [`SCRATCH_ROOT`]) from above it, such as through
-/// the read-only root? Then only a task holding a tree at or beneath
-/// [`SCRATCH_ROOT`] that covers `path` reaches it ([`scratch_trees_covering`]):
-/// its own scratch, or the component manager's `/tmp`. Canary
+/// `path` is under [`SCRATCH_ROOT`] and `root` is not, so only a scratch tree may reach it.
 /// `scratch-reach-canary`: never.
 pub fn scratch_guarded(root: &[u8], path: &[u8]) -> bool {
     !azos_limits::SHARED_TMP
@@ -281,21 +228,15 @@ pub fn scratch_trees_covering(path: &[u8]) -> u64 {
     mask
 }
 
-/// The subtree of the boot volume the package installer owns: its staged
-/// packages, its journal, the index slot and the floors beside it, the
-/// snapshot-delete request the kernel reads at boot, the source rows with the
-/// pins. The installer's row grants a tree rooted exactly here.
+/// Installer subtree. Its row grants a tree rooted exactly here.
 pub const PKG_STAGE_ROOT: &[u8] = b"/fat/PKG";
 
-/// Same FAT 8.3 name: ASCII-uppercased, trailing dot with an empty extension
-/// dropped (`component_to_83`), so `pkg`, `Pkg` and `PKG.` are `PKG`.
+/// FAT 8.3 fold: ASCII case and a trailing dot with an empty extension (`pkg`, `Pkg` and `PKG.` match).
 fn same_fat_name(a: &[u8], b: &[u8]) -> bool {
     let trim = |c: &[u8]| -> usize { if c.last() == Some(&b'.') { c.len() - 1 } else { c.len() } };
     a[..trim(a)].eq_ignore_ascii_case(&b[..trim(b)])
 }
 
-/// [`tree_covers_path`] for a root and a path on the FAT volume, whose names
-/// the volume folds ([`same_fat_name`]).
 fn fat_tree_covers_path(root: &[u8], path: &[u8]) -> bool {
     let (Some(mut r), Some(mut p)) = (components(root), components(path)) else { return false };
     loop {
@@ -308,20 +249,15 @@ fn fat_tree_covers_path(root: &[u8], path: &[u8]) -> bool {
     }
 }
 
-/// May a tree rooted at `path` be minted with `WRITE`? Not at or beneath
-/// [`PKG_STAGE_ROOT`] with Kconfig `FS_PKG_DIR_RESERVED`: that subtree is
-/// changed by the installer's row alone, and a tree minted there would be the
-/// same by another name. Canary `minted-pkg-write-canary`: it may.
+/// Not at or beneath [`PKG_STAGE_ROOT`] when `FS_PKG_DIR_RESERVED`. A minted tree there would be the installer tree under another name.
+/// Canary `minted-pkg-write-canary`: it may.
 pub fn mint_may_write(path: &[u8]) -> bool {
     !azos_limits::FS_PKG_DIR_RESERVED
         || cfg!(feature = "minted-pkg-write-canary")
         || !fat_tree_covers_path(PKG_STAGE_ROOT, path)
 }
 
-/// [`trees_covering`] for a change. With `FS_PKG_DIR_RESERVED`, a path at or
-/// under [`PKG_STAGE_ROOT`] is covered only by a tree rooted there or deeper,
-/// so a wider tree (`/fat`) cannot rewrite the installer's state. Reads are
-/// not restricted.
+/// With `FS_PKG_DIR_RESERVED`, a path under [`PKG_STAGE_ROOT`] is covered only by a tree rooted there or deeper.
 pub fn trees_covering_for_write(path: &[u8], strict: bool) -> u64 {
     let mut mask = trees_covering(path, strict);
     if !reserved_change(path) {
@@ -337,27 +273,20 @@ pub fn trees_covering_for_write(path: &[u8], strict: bool) -> u64 {
     mask
 }
 
-/// Is a change at `path` one only the installer's trees cover
-/// ([`trees_covering_for_write`])?
 fn reserved_change(path: &[u8]) -> bool {
     azos_limits::FS_PKG_DIR_RESERVED
         && !cfg!(feature = "reserved-subtree-canary")
         && fat_tree_covers_path(PKG_STAGE_ROOT, path)
 }
 
-/// Is entry `i`, rooted at `root`, one of the installer's trees? A minted
-/// tree is the installer's by no row: it never covers a change there,
-/// whatever its path. Canary `minted-pkg-write-canary`: it covers as a
-/// topology tree at that path does.
+/// A minted tree never covers a change under the package root.
+/// Canary `minted-pkg-write-canary`: it covers as a topology tree at that path does.
 fn installers(i: usize, root: &[u8]) -> bool {
     fat_tree_covers_path(PKG_STAGE_ROOT, root) && (i < MINTED_BASE || cfg!(feature = "minted-pkg-write-canary"))
 }
 
-/// Does `resource` still cover `path` the way the covering mask said?
-/// A topology entry is never freed, so its bit stands. A minted entry may
-/// have been reused, so it is checked again under the caller's cap-table lock
-/// (a handle there pins it). Canary `stale-mask-canary`: the bit stands for
-/// a minted tree too.
+/// A topology bit stands. A minted entry may have been reused, so recheck it under the caller's cap-table lock.
+/// Canary `stale-mask-canary`: the bit stands for a minted tree too.
 pub fn still_covers(resource: u32, path: &[u8], strict: bool, write: bool) -> bool {
     if !is_minted_resource(resource) || cfg!(feature = "stale-mask-canary") {
         return true;
@@ -371,7 +300,6 @@ pub fn still_covers(resource: u32, path: &[u8], strict: bool, write: bool) -> bo
     tree_covers_path(root, path, strict) && !(write && reserved_change(path) && !installers(i, root))
 }
 
-/// Is `resource` a tree whose bit is set in `mask` (from [`trees_covering`])?
 #[inline]
 pub const fn tree_in(resource: u32, mask: u64) -> bool {
     if !is_tree_resource(resource) { return false; }
@@ -379,10 +307,7 @@ pub const fn tree_in(resource: u32, mask: u64) -> bool {
     i < TABLE as u32 && mask & (1 << i) != 0
 }
 
-/// Mint a tree `Cap<File>` for `target` into `tid`.
-///
-/// Refused for a target [`tree_resource`] refuses, a full table, or `perms`
-/// other than read and/or write.
+/// Mint a tree `Cap<File>` for `target` into `tid`. `None` when the target is refused, the table is full, or `perms` is not read and/or write.
 pub fn file_tree_grant_cap(tid: u32, target: &str, perms: CapPerms) -> Option<Cap<targets::File>> {
     let bits = perms.bits();
     if bits == 0 || bits & !CapPerms::RW.bits() != 0 {

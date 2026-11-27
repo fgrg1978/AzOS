@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A kernel object made on first use, outside every lock: the first caller
-//! allocates and zeroes it, a concurrent one waits for that to finish with
-//! no lock held, and later ones read one pointer. For tables too large to
-//! zero under a spinlock's hold bound.
+//! Made on first use, outside every lock. A concurrent first caller waits with no lock held. For tables too large to zero under a spinlock's hold bound.
 
 use core::ptr::{null_mut, write_bytes};
 use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
@@ -22,17 +19,12 @@ impl<T> OnceObj<T> {
         Self { state: AtomicU8::new(EMPTY), p: AtomicPtr::new(null_mut()) }
     }
 
-    /// The object, made from `alloc` (zeroed here) if it is not yet; null
-    /// when `alloc` refused, and the next call tries again. Never call it
-    /// with a spinlock held or from an interrupt handler: a concurrent first
-    /// use waits for the maker.
+    /// Null if `alloc` refused. The next call tries again. Never with a spinlock held or from an IRQ: a concurrent first use waits.
     pub fn get(&self, alloc: impl FnOnce() -> *mut T) -> *mut T {
         self.get_with(alloc, |_| {})
     }
 
-    /// [`Self::get`] with `init` run on the zeroed object before it is
-    /// published, for a table whose empty state is not all-zero. It writes
-    /// each element in place: a whole-table value would be built on the stack.
+    /// [`get`](Self::get), then `init` on the zeroed object before publish. In place: a whole-table value would sit on the stack.
     pub fn get_with(&self, alloc: impl FnOnce() -> *mut T, init: impl FnOnce(*mut T)) -> *mut T {
         loop {
             match self.state.load(Ordering::Acquire) {
@@ -58,19 +50,15 @@ impl<T> OnceObj<T> {
         }
     }
 
-    /// The object if it is made, null otherwise.
     pub fn peek(&self) -> *mut T {
         if self.state.load(Ordering::Acquire) == READY { self.p.load(Ordering::Relaxed) } else { null_mut() }
     }
 }
 
-// SAFETY: the pointer is published once with Release and read with Acquire;
-// what it points to is guarded by its user's own lock.
+// SAFETY: the pointer is published once with Release and read with Acquire; what it points to is guarded by its user's own lock.
 unsafe impl<T> Sync for OnceObj<T> {}
 
-/// A large array reached through a pointer, made by [`OnceObj`], that a lock's
-/// guarded state holds: the guard derefs to the array as an inline one did.
-/// The pointer is set before the first deref (the table's `lock`).
+/// Pointer to a large array a lock guard derefs. Set before the first deref.
 pub struct ArrPtr<A>(*mut A);
 
 impl<A> ArrPtr<A> {

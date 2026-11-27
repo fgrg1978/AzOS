@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The version of the CAPS.TOML surface: `format` is the major
-//! (`CAPS_FORMAT_MAX`), `format_minor` the minor (`CAPS_FORMAT_MINOR`). A
-//! later major is refused by name; a later minor is read with the unknown
-//! keys marked `opt_` (one plain scalar each) skipped and every other unknown
-//! key refused; the reader's own version is read exactly. The versions are
-//! computed from the constants, so a bump keeps every case.
+//! `format` is the major (`CAPS_FORMAT_MAX`), `format_minor` the minor (`CAPS_FORMAT_MINOR`). A later major is refused by name.
+//! A later minor skips one plain `opt_` scalar and refuses every other unknown key. The reader's own version is read exactly, from the constants.
 
 use crate::topo_rows::{parse_with, SCHED};
 use azos_topology::emit::{emit_caps, emit_sched};
@@ -27,8 +23,7 @@ fn parsed(caps: &str) -> Result<Vec<String>, ParseError> {
     r.map(|()| t.tasks().iter().map(|t| String::from_utf8_lossy(t.name.as_bytes()).into_owned()).collect())
 }
 
-/// **Canary** `topo-major-newer-canary`: the later major is read as if it
-/// were the reader's, and every assertion here goes red.
+/// Canary `topo-major-newer-canary`: the later major is read as if it were the reader's, and every assertion here goes red.
 #[test]
 fn a_newer_major_is_refused_by_name() {
     let next = CAPS_FORMAT_MAX as u16 + 1;
@@ -41,7 +36,6 @@ fn a_newer_major_is_refused_by_name() {
         assert_eq!((e.surface, e.reader, e.record.major), (SURFACE, VERSION_OF, major), "{caps}");
         assert!(e.newer());
         assert!(format!("{e}").starts_with("topology format "), "{e}");
-        // The loader reads the binding first: the same refusal, before any row.
         assert_eq!(parse_binding(caps.as_bytes()), Err(ParseError::FormatTooNew(e)));
         // The flight-recorder word: step 4 (parse), file 1 (CAPS), the file's major.
         let r = SignedRefusal::Parse(SignedFile::Caps, ParseError::FormatTooNew(e));
@@ -50,8 +44,7 @@ fn a_newer_major_is_refused_by_name() {
     assert_eq!(parsed(&format!("format = {CAPS_FORMAT_MAX}\n[task.A.ELF]\ncaps = []\n")), Ok(vec!["A.ELF".into()]));
 }
 
-/// **Canary** `topo-minor-exact-canary`: a later minor is read as the
-/// reader's own, and the `opt_` keys are refused.
+/// Canary `topo-minor-exact-canary`: a later minor is read as the reader's own, and the `opt_` keys are refused.
 #[test]
 fn a_newer_minor_skips_an_unknown_opt_key() {
     let body = "opt_colour = \"blue\"\n\
@@ -60,7 +53,6 @@ fn a_newer_minor_skips_an_unknown_opt_key() {
                 [operator]\nopt_note = \"x\"\n\
                 [task.B.ELF]\ncaps = []\n";
     assert_eq!(parsed(&newer_minor(body)), Ok(vec!["A.ELF".into(), "B.ELF".into()]));
-    // The rows read are the ones without the keys.
     let plain = "[task.A.ELF]\ncaps = []\n[device.m]\nmatch = \"virtio:2\"\n[operator]\n[task.B.ELF]\ncaps = []\n";
     let with: &'static str = Box::leak(newer_minor(body).into_boxed_str());
     let without: &'static str = Box::leak(exact(plain).into_boxed_str());
@@ -71,8 +63,7 @@ fn a_newer_minor_skips_an_unknown_opt_key() {
     assert_eq!(parse_binding(with.as_bytes()).map(|b| (b.format, b.minor)), Ok((CAPS_FORMAT_MAX, CAPS_FORMAT_MINOR + 1)));
 }
 
-/// **Canary** `topo-minor-unmarked-canary`: an unknown key without the mark
-/// is skipped under a later minor, and the scalar cases go red.
+/// Canary `topo-minor-unmarked-canary`: an unknown key without the mark is skipped under a later minor, and the scalar cases go red.
 #[test]
 fn a_newer_minor_refuses_an_unmarked_unknown_key() {
     let task = |line: &str| format!("[task.A.ELF]\ncaps = []\n{line}\n");
@@ -88,11 +79,9 @@ fn a_newer_minor_refuses_an_unmarked_unknown_key() {
     ] {
         assert_eq!(parsed(&newer_minor(&body)), Err(ParseError::UnknownField), "{body}");
     }
-    // A known key with an unknown item in its value: refused, the grant is not read.
     let caps = task("caps = [ { kind = \"endpoint\", target = \"term\", perm = \"r\", scope = \"all\" } ]");
     assert_eq!(parsed(&newer_minor(&caps)), Err(ParseError::UnknownField), "{caps}");
-    // Everything else a minor cannot add is refused as at the reader's version:
-    // a section needs a new major.
+    // A section needs a new major.
     for body in [
         "[gadget.x]\nopt_size = 1\n".to_string(),
         task("place = \"elsewhere\""),
@@ -105,8 +94,7 @@ fn a_newer_minor_refuses_an_unmarked_unknown_key() {
     }
 }
 
-/// **Canary** `topo-opt-nonscalar-canary`: an `opt_` key is skipped whatever
-/// its value.
+/// Canary `topo-opt-nonscalar-canary`: an `opt_` key is skipped whatever its value.
 #[test]
 fn a_newer_minor_refuses_an_opt_key_that_is_not_one_scalar() {
     for line in [
@@ -122,7 +110,6 @@ fn a_newer_minor_refuses_an_opt_key_that_is_not_one_scalar() {
     }
 }
 
-/// A key this build leaves out by Kconfig stays refused under any minor.
 #[cfg(not(feature = "effect-freshness"))]
 #[test]
 fn a_key_this_build_leaves_out_is_refused_under_a_newer_minor() {
@@ -132,8 +119,7 @@ fn a_key_this_build_leaves_out_is_refused_under_a_newer_minor() {
     }
 }
 
-/// **Canary** `topo-same-lax-canary`: the reader's own version skips an
-/// `opt_` key, and the refusals go red.
+/// Canary `topo-same-lax-canary`: the reader's own version skips an `opt_` key, and the refusals go red.
 #[test]
 fn the_same_version_is_read_exactly() {
     let current = [exact(""), format!("format = {CAPS_FORMAT_MAX}\n")];
@@ -143,14 +129,11 @@ fn the_same_version_is_read_exactly() {
             assert_eq!(parsed(&format!("{head}{body}")), Err(ParseError::UnknownField), "{head}{body}");
         }
     }
-    // Nothing comes before the version line of the reader's major.
     assert_eq!(parsed(&format!("colour = 1\nformat = {CAPS_FORMAT_MAX}\n")), Err(ParseError::UnknownField));
-    // A file with no version line is the reader's own version.
     assert_eq!(parsed("colour = 1\n[task.A.ELF]\ncaps = []\n"), Err(ParseError::UnknownField));
     assert_eq!(parsed("[task.A.ELF]\nlabel = \"x\"\n"), Err(ParseError::UnknownField));
 }
 
-/// A format older than 1.0 is refused with one error, whatever the file holds.
 #[test]
 fn an_older_format_is_refused() {
     for caps in ["format = 0\n[task.A.ELF]\ncaps = []\n", "format = 0\nformat_minor = 1\n", "format = 0\ncolour = 1\n"] {
@@ -159,7 +142,6 @@ fn an_older_format_is_refused() {
     }
 }
 
-/// `format_minor` is one line after `format` and an unsigned number.
 #[test]
 fn the_minor_follows_the_major() {
     let max = CAPS_FORMAT_MAX;
@@ -177,8 +159,6 @@ fn the_minor_follows_the_major() {
     assert_eq!(parse_binding(b"").map(|b| (b.format, b.minor)), Ok((1, 0)));
 }
 
-/// The emitter writes both lines, and the file reads back at the reader's
-/// version.
 #[test]
 fn the_emitter_writes_the_reader_version() {
     let mut t = Box::new(Topology::empty());

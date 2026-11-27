@@ -1,23 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The io_ring SQ poller task (`crates/core/ipc/src/io_ring.rs`, "SQ polling").
-//!
-//! One kernel task per polled ring, created by the pass that ran the ring's
-//! `OP_SQPOLL_START` (so only for an owner whose topology row declares
-//! `sqpoll_idle_ms`), at the owner's priority. It loops over
-//! `io_ring_sqpoll_pass`: while entries keep arriving it passes and yields;
-//! after `idle_ms` of an empty queue it parks through the
-//! `io_ring_sqpoll_prepare_park` handshake and blocks until a wake-up submit,
-//! the earliest parked timer's deadline, or — while a notify wait is parked —
-//! one millisecond, the cadence at which it re-looks at the word (the notify
-//! primitive's wake does not reach it). When its ring is destroyed, or its
-//! owner exits, the destroy wakes it, its pass reads `Gone`, it prints its
-//! counters and exits.
-//!
-//! Authority is not this module's: every entry of every pass is decided by
-//! `run_pass` exactly as a submitted one is (see `io_ring.rs`).
-//!
-//! Kernel only: the host suites drive the ring-side API directly.
+//! One kernel task per polled ring, at the owner's priority, only when the topology row declares `sqpoll_idle_ms`. It passes while entries arrive. After `idle_ms` of an empty queue it parks until a submit, the earliest parked timer, or one millisecond while a notify wait is parked. The notify wake does not reach it.
+//! When the ring is destroyed or the owner exits, the pass reads `Gone`. Every entry is decided by `run_pass`, the same as a submitted one.
 
 use azos_time::{now, TIMER_FREQ};
 use azos_ipc::io_ring::{self, SqpollHooks, SqpollPark, SqpollPass};

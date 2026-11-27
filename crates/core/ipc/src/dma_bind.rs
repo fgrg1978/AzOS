@@ -1,36 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The memory a ring-3 driver's device reaches (`DEVICE_DMA_MAP`,
-//! `DEVICE_DMA_UNMAP`): the kernel's table of `azos_dma::bind` bindings, each a
-//! ring-3 Contig object pinned by a kernel reference and mapped in the domain
-//! of the device a `Device` capability names.
-//!
-//! The kernel answers the domain of a device and how to stop one
-//! ([`set_hooks`]): the boot knows the IOMMU, the PCI functions and the
-//! virtio transports, this crate does not. A binding ends by the driver's
-//! unmap or the driver's exit ([`release_all`], first in the exit's release
-//! order after the interrupt lines, so the frames are out of the domain
-//! before the task's own references go).
-//!
-//! * Only behind a translating IOMMU domain does the device reach the bound
-//!   pages and nothing else. A device no IOMMU confines is given memory only
-//!   where the build accepts that ring 3 is then kernel-trust
-//!   ([`Hooks::unconfined`], Kconfig `DMA_RING3_WITHOUT_IOMMU`), and each
-//!   such binding is recorded (`Rule::Ring3Dma`).
-//! * At an unconfined device's unmap or exit the device is stopped first: its
-//!   frames go back only once it is shown stopped. One that cannot be is
-//!   *parked*: the pages stay pinned, the device stays booked, and it gets no
-//!   new binding, so a crash loop keeps one object's worth, not one per crash.
-//! * A map whose flush the unit did not confirm (`DmaError::MaybeMapped`) may
-//!   have left the object in the domain: it is pinned, parked and counted at
-//!   once, and the driver is answered `Kept`.
-//! * A binding books its device with the bus as a mapped register window does
-//!   (`hwbus::claim_user_window`), for as long as the device may reach it.
-//! * A binding is the thread's that made it, as an interrupt line's is; a
-//!   process holds at most a quarter of the table, whatever its threads.
-//! * A binding keeps the domain it was mapped through and is unmapped from
-//!   it: the kernel hands an IOMMU domain out to ring 3 only empty or already
-//!   ring 3's, so looking it up again at the end would find none.
+//! Frames of an unconfined device go back only after it is shown stopped. If it cannot be, the binding is parked: pages stay pinned and it gets no new binding.
+//! `DmaError::MaybeMapped` is parked at once and the driver is answered `Kept`. Unmap uses the domain stored on the binding. Looking it up again would find none.
+//! A process holds at most a quarter of the table.
 
 use azos_dma::bind::{self, Binding, BindError, Table, Taken};
 pub use azos_dma::Direction;

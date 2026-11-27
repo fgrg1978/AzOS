@@ -1,42 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What other crates keep per task, told at the task's lifecycle points.
-//!
-//! The crates that keep it (`azos_ipc`'s capability tables and mapping
-//! records, the driver supervisor, the introspection tree) depend on this one,
-//! so the scheduler reaches them through functions the kernel installs once at
-//! boot: one [`TaskHooks`], every field given, so an installer cannot leave a
-//! lifecycle point out. Before the install each point is a no-op (an early
-//! boot or a host test has no subscriber).
-//!
-//! The six are copied into one `ro_after_init` static: a call site loads its
-//! function at a fixed offset from one base, as each separate hook did, with
-//! no pointer to chase.
+//! Lifecycle points the kernel installs once. Before that each call is a no-op.
+//! One `ro_after_init` slot per point: the call site loads a fixed offset, no pointer chase.
 
 use azos_common::hook::Hook;
 
-/// The lifecycle points and the function each one calls.
 pub struct TaskHooks {
-    /// A task exits, with its TID, from `task_exit_with_code` before its
-    /// address space goes: everything it held is released.
+    /// Before the address space goes.
     pub exit: fn(u32),
-    /// An exec's commit, with the process's TID and the page-table root of the
-    /// space it leaves (0: none), once the task has the new image and before
-    /// the old address space is destroyed: what names the old image's page
-    /// tables is forgotten.
+    /// `(tid, old_root)`. `old_root` 0 means none. Before the old space is destroyed.
     pub exec: fn(u32, usize),
-    /// An exec'ing thread takes its process's identity from the leader
-    /// (`exec_take_over`), `(from_idx, to_idx, tid)`, with interrupts off and
-    /// before the TID swap: what is kept per pool slot moves with it.
+    /// `(from_idx, to_idx, tid)`. Interrupts off, before the TID swap.
     pub identity: fn(usize, usize, u32),
-    /// A pool slot's row of the task list changed (`task_row_at`). Called with
-    /// interrupts off and under the pool lock at some sites: it takes no lock
-    /// and does not wait. `None` when nothing shows the task list.
+    /// Interrupts off, sometimes under the pool lock: takes no lock and does not wait.
     pub view: Option<fn(usize)>,
-    /// The exiting task's TID, after its address space is torn down and
-    /// before its exit notice.
+    /// After the address space is gone, before the exit notice.
     pub exit_late: fn(u32),
-    /// A fork, `(parent_tid, child_tid)`, before the child can run.
+    /// `(parent_tid, child_tid)`, before the child can run.
     pub fork: fn(u32, u32),
 }
 
@@ -60,14 +40,12 @@ static SLOTS: Slots = Slots {
     fork: Hook::new("TaskHooks::fork"),
 };
 
-/// The view hook a kernel installs: none when its task list has no pages
-/// (`admin_pages == 0`), so a kernel with nothing to publish pays no call at
-/// each change of a slot.
+/// `None` when `admin_pages == 0`: nothing to publish, so a slot change pays no call.
 pub const fn view_hook(admin_pages: usize, f: fn(usize)) -> Option<fn(usize)> {
     if admin_pages == 0 && !cfg!(feature = "view-hook-always-canary") { None } else { Some(f) }
 }
 
-/// Install the lifecycle hooks. Once, during boot, before the seal.
+/// Once, during boot, before the seal.
 pub fn install_task_hooks(h: &'static TaskHooks) {
     SLOTS.exit.set(h.exit);
     SLOTS.exec.set(h.exec);

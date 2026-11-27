@@ -1,22 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_mm` — the page allocator only.
-//!
-//! **WHY this exists.** `crates/core/ipc/src/io_ring.rs` allocates one physical
-//! page per ring and dereferences it as `*mut IoRing`. The real
-//! `azos_mm::pmm` manages the board's physical bitmap and cannot run on
-//! the host, so the `#[path]` trick stops at `alloc_page()`.
-//!
-//! **What this is for.** The property under test in `io_ring_release_all` is
-//! not *which* physical page is used — it is **whether the page is freed, and
-//! whether it is freed before or after the in-flight submit pass ends**. A
-//! counting allocator answers exactly that: `shim_free_count(addr)` proves
-//! "freed exactly once, and not one instruction earlier". Pages come from a
-//! 4 KiB-aligned static pool so the ring's atomics are properly aligned and
-//! the module's real writes land in real memory.
-//!
-//! Pulled in under the name `azos_mm` via a Cargo dependency rename. The
-//! kernel never sees it.
+//! Counting page allocator. The real bitmap cannot run on the host. `shim_free_count` says whether a page was freed, and when, not which page.
 
 use std::cell::UnsafeCell;
 use std::sync::Mutex;
@@ -29,7 +13,6 @@ pub mod addr {
     #[inline]
     pub fn virt_to_phys(va: usize) -> usize { va }
 
-    /// Same surface `io_ring.rs` uses: `PhysAddr::new` / `as_usize`.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub struct PhysAddr(usize);
 
@@ -49,7 +32,6 @@ pub mod addr {
 /// disagrees with (`memobj.rs`'s notify-word test).
 #[cfg(not(feature = "page-16k"))]
 pub const PAGE_SIZE: usize = 4096;
-/// See the 4 KiB arm.
 #[cfg(feature = "page-16k")]
 pub const PAGE_SIZE: usize = 16384;
 /// `MAX_IO_RINGS` is 16; a couple spare so exhaustion tests hit the ring
@@ -258,8 +240,6 @@ pub mod cow {
         }
     }
 }
-
-// ── Test-only observability ────────────────────────────────────────────────
 
 pub fn shim_reset() {
     cow::shim_clear();

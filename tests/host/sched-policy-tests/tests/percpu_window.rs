@@ -1,31 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! **No code reads the hart id and then a per-hart table with interrupts on.**
-//!
-//! `current_cpu_id()` (or `ARCH.hart_id()`, `percpu_id()`, `this_cpu()`) is one
-//! step, the table read the id indexes is another; with interrupts on, a tick
-//! between them can move the task to another hart and the second step then
-//! answers for the hart the task left (found as a kernel page fault
-//! copying to a user VA; the front `percpu-hazard-b` audited the rest of the
-//! tree, its table is in the commit that added this file).
-//!
-//! This is the lexical lint over the files that audit covered. A read of the
-//! hart id in them is accepted when, in its enclosing function,
-//!
-//! - a mask (`disable_all`, `irq_off`, `IrqOff::new`, `critical_section`,
-//!   `lock_irqsave`, `with_cpu`, `cli`, `irq_save`) comes
-//!   before it and no `restore` closes that mask before the read; or
-//! - a `percpu-hint:` comment says why a stale id is harmless there (a
-//!   placement hint, a statistic, a context that already runs with interrupts
-//!   off or cannot move). The tag goes in the function's body or in the
-//!   comment block right above its signature, and carries a reason.
-//!
-//! Not scanned, by design: `kernel/` (trap and interrupt entries, the boot, the
-//! smokes and ktests run with interrupts off, on the boot hart before the
-//! scheduler or pinned; the audit table lists each site), `crates/core/sched/
-//! src/scheduler/` (the front `percpu-accessor-race` owns it) and the ISA crates'
-//! boot and hypervisor code but x86_64's. A new file of the scanned crates is
-//! picked up by its directory.
+//! No code reads the hart id and then a per-hart table with interrupts on. A tick between the two steps moves the task, and the table read answers for the hart it left.
+//! A read is accepted when a mask (`disable_all`, `irq_off`, `IrqOff::new`, `critical_section`, `lock_irqsave`, `with_cpu`, `cli`, `irq_save`) is still open, or a `percpu-hint:` comment says a stale id is harmless. The tag sits in the function body or the comment block above the signature.
+//! Not scanned: `kernel/`, `crates/core/sched/src/scheduler/`, and the ISA crates' boot and hypervisor code except x86_64. A new file in a scanned crate is picked up by its directory.
 
 use std::fs;
 use std::path::Path;

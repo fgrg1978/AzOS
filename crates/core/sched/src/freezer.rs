@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The freezer of a system suspend (Kconfig `SUSPEND_FREEZER`): while it is
-//! on, a user task whose row is not thawed stops at its next return to user
-//! mode (a safe point: no kernel lock held) and waits there until its row
-//! thaws. Kernel tasks never return to user mode and are never stopped.
-//!
-//! A task woken while frozen is let run when its wake is one of the signed
-//! topology's wake sources (its timer for a `wakes` activity, an event for the
-//! holder of a `thaws` grant): that source's set thaws, a partial wake. A task
-//! called by a thawed one widens the set by its own row. Every such thaw is
-//! an [`Event`] for the suspend sequence, which records it.
-//!
-//! Off, every entry point is one relaxed load of [`FREEZING`].
+//! While a suspend freeze is on, a user task whose row is still frozen stops at its next return to user mode and waits. Kernel tasks never return there.
+//! A wake source, or a call from a thawed row, thaws a set and queues an [`Event`]. Off, every entry is one load of [`FREEZING`].
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -22,24 +12,21 @@ use crate::task::{TaskState, WaitReason};
 
 use super::{proc_slot, MAX_TASKS};
 
-/// Wake sources one topology may name (Kconfig `SUSPEND_WAKE_SOURCES`).
+/// Kconfig `SUSPEND_WAKE_SOURCES`.
 pub const SOURCES_MAX: usize = azos_limits::SUSPEND_WAKE_SOURCES;
 
 static FREEZING: AtomicBool = AtomicBool::new(false);
 static THAWED: [AtomicU64; ROW_WORDS] = [const { AtomicU64::new(0) }; ROW_WORDS];
 static PARKED: [AtomicBool; MAX_TASKS] = [const { AtomicBool::new(false) }; MAX_TASKS];
 static CAUSE: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
-/// A wake source fired since the freeze ([`wake_seen`]).
 static WOKE: AtomicBool = AtomicBool::new(false);
-/// A full wake was asked for ([`request_full`]).
 static FULL: AtomicBool = AtomicBool::new(false);
-/// The task an interrupt on one of its own lines fully wakes: the caller of
-/// the suspend.
+/// Interrupt on one of this task's lines is a full wake: the suspend's caller.
 static WAKER: AtomicU32 = AtomicU32::new(0);
 
 struct Sources {
     list: [Source; SOURCES_MAX],
-    /// Per source, the period a timer source's holder parks for.
+    /// How long a timer source's holder parks.
     period_ticks: [u64; SOURCES_MAX],
     n: usize,
 }
@@ -50,12 +37,12 @@ static SOURCES: SpinLock<Sources> = SpinLock::new(Sources {
     n: 0,
 });
 
-/// What a thaw was, for the suspend sequence's records.
+/// One thaw, for the suspend sequence's records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// Wake source with root row `root` thawed its set.
+    /// Wake source rooted at `root`.
     Partial { root: u16 },
-    /// A call widened the set by row `row`.
+    /// A call added `row`.
     Widen { row: u16 },
 }
 
@@ -63,17 +50,14 @@ const EVENTS: usize = 8;
 static EVENT_RING: [AtomicU32; EVENTS] = [const { AtomicU32::new(0) }; EVENTS];
 static EVENT_HEAD: AtomicUsize = AtomicUsize::new(0);
 static EVENT_TAIL: AtomicUsize = AtomicUsize::new(0);
-/// Called after an event is queued: the suspend sequence's waiter.
 static NOTIFY: SpinLock<Option<fn()>> = SpinLock::new(None);
 
-/// Is a freeze on? One load: what every entry point asks first.
 #[inline(always)]
 pub fn pending() -> bool {
     azos_limits::SUSPEND_FREEZER && FREEZING.load(Ordering::Relaxed)
 }
 
-/// Install the wake sources of the topology (boot, once). Sources past
-/// [`SOURCES_MAX`] are dropped; the count kept is returned.
+/// Boot, once. Sources past [`SOURCES_MAX`] are dropped. Returns how many were kept.
 pub fn install_sources(list: &[(Source, u64)]) -> usize {
     let mut s = SOURCES.lock_irqsave();
     let n = list.len().min(SOURCES_MAX);
@@ -85,17 +69,15 @@ pub fn install_sources(list: &[(Source, u64)]) -> usize {
     n
 }
 
-/// Wake sources installed.
 pub fn sources() -> u32 {
     SOURCES.lock_irqsave().n as u32
 }
 
-/// The function run after each [`Event`] is queued.
 pub fn set_notify(f: fn()) {
     *NOTIFY.lock_irqsave() = Some(f);
 }
 
-/// Start a freeze: every row frozen, no event, no wake seen.
+/// Every row frozen. No event and no wake seen.
 pub fn freeze() {
     for w in &THAWED {
         w.store(0, Ordering::Relaxed);
@@ -106,26 +88,23 @@ pub fn freeze() {
     FREEZING.store(true, Ordering::SeqCst);
 }
 
-/// End the freeze: every parked task runs again.
 pub fn thaw_all() {
     FREEZING.store(false, Ordering::SeqCst);
     wake_parked(|_| true);
 }
 
-/// The woken set went idle: every row is frozen again.
+/// The woken set went idle. Every row is frozen again.
 pub fn redark() {
     for w in &THAWED {
         w.store(0, Ordering::SeqCst);
     }
 }
 
-/// A wake source fired since [`freeze`].
 pub fn wake_seen() -> bool {
     WOKE.load(Ordering::Acquire)
 }
 
-/// Ask for a full wake (the `Power` op `wake_all`). `false` when no freeze
-/// is on.
+/// `Power` op `wake_all`. `false` when no freeze is on.
 pub fn request_full() -> bool {
     if !pending() {
         return false;
@@ -136,14 +115,12 @@ pub fn request_full() -> bool {
     true
 }
 
-/// The task whose interrupts end the sleep: the suspend's caller, whose
-/// interrupt capabilities are its wake sources.
+/// The suspend's caller. An interrupt on a line it binds ends the sleep.
 pub fn set_full_waker(tid: u32) {
     WAKER.store(tid, Ordering::Release);
 }
 
-/// An interrupt was queued on a port of task `owner` while a freeze is on:
-/// one on a line the suspend's caller binds is a full wake.
+/// `owner` is the task whose port got the interrupt.
 #[cold]
 pub fn irq_delivered(owner: u32) {
     if owner != 0 && owner == WAKER.load(Ordering::Acquire) && !cfg!(feature = "freezer-irq-ignored-canary") {
@@ -151,18 +128,15 @@ pub fn irq_delivered(owner: u32) {
     }
 }
 
-/// A full wake was asked for since [`freeze`].
 pub fn full_requested() -> bool {
     FULL.load(Ordering::Acquire)
 }
 
-/// An event waits to be taken.
 pub fn event_ready() -> bool {
     EVENT_TAIL.load(Ordering::Acquire) != EVENT_HEAD.load(Ordering::Acquire)
 }
 
-/// Would the task in slot `idx` be held by the freeze now: a user task whose
-/// row is not thawed?
+/// A user task (`task_satp != 0`) whose row is not thawed.
 pub fn would_freeze(idx: usize) -> bool {
     pending()
         && idx < MAX_TASKS
@@ -178,7 +152,6 @@ fn notify() {
     }
 }
 
-/// The oldest event not taken yet.
 pub fn take_event() -> Option<Event> {
     let t = EVENT_TAIL.load(Ordering::Acquire);
     if t == EVENT_HEAD.load(Ordering::Acquire) {
@@ -217,7 +190,7 @@ fn thaw(set: &RowMask) {
     wake_parked(|row| freeze_rule::has(&now, row));
 }
 
-/// The row of the task in slot `idx`: its process leader's.
+/// The process leader's row.
 fn row_of(idx: usize) -> u16 {
     super::TASKS[proc_slot(idx)].mem.row
 }
@@ -233,8 +206,7 @@ fn wake_parked(runs: impl Fn(u16) -> bool) {
     }
 }
 
-/// A wake of task `tid` while a freeze is on: what woke it, for its freeze
-/// point. `waker` is the slot running when it was woken.
+/// What woke `tid`, for its freeze point. `waker` is the slot that was running.
 #[cold]
 pub(super) fn note_wake(tid: u32, timer: bool, event: bool, call: bool, waker: usize) {
     let Some(idx) = super::idx_for_tid(tid) else { return };
@@ -252,10 +224,7 @@ pub(super) fn note_wake(tid: u32, timer: bool, event: bool, call: bool, waker: u
     }
 }
 
-/// The freeze point: the current task returns to user mode. Returns at once
-/// unless a freeze is on and its row is frozen; then it waits until the row
-/// thaws, or thaws it when its wake was a wake source or a call from a
-/// thawed row.
+/// Return to user mode. Waits while this row is frozen, unless the wake was a wake source or a call from a thawed row.
 pub fn freeze_point() {
     if !pending() {
         return;
@@ -297,8 +266,7 @@ pub fn freeze_point() {
     }
 }
 
-/// Wait until `row` thaws. The holder of a timer source waits on its period
-/// instead, so its own timer can still wake the machine.
+/// A timer source's holder waits out `period_ticks`, so its own timer can still wake the machine.
 fn park(idx: usize, row: u16, period_ticks: u64) {
     if period_ticks != 0 {
         let until = azos_time::now().saturating_add(period_ticks);
@@ -312,8 +280,7 @@ fn park(idx: usize, row: u16, period_ticks: u64) {
     PARKED[idx].store(false, Ordering::Release);
 }
 
-/// Does any task of a thawed row still run (not blocked)? The woken set is
-/// idle when none does.
+/// Some task of a thawed row is not blocked. The woken set is idle when this is false.
 pub fn set_busy() -> bool {
     let m = thawed();
     (0..MAX_TASKS).any(|idx| {
@@ -324,7 +291,6 @@ pub fn set_busy() -> bool {
     })
 }
 
-/// Tasks parked now.
 pub fn parked() -> u32 {
     PARKED.iter().filter(|p| p.load(Ordering::Relaxed)).count() as u32
 }

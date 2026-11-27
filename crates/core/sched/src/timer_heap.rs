@@ -1,40 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Indexed binary min-heap of timer sleepers: the structure behind
-//! `wait::wake_expired_timers` and `scheduler::nearest_timer_deadline`.
-//!
-//! One entry per pool slot at most (`pos[slot]` is its heap index or
-//! [`NOT_ARMED`]), so the heap never holds more than `N` entries and never
-//! overflows. `arm` on a slot that is already armed moves its entry to the
-//! new deadline instead of adding a second one — a slot that blocks on a
-//! timer, is woken by something else, and blocks again reuses its entry.
-//!
-//! Entries are not removed when a sleeper is woken some other way (killed,
-//! TID-directed wake, K-C25 reap): the caller validates an entry against
-//! the live task when it reaches the top ([`TimerHeap::peek_live`]), drops
-//! it if the slot no longer sleeps, and moves it if the slot sleeps on a
-//! different deadline. Because a slot owns at most one entry, stale entries
-//! are bounded by `N`.
-//!
-//! Deadlines are absolute `timebase` ticks (`u64`, 10 MHz on QEMU virt: no
-//! wrap in 58,000 years), compared with plain `>=` — the same comparison
-//! the sweep it replaces used, so `u64::MAX` ("forever") never expires.
-//! Equal deadlines order by the slot's rank (its scheduling class, most
-//! urgent first), then by slot index, so the pop order is deterministic and
-//! a pass that stops at its limit leaves the least urgent of a same-instant
-//! storm behind.
-//!
-//! **Coalescing** ([`TimerHeap::coalesce_target`]): a sleeper whose QoS tier
-//! lets its timer fire up to `slack` ticks late is armed, if the heap
-//! already holds a live entry due inside `[deadline, deadline + slack]`, AT
-//! that entry, so both wake on one interrupt. The entry's deadline is then
-//! what the slot sleeps "on" as far as the heap is concerned, so the caller
-//! keeps the difference (the slot's slack) and adds it back whenever it
-//! tells the heap what the slot sleeps on (`peek_live`, the retry re-arm).
-//!
-//! No `unsafe`, no locking: the owner wraps the one instance in an
-//! interrupt-masking lock. Pure code the host runner
-//! (`tests/host/sched-wake-tests`) exercises directly.
+//! One entry per pool slot. `arm` on an armed slot moves it. A wake from elsewhere leaves the entry for the caller to check at the top.
+//! Deadlines are absolute timebase ticks, compared with `>=`, so `u64::MAX` never expires. Equal deadlines order by rank, then slot.
+//! A sleeper with slack arms on a live entry inside `[deadline, deadline + slack]`, and both wake on one interrupt.
 
 /// `pos[slot]` for a slot with no entry.
 pub const NOT_ARMED: u16 = u16::MAX;
@@ -105,20 +73,8 @@ impl<const N: usize> TimerHeap<N> {
         }
     }
 
-    /// Where a timer due at `deadline` that may fire up to `slack` ticks late
-    /// should be armed: the earliest entry already armed inside
-    /// `[deadline, deadline + slack]` (it fires anyway, so the new timer
-    /// rides on it), else `deadline` itself. Never earlier than `deadline`,
-    /// never later than `deadline + slack` (saturating), so a result is
-    /// always an instant the caller's tier allows. Entries are not moved:
-    /// no chain of coalesced timers drifts away from its own deadline.
-    ///
-    /// `skip` is the slot being armed (its previous entry, if any, is about
-    /// to be replaced); `live(slot)` says whether another slot's entry is a
-    /// real sleeper, since a stale entry (woken some other way) fires
-    /// nothing to ride on. O(1) when nothing is armed that early; else one
-    /// pass over the entries, each tested against the window before
-    /// `live` is asked.
+    /// The earliest live entry inside `[deadline, deadline + slack]`, else `deadline`. Never earlier, never later than the saturating end.
+    /// Entries are not moved, so a chain cannot drift. `skip` is the slot being replaced. A stale entry fires nothing to ride on.
     pub fn coalesce_target(
         &self,
         deadline: u64,
@@ -208,8 +164,6 @@ impl<const N: usize> TimerHeap<N> {
         Some(top)
     }
 
-    /// Remove and return the earliest entry if it is due at `now`
-    /// (`now >= deadline`), else leave the heap untouched.
     pub fn pop_due(&mut self, now: u64) -> Option<(u64, usize)> {
         match self.peek() {
             Some((d, _)) if now >= d => self.pop(),
@@ -217,19 +171,8 @@ impl<const N: usize> TimerHeap<N> {
         }
     }
 
-    /// The earliest deadline a slot still sleeps on, fixing up the top of
-    /// the heap on the way. `live(slot)` is the deadline `slot` sleeps on
-    /// now, or `None` if it is not asleep on a timer.
-    ///
-    /// * top matches `live`: return it.
-    /// * `live` is `None`: the entry is stale (woken some other way,
-    ///   exited) — pop it.
-    /// * `live` is a different deadline: the slot is asleep but armed at
-    ///   the wrong deadline — move the entry to the live one. Popping it
-    ///   would leave a sleeper that no later tick visits.
-    ///
-    /// `live` reads other harts' task state, so the loop is bounded: after
-    /// `N + 1` fix-ups the top is returned as it stands.
+    /// A stale top is popped. A misarmed sleeper is moved to the deadline it sleeps on. Popping that one would lose it.
+    /// `live` reads other harts, so after `N + 1` fix-ups the top is returned as it stands.
     pub fn peek_live(&mut self, mut live: impl FnMut(usize) -> Option<u64>) -> Option<u64> {
         let mut fixups = 0;
         while let Some((d, slot)) = self.peek() {
@@ -309,46 +252,21 @@ impl<const N: usize> Default for TimerHeap<N> {
     }
 }
 
-/// The scheduler around the heap, as a tick's pass over due sleepers
-/// ([`wake_due`]) sees it. The kernel's one implementation is in
-/// `scheduler::timer_sleepers`; the host runner implements it with a model
-/// that runs another hart's steps inside each call (`tests` below).
 pub trait DueSleepers<const N: usize> {
-    /// Run `f` on the heap with the sleeper lock held. The lock serialises
-    /// every heap access, including the sleeper's own arm after its commit.
+    /// The lock covers every heap access, including the sleeper's own arm after its commit.
     fn locked<R>(&self, f: impl FnOnce(&mut TimerHeap<N>) -> R) -> R;
-    /// The deadline `slot` is blocked on now, if it is blocked on a timer.
     fn live(&self, slot: usize) -> Option<u64>;
-    /// Wake `slot` if it is blocked on a timer due at `now`. A sleeper still
-    /// switching away can only be stamped: it stays blocked for now.
+    /// A sleeper still switching away can only be stamped.
     fn wake(&self, slot: usize, now: u64);
-    /// `slot` was popped (called under the lock).
     #[inline]
     fn popped(&self, _slot: usize) {}
-    /// `slot`'s wake-or-re-arm step is over.
     #[inline]
     fn landed(&self, _slot: usize) {}
 }
 
-/// A tick's pass over the due sleepers: pop them in batches of `BATCH`
-/// (the lock is never held across a wake — wakes take the run-queue
-/// locks), wake each, and re-arm a slot still blocked on a timer after its
-/// wake (it was switching away, so the wake could only stamp it; a
-/// popped-and-forgotten entry would also vanish from the nearest-deadline
-/// query, letting a tickless hart sleep past it).
-///
-/// The re-arm reads the deadline under the lock, in the same critical
-/// section as the arm. A sleeper arms after its commit and under the lock,
-/// so a read made there either sees that commit (and arms the same
-/// deadline) or precedes it (and is overwritten by the sleeper's own arm).
-/// A deadline read before the lock (gate 185) could predate an arm
-/// that completed in between and overwrite it with an older deadline.
-///
-/// At most `limit` entries go in one pass: the pass runs with interrupts
-/// masked and how many sleepers share an instant is a user's to choose. What
-/// it leaves stays due at the top of the heap, so the caller's re-arm from the
-/// nearest deadline fires again as soon as interrupts open. Returns the
-/// entries popped.
+/// The lock is never held across a wake. A slot still blocked after the wake is re-armed, or a tickless hart sleeps past it.
+/// The deadline is read under the lock, with the arm. A read before the lock can overwrite a newer arm with an older deadline.
+/// At most `limit` entries: the pass runs with interrupts masked. What it leaves stays due at the top.
 #[inline]
 pub fn wake_due<const N: usize, const BATCH: usize, S: DueSleepers<N>>(s: &S, now: u64, limit: usize) -> usize {
     let mut popped = 0;

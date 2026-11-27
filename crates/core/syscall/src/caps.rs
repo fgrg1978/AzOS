@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The handle family (D6): the calls that act on a capability itself rather
-//! than on the object it names. `SYS_CAP_INFO` reads what the caller holds,
-//! `SYS_CAP_CLOSE` ends a handle's life and releases what it names,
-//! `SYS_CAP_DERIVE` mints a narrowed (badged, dated) copy of an endpoint
-//! capability, `SYS_CAP_REVOKE` revokes everything derived from a handle. The
-//! wire formats are `azos_abi::syscall_nr`'s.
+//! Calls on the capability itself: info, close, derive, revoke.
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;

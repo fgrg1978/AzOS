@@ -1,81 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Interrupt lines as scheduled objects (L5): the binding of a hardware line
-//! to an event port, and the budget that keeps a storm on it from breaking
-//! admission.
-//!
-//! A ring-3 driver binds a line with an op of its `Device` capability
-//! (`PORT_SRC_IRQ`): the line is routed to one CPU and every interrupt on
-//! it queues a `PORT_EVENT_IRQ` event on the driver's port. The top half is
-//! as small as it gets: the external-interrupt handler masks the line,
-//! completes it, and calls [`irq_dispatch`], which queues the event and wakes
-//! the port's waiter. The line stays masked until the driver's
-//! `DEVICE_IRQ_ACK`; a level device that has not been quietened is not taken
-//! again on the handler's return.
-//!
-//! # The handler is a thread with a budget (Kconfig `IRQ_THREADED`)
-//!
-//! The handler is the task that bound the line, and with `IRQ_THREADED` it
-//! must run on a **hard reservation** (CBS, `azos_sched::rt`): the bind is
-//! refused (`BindError::Budget`) for a task without one, because its time
-//! would not be budgeted. The reservation is admitted like any other, so the
-//! line's cost is inside the CPU's booked load, and the line is routed to the
-//! CPU the reservation was admitted on, where the top half and the handler
-//! share a cache. What the line adds to the reservation is the one rule of
-//! this file: **a line whose handler ran out of budget stays masked until
-//! the budget is replenished.**
-//!
-//! * `rt.rs` tells [`irq_sc_throttle`] when a reservation that serves lines
-//!   is throttled (its budget ran out) and when it is replenished. The table
-//!   and this rule live below the scheduler, in `azos_irq::lines`;
-//!   this file holds the port side of a binding.
-//! * Throttled, an idle line is masked at once and marked *held*; a line a
-//!   delivery already masked stays masked, and its ACK does **not** unmask it
-//!   ([`Ack::Held`]).
-//! * Replenished, every held line is unmasked (or, if its handler still owes
-//!   an ACK, left masked for that ACK to unmask).
-//!
-//! So a storm costs at most one top half per handler run, the handler runs
-//! only inside its budget, and the budget is admitted: an interrupt source
-//! cannot take time from the tasks admitted beside it. Each overrun leaves a
-//! decision record (`Rule::IrqBudget`: the line, how many lines it masked,
-//! the overruns so far). Without `IRQ_THREADED` the bind takes any task, the
-//! ACK always unmasks, and none of this runs.
-//!
-//! # Message-signalled interrupts
-//!
-//! A line whose number has [`MSI_LINE`] set is message-signalled: the
-//! capability names a **slot** (`MSI_LINE | k`), not a controller input. The
-//! bind allocates the vector (x86_64: a LAPIC vector, riscv64 with AIA: an
-//! IMSIC identity) from a pool and enables it on the CPU, and answers the
-//! message the device must write (`Msi`: address, data). An unbind does not
-//! give the vector back to the pool: the device the driver programmed may
-//! still hold the message, and whoever next held the vector would receive its
-//! interrupts. The vector is kept for the slot it was taken for ([`MSI_KEPT`]):
-//! the next bind of that slot gets it first, so a driver that restarts does
-//! not spend the pool, and no other slot ever does. An MSI
-//! cannot be masked at the controller, so the budget rule is different: a
-//! delivery to a binding whose handler is out of budget is **dropped** at the
-//! top half instead of the line being held, and the ACK has nothing to unmask.
-//! Every drop is counted ([`irq_msi_drops`]) and the binding's count of the
-//! episode becomes one decision record (`Rule::MsiDrop`: the slot, the drops,
-//! the total) at the replenishment that ends it, or when the binding goes. A slot may be held by several tasks, each
-//! its own binding (a vector each). Platforms without it (aarch64 here: the
-//! GICv3 ITS is not exposed to ring 3) refuse the slot at the topology
-//! (`msi.<k>` is not minted) and at the bind (`NoDevice`).
-//!
-//! # A port binding holds an object reference
-//!
-//! A binding stores the port's packed `(index, generation)` reference and the
-//! epoch that generation was taken under. Delivery compares both inside the
-//! port lock hold that queues (`port::port_queue_event_bound`); a mismatch
-//! queues and wakes nothing and is counted in [`irq_port_drops`]. The epoch is
-//! needed even though a port's own generation counter is per-slot: that
-//! slot's targeted wrap sweep (`objref::sweep_index`) resets its generation to
-//! 1 and clears `Cap<Port>` entries in cap tables only — a binding is not
-//! reached by it, so the epoch (bumped once per wrap of that one slot) is what
-//! tells a pre-wrap binding apart from a port that legitimately draws the same
-//! post-wrap generation at the same index.
+//! A hardware line bound to an event port stays masked until `DEVICE_IRQ_ACK`.
+//! With `IRQ_THREADED` the owner must hold a hard reservation. A line whose handler ran out of budget stays masked until replenishment ([`Ack::Held`]).
+//! An MSI slot keeps its vector after unbind ([`MSI_KEPT`]): the device may still write the old message. Out of budget the delivery is dropped. An MSI cannot be masked.
+//! The binding stores the port epoch. `objref::sweep_index` resets a slot's generation and does not reach a binding.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -94,10 +22,6 @@ pub use azos_irq::lines::{
 #[cfg(any(test, feature = "ktest"))]
 pub use azos_irq::lines::{canary_storm, set_test_line, test_line_masked, test_line_set_masked};
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
 /// Set in a line number that names a message-signalled slot (`msi.<k>`,
 /// `MSI_LINE | k`) rather than a controller input.
 pub const MSI_LINE: u32 = azos_abi::cap::IRQ_MSI_LINE;
@@ -111,10 +35,6 @@ pub struct Msi {
     pub data: u32,
     pub id: u32,
 }
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
 
 /// Why a bind was refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -156,10 +76,6 @@ pub struct Bound {
     pub msi: Option<Msi>,
 }
 
-// ---------------------------------------------------------------------------
-// Global state
-// ---------------------------------------------------------------------------
-
 /// Port deliveries dropped because the binding's reference no longer named the
 /// live port (destroyed, or its index reused). Diagnostic, relaxed.
 static IRQ_PORT_DROPS: AtomicU32 = AtomicU32::new(0);
@@ -167,10 +83,6 @@ static IRQ_PORT_DROPS: AtomicU32 = AtomicU32::new(0);
 /// MSI deliveries of a kept vector, which no binding holds: a device its
 /// last holder programmed still raises it.
 static IRQ_MSI_STRAY: AtomicU32 = AtomicU32::new(0);
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
 
 /// Bind `irq` to the port a packed reference names (the reference a
 /// `Cap<Port>` stores), with user key `key`, for `owner_task`. Returns where
@@ -588,20 +500,7 @@ fn msi_take(owner: u32, slot: u32, cpu: u32) -> Result<(Msi, bool), BindError> {
     }
 }
 
-/// Whether a `Cap<Irq>` may name interrupt line `irq` on this build's
-/// interrupt controller: the lines `PORT_SRC_IRQ` could ever accept, so no
-/// capability is minted for a line no bind takes.
-///
-/// * riscv64: a PLIC/APLIC source, `1..MAX_IRQS` (source 0 means "none").
-/// * aarch64 kernel: an SPI, INTID 32..=1019 — exactly
-///   `azos_arch::irq::gic::user_spi_in_range`, the test the bind applies
-///   . The placeholder bound this replaced was 1024 with
-///   a floor of 1, so it minted capabilities for the SGIs/PPIs (1..=31, the
-///   kernel's IPI and timer) and for the special INTIDs 1020..=1023, all of
-///   which the bind refuses.
-/// * Any other target is a host test build (`aarch64-apple-darwin`): no
-///   controller exists there, and the suites that pull this file grant small
-///   line numbers (`irq.5`, line 7), so the host keeps the old `1..1024`.
+/// Lines a bind will take. riscv64: PLIC/APLIC source `1..MAX_IRQS` (0 means none). aarch64: SPI INTID 32..=1019. Host: `1..1024`.
 #[cfg(target_arch = "riscv64")]
 const fn irq_line_grantable(irq: u32) -> bool {
     irq != 0 && irq < azos_arch::irq::plic::MAX_IRQS
@@ -624,14 +523,7 @@ const _: () = {
     assert!(irq_line_grantable(32) && irq_line_grantable(1019), "an SPI is not grantable");
 };
 
-/// Mint a `Cap<Irq>` naming interrupt line `irq`. the first
-/// minter this kind has ever had, and the range check the audit asked for
-/// alongside it — an out-of-range line is refused here rather than accepted
-/// and left for `irq_bind`/`PORT_SRC_IRQ` to reject later against a
-/// binding table that has nothing to do with whether the line exists.
-/// `Cap<Irq>` is not a packed kind (`objref::layout` has no arm for it): the
-/// resource is the bare line number, the same shape `motor_cap`
-/// uses for a motor id.
+/// Mint a `Cap<Irq>` for line `irq`. Out of range is refused here. The resource is the bare line number. `Cap<Irq>` is not a packed kind.
 pub fn irq_grant_cap(
     tid: u32,
     irq: u32,
@@ -660,12 +552,7 @@ pub fn irq_grant_msi_cap(
     crate::cap_store::grant::<crate::cap::targets::Irq>(tid, perms, MSI_LINE | k)
 }
 
-/// Called from the external-interrupt handler of every ISA
-/// (`kernel/src/entry/riscv64/irq.rs`'s `INT_EXTERNAL_S` arm, `entry/aarch64.rs`'s
-/// `handle_irq`, `entry/x86_64/irq.rs`'s `device`) after the line was masked
-/// and completed: the top half's whole job. Marks the binding in service and
-/// queues one `PORT_EVENT_IRQ` event on its port, waking the port's waiter.
-/// A line nobody binds (the delivery raced an unbind) is dropped.
+/// After the line was masked and completed: mark the binding in service and queue one `PORT_EVENT_IRQ`. A delivery that raced an unbind is dropped.
 pub fn irq_dispatch(irq: u32) {
     // The binding is read under the lock and the event queued after it:
     // `port_queue_event_bound` takes the port's own lock.

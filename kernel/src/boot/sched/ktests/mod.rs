@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// The scheduler's in-kernel tests (Kconfig KTEST), one file per test group.
+// Scheduler tests built with Kconfig `KTEST`.
 
 mod tid_stamp;
 mod unswitched;

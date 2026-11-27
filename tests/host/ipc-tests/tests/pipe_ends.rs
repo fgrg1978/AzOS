@@ -1,23 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's half of the POSIX pipe (`memobj.rs`, "The ends of a POSIX pipe
-//! region"): who holds which end of a pipe region, kept per holding task, and
-//! the counts and wakes that follow from it.
-//!
-//! A pipe is a byte ring in a `Cap<Shm>` region (`azos_bytepipe`); the kernel
-//! alone writes its two end counts, so these tests drive the same functions
-//! the syscalls and the task-exit hook run (`memobj_pipe_hold` for a spawn's
-//! move list, `memobj_pipe_inherit` for a fork, `memobj_pipe_drop` for
-//! `MEMOBJ_END_DROP`, `memobj_release_all` for a death) and read the counts,
-//! the lock words and the futex wakes they leave on the region's first page.
-//!
-//! **A binary of its own**: real regions take pages from
-//! `shims/mm`, and the futex wakes are read from `shims/sched`.
-//!
-//! **Canaries (by hand).** In `pipe_drop_all`, skip the `drop_bits_locked`
-//! call: `a_death_gives_up_every_end_the_task_held` and its siblings fail on
-//! the counts. In `Header::recover_locks` (azos_bytepipe) compare the owner
-//! with `owner + 1`: `a_death_opens_the_lock_it_owned` fails.
+//! Who holds which end of a pipe region, per task, and the counts and wakes that follow. The kernel alone writes the two end counts.
+//! **Canaries (by hand).** In `pipe_drop_all`, skip the `drop_bits_locked` call: `a_death_gives_up_every_end_the_task_held` and its siblings fail on the counts.
+//! In `Header::recover_locks` compare the owner with `owner + 1`: `a_death_opens_the_lock_it_owned` fails.
 
 use azos_bytepipe::{BytePipe, Header};
 use azos_ipc_tests::cap::{objref, CapPerms};

@@ -1,46 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Embeds the public key used to verify signed AZOS files —
-//! `CAPS.TOML` + `SCHED.TOML` and, as of W2-B5,
-//! `CONFIG.INI` — one key, one `.SIG`-sidecar mechanism, shared by every
-//! file this project asks the operator to sign.
-//!
-//! Mirrors `crates/core/ota/build.rs`'s embedding pattern exactly (same
-//! rationale: a build script instead of a feature flag, so nobody has to
-//! remember to pass one, and the produced binary is reproducible from the
-//! same key file). Deliberately a SEPARATE key from OTA's
-//! `tools/keys/prod_pub.bin`: firmware-image trust and
-//! configuration/capability trust are different authorities, and the secure-boot
-//! design anchors each in its own OTP/eFuse slot on real hardware.
-//!
-//! **No default key in a production build**.
-//! This used to fall back to `tools/keys/test_pub.bin` whenever
-//! `TOPOLOGY_PUBKEY_PATH` was unset, while OTA's build script falls back to
-//! `prod_pub.bin`: a board build that forgot the variable verified CONFIG.SIG,
-//! and the ring-3 inference service its POLICY.SIG and model bundles, against a TEST key whose
-//! private half sits next to it. Now the key comes from exactly one of:
-//!
-//! * `TOPOLOGY_PUBKEY_PATH` (non-empty): that file, which must exist and be
-//!   a key of the configured algorithm (its length
-//!   is checked where the key is embedded, `azos_crypto::sig::key_array`) — an
-//!   explicitly named key that cannot be read fails the build, it is never
-//!   replaced by an all-zero key;
-//! * the `dev-key` feature (the kernel's `qemu` feature enables it, and so do
-//!   the host test crates): `tools/keys/test_pub.bin`, the key
-//!   `tools/sign/gen_test_key.py` generates on demand, or an all-zero key if it has
-//!   not been generated (every signature check then fails closed);
-//! * neither: the build FAILS, with one line saying which two to choose from.
-//!
-//! **No TEST key in a release image** (Kconfig `BUILD_TYPE_RELEASE`):
-//! a bare-metal build whose `KCONFIG_CONFIG` selects it
-//! fails when the key it would embed is the TEST key, through the `dev-key`
-//! fallback and also when `TOPOLOGY_PUBKEY_PATH` names it (compared by bytes
-//! against `tools/keys/test_pub.bin`, so a copy under another name is refused
-//! too). The `make` board targets refuse the same key earlier, with
-//! `tools/sign/check_board_keys.py`.
-//!
-//! An empty `TOPOLOGY_PUBKEY_PATH` counts as unset (a Makefile `export` of an
-//! unset variable passes an empty one).
+//! A key of its own, not OTA's. Firmware trust and configuration trust sit in different OTP slots.
+//! `TOPOLOGY_PUBKEY_PATH`, or `dev-key` (`tools/keys/test_pub.bin`, all-zero if absent). The build fails with neither set, and on a named key it cannot read.
+//! An empty path counts as unset. A release image refuses the TEST key by path and by bytes, a copy included.
 
 use std::env;
 use std::fs;
@@ -54,7 +16,6 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let dest = out_dir.join("topology_pubkey.rs");
 
-    // crates/core/topology/ -> up three levels = repo root.
     let manifest_dir =
         env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
     let default_path = PathBuf::from(&manifest_dir)
@@ -67,11 +28,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TOPOLOGY_PUBKEY_PATH");
     let explicit = env::var("TOPOLOGY_PUBKEY_PATH").ok().filter(|p| !p.is_empty());
     let dev_key = env::var_os("CARGO_FEATURE_DEV_KEY").is_some();
-    // Kconfig BUILD_TYPE_RELEASE and BUILD_TYPE_CERTIFIABLE: a bare-metal image built from a release
-    // .config never embeds the TEST key through the `dev-key` fallback
-    // (the `make` board targets refuse an explicit TEST key path with
-    // tools/sign/check_board_keys.py). Host builds (the test crates) are not
-    // images and keep the fallback.
+    // Host builds are not images and keep the fallback.
     let bare = env::var("CARGO_CFG_TARGET_OS").map(|o| o == "none" || o == "azos").unwrap_or(false);
     let release = bare && release_config();
     let explicit_given = explicit.is_some();
@@ -81,11 +38,7 @@ fn main() {
               TOPOLOGY_PUBKEY_PATH to the fleet's public key (`make vf2`/`k1`/`rpi5`/\
               `build-fleet`), or select BUILD_TYPE_DEV");
     }
-    // The same refusal by CONTENT for a key named explicitly: a release image
-    // never embeds the TEST or the development key whatever path (or copy)
-    // TOPOLOGY_PUBKEY_PATH names (`release_key_refusal`, the policy of azos_ota's
-    // build script too). Those keys are generated per clone, so there is no
-    // constant to compare against; absent, there is none to confuse it with.
+    // By bytes. The keys are generated per clone, so there is no constant. Absent, there is none to confuse it with.
     let keys_dir = default_path.parent().map(PathBuf::from).unwrap_or_default();
     let refuse_test_key = |bytes: &[u8]| {
         println!("cargo:rerun-if-changed={}", keys_dir.display());
@@ -115,10 +68,7 @@ fn main() {
         }
         (None, true) => {
             println!("cargo:rerun-if-changed={}", default_path.display());
-            // Quiet fallback when the file is absent — a fresh clone before
-            // `tools/sign/gen_test_key.py` has run. No key is an empty slice, which
-            // `key_array` turns into an all-zero key: every signature check
-            // fails closed, an unprovisioned dev build trusts nothing.
+            // Absent file: empty slice, which `key_array` turns into an all-zero key. Every check fails closed.
             fs::read(&default_path).unwrap_or_default()
         }
         (None, false) => fail(
@@ -140,22 +90,7 @@ fn main() {
     writeln!(out, "];").unwrap();
 }
 
-/// The shape of the built-in topology that depends on the machine, as cfgs.
-///
-/// A few rows of `builder.rs` name a resource of one QEMU `virt` machine
-/// (`mmio.dt:...`, `irq.11`/`irq.34`, `irq.100`/`irq.1000`): they exist only in a
-/// kernel (`target_os = "none"`) and differ by ISA. The host emitter
-/// (`tests/host/topology-tests/src/bin/topo_emit.rs`) writes the CAPS.TOM a
-/// kernel of one ISA would build, so it must compile those rows for a target
-/// it is not running on. `emit-target-riscv64` / `emit-target-aarch64` /
-/// `emit-target-x86_64` ask for that shape; without one, the cfgs follow the
-/// real target, so a kernel and the host suites build exactly what they built
-/// before.
-///
-/// * `topo_bare`: the rows a kernel has and a host build does not;
-/// * `topo_arch_riscv64` / `topo_arch_aarch64`: the ISA's row variants
-///   (each implies `topo_bare`). x86_64 has no variant cfg: its kernel is
-///   `topo_bare` with neither, and so is its emitter.
+/// The host emitter compiles one ISA's rows. x86_64 is `topo_bare` with no arch cfg.
 fn emit_target_cfgs() {
     println!("cargo:rustc-check-cfg=cfg(topo_bare)");
     println!("cargo:rustc-check-cfg=cfg(topo_arch_riscv64)");
@@ -185,12 +120,7 @@ fn emit_target_cfgs() {
     }
 }
 
-/// Does the build name a release or certifiable configuration (KCONFIG_CONFIG
-/// with Kconfig BUILD_TYPE_RELEASE or BUILD_TYPE_CERTIFIABLE)? Only an explicit KCONFIG_CONFIG counts: every kernel
-/// build the Makefile and the gate run sets it, while the QEMU disks' ring-3
-/// services (`--features dev-key`, no KCONFIG_CONFIG) are QEMU-only images
-/// and must keep building after `make defconfig-<board>` leaves a release
-/// workspace `.config`.
+/// Only an explicit `KCONFIG_CONFIG`. A QEMU image with `dev-key` and no config must keep building.
 fn release_config() -> bool {
     println!("cargo:rerun-if-env-changed=KCONFIG_CONFIG");
     if env::var_os("KCONFIG_CONFIG").is_none() {
@@ -201,8 +131,7 @@ fn release_config() -> bool {
         .is_some_and(|m| m.values().any(|v| v == "y"))
 }
 
-/// Stop the build with one line on stderr (cargo prints it under the failing
-/// build script), not a panic backtrace: the gate greps this line.
+/// One line. The gate greps it.
 fn fail(why: &str) -> ! {
     eprintln!("error: azos_topology: {}", why);
     std::process::exit(1);

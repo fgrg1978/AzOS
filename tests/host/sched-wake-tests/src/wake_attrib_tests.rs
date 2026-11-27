@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Wake attribution (`scheduler/wake/attrib.rs`): the source of a wake for each
-//! way of making one, what an entry names, and the ring a reader gets entries
-//! from while wakes are being logged.
+//! Which source a wake is filed under, what an entry names, and the ring a reader sees while wakes are logged.
 
 use crate::task::WaitReason;
 use crate::wake_attrib::{

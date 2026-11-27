@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the privileged families, kernel-hosted interfaces
-// -- `crates/core/syscall/src/families.rs`: `Flight`,
-// `Behavior`, `Config` and `Ota`.
-//
-// Included inside `mod handlers { .. }` like `power_guards.rs`. The
-// operations are a recording stand-in installed through the same seam the
-// kernel uses (`set_family_ops`): every refusal is checked by its outcome, by
-// the stand-in NOT having been called, and by one `SAFETY_CAP_DENIED_TYPED`
-// record under `ty::ENDPOINT`.
+// `Flight`, `Behavior`, `Config` and `Ota`. A refusal is one `SAFETY_CAP_DENIED_TYPED` record under `ty::ENDPOINT`.
 
 use super::harness::serial;
 use azos_abi::cap::{CapPerms, ty};

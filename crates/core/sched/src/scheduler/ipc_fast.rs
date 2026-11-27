@@ -1,53 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! IPC fast hand-off half of the scheduler: `ipc_wake_then_block`, the fast
-//! path's claim and hand-off, resume points, and the direct switch. Child of
-//! `scheduler` (moved out of `scheduler/mod.rs` unchanged).
+//! Direct switch only when it is what `do_schedule` would have done. The claim skips the `context_saving` spin: the generation ties the clear flag to the CAS, and a `Ready` task in no queue cannot start saving. A half-saved resume jumped to `_text_end + 0x3e01`.
+//! Caller holds no lock. `FAST_IPC` is released first because the server takes it. `preempt::disabled()` takes the ordinary path. `ready_bitmap` is read unlocked. A later enqueue raises this hart's IPI.
 
 use super::*;
-
-/// Fast-IPC hand-off: wake `tid` (blocked on a reason `pred` accepts), then
-/// block the current task on `reason` — **switching straight to `tid` on this
-/// hart when that is exactly what `do_schedule` would have done.**
-///
-/// Observably the same as `wake_task_by_tid_ipc(tid, pred)` followed by
-/// `task_block(reason)`, which is what it does whenever the direct path does
-/// not apply. The direct path skips three things and nothing else: enqueueing
-/// the woken task, `do_schedule`'s pick (deadline check, dequeue, priority
-/// guard), and the spin gate on the woken task's `context_saving`. The gate is
-/// not needed: `wake_transition` and `fast_claim` read the flag clear after the
-/// word they then win their CAS against, so the block that CAS ends is saved (the
-/// word's generation ties the read to that block), and a task that is `Ready` and
-/// in no queue cannot start saving again. Without the generation a server that
-/// blocked on another hart an instant earlier was claimed while that hart was
-/// still storing its registers, measured: 1 aarch64 `ipctest -smp 4` run in 10
-/// died with a jump into `_text_end + 0x3e01` (a half-saved context resumed).
-///
-/// # The four outcomes, and why each is the old sequence
-///
-/// 1. The wake does not dispatch (stamped / mismatch / absent): nothing was
-///    claimed; `block_current` runs exactly as before.
-/// 2. The wake dispatches but [`ipc_direct::allowed`] refuses: the wake
-///    enqueued the task itself (`WakeOut::Enqueued`); `block_current` as before.
-/// 3. The wake claims the task, but the caller's own commit to `Blocked`
-///    fails because a wake was already stamped on it: the caller does not
-///    sleep, so the claimed task is enqueued where the ordinary IPC wake puts
-///    it and the caller returns to re-check its condition — the same
-///    `!committed` return `block_current` makes.
-/// 4. Claimed and committed: the caller is switched out and the claimed task
-///    in, with every step of `do_schedule`'s dispatch tail repeated here.
-///
-/// # Lock order ([`crate::wait`]'s K-C10 notes, and the direct hand-off that
-/// was reverted)
-///
-/// The caller must hold no lock: `FAST_IPC` in particular is released before
-/// this is called (the switched-to server's first act is to take it). A
-/// held spinlock shows as `preempt::disabled()`, which sends this down the
-/// old path, where `block_current`'s K-C29 refusal handles it as before. No
-/// scheduler lock is taken on the direct path: the claim is the
-/// `wake_transition` CAS, and `ready_bitmap` is read unlocked — a task
-/// enqueued here by another hart after that read raises this hart's IPI and
-/// preempts on its arrival, exactly as if it had been enqueued a moment later.
 pub fn ipc_wake_then_block(
     tid: u32,
     pred: &dyn Fn(&WaitReason) -> bool,
@@ -76,9 +32,6 @@ pub fn ipc_wake_then_block(
     block_current(cpu, reason);
 }
 
-/// `SYS_IPC_FAST_CALL`'s hand-off: wake the server blocked in accept, then
-/// sleep on the reply to `handle`. The two predicates are the ones
-/// `wait::wake_fast_ipc_server` and the caller's own `task_block` use.
 pub fn fast_ipc_call_handoff(server_tid: u32, handle: u64) {
     ipc_wake_then_block(
         server_tid,
@@ -87,10 +40,6 @@ pub fn fast_ipc_call_handoff(server_tid: u32, handle: u64) {
     );
 }
 
-/// `SYS_IPC_REPLY_ACCEPT`'s hand-off: wake the client whose exchange
-/// `handle` was just answered, then sleep as `server_tid` waiting for the next
-/// call. The predicates are `wait::wake_fast_ipc_client_tid`'s and the
-/// accept's own `task_block`.
 pub fn fast_ipc_reply_handoff(caller_tid: u32, handle: u64, server_tid: u32) {
     ipc_wake_then_block(
         caller_tid,
@@ -99,62 +48,21 @@ pub fn fast_ipc_reply_handoff(caller_tid: u32, handle: u64, server_tid: u32) {
     );
 }
 
-// ── The IPC fast path's scheduler half (Kconfig IPC_FASTPATH, Chain E a) ───
-//
-// `azos_syscall::fastpath` finishes a fast call or reply whose peer is parked
-// in the matching wait. It claims the peer itself, under the endpoint lock and
-// as that lock's last step, with [`ipc_fast_claim`] (a claim that fails must
-// leave nothing behind, so it never stamps), then hands off with
-// [`ipc_fast_handoff`], which is [`ipc_wake_then_block`]'s tail for a peer
-// that is already `Ready`: the same dispatch bookkeeping, the same
-// `ipc_direct::allowed` decision, and either the same direct switch or the
-// same enqueue followed by `block_current`.
-//
-// Resume points (Kconfig IPC_FASTPATH_RESUME, Chain E commit 9). A task about
-// to block in [`ipc_fast_handoff`] may leave a [`FastResume`] ([`ipc_fast_leave`]):
-// where its syscall's exit is. The fast path's claim of that task takes the
-// point ([`ipc_fast_take_resume`]) and, when it has finished the task's
-// syscall for it (its answer written into the task's own registers), starts
-// the task there ([`ipc_fast_start_at`]): its saved `context.sp`/`pc` are
-// rewritten while it is claimed (no CPU can run it), so whichever switch runs
-// it next, the hand-off's own or the scheduler's, starts it at its exit and
-// not on the hand-off's return path (`finish_switch`, which the point's code
-// makes, and, after a `block_current`, its interrupt restore, which the exit
-// makes from the frame). Every other resume (a wake by a drain, a kill, an
-// ordinary call or reply, a timeout), and a hand-off that did not sleep at
-// all, finds the context as the task saved it and returns from the hand-off,
-// where the task spends the point (`direct_switch_block::<true>`, and after
-// the hand-off's `block_current`). Nothing is restored: a point is rewritten
-// into the context only by its last claim.
+/// A failed claim stamps nothing. A resume point rewrites `sp`/`pc` only while the task is claimed, so the next switch starts at the syscall exit. Any other wake finds the context the task saved. A point is spent on the hand-off's return, including a hand-off that did not sleep.
 
-/// Whether this build has the fast path's hand-off: the direct switch it
-/// reuses is `sched-ipc-affinity`'s.
+/// The direct switch this reuses is `sched-ipc-affinity`'s.
 pub const IPC_FAST: bool = cfg!(feature = "sched-ipc-affinity");
 
-/// Whether this build has resume points (Kconfig IPC_FASTPATH_RESUME). Not
-/// with `switch-census` or `ipc-census`: their counters count steps of the
-/// hand-off's return path (`swcensus::after_switch`, `BLOCK_SLEPT`), which a
-/// task started at its point does not take.
+/// Off with `switch-census` or `ipc-census`: those counters sit on the return path a point skips.
 pub const IPC_FAST_RESUME: bool = IPC_FAST
     && azos_limits::IPC_FASTPATH_RESUME
     && !cfg!(feature = "switch-census")
     && !cfg!(feature = "ipc-census");
 
-/// Whether a resume point's exit always calls [`azos_ipc_fast_exit`]: the
-/// checks it runs there are in this build (lockdep's no-lock check on the
-/// return to user mode, `ctx-probe`'s resume check). Otherwise only a
-/// pending reap calls it. The ISAs' resume stubs take it as
-/// `{resume_exit_call}`.
+/// Lockdep or `ctx-probe` makes every resume stub call the exit. Otherwise only a pending reap does. The stubs take this as `{resume_exit_call}`.
 pub const IPC_FAST_EXIT_CALL: bool = azos_sync::lockdep::ON || cfg!(feature = "ctx-probe");
 
-/// A task's resume point (see the section comment above): the code to start
-/// it at (`pc`, never 0 for a point) and the stack pointer to start it with
-/// (`sp`: the syscall's register frame the code returns through). The code
-/// runs as the task, interrupts off, with every step of the dispatch made,
-/// and before anything else does what the switch's own return would
-/// ([`azos_ipc_fast_resumed`]; a user task's stub through
-/// [`azos_ipc_fast_exit`], when `reap_on_resume` is set or the build has
-/// return-to-user checks).
+/// `pc` 0 means no point. `sp` is the syscall frame. Runs as the task, interrupts off, after the dispatch steps, and does the switch's own return first.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FastResume {
     pub sp: usize,

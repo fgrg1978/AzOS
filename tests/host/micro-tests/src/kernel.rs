@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The micro kernel over a fake machine, with the topology the QEMU image
-//! ships (`micro/topology`), parsed and admitted by the same code the image
-//! runs.
+//! The micro kernel over a fake machine, on the topology the QEMU image ships, parsed by the same code the image runs.
 
 use azos_abi::cap::{ty, CapHandle, CapKind};
 use azos_abi::error::Status;

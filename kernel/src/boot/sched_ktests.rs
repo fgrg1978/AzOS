@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Run-time admission against a task that runs on another hart.
-//!
-//! `reserve_refuses_a_task_running_elsewhere`: a reservation asked for a task
-//! that is running on hart X, placed on another hart by the mask, is refused
-//! `Busy` and leaves nothing booked. Canary `canary=reserve-running-elsewhere`
-//! (admission does not look where the task runs): the reservation is
-//! admitted on the other hart, `not ok`.
+//! A reservation for a task running on another hart is `Busy` and books nothing. Canary `canary=reserve-running-elsewhere`: admission does not look where the task runs.
 
 use azos_ktest::skip;
 use azos_sched::rt::{self, Reservation};

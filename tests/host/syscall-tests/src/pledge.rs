@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// `DOMAIN_PLEDGE` through `SYS_INVOKE` (`crates/core/syscall/src/invoke.rs`):
-// the one setter of a Domain's pledge mask. The entry, the op's dispatch and
-// the profile check are the real ones; the Domain table is the real
-// `crates/core/sched/src/domain.rs` (the sched shim pulls it); a test makes its
-// own Domains and puts a task in one with `shim_bind_domain`. What the
-// prologue does with the mask is `tests/host/trap-tests/src/pledge.rs`.
-//
 // **Canary.** Drop `domain_pledge`'s `Widen` arm (answer 0 for it): the
 // widening line fails. Make the arm for the op in `domain_self_op` answer
 // `Invalid`: every line of `a_task_narrows_its_domain_and_never_widens` fails.
@@ -164,12 +157,7 @@ fn an_image_that_does_not_list_the_class_is_killed() {
     assert_eq!(pledge_call(u64::from(STEADY)), i64::from(STEADY | PLEDGE_ALWAYS));
 }
 
-// ── The ring: one trap, many entries ───────────────────────────────────────
-//
-// `SYS_RING_ENTER` is a call of case block/wake, which a program that narrowed
-// keeps, and the ring runs net, file, block and device entries in the kernel.
-// The prologue judged the one trap only: the ring asks the mask itself, for
-// each entry, by the call the entry stands for (`IoRingOps::pledge_allowed`).
+// `SYS_RING_ENTER` is one trap of case block/wake. The ring asks the mask itself, per entry, by the call the entry stands for.
 
 mod ring {
     use super::*;

@@ -1,36 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-// arm-tpidr-all-tasks: every task's aarch64 `TPIDR_EL0` is its own across a
-// switch (relibc writes it from EL0), and a new task starts with 0, not the
-// value its hart's previous task left (`fp::switch_thread_pointer`). Late:
-// (1) two native kernel tasks pinned to one CPU each write their own value and
-// take turns, sleeping while the other runs; each must read its own back
-// every turn. (2) A task writes a value and ends; a new task on the same CPU
-// must read 0. riscv64 (`tp`, in every trap frame) and x86_64 (FS base, which
-// ring 3 can only zero: `fs_base_ktests` in `entry/x86_64/boot_hooks.rs`) have no EL0-written register
-// to test this way. Canary
-// cargo feature `tpidr-foreign-only-canary` (only a Linux task's is kept, the
-// old rule): both `not ok`.
-// arch-only: TPIDR_EL0 is aarch64's EL0-writable thread pointer (see above).
+// A new task starts with `TPIDR_EL0` 0, not the value the previous task on that hart left.
+// Canary `tpidr-foreign-only-canary`: only a Linux task's is kept.
+// arch-only: TPIDR_EL0 is aarch64's EL0-writable thread pointer.
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const VALUE: [u64; 2] = [0x7d1d_0000_0000_0a01, 0x7d1d_0000_0000_0b02];
 const ROUNDS: usize = 4;
-/// Whose turn it is: task `i` checks at `2 * round + i`, then adds 1.
+/// Task `i` checks at `2 * round + i`, then adds 1.
 static STEP: AtomicUsize = AtomicUsize::new(0);
-/// Tasks finished.
 static DONE: AtomicUsize = AtomicUsize::new(0);
-/// The first wrong value a task read back (0: none), or what the new
-/// task found.
+/// 0 means no task read a wrong value.
 static SEEN: AtomicU64 = AtomicU64::new(0);
 
-/// This CPU's `TPIDR_EL0` becomes `v`; returns what it held.
 fn swap_tpidr_el0(v: u64) -> u64 {
     let old: u64;
-    // SAFETY: the kernel never uses TPIDR_EL0; these test tasks own it
-    // while they run.
+    // SAFETY: the kernel never uses TPIDR_EL0. These test tasks own it while they run.
     unsafe { core::arch::asm!("mrs {0}, TPIDR_EL0", "msr TPIDR_EL0, {1}", out(reg) old, in(reg) v) };
     old
 }

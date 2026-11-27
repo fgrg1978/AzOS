@@ -1,21 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// First runtime coverage of the file syscalls.
-//
-// Before the `FileOps` seam these handlers had NONE. The gate's only ring-3
-// program that touches them is `abitest`, and both of its `open` calls are
-// failure paths — one rejected inside libsys for an unterminated string, one
-// that reaches the kernel and fails there. Its `close` calls are all on
-// sockets, which never go near the descriptor table. The one program that
-// opens a real file and reads it, `companion_client`, is deliberately outside the
-// gate because it needs a live companion server on the host. And on the host side,
-// `shims/fs` made every filesystem function `todo!()`, so nothing could be
-// driven through them there either.
-//
-// So the commit that moved the descriptor table out of the TCB moved seven
-// handlers that nothing in the gate would have noticed breaking. The seam is
-// what makes them testable: a `FileOps` written in this file records exactly
-// what each handler passed down, which is the half the move could get wrong.
+// The file syscalls against a `FileOps` that records what each handler passed down.
 
 use super::harness::serial;
 use azos_arch_api::PagePerms;

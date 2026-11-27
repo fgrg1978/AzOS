@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// The QUOTA caveat charged for real (`cap.rs`: `quota`, `CapTable::gate`,
-// `charge_use`, `charge_effect`): a count of uses or a budget of effects per
-// window, taken at the gate with one compare-and-swap, a refusal that names
-// the caveat in a `Rule::CapQuota` record, a stop that is never refused.
-//
-// A child module of `cap_store_tests` (`mod quota { include!("quota.rs"); }`):
-// the module lock and the test clock are the ones the warrant tests use.
+// Charged at the gate with one CAS. A stop is never refused. A refusal names the caveat in `Rule::CapQuota`.
 
 use super::*;
 use crate::cap::targets::Port;

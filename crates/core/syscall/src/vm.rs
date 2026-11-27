@@ -1,62 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Vm` and `Vcpu` interfaces the kernel hosts (`endpoint = "vm.<n>"`,
-//! `"vcpu.<n>.<k>"`; Kconfig `VIRT`, hypervisor plan step H1).
-//!
-//! The monitor's state is one [`Monitor`] behind one lock: the table of VMs
-//! and vCPUs (`azos_hv::VmTable`), the ISA's [`Hypervisor`] and what each VM
-//! was given. The boot installs it once ([`install`], from
-//! `kernel/src/boot/hv.rs`) after `azos_hv::admit::admit` accepted the
-//! topology's guest rows; until then, and when the image has no hypervisor,
-//! every op answers `NOT_READY` / `UNSUPPORTED` and touches nothing.
-//!
-//! **What `create` builds.** The stage-2 tables, from kernel frames, and
-//! nothing else. The guest's memory is the VM's ring-3 monitor's to make and
-//! attach.
-//!
-//! **What the monitor attaches.** Every capability in a request is resolved in
-//! place in the caller's table ([`resolve`]); the kernel then takes a
-//! reference of its own on the object, **pinned** (`memobj_pin_ref`), so that
-//! the frames the guest runs on cannot be resized, revoked or freed under the
-//! stage-2 tables whatever the monitor does with its handle. The references
-//! go back at `destroy`:
-//!
-//! * `ram`: a memory object becomes a range of guest RAM
-//!   (`azos_hv::stage2::map_frames` over its frames, one at a time, so the
-//!   object need not be contiguous). A failure gives back what the call took.
-//! * `traps`: the page of the trap and completion rings and the event port.
-//! * `net`: the guest NIC's ring region, after the VM's envelope allowed a
-//!   network.
-//!
-//! One object plays one role of one VM ([`attached_anywhere`]).
-//!
-//! **What `start` runs.** A vCPU is a kernel thread ([`vcpu_main`]) pinned to
-//! a hart that holds no deadline reservation, running `azos_hv::run::run`:
-//! enter the guest, route the exit, post a device access on the trap ring and
-//! signal the event port, wait for the model's answer. The kernel end of that
-//! loop is [`KHost`]. The thread ends on `stop`, on an exit nothing serves, or
-//! when the monitor's event port is gone. `pause` does not end it: the thread
-//! holds the guest where the last exit left it until `resume` (or `stop`), and
-//! the guest's clock does not count the time the VM was held ([`guest_now`]):
-//! the time every running vCPU held the guest together (`VmTable::freeze`), so
-//! pausing one vCPU of an SMP guest leaves its clock running for the others.
-//!
-//! **What a guest's hypercalls reach.** [`KHost`] is also the VM the ISA's
-//! firmware interface works on (`HypercallHost`; the SBI on riscv64): the
-//! other vCPUs (start, status, the interrupt lines), the guest's timer and the
-//! fences it asks of other vCPUs. The timer and the fence requests live on the
-//! [`Vcpu`](azos_hv::vcpu::Vcpu) record, under the monitor's lock like the
-//! pending lines. The timer is a level the vCPU's own thread derives on every
-//! entry (`take_irqs`), so a vCPU that waits wakes for its deadline; guest time
-//! is the host's less the time the VM was held ([`guest_now`]), one clock for
-//! all its vCPUs: a vCPU the guest starts later reads what the running ones
-//! do. A fence is carried out by the target's thread before its next entry (or
-//! while it is held), and the asking vCPU is held until it is (the target runs
-//! within a host tick at worst). A guest that ends the machine ends all its vCPUs.
-//!
-//! Locking: the monitor's lock, then the memory-object table's, never the
-//! other way. The thread holds the monitor's lock only to read or write the
-//! tables and the ring page, never across a guest entry, a block or a wake-up.
+//! One [`Monitor`] lock. Until [`install`], every op is `NOT_READY` or `UNSUPPORTED`. `create` builds stage-2 tables only. Attached objects are pinned (`memobj_pin_ref`) so the monitor cannot free frames under stage-2. One object, one role, one VM.
+//! A vCPU is a kernel thread on a hart with no deadline reservation. `pause` holds the guest. The clock stops only for time every running vCPU held together, so one paused vCPU of an SMP guest leaves the clock running.
+//! Guest time is the host's less that hold, one clock for every vCPU. A fence runs on the target before its next entry. The asking vCPU waits. Lock order: monitor, then the memory-object table. Never across a guest entry, a block, or a wake.
 
 use alloc::vec::Vec;
 

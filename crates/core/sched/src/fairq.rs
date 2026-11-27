@@ -1,62 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The fair class's run queue: EEVDF over the fair levels' ready lists.
-//!
-//! A child module of `scheduler.rs` (pulled in with `#[path]`, like
-//! `classes.rs`). The model and every number are the pure `eevdf_core.rs`
-//! (host-tested); this file stores the per-task state and walks the queue.
-//!
-//! # Membership and order
-//!
-//! A fair task (priority `RT_PRIORITY_THRESHOLD..IDLE_PRIORITY`) is queued
-//! exactly as before: in its priority level's ready list, under its hart's
-//! lock, with the `queued` claim and the level's bit in the ready
-//! bitmap. The lists remain the membership truth, so the removal paths, the
-//! claim audit and the K-C24/K-C26 re-enqueues are untouched. What changed is
-//! the *order*: the pick takes the task [`eevdf_tree::Tree::pick`](crate::eevdf_tree::Tree::pick)
-//! finds over every fair level of the hart, and the priority
-//! is no longer a strict order among fair tasks but a weight
-//! ([`eevdf_core::weight_of_prio`](crate::eevdf_core::weight_of_prio), the
-//! default priority being nice 0). The order is the per-hart tree of
-//! `eevdf_tree.rs`, linked and unlinked beside the lists, so a pick and a tick
-//! cost O(log ready fair tasks) with interrupts masked, and the mean a wake and
-//! a sleep place against is the tree's own sums, O(1)
-//! ([`eevdf_tree::Tree::avg_without`](crate::eevdf_tree::Tree::avg_without)).
-//!
-//! # The running task counts
-//!
-//! The running task is not in a list but it is in the mean and a candidate of
-//! the pick ([`pick`]): a task that is still the best keeps the CPU, and one
-//! that is ahead of its share does not. The tree's sums have the running task
-//! added at the pick, not stored.
-//!
-//! # Where each rule runs
-//!
-//! | Rule | Where |
-//! |---|---|
-//! | the pick | [`take`] from the class walk's fair step (`classes::FairClass`) |
-//! | charge | [`on_switch`] (`set_current_task`, every switch incl. the IPC hand-off), [`tick`], [`begin`] |
-//! | yield | [`begin`] (a `Voluntary` switch of a `Running` task) |
-//! | lag stored | [`sleep`] (the `Blocked` arm of `do_schedule`), [`left`] (`cpu_remove_anywhere`: a priority change or a move) |
-//! | lag applied | [`place`] (`cpu_enqueue`), except a re-queue of the task that was just running |
-//!
-//! A task that leaves without a stored lag (the IPC hand-off blocks without
-//! `do_schedule`'s `Blocked` arm; a rebalance pops it from the queue) is
-//! placed with the `v` it had, held within the lag limit of the mean.
-//!
-//! # Between CPUs
-//!
-//! Which CPU a fair task queues on is decided at wake and at creation
-//! (`find_best_cpu`); the balancing section at the end of this file moves
-//! queued tasks afterwards (`SCHED_BALANCE`, policy in `balance.rs`): an idle
-//! CPU pulls on its way into the idle task ([`balance_idle`]), and a CPU with
-//! fair work queued pushes from [`tick`].
-//!
-//! # The `qos_id` hook
-//!
-//! [`params`] is the one place a task's weight and slice are decided. Today
-//! the weight is its priority's and the slice `FAIR_SLICE_US`; the SC's
-//! `qos_id` will choose both there (`qos_override`), and nothing else moves.
+//! EEVDF over the fair levels' ready lists. The lists are membership. The per-hart tree is the order, and priority is a weight.
+//! The running task is not in a list, but it is in the mean and a candidate of the pick. The tree adds it at the pick, not in the stored sums.
+//! A task that leaves without a stored lag is placed at the `v` it had, inside the lag limit.
+//! Weight and slice are decided in [`params`].
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{
@@ -79,17 +26,13 @@ use super::{
     MAX_TASKS, PER_CPU, RQ_LINKS, SCHED_ENQ_REFUSED, TASK_VALID,
 };
 
-/// One task's EEVDF state. The weight and slice are not stored: they are
-/// [`params`] of the live priority (a priority-inheritance boost is a weight
-/// change at once).
+/// Weight and slice are [`params`] of the live priority, so a boost is a weight change at once.
 struct Slot {
     vruntime: AtomicI64,
     deadline: AtomicI64,
-    /// The lag stored at the last sleep, [`NO_LAG`] when it left without one
-    /// or has used it. A new task has lag 0: it joins at the mean.
+    /// [`NO_LAG`] when it left without one. A new task has lag 0 and joins at the mean.
     lag: AtomicI64,
-    /// The timer count at which the task was last charged up to (its
-    /// dispatch, then each tick); 0 = not running.
+    /// Timer count last charged up to. 0 means not running.
     since: AtomicU64,
 }
 
@@ -105,9 +48,7 @@ static SLOTS: [Slot; MAX_TASKS] = [const {
     }
 }; MAX_TASKS];
 
-/// The order of each CPU's fair queue (`eevdf_tree.rs`), beside the lists that
-/// hold its membership: a task is linked here by [`place`] when it joins a
-/// list and unlinked by [`unlink`] when it leaves one.
+/// Membership stays in the lists. Linked by [`place`], unlinked by [`unlink`].
 struct TreeCell(UnsafeCell<Tree>);
 
 // SAFETY: a CPU's tree is read and written only with `CPU_LOCKS[cpu]` held.
@@ -126,8 +67,7 @@ static TREES: [TreeCell; MAX_CPUS] = {
 /// One node per task: a task is on one queue at a time.
 static NODES: AtomicNodes<MAX_TASKS> = AtomicNodes::new();
 
-/// `cpu`'s tree. Caller holds `CPU_LOCKS[cpu]`, and does not keep the
-/// reference past it.
+/// Caller holds `CPU_LOCKS[cpu]` and must not keep the reference.
 #[inline(always)]
 unsafe fn tree(cpu: usize) -> &'static mut Tree {
     // SAFETY: the lock is the exclusion `TreeCell` relies on.
@@ -137,7 +77,6 @@ unsafe fn tree(cpu: usize) -> &'static mut Tree {
 /// The fair slice in timer counts (`FAIR_SLICE_US`).
 const SLICE: u64 = azos_time::TIMER_FREQ * azos_limits::FAIR_SLICE_US / 1_000_000;
 
-/// Is priority `prio` a fair level? The band is below, idle is above.
 #[inline(always)]
 pub fn is_fair(prio: u32) -> bool {
     prio >= RT_PRIORITY_THRESHOLD && prio < IDLE_PRIORITY
@@ -159,14 +98,12 @@ fn tick_len() -> u64 {
     azos_time::TIMER_FREQ / azos_time::sched_hz_get().max(1)
 }
 
-/// The `qos_id` hook: a weight and slice (timer counts) the QoS class of
-/// task `idx` chooses, or `None` for the priority's. Not wired.
+/// Not wired: the priority's weight and slice.
 #[inline(always)]
 fn qos_override(_idx: usize) -> Option<(u32, u64)> {
     None
 }
 
-/// Task `idx`'s weight and slice at priority `prio`.
 #[inline]
 fn params(idx: usize, prio: u32) -> (u32, u64) {
     match qos_override(idx) {
@@ -189,8 +126,6 @@ fn store(idx: usize, e: &Ent) {
     s.deadline.store(e.deadline, Relaxed);
 }
 
-/// A slot is (re)used: the previous task's numbers are gone, and the new
-/// one joins at the mean.
 pub(super) fn reset(idx: usize) {
     if let Some(s) = SLOTS.get(idx) {
         s.vruntime.store(0, Relaxed);
@@ -200,9 +135,7 @@ pub(super) fn reset(idx: usize) {
     }
 }
 
-/// The queued fair tasks of `cpu` with their numbers, reservations (the DL
-/// class's) left out: the ktests' view of the lists the tree mirrors. Caller
-/// holds `CPU_LOCKS[cpu]`.
+/// Reservations left out. Caller holds `CPU_LOCKS[cpu]`.
 #[cfg(feature = "ktest")]
 unsafe fn members(cpu: usize) -> impl Iterator<Item = (usize, Ent)> {
     let levels = PER_CPU[cpu].ready_bitmap.load(Relaxed) & rt::LEVELS_NONBAND;
@@ -213,9 +146,7 @@ unsafe fn members(cpu: usize) -> impl Iterator<Item = (usize, Ent)> {
         .map(|idx| (idx, ent(idx, prio_of(idx))))
 }
 
-/// The task running on `cpu` if it competes as a fair task: this hart's
-/// (another hart's current task is not known to be fair-running to us), in
-/// state `Running`, not in a list, not a reservation.
+/// This hart only: another hart's current task is not known to be fair-running.
 unsafe fn cur_cand(cpu: usize) -> Option<(usize, Ent)> {
     // percpu-hint: the caller holds CPU_LOCKS[cpu] (lock_irqsave): interrupts are off
     if cpu != crate::smp::current_cpu_id() {
@@ -237,13 +168,8 @@ unsafe fn cur_cand(cpu: usize) -> Option<(usize, Ent)> {
     Some((idx, ent(idx, p)))
 }
 
-/// The fair task running on ANOTHER CPU, as a placement reference: its
-/// numbers, charged up to now (the owner CPU charges it only at its own
-/// tick, so its stored `v` is up to a tick behind). Read without that CPU's
-/// lock: `current_idx` can name the task that is just leaving, or the one
-/// just arriving, and both are fair tasks of that CPU, a few slices from
-/// its mean, so a stale answer moves a placement by about a lag limit and
-/// no more. `None` when it runs nothing fair.
+/// Charged up to now: the owner charges only at its own tick, so stored `v` is up to a tick behind.
+/// Read without that CPU's lock. A stale index moves a placement by about a lag limit.
 fn remote_cur(cpu: usize) -> Option<(usize, Ent)> {
     // SAFETY: `current_idx` and the task table are atomics and plain data read
     // as the census reads them; a stale index names some task of this pool.
@@ -271,16 +197,8 @@ fn remote_cur(cpu: usize) -> Option<(usize, Ent)> {
     }
 }
 
-/// Everything on `cpu`'s queue but `skip`, the running task included.
-///
-/// The running task counts on EVERY CPU, not only the calling one: a task
-/// woken, created or moved onto another CPU is placed against that CPU's
-/// mean, and a mean over its queue alone ignores what is running there. With
-/// the queue empty it was no reference at all, and the task kept the `v` it
-/// carried from elsewhere: a thread that joined an idle CPU at `v` 0 ran
-/// alone for a few seconds while every task woken onto that CPU afterwards
-/// (the exit of its own process among them) arrived tens of seconds of `v`
-/// ahead of it, and waited that long for the CPU.
+/// The running task counts on every CPU, not only this one.
+/// A mean over the queue alone left a task that joined an idle CPU at `v` 0 ahead of everyone woken onto it.
 unsafe fn others(cpu: usize, skip: usize) -> Avg {
     // The tree's own sums: every queued fair task, reservations left out.
     let mut a = unsafe { tree(cpu) }.avg_without(&NODES, skip);
@@ -294,29 +212,16 @@ unsafe fn others(cpu: usize, skip: usize) -> Avg {
     a
 }
 
-/// What the pick found on `cpu`.
 pub(super) enum Fair {
-    /// No fair task is queued.
     Empty,
-    /// The running task is still the best: nothing to switch to.
+    /// The running task is still the best.
     Keep,
-    /// This queued task takes the CPU (still in its list).
     Task(usize),
 }
 
-/// The pick, taken off its list: the running fair task (if it is one) against
-/// the queued ones. Caller holds `CPU_LOCKS[cpu]`.
-///
-/// A node the lists do not back is unlinked and counted. A reservation admitted
-/// while its task was queued is one (the DL class's now, moved by the admission
-/// next); an enqueue that raced a priority change is another, its list found by
-/// `cpu_remove_stale`; a task in no list, refused by another CPU's tree for this
-/// node, goes back on this queue. Each attempt shrinks the tree, so the pick
-/// cannot repeat. With a running task the masked window stays short and that task
-/// keeps the CPU until the next pass. Without one the answer must be true, for an
-/// idle CPU and a drain: every node is looked at, once.
-///
-/// `with_running`: the running task competes; a drain wants the queue only.
+/// A node the lists do not back is unlinked. Each attempt shrinks the tree, so the pick cannot repeat.
+/// With a running task the masked window stays short and that task keeps the CPU. Without one every node is looked at once.
+/// `with_running` lets the running task compete. A drain wants the queue only.
 #[inline(never)]
 pub(super) unsafe fn take(cpu: usize, with_running: bool) -> Fair {
     let cur = if with_running { unsafe { cur_cand(cpu) } } else { None };
@@ -349,7 +254,6 @@ pub(super) unsafe fn take(cpu: usize, with_running: bool) -> Fair {
     }
 }
 
-/// Task `idx` runs for what has passed since it was last charged.
 unsafe fn update_curr(idx: usize, prio: u32) {
     let s = &SLOTS[idx];
     let t = now();
@@ -361,17 +265,13 @@ unsafe fn update_curr(idx: usize, prio: u32) {
     }
 }
 
-/// The scheduler tick on `cpu` with fair task `cur` running: charge it, and
-/// say whether a queued task now beats it (its slice is used, or it is ahead
-/// of its share, or a woken task has an earlier deadline). `better_class`: a
-/// task of a better class is queued (`classes::tick`), which always does.
+/// `better_class` always yields. Otherwise a used slice, a task ahead of its share, or an earlier deadline does.
 pub(super) unsafe fn tick(cpu: usize, cur: usize, better_class: bool) -> bool {
     let p = prio_of(cur);
     if !is_fair(p) {
         return false;
     }
-    // A reservation at a fair level is the DL class's: it is switched at
-    // every tick as before, and the class walk decides whether it keeps the CPU.
+    // A reservation at a fair level belongs to DL and yields every tick.
     if rt::reserved_here(cpu, cur) {
         return true;
     }
@@ -386,16 +286,13 @@ pub(super) unsafe fn tick(cpu: usize, cur: usize, better_class: bool) -> bool {
     if bm & rt::LEVELS_NONBAND == 0 {
         return false;
     }
-    // Fair work is waiting behind the running task: see whether another CPU
-    // should have it (before the pick, so the pick sees what stays).
+    // Before the pick, so the pick sees what another CPU took.
     unsafe { balance_push(cpu) };
     let _g = CpuLockGuard::acquire(cpu);
     matches!(unsafe { tree(cpu) }.pick(&NODES, unsafe { cur_cand(cpu) }), Choice::Task(_))
 }
 
-/// The top of `do_schedule` on `cpu`: the current task, if fair, is charged
-/// to now (the pick sees its true `v`), and a task that yields moves its
-/// deadline a slice on so that the next eligible task is not passed over.
+/// A yield moves the deadline a slice on so the next eligible task is not passed over.
 pub(super) unsafe fn begin(cpu: usize, voluntary: bool) {
     let idx = PER_CPU[cpu].current_idx.load(Relaxed);
     if idx >= MAX_TASKS {
@@ -415,9 +312,6 @@ pub(super) unsafe fn begin(cpu: usize, voluntary: bool) {
     }
 }
 
-/// `set_current_task`: `cpu` switches from `prev` to `next` (any index
-/// outside the pool = none). The task that stops is charged, the one that
-/// starts is stamped.
 #[inline]
 pub(super) unsafe fn on_switch(prev: usize, next: usize) {
     let prev_fair = prev < MAX_TASKS && is_fair(prio_of(prev));
@@ -440,8 +334,6 @@ pub(super) unsafe fn on_switch(prev: usize, next: usize) {
     }
 }
 
-/// `idx` is blocking on `cpu` (the `Blocked` arm of `do_schedule`, interrupts
-/// off): store the lag it keeps.
 pub(super) unsafe fn sleep(cpu: usize, idx: usize) {
     let p = prio_of(idx);
     if !is_fair(p) {
@@ -453,9 +345,7 @@ pub(super) unsafe fn sleep(cpu: usize, idx: usize) {
     SLOTS[idx].lag.store(lag, Relaxed);
 }
 
-/// `idx` has just been taken off `cpu`'s lists to be re-queued (a priority
-/// change, a reservation's move): store the lag it keeps. Caller holds
-/// `CPU_LOCKS[cpu]`.
+/// Caller holds `CPU_LOCKS[cpu]`.
 pub(super) unsafe fn left(cpu: usize, idx: usize) {
     let p = prio_of(idx);
     if !is_fair(p) {
@@ -466,19 +356,9 @@ pub(super) unsafe fn left(cpu: usize, idx: usize) {
     SLOTS[idx].lag.store(lag, Relaxed);
 }
 
-/// Fair `idx` is about to join `cpu`'s lists (`cpu_enqueue`, lock held, not yet
-/// linked). `requeue`: it is the task that was just running (or a pick put
-/// back), which keeps its `v` and deadline; any other enqueue is a wake or a
-/// move and is placed against the queue by its lag. It joins the tree with the
-/// numbers it ends with; a reservation is the DL class's and stays out of it.
-/// `bucket` is the list it joins: `priority` can move under the enqueue, and the
-/// tree and the list must answer the same question or a node outlives its entry.
-/// False when the tree refused it: the claim cannot be honoured.
-///
-/// A task still being timed stops here, not at the switch, so its node holds what
-/// its slot holds: a requeue was charged by `begin` a moment ago, and the switch
-/// path after this point is nobody's. `eevdf-charge-queued-canary`: the switch
-/// charges it, behind the node's back.
+/// `requeue` keeps `v` and the deadline. Any other enqueue is placed by its lag.
+/// `bucket` is the list it joins: `priority` can move, and the tree must name the same list or a node outlives its entry.
+/// `eevdf-charge-queued-canary`: the switch charges a task still being timed, behind the node's back.
 #[inline(never)]
 pub(super) unsafe fn place(cpu: usize, idx: usize, requeue: bool, bucket: usize) -> bool {
     let p = if cfg!(feature = "eevdf-place-reread-canary") { prio_of(idx) } else { bucket as u32 };
@@ -510,8 +390,6 @@ pub(super) unsafe fn place(cpu: usize, idx: usize, requeue: bool, bucket: usize)
     true
 }
 
-/// `idx` has just left a fair list of `cpu` (removed or picked). Caller holds
-/// `CPU_LOCKS[cpu]`.
 #[inline(never)]
 pub(super) unsafe fn unlink(cpu: usize, idx: usize) {
     if unsafe { tree(cpu) }.remove(&NODES, idx) == Unlink::Foreign {
@@ -519,9 +397,7 @@ pub(super) unsafe fn unlink(cpu: usize, idx: usize) {
     }
 }
 
-/// Node operations a tree refused: a task's node is held by another CPU's tree,
-/// which only a broken `queued` claim allows. The console judge fails a row on
-/// the line it prints; the holder's next pick puts the task back ([`take`]).
+/// Another CPU's tree holds the node, which only a broken `queued` claim allows.
 static TREE_REFUSED: AtomicU32 = AtomicU32::new(0);
 /// Nodes a pick found that the lists do not back.
 static TREE_RECOVERED: AtomicU32 = AtomicU32::new(0);
@@ -533,21 +409,17 @@ fn tree_refusal(cpu: usize, idx: usize) {
     azos_records::kerr!("[SCHED] WARNING: cpu{} refused a node held elsewhere, slot {}", cpu, idx);
 }
 
-/// The fair trees' disagreements with the lists, since boot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TreeStats {
     pub refused: u32,
     pub recovered: u32,
 }
 
-/// See [`TreeStats`].
 pub fn tree_stats() -> TreeStats {
     TreeStats { refused: TREE_REFUSED.load(Relaxed), recovered: TREE_RECOVERED.load(Relaxed) }
 }
 
-/// The tree of `cpu` against its lists: the invariants of the tree, one node for
-/// each fair task listed, holding the numbers its slot holds. Returns how many
-/// are listed.
+/// One node per listed fair task, holding that slot's numbers.
 #[cfg(feature = "ktest")]
 pub fn ktest_check(cpu: usize) -> Result<usize, &'static str> {
     {
@@ -563,7 +435,6 @@ pub fn ktest_check(cpu: usize) -> Result<usize, &'static str> {
     ktest_lists(cpu)
 }
 
-/// One node for each fair task listed on `cpu`, and no other. Returns how many.
 #[cfg(feature = "ktest")]
 pub fn ktest_lists(cpu: usize) -> Result<usize, &'static str> {
     let _g = CpuLockGuard::acquire(cpu);
@@ -580,37 +451,28 @@ pub fn ktest_lists(cpu: usize) -> Result<usize, &'static str> {
     Ok(listed)
 }
 
-/// Whether slot `idx` has a node linked in any tree.
 #[cfg(feature = "ktest")]
 pub(super) fn ktest_linked(idx: usize) -> bool {
     NODES.node(idx).weight != 0
 }
 
-// ── Between CPUs (`SCHED_BALANCE`, policy: `balance.rs`) ─────────────────────
-
 /// Levels a pass walks: the last-level cache, the node, the package.
 const HOPS: usize = 3;
 
-/// Tasks moved by an idle pull / a tick push, and by the farthest topology
-/// level a move crossed (0 = the cache, 1 = the node, 2 = the package). A
-/// level equal to a nearer one is not a level of its own: on a one-node
-/// machine a move beyond the cache counts at the node.
+/// Farthest topology level a move crossed (0 = cache, 1 = node, 2 = package).
+/// A level equal to a nearer one is not its own: on a one-node machine a move past the cache counts at the node.
 static PULLED: AtomicU32 = AtomicU32::new(0);
 static PUSHED: AtomicU32 = AtomicU32::new(0);
 static BY_HOP: [AtomicU32; HOPS] = [const { AtomicU32::new(0) }; HOPS];
-/// Idle pulls attempted, and those that found nothing to take.
 static IDLE_TRIES: AtomicU32 = AtomicU32::new(0);
 static IDLE_EMPTY: AtomicU32 = AtomicU32::new(0);
-/// Senders skipped because another CPU held their queue lock.
 static BUSY: AtomicU32 = AtomicU32::new(0);
-/// Tasks each CPU received and gave away.
 static MOVED_IN: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static MOVED_OUT: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 /// When each CPU may next push, and next retry a failed pull (timer counts).
 static NEXT_PUSH: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static NEXT_PULL: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
-/// The counters, as published in the inspect tree (`sched/balance`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BalanceStats {
     pub pulled: u32,
@@ -621,7 +483,6 @@ pub struct BalanceStats {
     pub busy: u32,
 }
 
-/// [`BalanceStats`] since boot.
 pub fn balance_stats() -> BalanceStats {
     BalanceStats {
         pulled: PULLED.load(Relaxed),
@@ -633,8 +494,7 @@ pub fn balance_stats() -> BalanceStats {
     }
 }
 
-/// `(received, given away)`: the tasks `cpu` took from other CPUs and the
-/// ones other CPUs took from it, since boot.
+/// `(received, given away)`.
 pub fn balance_cpu_moves(cpu: usize) -> (u32, u32) {
     match (MOVED_IN.get(cpu), MOVED_OUT.get(cpu)) {
         (Some(i), Some(o)) => (i.load(Relaxed), o.load(Relaxed)),
@@ -648,32 +508,24 @@ fn balance_interval() -> u64 {
     azos_time::TIMER_FREQ * azos_limits::SCHED_BALANCE_INTERVAL_MS as u64 / 1000
 }
 
-/// The CPUs of `[sched] isolcpus`: kept for isolated real-time rows, so fair
-/// tasks are neither balanced onto them nor off them, whatever they run at
-/// the moment. Set once at boot ([`set_isolated_cpus`]).
+/// Fair tasks are neither balanced onto these CPUs nor off them.
 static ISOLATED: AtomicU64 = AtomicU64::new(0);
 
-/// Publish the isolated CPUs (bit n = CPU n). `kernel::boot::topology`, after
-/// the topology is installed and before the first balancing pass.
+/// Bit n is CPU n. After the topology is installed, before the first balancing pass.
 pub fn set_isolated_cpus(mask: u64) {
     ISOLATED.store(mask, Relaxed);
     // Kconfig NOHZ_FULL: the same CPUs may stop their tick.
     crate::scheduler::nohz_publish(mask);
 }
 
-/// The isolated CPUs (bit n = CPU n); energy-aware wake placement leaves
-/// them out too, and CPU hotplug refuses to take one offline.
+/// Energy-aware wake placement leaves them out, and hotplug refuses to take one offline.
 #[inline]
 pub(super) fn isolated_cpus() -> u64 {
     ISOLATED.load(Relaxed)
 }
 
-/// Does `cpu` hold real-time work right now, which keeps it out of balancing
-/// as sender and as receiver? A band task running or queued, an exhausted
-/// band window or an admitted reservation (`rt::active` is the last two and
-/// the running band task). Read unlocked: a stale answer moves one task
-/// wrongly, once. An isolated CPU ([`ISOLATED`]) is out whether or not its
-/// real-time row is running yet.
+/// Out of balancing as sender and receiver. Read unlocked: a stale answer moves one task, once.
+/// An isolated CPU is out whether or not its real-time row is running yet.
 #[inline]
 pub(super) unsafe fn rt_cpu(cpu: usize) -> bool {
     if rt::active(cpu) || PER_CPU[cpu].ready_bitmap.load(Relaxed) & rt::LEVELS_BAND != 0 {
@@ -683,7 +535,6 @@ pub(super) unsafe fn rt_cpu(cpu: usize) -> bool {
     cur < MAX_TASKS && task_ref(cur).priority.load(Relaxed) < RT_PRIORITY_THRESHOLD
 }
 
-/// The levels around `me`, nearest first, as `balance::pull`/`push` take them.
 /// Before the topology is installed the machine is one level: every CPU.
 fn levels_of(me: usize, online: Mask, out: &mut [balance::Ring; HOPS]) -> usize {
     use crate::topo::{self, Level};
@@ -702,8 +553,7 @@ fn levels_of(me: usize, online: Mask, out: &mut [balance::Ring; HOPS]) -> usize 
     }
 }
 
-/// A CPU lock taken without waiting: another CPU's queue is never spun on
-/// from the tick or the way to idle (the `SCHED_REMOTE_WAKE_DEFER` rule).
+/// Another CPU's queue is never spun on from the tick or the way to idle.
 struct Held {
     cpu: usize,
     prev: azos_arch::InterruptState,
@@ -727,9 +577,7 @@ impl Drop for Held {
     }
 }
 
-/// May the queued task `idx` (at fair level `level` of `cpu`) leave? Caller
-/// holds `CPU_LOCKS[cpu]`. Not pinned, ready, switched out (a task whose save
-/// is outstanding is left for the CPU that is saving it), not a reservation.
+/// A task whose save is outstanding stays with the CPU that is saving it.
 unsafe fn movable(cpu: usize, idx: usize, level: usize) -> bool {
     if idx >= MAX_TASKS || !TASK_VALID[idx].load(Relaxed) {
         return false;
@@ -742,13 +590,11 @@ unsafe fn movable(cpu: usize, idx: usize, level: usize) -> bool {
         && !rt::reserved_here(cpu, idx)
 }
 
-/// The queues, for `balance.rs`. `me` is the CPU running the pass.
 struct Queues {
     me: usize,
 }
 
 impl Rq for Queues {
-    /// The slot and the CPU it came off.
     type Task = (usize, usize);
 
     fn load(&mut self, cpu: usize) -> Load {
@@ -765,8 +611,7 @@ impl Rq for Queues {
                         .saturating_mul(eevdf::weight_of_prio(l as u32, DEFAULT_PRIORITY)),
                 );
             }
-            // The task it is running, if it is fair (another hart's current
-            // task is read unlocked, like the rest).
+            // Another hart's current task is read unlocked.
             let cur = PER_CPU[cpu].current_idx.load(Relaxed);
             if cur < MAX_TASKS {
                 let t = task_ref(cur);
@@ -807,9 +652,7 @@ impl Rq for Queues {
                     if !want(params(idx, l as u32).0) {
                         continue;
                     }
-                    // Out of the list now, keeping its lag, as a priority
-                    // change does (`cpu_remove_anywhere`); the iterator is not
-                    // used again.
+                    // Out of the list now, keeping its lag. The iterator is not used again.
                     if cpu_remove(src, idx) {
                         left(src, idx);
                         return Take::Got((idx, src));
@@ -825,8 +668,7 @@ impl Rq for Queues {
         // list, so this CPU owns it until the enqueue below.
         unsafe {
             let t = task_mut(idx);
-            // A reservation admitted since `take` pinned it: it goes where it
-            // was pinned (`rt::reserve` moves a queued task the same way).
+            // A reservation admitted since `take` pinned it, so it goes where it was pinned.
             let dst = if let Some(p) = t.pinned() { p.min(ncpu() - 1) } else { dst };
             t.context.tp = dst as CtxReg;
             hist_reaccount(idx);
@@ -843,7 +685,6 @@ impl Rq for Queues {
     }
 }
 
-/// One pass for `cpu`: pull (`push == false`) or push.
 unsafe fn balance_pass(cpu: usize, push: bool) -> Moved {
     let online = crate::smp::NUM_ONLINE_CPUS.load(Relaxed).min(ncpu()).min(MAX_CPUS);
     if online < 2 {
@@ -891,8 +732,7 @@ struct MisfitCpu {
 static MISFIT: [MisfitCpu; MAX_CPUS] = [const { MisfitCpu { run: AtomicU64::new(0), to: AtomicU64::new(0) } }; MAX_CPUS];
 static MISFIT_MOVES: AtomicU32 = AtomicU32::new(0);
 
-/// Runtime canaries `asym-misfit-off` (nothing is marked), `asym-misfit-rt` (the
-/// real-time filter is gone) and `asym-misfit-pinned` (the pin is ignored).
+/// Runtime canaries `asym-misfit-off` (nothing is marked), `asym-misfit-rt` (the real-time filter is gone) and `asym-misfit-pinned` (the pin is ignored).
 #[cfg(feature = "ktest")]
 pub mod misfit_canary {
     use super::{AtomicU32, Relaxed};
@@ -907,31 +747,25 @@ pub mod misfit_canary {
         ARMED.load(Relaxed) & what != 0
     }
 }
-/// The last task moved as a misfit, so a test can tell it from any other.
 #[cfg(feature = "ktest")]
 static MISFIT_LAST_TID: AtomicU32 = AtomicU32::new(0);
-/// Ktest: may the task in slot `idx` be moved as a misfit, as it is now?
 #[cfg(feature = "ktest")]
 pub fn ktest_misfit_may_move(idx: usize) -> bool {
     misfit_may_move(idx, prio_of(idx))
 }
-/// The one task a test counts the misfit moves of.
 #[cfg(feature = "ktest")]
 static MISFIT_WATCHED: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "ktest")]
 static MISFIT_WATCHED_MOVES: AtomicU32 = AtomicU32::new(0);
-/// Count the misfit moves of `tid` from now on.
 #[cfg(feature = "ktest")]
 pub fn misfit_watch(tid: u32) {
     MISFIT_WATCHED_MOVES.store(0, Relaxed);
     MISFIT_WATCHED.store(tid, Relaxed);
 }
-/// See [`misfit_watch`].
 #[cfg(feature = "ktest")]
 pub fn misfit_watched_moves() -> u32 {
     MISFIT_WATCHED_MOVES.load(Relaxed)
 }
-/// See [`MISFIT_LAST_TID`].
 #[cfg(feature = "ktest")]
 pub fn misfit_last_tid() -> u32 {
     MISFIT_LAST_TID.load(Relaxed)
@@ -942,8 +776,7 @@ pub fn misfit_moves() -> u32 {
     MISFIT_MOVES.load(Relaxed)
 }
 
-/// May a task of priority `p`, pinned or not, be moved as a misfit? A real-time
-/// task or a pinned one never.
+/// A real-time task or a pinned one never moves.
 #[inline]
 fn misfit_may_move(idx: usize, p: u32) -> bool {
     #[cfg(feature = "ktest")]
@@ -956,12 +789,8 @@ fn misfit_may_move(idx: usize, p: u32) -> bool {
     (fair || is_fair(p)) && (free || unsafe { task_ref(idx) }.affinity() < 0)
 }
 
-/// The tick of `cpu` with `cur` running: true when `cur` has held the CPU for
-/// `SCHED_MISFIT_TICKS` ticks and a bigger CPU is idle, so this tick must switch
-/// it away. A queued task is the balancer's; a running one cannot be taken from
-/// another CPU, as only the switch here frees its context. A CPU that has
-/// nowhere bigger to send anything pays one load; the others read the CPUs once
-/// per window, however long the task runs.
+/// True after `SCHED_MISFIT_TICKS` with a bigger CPU idle.
+/// A running task cannot be taken from another CPU. Only this switch frees its context.
 #[inline]
 unsafe fn misfit_tick(cpu: usize, cur: usize) -> bool {
     if !(crate::topo::ASYM && azos_limits::SCHED_BALANCE) || crate::topo::class(cpu) == 0 {
@@ -1010,9 +839,7 @@ unsafe fn misfit_look(cpu: usize, cur: usize) -> bool {
     true
 }
 
-/// The top of `do_schedule` on `cpu`, leaving `cur`: the CPU it must go to, if the
-/// tick decided so of this very task and it may still go. Read once. A voluntary
-/// switch ends the task's run on this CPU.
+/// Read once. A voluntary switch ends the task's run on this CPU.
 #[inline(never)]
 pub(super) unsafe fn misfit_take(cpu: usize, cur: usize, voluntary: bool) -> Option<usize> {
     let m = &MISFIT[cpu];
@@ -1030,9 +857,7 @@ pub(super) unsafe fn misfit_take(cpu: usize, cur: usize, voluntary: bool) -> Opt
     Some((v as u32 - 1) as usize)
 }
 
-/// `do_schedule` on `cpu` sends `idx`, the task it is leaving, to `to` instead
-/// of its own queue. `idx` is `Ready` with `context_saving` set, so `to` waits
-/// at the dispatch gate for the save to finish and writes `context.tp` itself.
+/// `context_saving` is set, so `to` waits at the dispatch gate and writes `context.tp` itself.
 pub(super) unsafe fn misfit_send(cpu: usize, idx: usize, to: usize) {
     let t = unsafe { task_mut(idx) };
     unsafe { sleep(cpu, idx) };
@@ -1054,8 +879,7 @@ pub(super) unsafe fn misfit_send(cpu: usize, idx: usize, to: usize) {
     }
 }
 
-/// The tick of `cpu`, with fair tasks queued behind its running one: once per
-/// `SCHED_BALANCE_INTERVAL_MS`, hand some to a less loaded CPU.
+/// Once per `SCHED_BALANCE_INTERVAL_MS`.
 #[inline]
 unsafe fn balance_push(cpu: usize) {
     if !azos_limits::SCHED_BALANCE {
@@ -1069,10 +893,7 @@ unsafe fn balance_push(cpu: usize) {
     balance_pass(cpu, true);
 }
 
-/// `do_schedule` on `cpu`, before the pick; `old` is the slot it is leaving
-/// (`usize::MAX` for none). If nothing is left to run but the idle task, take
-/// work from another CPU so the pick finds it. A pull that found nothing is
-/// not retried for `SCHED_BALANCE_INTERVAL_MS`; one that moved a task is.
+/// `usize::MAX` means none. A pull that found nothing waits `SCHED_BALANCE_INTERVAL_MS`. One that moved a task does not.
 #[inline]
 pub(super) unsafe fn balance_idle(cpu: usize, old: usize) {
     if !azos_limits::SCHED_BALANCE {

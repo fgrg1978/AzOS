@@ -1,21 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel tracer's control (TRACE): the `LOG_TRACE_*` ops of
-//! `SYS_INVOKE` on the tracer's `Log` handle, used by the `TRACECTL.ELF` tool.
-//!
-//! The authority is `Cap<Trace>`, granted only by a topology row
-//! (`TRACECTL.ELF`'s): `READ` to read the geometry and the class mask,
-//! `WRITE` to change the mask, both to map the rings (the reader stores its
-//! tails in the region). The capability is checked FIRST, on every call;
-//! a refusal is recorded (`SAFETY_CAP_DENIED_TYPED`, bounded per task as
-//! every typed denial) and printed as `[TRACE] ... REFUSED` only when the
-//! record was handed to the recorder.
-//!
-//! Mapping reuses `SYS_MO_MAP`'s path on the tracer's kernel-owned
-//! pool region (`azos_ipc::trace::region_ref`): the mapping is booked to
-//! the task like any shared-memory mapping and torn down with it, and the
-//! trust boundary is `azos_rings::region::trace`'s (the producer reads nothing from
-//! the region but the tail, as a number).
+//! `LOG_TRACE_*` on the tracer's `Log` handle. Authority is `Cap<Trace>`: `READ` for the geometry and the class mask, `WRITE` to change the mask, both to map the rings. The capability is checked first. A refusal is recorded (`SAFETY_CAP_DENIED_TYPED`) and printed only when that record was handed to the recorder.
+//! The map reuses `SYS_MO_MAP` on the tracer's kernel-owned region. It is booked to the task and torn down with it. The producer reads nothing from the region but the tail, as a number.
 
 use azos_abi::cap::ty;
 use azos_abi::cap::{CapHandle, CapPerms};

@@ -1,57 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Pure decision logic for `EXIT_NOTE` bookkeeping.
-//!
-//! No `unsafe`, no global state: `scheduler::note_exit` holds the real
-//! `EXIT_NOTE` lock and calls the real `idx_for_tid` as the `is_alive`
-//! predicate; everything here is free code the host test runner
-//! (`tests/host/sched-wake-tests`) can exercise directly, the way
-//! `elf_bounds.rs` / `hart_set.rs` are — this module cannot leave the
-//! target on its own (the caller's lock and predicate are the only
-//! `unsafe`-adjacent parts, and neither lives here).
+//! Whether an exit notice is queued, where it sits, and who adopts the children.
 
-/// One exit notice: `(parent_tid, child_tid, exit_code, domain)`, the last
-/// the key of the Domain the child ran in (what a `Cap<Domain>` resolves to,
-/// generation included, so it names that child after its Domain has ended).
-/// `parent_tid == 0` marks an empty slot.
+/// `(parent_tid, child_tid, exit_code, domain)`. `domain` is the `Cap<Domain>` key, generation included. `parent_tid == 0` is empty.
 pub type ExitNote = (u32, u32, i32, u32);
 
-/// Should a would-be notice for `parent` even be queued?
-///
-/// `false` when `parent` is `0` (nobody to notify — the original,
-/// unchanged rule) or when `parent` is already dead: `PARENT_TID` used to
-/// be cleared only when the CHILD exits, never when the PARENT does, so
-/// every child of an already-exited parent queued a notice addressed to
-/// a TID no `wait`/`waitpid` will ever present again (TIDs are never
-/// reused — see `scheduler::NEXT_TID`'s doc). `is_alive` is the caller's
-/// `idx_for_tid(tid).is_some()`.
+/// `false` for parent 0 or a parent that is already dead. TIDs are never reused.
 pub fn should_queue(parent: u32, is_alive: impl Fn(u32) -> bool) -> bool {
     parent != 0 && is_alive(parent)
 }
 
-/// Where [`insert`] put a notice.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Placed {
-    /// An empty slot: one more entry in use.
+    /// One more entry in use.
     Empty,
-    /// An orphan's slot: as many entries in use as before.
+    /// Same number of entries in use.
     Orphan,
-    /// Nowhere: the table is full of live parents' notices.
+    /// Every slot is a live parent's notice.
     Full,
 }
 
-/// Insert `note` into `table`: into an empty slot (`e.0 == 0`), else into a
-/// slot whose own parent has died. [`Placed::Full`] when neither exists: the
-/// caller counts the drop, which admission ([`admits`]) makes impossible.
-///
-/// A live parent's notice is never evicted. It used to be,
-/// FIFO, once the table (then a 32-entry Kconfig choice) filled — a parent's
-/// `wait` silently missed a child that had exited. Unreaped notices are kept
-/// now, as Linux keeps zombies, until the parent reaps them or exits
-/// ([`purge_parent`]); the table has one entry per task slot and the creation
-/// of a child is refused while it could overflow. Evicting an orphan stays:
-/// nothing can ever ask for its notice (TIDs are never reused), so it costs
-/// no `wait` anything.
+/// Empty slot, else an orphan's. A live notice is never evicted. An orphan's is: nothing can ask for it, since TIDs are never reused.
 pub fn insert(table: &mut [ExitNote], note: ExitNote, is_alive: impl Fn(u32) -> bool) -> Placed {
     if let Some(empty) = table.iter_mut().find(|e| e.0 == 0) {
         *empty = note;
@@ -64,9 +33,7 @@ pub fn insert(table: &mut [ExitNote], note: ExitNote, is_alive: impl Fn(u32) -> 
     Placed::Full
 }
 
-/// Drop every notice addressed to `parent`, which is exiting: its children's
-/// zombies are released with it (Linux reparents them to init, which reaps
-/// them). Returns how many were dropped.
+/// Drop notices addressed to an exiting `parent`. Returns how many.
 pub fn purge_parent(table: &mut [ExitNote], parent: u32) -> usize {
     if parent == 0 {
         return 0;
@@ -81,22 +48,12 @@ pub fn purge_parent(table: &mut [ExitNote], parent: u32) -> usize {
     n
 }
 
-/// May a task with a parent be created now, with `free_slots` task slots
-/// free and `notices` exit notices queued? Only while every queued notice
-/// still has a slot it could have kept, plus one for the new task — the
-/// zombie's slot in Linux terms. Then (tasks that may still queue a notice)
-/// + (notices queued) never exceeds the task table, so a table of that many
-/// notices never fills: a creation is refused instead (`fork`/`spawn` fail,
-/// as Linux's `fork` does when unreaped zombies hold the PID space).
+/// A child may be created only while every queued notice still has a slot, plus one for the new task. Otherwise the notice table can fill.
 pub fn admits(free_slots: usize, notices: usize) -> bool {
     free_slots > notices
 }
 
-/// Move every notice addressed to `from`, which is exiting, to `to`, its
-/// children's new parent (orphan re-parenting): the zombies go with
-/// the children, as Linux hands them to the reaper. Returns how many moved;
-/// the count of entries in use does not change. `to == 0` moves nothing (the
-/// caller purges instead).
+/// Move notices from an exiting parent to `to`. `to == 0` moves nothing. The number of entries in use stays the same.
 pub fn readdress(table: &mut [ExitNote], from: u32, to: u32) -> usize {
     if from == 0 || to == 0 || from == to {
         return 0;
@@ -111,9 +68,7 @@ pub fn readdress(table: &mut [ExitNote], from: u32, to: u32) -> usize {
     n
 }
 
-/// Take the notice of the child that ran in Domain `domain`, addressed to
-/// `parent`: `(child, code)`, its entry emptied. `None` when there is none
-/// (not ended yet, already taken, another parent's, or `domain` is 0).
+/// `(child, code)` for `parent`'s notice of Domain `domain`, and the slot emptied. `None` if there is none, or `domain` is 0.
 pub fn take_of_domain(table: &mut [ExitNote], parent: u32, domain: u32) -> Option<(u32, i32)> {
     if parent == 0 || domain == 0 {
         return None;
@@ -126,7 +81,6 @@ pub fn take_of_domain(table: &mut [ExitNote], parent: u32, domain: u32) -> Optio
     Some(r)
 }
 
-/// The Domain the child `child` of `parent` ran in, if its notice is queued.
 pub fn domain_of(table: &[ExitNote], parent: u32, child: u32) -> Option<u32> {
     if parent == 0 || child == 0 {
         return None;
@@ -134,9 +88,7 @@ pub fn domain_of(table: &[ExitNote], parent: u32, child: u32) -> Option<u32> {
     table.iter().find(|e| e.0 == parent && e.1 == child).map(|e| e.3).filter(|&d| d != 0)
 }
 
-/// One task as [`reaper_for`] sees it: its parent, whether it is marked a
-/// child subreaper, and whether it may take children now (live and not
-/// exiting).
+/// Parent, whether this task is a child subreaper, and whether it may take children (live and not exiting).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ancestor {
     pub parent: u32,
@@ -144,11 +96,8 @@ pub struct Ancestor {
     pub can_adopt: bool,
 }
 
-/// Who adopts the children of `dying`, whose parent is `parent` (
-/// Linux's rule): the nearest ancestor marked a child subreaper that can
-/// adopt, within `max` steps; else `init` when it can adopt and is not
-/// `dying` itself; else 0, nobody. `look(tid)` is `None` for a TID with no
-/// live slot; an ancestor that is exiting is walked past, not stopped at.
+/// Nearest child-subreaper ancestor that can adopt, within `max` steps. Else `init` if it can adopt and is not `dying`. Else 0.
+/// `look` is `None` for a TID with no live slot. An exiting ancestor is walked past.
 pub fn reaper_for(
     dying: u32,
     parent: u32,
@@ -236,8 +185,6 @@ mod tests {
         assert_eq!(t[1], (6, 60, 2, 0));
     }
 
-    /// **A notice is taken by its Domain, for its parent only:** a sibling's,
-    /// another parent's and a second take of the same Domain find nothing.
     #[test]
     fn a_notice_is_taken_by_its_domain_and_only_by_its_parent() {
         let mut t: [ExitNote; 4] = [(5, 50, 1, 0x100), (5, 51, 2, 0x200), (6, 60, 3, 0x300), (0, 0, 0, 0)];
@@ -282,8 +229,6 @@ mod tests {
 
     #[test]
     fn insert_evicts_an_orphan_before_a_live_notice() {
-        // one live parent's notice and three orphans; a new live
-        // notice takes an orphan's slot, never the live one.
         let mut t: [ExitNote; 4] = [(1, 10, 0, 0), (99, 20, 0, 0), (98, 30, 0, 0), (97, 40, 0, 0)];
         let alive = alive_set(&[1, 2]);
         assert_eq!(insert(&mut t, (2, 21, 2, 0), &alive), Placed::Orphan);
@@ -293,11 +238,7 @@ mod tests {
         assert_eq!(orphans_left, 2, "exactly one orphan evicted: {t:?}");
     }
 
-    /// A table full of live parents' notices refuses the insert and
-    /// keeps every notice — it used to evict the oldest (FIFO).
-    ///
-    /// **Canary.** Restore the FIFO fallback: `insert` places the notice and
-    /// `(1, 10, 0, 0)` is gone.
+    /// Canary: restore the FIFO fallback and `insert` places the notice and `(1, 10, 0, 0)` is gone.
     #[test]
     fn a_full_table_of_live_notices_refuses_and_keeps_them_all() {
         let mut t: [ExitNote; 3] = [(1, 10, 0, 0), (2, 20, 0, 0), (3, 30, 0, 0)];
@@ -326,20 +267,13 @@ mod tests {
         assert_eq!(purge_parent(&mut t, 9), 0);
     }
 
-    /// **The bound, as a model of the machine.** `SLOTS` task slots, one
-    /// parent that forks, lets children exit and reaps in a pseudo-random
-    /// interleaving (fixed seed), with a creation admitted only by
-    /// [`admits`]: across 20,000 steps no notice is ever dropped, and every
-    /// child that exited is reaped exactly once.
-    ///
-    /// **Canary.** Make `admits` answer `true`: children keep being created
-    /// while notices pile up, `insert` refuses, and the drop assertion fires.
+    /// Canary: make `admits` answer `true` and children keep being created while notices pile up, `insert` refuses, and the drop assertion fires.
     #[test]
     fn admission_keeps_a_task_table_sized_notice_table_from_ever_dropping() {
         const SLOTS: usize = 8;
         const PARENT: u32 = 1;
         let mut table = [(0u32, 0u32, 0i32, 0u32); SLOTS];
-        let mut live: Vec<u32> = Vec::new(); // children holding a slot
+        let mut live: Vec<u32> = Vec::new();
         let mut next_tid = 2u32;
         let (mut exited, mut reaped, mut refused) = (0u32, 0u32, 0u32);
         let mut rng = 0x2545_F491_4F6C_DD1Du64;

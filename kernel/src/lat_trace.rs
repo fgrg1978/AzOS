@@ -1,21 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Masked-window tracer, kernel side (Kconfig `LAT_TRACE`, feature
-//! `lat-trace`): the trap-exit guard, the introspection tree's `latency/`
-//! read-out, and the console summary the latency rows
-//! print.
-//!
-//! The bookkeeping is `azos_arch_api::lat` (reached through
-//! `azos_arch::lat_hook::lat`); the hooks on every interrupt
-//! mask/unmask, preemption-counter transition and trap entry/exit are in the
-//! ISA crates and `crates/core/sync`. A *site* is a `&'static Location` pointer:
-//! every hook is either `#[track_caller]` (so the site is the code that took
-//! the lock or masked interrupts) or names its own line (trap entry/exit).
-//!
-//! Units: the tracer stores counter ticks. Under `-icount shift=0` one tick
-//! is 100 instructions on riscv64 (10 MHz `time`) and one instruction on
-//! aarch64 (1 GHz `CNTVCT_EL0`); [`ticks_to_ns`] converts with the board's
-//! `TIMER_FREQ`.
+//! Stores counter ticks. Under `-icount shift=0` one tick is 100 instructions on riscv64 (10 MHz `time`) and one instruction on aarch64 (1 GHz `CNTVCT_EL0`).
+//! A site is a `&'static Location`. `#[track_caller]` names who took the lock or masked interrupts. Trap entry names its own line.
 
 use core::fmt::Write;
 use core::panic::Location;
@@ -23,9 +9,7 @@ use core::panic::Location;
 use azos_arch::lat_hook::lat::{self, Kind, SiteRecord};
 use azos_records::kprintln;
 
-/// Closes the interrupt-path window when the trap's resched step returns
-/// (`trap_resched` / `aarch64_trap_resched`): every return path of that
-/// function goes back to an interrupted context that had interrupts on.
+/// Closes the window when `trap_resched` returns. Every return goes back to a context that had interrupts on.
 pub struct IrqExit(pub &'static Location<'static>);
 
 impl Drop for IrqExit {
@@ -35,13 +19,13 @@ impl Drop for IrqExit {
     }
 }
 
-/// Counter ticks to nanoseconds on this board.
+
 pub fn ticks_to_ns(t: u64) -> u64 {
     let f = azos_time::TIMER_FREQ.max(1);
     ((t as u128) * 1_000_000_000u128 / f as u128) as u64
 }
 
-/// `file:line` of a site, `-` for none.
+/// `file:line`, or `-`.
 pub struct Site(pub usize);
 
 impl core::fmt::Display for Site {
@@ -49,14 +33,13 @@ impl core::fmt::Display for Site {
         if self.0 == 0 {
             return f.write_str("-");
         }
-        // SAFETY: every non-zero site the hooks store is a
-        // `&'static Location<'static>` cast to `usize`.
+        // SAFETY: every non-zero site the hooks store is a `&'static Location<'static>` cast to `usize`.
         let loc: &'static Location<'static> = unsafe { &*(self.0 as *const Location<'static>) };
         write!(f, "{}:{}", loc.file(), loc.line())
     }
 }
 
-/// The hart with the longest window of `kind`: `(hart, summary)`.
+/// `(hart, summary)` of the longest window of `kind`.
 pub fn worst(kind: Kind) -> (usize, lat::Summary) {
     let mut best = (0usize, lat::summary(kind, 0));
     for h in 1..lat::HARTS {
@@ -75,7 +58,7 @@ fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
-/// Truncating writer over a byte slice.
+
 #[cfg(feature = "inspect")]
 struct BufWriter<'a> {
     buf: &'a mut [u8],
@@ -93,7 +76,7 @@ impl Write for BufWriter<'_> {
     }
 }
 
-/// The worst opening sites the tree lists per kind.
+
 #[cfg(feature = "inspect")]
 const TOP: usize = 5;
 
@@ -112,14 +95,11 @@ struct KindIds {
 #[cfg(feature = "inspect")]
 static TREE: azos_sync::SpinLock<Option<[KindIds; 2]>> = azos_sync::SpinLock::new(None);
 
-/// Longest site the tree keeps (`file:line`).
+/// Longest `file:line` the tree keeps.
 #[cfg(feature = "inspect")]
 const SITE_MAX: usize = 96;
 
-/// `latency/{irqsoff, preemptoff}/{max_ns, hart, windows, unpaired, start,
-/// end, top/<n>/{max_ns, count, site}}`: per kind, the worst window over all
-/// harts (its hart, length and the sites that opened and closed it), the
-/// windows and unpaired opens counted, and the five worst opening sites.
+/// `latency/{irqsoff,preemptoff}/`: worst window over all harts, the window and unpaired counts, and the five worst opening sites.
 #[cfg(feature = "inspect")]
 pub fn inspect_build(b: &mut azos_inspect::Builder<'_, '_>, root: azos_inspect::NodeId) -> Result<(), azos_inspect::Error> {
     let l = b.dir(root, "latency")?;
@@ -146,7 +126,7 @@ pub fn inspect_build(b: &mut azos_inspect::Builder<'_, '_>, root: azos_inspect::
     Ok(())
 }
 
-/// Rewrite the latency values; the ones that were not published.
+/// How many writes the tree refused.
 #[cfg(feature = "inspect")]
 pub fn inspect_refresh(w: &azos_inspect::Writer<'_>) -> u32 {
     let Some(ids) = *TREE.lock_irqsave() else { return 0 };
@@ -180,7 +160,7 @@ pub fn inspect_refresh(w: &azos_inspect::Writer<'_>) -> u32 {
     bad
 }
 
-/// A site as `file:line` in `buf` (cut to it).
+
 #[cfg(feature = "inspect")]
 fn site_text(site: usize, buf: &mut [u8; SITE_MAX]) -> &str {
     let mut w = BufWriter { buf: &mut buf[..], n: 0 };
@@ -189,20 +169,13 @@ fn site_text(site: usize, buf: &mut [u8; SITE_MAX]) -> &str {
     core::str::from_utf8(&buf[..n]).unwrap_or("?")
 }
 
-/// Every site a track keeps: [`print_summary`]'s `top` for the whole table.
+
 pub const SITES: usize = lat::SITES;
 
-/// The RT contract's bound on one interrupts-masked window, in nanoseconds:
-/// Kconfig `LOCK_MAX_HOLD_US`, the longest a SpinLock (and with
-/// `lock_irqsave` the interrupts-masked section around it) may be held, the
-/// bound the lockdep hold rows enforce in instruction time.
+/// `LOCK_MAX_HOLD_US` in nanoseconds. The longest a `lock_irqsave` section may be held.
 pub const IRQSOFF_BOUND_NS: u64 = azos_limits::LOCK_MAX_HOLD_US * 1_000;
 
-/// The verdict on the longest interrupts-masked window since the last
-/// [`lat::reset`] against [`IRQSOFF_BOUND_NS`], on every hart:
-/// `[LATTRACE] <tag> irqsoff PASS|FAIL max_ns= hart= site= end= bound_ns=`
-/// (`FAIL` only when a window passed the bound), with the sites that opened
-/// and closed it.
+/// Longest interrupts-masked window since [`lat::reset`], every hart. `FAIL` only when it passed [`IRQSOFF_BOUND_NS`].
 pub fn print_irqsoff_verdict(tag: &str) {
     let (hart, s) = worst(Kind::Irq);
     let ns = ticks_to_ns(s.max);
@@ -211,9 +184,7 @@ pub fn print_irqsoff_verdict(tag: &str) {
               Site(s.max_start), Site(s.max_end), IRQSOFF_BOUND_NS);
 }
 
-/// Console summary: per kind, every hart that closed a window, then the
-/// `top` worst opening sites over all harts (at most the [`SITES`] a track
-/// keeps). Lines start `[LATTRACE]`.
+/// Per kind, every hart that closed a window, then the worst opening sites. Lines start `[LATTRACE]`.
 pub fn print_summary(tag: &str, top: usize) {
     for kind in [Kind::Irq, Kind::Preempt] {
         let name = kind_name(kind);
@@ -235,9 +206,7 @@ pub fn print_summary(tag: &str, top: usize) {
     }
 }
 
-/// The `lat` class's source. Installed as `lat`'s
-/// new-maximum hook at boot; each new longest window on a CPU becomes one
-/// trace record (nothing unless Kconfig `KTRACE_CLASS_LAT` and its mask bit).
+/// Each new longest window on a CPU becomes one trace record (Kconfig `KTRACE_CLASS_LAT` and its mask bit).
 pub fn trace_new_max(kind: Kind, _hart: usize, len: u64, open_site: usize, close_site: usize) {
     azos_trace::lat_window(kind == Kind::Preempt, len, open_site, close_site);
 }

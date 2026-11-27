@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The memory family: `SYS_MO_CREATE`, `SYS_MO_MAP` and `SYS_MO_UNMAP`.
-//!
-//! A memory object is anonymous memory the caller owns (handle 0, a plain
-//! mapping with no object behind it) or a `Cap<Shm>` region it holds a handle
-//! for. `mo_create` makes the region (and its copy-on-write clones: a bit of
-//! the creation word); `mo_map` maps either; `mo_unmap` unmaps either and, for a
-//! region, gives the caller's references back. The bodies are the handlers
-//! that were calls of their own (`sys_mmap`, `sys_munmap`,
-//! `sys_shm_map_typed`, `sys_shm_release_typed`); this file only chooses.
+//! `SYS_MO_CREATE`, `SYS_MO_MAP` and `SYS_MO_UNMAP`. Handle 0 is anonymous memory. Any other handle is a `Cap<Shm>` region. `mo_create` makes the region, including a copy-on-write clone when that bit is set. `mo_unmap` of a region gives the caller's references back. This file only chooses which.
 
 use azos_abi::cap::{ty, CapType};
 use azos_abi::error::Status;

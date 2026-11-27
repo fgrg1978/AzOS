@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The two pure halves of `DOMAIN_MODULE_VERIFY` / `DOMAIN_MODULE_MAP_X`
-//! (`module_ops.rs`): the verdict on a module against the build-time digest
-//! table, and the live-token table (which task holds which one-shot token).
-//! No lock and no kernel call, so `tests/host/syscall-tests` pulls this file
-//! in with `#[path]`; `module_ops.rs` keeps the tokens under its own spin lock.
-//!
-//! The token table is sized by Kconfig `MODULE_TOKENS`.
+//! Verdict of a module against the build-time digest table, and which task holds which one-shot token. No lock and no kernel call. The token table is sized by Kconfig `MODULE_TOKENS`. `module_ops` keeps the tokens under its own spin lock.
 
 /// What the digest table (`MODULE_SHA256`, generated into the kernel image
 /// by `tools/build/module_hashes.py`) says about a module the server hands in.

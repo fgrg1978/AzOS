@@ -1,40 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The verified-image digest cache (SPAWNCACHE).
-//!
-//! Every spawn and exec by path hashes the whole image (SHA-256) to pick its
-//! seccomp profile and topology row: about 750k instructions for a 20 KiB
-//! image on rv64, most of a `spawn+wait`. This table remembers the digest of
-//! bytes it has hashed, keyed by what the file system promises identifies
-//! those bytes ([`ContentStamp`]: the backend, its write epoch, the file's
-//! start cluster and size). FAT32's epoch moves on every write of the volume
-//! (its own, an observed external one: USB mass storage, OTA, the reserved
-//! tail, `SYS_DISK_WRITE`), every mount and every unmount, and never repeats,
-//! so an equal stamp means no byte of the volume changed since the digest
-//! was taken. A path alone is never a key; a backend without stamps (the
-//! tmpfs) is never cached.
-//!
-//! [`read_verified`] is the one reader. On a miss it hashes each run of the
-//! image as it lands in the buffer (no second pass) and remembers the digest
-//! only when the stamp before the read equals the stamp after it. On a hit it
-//! reads without hashing and takes the cached digest only when the stamp
-//! after the read is still the stamp it looked up; otherwise it hashes what
-//! it read. Either way the digest describes the bytes in the buffer, which
-//! are the bytes loaded.
-//!
-//! Stale entries go when a lookup on the same backend carries a later epoch,
-//! and all of a backend's entries go when its medium is retired
-//! ([`forget_fs`]). A removable volume's stamp is not trusted at all under
-//! Kconfig `EXEC_REMOVABLE_REHASH` (see [`trusted`]).
-//!
-//! **Kept frames** (Kconfig `EXEC_IMAGE_CACHE_KB`, 0 = off). A spawn that
-//! loaded verified bytes under a stamp that held keeps the image's frames
-//! (`azos_mm::image_frames`: executable pages by reference, the rest as
-//! templates) under the same stamp; a later spawn of the same stamp maps
-//! them and reads nothing. A lookup pins the entry while the caller builds
-//! from it ([`Pinned`]); an entry evicted or found stale while pinned is
-//! released by its last unpin. A frame a running task maps outlives the
-//! entry (its own reference), which is safe: it was verified.
+//! Keyed by [`ContentStamp`] (backend, write epoch, start cluster, size), never by path. FAT32's epoch moves on every volume write, mount and unmount and never repeats, so an equal stamp means those bytes. A backend without stamps is never cached.
+//! [`read_verified`] stores a digest only when the stamp before the read equals the stamp after. A hit is used only when the stamp still matches after the read. Otherwise the bytes just read are hashed.
+//! `EXEC_REMOVABLE_REHASH` trusts no removable stamp. Kept frames (`EXEC_IMAGE_CACHE_KB`, 0 = off) stay mapped by a later spawn of the same stamp. A pin outlives an eviction until the last unpin.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 

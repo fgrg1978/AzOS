@@ -1,26 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! IO Ring — shared-memory submission/completion queues (AQ1).
-//!
-//! Inspired by Linux io_uring: userspace writes requests into a shared page
-//! and the kernel writes completions back.
-//!
-//! **Execution.** An entry executes through [`IoRingOps`], which
-//! the kernel installs at boot with [`io_ring_register_ops`]
-//! (`azos_syscall::ioring_ops`); each entry calls what the matching typed
-//! syscall calls. Before it runs, every entry passes, in order, the submitter's
-//! seccomp profile for the syscall the opcode stands for ([`opcode_gate`]), the
-//! owner's Domain pledge mask for the same call (`DOMAIN_PLEDGE`: the ring is
-//! one trap, but a narrowed Domain narrowed what its entries do as well), the
-//! capability its owner must hold, and, for a write, containment.
-//! A refused entry completes with [`CQE_F_REFUSED`] and a negative errno. At
-//! most [`RING_SQ_SIZE`] entries run per submit, and never one whose completion
-//! the CQ has no room for.
-//!
-//! Layout (fits in one 4 KiB page):
-//!   SQ (Submission Queue): userspace writes requests, kernel reads
-//!   CQ (Completion Queue): kernel writes results, userspace reads
-//!   Data buffer: large results (LiDAR scans, camera frames)
+//! Each entry is gated, in order, by the submitter's seccomp profile, the owner's pledge bit, the capability, and containment on a write.
+//! A refused entry completes with [`CQE_F_REFUSED`]. No entry runs unless the CQ has room for its completion. The queues share one 4 KiB page.
 
 use crate::cap::ty;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -33,10 +14,6 @@ use crate::port_link::{LinkSet, PortLink};
 /// How a `Cap<IoRing>` packs `(index, generation)`: 8 + 24 bits
 /// (`objref::IO_RING`).
 const LAYOUT: objref::Layout = objref::IO_RING;
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
 
 /// Number of entries in each queue.
 pub const RING_SQ_SIZE: usize = 32;

@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// A fork clones the parent's anonymous objects (`pager::fork_clone`): the
-// child's slots are the parent's words, each resident frame shared once more
-// and read-only on both sides, each compressed page the pool's entry shared,
-// on the real `handlers.rs`, `pager.rs`, `anon_obj.rs`, `cow.rs` and `vmm.rs`
-// over the shim arena.
-//
 // * `a_fork_shares_each_anonymous_frame_read_only_on_both_sides`: one more
 //   reference per frame, no writable leaf left on either side, and a store by
 //   either breaks the share. Canary `cow-shared-write-canary` (the clone keeps

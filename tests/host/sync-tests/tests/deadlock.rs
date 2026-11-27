@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! S3: a wait that would close a cycle of owners is refused in every build
-//! (the check is not tied to a debug or lockdep build) and leaves a
-//! `wait-cycle` decision record. Two real `kmutex::Mutex` nodes on a private
-//! `Graph` driven by a recording scheduler (the kernel's instance cannot run
-//! on the host: host threads share one TID). Its own test binary: the
-//! decision ring and the canary are process globals, and the graph lock moves
-//! the host preempt counter. One test function.
+//! A wait that would close a cycle is refused in every build and leaves a `wait-cycle` record. Host threads share one TID, so the graph is private.
+//! Its own test binary: the decision ring and the canary are process globals, and the graph lock moves the host preempt counter.
 
 use azos_decision::{lookup, query, Filter, Rule, Verdict};
 use azos_sync_tests::kmutex::Mutex;
@@ -67,8 +62,6 @@ fn deadlock_refused_with_record() {
     assert!(S.blocked_on(2).is_none() && !M1.wait_node().has_waiters(), "the refused wait stayed enqueued");
     assert_eq!(G.top_waiter(M2.wait_node()).map(|(t, _)| t), Some(1), "the first wait was disturbed");
 
-    // The decision record: the refusal, the waiter, the object's kind, the
-    // task that closes the cycle and the links followed.
     let r = records();
     assert_eq!(r.len(), 1, "one refusal, one record");
     assert_eq!((r[0].rule, r[0].verdict, r[0].subject), (Rule::WaitCycle as u8, Verdict::Refuse as u8, 2));
@@ -85,8 +78,7 @@ fn deadlock_refused_with_record() {
     assert_eq!(r.len(), 2);
     assert_eq!((r[1].subject, r[1].n[1], r[1].n[2]), (3, 3, 3));
 
-    // Canary (canary=wait-cycle-unchecked): the check reports nothing, so
-    // the same wait is accepted and the task would sleep for good.
+    // Canary (canary=wait-cycle-unchecked): the check reports nothing, so the same wait is accepted and the task would sleep for good.
     canary_no_cycle_check(true);
     let n = G.stats().deadlocks;
     let accepted = G.block_on(3, M1.wait_node());

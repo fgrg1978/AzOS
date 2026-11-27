@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! TOPO-ROWS-C: the rows and fields the later fronts
-//! consume, parsed, verified, emitted and signed before any of them exists:
-//! `tsn`, `fieldbus`, `audio`, `display`, `user`, `key`, `mission`,
-//! `boot_chain`, `island`, `activity`, `numa`, `envelope`, `rtc`, `nic`,
-//! `model` and `usb` rows, the task keys `security_boundary` and
-//! `partition_id`, and the guest keys `passthrough`, `static`, `pcpus` and
-//! `mem_base`. (`verity_root` is the existing `[volume.NAME]` key.)
-//!
-//! Each row has a valid case, the malformed cases it must refuse, a
-//! duplicate where the row has a name, and the
-//! parse -> emit -> parse round trip (`first_difference`), so an emitter or
-//! comparison that forgets a field turns a test red. The last test signs a
-//! topology that declares one of everything, flips one byte in each row and
-//! expects the loader to refuse it.
+//! Rows `tsn`, `fieldbus`, `audio`, `display`, `user`, `key`, `mission`, `boot_chain`, `island`, `activity`, `numa`, `envelope`, `rtc`, `nic`, `model`, `usb`. Task keys `security_boundary` and `partition_id`. Guest keys `passthrough`, `static`, `pcpus`, `mem_base`.
+//! Each has a valid case, the malformed refusals, a duplicate where it has a name, and parse then emit then parse (`first_difference`). The last test signs a topology and flips one byte in each row.
 
 use azos_topology::emit::{emit_caps, emit_sched, first_difference, EMIT_FORMAT};
 use azos_topology::signed::{load_signed, DeviceContext, SignedFile, SignedFiles, SignedRefusal};

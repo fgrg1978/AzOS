@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// `Cap<Domain>` (`crates/core/syscall/src/domain_cap.rs`, Kconfig DOMAIN_CAP):
-// the handle a spawn mints for the child's Domain, and the ops behind it,
-// through `SYS_INVOKE` with the real Domain table
-// (`crates/core/sched/src/domain.rs`, which the sched shim pulls) and the real
-// capability store. `SYS_SPAWN_EX` itself is not hosted here: `mint` is what
-// its `before_release` hook calls.
-//
-// The handle and the stop it carries (`SYS_STOP`) are in every build; Kconfig
-// DOMAIN_CAP adds `DOMAIN_INFO` and `DOMAIN_NARROW`. Every test states what the
-// build without it does and runs under both: the gate has a row for each.
+// `SYS_STOP` is in every build. `DOMAIN_CAP` adds `DOMAIN_INFO` and `DOMAIN_NARROW`.
 //
 // **Canaries.** `domain-cap-no-gen-check-canary` resolves a handle by the
 // Domain's slot alone: `a_handle_does_not_outlive_its_domain_or_name_the_next`

@@ -1,18 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_sync`, for the real `crates/domains/robot/robot/src/motor.rs`
-//! only.
-//!
-//! **Why not `cap_test_sync`.** That stand-in is backed by `std::sync::Mutex`
-//! and deliberately has no `get_mut_unchecked`, the panic-path escape hatch
-//! `motor_stop_panic` calls; its own note says a module that needs it should
-//! get a lock backed by `UnsafeCell` rather than a cast. This is that lock,
-//! scoped to the one crate that needs it so the fourteen crates sharing
-//! `cap_test_sync` are untouched.
-//!
-//! Mutual exclusion is a `Mutex<()>` beside the data. `get_mut_unchecked`
-//! bypasses it, exactly as the real one bypasses the spinlock, under the same
-//! safety contract. No test calls it: `motor_stop_panic` is compiled, not run.
+//! `get_mut_unchecked` for `motor_stop_panic`. `cap_test_sync` has none. No test calls it: the panic path is compiled, not run.
 
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
@@ -23,8 +11,7 @@ pub struct SpinLock<T> {
     data: UnsafeCell<T>,
 }
 
-// Same bounds as the real `SpinLock`: access to `data` is serialised by
-// `held`, except through `get_mut_unchecked`, whose caller takes that on.
+// `held` serialises `data`, except through `get_mut_unchecked`.
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 unsafe impl<T: Send> Send for SpinLock<T> {}
 
@@ -53,13 +40,11 @@ impl<T> SpinLock<T> {
         Self { held: Mutex::new(()), data: UnsafeCell::new(data) }
     }
 
-    /// Poison is recovered, as in `cap_test_sync`: a test that panics while
-    /// holding the lock fails alone instead of hanging the binary.
+    /// Poison is recovered: a test that panics while holding the lock fails alone.
     pub fn lock(&self) -> Guard<'_, T> {
         Guard { _held: self.held.lock().unwrap_or_else(|e| e.into_inner()), data: &self.data }
     }
 
-    /// As the real one: `None` when another holder has it. Poison is recovered.
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
         use std::sync::TryLockError;
         let held = match self.held.try_lock() {

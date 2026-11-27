@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for the subtree policy of `crates/core/sched/src/domain.rs`
-//! (SUBTREE-POLICY), the real file: a `[policy.NAME]` row with `scope =
-//! "subtree"` binds a Domain and every Domain beneath it, the walk is bounded
-//! at `WALK_MAX` = 8 ancestors without leaving a hole, and a refusal leaves a
-//! `subtree-policy` record.
-//!
-//! The domain table is one process-wide static: every test takes the lock of
-//! `domain_tests` (which counts the table) and frees what it made.
+//! A subtree policy binds a Domain and every Domain beneath it. The walk stops at `WALK_MAX` ancestors without leaving a hole.
+//! The domain table is one process-wide static. Every test takes `domain_tests`'s lock and frees what it made.
 
 use crate::domain::{self, Create, Key, Limits, Refusal, NONE, WALK_MAX};
 use crate::domain_tests::serial;

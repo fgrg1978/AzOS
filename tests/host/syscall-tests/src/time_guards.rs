@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the warrant step of `SYS_SCHEDCTL` (D6 part A),
-// `handlers::time_warrant_recording`, which resolves the handle a caller
-// presents against its own table.
-//
-// * the warrant is a capability to the `time` endpoint with `WRITE`; a fair
-//   caller needs none (the step is only asked for RT and DL);
-// * a stale handle, a capability to another interface and one without `WRITE`
-//   are three different refusals, and containment is a fourth.
+// `time_warrant_recording` resolves the handle against the caller's own table. The warrant is `WRITE` on the `time` endpoint. A fair caller is not asked. A stale handle, another interface, a missing `WRITE`, and containment are four different refusals.
 
 use super::harness::serial;
 use azos_abi::cap::CapPerms;

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The images of this build: the tasks the topology's rows name. Each is an
-//! ordinary function in the kernel image, run in U-mode on its own region
-//! (`Kernel::boot` matches a row to an image by name, the way the main
-//! kernel matches it to an ELF on the volume).
+//! Each image is a function in the kernel image. `Kernel::boot` matches a row to it by name.
 
 use azos_micro::kernel::Image;
 

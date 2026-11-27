@@ -1,40 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Where a driver's code runs, as a row of the signed topology says it.
-//!
-//! A driver that exists in two hosts from one source (the chip logic written
-//! once, `crates/drivers/buzzer`: a kernel host that is called directly and a
-//! ring-3 program that serves the same interface on an endpoint) has its
-//! **placement** in its row:
-//!
-//! * `place = "kernel" | "ring3"`: the host the driver starts in
-//!   ([`Host`]); `ring3` unless declared;
-//! * `stateless = true`: the driver keeps nothing a restart cannot rebuild
-//!   from its row and the device (the H10 flag), so it can be started on the
-//!   other host with no state transfer. Only such a row may move at run
-//!   time; a row without the flag stays where it is declared;
-//! * `call_budget_us = N`: the time one call to the driver may take from the
-//!   caller's side, the contract a move to the kernel is admitted against
-//!   (0, the default: none declared, the driver is never promoted for cost).
-//!
-//! The row is the declaration; whether a move happens, and why, is decided
-//! at run time by [`Elastic`] from what the driver is measured to cost and
-//! from its faults, and every move leaves a `Rule::Placement` decision record
-//! (`azos_decision`): [`Elastic::commit`], the one place the host changes,
-//! writes it.
-//!
-//! * Fault: a `stateless` driver whose kernel host faulted restarts in ring 3
-//!   (demote).
-//! * Deadline: a `stateless` driver with a `call_budget_us` whose ring-3 calls
-//!   break it moves into the kernel (promote), if the kernel host's measured
-//!   cost fits the budget and the kernel host has not faulted within the
-//!   hold-off. A refusal is a record too, with the cost the budget would have
-//!   had to cover.
-//!
-//! A foreign driver environment's class server is placed by the hardware
-//! bus, not by its row: the server starts because the bus bound a device of
-//! its class, and [`record_bound`] writes that binding's record, which `why`
-//! reads like a move's.
+//! `ring3` unless the row says `kernel`. Only `stateless` may move. `call_budget_us` 0 is never promoted for cost. [`Elastic::commit`] is the one place the host changes, and it writes `Rule::Placement`.
+//! A kernel fault demotes. A ring-3 call that breaks its budget promotes when the kernel cost fits and the kernel host has not faulted inside the hold-off. A class server starts because the bus bound a device, not because of its row.
 
 pub use azos_safety_list::{safety_read, DriverRow, Host, PlaceSpec, BUZZER, SAFETY_READ, SAFETY_READ_IDS};
 
@@ -49,8 +16,6 @@ pub fn safety_read_device(selector: &str) -> Option<&'static str> {
         .find(|(s, _)| azos_hwbus_match::Pattern::parse(s).is_some_and(|q| q.overlaps(&p)))
         .map(|&(_, driver)| driver)
 }
-
-// ── The controller ──────────────────────────────────────────────────────
 
 /// Why a driver moved, or was asked to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -365,7 +330,6 @@ fn record_move(row: u32, v: azos_decision::Verdict, word: u64, measured_ns: u64,
     azos_decision::record(azos_decision::Rule::Placement, v, row, [word, measured_ns, limit_ns]);
 }
 
-// ── Bindings ────────────────────────────────────────────────────────────
 
 /// The `move` word's host code of a foreign driver environment's class
 /// server: after the native hosts (1 kernel, 2 ring 3) and 3, kept for a

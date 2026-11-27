@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-// A priority boost resolves the target's slot, then takes its donation lock
-// and raises it. If the target exits and its slot goes to a new task in
-// between, the new task must keep its own priority: the donor's return can
-// never find it, so a boost that landed would stay for that task's life. The
-// hook frees and refills the slot inside the window. Canary
-// `donation-stale-slot-canary` (the lock does not check the slot's TID):
-// `not ok`.
+// The hook frees and refills the slot between the lookup and the donation lock. A boost that landed would stay for the new task's life.
+// Canary `donation-stale-slot-canary`: the lock does not check the slot's TID.
 
 use azos_sched::scheduler::idx_for_tid;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};

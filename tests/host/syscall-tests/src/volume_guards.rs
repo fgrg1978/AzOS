@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the kernel-hosted `Volume` interface --
-// `crates/core/syscall/src/volume_host.rs::Server`: the authority in front of
-// the check hook (the endpoint's `WRITE`), the volume its badge names, and
-// what it answers. The check itself is `azos_fs`'s (`tests/host/fs-tests`).
-//
-// Included inside `mod handlers { .. }` like `memctl_guards.rs`.
+// `WRITE` is the authority. The badge names the volume.
 
 use super::harness::serial;
 use azos_abi::cap::CapPerms;

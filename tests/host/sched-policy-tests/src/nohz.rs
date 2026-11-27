@@ -1,17 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/core/time/src/nohz.rs`: when a busy CPU stops its periodic tick
-//! (Kconfig NOHZ_FULL), on a model of one hart's comparator.
-//!
-//! What is the kernel's own code here: the decisions (`lone_rt`, `observe`,
-//! `stop_bound`, the mask and bitmap tests) and the deadline arithmetic
-//! (`timer_arm::next_event`), both pulled by path. What is the model's: the
-//! glue of `timebase.rs` (which of the two caps a re-arm uses, what an
-//! enqueue and a switch do to the stopped tick), which needs the comparator
-//! and does not compile for the host. `Hart` below restates that glue line
-//! for line; a change to it there must change it here.
-//!
-//! Registered in `lib.rs` by `#[cfg(test)] mod nohz;`.
+//! When a busy CPU stops its periodic tick. The decisions and `timer_arm::next_event` are the kernel's. `Hart` restates the `timebase` glue, which needs a comparator and does not build on the host. A change there has to change it here.
 
 #[path = "../../../../crates/core/time/src/nohz.rs"]
 mod subject;

@@ -1,23 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the `Gpio`, `I2c` and `Pwm` interfaces the kernel hosts
-// (D6 part A) -- `crates/core/devhost/src/devices.rs`, and
-// `crates/core/syscall/src/khost.rs::serve` in front of them. They are the
-// typed calls' tests restated for the endpoint op: which op class each op
-// demands (both directions: a read that started demanding WRITE is as wrong as
-// a write that stopped demanding it), the resource the badge names and its
-// range, the motor guards (a pin or a channel a wheel uses is refused to a
-// holder), containment, and that a refusal reaches the flight recorder while
-// containment does not.
-//
-// Included inside `mod handlers { .. }`, like `entropy_guards.rs`, and
-// driven through the servers directly: the `Caller` carries what the kernel
-// reads off the capability (badge and rights), so a test states the
-// capability's content instead of minting one.
-//
-// "Admitted" is observed at the driver: the stand-ins in `shims/drivers` take
-// a probe (`set_gpio_probe`, `set_pwm_probe`, `set_i2c_*_probe`) that records
-// every call, so "refused before the driver was touched" is asserted.
+// Which class each op demands, which resource the badge names, and that a wheel's pin is refused. The driver probe is the admission.
 
 use super::harness::serial;
 use azos_abi::cap::CapPerms;
@@ -41,7 +24,6 @@ fn fresh_tid() -> u32 {
     NEXT_TID.fetch_add(1, SeqCst)
 }
 
-// ── Probe plumbing ────────────────────────────────────────────────────────
 
 /// Every driver call, in order: `(what, resource, arg)`.
 static CALLS: Mutex<Vec<(&'static str, u32, u32)>> = Mutex::new(Vec::new());
@@ -202,13 +184,8 @@ fn caller(s: &Scene, badge: u32, rights: CapPerms) -> Caller {
 const ENDPOINT_CODE: u8 = azos_abi::cap::ty::ENDPOINT.denial_code();
 const MISSING_PERMS: u32 = 3;
 
-// ── Gpio ──────────────────────────────────────────────────────────────────
 
-/// `READ` reads and nothing else; `WRITE` drives and sets the direction and
-/// cannot read. Each refusal answers `DENIED` before the driver.
-///
-/// **Canary.** Ask `WRITE` of `read` (or `READ` of `write`): the matching line
-/// fails.
+// Canary: ask `WRITE` of `read` (or `READ` of `write`): the matching line fails.
 #[test]
 fn a_gpio_endpoint_demands_the_op_class_in_both_directions() {
     let _g = serial();
@@ -227,11 +204,7 @@ fn a_gpio_endpoint_demands_the_op_class_in_both_directions() {
     assert_eq!(calls(), vec![("gpio.write", 6, 1), ("gpio.dir", 6, 1)]);
 }
 
-/// The driver is told the pin the badge names and the level, 0 or 1; any
-/// other level is `BAD_ARGUMENT` and reaches no driver (a 2 is not a 0).
-///
-/// **Canary.** Drop the `level > 1` test from `GpioServer::write`: the driver
-/// sees the 2 and the 3.
+// Canary: drop the `level > 1` test from `GpioServer::write`: the driver sees the 2 and the 3.
 #[test]
 fn the_driver_gets_the_pin_from_the_badge_and_a_level_of_0_or_1() {
     let _g = serial();
@@ -245,12 +218,7 @@ fn the_driver_gets_the_pin_from_the_badge_and_a_level_of_0_or_1() {
     assert_eq!(calls(), vec![("gpio.write", 17, 1), ("gpio.write", 17, 0), ("gpio.dir", 17, 0)]);
 }
 
-/// A pin the board does not have is `BAD_ARGUMENT` and never reaches the
-/// driver; a bad direction is `BAD_ARGUMENT` too, but the op class is checked
-/// first, so a caller without `WRITE` learns nothing about its argument.
-///
-/// **Canary.** Move the range check after the driver call: the driver sees
-/// pin 64.
+// Canary: move the range check after the driver call: the driver sees pin 64.
 #[test]
 fn a_pin_out_of_range_and_a_bad_direction_never_reach_the_driver() {
     let _g = serial();
@@ -276,12 +244,7 @@ fn a_gpio_driver_fault_is_fault() {
     assert_eq!(g.set_dir(gpio::DIR_OUTPUT), Out::err(outcome::FAULT));
 }
 
-/// **A direction pin of a motor is not reachable here**: a holder of the pin's
-/// endpoint is refused `write` and `set_dir`, and the driver sees nothing.
-/// Reading it is observation and stays open.
-///
-/// **Canary.** Delete the `gpio_pin_is_motor_bound` checks: the writes reach
-/// the driver.
+// Canary: delete the `gpio_pin_is_motor_bound` checks: the writes reach the driver.
 #[test]
 fn a_motor_direction_pin_is_refused_to_a_holder_of_its_endpoint() {
     let _g = serial();
@@ -296,12 +259,7 @@ fn a_motor_direction_pin_is_refused_to_a_holder_of_its_endpoint() {
     assert_eq!(other.write(1), Out::ok(()), "a pin no motor claims is not refused");
 }
 
-/// Containment (companion-triggered degraded mode) refuses the acting ops of a holder, leaves the read
-/// live, and records nothing: a holder contained is the safety system
-/// working, not a denial.
-///
-/// **Canary.** Ignore containment in `Caller::allows`: the contained write
-/// reaches the driver.
+// Canary: ignore containment in `Caller::allows`: the contained write reaches the driver.
 #[test]
 fn containment_denies_the_write_keeps_the_read_and_records_nothing() {
     let _g = serial();
@@ -317,12 +275,7 @@ fn containment_denies_the_write_keeps_the_read_and_records_nothing() {
     assert_eq!(denials(), vec![]);
 }
 
-/// **A refusal is recorded**, once per refused op, under the endpoint kind with
-/// the reason: the flight recorder's "capability denied" record the typed
-/// calls wrote. A refusal that answered plausibly and recorded nothing would
-/// pass every assertion above.
-///
-/// **Canary.** Return from `Caller::gate` without `deny`: the list is empty.
+// Canary: return from `Caller::gate` without `deny`: the list is empty.
 #[test]
 fn every_refused_op_reaches_the_recorder() {
     let _g = serial();
@@ -335,10 +288,7 @@ fn every_refused_op_reaches_the_recorder() {
     assert_eq!(calls(), vec![]);
 }
 
-/// The wire: a request in the IDL's form, served through `khost::serve` by
-/// host key, in both the message form and the register form (four words).
-///
-/// **Canary.** Route `key::GPIO` to the wrong arm: the status word is not 0.
+// Canary: route `key::GPIO` to the wrong arm: the status word is not 0.
 #[test]
 fn gpio_is_served_through_its_host_key_in_both_forms() {
     let _g = serial();
@@ -359,7 +309,6 @@ fn gpio_is_served_through_its_host_key_in_both_forms() {
     assert_eq!(calls(), vec![("gpio.write", 9, 1), ("gpio.write", 9, 0)]);
 }
 
-// ── Gpio: more than one controller ───────────────────────────────────────
 
 /// A second controller (an expander) whose every op is recorded as `x.*`, so
 /// a call that lands on controller 0's stand-in (`gpio.*`) is told apart.
@@ -404,14 +353,7 @@ fn expander() -> Bound {
     Bound
 }
 
-/// **A capability on controller 1 never reaches controller 0**: the badge the
-/// topology stamps for `gpio.1.3` drives the expander's pin 3, every op, and
-/// controller 0's pin 3 is not touched; controller 0's own capability still
-/// drives its pin 3. One interface serves both.
-///
-/// **Canary.** `gpio-badge-canary` (the badge is stamped without its
-/// controller): the expander's capability drives controller 0's pin 3 and the
-/// first list goes red.
+// Canary `gpio-badge-canary` (the badge is stamped without its controller): the expander's capability drives controller 0's pin 3 and the first list goes red.
 #[test]
 fn a_capability_on_controller_1_never_reaches_controller_0() {
     let _g = serial();
@@ -432,13 +374,7 @@ fn a_capability_on_controller_1_never_reaches_controller_0() {
     assert_eq!(calls(), vec![("gpio.write", 3, 1)]);
 }
 
-/// A controller that is not registered is `NO_RESOURCE`, the expander after
-/// its unbind included, until it binds again under the same number; a pin past
-/// the controller's last is `BAD_ARGUMENT`. Nothing reaches a driver.
-///
-/// **Canary.** Look the pin up on controller 0 when the badge's controller is
-/// not registered: the first line answers `OK` and the board's stand-in is
-/// called.
+// Canary: look the pin up on controller 0 when the badge's controller is not registered: the first line answers `OK` and the board's stand-in is called.
 #[test]
 fn a_controller_not_bound_is_no_resource_and_a_pin_past_its_last_is_bad_argument() {
     let _g = serial();
@@ -459,11 +395,7 @@ fn a_controller_not_bound_is_no_resource_and_a_pin_past_its_last_is_bad_argument
     assert_eq!(calls(), vec![("x.write", 3, 1)]);
 }
 
-/// The motor guard is controller 0's: the H-bridge pins are the board's, so
-/// the expander's pin of the same number is the holder's to drive.
-///
-/// **Canary.** Drop the controller from `GpioPin::motor_bound`: the expander's
-/// write is `REFUSED`.
+// Canary: drop the controller from `GpioPin::motor_bound`: the expander's write is `REFUSED`.
 #[test]
 fn a_motor_pin_number_on_another_controller_is_not_the_motors() {
     let _g = serial();
@@ -477,7 +409,6 @@ fn a_motor_pin_number_on_another_controller_is_not_the_motors() {
     assert_eq!(calls(), vec![("x.write", 2, 1)]);
 }
 
-// ── Gpio: the safety core's lines ────────────────────────────────────────
 
 fn safety_records(tid: u32) -> Vec<[u64; 3]> {
     let mut v = Vec::new();
@@ -489,15 +420,7 @@ fn safety_records(tid: u32) -> Vec<[u64; 3]> {
     v
 }
 
-/// **The kill switch's line is not a holder's to drive**: with CONFIG.INI's
-/// `estop_gpio_pin` on board pin 4, a holder of `gpio.4` with `WRITE` is
-/// refused `write` and `set_dir`, whatever its capability, the driver sees
-/// neither, and each refusal is a `safety-line` decision record; reading the
-/// line stays open. A `gpio-keys` line of the tree is kept the same way, and
-/// the expander's pin 4 is not the board's.
-///
-/// **Canary.** `gpio-safety-guard-canary` (the safety lines are not kept):
-/// the set_dir reaches the driver and the first assertion goes red.
+// Canary `gpio-safety-guard-canary` (the safety lines are not kept): the set_dir reaches the driver and the first assertion goes red.
 #[test]
 fn the_kill_switch_line_is_refused_to_a_holder_of_its_endpoint() {
     let _g = serial();
@@ -521,17 +444,7 @@ fn the_kill_switch_line_is_refused_to_a_holder_of_its_endpoint() {
     assert_eq!(calls(), vec![("x.write", 4, 1)]);
 }
 
-/// **The driver is not called while the caller's cap-table lock is held**: a
-/// capability table is read under its lock to learn the badge and the rights,
-/// and the lock is released before the op touches hardware (a driver transfer
-/// under a preemption-disabling lock would nest the driver's own).
-///
-/// The probe stands inside the driver and asks a second thread to lock the
-/// caller's table; the call also has to REACH the driver, or "not held during
-/// the call" is vacuous.
-///
-/// **Canary.** Run the op inside `cap_store::read_table`'s closure in
-/// `khost::caller`: the observation reads `Held`.
+// Canary: run the op inside `cap_store::read_table`'s closure in `khost::caller`: the observation reads `Held`.
 #[test]
 fn the_driver_is_not_called_while_the_cap_table_lock_is_held() {
     let _g = serial();
@@ -556,13 +469,8 @@ fn observed() -> Vec<LockObs> {
     OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-// ── I2c ───────────────────────────────────────────────────────────────────
 
-/// The badge is `bus << 8 | address`, and the driver is told exactly that bus,
-/// that address and that register: a capability for the IMU cannot talk to
-/// anything else on the bus.
-///
-/// **Canary.** Swap the halves in `unbadge`: the driver sees address 0.
+// Canary: swap the halves in `unbadge`: the driver sees address 0.
 #[test]
 fn the_i2c_badge_names_the_device_and_the_register_travels_in_the_call() {
     let _g = serial();
@@ -576,11 +484,7 @@ fn the_i2c_badge_names_the_device_and_the_register_travels_in_the_call() {
     assert_eq!(calls(), vec![("i2c.read", i2c::badge(1, 0x40), 0x75)]);
 }
 
-/// Reads need `READ`, writes `WRITE`, the probe `READ`; the lengths and the
-/// register are checked after the class and before the bus.
-///
-/// **Canary.** Allow `len == 0`: the zero-length read reaches the bus. Check
-/// `reg` as `u8` after the cast: register 0x175 reads register 0x75.
+// Canary: allow `len == 0`: the zero-length read reaches the bus. Check `reg` as `u8` after the cast: register 0x175 reads register 0x75.
 #[test]
 fn i2c_classes_and_argument_bounds() {
     let _g = serial();
@@ -631,7 +535,6 @@ fn containment_refuses_an_i2c_write_and_leaves_reads_live() {
     assert_eq!(denials(), vec![]);
 }
 
-// ── Pwm ───────────────────────────────────────────────────────────────────
 
 fn every_pwm_op(p: &mut PwmServer) -> [(&'static str, Out<()>); 5] {
     [
@@ -643,10 +546,7 @@ fn every_pwm_op(p: &mut PwmServer) -> [(&'static str, Out<()>); 5] {
     ]
 }
 
-/// Every PWM op acts, so every op needs `WRITE`: a `READ`-only holder is
-/// refused all five before the driver, each refusal recorded.
-///
-/// **Canary.** Ask `READ` of one op: it is served to the read-only holder.
+// Canary: ask `READ` of one op: it is served to the read-only holder.
 #[test]
 fn every_pwm_op_needs_write() {
     let _g = serial();
@@ -685,10 +585,7 @@ fn a_pwm_channel_the_board_lacks_is_a_bad_argument() {
     assert_eq!(calls(), vec![]);
 }
 
-/// **A channel a wheel drives is refused to a holder**, for every op: the duty
-/// register is below the actuation gate. A channel no motor claims is not.
-///
-/// **Canary.** Delete the guard: the motor channel's ops reach the driver.
+// Canary: delete the guard: the motor channel's ops reach the driver.
 #[test]
 fn a_motor_bound_pwm_channel_is_refused_to_a_holder() {
     let _g = serial();
@@ -703,14 +600,7 @@ fn a_motor_bound_pwm_channel_is_refused_to_a_holder() {
     assert_eq!(free.set_duty_pct(10), Out::ok(()), "a channel no motor claims is served");
 }
 
-/// **A fan's PWM channel and its supply and tachometer pins are the thermal
-/// framework's** (Kconfig FAN): once its board object claimed them at probe,
-/// every PWM op on the channel and every acting GPIO op on the pins is refused
-/// before the driver, whatever the holder's rights. Reading a pin is
-/// observation and stays open; other channels and pins are served.
-///
-/// **Canary** (`fan-claim-canary`): the claim is not checked, and the writes
-/// reach the driver.
+// Canary (`fan-claim-canary`): the claim is not checked, and the writes reach the driver.
 #[cfg(feature = "fan")]
 #[test]
 fn a_claimed_fan_channel_and_pins_are_refused_to_a_holder() {
@@ -749,16 +639,7 @@ fn containment_refuses_pwm_writes_unrecorded() {
     assert_eq!(denials(), vec![]);
 }
 
-/// **The buzzer's PWM channel has one holder.** The ring-3 buzzer host is kept up
-/// while the driver is placed in the kernel, and both drive the one channel: its
-/// `Pwm` writes to that channel are refused (every op, unrecorded and before the
-/// driver) while the kernel host holds it, so a standby start-up or the timed step
-/// of a sound left over from before a move cannot cut or change what the kernel
-/// host plays. A move hands the channel back and forth; other channels are not
-/// affected.
-///
-/// **Canary.** Delete the holder check in `PwmServer::run`: the writes of the
-/// non-holder reach the driver.
+// Canary: delete the holder check in `PwmServer::run`: the writes of the non-holder reach the driver.
 #[test]
 fn the_buzzer_channel_is_written_only_by_its_holder() {
     let _g = serial();

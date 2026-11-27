@@ -1,64 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The SCHED-RT rows (`sched-rt-smoke`): the RT band budget and
-//! EDF + CBS on the Legacy scheduler, measured on hart 0 under `-smp 1
-//! -icount shift=0,sleep=off` (one nanosecond of virtual time per guest
-//! instruction, so every number here is an instruction count).
-//!
-//! Four checks, one after the other, each ending in a verdict line only its
-//! own path prints (`[SCHEDRT] <check> PASS` / `[SCHEDRT] <check> FAIL`):
-//!
-//! * **band** — a band task (priority [`RUNAWAY_PRIO`]) that never blocks
-//!   runs for [`BAND_MS`]; a best-effort task on the same hart measures how
-//!   much of that time it ran. PASS: the runaway took at most the cap plus
-//!   [`BAND_SLACK_PPM`] and the best-effort task at least [`BE_MIN_PPM`].
-//!   Canary `rt-band-canary` (no cap): the best-effort task gets nothing.
-//! * **edf** — A (1.5 ms per 10 ms, deadline 3 ms, 1 ms of work) and B (5 ms
-//!   per 20 ms, 4 ms of work) share priority level [`EDF_PRIO`] under a
-//!   best-effort hog and a console spammer; B is released 100 us before A, so
-//!   it is running when A arrives. Their reservations come from the signed
-//!   topology's rows `rt-edf-a`/`rt-edf-b` (boot admission placed them on
-//!   hart 0). Each job's lateness against its own deadline is recorded, the
-//!   LAT instrument's measure (`now - deadline`). PASS: no job of A or B
-//!   finished after its deadline. Canary `rt-edf-canary` (FIFO inside the
-//!   level): A waits for B's 4 ms and misses.
-//! * **cbs** — X (hard CBS, 1 ms per 10 ms) never stops running once it
-//!   starts; A2 (1.5/10 ms, deadline 3 ms) and C (2/20 ms, deadline 10 ms),
-//!   all three at level [`EDF_PRIO`], must keep their deadlines. (C sat two
-//!   levels lower in the earlier dispatch, which still ran a level above
-//!   first and the cross-level admission check refused it there: X and A2
-//!   may carry 2.5 ms of budget into C's 10 ms.)
-//!   PASS: no miss, and X was throttled (its overrun counter grew). Canary
-//!   `rt-cbs-canary` (no charging): X's deadline never moves, it keeps the
-//!   level, A2 and C miss.
-//! * **admit** — run-time admission on hart 0, beside what the kernel already
-//!   admitted there (`rt::hart_load`: with `IRQ_THREADED`, the IRQ thread's
-//!   `IRQ_THREAD_BUDGET_PCT` in the band, 10 % by default): a band
-//!   reservation of 60 % (6/10 ms) fits; a second that fills the rest of the
-//!   hart (40 % on an empty hart, 30 % beside the default IRQ thread) fits
-//!   the hart but not the band cap (95 %) and is REFUSED with `Busy` and a
-//!   `[SCHED-RT] admission REFUSED` line; a non-band one (level 20) of 10 %
-//!   with a 100 ms deadline fits; one of 35 % does not fit the hart; one of
-//!   10 % with a 10 ms deadline fits too (80 % in all, plus what the hart
-//!   held): the dispatch orders reservations by deadline across
-//!   levels, so the band's 6 ms at level [`EDF_PRIO`] do not run first and
-//!   the cross-level rule (`rt_core::levels_check`) does not bind. Canary
-//!   `rt-admit-canary` (no admission): the over-subscriptions are accepted.
-//! * **exempt** — during the `band` check the best-effort task also watches
-//!   rt-motor's heartbeat while the band is throttled. The safety loops are
-//!   exempt from the cap, so rt-motor (1 ms period) must keep
-//!   running: PASS when the heartbeat never stood still for more than
-//!   [`HB_STILL_MAX_US`] of the observer's own run time. Canary
-//!   `rt-exempt-canary` (no exemption): rt-motor is throttled with the band and
-//!   the heartbeat stands still for the whole throttle (~50 ms).
-//! * **ring3** — the row lookup `SYS_SPAWN_EX` and the autorun loader apply
-//!   (`topo_sched::resolve`) keeps the class priority 4 of a profiled band row
-//!   together with its reservation, and raises the same row without a profile
-//!   (`rt-r3-noprof`) to the ring-3 floor, 12.
-//!
-//! The run ends with `[SCHEDRT] cost`: the instructions of one comparator
-//! write through `timebase::arm_if_earlier`, and of one call that finds the
-//! comparator already earlier (the figures `RT_BAND_CAP_PCT`'s help quotes).
+//! Instruction counts under `-icount shift=0,sleep=off`.
+//! Canary `rt-band-canary` (no cap): the best-effort task gets nothing.
+//! Canary `rt-edf-canary` (FIFO inside the level): A waits for B's 4 ms and misses.
+//! Canary `rt-cbs-canary` (no charging): X's deadline never moves, it keeps the level, A2 and C miss.
+//! Canary `rt-admit-canary` (no admission): the over-subscriptions are accepted.
+//! Canary `rt-exempt-canary` (no exemption): rt-motor is throttled with the band and the heartbeat stands still for the whole throttle (~50 ms).
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -183,7 +130,6 @@ fn self_idx() -> usize {
     azos_sched::idx_for_tid(azos_sched::current_task_tid()).unwrap_or(usize::MAX)
 }
 
-// ── band ────────────────────────────────────────────────────────────────
 
 fn runaway_task(end: usize) {
     let end = end as u64;
@@ -224,7 +170,6 @@ static HB_STILL: AtomicU64 = AtomicU64::new(0);
 /// rt-motor's period is 1 ms; while the band is throttled it must keep it.
 const HB_STILL_MAX_US: u64 = 5_000;
 
-// ── load ────────────────────────────────────────────────────────────────
 
 fn hog_task(_: usize) {
     let mut x = 0x9E37_79B9u32;
@@ -248,7 +193,6 @@ fn spam_task(_: usize) {
     }
 }
 
-// ── periodic reservation tasks ──────────────────────────────────────────
 
 /// One periodic job stream: release every `period` from `offset` until
 /// `end`, `work` of its own run time per job, due `deadline` after release.
@@ -307,7 +251,6 @@ fn x_task(end: usize) {
     }
 }
 
-// ── controller ──────────────────────────────────────────────────────────
 
 fn ppm(part: u64, whole: u64) -> u64 {
     if whole == 0 { 0 } else { ((part as u128) * 1_000_000 / whole as u128) as u64 }

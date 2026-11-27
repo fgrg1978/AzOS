@@ -1,61 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Degraded-mode containment on the untyped twins, and the per-task bound on
-// capability-denial records. Two audit findings.
-//
-// ── F1: the untyped door to a contained write ─────────────────────────────
-//
-// Containment lived in `CapTable::get` and `holds_kind_resource_with`, so a
-// task whose typed write was refused while degraded made the same write
-// through the untyped call on the same fd, socket, pin or channel. The rule: every WRITE through a capability is refused, files and
-// sockets included; receiving, closing and releasing stay live (see "Releases
-// and motors" below).
-//
-// The twins, found by walking `CAP_TYPED_SYSCALLS` and asking of each typed
-// handler whether it resolves with WRITE:
-//
-// | typed (needs WRITE)              | untyped twin                        | here            |
-// |----------------------------------|-------------------------------------|-----------------|
-// | FILE_WRITE_TYPED 565             | sys_write, every fd                 | contained       |
-// | SEND_TYPED 569                   | sys_send_syscall, sys_sendto_syscall| contained       |
-// | CONNECT_TYPED 568                | sys_connect_syscall                 | contained       |
-// | GPIO/I2C/PWM writes              | none (200-213, 221 retired)         | device_guards.rs |
-// | CHAN_WRITE_TYPED 528             | none (101, 507 retired)             | typed_ipc.rs    |
-// | IORING_SUBMIT_TYPED 537          | none (504 retired)                  | —               |
-// | MOTOR_SET_TARGET/TICK/ENABLE/    | none — a disjoint surface           | —               |
-// |   SET_GAINS/RESET_TYPED 550-555  |                                     |                 |
-// | MCAST_JOIN_TYPED 571             | SYS_MCAST_JOIN is a stub            | —               |
-//
-// Deliberately live: every receive, every close, and every kernel-context caller. The
-// console is a handle (`LOG_CONSOLE_WRITE`, `invoke_guards.rs`), not a descriptor.
-//
-// ── Releases and motors ─────────────────────
-//
-// Releasing an object is exempt from containment and keeps its authority:
-//
-// | typed (release)                  | untyped twin                        | while contained |
-// |----------------------------------|-------------------------------------|-----------------|
-// | PORT_DESTROY_TYPED 532 (WRITE)   | none (514 retired)                  | live            |
-// | IORING_DESTROY_TYPED 538 (WRITE) | none                                | live            |
-// | SHM_RELEASE_TYPED 535 (READ)     | none                                | live, unchanged |
-// | CLOSE_TYPED 564, MCAST_LEAVE 572 | sys_close, sys_sock_close           | live, unchanged |
-// | CLOSE_TYPED 566 on a Channel (W) | none (107 retired)                  | live            |
-//
-// Motors: the `Motor` interface's tests are `motor_guards.rs`.
-//
-// Observing "admitted" on a host: the GPIO and PWM drivers take installable
-// probes; the console and the I2C bus scan reach an MMIO `todo!()`, so
-// `#[should_panic]` on its message IS the assertion; sockets and IPC take a
-// non-null address in an empty user page table, so an admitted call fails its
-// copy with `-1` where a contained one answers `Again` before copying.
-//
-// ── F2: a flood of denial records ─────────────────────────────────────────
-//
-// Both recorders reach only the in-memory ring, which overwrites its oldest
-// record. A ring-3 loop of forged handles pushed one record per syscall and
-// evicted the ring-only safety records next to it. The tests drive the real
-// `cap_check` and `note_typed_denial` against a hand-driven clock and read
-// back, in order, everything the three hooks saw.
+// While contained, every WRITE through a capability is refused. Receive, close and release stay live.
+// Denial records share the in-memory ring, which overwrites its oldest record.
+// An admitted GPIO or PWM call hits the probe. Console and I2C hit an MMIO `todo!()`. An admitted socket fails the copy with -1. A contained one answers `Again` before copying.
 
 use super::harness::serial;
 use crate::ipc_handlers::*;
@@ -67,8 +14,6 @@ use azos_caps::cap::CapError;
 use azos_abi::cap::{CapKind, CapPerms, ty, CapType};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
-
-// ── The caller ────────────────────────────────────────────────────────────
 
 /// TIDs nothing else in the crate uses, so a table one test filled is never
 /// read by another.

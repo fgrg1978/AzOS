@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the `Authority` interface the kernel hosts,
-// `crates/core/syscall/src/authority_host.rs`: a frame staged in pieces
-// reaches the extension's handler whole and once, only for a `WRITE` holder,
-// contained or not; a stage is the caller's own; no handler is `UNSUPPORTED`.
+// A frame staged in pieces reaches the handler whole and once, and only for a `WRITE` holder.
 
 use super::harness::serial;
 use azos_abi::cap::CapPerms;

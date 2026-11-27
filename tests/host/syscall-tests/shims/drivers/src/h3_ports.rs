@@ -1,18 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-ins for the four interface adapters the kernel hosts in
-//! `crates/core/devhost/src/devices.rs`: `SpiPort` and `CanPort`
-//! (`crates/drivers/bus`), `BridgePort` (the UART bridge) and `AdcPort`
-//! (`crates/drivers/sensor`'s ADS1115).
-//!
-//! The adapters are tested against their drivers in `tests/host/drivers-tests`;
-//! what `syscall-tests` asks is what the SERVER in front of them does: which
-//! op class it demands, in what order, and what reaches the adapter. So every
-//! op here only RECORDS that it was reached (`calls`: op, resource, argument)
-//! and answers the outcome a test armed (`answer`, 0 = served), with a value
-//! the test can recognise on the wire. Nothing else is simulated, and the
-//! ports that keep state across calls (the bridge's rings, the ADC's batch)
-//! keep exactly the state the real ones keep and use the real `Batch`.
+//! Stand-ins for `SpiPort`, `CanPort`, `BridgePort` and `AdcPort`. Each op records that it was reached and answers what the test armed (`0` = served). The bridge rings and the ADC batch keep the real state and use the real `Batch`.
 
 use azos_devif::adc::{self, Batch, Record, RecordSink, SampleQueue};
 use azos_devif::can::{self, Frame};

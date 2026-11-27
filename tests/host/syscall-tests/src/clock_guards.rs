@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the kernel-hosted `Clock` interface (the clock discipline's
-// door for the PTP daemon) -- `crates/core/syscall/src/clock.rs::Server`, and
-// `khost::serve` in front of it. The loops themselves are tested in
-// `tests/host/drivers-tests/src/discipline.rs`; this is the authority and the
-// answers.
-//
-// Included inside `mod handlers { .. }` like `entropy_guards.rs`.
-//
-// The vDSO page is not initialised on the host, so the page setters are no-ops
-// and `status` is the observable.
+// The vDSO page is not initialised here, so `status` is the observable.
 
 use super::harness::serial;
 use azos_abi::cap::CapPerms;
@@ -176,12 +167,7 @@ fn steps_and_refusals_are_recorded() {
     assert!(mine.iter().all(|r| r.subject == clock as u32));
 }
 
-// ── The real-time clock: the seed, the write-back and the two ops ────────────
-//
-// `crates/core/syscall/src/clock.rs` (`seed_wall`, `persist_wall`, `RtcHost`,
-// `Server::rtc_read` / `rtc_set`). The chips are `tests/host/drivers-tests`'
-// (`rtc.rs`); here the host is a fake that answers what a chip can answer and
-// remembers what it was asked.
+
 
 use azos_devif::clock::STATE_SEEDED;
 use crate::clock::{RtcFault, RtcHost};

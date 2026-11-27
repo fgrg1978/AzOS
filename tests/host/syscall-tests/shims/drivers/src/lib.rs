@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for the driver class crates (`azos_drv_*`), used only by `tests/host/syscall-tests`.
-//!
-//! **WHY this exists.** `handlers.rs` reaches into `azos_drv_*` 43
-//! times, all of it real MMIO (GPIO/PWM/I2C registers, UART, VirtIO block,
-//! camera, sensors) that does not exist on a host and has no shim anywhere
-//! in this repo for the register-level parts (unlike `motor_pid.rs`, which
-//! `tests/host/drivers-tests` already proves is pure and host-pullable). None of
-//! it is reachable from this crate's three test targets, so every function
-//! below is `todo!()` — signatures copied from the real modules so
-//! `handlers.rs` compiles unchanged, bodies that panic if anything ever
-//! calls them from a test.
-//!
-//! Some modules below are real, not stand-ins: each says so.
+//! Host stand-in for `azos_drv_*`. The real modules are MMIO this host cannot run, so a body is `todo!()` and panics if a test reaches it.
+//! Some modules below are the real ones. Each says so.
 
 /// The board constants, the REAL module. Constants and `const fn`s, nothing
 /// that needs a device.

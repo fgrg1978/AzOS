@@ -1,27 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the `errno_for_*_err` functions in
-// `crates/core/syscall/src/handlers.rs` (target 1). Each is a pure match from a
-// capability/driver error enum to a AZOS errno via `Status::to_syscall_ret`.
-// Zero host coverage before this crate; a wrong arm silently hands ring 3
-// the wrong errno (e.g. "retry me" instead of "this cap is dead"), which a
-// caller cannot distinguish from a correct answer without reading kernel
-// source.
-//
-// `errno_for_ioring_err` is covered here too,: the real
-// `crates/core/ipc/src/io_ring.rs` is now `#[path]`-pulled into the ipc shim.
-// The previously-reported blocker (its embedded test module wanting
-// `azos_mm::shim_*` / `azos_sched::shim_set_current`) does not
-// apply -- that module is `#[cfg(test)]`, and Cargo sets `--cfg test` only
-// for the crate under test, never for its dependencies. `syscall_test_ipc`
-// is a dependency here, so the module is not compiled at all.
-
-// **Every test here takes `serial()`.** The mappings are pure, but the ones that
-// fold a capability error record the denial against the current task (tid 0
-// outside a scene) in the denial recorder and limiter every test in the crate
-// shares, and read the shim's "current task" to do it. Run beside a serialised
-// test they wrote into the state it was asserting on. The sched shim now
-// refuses the read outright without the lock.
+// `errno_for_*_err`: a capability or driver error becomes a syscall errno. A wrong arm hands ring 3 a retry where the capability is dead.
+// Every test takes `serial()`. The denial recorder and the current-task shim are shared, and a neighbour wrote into the state another test was asserting.
 
 use azos_abi::error::Status;
 use azos_caps::cap::CapError;

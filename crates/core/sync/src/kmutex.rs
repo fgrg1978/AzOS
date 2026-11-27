@@ -1,95 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The sleeping adaptive kernel mutex, the first client of the
-//! wait graph (`waitgraph`, N7). It is the kernel's only sleeping lock with
-//! priority inheritance. Its holder is counted per task in [`crate::held`]
-//! (the panic policy's `mutex-held` check).
-//!
-//! # Semantics
-//!
-//! * Owner-held, not recursive, released by the owner only. The owner word
-//!   ([`word`]) lives in the mutex, outside the graph node: the caller's TID
-//!   (`waitqueue::caller_tid`, never 0) plus a WAITERS bit.
-//! * **Fast path**: one compare-and-swap of the owner word (0 -> TID), no
-//!   graph call, no lockdep beyond the held-stack push. Unlock: one load and
-//!   one CAS back to 0 while WAITERS is clear.
-//! * **Adaptive spin**: on contention, spin at most `KMUTEX_ADAPTIVE_SPIN`
-//!   spin-hint iterations, and only while the owner is on a CPU (the
-//!   registered [`Probes::on_cpu`]), nobody sleeps on the mutex yet, and
-//!   the spinner has no pending reschedule (`preempt::need_resched`). 0, or
-//!   no probes registered, never spins. An RT spinner and an RT owner on
-//!   different CPUs is the F7 case: lockdep `RT_CROSS_CPU` notes it,
-//!   nothing forbids it (report-only).
-//! * **Slow path**: set WAITERS; with the probes
-//!   registered, enter the wait graph behind the owner (`EdgeKind::Mutex`;
-//!   the owner is boosted along the chain); sleep on the mutex's hashed
-//!   park queue (Kconfig `KMUTEX_PARK_BUCKETS`) while the word still reads
-//!   "that owner, with waiters" and the bucket's wake generation is the one
-//!   sampled before that word was read; on wake leave the graph and retry.
-//!   The re-check runs under the queue's lock and the unlocker bumps the
-//!   generation, then wakes under the same lock, after it moved the word, so
-//!   a wake is never lost, not even when the word has come back to the same
-//!   value (the steal rule's ownerless WAITERS after taken-and-released).
-//! * **A refused wait**: with the graph on, the wait that would close a
-//!   cycle of owners is refused (`waitgraph` writes its `wait-cycle` record
-//!   and undoes the block, in every build). [`Mutex::lock_checked`] returns
-//!   the [`WaitError`] to its caller; [`Mutex::lock`], infallible, panics on
-//!   it (a cycle of kernel mutexes is a kernel bug).
-//!   Both are covered by `tests/host/sync-tests/tests/kmutex_deadlock.rs`.
-//! * **Unlock with WAITERS**: `waitgraph::release` (unboost), wake the
-//!   bucket. With `KMUTEX_STEAL_RULE` y and a waiter still queued in the
-//!   graph, the word becomes WAITERS without an owner instead of FREE: the
-//!   one-CAS fast path fails, and the slow path lets a task take the lock
-//!   only if it is the graph's top waiter or strictly more urgent than it
-//!   ([`may_take`], `waitgraph::PiAttr`; rt_mutex lock stealing). Others
-//!   sleep until the next unlock. n: any newcomer may take it ahead of the
-//!   woken waiters, as with Linux's non-RT `mutex`.
-//! * A newcomer the steal rule holds back joins the graph before it sleeps
-//!   (`waitgraph::block_prepare_ownerless`: the released object has no
-//!   owner yet), so whoever takes the mutex next inherits from it as well
-//!.
-//! * A graph waiter stays queued across its wake-ups and leaves the graph
-//!   only once it owns the mutex, so the top waiter a stealer is compared
-//!   with is the one that was woken. A task that takes the mutex while
-//!   waiters remain queued records itself as the graph owner at once, so
-//!   the sleepers keep boosting whoever holds it.
-//! * **Owner died**: a task that exits holding a
-//!   Mutex with sleepers queued in the graph is a kernel bug, but the chain
-//!   must not hang on it. The graph calls [`OWNER_DIED_HOOK`] (registered by
-//!   [`register_owner_died`]): under the bucket's graph lock the word loses
-//!   its dead owner (WAITERS without owner under the steal rule, else FREE,
-//!   exactly as `unlock_slow` leaves it) and the bucket is woken, so the
-//!   top waiter takes the mutex through the normal slow path. Counted in
-//!   [`owner_died_count`]; the data is handed over as the dead owner left it,
-//!   and the next owner learns it from [`MutexGuard::owner_died`] (owner
-//!   decision 10-10; `lock`'s signature is unchanged). The hook leaves the
-//!   word marked WAITERS, so that owner's unlock takes the slow path, which
-//!   clears the flag: the fast paths never read it.
-//! * **F1 (owner, 09-10)**: a mutex is never held across a device wait. A
-//!   path that waits for a device in the middle of a critical section
-//!   releases the mutex around the wait with [`MutexGuard::unlocked_for_io`]
-//!   or [`MutexGuard::unlock_for_io`] / [`IoUnlocked::relock`]; the critical
-//!   section revalidates what it read before the wait.
-//!   `lockdep::might_wait_device` notes a `Mutex` still held there
-//!   (`lockdep::Kind::Mutex`). RT tasks do no block I/O at all
-//!   (`RT_BLOCK_IO_CHECK` at the block layer's entry).
-//!
-//! # Graph protocol
-//!
-//! The graph's owner is set lazily by the first waiter, never by the fast
-//! path. A waiter records the owner and enqueues (`block_prepare`) under the
-//! bucket's graph lock after re-checking the word; the owner's slow unlock
-//! clears the word and calls `waitgraph::release` under the same lock. A
-//! marked word (WAITERS) forces the owner's slow unlock, so a recorded
-//! owner is always cleared by its own unlock. The walk (`block_commit`)
-//! runs after the lock is dropped (the graph's one-SpinLock rule).
-//!
-//! # Context
-//!
-//! `lock` and the guard's relock: task context, preemption on, no SpinLock
-//! held (`lockdep::might_sleep`). `try_lock`: also with SpinLocks held and
-//! preemption off, never in an interrupt handler (an interrupt has no
-//! owner identity to boost). Unlock: wherever the lock was taken.
+//! The kernel's only sleeping lock with priority inheritance. Not recursive. The owner word is the caller's TID (never 0) plus a WAITERS bit, outside the graph node. The holder is counted per task in [`crate::held`].
+//! Fast path is one CAS, 0 to TID, and back to 0 while WAITERS is clear. Adaptive spin runs at most `KMUTEX_ADAPTIVE_SPIN` iterations, and only while the owner is on a CPU, nobody sleeps yet, and the spinner has no pending reschedule. Otherwise it never spins. An RT spinner and an RT owner on different CPUs is noted by lockdep `RT_CROSS_CPU` and not forbidden.
+//! The slow path sets WAITERS, enters the wait graph behind the owner, and sleeps while the word still names that owner and the bucket's wake generation is the one sampled before the word was read. The unlocker bumps the generation and wakes under the same lock, after moving the word, so a wake is not lost when the word returns to the same value.
+//! A wait that would close a cycle is refused. [`Mutex::lock_checked`] returns the error. [`Mutex::lock`] panics. With `KMUTEX_STEAL_RULE`, unlock leaves WAITERS and no owner, and only the graph's top waiter, or someone strictly more urgent, may take it. A held-back newcomer joins the graph before it sleeps, so the next owner inherits from it too. A waiter leaves the graph only once it owns the mutex.
+//! A task that exits holding a mutex with sleepers queued is a kernel bug. [`OWNER_DIED_HOOK`] clears the dead owner and wakes the bucket. The data is as the dead owner left it. [`MutexGuard::owner_died`] tells the next owner. The word stays marked WAITERS, so that owner's unlock takes the slow path.
+//! A mutex is never held across a device wait. [`MutexGuard::unlocked_for_io`] releases around the wait, and the section revalidates what it read. The graph owner is set by the first waiter, never the fast path. `lock` is task context. `try_lock` may hold spinlocks but never runs in an interrupt. Unlock runs wherever the lock was taken.
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};

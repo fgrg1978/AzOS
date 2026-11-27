@@ -1,48 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Priority inheritance for a resource whose owner keeps it across waits for a
-//! device (a claim, a bus session), and the bounded wait of a task that finds
-//! it owned.
-//!
-//! # [`ClaimPi`]
-//!
-//! The claim is an `EdgeKind::Claim` object of the wait graph (`st` being its
-//! lock), and a waiter blocks on it behind the owner, so the owner runs at its
-//! most urgent waiter's attribute (a fair waiter lends its level, so
-//! `log-flush` lends its weight), with the graph's cycle check and owner-exit
-//! detach.
-//!
-//! * **Take:** the busy bit and the owner change together under `st`, so a
-//!   waiter that sees the claim taken sees who took it, and the node's owner
-//!   is set in the same section; a waiter that takes it leaves its edge.
-//! * **Wait:** before its first sleep a waiter enters the graph behind the
-//!   owner, once (the graph follows a change of owner itself).
-//! * **Leave:** a waiter that gives up (its bound passed) leaves the graph
-//!   with `UnblockReason::Timeout`, and the owner's boost drops with it.
-//! * **Release:** under `st` the owner is cleared, the graph's boost released
-//!   and the claim freed.
-//! * **Owner exit:** a task cannot exit holding a claim: the claim is RAII,
-//!   and a task that panics holding one is not contained (the panic policy's
-//!   check 4: reset).
-//!
-//! `st` is held for a few stores and the graph calls, never across a sleep
-//! or device I/O; claims are task context only, so it needs no interrupt
-//! masking. Without the graph-id hook (host tests, before boot) a waiter only
-//! sleeps.
-//!
-//! Runtime canary `canary=claim-no-donate` ([`canary_no_donate`]): no waiter
-//! enters the graph (ktest `fat_claim_waiter_donates_to_owner` goes red).
-//!
-//! # [`PiOwner`]
-//!
-//! One owner at a time, no data: the SPI masters' bus. [`PiOwner::own`] takes
-//! it, or sleeps for at most the caller's bound while lending the owner the
-//! waiter's priority, and answers [`OwnError::TimedOut`] past it. A caller that
-//! cannot sleep (atomic context) or gives a zero bound is answered
-//! [`OwnError::Busy`] at once. The wait is `WaitQueue::wait_if_for_ns` on a
-//! generation sampled before the attempt, so a release that lands between the
-//! failed attempt and the sleep is seen by the sleep's re-check (the lost-wake
-//! argument of the FAT claims).
+//! Busy bit and owner change together under `st`, and `st` is never held across a sleep. A zero bound or atomic context answers `Busy` at once.
+//! The wait samples the generation before sleeping, so a release in between is not lost.
+//! Runtime canary `canary=claim-no-donate`: no waiter enters the graph.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 

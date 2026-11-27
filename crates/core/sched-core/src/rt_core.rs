@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Real-time band budget and EDF + CBS arithmetic, with no scheduler state.
-//!
-//! Units are monotonic-counter ticks (`timebase::now()`), never scheduler
-//! ticks. Every sum saturates: an overflow here panics inside the timer
-//! interrupt under `overflow-checks`.
+//! Real-time band budget and EDF + CBS arithmetic, with no scheduler state. Units are monotonic-counter ticks (`timebase::now()`), never scheduler ticks. Every sum saturates: an overflow panics in the timer interrupt under `overflow-checks`.
 
 /// One CPU, in parts per million. The cross-level rule and the boot check share this scale.
 pub use azos_abi::rt_levels::PPM;
 
-/// Per-hart RT-band server: in each `window` the band (priorities below
-/// `RT_PRIORITY_THRESHOLD`) may run at most `cap` ticks while a non-band task
-/// is ready. Work-conserving: with nothing else ready the band keeps the hart
-/// and the overshoot is charged.
+/// Per-hart RT band: at most `cap` ticks per `window` while a non-band task is ready. With nothing else ready the band keeps the hart and the overshoot is charged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Band {
     pub win_start: u64,
@@ -27,7 +20,6 @@ impl Band {
     /// A hart whose band has not run yet. The first charge opens a window.
     pub const NEW: Self = Self { win_start: 0, used: 0, since: 0, exhausted: false };
 
-    /// Open a window at `now` if the current one has ended. Returns whether it did.
     #[inline]
     pub fn roll(&mut self, now: u64, window: u64) -> bool {
         if now.saturating_sub(self.win_start) >= window {
@@ -40,13 +32,11 @@ impl Band {
         }
     }
 
-    /// Charge the running band task up to `now` (and keep it running).
     #[inline]
     pub fn charge(&mut self, now: u64, window: u64, cap: u64) {
         if self.since != 0 {
             let ran = now.saturating_sub(self.since);
-            // A window that ended while the task ran starts afresh: the time is
-            // charged to the window it is observed in, never to one already over.
+            // A window that ended while the task ran starts afresh: charge the window it is observed in, never one already over.
             self.roll(now, window);
             self.used = self.used.saturating_add(ran);
             self.since = now.max(1);
@@ -63,14 +53,12 @@ impl Band {
         self.since = now.max(1);
     }
 
-    /// The running band task stops at `now`: charge it.
     #[inline]
     pub fn stop(&mut self, now: u64, window: u64, cap: u64) {
         self.charge(now, window, cap);
         self.since = 0;
     }
 
-    /// The instant the running band would reach the cap, if it keeps running.
     #[inline]
     pub fn exhaust_at(&self, now: u64, cap: u64) -> u64 {
         now.saturating_add(cap.saturating_sub(self.used))
@@ -82,8 +70,7 @@ impl Band {
     }
 }
 
-/// Skip a ready task of priority `prio` while the band is throttled?
-/// Band tasks are, except safety loops exempt from the cap.
+/// Skip a ready band task while throttled. Safety loops exempt from the cap are not skipped.
 #[inline]
 pub const fn band_throttled(prio: u32, threshold: u32, exempt: bool, skip_band: bool) -> bool {
     skip_band && prio < threshold && !exempt
@@ -95,9 +82,7 @@ pub const fn band_charged(prio: u32, threshold: u32, exempt: bool) -> bool {
     prio < threshold && !exempt
 }
 
-/// Is a band task outside the window? An exempt safety loop is, and so is an
-/// admitted band reservation (its CBS polices it). Canary `band-resv-canary`:
-/// the window polices it too.
+/// Exempt safety loops and admitted band reservations (CBS polices them) sit outside the window. Canary `band-resv-canary`: the window polices the reservation too.
 #[inline]
 pub const fn band_window_free(exempt: bool, band_reserved: bool) -> bool {
     exempt || (band_reserved && !cfg!(feature = "band-resv-canary"))
@@ -111,9 +96,7 @@ pub const fn resv_window_ticks(window: u64, density_ppm: u32, q: u64) -> u64 {
     share.saturating_add(q)
 }
 
-/// Unreserved-band budget: the cap less `booked` ([`resv_window_ticks`] of the
-/// hart's band reservations), so both leave the non-band share. Canary
-/// `band-cap-share-canary`: the cap.
+/// Cap less `booked` ([`resv_window_ticks`] of the hart's band reservations), so both leave the non-band share. Canary `band-cap-share-canary`: the cap.
 #[inline]
 pub const fn band_cap_unreserved(cap: u64, booked: u64) -> u64 {
     if cap == u64::MAX || cfg!(feature = "band-cap-share-canary") {
@@ -133,16 +116,11 @@ pub const fn band_cap_ticks(window: u64, pct: u32) -> u64 {
     }
 }
 
-/// One constant-bandwidth-server reservation, carried by its task.
-///
-/// `q == 0` is no reservation: FIFO in its priority level. Otherwise ordered
-/// by `deadline` among the level's reservation tasks, ahead of its FIFO tasks,
-/// and charged against `budget`.
+/// One constant-bandwidth server on its task. `q == 0` is FIFO in the priority level. Otherwise ordered by `deadline` ahead of that level's FIFO tasks, charged against `budget`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cbs {
     /// Runtime per period (ticks).
     pub q: u64,
-    /// Period (ticks).
     pub t: u64,
     /// Relative deadline (ticks), `<= t`.
     pub d: u64,
@@ -189,19 +167,13 @@ impl Cbs {
         self.q != 0
     }
 
-    /// CBS release (Abeni & Buttazzo) at `now`: keep `(budget, deadline)` only
-    /// when the deadline is ahead and `budget / (deadline - now) <= q / d`;
-    /// otherwise `deadline = now + d` and a full budget. Returns whether a new
-    /// period started. The rate is `q / d`, not `q / t`: the new deadline is
-    /// `now + d`, so `q / t` lets a server with `d < t` run above the density
-    /// admission booked (Linux `dl_entity_overflow` does the same).
+/// Keep `(budget, deadline)` only when the deadline is ahead and `budget / (deadline - now) <= q / d`. Otherwise `deadline = now + d` and a full budget. Returns whether a new period started. Rate is `q / d`, not `q / t`: `now + d` would let `d < t` run above the booked density (Linux `dl_entity_overflow`).
     #[inline]
     pub fn release(&mut self, now: u64) -> bool {
         self.release_at_rate(now, self.d)
     }
 
-    /// [`Cbs::release`] at rate `q / span`. `span = d` is the rule; `span = t`
-    /// is the bandwidth test, kept for canary `rt-wake-rate-canary`.
+    /// [`Cbs::release`] at rate `q / span`. `span = d` is the rule. `span = t` is the bandwidth test, kept for canary `rt-wake-rate-canary`.
     #[inline]
     pub fn release_at_rate(&mut self, now: u64, span: u64) -> bool {
         self.release_due = false;
@@ -226,10 +198,7 @@ impl Cbs {
         self.budget == 0
     }
 
-    /// Charge `ran` ticks up to `now` and exhaust if the budget ran out.
-    /// `(ran_out, exhausted)`: `exhausted` is once per overrun. A throttled
-    /// reservation is charged nothing, so later points (tick, pick, dispatch
-    /// tail) do not count it again.
+    /// `(ran_out, exhausted)`. `exhausted` is once per overrun. A throttled reservation is charged nothing, so a later tick, pick, or dispatch tail does not count it again.
     #[inline]
     pub fn charge_running(&mut self, ran: u64, now: u64) -> (bool, bool) {
         if self.throttled && !cfg!(feature = "cbs-recount-canary") {
@@ -258,8 +227,7 @@ impl Cbs {
         }
     }
 
-    /// Deadline of a throttled reservation has come: refill and step to the next
-    /// period (`deadline += t`, or `now + d` if that is already past).
+    /// Throttled and `deadline` has come: refill and step (`deadline += t`, or `now + d` if that is already past).
     #[inline]
     pub fn replenish_if_due(&mut self, now: u64) -> bool {
         if !self.throttled || now < self.deadline {
@@ -274,33 +242,25 @@ impl Cbs {
         true
     }
 
-    /// Eligible to be picked: a reservation that is not throttled.
     #[inline]
     pub const fn eligible(&self) -> bool {
         !self.throttled
     }
 }
 
-/// EDF inside one level: true when `(prio_a, deadline_a)` runs before
-/// `(prio_b, deadline_b)`. Lower priority number, then earlier deadline; ties keep the incumbent.
+/// True when `(prio_a, deadline_a)` runs before `(prio_b, deadline_b)`. Lower priority number, then earlier deadline. Ties keep the incumbent.
 #[inline]
 pub const fn edf_before(prio_a: u32, deadline_a: u64, prio_b: u32, deadline_b: u64) -> bool {
     prio_a < prio_b || (prio_a == prio_b && deadline_a < deadline_b)
 }
 
-/// Rank a reservation at `level` competes with. `classes` (false only under
-/// the `sched-dl-in-level` canary): 0, so it runs before every RT level
-/// (DL > RT) and [`edf_before`] orders by deadline alone. Otherwise its
-/// level. Ordering only: band accounting keeps the real level.
+/// Rank a reservation at `level` competes with. `classes` false only under the `sched-dl-in-level` canary: rank 0, so it runs before every RT level and [`edf_before`] orders by deadline alone. Otherwise its level. Band accounting keeps the real level.
 #[inline(always)]
 pub const fn dl_rank(classes: bool, level: u32) -> u32 {
     if classes { 0 } else { level }
 }
 
-/// While the band is skipped, may the exempt loop at `level` run before the
-/// best eligible reservation (`best_rank`, `None` if none)? Canary (`classes`
-/// false): when its level is at least as urgent. Otherwise always: exempt
-/// loops are the stop class, above DL.
+/// May the exempt loop at `level` run before the best eligible reservation (`best_rank`, `None` if none)? Canary (`classes` false): only when its level is at least as urgent. Otherwise always: exempt loops are the stop class, above DL.
 #[inline(always)]
 pub const fn exempt_first(classes: bool, level: u32, best_rank: Option<u32>) -> bool {
     match best_rank {
@@ -319,10 +279,7 @@ pub enum StopPick {
     Take,
 }
 
-/// Stop-class step. Exempt band loops (`exempt_from_band_cap`: actuation,
-/// e-stop, watchdog) run above DL. `running` is the running task's level if
-/// it is an exempt loop; `queued` is the most urgent queued exempt level.
-/// The more urgent level wins; a tie keeps the running one.
+/// Exempt band loops (actuation, e-stop, watchdog) run above DL. `running` is the running exempt level. `queued` is the most urgent queued exempt level. The more urgent wins. A tie keeps the running one.
 #[inline(always)]
 pub const fn stop_pick(running: Option<u32>, queued: Option<u32>) -> StopPick {
     match (running, queued) {
@@ -333,7 +290,6 @@ pub const fn stop_pick(running: Option<u32>, queued: Option<u32>) -> StopPick {
     }
 }
 
-/// Does a queued exempt loop preempt the running task (`cur_exempt`: it is one)?
 #[inline(always)]
 pub const fn stop_preempts(cur_exempt: bool, queued_exempt: bool) -> bool {
     !cur_exempt && queued_exempt
@@ -350,22 +306,18 @@ pub enum Refusal {
     BandCap,
     /// The task already holds a reservation, or the per-hart set is full.
     Busy,
-    /// The hart has room, but reservations at different levels could miss a
-    /// deadline ([`levels_check`]). Only under [`LevelOrder::Fixed`] (canary
-    /// `sched-dl-in-level`); under cross-level EDF, never.
+    /// Room on the hart, but levels could miss a deadline ([`levels_check`]). Only under [`LevelOrder::Fixed`] (canary `sched-dl-in-level`). Under cross-level EDF, never.
     Levels,
     /// The deadline class is compiled out (`SCHED_CLASS_DL=n`).
     ClassOff,
     /// The Domain `rt_time` row refuses a larger share (`Rule::EnvelopeRtTime`).
     Envelope,
-    /// CPUs differ in core class (`SCHED_ASYM_CPUS`) and the reservation is not
-    /// tied to one class. A budget is one core type, neither scaled nor kept per type ([`single_class`]).
+    /// CPUs differ in core class (`SCHED_ASYM_CPUS`) and the reservation is not tied to one class. A budget is one core type, neither scaled nor kept per type ([`single_class`]).
     CoreClass,
 }
 
 impl Refusal {
-    /// Status a syscall answers: `Invalid` if malformed, `Busy` if it does not fit
-    /// (Linux `sched_setattr` answers an over-subscribed `SCHED_DEADLINE` with `EBUSY`).
+    /// `Invalid` if malformed, `Busy` if it does not fit (Linux `sched_setattr` answers an over-subscribed `SCHED_DEADLINE` with `EBUSY`).
     pub const fn status(self) -> azos_abi::error::Status {
         use azos_abi::error::Status;
         match self {
@@ -390,7 +342,6 @@ impl Refusal {
             Refusal::CoreClass => 8,
         }
     }
-    /// Name used on the refusal line.
     pub const fn name(self) -> &'static str {
         match self {
             Refusal::Malformed => "malformed",
@@ -405,8 +356,7 @@ impl Refusal {
     }
 }
 
-/// Where CPUs differ in core class, the CPUs a reservation names (`explicit`:
-/// the request, a pin, or where it runs, not the default of every CPU) are one class.
+/// Where CPUs differ in core class, the CPUs a reservation names (`explicit`: the request, a pin, or where it runs, not the default of every CPU) are one class.
 #[inline(never)]
 pub fn single_class(explicit: bool, mask: u64, class_of: impl Fn(usize) -> u8) -> Result<(), Refusal> {
     if !explicit {
@@ -449,8 +399,7 @@ pub struct HartLoad {
 pub const DL_CAP_PPM: u64 =
     if cfg!(feature = "rt-dl-cap-canary") { PPM } else { azos_limits::RT_DL_CAP_PCT as u64 * (PPM / 100) };
 
-/// Can `density` (a band task's when `band`) be added to `load`? The band is
-/// limited to `band_limit_ppm` and every reservation to [`DL_CAP_PPM`].
+/// Can `density` (a band task's when `band`) be added to `load`? The band is limited to `band_limit_ppm` and every reservation to [`DL_CAP_PPM`].
 #[inline]
 pub fn fits(load: HartLoad, density: u32, band: bool, band_limit_ppm: u32) -> Result<(), Refusal> {
     fits_cap(load, density, band, band_limit_ppm, DL_CAP_PPM)
@@ -489,8 +438,7 @@ pub fn headroom_cap(load: HartLoad, band: bool, band_limit_ppm: u32, cap_ppm: u6
     room as u32
 }
 
-/// `ppm` of `window_us`, in microseconds, rounded down, so a budget that long
-/// has density at most `ppm`. Saturated to `u32::MAX`.
+/// `ppm` of `window_us`, in microseconds, rounded down, so a budget that long has density at most `ppm`. Saturated to `u32::MAX`.
 #[inline]
 pub fn ppm_of_us(ppm: u32, window_us: u64) -> u64 {
     ((ppm as u128 * window_us as u128) / PPM as u128).min(u32::MAX as u128) as u64
@@ -507,10 +455,7 @@ pub struct Ask {
     pub band: bool,
 }
 
-/// Refusal record (`Rule::DeadlineAdmission`): budget asked, period asked, and
-/// in word 2 the best hart's remaining budget (low 32 bits, saturated;
-/// [`Refusal::code`] in bits 32..39). Headroom is [`headroom`] over `mask`,
-/// in microseconds ([`ppm_of_us`]), rounded down.
+/// `Rule::DeadlineAdmission`: budget asked, period asked, and in word 2 the best hart's remaining budget (low 32 bits, saturated, [`Refusal::code`] in bits 32..39). Headroom is [`headroom`] over `mask`, in microseconds ([`ppm_of_us`]), rounded down.
 #[inline]
 pub fn refusal_numbers(why: Refusal, ask: Ask, loads: &[HartLoad], mask: u64, band_limit_ppm: u32) -> [u64; 3] {
     let mut best_ppm = 0u32;
@@ -531,8 +476,7 @@ pub fn first_fit(loads: &[HartLoad], mask: u64, density: u32, band: bool, band_l
     first_fit_by(loads, mask, density, band, band_limit_ppm, |_| true)
 }
 
-/// [`first_fit`] plus `levels_ok(hart)` ([`levels_check`]). Density that fits
-/// at bad levels is skipped and refuses with [`Refusal::Levels`].
+/// [`first_fit`] plus `levels_ok(hart)` ([`levels_check`]). Density that fits at bad levels is skipped and refuses with [`Refusal::Levels`].
 pub fn first_fit_by(loads: &[HartLoad], mask: u64, density: u32, band: bool, band_limit_ppm: u32,
     levels_ok: impl Fn(usize) -> bool) -> Result<usize, Refusal>
 {
@@ -558,10 +502,7 @@ pub fn first_fit_by(loads: &[HartLoad], mask: u64, density: u32, band: bool, ban
 /// [`levels_check`], [`Booked`], and [`LevelOrder`], the same copy the topology's boot admission uses.
 pub use azos_abi::rt_levels::{levels_check, Booked, LevelOrder};
 
-/// Proxy for a blocked reservation holder (seL4 MCS). Follow `server_of` from
-/// `holder` at most `depth` hops to the first task that is not `blocked`,
-/// unless that task is `reserved`. `None` if the holder is runnable, the chain
-/// leaves calls, loops, or exceeds `depth`. Canary `rt-proxy-canary`: never a proxy.
+/// Proxy for a blocked reservation holder (seL4 MCS). Follow `server_of` from `holder` at most `depth` hops to the first task that is not `blocked`, unless that task is `reserved`. `None` if the holder is runnable, the chain leaves calls, loops, or exceeds `depth`. Canary `rt-proxy-canary`: never a proxy.
 pub fn proxy_chain(
     holder: usize,
     depth: usize,
@@ -586,18 +527,14 @@ pub fn proxy_chain(
     None
 }
 
-/// Canary `ipc-budget-canary`: a server's per-call budget is never over (the
-/// donation is never stopped).
+/// Canary `ipc-budget-canary`: a server's per-call budget is never over (the donation is never stopped).
 const CALL_BUDGET_ON: bool = !cfg!(feature = "ipc-budget-canary");
 
-/// Ticks spent on the call a proxy is serving. The handle's low 32 bits are
-/// the key and the ticks share that word, so another hart never pairs a key
-/// with another call's total. Summed across runs: the bound is per call.
+/// Ticks on the call a proxy is serving. The handle's low 32 bits are the key and share the word with the ticks, so another hart never pairs a key with another call's total. Summed across runs: the bound is per call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CallMeter(pub u64);
 
 impl CallMeter {
-    /// Nothing metered.
     pub const NONE: CallMeter = CallMeter(0);
 
     /// Ticks spent on the call keyed `key`. 0 if `self` holds another call.
@@ -605,7 +542,6 @@ impl CallMeter {
         if self.0 >> 32 == key & 0xFFFF_FFFF { self.0 & 0xFFFF_FFFF } else { 0 }
     }
 
-    /// `elapsed` more ticks on the call keyed `key`.
     pub const fn charge(self, key: u64, elapsed: u64) -> CallMeter {
         let total = self.spent(key).saturating_add(elapsed);
         let total = if total > 0xFFFF_FFFF { 0xFFFF_FFFF } else { total };
@@ -613,15 +549,12 @@ impl CallMeter {
     }
 }
 
-/// Has call `key` used its server's `limit` ticks (0 = no per-call budget)?
-/// True at the limit, the instant enforcement is armed for.
+/// Has call `key` used its server's `limit` ticks (0 = no per-call budget)? True at the limit, the instant enforcement is armed for.
 pub const fn call_over(m: CallMeter, key: u64, limit: u64) -> bool {
     CALL_BUDGET_ON && limit != 0 && m.spent(key) >= if limit > 0xFFFF_FFFF { 0xFFFF_FFFF } else { limit }
 }
 
-/// Ticks the proxy may run before the next enforcement instant: the lesser of
-/// `res_left` and the call budget left (`limit` 0 = none). At least 1, so the
-/// instant is never the one passing now.
+/// Ticks before the next enforcement instant: the lesser of `res_left` and the call budget left (`limit` 0 = none). At least 1, so the instant is never the one passing now.
 pub const fn proxy_run_bound(res_left: u64, m: CallMeter, key: u64, limit: u64) -> u64 {
     let call_left = if limit == 0 || !CALL_BUDGET_ON { u64::MAX } else { limit.saturating_sub(m.spent(key)) };
     let b = if res_left < call_left { res_left } else { call_left };

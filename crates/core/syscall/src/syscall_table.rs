@@ -1,45 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The syscall table: one handler per number, indexed, so every syscall costs
-//! the same to reach (the `sys_call_table` shape).
-//!
-//! # Why not the `match`
-//!
-//! Dispatch used to be a `match num` of ~250 arms spread over 0..=610, in one
-//! function. LLVM did lower it to a single bounded jump table (checked in the
-//! riscv64 disassembly of 4992614), so the jump itself was already flat; what
-//! was shared is everything after it. Every arm body was inlined into that one
-//! function, with its register allocation, spills and block layout, so an
-//! arm's cost depended on the whole function: a measurement found the notify calls
-//! (592/593) 10 instructions dearer on aarch64 and 6 on riscv64, and
-//! `ring-pingpong` 40 and 28, between two trees that differed by the 602 arm. Here
-//! each arm is its own function behind one bounds check, one load and one
-//! indirect call. Measured under `-icount` against 4992614 (aarch64/riscv64):
-//! `syscall-floor` 212/318 unchanged, notify 495/647 -> 476/632,
-//! `ring-pingpong` 3763/4618 -> 3681/4550, `ipc-roundtrip` 2198/2604 ->
-//! 2190/2600.
-//!
-//! # Why a macro over the arms
-//!
-//! [`syscall_table!`] takes the arms of that `match` unchanged — `PATTERN =>
-//! expression,`, `#[cfg]` included — and builds the table at compile time by
-//! evaluating the same `match` once per number. So the table is, by
-//! construction, what the `match` answered: the first arm that matches wins,
-//! or-patterns and ranges mean what they meant, the `_` arm fills every number
-//! nothing else claims, and the compiler still reports an unreachable arm.
-//! Each arm becomes its own small `fn` whose body is the arm's expression, with
-//! the old `match` locals (`num`, `a0`..`a5`, `sepc`, `user_sp`, `regs`,
-//! `out`) bound under the names the caller spells. Moving the dispatch changed
-//! no arm body.
-//!
-//! A handler takes `num, a0..a5` and a [`SysCtx`]: eight arguments, which the
-//! Rust ABI passes in registers on riscv64 (`a0..a7`) and aarch64 (`x0..x7`),
-//! in the order the dispatcher already holds them, so reaching a handler moves
-//! no argument register. The values few arms read (`sepc`, `user_sp`, `regs`)
-//! and the output registers travel in the context.
-//!
-//! Host-tested in `tests/host/syscall-tests/src/dispatch_table.rs`, which instantiates
-//! the macro on arms of every shape.
+//! One function per number. Inlining every arm into one `match` made an arm's cost depend on the others.
+//! [`syscall_table!`] evaluates that `match` once per number, so the first matching arm still wins and an unreachable arm is still an error. Eight arguments stay in registers on riscv64 (`a0..a7`) and aarch64 (`x0..x7`).
 
 /// What a handler receives besides `num` and `a0..a5`: the trapping PC and
 /// user stack pointer and the saved user registers (read by fork only), and

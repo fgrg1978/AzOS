@@ -1,37 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Creating a process from an ELF image for `SYS_SPAWN_EX`: load the
-//! image into a fresh address space, create the child task under the image's
-//! seccomp filter, and release it once its capabilities are in place.
-//!
-//! Two calls, because the capabilities are minted between them and this crate
-//! cannot mint them: `azos_ipc` depends on `azos_sched`. The handler
-//! (`crates/core/syscall/src/spawn.rs`) calls [`spawn_prepare`], seeds the child's
-//! capability table by its TID, then calls [`spawn_release`].
-//!
-//! # The child runs no user instruction before it is released
-//!
-//! The task starts in [`fork_child_entry`], a kernel loop that yields until a
-//! hand-off is published on its own slot (`scheduler::set_task_fork_ctx`) and
-//! only then SRETs to user mode. [`spawn_release`] is that publication. Until
-//! then the child is a kernel task parked in that loop, so no user code can
-//! observe a capability table that is still being filled.
-//!
-//! # The filter is in place before the task is runnable
-//!
-//! It goes in through [`TaskInit`], under the same `POOL_LOCK` section that
-//! fills the rest of the slot and before the enqueue publishes it. Fork writes
-//! its child's filter after creation (`sys_fork_impl`); that is harmless there
-//! only because its child also waits for its hand-off.
+//! Load an ELF and create the child parked until [`spawn_release`]. Capabilities are minted between the two calls: this crate cannot mint them (`azos_ipc` depends on `azos_sched`).
+//! The child loops in [`fork_child_entry`] until the hand-off is published, so it runs no user instruction while its table is filled.
+//! The filter goes in under `POOL_LOCK`, before the enqueue publishes the slot.
 
 use crate::filter::{SyscallFilter, TaskInit};
 use crate::process::{fork_child_entry, load_elf};
 use azos_mm::vmm;
 
-/// A child created by [`spawn_prepare`] that has not run any user code.
-///
-/// Consumed by [`spawn_release`]. Dropped without it, the child stays parked
-/// in [`fork_child_entry`] for good.
+/// Dropped without [`spawn_release`], the child stays parked in [`fork_child_entry`].
 #[must_use = "the child stays parked until `spawn_release` publishes its hand-off"]
 pub struct SpawnPrepared {
     idx: usize,
@@ -39,56 +16,31 @@ pub struct SpawnPrepared {
     entry: u64,
     user_sp: u64,
     satp: u64,
-    /// The child's page-table root, for [`SpawnPrepared::write_startup`].
     user_pt: usize,
-    /// The startup block's user address, handed over in `a1`
-    /// (`x1`); 0 = none.
+    /// Handed over in `a1` (`x1`). 0 means none.
     startup: u64,
-    /// What the auxiliary vector of a Linux image reports, read
-    /// from the image's headers by [`spawn_prepare`].
     aux: azos_image::ImageAux,
-    /// The initial break [`spawn_prepare`]'s load set (SPAWNCACHE:
-    /// kept with the image's frames for its next spawn).
+    /// Kept with the image's frames for the next spawn of the same bytes.
     brk: u64,
-    /// The bytes of user stack the load mapped (kept with the image's frames,
-    /// like `brk`).
     stack: usize,
-    /// The child runs under the Linux personality
-    /// ([`SpawnPrepared::set_linux`]).
     linux: bool,
-    /// The entry of the ring-3 runtime that hosts the child (`Some`: the
-    /// child starts there, with the program's own entry in its auxiliary
-    /// vector), see `crate::foreign`.
+    /// `Some`: the child starts at the ring-3 runtime, with the program entry in its auxiliary vector.
     rt_entry: Option<u64>,
-    /// [`SpawnPrepared::write_linux_stack`] has laid out the
-    /// initial stack.
     linux_stack: bool,
 }
 
 impl SpawnPrepared {
-    /// The child's TID: what the capabilities are seeded under and what
-    /// `SYS_SPAWN_EX` returns.
     pub fn tid(&self) -> u32 {
         self.tid
     }
 
-    /// For `SYS_SPAWN_EX`: write a startup block at the top of the
-    /// child's stack and hand its address to the child in `a1` (`x1`) — `a0`
-    /// is zeroed by the hand-off, as a fork's is. `fill(base, buf)` lays the
-    /// block out in `buf` for user address `base` and returns the bytes used.
-    /// The stack pointer moves below the block, 16-byte aligned. `false`
-    /// (nothing written) when the block does not fit `max` bytes or the
-    /// stack pages are not mapped yet (a demand-paged stack under
-    /// `mem-locked-canary`).
+    /// `false` when the block does not fit `max` or the stack pages are not mapped yet (a demand-paged stack under `mem-locked-canary`).
     pub fn write_startup(
         &mut self,
         max: usize,
         fill: &mut dyn FnMut(u64, &mut [u8]) -> Option<usize>,
     ) -> bool {
-        // A block, 1 KiB of argv, 1 KiB of environment, a 64-byte working
-        // directory and alignment: the most `SYS_SPAWN_EX` lays out. Kept to
-        // that, not a page, because it sits on the syscall's kernel stack
-        // under the request's own copies.
+        // The most `SYS_SPAWN_EX` lays out. On the syscall's kernel stack, under the request's own copies.
         const MAX: usize = 2304;
         if max > MAX {
             return false;
@@ -121,19 +73,15 @@ impl SpawnPrepared {
 }
 
 impl SpawnPrepared {
-    /// Is the child a Linux task (created with `linux` by
-    /// [`spawn_prepare`])?
     pub fn is_linux(&self) -> bool {
         azos_limits::PERSONALITY_LINUX && self.linux
     }
 
-    /// Is the child hosted by a ring-3 runtime (`crate::foreign`)? Then the
-    /// kernel keeps no personality state for it.
+    /// The kernel keeps no personality state for a ring-3 runtime.
     pub fn is_hosted(&self) -> bool {
         self.rt_entry.is_some()
     }
 
-    /// The child's personality.
     pub fn personality(&self) -> azos_abi::personality::PersonalityId {
         if self.is_linux() {
             azos_abi::personality::PersonalityId::LINUX
@@ -142,19 +90,11 @@ impl SpawnPrepared {
         }
     }
 
-    /// Has the initial stack of a Linux child been written?
     pub fn linux_stack_written(&self) -> bool {
         self.linux_stack
     }
 
-    /// Lay out the initial stack a static Linux binary's `_start`
-    /// reads (`azos_image::layout_initial_stack`: argc, argv, envp,
-    /// the auxiliary vector, `AT_RANDOM`'s 16 bytes) at the top of the
-    /// child's stack, and start the child with `sp` at `argc`, `a0` zero and
-    /// `a1` zero (or the startup block `write_startup` wrote first).
-    /// `argv`/`env` are NUL-terminated strings, `argc`/`envc` of them.
-    /// `false` (nothing written) when they do not fit or the stack pages are
-    /// not mapped.
+    /// `sp` at `argc`, `a0` zero, `a1` zero unless `write_startup` ran first. `false` when it does not fit.
     #[cfg(feature = "personality-linux")]
     pub fn write_linux_stack(
         &mut self,
@@ -164,13 +104,7 @@ impl SpawnPrepared {
         envc: usize,
         random: &[u8; 16],
     ) -> bool {
-        // 1 KiB of argv and 1 KiB of environment (the `SYS_SPAWN_EX`
-        // limits), 16 random bytes, and the pointer block: at most 16 + 16
-        // pointers, three words and 17 auxiliary pairs. On the syscall's
-        // kernel stack, as `write_startup`'s buffer is.
-        // Below a startup block `write_startup` wrote (a child a ring-3
-        // runtime hosts gets its descriptors and working directory there),
-        // else at the top of the stack. The block stays: `a1` still names it.
+        // On the syscall's kernel stack. Below a startup block when one was written. `a1` still names that block.
         let top = if self.startup != 0 { self.user_sp } else { crate::process::USER_STACK_TOP as u64 };
         let Some(sp) = write_linux_stack_into(self.user_pt, &self.aux, top, argv, argc, env, envc, random) else {
             return false;
@@ -181,11 +115,7 @@ impl SpawnPrepared {
     }
 }
 
-/// Lay out a Linux initial stack (argc, argv, envp, auxv, `AT_RANDOM`) below
-/// `top` (the top of the stack, or the stack pointer a startup block left) in
-/// the address space `user_pt`, which no task runs on yet (a spawn's child
-/// before release, or an `execve`'s new image before the switch). The stack
-/// pointer, or `None` when it does not fit or the stack pages are not mapped.
+/// No task runs on `user_pt` yet. `None` when it does not fit or the pages are not mapped.
 #[cfg(feature = "personality-linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn write_linux_stack_into(
@@ -198,9 +128,7 @@ pub fn write_linux_stack_into(
     envc: usize,
     random: &[u8; 16],
 ) -> Option<u64> {
-    // 2 KiB of strings, 16 random bytes, and the pointer block: at most
-    // 32 + 32 pointers, three words and 17 auxiliary pairs. On the calling
-    // syscall's kernel stack.
+    // On the calling syscall's kernel stack.
     const MAX: usize = 2048 + 1024;
     let mut buf = [0u8; MAX];
     let base = (top - 16 - MAX as u64) & !15;
@@ -225,48 +153,29 @@ pub fn write_linux_stack_into(
     Some(sp)
 }
 
-/// Release `child` so that it ends before running a user instruction, stopped
-/// by force: a spawn that failed after the child existed
-/// (the move list). It goes through the normal exit path, so
-/// whatever it was given is released.
+/// Stop the child before it runs a user instruction. The exit path releases what it was given.
 pub fn spawn_abort(child: SpawnPrepared) -> bool {
     crate::scheduler::task_stop(child.tid, true, azos_abi::ushell::StopReason::RESOURCE);
     spawn_release(child)
 }
 
-/// The image [`spawn_prepare`] loads: the whole file in memory, or (an image
-/// larger than the exec bounce buffer) its header bytes
-/// and a filler that copies the segments in and returns whether the bytes it
-/// copied hash to the digest the spawn was planned by.
 pub enum ElfImage<'a> {
-    /// The whole image.
     Bytes(&'a [u8]),
-    /// `hdr`: the ELF and program headers; `len`: the file's length;
-    /// `fill(user_pt)`: copies the segments in ([`crate::process::fill_elf_segments`])
-    /// and checks the digest.
+    /// `fill` copies the segments and checks they hash to the digest the spawn was planned by.
     Streamed { hdr: &'a [u8], len: usize, fill: &'a mut dyn FnMut(usize) -> bool },
-    /// An image the verified-image cache kept from an
-    /// earlier spawn of the same bytes ([`capture_image`]): its frames, and
-    /// the entry, break and auxiliary values that load produced.
+    /// Frames kept from an earlier spawn of the same bytes.
     Cached { pages: &'a azos_mm::image_frames::ImagePages, kept: KeptImage },
 }
 
 pub use azos_mm::image_frames::KeptImage;
 
-/// The auxiliary values a [`KeptImage`] carries, as the loader reports them.
 pub(crate) fn kept_aux(kept: &KeptImage) -> azos_image::ImageAux {
     let a = kept.aux;
     azos_image::ImageAux { phdr: a[0], phent: a[1], phnum: a[2], entry: a[3], pagesz: a[4] }
 }
 
-/// Keep the image `child` was just loaded from — its
-/// executable frames by reference, its other pages as copies — for the next
-/// spawn of the same bytes (`azos_mm::image_frames`). Called after
-/// [`spawn_prepare`] and before anything writes into the child (its startup
-/// block, its stack): the pages are still exactly what the loader made of
-/// the verified bytes. `hdr` is the image's headers. `None` when the image
-/// cannot be kept (see `image_frames::capture`) or needs more than
-/// `max_frames` frames.
+/// Before anything writes into the child: the pages are still what the loader made of the verified bytes.
+/// Executable frames by reference, other pages as copies. `None` past `max_frames`.
 pub fn capture_image(
     child: &SpawnPrepared,
     hdr: &[u8],
@@ -280,22 +189,14 @@ pub fn capture_image(
     }))
 }
 
-/// Why [`spawn_prepare`] created no child. Nothing it allocated is left behind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SpawnError {
-    /// `load_elf` refused the image or could not build its address space.
     BadImage,
-    /// The image was built for an ABI this kernel does not serve (`load_elf`
-    /// names which).
+    /// Built for an ABI this kernel does not serve.
     Abi,
-    /// The task pool is full.
     NoTask,
-    /// The image's address space exceeds its row's budget.
     OverBudget,
-    /// The image's row already has `instances` live
-    /// spawned instances.
     Instances,
-    /// No memory for the address space object.
     NoMemory,
 }
 
@@ -308,19 +209,8 @@ impl From<crate::process::LoadError> for SpawnError {
     }
 }
 
-/// Load `elf` into a new address space and create its task, parked, under
-/// `filter`, with the current task as its parent. `name` is the task's name.
-///
-/// `sched` is the child's `(priority, class_raw)`: its topology row's when it
-/// has one (resolved by the caller), `None` for the scheduler's
-/// default (`DEFAULT_PRIORITY`, `DEFAULT_SCHED_CLASS_RAW`).
-///
-/// Every failure after the page table exists destroys it with
-/// `vmm::destroy_user_pagetable`, the teardown for a page table no task has
-/// published, or, once its address space object is made, with
-/// `aspace::destroy` (fork's failure exits do the same). `load_elf` tears down
-/// its own on its failures. The ASID `load_elf` took is not returned:
-/// `alloc_asid` is a counter with no release.
+/// `sched` is `(priority, class_raw)`. `None` is the scheduler default.
+/// The ASID `load_elf` took is not returned: `alloc_asid` is a counter with no release.
 pub fn spawn_prepare(
     elf: ElfImage<'_>,
     filter: SyscallFilter,
@@ -331,10 +221,7 @@ pub fn spawn_prepare(
     hosted: bool,
 ) -> Result<SpawnPrepared, SpawnError> {
     let linux = personality == azos_abi::personality::PersonalityId::LINUX;
-    // Without the personality a Linux child cannot be made, nor on an ISA
-    // whose Linux ABI the in-kernel table cannot translate (x86_64) unless
-    // the ring-3 runtime hosts it: refused, never run under another ISA's
-    // numbers.
+    // Refused on an ISA whose Linux ABI the in-kernel table cannot translate, unless the ring-3 runtime hosts it.
     #[cfg(feature = "personality-linux")]
     let (lx_runs, lx_native) = {
         let n = azos_linux_abi::Arch::native();
@@ -349,9 +236,7 @@ pub fn spawn_prepare(
         );
         return Err(SpawnError::BadImage);
     }
-    // Kconfig LOCKED_HUGE_LEAVES: a row's 2 MiB-leaf region is installed by
-    // exec, on the task that will own it. Spawning such a row would start it without the region it was
-    // admitted with, so it is refused.
+    // A 2 MiB-leaf region is installed by exec. Spawning that row would start it without the region it was admitted with.
     if mem.huge_mib != 0 {
         azos_records::kwarn!(
             "[MEM] spawn REFUSED: {} -- its row has a 2 MiB-leaf region, which only exec installs",
@@ -359,8 +244,7 @@ pub fn spawn_prepare(
         );
         return Err(SpawnError::BadImage);
     }
-    // The auxiliary values are read from the headers `load_elf` accepted;
-    // unused unless the row makes the child a Linux task.
+    // Unused unless the row makes the child a Linux task.
     let aux_of = |hdr: &[u8]| {
         if !azos_limits::PERSONALITY_LINUX {
             return Default::default();
@@ -384,10 +268,7 @@ pub fn spawn_prepare(
         ),
     };
     let user_pt = ctx.user_pt as usize;
-    // `hosted`: the child's personality is a ring-3 runtime in its own
-    // address space (`crate::foreign`; its `runtime` hook said so), mapped
-    // here, after the image; its frames count against the row's budget with
-    // the image's.
+    // Mapped after the image. Its frames count against the row's budget with the image's.
     #[cfg(feature = "personality-runtime")]
     let rt_entry = if hosted {
         match crate::foreign::attach_runtime(user_pt) {
@@ -409,16 +290,14 @@ pub fn spawn_prepare(
         let _ = hosted;
         None
     };
-    // The address space exists from here: what the loader left out of the page
-    // table (the vDSO) is recorded in it, and every refusal below ends it.
+    // The vDSO is recorded here. Every refusal below ends the address space.
     let Some(space) = azos_mm::aspace::create(user_pt) else {
         azos_records::kwarn!("[SPAWN] REFUSED: {} -- no memory for its address space object", name);
         vmm::destroy_user_pagetable(user_pt);
         return Err(SpawnError::NoMemory);
     };
     ctx.frames = ctx.frames.saturating_add(crate::process::map_vdso(space));
-    // An image that does not fit its row's budget is refused
-    // before any task exists for it.
+    // Refused before any task exists for it.
     if mem.limit != 0 && ctx.frames > mem.limit {
         azos_records::kwarn!(
             "[MEM] spawn REFUSED: {} needs {} pages, its budget is {}",
@@ -429,10 +308,7 @@ pub fn spawn_prepare(
         return Err(SpawnError::OverBudget);
     }
 
-    // The child is one of its row's live instances, refused past the
-    // row's `instances` before any task exists for it. Given back on the
-    // failure exits below; from `set_task_mem_row` on, the child's exit
-    // gives it back.
+    // Given back on the failure exits below. From `set_task_mem_row` on, the child's exit gives it back.
     if !crate::scheduler::row_claim(mem.row, mem.instances) {
         let live = crate::scheduler::row_live(mem.row);
         let n = crate::scheduler::note_mm_instance_refusal();
@@ -462,8 +338,7 @@ pub fn spawn_prepare(
         },
         ..TaskInit::default()
     };
-    // Fallible creation: `SYS_SPAWN_EX` is reachable from ring 3 in a loop, and
-    // `task_create` panics on a full pool (K-A13).
+    // `task_create` panics on a full pool, and `SYS_SPAWN_EX` is reachable from ring 3 in a loop.
     let idx = match crate::try_task_create_init(
         name, fork_child_entry, 0, priority, -1, init,
     ) {
@@ -474,8 +349,7 @@ pub fn spawn_prepare(
             return Err(SpawnError::NoTask);
         }
     };
-    // The child cannot have exited: `fork_child_entry` does not return before
-    // it consumes a hand-off, and none is published yet.
+    // `fork_child_entry` does not return before a hand-off, and none is published yet.
     let tid = match crate::tid_for_idx(idx) {
         Some(tid) => tid,
         None => {
@@ -485,14 +359,10 @@ pub fn spawn_prepare(
         }
     };
 
-    // From here the page table is published on the child's slot: the child's
-    // exit path owns its teardown (K-C22(C)), and the reuse-time reclaim in
-    // `try_task_create_init` if the child was already past that point.
+    // Published on the slot from here: the child's exit owns the teardown.
     crate::scheduler::set_task_user_info(idx, ctx.satp, Some(space), ctx.brk, 0);
-    // A spawned image has PAC keys of its own (A64_PAUTH_PROC_KEYS); they reach
-    // the hart when the child consumes its hand-off.
+    // PAC keys reach the hart when the child consumes its hand-off.
     crate::pac::draw(idx);
-    // Checked against `mem.limit` above, so this cannot refuse.
     let _ = crate::scheduler::set_task_mem(idx, mem.limit, mem.ceiling, mem.locked, ctx.frames);
     crate::scheduler::set_task_kmem_kib(idx, mem.kmem_kib);
     crate::scheduler::set_task_partition(idx, mem.partition);
@@ -515,16 +385,10 @@ pub fn spawn_prepare(
     })
 }
 
-/// Publish the child's hand-off: it SRETs to the image's entry point with its
-/// own stack pointer and every other register zero (`a0` too, which
-/// `sret_to_user_forked` forces).
-///
-/// `false` when the slot no longer belongs to the child. Its page table is not
-/// destroyed then, for the reason `sys_fork_impl` gives at the same step: it
-/// was published on the slot: the child's exit or the reuse-time reclaim frees it.
+/// `a0` is zeroed by the hand-off. `false` when the slot no longer belongs to the child.
+/// The page table stays: it was published on the slot, and the exit or the reuse reclaim frees it.
 pub fn spawn_release(child: SpawnPrepared) -> bool {
-    // A fresh spawn is not a fork: no parent state to replay, only the entry
-    // PC, the stack pointer and the start argument; the rest stays zero.
+    // No parent state to replay. Only the entry, the stack pointer, and the start argument.
     let mut regs = crate::task::UserRegs::default();
     azos_arch::ArchPlatform::fork_regs_spawn_start(&azos_arch::ARCH, &mut regs, child.user_sp, child.startup);
     crate::scheduler::set_task_fork_ctx(

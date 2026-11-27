@@ -1,18 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// `Cap<Socket>` multicast (571-572): group membership through a capability.
-//
-// Every call here is refused BEFORE the IGMP table is reached, and that is a
-// limit of this crate rather than a choice of coverage: `shims/net` stands in
-// for `net_get_ip`, `net_get_mac`, `net_get_mask` and `net_raw_send` with
-// `todo!()`, and the first join of a group transmits a Membership Report
-// through all four. The per-socket bound, the refcount, the release on every
-// close path and the delivery of group traffic are tested in
-// `tests/host/net-tests` (`mod mcast_sockets`), where those four are recorders.
-//
-// "Got past the capability check" is observed as the socket layer's own
-// refusal of a group it never joins (Invalid), the way `socket_caps.rs`
-// observes it as a handler's -1 for a null buffer.
+// Every call is refused before the IGMP table: the first join transmits a Membership Report, and the net shim's send is `todo!()`.
 
 use super::harness::serial;
 use azos_abi::cap::{ty, CapType};
@@ -22,7 +10,6 @@ use azos_caps::cap::{CapError, CapPerms};
 use azos_net::socket::McastError;
 use std::sync::Mutex;
 
-// ── The typed flight-recorder hook ────────────────────────────────────────
 
 static SEEN: Mutex<Vec<(u8, u32)>> = Mutex::new(Vec::new());
 
@@ -42,7 +29,6 @@ fn err(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
-// ── The caller ────────────────────────────────────────────────────────────
 
 /// The cap-store pool slot the caller is bound to.
 const SLOT: usize = 53;
@@ -102,7 +88,6 @@ fn grant(tid: u32, perms: CapPerms, fd: u32) -> u64 {
         .as_raw() as u64
 }
 
-// ── Tests ─────────────────────────────────────────────────────────────────
 
 /// Handle 0 is stale on both calls and recorded as a Socket denial.
 #[test]

@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Rights S3, the descriptor half: a message's capability entry names the
-//! rights the receiver gets in a 16-bit field (`CapDesc::rights`), and the
-//! derive words in a byte (`EndpointDerive::rights`). `TRANSFER` and `MAP`
-//! took the fifth and sixth bit; the kernel's check is `rights & !ALL == 0`
-//! (`ipc_v2`, `caps::sys_cap_derive`, `invoke::endpoint_derive`), so the width
-//! of `ALL` is what a seventh right would have to grow consciously. The
-//! enforcement (`cap_store::move_caps`) is `cap-tests/src/rights.rs`; the map
-//! is `syscall-tests/src/rights.rs`.
-//!
-//! Mounted with `abi/src/cap.rs` as `cap` (`#[path]`, no dependencies).
+//! `CapDesc::rights` is 16 bits and `EndpointDerive::rights` is a byte. The kernel check is `rights & !ALL == 0`, so the width of `ALL` is what a seventh right grows.
 
 use crate::cap::CapPerms;
 use crate::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, MSG_VERSION};

@@ -1,63 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Quiescent-state-based read-copy-update (Kconfig RCU_QSBR; owner
-//! decision: QSBR only, callbacks off the RT CPUs).
-//!
-//! **Readers** take no lock: [`read`] (or [`read_in`] with a
-//! [`PreemptOff`] token already in hand) holds preemption off on this CPU
-//! for the section, and nothing else. A reader must not sleep in the
-//! section (lockdep reports it: the section is a held entry of kind
-//! [`Kind::Rcu`](crate::lockdep::Kind::Rcu)); a reader that must block takes
-//! a reference on what it found first (rule F5; the capability tables' answer
-//! is an index plus a generation, re-checked by the object's pool).
-//!
-//! **Writers** publish the new version, then free the old one only after a
-//! grace period: [`call_rcu`] (any context; the callback runs later in the
-//! callback task) or [`synchronize_rcu`] (task context, sleeps).
-//!
-//! **Quiescent states.** Two words per CPU, written only by that CPU:
-//!
-//! * `eqs`, odd while the CPU runs kernel code and even while it is in an
-//!   extended quiescent state (idle, or user mode on an RT CPU); every
-//!   transition adds to it, and so does a context switch (+2, staying odd).
-//!   A CPU whose `eqs` was even when a grace period started, or has moved
-//!   since, holds no reader from before it.
-//! * `qs`, the grace-period number current when the CPU last returned to
-//!   user mode from an interrupt (the tick's return included). At or past a
-//!   grace period's number: passed.
-//!
-//! | event                                       | hook |
-//! |---------------------------------------------|------|
-//! | interrupt entry (from idle or an RT CPU's user mode: even → odd, fence; idle re-enters at its next `idle_enter`) | [`TrapBoundary::irq`] |
-//! | return to user mode from an interrupt (`qs`; an RT CPU: odd → even)  | [`TrapBoundary::irq`] |
-//! | syscall or exception entry / return on an RT CPU (odd ↔ even)       | [`TrapBoundary::exception`] |
-//! | idle entry / exit (odd → even / even → odd, fence)                  | [`idle_enter`] / [`idle_exit`] |
-//! | context switch (+2)                                                 | [`switch`] |
-//!
-//! A syscall's return on any other CPU reports nothing (that would cost
-//! every syscall instructions for a report the next tick makes anyway): a
-//! CPU running user code passes a quiescent state at its next tick, a
-//! tickless idle CPU and an RT CPU in user mode without a tick are
-//! quiescent without being woken (F5). An RT CPU is one of [`NOCBS_CPUS`] (the
-//! real-time cluster and RCU_NOCBS_CPUS) or
-//! one the scheduler may run tickless (Kconfig NOHZ_FULL: the topology's
-//! `isolcpus`, [`set_tickless_cpus`]); see [`user_is_eqs`]. No IPI is ever sent for a grace
-//! period. A grace period ends when every online CPU but the waiter's own
-//! has passed ([`Gp`]; the waiter is not in a read section: lockdep checks
-//! [`synchronize_rcu`]'s caller).
-//!
-//! **Callbacks.** [`call_rcu`] pushes onto this CPU's lock-free list. One
-//! kernel task, pinned to the lowest CPU outside [`rt_cpus`] (the build-time
-//! mask and `isolcpus`; [`callback_cpu`]), takes every CPU's list, waits one
-//! grace period and runs them: no callback runs on an RT CPU unless none is
-//! left (the decision record `rcu-callback-cpu`).
-//!
-//! **Stalls.** A grace period older than RCU_STALL_TIMEOUT_MS is counted
-//! once ([`stalls`]) with the first CPU still holding it
-//! ([`last_stall_cpu`]).
-//!
-//! Off (Kconfig RCU_QSBR=n): [`ON`] is false, every hook is an empty inline
-//! function, and the per-CPU table has no entries.
+//! QSBR (Kconfig `RCU_QSBR`). Readers take no lock and hold preemption off. A reader must not sleep. Writers free the old version only after a grace period.
+//! `eqs` is odd in kernel code and even in an extended quiescent state (idle, or user mode on an RT CPU). A transition adds 1. A context switch adds 2 and stays odd. `qs` is the grace-period number when the CPU last returned to user mode from an interrupt.
+//! A non-RT syscall return reports nothing. User code passes a quiescent state at its next tick. A tickless idle CPU and an RT CPU in user mode are quiescent without being woken. No IPI is sent for a grace period. A grace period ends when every online CPU but the waiter's own has passed.
+//! Callbacks run on the lowest CPU outside the RT set (`isolcpus` included). A grace period older than `RCU_STALL_TIMEOUT_MS` is counted once. Off, every hook is empty.
 
 #[cfg(feature = "lockdep")]
 use core::panic::Location;

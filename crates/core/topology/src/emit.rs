@@ -1,24 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A [`Topology`] written back out as the two signed formats: `SCHED.TOML`
-//! (classes, `[sched]`) and `CAPS.TOML` (`format`, `[task.*]`, `[pipeline.*]`,
-//! `[device.*]`, `[signer.*]`, `[peer.*]`, the later sections, `[operator]`),
-//! the text [`crate::parser`] reads.
-//!
-//! The build uses it to ship the built-in topology as signed files
-//! (`tests/host/topology-tests/src/bin/topo_emit.rs`, `make topology-files`):
-//! what a kernel built from the same features and `.config` installs from
-//! `builder.rs`, it installs from the volume. `topology-tests` proves the
-//! round trip field by field (built-in -> text -> parsed -> equal).
-//!
-//! Everything the parser can express is written; what it cannot is refused
-//! with an [`EmitError`], never dropped: a file that silently lacked a grant,
-//! a profile or a key would be a different topology under the same signature.
-//! Fields at their parser default are left out, so the text a reader audits
-//! carries only what a row declares.
-//!
-//! `no_std`, through [`core::fmt::Write`]: no allocation, so the kernel could
-//! call it too; today only the host emitter does.
+//! A [`Topology`] written back as `SCHED.TOML` and `CAPS.TOML`, the text [`crate::parser`] reads. Everything the parser can express is written. What it cannot is an [`EmitError`], never a silent drop: a missing grant, profile or key would be a different topology under the same signature. Fields at their parser default are left out.
 
 use core::fmt::Write;
 

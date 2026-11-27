@@ -1,19 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `SYS_SCHEDCTL` (N6b): a task's dispatch class and parameters.
-//!
-//! Fair is free: a task may move itself to any fair priority. RT (a band
-//! priority) and DL (an EDF + CBS reservation, admitted by `rt::reserve`)
-//! need a time warrant, a `time` endpoint capability with `WRITE`, checked FIRST and
-//! recorded when refused: a task cannot promote itself above the fair
-//! class without one. The target is the caller (`a0` 0) or a handle: a
-//! thread of the caller's process (`Cap<Thread>`) or a child's Domain
-//! (`Cap<Domain>`), each with `WRITE`. Only the caller may be the target for
-//! now; a handle that names another task is refused with `Refused`, so the
-//! word is a handle from the first ABI that freezes it and never a task id.
-//! Leaving the band or a reservation through this
-//! call is refused (`Busy`): a reservation is dropped when its task
-//! exits, and a band task's priority came from its topology row.
+//! Fair is free. RT and DL need a `time` endpoint with `WRITE`, checked first. A handle that names another task is `Refused`, so the word is a handle from the first ABI and never a task id. Leaving a band or a reservation is `Busy`.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 

@@ -1,27 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Why reservation admission is the density sum and not the processor-demand
-//! (dbf / QPA) test, on one hart driven only by `rt_core`'s CBS.
-//!
-//! The demand-bound test (Baruah, Rosier & Howell; QPA, Zhang & Burns) is
-//! exact for EDF over sporadic tasks `(q, d, t)`: jobs at least `t` apart.
-//! It admits strictly more than density (`sum q / min(d, t) <= 1`), which is
-//! only sufficient for that model. But the kernel does not admit tasks, it
-//! admits CBS servers, and a server here is not a sporadic `(q, d, t)` task:
-//! the wake rule (`Cbs::release`) starts a new server period, full budget and
-//! deadline `now + d`, for a task that wakes once its deadline is past, so a
-//! task that runs its budget and sleeps until its deadline draws `q` every
-//! `d`. The rate a server can take is its density, whatever its period, and
-//! for servers of rate `q / d` the density sum is the exact EDF bound
-//! (implicit deadlines). Admitting by dbf would promise a neighbour a deadline
-//! that one such task breaks: `dbf_admits_a_set_a_suspending_server_breaks`.
-//!
-//! The same simulation, with servers at different priority levels, shows why
-//! the cross-level rule (`levels_check`) binds only under fixed priority
-//! between levels: under EDF across levels (the default dispatch) a set only
-//! that rule refused keeps every deadline; under fixed priority it does not.
-//!
-//! Registered in `lib.rs` by `#[cfg(test)] mod rt_exactness;`.
+//! Admission is the density sum. A CBS server that wakes after its deadline draws `q` every `d`, so dbf would admit a set one such server breaks.
+//! `levels_check` binds only under fixed priority between levels.
 
 use crate::rt_core::*;
 
@@ -284,14 +264,8 @@ fn a_set_only_the_level_rule_refused_is_still_refused_under_fixed_priority() {
     assert_eq!(admits(LevelOrder::Fixed, &set), Err(Refusal::Levels), "fixed priority admitted a set that misses");
 }
 
-// ── The hart is not empty (the `sched-rt` / `sched-rt-util` smokes) ──────
-//
-// With IRQ_THREADED the kernel's IRQ thread holds a hard reservation in the
-// band on the boot hart (IRQ_THREAD_BUDGET_PCT of IRQ_THREAD_PERIOD_US: 10 %
-// of 1 ms by default) before any smoke runs, so the smokes size their probes
-// from `rt::hart_load` with `headroom` and `ppm_of_us`. One tick is 1 us here.
-// Canary `rt-hart-load-canary`: the sizing reads an empty hart (what the
-// smokes assumed), and the three probes below are refused as the rows were.
+// The IRQ thread already holds a reservation, so the smokes size from `rt::hart_load`. One tick is 1 us here.
+// Canary `rt-hart-load-canary`: the sizing reads an empty hart, and the three probes below are refused.
 
 /// The default band cap, `RT_BAND_CAP_PCT` = 95.
 const CAP: u32 = 950_000;

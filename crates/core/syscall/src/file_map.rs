@@ -1,60 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Mapping a file into an address space (storage L11, part B): `NODE_MMAP`, the
-//! first user of the page cache.
-//!
-//! A file `Cap<File>` is mapped through the cache object of the part of the
-//! file it names, a `MemKind::Paged` MemObj (`azos_ipc::memobj`), and a fault
-//! in the mapping is resolved from that object by the file pager
-//! (`azos_mm::pager::resolve_file_fault`). This file is the half that knows
-//! the object table, the file layer's seam and the task's address space:
-//!
-//! * **One object per window of a file.** An object holds at most
-//!   [`MAX_MEMOBJ_PAGES`] pages, so a file is cached in aligned windows of that
-//!   many pages, and a mapping is cut into one *piece* per window it touches.
-//!   The registry ([`Entry`]) names the object of each (file, window): the file
-//!   is the filesystem's own `InodeKey` under that filesystem's backing, the
-//!   same on every open of it, so every mapper of the same file reaches the
-//!   same object, and so the same frames.
-//! * **`MAP_SHARED`** maps the cache's frames themselves (no second copy: a
-//!   store by one mapper is seen by the others at once), placed in
-//!   the mmap area whatever the task is, so its break stays. The pager's record
-//!   is a mapping of the cache object, and the pager clears its leaves before any sweep can free a frame it does not
-//!   own. The task books the mapping in the object (`memobj_note_mapping_at_ref`:
-//!   from then on the cache can drop a page out of this address space, and a
-//!   writable mapping makes the page dirty), and the pages go back to the file
-//!   when the mapping is unmapped (`munmap`) or the file is synced
-//!   (`NODE_FSYNC`, the `msync` of this tree: a file's mapped pages are part
-//!   of its sync). The booking names the object page the mapping starts at.
-//! * **`MAP_PRIVATE`** is a region of the task's own, placed like an anonymous
-//!   `mmap` and charged like one; each page it touches is a copy of the cache
-//!   page taken at the first touch, so stores never reach the cache or the
-//!   file. It books nothing in the object: its hold on the cache is the
-//!   registry's count of regions.
-//!
-//! **The count of regions.** An entry stays while a region (of any task) uses
-//! its object ([`memobj::memobj_paged_users_add_ref`] / [`memobj::memobj_paged_users_drop_ref`], called by the
-//! pager as regions are made, copied by a fork and removed). An entry nobody
-//! uses is a cache: it stays, clean or dirty, until a call finds no room for
-//! another window and reaps the unused ones (writes back what is dirty, then
-//! closes the object). It cannot outlive the file it caches: the file layer
-//! forgets the pages of a file that is unlinked, cut or replaced
-//! ([`cache_forget`]).
-//!
-//! **A task that dies mapped** has its shared mappings written back by the exit
-//! hook ([`exit_writeback`]) before its references go; its regions are then
-//! forgotten with the address space and the entries nobody uses wait, clean, to
-//! be used again or reaped.
-//!
-//! **The file layer's `read` and `write`** of a backend that takes the cache go
-//! through these same objects ([`cache_read`] and the functions after it, the
-//! kernel's `PageCacheHooks`), so a `write` is seen by the mapping and the
-//! other way round, and the `fs-wb` flusher writes the pages back by age.
-//! **Not here**: a page stored through a live mapping reaches the file at the
-//! next `munmap`, sync or exit of the mapper, or at the flusher's pass over
-//! the file; a window is mapped once per task; a mapping made of a file that
-//! grew since its window was cached sees the size the file layer last attached
-//! it at.
+//! `NODE_MMAP` through a `MemKind::Paged` object per aligned window of [`MAX_MEMOBJ_PAGES`]. The registry key is the filesystem's `InodeKey`, so every open of a file shares frames.
+//! `MAP_SHARED` maps those frames and books the mapping, so the cache can drop a page and a writable mapping dirties it. `MAP_PRIVATE` copies at first touch and books nothing.
+//! An unused entry stays until a full registry reaps it. Exit writes shared mappings back before the references go. A live mapping reaches the file at `munmap`, sync, exit, or the flusher. A file that grew is seen at the size last attached.
 
 use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;
@@ -67,40 +15,28 @@ use azos_sync::SpinLock;
 use crate::file_ops::{file_ops, FileMapSource};
 use crate::handlers::{MMAP_PROT_READ, MMAP_PROT_WRITE};
 
-/// `flags` of [`sys_file_mmap`] ([`azos_abi::mem::MapFlags`]).
 pub const MAP_SHARED: u64 = azos_abi::mem::MapFlags::SHARED.bits();
 pub const MAP_PRIVATE: u64 = azos_abi::mem::MapFlags::PRIVATE.bits();
 
 /// Pages of a cache object: the window of a file one object holds.
 const WINDOW: usize = MAX_MEMOBJ_PAGES;
 
-/// Pieces (windows) one call maps.
 pub const MAX_PIECES: usize = 8;
 
-/// File regions one `munmap` takes out at once (two full mappings): a range
-/// holding more is refused, the caller unmaps them one by one. The list lives on
-/// the kernel stack.
+/// Two full mappings. A longer range is refused. The list lives on the kernel stack.
 pub const MUNMAP_FILES: usize = 2 * MAX_PIECES;
 
-// ── The registry: which object caches which window of which file ─────────────
-
-/// One cached window of a file.
 #[derive(Clone, Copy)]
 struct Entry {
     used: bool,
-    /// Being closed (written back and freed) outside the lock: not found.
+    /// Being closed outside the lock: not found.
     closing: bool,
-    /// The filesystem's backing, by address.
     backing: usize,
     key: PageKey,
-    /// The window: file pages `window * WINDOW ..`.
+    /// File pages `window * WINDOW ..`.
     window: u64,
-    /// The packed reference of the cache object.
     obj: u32,
-    /// The file changed (or is gone) under the pages at or after this byte
-    /// and a forget of them was refused ([`NOT_STALE`]: it was not). The
-    /// object is neither served nor written back until the forget has gone
-    /// through: see [`settle_stale`].
+    /// Forget from this byte was refused. Unserved and unwritten until [`settle_stale`]. [`NOT_STALE`]: current.
     stale_from: u64,
 }
 
@@ -128,9 +64,7 @@ fn entry_matches(e: &Entry, backing: usize, key: &PageKey, window: u64) -> bool 
     e.used && !e.closing && e.backing == backing && e.window == window && e.key == *key
 }
 
-/// The object of `window` of the file `src` names, made if it is not there; one
-/// use of it is taken (the caller gives it back with [`memobj::memobj_paged_users_drop_ref`] once
-/// its own region holds the object).
+/// One use is taken. Give it back once the region holds the object.
 fn object_of(src: &FileMapSource, window: u64) -> Result<u32, i64> {
     let obj = object_for(src.backing, &src.key, src.size, window, MAX_MEMOBJS).or_else(|_| {
         // No room: the windows nobody uses give theirs back.
@@ -145,9 +79,7 @@ fn object_of(src: &FileMapSource, window: u64) -> Result<u32, i64> {
     Ok(obj)
 }
 
-/// [`object_of`] by name: the file is `key` under `backing`, `size` bytes long
-/// when the object is made, and the registry holds `limit` objects at most (a
-/// window that is not there is refused with `NoMemory` past it).
+/// `NoMemory` once the registry holds `limit` objects and the window is not there.
 fn object_for(
     backing: &'static dyn PageBacking,
     key: &PageKey,
@@ -171,8 +103,7 @@ fn object_for(
     let made = memobj::memobj_create_paged(backing, *key, first, WINDOW, size, MemPerms::ReadWrite)
         .map_err(|_| Status::NoMemory.to_syscall_ret())?;
     let mut reg = REG.lock_irqsave();
-    // Another task may have made the same window meanwhile: its object stays
-    // the one cache (two would hold two copies of a page), ours goes.
+    // Another task may have made the same window: its object stays, ours goes.
     if let Some(e) = reg.iter_mut().find(|e| entry_matches(e, id, key, window)) {
         memobj::memobj_paged_users_add_ref(e.obj);
         let obj = e.obj;
@@ -195,16 +126,13 @@ fn object_for(
     }
 }
 
-/// Write back and close every entry nobody uses: the room a window that has no
-/// object needs. An object a task still holds (it is exiting and has not given
-/// its references back yet) stays for a later pass.
+/// An object a task still holds stays for a later pass.
 fn reap_orphans() {
     for i in 0..MAX_MEMOBJS {
         close_idle(i);
     }
 }
 
-/// Write back and close the entry in slot `i` if nobody uses it.
 fn close_idle(i: usize) {
     // Closing writes the dirty pages back: not the ones the file changed under.
     let stale = {
@@ -237,8 +165,7 @@ fn close_idle(i: usize) {
     }
 }
 
-/// Note that a forget from byte `from` of the object was refused: it is not
-/// served, mapped or written back until [`settle_stale`] has done it.
+/// Unserved until [`settle_stale`] forgets from `from`.
 fn mark_stale(obj: u32, from: u64) {
     let mut reg = REG.lock_irqsave();
     if let Some(e) = reg.iter_mut().find(|e| e.used && e.obj == obj) {
@@ -246,11 +173,7 @@ fn mark_stale(obj: u32, from: u64) {
     }
 }
 
-/// Carry out the forget an earlier refusal left ([`mark_stale`]). `true`: no
-/// stale page remains and the object may be served and written back. `false`:
-/// it is still refused (a page being written back, a pinned holder) and the
-/// object must stay untouched; `wait` is whether to retry for a while (tasks)
-/// or to try once (`munmap` and exit, which do not sleep).
+/// `true` once nothing stale remains. `wait` retries. `munmap` and exit pass false and do not sleep.
 fn settle_stale(obj: u32, wait: bool) -> bool {
     let from = {
         let reg = REG.lock_irqsave();
@@ -267,8 +190,7 @@ fn settle_stale(obj: u32, wait: bool) -> bool {
     if matches!(r, Err(PagedError::Obj(MemObjError::Busy))) {
         return false;
     }
-    // Done, or the object is gone (nothing left of it to serve). A lower mark
-    // set meanwhile is a later forget's and stays.
+    // A lower mark set meanwhile is a later forget's and stays.
     let mut reg = REG.lock_irqsave();
     if let Some(e) = reg.iter_mut().find(|e| e.used && e.obj == obj && e.stale_from >= from) {
         e.stale_from = NOT_STALE;
@@ -276,10 +198,7 @@ fn settle_stale(obj: u32, wait: bool) -> bool {
     true
 }
 
-/// Write the dirty pages of the object back, unless the file changed under
-/// them and the forget that drops them has not gone through yet: those bytes
-/// must not reach whatever has the file's name now. A refusal is not an error
-/// of the write (the pages are the forget's), so it is `Ok`.
+/// Stale bytes must not reach whatever now has the file's name. A refused forget is `Ok`.
 fn writeback_current(obj: u32, wait: bool) -> Result<usize, PagedError> {
     if !settle_stale(obj, wait) {
         return Ok(0);
@@ -287,11 +206,6 @@ fn writeback_current(obj: u32, wait: bool) -> Result<usize, PagedError> {
     memobj::memobj_paged_writeback_ref(obj)
 }
 
-// ── The page cache, as the file pager sees it ────────────────────────────────
-
-// ── NODE_MMAP ────────────────────────────────────────────────────────────────
-
-/// One piece of a mapping that is made.
 #[derive(Clone, Copy)]
 struct Piece {
     obj: u32,
@@ -299,25 +213,13 @@ struct Piece {
     end: usize,
 }
 
-/// Give back what a shared piece took: its booking in the object and its
-/// reference. The PTEs are the caller's (the pager's release of the record, or
-/// nothing made them yet).
+/// The PTEs are the caller's. This drops the booking and the reference.
 fn drop_shared(tid: u32, obj: u32) {
     let _ = memobj::memobj_take_mapping_ref(tid, obj);
     let _ = memobj::memobj_release_ref(tid, obj);
 }
 
-/// `NODE_MMAP`: map `len` bytes of the file the handle names, from byte `off`
-/// (a multiple of the page), with `prot` ([`azos_abi::mem::Prot`], not
-/// `NONE`) and `flags` (exactly one of [`MAP_SHARED`], [`MAP_PRIVATE`]).
-/// Returns the address.
-///
-/// `READ` on the handle maps it; a shared writable mapping needs `WRITE` too,
-/// and a file opened for writing on a backend that takes the write-back.
-/// `NoDevice` for a file the cache cannot serve (a device, a backend that
-/// does not stream), `Invalid` for bad arguments or an `off` past the end,
-/// `Busy` when the task already maps a window the call needs (shared),
-/// `NoMemory` when no object, address or record is left.
+/// `READ` maps. A shared writable mapping needs `WRITE` and a writable backend. `NoDevice`, `Invalid`, `Busy`, `NoMemory` as named.
 pub fn sys_file_mmap(cap_raw: u64, len: u64, off: u64, prot: u64, flags: u64) -> i64 {
     let page = azos_arch::PAGE_SIZE;
     let einval = Status::Invalid.to_syscall_ret();
@@ -378,8 +280,7 @@ pub fn sys_file_mmap(cap_raw: u64, len: u64, off: u64, prot: u64, flags: u64) ->
     let mut done = 0usize;
     let first_window = (first_page / WINDOW) as u64;
 
-    // Where the mapping goes: where an anonymous `mmap` goes
-    // (`handlers::mmap_place`, no hint). A private mapping is charged like one.
+    // Same place as an anonymous map, no hint. A private mapping is charged like one.
     let Some(span) = pages.checked_mul(page) else { return enomem };
     let placed = if shared { crate::handlers::mmap_place_shared(root, span) } else { crate::handlers::mmap_place(root, 0, span, 0) };
     let Ok(base) = placed else { return enomem };
@@ -435,10 +336,7 @@ pub fn sys_file_mmap(cap_raw: u64, len: u64, off: u64, prot: u64, flags: u64) ->
     base as i64
 }
 
-/// Book and map one shared piece: its pages `in_win..` of the cache object.
-/// The booking in the object, with the reference it needs, comes first and the
-/// record second, so the cache can drop a page out of this space from the
-/// moment the record can have one installed.
+/// Book first, then the record, so a drop can see the mapping as soon as the record exists.
 fn map_shared_piece(space: azos_mm::aspace::SpaceRef, tid: u32, p: Piece, in_win: usize, write: bool) -> Result<(), i64> {
     let page = azos_arch::PAGE_SIZE;
     match memobj::memobj_has_mapping_ref(tid, p.obj) {
@@ -466,10 +364,7 @@ fn map_shared_piece(space: azos_mm::aspace::SpaceRef, tid: u32, p: Piece, in_win
     Ok(())
 }
 
-/// Undo the `done` pieces of a mapping that failed part-way: the records go
-/// (with their uses of the objects, and a shared piece's leaves), then each
-/// shared piece's booking, or a private mapping's charge. Nothing was
-/// committed: the call has not returned an address.
+/// Nothing was committed: the call has not returned an address.
 fn unwind(space: azos_mm::aspace::SpaceRef, tid: u32, shared: bool, done: &[Piece], charged: usize) {
     if let (Some(first), Some(last)) = (done.first(), done.last()) {
         let _ = pager::release_range(space, first.start, last.end);
@@ -483,12 +378,7 @@ fn unwind(space: azos_mm::aspace::SpaceRef, tid: u32, shared: bool, done: &[Piec
     }
 }
 
-// ── munmap and fsync ─────────────────────────────────────────────────────────
-
-/// The shared pieces `munmap` took out of the address space, once the pager has
-/// cleared their PTEs: the pages go back to the file, then the booking and the
-/// reference go. `files` is what
-/// `pager::file_regions_in` listed before the regions were removed.
+/// `files` is what `pager::file_regions_in` listed before the regions were removed.
 pub(crate) fn unmap_finish(files: &[FileRegion]) {
     let tid = azos_sched::current_proc_tid();
     for r in files.iter().filter(|r| r.shared) {
@@ -498,24 +388,10 @@ pub(crate) fn unmap_finish(files: &[FileRegion]) {
     }
 }
 
-/// Shared file regions an exiting task's write-back lists at once; a task with
-/// more has every cached window written back instead (correct, only wider).
+/// A longer list writes every cached window. Wider, still correct.
 const EXIT_FILES: usize = 4 * MAX_PIECES;
 
-/// The exit of the task `tid`: write back its shared file mappings, the way
-/// `munmap` of each would. Called by the exit hook with the task still current,
-/// its address space still whole, and BEFORE the hook gives its object
-/// references back (`memobj_release_all`): that is what ends the booking that
-/// makes every page of a writable mapping count as dirty (a store through a
-/// page that is already mapped writable leaves no other mark), so once it is
-/// gone a store made after the last sync could not be told from a clean page.
-/// A task that only stores through a `MAP_SHARED` mapping and exits therefore
-/// leaves the stores in the file, not in the cache.
-///
-/// A failed write is not reported (nobody is left to tell); the page stays
-/// dirty in the cache and the next sync of the file or the reap tries again.
-/// A thread-group member's exit does nothing: the mappings are the group's, and
-/// its leader's exit is the last holder's.
+/// Before `memobj_release_all`: that booking is what marks a writable mapping dirty. A member's exit does nothing.
 pub fn exit_writeback(tid: u32) {
     if azos_sched::domain_shared(tid) {
         return;
@@ -546,8 +422,7 @@ pub fn exit_writeback(tid: u32) {
     }
 }
 
-/// Write back the dirty pages of every cached window of the file open as `fd`:
-/// the mapped half of a file's sync. `Io` when a page could not be written.
+/// `Io` when a page could not be written.
 pub(crate) fn flush_fd(fd: i32) -> Result<(), i64> {
     let Some(src) = file_ops().and_then(|o| o.map_source(fd)) else { return Ok(()) };
     let id = backing_id(src.backing);
@@ -568,35 +443,19 @@ pub(crate) fn flush_fd(fd: i32) -> Result<(), i64> {
     if failed { Err(Status::Io.to_syscall_ret()) } else { Ok(()) }
 }
 
-// ── The file layer's reads and writes through the same cache ─────────────────
-//
-// `read`/`write` of a file whose backend takes the cache (`PageCacheHooks`,
-// installed by `boot::pagecache`) go through the objects `mmap` maps: the same
-// registry, so a store through a mapping and a `write` meet in one frame, and
-// a file is held once. The file layer names a file by its backing and key and
-// the length it has now; windows, their objects' sizes and their lifetime are
-// this file's.
-
-/// Bytes of a cache window.
+/// A store through a mapping and a `write` meet in one frame.
 const WINDOW_BYTES: u64 = (WINDOW * azos_arch::PAGE_SIZE) as u64;
 
-/// Looks at a page that is being written back or dirtied before a call gives
-/// up, a millisecond apart: the flusher is not a task a yield hands the hart to.
+/// The flusher is not a task a yield hands the hart to.
 const BUSY_TRIES: usize = 50;
 
-/// Objects the file layer's reads and writes may hold (with `mmap`'s): half of
-/// the table, so that the cache cannot take the slots shared memory and pipes
-/// need (the table is Kconfig `MAX_MEMOBJS`, shared with them).
+/// Half the table, so shared memory and pipes keep the rest.
 pub const CACHE_OBJECTS: usize = if MAX_MEMOBJS / 2 > 1 { MAX_MEMOBJS / 2 } else { 1 };
 
 /// Pages the cache can hold at most: [`CACHE_OBJECTS`] windows, full.
 pub const CACHE_PAGES: usize = CACHE_OBJECTS * WINDOW;
 
-/// Write back the dirty pages of the object and wait for the ones another
-/// caller is writing, so that when it answers `Ok` the object's pages are on the file's
-/// backing: a page whose write failed (here or by the other caller) is dirty
-/// again and is the next pass's. `Err` when the file said no or the pages kept
-/// being written. An object closed meanwhile has nothing left to write.
+/// `Ok` means the pages are on the backing. A failed page stays dirty. A closed object has nothing left.
 fn settle(obj: u32) -> Result<(), ()> {
     for _ in 0..BUSY_TRIES {
         if !settle_stale(obj, true) {
@@ -626,9 +485,7 @@ fn retry_busy<T>(mut op: impl FnMut() -> Result<T, PagedError>) -> Result<T, Pag
     Err(PagedError::Obj(MemObjError::Busy))
 }
 
-/// The object of window `w` of the file, attached at `size`, with one use taken
-/// (give it back with [`memobj::memobj_paged_users_drop_ref`]). A full cache gives back the
-/// objects nobody uses and tries once more. `None`: no object.
+/// One use taken. A full cache reaps idle objects and tries once more. `None`: no object.
 fn use_window(backing: &'static dyn PageBacking, key: &PageKey, size: u64, w: u64) -> Option<u32> {
     let obj = match object_for(backing, key, size, w, CACHE_OBJECTS) {
         Ok(o) => o,
@@ -644,8 +501,7 @@ fn use_window(backing: &'static dyn PageBacking, key: &PageKey, size: u64, w: u6
     Some(obj)
 }
 
-/// The windows `[off, off + len)` of a file touches, in order: `(window, offset
-/// in it, bytes in it)`.
+/// `(window, offset in it, bytes in it)` for `[off, off + len)`.
 fn windows(off: u64, len: usize) -> impl Iterator<Item = (u64, usize, usize)> {
     let mut done = 0usize;
     core::iter::from_fn(move || {
@@ -660,10 +516,7 @@ fn windows(off: u64, len: usize) -> impl Iterator<Item = (u64, usize, usize)> {
     })
 }
 
-/// Up to `dst.len()` bytes of the file from byte `off`, through the cache: all
-/// of what the file holds there (it serves nothing past `size`), or `None` when
-/// the cache cannot serve it (no object, no frame, a file layer error) and the
-/// caller reads the backing.
+/// Nothing past `size`. `None` and the caller reads the backing.
 pub fn cache_read(backing: &'static dyn PageBacking, key: &PageKey, size: u64, off: u64, dst: &mut [u8]) -> Option<usize> {
     let want = dst.len().min(size.saturating_sub(off).min(usize::MAX as u64) as usize);
     let mut done = 0usize;
@@ -679,10 +532,7 @@ pub fn cache_read(backing: &'static dyn PageBacking, key: &PageKey, size: u64, o
     Some(done)
 }
 
-/// Write `src` at `off`, all of it inside `size`, through the cache: the bytes
-/// written and how many pages that made dirty that were clean. `None`: nothing
-/// was written and the caller writes the backing. A failure after some windows
-/// were written is a short count.
+/// Bytes written and how many clean pages that dirtied. `None`: nothing written. A later failure is a short count.
 pub fn cache_write(backing: &'static dyn PageBacking, key: &PageKey, size: u64, off: u64, src: &[u8]) -> Option<(usize, usize)> {
     let (mut done, mut newly) = (0usize, 0usize);
     for (w, at, n) in windows(off, src.len()) {
@@ -715,18 +565,13 @@ fn next_entry(backing: usize, key: Option<&PageKey>, from: usize) -> Option<(u32
     (from..MAX_MEMOBJS).find(|&i| entry_of(&reg[i], backing, key)).map(|i| (reg[i].obj, i + 1))
 }
 
-/// Write the dirty pages of the file back (`key: None`: of every file of
-/// `backing`), a page under a writable mapping included, and wait for pages
-/// another caller is writing. `Err`: a page could not be written; it stays
-/// dirty.
+/// `key: None` is every file of `backing`. `Err`: a page stays dirty.
 pub fn cache_writeback(backing: &'static dyn PageBacking, key: Option<&PageKey>) -> Result<(), ()> {
     let id = backing_id(backing);
     let (mut from, mut failed) = (0, false);
     while let Some((obj, next)) = next_entry(id, key, from) {
         from = next;
-        // The file is destroyed (evicted, or unlinked and closed): its pages
-        // have nowhere to go, so they are discarded and are not a failure. A
-        // mapped file is never destroyed (a mapping keeps it).
+        // Destroyed: the pages have nowhere to go, so they are discarded. A mapping keeps the file.
         let dead = REG.lock_irqsave().get(next - 1).filter(|e| e.used).map(|e| e.key);
         if dead.is_some_and(|k| backing.gone(&k)) {
             if retry_busy(|| memobj::memobj_paged_forget_ref(obj, 0)).is_ok() {
@@ -739,13 +584,7 @@ pub fn cache_writeback(backing: &'static dyn PageBacking, key: Option<&PageKey>)
     if failed { Err(()) } else { Ok(()) }
 }
 
-/// Forget the pages of the file that hold a byte at or after `from` (`key:
-/// None`: of every file of `backing`), dirty ones too: the file changed under
-/// them or is gone. From byte 0 the objects nobody uses are closed. `false`:
-/// a page could not be forgotten (it kept being written back, or a mapper is
-/// pinned). Its object is marked stale and goes unserved (a read or write of
-/// it is declined to the backend, a mapping refused) and unwritten until a
-/// later call forgets it for good: nothing stale is ever read or written back.
+/// `key: None` is every file of `backing`. `false`: still pinned or being written. The object stays stale until a later forget.
 pub fn cache_forget(backing: &'static dyn PageBacking, key: Option<&PageKey>, from: u64) -> bool {
     let id = backing_id(backing);
     let (mut next, mut all) = (0, true);
@@ -766,28 +605,26 @@ pub fn cache_forget(backing: &'static dyn PageBacking, key: Option<&PageKey>, fr
     all
 }
 
-/// Host tests: the cache objects the registry holds.
+
 #[cfg(test)]
 pub fn __entries_for_tests() -> usize {
     REG.lock_irqsave().iter().filter(|e| e.used).count()
 }
 
-/// Host tests: close every idle entry, as a full registry does.
+
 #[cfg(test)]
 pub fn __reap_for_tests() {
     reap_orphans();
 }
 
-/// Host tests: the packed reference of the cache object of window `window` of
-/// the file, to pin or hold it the way a mapper does.
+
 #[cfg(test)]
 pub fn __object_for_tests(backing: &'static dyn PageBacking, key: &PageKey, window: u64) -> Option<u32> {
     let id = backing_id(backing);
     REG.lock_irqsave().iter().find(|e| entry_matches(e, id, key, window)).map(|e| e.obj)
 }
 
-/// Host tests: close every cache object and empty the registry, whatever
-/// state a test left. Never built into the kernel.
+
 #[cfg(test)]
 pub fn __reset_for_tests() {
     let mut reg = REG.lock_irqsave();

@@ -1,17 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// `sys_bind`, the worker behind the `bind` op of a socket node.
-// `socket_gate.rs` tests the gate function `socket_access_ok` on its own;
-// this file tests that the handler calls it, before anything else, and that
-// what it refuses leaves the socket as it was.
-//
-// The socket table is the real one (`shims/net` pulls `socket.rs`, `udp.rs`
-// and `tcp.rs`).
-//
-// "Is this socket bound?" is observed through `socket_listen_bound`, which
-// refuses a TCP socket whose stored port is 0. So a bind that was really
-// refused leaves the owner unable to listen, and one that went through does
-// not.
+// The handler calls `socket_access_ok` before anything else. A refusal leaves the socket unbound: `socket_listen_bound` refuses a TCP socket whose stored port is 0.
 
 use super::harness::serial;
 use azos_arch_api::PagePerms;
@@ -62,11 +51,6 @@ fn tcp_socket_of(tid: u32) -> u64 {
     fd as u64
 }
 
-// ── NODE_BIND ──────────────────────────────────────────────────────────────
-
-/// Refusal: A binds B's socket. `-1`, and B's socket is still unbound — B's
-/// own listen is refused for port 0. Then B binds and listens, which shows
-/// the socket was usable and A's `-1` was the gate.
 #[test]
 fn bind_refuses_another_tasks_socket_and_leaves_it_unbound() {
     let _g = serial();
@@ -82,8 +66,6 @@ fn bind_refuses_another_tasks_socket_and_leaves_it_unbound() {
     assert_eq!(azos_net::socket_listen_bound(b_fd as i32), 0, "the owner could not listen once bound");
 }
 
-/// Refusal: no user sockaddr, or one that does not map, on a socket the
-/// caller owns. `-1`, and nothing was stored.
 #[test]
 fn bind_refuses_a_null_or_unmapped_address_and_stores_nothing() {
     let _g = serial();
@@ -94,9 +76,6 @@ fn bind_refuses_a_null_or_unmapped_address_and_stores_nothing() {
     assert_eq!(azos_net::socket_listen_bound(fd as i32), -1, "a refused bind stored a port");
 }
 
-/// Refusal: descriptors that cannot name a socket — at the table size, the
-/// value that once overflowed `sys_connect`'s port arithmetic, and one that
-/// narrows to a small `i32` — are `-1`, with no panic.
 #[test]
 fn bind_refuses_out_of_range_descriptors() {
     let _g = serial();
@@ -109,8 +88,6 @@ fn bind_refuses_out_of_range_descriptors() {
     }
 }
 
-/// Refusal: a ring-3 caller with no resolvable TID owns nothing, not even a
-/// socket stamped for the kernel.
 #[test]
 fn a_ring3_caller_without_a_tid_cannot_bind_a_kernel_socket() {
     let _g = serial();

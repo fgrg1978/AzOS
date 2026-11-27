@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! S3, the kernel-mutex path: two tasks that take two real `kmutex::Mutex`es
-//! in opposite order (ABBA) close a cycle in the wait graph. The task whose
-//! wait closes it gets `Err(Deadlock)` from `Mutex::lock_checked` and holds
-//! nothing of the refused wait; `Mutex::lock` (infallible) panics on the same
-//! refusal; both leave a `wait-cycle` record. Real threads act as tasks (the
-//! thread-local TID answers `caller_tid`); a thread "sleeps" on a flag that
-//! `wake` sets. The kernel's own graph is the one in use. Its own test
-//! binary: the graph, the probes and the decision ring are process globals.
+//! Two tasks taking two mutexes in opposite order close a wait-graph cycle. `lock_checked` returns `Deadlock` and holds nothing of that wait. `lock` panics. Both leave a `wait-cycle` record. The graph and the decision ring are process globals.
 
 use azos_decision::{lookup, query, Filter, Rule, Verdict};
 use azos_sync_tests::kmutex::{set_probes, Mutex, Probes};

@@ -1,38 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `Cap<Launch>`: the right to start one image with
-//! `SYS_SPAWN_EX`.
-//!
-//! Seeded from the topology word `"launch"` whose target is an image name as
-//! the seccomp table spells it (`"TOOLBOX.ELF"`). The name is interned here
-//! and the capability's resource is its index, so the spawn check compares a
-//! small integer: the caller must hold `EXEC` on the resource of the image
-//! the FILE'S DIGEST resolves to (`ImageProfile::image`), not of the path it
-//! typed. A renamed or copied binary therefore needs the grant of what it
-//! is, not of what it is called.
-//!
-//! A topology word whose target is `pkg.<hex>` grants the images of one signed
-//! package instead (`azos_abi::cap::launch_name::Target::Package`): the
-//! capability's resource is the package's index in its own table, behind
-//! [`PACKAGE_RESOURCE`], so a package never takes one of the image names'
-//! slots. The spawn check asks for the image's resource and, when the image
-//! belongs to an applied package, for that package's.
+//! The resource is the interned image name, matched against the digest's profile, not the path the caller typed.
+//! A package grant sets [`PACKAGE_RESOURCE`] so it cannot collide with an image-name slot.
 
 use crate::cap::{targets, Cap, CapPerms};
 use azos_abi::cap::launch_name::{parse, Target};
 use azos_sync::SpinLock;
 
-/// Distinct image names the topology can grant launch rights on: the tools the
-/// shell starts and the rows the component manager starts
-/// (`tests/host/topology-tests` fails when a built-in topology names more).
 pub const MAX_LAUNCH_NAMES: usize = 32;
 pub use azos_abi::cap::launch_name::{is_valid as name_is_valid, MAX as LAUNCH_NAME_MAX};
 
-/// Distinct packages the topology can grant launch rights on.
 pub const MAX_LAUNCH_PACKAGES: usize = 8;
 
-/// Set in the resource of a package grant; an image name's resource is its
-/// index below [`MAX_LAUNCH_NAMES`] and never has it.
+/// Bit 31. An image-name resource never has it.
 pub const PACKAGE_RESOURCE: u32 = 1 << 31;
 
 struct Packages {

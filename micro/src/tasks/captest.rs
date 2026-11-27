@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `CAPTEST.ELF`: the micro kernel's capability test. The ABI-level cases are
-//! the main kernel's own source (`userspace/tests/captest/src/abi_cases.rs`),
-//! compiled here against this kernel's `ecall`; the rest is what only this
-//! kernel declares: a call through the granted endpoint, the device window
-//! and the contiguous block its capabilities map, a spawn under a launch
-//! capability, and a task refused by the PMP.
+//! The ABI cases are `userspace/tests/captest/src/abi_cases.rs`, compiled against this kernel's `ecall`.
 
 use azos_abi::syscall_nr::{CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_IPC_CALL, SYS_IPC_REPLY, SYS_SPAWN_EX};
 use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_UPTIME};

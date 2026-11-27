@@ -1,18 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The scheduler stores a task's personality state and never reads it
-//! (`crates/core/sched/src/task.rs`, `Task::personality_state`): the
-//! personality it dispatches on is the task's `abi` byte whatever the state
-//! word holds. Canary: `personality-state-read-by-sched` (`Task::personality`
-//! reads the state word) turns `the_personality_is_the_abi_byte_whatever_the_state`
-//! red.
-//!
-//! A call the kernel refuses before the personality runs (the Domain's
-//! pledge mask) answers in the words of the personality the trap came from
-//! (`Task::refusal_personality`): a hosted task's program in its
-//! personality's, its runtime (whose calls are native) in the native one.
-//! Canary: `hosted-refusal-native-word-canary` turns
-//! `a_hosted_program_is_refused_in_its_personality_words` red.
+//! The scheduler stores personality state and dispatches on the `abi` byte.
+//! Canary: `personality-state-read-by-sched` (`Task::personality` reads the state word) turns `the_personality_is_the_abi_byte_whatever_the_state` red.
+//! A pledge refusal answers in the personality the trap came from. A hosted runtime's own calls stay native.
+//! Canary: `hosted-refusal-native-word-canary` turns `a_hosted_program_is_refused_in_its_personality_words` red.
 
 use crate::task::{Task, ABI_HOSTED, ABI_LINUX, ABI_NATIVE};
 use azos_abi::personality::PersonalityId;

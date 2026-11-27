@@ -1,20 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_sched`.
-//!
-//! **WHY this exists.** `crates/core/ipc/src/port.rs` calls into the scheduler to
-//! wake a blocked waiter, and
-//! `crates/core/caps/src/cap_store.rs` resolves TIDs to task-pool slots. The real
-//! `azos_sched` is RV64-only (context switch asm, CSRs, PLIC), so the
-//! `#[path]` host-test trick cannot pull it in. This crate provides the same
-//! surface, plus **observability the real scheduler has no reason to expose**:
-//! every wake is recorded so a test can assert that the waiter was actually
-//! woken, not merely that a state bit flipped. That distinction is the whole
-//! point of these tests — the project's recurring failure mode has been
-//! validating the decision and never the actuation.
-//!
-//! Pulled in under the name `azos_sched` via a Cargo dependency rename.
-//! The kernel never sees it.
+//! Host stand-in for `azos_sched`, which does not build here. Every wake is recorded, so a test can see that the waiter ran, not only that a state bit flipped.
 
 use std::sync::Mutex;
 

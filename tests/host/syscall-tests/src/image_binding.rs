@@ -1,34 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Ring 3 starts only images a seccomp image profile is bound to (the table is a whitelist of user images, on every
-// path that starts one). `SYS_SPAWN_EX` (`spawn.rs`) and the Linux `execve`
-// (`linux.rs`) both ask `exec_image_is_bound_by_digest` about the digest of the
-// bytes they are about to load; neither is compiled here, so these tests drive
-// the check they share.
-//
-// `azos_caps::seccomp` here is the REAL `crates/core/caps/src/seccomp.rs`,
-// with the table the build generated (`shims/sched` pulls it in by `#[path]`),
-// so these tests refuse and accept exactly the images the kernel does.
+// Ring 3 starts only images a seccomp profile is bound to. These tests drive the check `spawn` and `execve` share.
 
 use super::harness::serial;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-/// Bytes that are no shipped image: refused.
 const NOT_SHIPPED: &[u8] = b"\x7fELF bytes that no image profile is bound to";
 
-/// uhello's bytes, compiled in from the same `$AZOS_OUT/build/` the image table
-/// (`$AZOS_OUT/build/image_hashes.rs`, `include!`d by `seccomp.rs`) is compiled from.
-///
-/// Read at compile time, not at run time. The file used to be
-/// read when the test ran, the table when the crate was compiled, so a
-/// `make` that rewrote `$AZOS_OUT/build/` in between (a gate or another worktree's
-/// build, a libsys change) left uhello's digest in no row of the compiled
-/// table, and the shipped-image test failed as if the binding had refused a
-/// shipped image. Compiled in, both come from one instant, and cargo rebuilds
-/// the crate when either file changes. A missing file is a compile error, as a
-/// missing table already is. `make host-image-table` makes both from the
-/// configuration that enables every image, whatever KCONFIG_CONFIG the caller has.
+/// Compiled in with the image table, so both come from one instant. A missing file is a compile error.
 const SHIPPED_UHELLO: &[u8] =
     include_bytes!(concat!(env!("AZOS_OUT"), "/build/uhello.elf"));
 
@@ -78,12 +58,8 @@ fn digest_head(bytes: &[u8]) -> u32 {
     u32::from_be_bytes([d[0], d[1], d[2], d[3]])
 }
 
-/// **Refused and recorded.** An image no profile is bound to is not bound,
-/// and one `SAFETY_EXEC_REFUSED` record carries the ring-3 action and the
-/// digest's first four bytes.
-///
-/// **Canary.** Make `exec_image_is_bound_by_digest` return `true` first: the
-/// image is bound and nothing is recorded.
+/// One `SAFETY_EXEC_REFUSED` record carries the ring-3 action and the digest's first four bytes.
+/// **Canary.** Make `exec_image_is_bound_by_digest` return `true` first: the image is bound and nothing is recorded.
 #[test]
 fn an_image_no_profile_is_bound_to_is_refused_and_recorded() {
     let _g = serial();
@@ -93,11 +69,7 @@ fn an_image_no_profile_is_bound_to_is_refused_and_recorded() {
     disarm();
 }
 
-/// **A shipped image is bound, byte for byte.** uhello's bytes, as the build
-/// left them, are bound and nothing is recorded.
-///
-/// **Canary.** Make `exec_image_is_bound_by_digest` return `false`
-/// unconditionally: the shipped image is refused.
+/// **Canary.** Make `exec_image_is_bound_by_digest` return `false` unconditionally: the shipped image is refused.
 #[test]
 fn a_shipped_image_is_bound_and_nothing_is_recorded() {
     let _g = serial();

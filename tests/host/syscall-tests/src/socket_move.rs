@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// A `Cap<Socket>` moved in a message: the transfer `ipc_v2` makes
-// (`check_message_caps`, then `move_caps`) with the kernel's claim hook
-// (`socket_move_claim`) installed, so the owner moves with the capability. The
-// stamp's own rules (only the owner's socket, the receiver's quotas, the
-// egress clearance) are pinned in `tests/host/net-tests`.
+// The claim hook moves the owner with the capability. Stamp rules live in `tests/host/net-tests`.
 
 use super::harness::serial;
 use azos_abi::error::Status;
@@ -16,8 +12,6 @@ const A: u32 = 6531;
 const B: u32 = 6532;
 const C: u32 = 6533;
 
-/// The move hook installed and three ring-3 tasks with empty tables; every
-/// socket they own is closed and the hook removed on the way out.
 struct Scene;
 
 impl Drop for Scene {
@@ -79,9 +73,6 @@ fn grant(tid: u32, perms: CapPerms, fd: i32) -> u32 {
     cap_store::grant::<Socket>(tid, perms, fd as u32).expect("cap table full").raw().as_raw()
 }
 
-/// The receiver of a moved socket owns it: its access is admitted and its
-/// close frees the socket.
-///
 /// **Canary** `socket-move-no-restamp-canary`: the stamp stays A's.
 #[test]
 fn moved_socket_serves_its_receiver() {
@@ -96,10 +87,6 @@ fn moved_socket_serves_its_receiver() {
     assert_eq!(azos_net::socket_owner(fd), None, "the receiver's close left the socket open");
 }
 
-/// The sender of a moved socket keeps nothing: its handle is gone, a
-/// leftover copy in its table reaches no socket, and its exit sweep leaves
-/// the receiver's socket alone.
-///
 /// **Canary** `socket-move-no-restamp-canary`: A's access is admitted.
 #[test]
 fn moved_socket_leaves_its_sender() {
@@ -116,9 +103,6 @@ fn moved_socket_leaves_its_sender() {
     assert_eq!(azos_net::socket_owner(fd), Some(B), "the sender closed the receiver's socket");
 }
 
-/// A call that goes nowhere gives a moved socket back (`undo_move_caps`):
-/// the stamp returns to the sender with the handle, and the sender's close
-/// frees the socket.
 #[test]
 fn undone_move_returns_the_socket() {
     let _g = serial();
@@ -135,8 +119,6 @@ fn undone_move_returns_the_socket() {
     assert_eq!(azos_net::socket_owner(fd), None, "the sender's close left the socket open");
 }
 
-/// A handle naming a socket its sender does not own (the index was taken
-/// again) moves the handle and nothing else.
 #[test]
 fn moved_stale_handle_takes_nothing() {
     let _g = serial();
@@ -151,9 +133,6 @@ fn moved_stale_handle_takes_nothing() {
     assert_eq!(azos_net::socket_owner(fd), Some(A));
 }
 
-/// A copy is refused (a socket has one owner), and so is a handle without
-/// `TRANSFER`: neither changes the owner, and the refusal leaves the sender
-/// its handle.
 #[test]
 fn socket_copy_is_refused() {
     let _g = serial();
@@ -167,9 +146,6 @@ fn socket_copy_is_refused() {
     assert_eq!(cap_store::occupied(B), 0, "the receiver got a handle");
 }
 
-/// A receiver that is exiting refuses the move before anything changes: the
-/// sender keeps its handle and its socket, and no handle reaches the receiver.
-///
 /// **Canary** `socket-move-dead-receiver-canary`: the exiting B takes it.
 #[test]
 fn exiting_receiver_refuses_the_move() {
@@ -183,10 +159,6 @@ fn exiting_receiver_refuses_the_move() {
     assert_eq!(cap_store::occupied(B), 0, "a handle reached the receiver");
 }
 
-/// A receiver that starts exiting while the owner moves (after the first
-/// look, before the second) gets nothing: the owner goes back to the sender
-/// with its handle.
-///
 /// **Canary** `socket-move-no-recheck-canary`: B takes it.
 #[test]
 fn receiver_exiting_midway_refuses() {
@@ -200,9 +172,6 @@ fn receiver_exiting_midway_refuses() {
     assert_eq!(cap_store::occupied(B), 0);
 }
 
-/// A receiver at its socket quota refuses the move before anything changes,
-/// with `TableFull`'s refusal: the sender keeps its handle and its socket.
-///
 /// **Canary** `socket-move-quota-lands-canary`: B gets a handle to A's socket.
 #[test]
 fn full_receiver_refuses_the_move() {

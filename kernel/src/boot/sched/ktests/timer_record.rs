@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-// Every CPU id this build can run keeps a record of its comparator, or a timed
-// sleeper and an RT enforcement instant never move it there. Only a row of more
-// than 16 CPUs (`ktest 17 cpus`) reaches the old limit. Late. Canary
-// `timer-record-16` in that row: `not ok`.
+// Only a row of more than 16 CPUs (`ktest 17 cpus`) reaches the old limit. Canary `timer-record-16` in that row: `not ok`.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 

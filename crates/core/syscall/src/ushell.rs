@@ -1,21 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The user shell's syscalls: `SYS_SPAWN_EX` and `LOG_CONSOLE_WAIT`.
-//!
-//! The pure parts live elsewhere and are host-tested there: the request and
-//! startup blocks in `azos_abi::ushell`, the pipe ring in
-//! `azos_bytepipe`, the console input owner in
-//! `azos_console::console_rx`, the ancestor relation in
-//! `azos_sched::scheduler::stop_policy`. What is here is the glue that
-//! needs user memory, the capability tables and the scheduler.
-//!
-//! # Waiting
-//!
-//! Every wait here is a `Timer` wait with a short ceiling, woken early by a
-//! TID wake (the UART's RX interrupt, a child's exit notice, a
-//! stop request), and re-tests its condition after each wake. A wake that
-//! lands before the block is stamped and the block returns at once, so the
-//! re-test never misses one; the ceiling bounds any wake that is lost.
+//! `SYS_SPAWN_EX` and `LOG_CONSOLE_WAIT`. Every wait is a `Timer` with a short ceiling, woken early by a TID wake, and re-tested after. A wake that lands first is stamped, so the block returns at once. The ceiling bounds a lost wake.
 
 use azos_abi::cap::ty;
 use azos_abi::cap::CapHandle;
@@ -80,8 +65,6 @@ fn user_writable(ptr: u64, len: usize) -> bool {
     }
     true
 }
-
-// ── LOG_CONSOLE_WAIT ──────────────────────────────────────────────────
 
 /// `LOG_CONSOLE_WAIT`: see `azos_abi::syscall_nr::LOG_CONSOLE_WAIT`.
 pub fn sys_console_wait(buf: u64, len: u64, timeout_ns: u64, a3: u64) -> i64 {
@@ -161,7 +144,7 @@ pub fn sys_console_wait(buf: u64, len: u64, timeout_ns: u64, a3: u64) -> i64 {
     rc
 }
 
-// ── SYS_SPAWN_EX ──────────────────────────────────────────────────────
+
 
 azos_common::ro_hook! {
     /// Called after every `SYS_SPAWN_EX` that started a task, with the path as

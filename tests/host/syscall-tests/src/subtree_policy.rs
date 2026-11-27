@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// SUBTREE-POLICY: the enforcement point and the topology-row-to-limits mapping,
-// through the shipping code. `families::creation_gate` is called by the three
-// creation handlers (`sys_endpoint_create_typed`, `sys_port_create_typed`,
-// `sys_shm_create_typed`), `families::install_policy` turns the installed
-// topology's `[policy.NAME]` rows into the limits of a Domain. The Domain table
-// is the real `crates/core/sched/src/domain.rs` (the sched shim pulls it); the
-// topology is the real one, installed once for this process from the rows below.
-//
-// A test of `domain.rs` alone (tests/host/sched-wake-tests/src/subtree_policy.rs)
-// passes against a handler with no gate at all; every test here goes through
-// the handler, so it does not.
-//
-// **Canary.** `subtree-gate-canary` makes `creation_gate` allow everything: the
-// handler tests below go red (the host row names
-// `the_creation_handlers_refuse_what_the_policy_forbids`).
+// The creation handlers call `families::creation_gate`. `install_policy` turns `[policy.NAME]` into Domain limits. A test of domain.rs alone would pass with no gate.
+// **Canary.** `subtree-gate-canary` makes `creation_gate` allow everything: the handler tests go red (`the_creation_handlers_refuse_what_the_policy_forbids`).
 
 use super::harness::serial;
 use crate::ipc_handlers::*;

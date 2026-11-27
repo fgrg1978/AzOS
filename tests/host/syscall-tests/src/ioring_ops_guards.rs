@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the kernel's io_ring op table (`crates/core/syscall/src/ioring_ops.rs`)
-// and the ring handlers in `crates/core/syscall/src/ipc_handlers.rs`.
-//
-// **What is real here.** The ring's own checks (`crates/core/ipc/src/io_ring.rs`,
-// pulled in whole by `shims/ipc`) run against `KERNEL_IORING_OPS`: the
-// submitter's filter through the real `SyscallFilter::verdict_for`, the
-// owner's real capability table, the real `khost` resolve, mask and interface
-// dispatch an `OP_CALL` reaches, the real `motor_host::wheel_speed` (the
-// effect gate's seam, the real `motor_set_reporting` with its halt rule from
-// `shims/robot`, the real commander table), and the call on the same state
-// wherever the two doors must give the same answer. The ring page is mapped by the
-// `phys_map::map_user` into a real Sv39 table and read back through the
-// real `translate_user`.
-//
-// **What is not.** The sensor is the encoder pair `shims/robot` reports, and
-// the PWM and GPIO drivers are the probes in `shims/drivers`.
-//
-// The ring-level rules against a test table — back-pressure, the refusal flag,
-// the message window — are in `crates/core/ipc/src/io_ring.rs`'s own suite.
+// The ring checks, `SyscallFilter`, the owner's caps, `khost` and `motor_host::wheel_speed` are the real ones. The ring page is a real Sv39 mapping.
+// The sensor, PWM and GPIO are the shims. Ring-level rules live in `io_ring.rs`'s own suite.
 
 use super::harness::serial;
 use crate::ioring_ops::KERNEL_IORING_OPS;
@@ -44,10 +27,8 @@ use std::sync::Mutex;
 const SLOT: usize = 60;
 static NEXT_TID: AtomicU32 = AtomicU32::new(0x7c10_0001);
 
-/// A page mapped user-RW, where the create writes its address.
 const SCRATCH: usize = 0x0074_0000;
 
-/// Wheels 0 and 1: their PWM channels and direction pins.
 const CH: [u32; 2] = [4, 5];
 const PINS: [(u32, u32); 2] = [(20, 21), (22, 23)];
 /// A PWM channel no motor claims.
@@ -83,7 +64,6 @@ fn gpio_probe(_op: GpioOp, _pin: u32, _val: u32) -> i32 {
     0
 }
 
-/// Puts back every process static a test here touches, panic or not.
 struct Scene {
     tid: u32,
 }
@@ -100,8 +80,6 @@ impl Drop for Scene {
     }
 }
 
-/// A ring-3 task with a real page table, `SCRATCH` mapped, an empty
-/// capability table, no filter, and the kernel's op table registered.
 fn ring3() -> (Scene, usize) {
     let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     ipc_task_pool::shim_bind(tid, SLOT);
@@ -124,13 +102,10 @@ fn grant<T: CapTarget>(tid: u32, perms: CapPerms, resource: u32) -> u64 {
         .as_raw() as u64
 }
 
-/// Grant `tid` an endpoint capability to the kernel-hosted interface `key` for
-/// the resource `badge`, with `perms` as its op classes.
 fn grant_dev(tid: u32, key: u16, badge: u32, perms: CapPerms) {
     azos_ipc::endpoint::kernel_endpoint_cap(tid, perms, key, badge).expect("cap table full");
 }
 
-/// An enforcing profile listing `allowed`.
 fn profile(allowed: &[u64], audit: bool) -> SyscallFilter {
     let mut f = SyscallFilter::disabled();
     f.enabled = true;
@@ -141,9 +116,6 @@ fn profile(allowed: &[u64], audit: bool) -> SyscallFilter {
     f
 }
 
-/// Create a ring through the syscall. Answers its capability, the address the
-/// call wrote, and the page as the kernel reaches it — found by walking the
-/// task's table at that address, so a wrong or unmapped address fails here.
 fn create(pt: usize) -> (u64, usize, *mut IoRing) {
     let cap = sys_ioring_create_typed(SCRATCH as u64, 0, 0);
     assert!(cap > 0, "create returned {cap}");
@@ -159,15 +131,7 @@ fn sqe(opcode: u16, param0: u32, param1: u32, param2: u32) -> SqEntry {
     SqEntry { opcode, flags: 0, param0, param1, param2, addr: 0, reg: 0, param3: 0, user_data: 0x5eed }
 }
 
-/// Queue `e`, submit through the syscall, and consume the completion. Answers
-/// the submit's return and the completion.
-///
-/// With Kconfig `IORING_ASYNC` every file entry is the worker's and every block
-/// entry a queued request, so a submitter that may block gets the worker's
-/// turn here, as the kernel's worker task takes it after the wake-up, and the
-/// count answered is the completions written in all. An RT submitter (the
-/// scene sets its priority) is answered by the submit alone: its hand-off is
-/// the test's to run.
+/// Under `IORING_ASYNC` a submitter that may block gets the worker's turn here. An RT submitter is answered by the submit alone.
 unsafe fn submit(cap: u64, ring: *mut IoRing, e: SqEntry) -> (i64, CqEntry) {
     let tail = (*ring).sq_tail.load(Ordering::Acquire);
     (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = e;
@@ -189,13 +153,10 @@ fn done(c: CqEntry) -> (i32, u32) {
     (c.result, c.flags)
 }
 
-/// Both wheels initialised on the real motor layer, with the kernel's halt
-/// query and gate installed and the PWM log emptied of the initialisation.
 fn wheels() {
     crate::motor_host::set_provider_check(served);
     azos_robot::motor::set_motor_halt(test_halt);
     azos_robot::motor::set_motor_gate(test_gate);
-    // The safety layer's live cap: nothing found (the cap's tests are motor_guards').
     azos_robot::motor::set_motor_cap(|| 100);
     set_gpio_probe(Some(gpio_probe));
     set_pwm_probe(Some(pwm_probe));
@@ -205,16 +166,6 @@ fn wheels() {
     clear_pwm_calls();
 }
 
-// ── The ring page in ring 3 ───────────────────────────────────────────────
-
-/// **The create returns a user address the ring page is mapped at, writable,
-/// in the mmap area, as a physical range of the space; the destroy removes the
-/// record and the PTE and gives the address back.** The completion the kernel
-/// writes is read at that address.
-///
-/// **Canaries.** Delete the `unmap_user` call from `unmap_ring_page`: the PTE
-/// survives the destroy. Delete the `mmap_unmapped` call from
-/// `phys_map::unmap_user`: the second create gets another address.
 #[test]
 fn the_ring_page_is_mapped_at_the_returned_address_and_unmapped_on_destroy() {
     let _g = serial();
@@ -226,7 +177,6 @@ fn the_ring_page_is_mapped_at_the_returned_address_and_unmapped_on_destroy() {
     let space = azos_sched::shim_space(pt);
     assert!(azos_mm::pager::has_phys(space, va, va + 4096), "the ring page is not a record of the space");
 
-    // The kernel writes a completion; ring 3 reads it through its own mapping.
     let (n, _) = unsafe { submit(cap, ring, sqe(OP_NOP, 0, 0, 0)) };
     assert_eq!(n, 1);
     let mut cq_tail = [0u8; 4];
@@ -243,19 +193,13 @@ fn the_ring_page_is_mapped_at_the_returned_address_and_unmapped_on_destroy() {
     assert_eq!(sys_ioring_destroy_typed(cap2), 0);
 }
 
-/// **A ring keeps its address across an `exec`, and its destroy then leaves
-/// the new image's mapping at that address alone.** The ring's capability and
-/// page outlive the exec; the record of the page went with the old space. The
-/// destroy releases a record only when it is the ring's own page.
-///
-/// **Canary.** `phys-unmap-any-canary`: the destroy releases whatever record
-/// starts at the address, and the new image's anonymous page goes with it.
+/// `phys-unmap-any-canary`: the destroy releases whatever record starts at the address, and the new image's anonymous page goes with it.
 #[test]
 fn a_ring_destroyed_after_an_exec_leaves_the_new_images_mapping() {
     let _g = serial();
     let (_s, pt) = ring3();
     let (cap, va, _ring) = create(pt);
-    // The exec: a new space, with an anonymous page of its own at the ring's old address.
+    // A new space, with an anonymous page at the ring's old address.
     let pt2 = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_sched::set_current_user_pt(pt2);
     let space2 = azos_sched::shim_space(pt2);
@@ -268,12 +212,7 @@ fn a_ring_destroyed_after_an_exec_leaves_the_new_images_mapping() {
     assert!(azos_mm::vmm::translate_user(pt2, va, true).is_some(), "the new image's page was unmapped");
 }
 
-/// **The kernel writes the version header and the geometry at setup**,
-/// readable at `azos_abi::io_ring::HEADER` and `GEOMETRY` through the task's
-/// own mapping: the constants' layout in one page.
-///
-/// **Canary.** Delete the `header.store(..)` in `io_ring_create`: this goes
-/// red (the page is zeroed, so the word reads 0). Store another major: red.
+
 #[test]
 fn the_kernel_writes_the_layout_version_at_setup() {
     let _g = serial();
@@ -284,7 +223,7 @@ fn the_kernel_writes_the_layout_version_at_setup() {
     let h = azos_abi::version::Header::from_word(u64::from_le_bytes(word));
     assert_eq!(h, azos_abi::io_ring::IO_RING_VERSION);
     assert_eq!((h.major, h.minor, h.size as usize), (1, 1, azos_abi::io_ring::RING_LAYOUT_SIZE), "1.1: the header at the page's start");
-    // The kernel's own view of the same page agrees.
+
     assert_eq!(unsafe { (*ring).header.load(Ordering::Acquire) }, h.to_word());
     assert_eq!(unsafe { (*ring).deadline.load(Ordering::Acquire) }, 0, "no pass deadline until ring 3 writes one");
     let mut geo = [0u8; 48];
@@ -298,14 +237,7 @@ fn the_kernel_writes_the_layout_version_at_setup() {
     assert_eq!(sys_ioring_destroy_typed(cap), 0);
 }
 
-/// **A ring page whose reserved tail is set is refused whole**: ring 3 writes
-/// `batch_seq`, `principal_tag` or the replay word, and the enter answers
-/// `Invalid` with the entry not consumed and no completion written, so a later
-/// version can give the fields a meaning. The same page with the tail clear
-/// runs the entry.
-///
-/// **Canary.** `ring-tail-ignored-canary`: the enter runs the entry whatever
-/// the tail holds.
+/// `ring-tail-ignored-canary`: the enter runs the entry whatever the tail holds.
 #[test]
 fn a_ring_page_with_its_reserved_tail_set_is_refused_whole() {
     let _g = serial();
@@ -336,12 +268,7 @@ fn a_ring_page_with_its_reserved_tail_set_is_refused_whole() {
     assert_eq!(sys_ioring_destroy_typed(cap), 0);
 }
 
-/// **`SYS_RING_SETUP` and `SYS_RING_ENTER` refuse a non-zero `a1` or `a2`**
-/// with `Invalid`, before the setup allocates or the enter runs anything, so a
-/// later version can give the registers a meaning. No host row reaches the
-/// trap, so the dispatch passing both registers and libsys sending zeros in
-/// them are pinned by their source. Canary `ring-args-ignored-canary`: the
-/// setup makes a ring and the enter runs the entry.
+/// `ring-args-ignored-canary`: the setup makes a ring and the enter runs the entry.
 #[test]
 fn ring_calls_refuse_unread_registers() {
     let _g = serial();
@@ -374,10 +301,7 @@ fn ring_calls_refuse_unread_registers() {
     assert!(!libsys.contains("syscall1(SYS_RING_"), "a ring trap leaves a1/a2 as the caller had them");
 }
 
-/// **A kernel refusal of the whole submit is `Busy` when the CQ is full**,
-/// and nothing runs: 32 completions nobody read, one more entry pending.
-///
-/// **Canary.** Map `CqFull` to `Io` in `errno_for_ioring_err`.
+
 #[test]
 fn a_submit_against_a_full_cq_answers_ebusy() {
     let _g = serial();
@@ -395,18 +319,12 @@ fn a_submit_against_a_full_cq_answers_ebusy() {
     }
 }
 
-// ── Seccomp per entry ─────────────────────────────────────────────────────
 
-/// **A profile without the `motor` interface refuses the motor entries, and no
-/// PWM channel is written**, the endpoints held.
-///
-/// **Canary.** Drop the `iface_allowed` test from `idl_call`: both wheels
-/// are driven.
 #[test]
 fn a_profile_without_the_motor_interface_refuses_the_motor_entries_and_moves_nothing() {
     let _g = serial();
     let (s, pt) = ring3();
-    // Before any grant: a wheel initialised again stales the capabilities granted for it.
+    // A wheel initialised again stales the capabilities granted for it.
     wheels();
     let l = grant_ep(s.tid, azos_devif::key::MOTOR, 0, CapPerms::RW, 0);
     let r = grant_ep(s.tid, azos_devif::key::MOTOR, 1, CapPerms::RW, 0);
@@ -421,8 +339,6 @@ fn a_profile_without_the_motor_interface_refuses_the_motor_entries_and_moves_not
     assert_eq!(c.iter().map(|c| done(*c)).collect::<Vec<_>>(), vec![eperm, eperm]);
     assert!(pwm_calls().is_empty(), "a denied motor entry wrote {:?}", pwm_calls());
 }
-
-// ── A GPIO entry names its controller ─────────────────────────────────────
 
 /// Every op of the expander a GPIO entry reaches, `(pin, level)`.
 static EXPANDER_WRITES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
@@ -451,8 +367,7 @@ impl azos_drv_gpio::chips::GpioChip for RingExpander {
 }
 
 static RING_EXPANDER: RingExpander = RingExpander;
-/// The expander models a part behind a bus that sleeps (an I2C one on a
-/// DesignWare controller).
+/// The expander is behind a bus that sleeps, an I2C one on a DesignWare controller.
 static RING_EXPANDER_SLEEPS: AtomicBool = AtomicBool::new(false);
 
 fn board_probe(op: GpioOp, pin: u32, arg: u32) -> i32 {
@@ -460,14 +375,7 @@ fn board_probe(op: GpioOp, pin: u32, arg: u32) -> i32 {
     0
 }
 
-/// **A GPIO entry names its controller**: a `Gpio::write` entry on the
-/// endpoint whose badge is pin 3 of controller 1 drives the expander's pin 3,
-/// and the board's controller sees nothing; a pin past the expander's last is
-/// answered `BAD_ARGUMENT`, and with the expander unbound `NO_RESOURCE`,
-/// neither reaching a driver.
-///
-/// **Canary.** Map every `GpioPin::of` refusal to `FAULT` in `devices.rs`:
-/// the unbound entry answers `FAULT`.
+
 #[test]
 fn a_gpio_entry_on_controller_1_drives_the_expanders_pin_and_not_the_boards() {
     let _g = serial();
@@ -500,13 +408,7 @@ fn gpio_hdr(op: u16) -> u64 {
     azos_idl::header(G::ID, G::LEVEL, op)
 }
 
-// ── The effect gate on the ring ─────────────────────────────────────────────
-//
-// A stand-in for the kernel's gate (`azos_actuation::effect_gate`, covered by
-// `actuation-tests`), as `motor_guards.rs` installs one for the typed op: it
-// keeps what it was asked to issue and, when told to, refuses a motion op as
-// the real one refuses it (a full recorder ring, a held wheel, a deadline the
-// server cannot meet). A stop is never refused.
+
 
 static RING_GATE_SEEN: Mutex<Vec<(u32, u32, u32, bool)>> = Mutex::new(Vec::new());
 static RING_GATE_REFUSES: AtomicBool = AtomicBool::new(false);
@@ -524,19 +426,18 @@ fn ring_gate_seen() -> Vec<(u32, u32, u32, bool)> {
     core::mem::take(&mut *RING_GATE_SEEN.lock().unwrap_or_else(|x| x.into_inner()))
 }
 
-/// What no gate does: run the op. Put back when a test here ends.
+
 fn no_gate(_e: &crate::motor_host::MotorEffect, op: &mut dyn FnMut() -> bool) -> bool {
     op();
     true
 }
 
-/// A kernel whose robot provider owns the motor kind. Put back when a test
-/// here ends.
+
 fn served(_e: &crate::motor_host::MotorEffect) -> bool {
     true
 }
 
-/// A kernel no provider gives wheels.
+
 fn unserved(_e: &crate::motor_host::MotorEffect) -> bool {
     false
 }
@@ -551,17 +452,12 @@ impl Drop for RingGate {
     }
 }
 
-/// **No provider, no wheel, on the ring too.** On an image whose providers
-/// own no motor kind a motor entry is answered `UNSUPPORTED`, reaches neither
-/// the effect gate nor a wheel, and names no commander.
-///
-/// **Canary.** Answer `Unissued::NoDevice` with `REFUSED` in
-/// `Unissued::outcome`: the entry answers `REFUSED`.
+
 #[test]
 fn a_motor_entry_on_an_image_without_wheels_answers_unsupported() {
     let _g = serial();
     let (s, pt) = ring3();
-    // Before any grant: a wheel initialised again stales the capabilities granted for it.
+    // A wheel initialised again stales the capabilities granted for it.
     wheels();
     let l = grant_ep(s.tid, azos_devif::key::MOTOR, 0, CapPerms::RW, 0);
     let (cap, _va, ring) = create(pt);
@@ -578,23 +474,12 @@ fn a_motor_entry_on_an_image_without_wheels_answers_unsupported() {
     assert!(pwm_calls().is_empty(), "an unserved entry wrote {:?}", pwm_calls());
 }
 
-/// **A motor entry is the typed `speed` op, effect gate and commander
-/// included.** Each wheel's command reaches the effect gate as the RING
-/// OWNER's (its record, its hold, its deadline watch and provenance are
-/// that task's) before it reaches the wheel, and a wheel left turning names
-/// the owner as its commander, so the owner's death stops it (Kconfig
-/// `MOTOR_COMMANDER_EXIT_STOP`). A motion entry the gate refuses writes
-/// nothing and is answered `REFUSED`, as the call is; a stop is never refused
-/// and clears the commander.
-///
-/// **Canary.** Make `MotorServer::speed` call `motor_set_reporting` directly
-/// in place of `wheel_speed`: the gate sees nothing, the refused entry drives
-/// both wheels, and no wheel names a commander.
+/// Kconfig `MOTOR_COMMANDER_EXIT_STOP`: a wheel left turning names the owner, so the owner's death stops it.
 #[test]
 fn a_motor_entry_goes_through_the_effect_gate_and_names_its_owner_as_commander() {
     let _g = serial();
     let (s, pt) = ring3();
-    // Before any grant: a wheel initialised again stales the capabilities granted for it.
+    // A wheel initialised again stales the capabilities granted for it.
     wheels();
     let eps = [
         grant_ep(s.tid, azos_devif::key::MOTOR, 0, CapPerms::RW, 0),
@@ -636,13 +521,7 @@ fn a_motor_entry_goes_through_the_effect_gate_and_names_its_owner_as_commander()
     }
 }
 
-/// **Containment refuses the PWM entry's act and writes nothing; a read on
-/// the same ring keeps running.** The act is answered `DENIED` by the
-/// interface, as the call is answered while contained; the ring itself
-/// refuses nothing.
-///
-/// **Canary.** Test `holds` in place of `allows` in `Caller::gate`: the
-/// contained entry writes duty 40.
+
 #[test]
 fn containment_refuses_the_pwm_entry_and_keeps_reads_running() {
     let _g = serial();
@@ -676,16 +555,10 @@ fn containment_refuses_the_pwm_entry_and_keeps_reads_running() {
     assert_eq!(pwm_calls(), vec![(PwmOp::SetDutyPct, FREE_CH, 40)]);
 }
 
-// ── File, channel and timer entries on the kernel's table ─────────────────
-
-/// A filesystem stand-in: fd 3 is open, owned by [`FD3_OWNER`]; a read fills
-/// with `R`. Its access rules are the kernel's (`kernel/src/boot/seams.rs`):
-/// `read`/`write` ask about the RUNNING task through `fd_access_allowed`
-/// (a kernel caller, `user_pt == 0`, passes), `read_as`/`write_as` ask
-/// whether the descriptor is the named task's through `fd_owned_by`.
+/// `read`/`write` ask `fd_access_allowed` about the running task. A kernel caller, `user_pt == 0`, passes. `read_as`/`write_as` ask `fd_owned_by`.
 struct RingDisk;
 
-/// The owner stamp of fd 3 (0: unowned). `file_scene` stamps the running task.
+/// `0` is unowned. `file_scene` stamps the running task.
 static FD3_OWNER: AtomicU32 = AtomicU32::new(0);
 
 fn fd3_owner() -> Option<u32> {
@@ -743,12 +616,12 @@ impl crate::file_ops::FileOps for RingDisk {
 }
 
 static RING_DISK: RingDisk = RingDisk;
-/// `RingDisk`'s flush tickets: asked, and done (the test is the flusher).
+
 static FLUSH_ASKED: AtomicU32 = AtomicU32::new(0);
 static FLUSH_DONE: AtomicU32 = AtomicU32::new(0);
 static FILE_WRITES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
-/// Every typed denial record, `(kind code, reason code)`.
+
 static TYPED_SEEN: Mutex<Vec<(u8, u32)>> = Mutex::new(Vec::new());
 fn typed_recorder(kind: u8, reason: u32) {
     TYPED_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((kind, reason));
@@ -757,7 +630,7 @@ fn typed_seen() -> Vec<(u8, u32)> {
     TYPED_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Uninstalls the stand-in filesystem and the recorder, panic or not.
+
 struct FileScene;
 impl Drop for FileScene {
     fn drop(&mut self) {
@@ -777,17 +650,7 @@ fn file_scene() -> FileScene {
     FileScene
 }
 
-/// **A file entry is the typed file call below the trap**: the owner's
-/// `Cap<File>` is resolved with `CapTable::get` — `READ` for a read, `WRITE`
-/// with containment for a write — the descriptor is read into the ring's
-/// buffer, and a refusal is recorded as the typed call records it
-/// (`SAFETY_CAP_DENIED_TYPED`, File, `MissingPerms`), while containment
-/// refuses with `Again` and records nothing.
-///
-/// **Canaries.** Resolve with `CapPerms::READ` for both directions: the write
-/// through a READ-only handle completes 8. Delete the `note_typed_denial_for`
-/// call in `refuse`: `typed_seen()` stays empty. Resolve with
-/// `get_uncontained`: the contained write completes 8.
+/// A refusal is recorded as the typed call records it (`SAFETY_CAP_DENIED_TYPED`, File, `MissingPerms`). Containment answers `Again` and records nothing.
 #[test]
 fn a_file_entry_resolves_the_owners_handle_and_records_a_refusal() {
     use azos_caps::cap::targets::File;
@@ -821,15 +684,7 @@ fn a_file_entry_resolves_the_owners_handle_and_records_a_refusal() {
     assert_eq!(FILE_WRITES.lock().unwrap().len(), 1);
 }
 
-/// **K1: an `OP_FSYNC` entry is `NODE_FSYNC` below the trap, without
-/// the wait.** The owner's `Cap<File>` resolves with any permission (a READ
-/// handle syncs, as Linux's fsync on a read-only descriptor); a forged handle
-/// is refused `CapStale` and recorded. The submit answers no completion for
-/// it: the entry parks on its flush ticket and completes `CQE_F_DURABLE` only
-/// when the flusher posts (`io_ring_flush_posted`).
-///
-/// **Canary** `ioring-sync-fsync-canary` (shim ipc): the fsync completes in
-/// the submit, `n == 1`.
+/// `ioring-sync-fsync-canary`: the fsync completes in the submit, `n == 1`.
 #[test]
 fn an_fsync_entry_resolves_the_owners_handle_and_completes_after_the_flush() {
     use azos_caps::cap::targets::File;
@@ -856,14 +711,7 @@ fn an_fsync_entry_resolves_the_owners_handle_and_completes_after_the_flush() {
     assert_eq!((c.user_data, done(c)), (0x5eed, (0, CQE_F_DURABLE)));
 }
 
-/// **K1: an RT submitter's file entry is handed to the worker** on the real
-/// kernel table: the submit completes nothing and the file is untouched; the
-/// worker's pass (`io_ring_worker_pass`) runs it with the OWNER's handle and
-/// completes it `CQE_F_QUEUED`. A task outside the RT band runs it inline, or
-/// (Kconfig `IORING_ASYNC`) hands it to the worker too, which `submit` runs.
-///
-/// **Canary.** `may_block` answering `true` for every task: the RT submit
-/// writes the file (`n == 1`).
+
 #[test]
 fn an_rt_file_entry_is_handed_to_the_worker_on_the_kernel_table() {
     use azos_caps::cap::targets::File;
@@ -883,22 +731,12 @@ fn an_rt_file_entry_is_handed_to_the_worker_on_the_kernel_table() {
     let c = unsafe { (*ring).cq_entries[cq as usize % RING_CQ_SIZE] };
     assert_eq!(done(c), (8, CQE_F_QUEUED));
     assert_eq!(FILE_WRITES.lock().unwrap().len(), 1, "the worker did not write the owner's file");
-    // Outside the RT band: inline, or the worker's turn that `submit` takes.
+
     let (n, c) = unsafe { submit(cap, ring, sqe(OP_FILE_WRITE, rw, 0, 8)) };
     assert_eq!((n, done(c)), (1, (8, CQE_F_QUEUED)));
 }
 
-/// **K1: `OP_NET_SEND` is `NODE_SEND` below the trap, without the
-/// wait.** The SQE names a `Cap<Socket>` in the owner's table: a READ-only
-/// handle is refused `CapPerms` and recorded as a Socket denial, a forged
-/// one `CapStale`; a WRITE handle on a socket another task owns is refused
-/// (the owner stamp, as `socket_access_ok`); a WRITE handle on the owner's
-/// own socket reaches `socket_send` and answers its count unflagged: an
-/// unconnected datagram socket has nowhere to send (`-1`), and nothing
-/// waited (no ARP or window yield loop).
-///
-/// **Canaries.** Resolve with `READ`: the READ handle reaches the socket.
-/// Drop the owner-stamp check: the stranger's socket answers -1, unrefused.
+
 #[test]
 fn a_net_send_entry_resolves_the_owners_socket_cap_and_never_waits() {
     use azos_caps::cap::targets::Socket;
@@ -927,10 +765,7 @@ fn a_net_send_entry_resolves_the_owners_socket_cap_and_never_waits() {
     azos_net::socket_close(theirs);
 }
 
-/// **`OP_NET_ACCEPT` is `NODE_ACCEPT` below the trap, for the ring's owner.**
-/// A WRITE-only handle is refused `CapPerms`, a stranger's listener the owner
-/// stamp; the owner's listener with no connection waiting parks the entry
-/// (no completion), and containment refuses a new accept with `Again`.
+
 #[test]
 fn a_net_accept_entry_resolves_the_owners_listener_and_parks_until_a_connection() {
     use azos_caps::cap::targets::Socket;
@@ -964,10 +799,7 @@ fn a_net_accept_entry_resolves_the_owners_listener_and_parks_until_a_connection(
     azos_net::socket_close(theirs);
 }
 
-/// **`OP_NET_CONNECT` reads its request from the data buffer once and starts
-/// the connect without waiting.** A datagram socket only fixes its peer and
-/// completes at once; a deadline already past is `Deadline`, refused before
-/// anything starts; a window that is not one request is `Invalid`.
+
 #[test]
 fn a_net_connect_entry_reads_its_request_once_and_never_waits() {
     use azos_abi::net::{ConnectReq, SockAddr, CONNECT_REQ_LEN};
@@ -993,17 +825,7 @@ fn a_net_connect_entry_reads_its_request_once_and_never_waits() {
     azos_net::socket_close(mine);
 }
 
-/// **`OP_NET_RECV` is `NODE_RECV` below the trap, without the wait.** The SQE
-/// names a `Cap<Socket>` in the owner's table: a WRITE-only handle is refused
-/// `CapPerms` and recorded as a Socket denial, a forged one `CapStale`; a
-/// READ handle on a socket another task owns is refused (the owner stamp, as
-/// `socket_access_ok`); a READ handle on the owner's own socket reaches
-/// `socket_recv` and answers its result unflagged, `-1` while the datagram
-/// socket is unbound and `Again` once it is bound with nothing queued: it
-/// never waits.
-///
-/// **Canaries.** Resolve with `WRITE`: the WRITE handle reaches the socket.
-/// Drop the owner-stamp check: the stranger's socket answers -1, unrefused.
+
 #[test]
 fn a_net_recv_entry_resolves_the_owners_socket_cap_and_never_waits() {
     use azos_caps::cap::targets::Socket;
@@ -1031,22 +853,20 @@ fn a_net_recv_entry_resolves_the_owners_socket_cap_and_never_waits() {
     assert_eq!((n, done(c)), (1, (-1, 0)), "an unbound datagram socket cannot receive; the answer is not a refusal");
     let local = azos_net::socket::SockAddr { family: 2, port: 7771, addr: [0; 4] };
     assert_eq!(azos_net::socket::socket_bind(mine, &local), 0);
-    // No net-poll task here (the shim says so), so the entry drains the NIC
-    // itself, once per look, as the typed call does.
+    // No net-poll task, so the entry drains the NIC itself, once per look.
     azos_net::shim_arm_net_poll(true);
     let (n, c) = unsafe { submit(cap, ring, sqe(OP_NET_RECV, ro, 0, 4)) };
     assert_eq!((n, done(c)), (1, (-(azos_abi::error::Status::Again as i32), 0)), "nothing queued answers Again at once");
     assert_eq!(azos_net::shim_net_polls(), Some(1), "the receive did not poll the NIC as the typed call does");
     azos_net::shim_arm_net_poll(false);
-    // An empty window is `-1`, as the typed call's `len == 0`.
+
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_RECV, ro, 0, 0)) };
     assert_eq!(done(c), (-1, 0));
     azos_net::socket_close(mine);
     azos_net::socket_close(theirs);
 }
 
-/// The reference count `shm` (a raw handle) holds on its object, and the
-/// object's packed reference.
+
 fn shm_refs(tid: u32, shm: u32) -> (u32, u32) {
     use azos_caps::cap::{targets::Shm, Cap};
     let cap: Cap<Shm> = Cap::from_raw(azos_abi::cap::CapHandle::from_raw(shm));
@@ -1059,18 +879,7 @@ fn buf_entry(opcode: u16, shm: u32, offset: u32, len: u32, slot: u16) -> SqEntry
     SqEntry { reg: slot, ..sqe(opcode, shm, offset, len) }
 }
 
-/// **A registered buffer is a kernel pin on a range of an object the owner
-/// maps, and nothing else.** Refused: an object the owner does not map, a
-/// capability without `MAP`/`WRITE` (recorded as a Shm denial), a range past
-/// the object, an object whose frames a clone shares. Accepted: the range
-/// registers (the object's reference count rises by ONE, the pin; no object
-/// table slot is taken), a fixed file read lands in the pinned frames at the
-/// buffer's offset, where the owner's own mapping reads it, and the pin goes
-/// back with an unregister and with the ring's destruction.
-///
-/// **Canaries.** Skip `memobj_frames_pin` in `buf_pin`: the reference count
-/// does not rise. Skip the mapping test: the unmapped registration succeeds.
-/// Skip the copy-on-write test: the shared object registers.
+
 #[test]
 fn a_registered_buffer_pins_a_range_of_an_object_the_owner_maps() {
     use azos_caps::cap::targets::{File, Shm};
@@ -1086,7 +895,7 @@ fn a_registered_buffer_pins_a_range_of_an_object_the_owner_maps() {
     let (r, base_refs) = shm_refs(s.tid, shm);
     let einval = (Status::Invalid.to_syscall_ret() as i32, CQE_F_REFUSED);
 
-    // Not mapped by the owner: refused, nothing pinned.
+
     let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, shm, 64, 256, 1)) };
     assert_eq!(done(c), einval, "an object the owner does not map was registered");
     assert_eq!(shm_refs(s.tid, shm).1, base_refs);
@@ -1096,24 +905,24 @@ fn a_registered_buffer_pins_a_range_of_an_object_the_owner_maps() {
     let map = map as usize;
     let refs_mapped = shm_refs(s.tid, shm).1;
 
-    // A capability that may not map or write (an attenuated READ handle).
+
     let weak = grant::<Shm>(s.tid, CapPerms::READ, r) as u32;
     let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, weak, 64, 256, 1)) };
     assert_eq!(done(c), (Status::CapPerms.to_syscall_ret() as i32, CQE_F_REFUSED));
     assert_eq!(typed_seen(), vec![(ty::SHM.denial_code(), CapError::MissingPerms.code())]);
-    // A range past the object, an empty one, and a slot past the table.
+
     for (off, len, slot) in [(4000u32, 200u32, 1u16), (0, 0, 1), (u32::MAX, u32::MAX, 1), (0, 64, 4000)] {
         let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, shm, off, len, slot)) };
         assert_eq!(done(c), einval, "range {off}+{len} slot {slot}");
     }
     assert_eq!(shm_refs(s.tid, shm).1, refs_mapped, "a refused registration kept its pin");
 
-    // The registration: one more reference, the pin.
+
     let (n, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, shm, 64, 256, 1)) };
     assert_eq!((n, done(c)), (1, (0, 0)));
     assert_eq!(shm_refs(s.tid, shm).1, refs_mapped + 1, "the registration did not pin the object");
 
-    // A fixed file read lands in the pinned frame at buffer offset 8 = object offset 72.
+    // Buffer offset 8 is object offset 72.
     let fixed_read = SqEntry { flags: SQE_F_FIXED, reg: 1, ..sqe(OP_FILE_READ, rd, 8, 16) };
     let (_, c) = unsafe { submit(cap, ring, fixed_read) };
     assert_eq!(done(c), (16, 0));
@@ -1121,19 +930,19 @@ fn a_registered_buffer_pins_a_range_of_an_object_the_owner_maps() {
     assert!(unsafe { core::slice::from_raw_parts(phys, 16) }.iter().all(|&b| b == b'R'), "the read missed the pinned range");
     assert!(unsafe { core::slice::from_raw_parts(phys.sub(8), 8) }.iter().all(|&b| b == 0), "the read started early");
     assert!(unsafe { (&(*ring).data_buf)[..16].iter().all(|&b| b == 0) }, "a fixed read wrote the data buffer");
-    // One byte past the buffer is refused.
+
     let past = SqEntry { flags: SQE_F_FIXED, reg: 1, ..sqe(OP_FILE_READ, rd, 249, 8) };
     let (_, c) = unsafe { submit(cap, ring, past) };
     assert_eq!(done(c), einval);
 
-    // Unregister gives the pin back; the slot is then empty.
+
     let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_UNREGISTER, 0, 0, 0, 1)) };
     assert_eq!(done(c), (0, 0));
     assert_eq!(shm_refs(s.tid, shm).1, refs_mapped);
     let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_UNREGISTER, 0, 0, 0, 1)) };
     assert_eq!(done(c), einval);
 
-    // Destroying the ring gives back what it still holds.
+
     let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, shm, 0, 128, 0)) };
     assert_eq!(done(c), (0, 0));
     assert_eq!(shm_refs(s.tid, shm).1, refs_mapped + 1);
@@ -1142,12 +951,7 @@ fn a_registered_buffer_pins_a_range_of_an_object_the_owner_maps() {
     azos_ipc::memobj::memobj_release_all(s.tid);
 }
 
-/// **A pin does not outlive the owner's mapping.** The owner registers a range,
-/// releases the object (its mapping goes), and every fixed entry on the slot is
-/// refused `Busy`, a send included; the slot can still be unregistered, which
-/// gives the kernel's reference back.
-///
-/// **Canary.** Drop the mapping test from `buf_usable`: the send completes.
+
 #[test]
 fn a_pin_is_refused_once_the_owner_no_longer_maps_the_object() {
     let _g = serial();
@@ -1174,11 +978,7 @@ fn a_pin_is_refused_once_the_owner_no_longer_maps_the_object() {
     azos_ipc::memobj::memobj_release_all(s.tid);
 }
 
-/// **A clone that shares a frame refuses the pin, and a pin keeps any later clone
-/// from sharing.** The owner maps the object read-only (so a snapshot may share
-/// its frames lazily), clones it, and the registration is refused `Busy`: a
-/// receive into it would write the clone's memory. Once registered, the kernel
-/// may write the frames whatever the mapping says, so a clone copies them.
+/// A read-only map can share frames lazily. Once pinned, the kernel may write them, so a clone copies.
 #[test]
 fn a_shared_object_is_not_pinned_and_a_pin_keeps_a_clone_from_sharing() {
     use azos_ipc::memobj::{memobj_clone, MemPerms};
@@ -1196,7 +996,7 @@ fn a_shared_object_is_not_pinned_and_a_pin_keeps_a_clone_from_sharing() {
             let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, shm, 0, 64, 0)) };
             assert_eq!(done(c), (0, 0));
         }
-        // Read-only mapping: nobody can change the bytes under a lazy share.
+        // Read-only, so a lazy share is not written under.
         assert_eq!(crate::ipc_handlers::sys_shm_map_typed(u64::from(shm), azos_abi::syscall_nr::SHM_MAP_OP_PROTECT), 0);
         let clone = memobj_clone(s.tid, r, s.tid, MemPerms::ReadWrite).expect("clone");
         let shared = azos_ipc::memobj::memobj_describe_ref(r).unwrap().cow_shared != 0;
@@ -1214,9 +1014,7 @@ fn a_shared_object_is_not_pinned_and_a_pin_keeps_a_clone_from_sharing() {
     azos_ipc::memobj::memobj_release_all(s.tid);
 }
 
-/// **A timer entry with a passed deadline completes 1 at once; a future one
-/// parks, and an empty submit reaps it once the counter passes it.** On the
-/// kernel's clock (`timebase::now` in `shims/drivers`).
+
 #[test]
 fn a_timer_entry_on_the_kernel_clock() {
     let _g = serial();
@@ -1237,9 +1035,7 @@ fn a_timer_entry_on_the_kernel_clock() {
     azos_drv_irqchip::clint::set_time(0);
 }
 
-// ── The SQ poller: the owner's authority from a kernel context ────────────
-
-/// The TID the poller runs as in these tests; no cap table, no filter entry.
+/// No cap table and no filter entry.
 const POLLER_TID: u32 = 0x7c1f_0001;
 fn test_spawn(_r: u32, _owner: u32) -> Option<u32> { Some(POLLER_TID) }
 fn test_wake(_t: u32) {}
@@ -1249,7 +1045,7 @@ static TEST_SQPOLL: azos_ipc::io_ring::SqpollHooks =
 fn clock() -> u64 { 1000 }
 fn summary_hook(_kind: u8, _count: u32) {}
 
-/// Clears what the poller tests install, panic or not.
+
 struct PollerScene;
 impl Drop for PollerScene {
     fn drop(&mut self) {
@@ -1259,8 +1055,7 @@ impl Drop for PollerScene {
     }
 }
 
-/// A ring-3 owner whose ring an SQ poller runs: the scene, the owner's TID,
-/// the ring page and the packed reference the poller passes.
+
 fn polled_ring() -> (Scene, PollerScene, FileScene, u32, *mut IoRing, u32) {
     use azos_caps::cap::{targets::IoRing as RingT, Cap, CapHandle};
     let (s, pt) = ring3();
@@ -1278,7 +1073,7 @@ fn polled_ring() -> (Scene, PollerScene, FileScene, u32, *mut IoRing, u32) {
     (s, PollerScene, f, tid, ring, r)
 }
 
-/// Queue `e` and run ONE poller pass as the poller task; the completion.
+
 unsafe fn poll_one(ring: *mut IoRing, r: u32, e: SqEntry) -> CqEntry {
     let tail = (*ring).sq_tail.load(Ordering::Acquire);
     (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = e;
@@ -1287,8 +1082,7 @@ unsafe fn poll_one(ring: *mut IoRing, r: u32, e: SqEntry) -> CqEntry {
     let owner = azos_sched::current_task_tid();
     azos_sched::set_current_task_tid(POLLER_TID);
     let p = azos_ipc::io_ring::io_ring_sqpoll_pass(r);
-    // Under IORING_ASYNC the poller hands a file entry to the worker, a kernel
-    // task as the poller is: it runs the entry with the owner's authority.
+    // Under `IORING_ASYNC` the poller hands a file entry to the worker, which runs it with the owner's authority.
     if azos_limits::IORING_ASYNC {
         azos_ipc::io_ring::io_ring_worker_pass();
     }
@@ -1303,14 +1097,7 @@ unsafe fn poll_one(ring: *mut IoRing, r: u32, e: SqEntry) -> CqEntry {
     c
 }
 
-/// **A poller pass is decided by the OWNER's seccomp profile**, read from the
-/// owner's slot, not by the poller's (a kernel task, unfiltered): a profile
-/// without `NODE_READ` refuses the owner's granted file read through
-/// the poller with `Refused`, and an owner that is no longer a live task
-/// refuses every entry.
-///
-/// **Canary.** Answer `current_syscall_verdict(nr)` in both arms of
-/// `syscall_allowed`: the read runs (the poller is unfiltered).
+/// The poller is a kernel task, unfiltered. The owner's profile is what refuses the read.
 #[test]
 fn a_poller_pass_asks_the_owners_profile_not_the_pollers() {
     use azos_caps::cap::targets::File;
@@ -1330,16 +1117,7 @@ fn a_poller_pass_asks_the_owners_profile_not_the_pollers() {
     assert_eq!(done(c), (Status::Refused.to_syscall_ret() as i32, CQE_F_REFUSED), "a dead owner's entry ran");
 }
 
-/// **SQPOLL on a ring whose owner lacks the capability: the entry is refused
-/// and RECORDED exactly as the syscall path records it** — the same typed
-/// record, charged to the OWNER's per-task bound. The owner spends its four
-/// admits on its own typed refusals; the poller's refusal of the owner's entry
-/// is then suppressed, as a fifth refusal by the owner would be. Charged to
-/// the poller (whose bound is untouched) it would have been written.
-///
-/// **Canary.** In `note_typed_denial_for`, call `admit_denial_record(..)`
-/// (the running task's bound) instead of `admit_denial_record_for(tid, ..)`:
-/// a fifth record appears.
+/// The refusal is charged to the owner's bound of four. The poller's own bound stays untouched.
 #[test]
 fn a_poller_refusal_is_recorded_against_the_owner_as_the_syscall_would_be() {
     use azos_caps::cap::CapError;
@@ -1348,10 +1126,9 @@ fn a_poller_refusal_is_recorded_against_the_owner_as_the_syscall_would_be() {
     azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
     crate::handlers::set_cap_deny_limiter(clock, 1_000_000, summary_hook);
 
-    // The owner's own typed refusal, once: recorded.
+
     assert_eq!(crate::handlers::sys_file_read_typed(0, 0, 0), Status::CapStale.to_syscall_ret());
-    // The poller's refusal of the owner's entry (a call on a handle the owner
-    // does not hold): recorded, as the same record.
+
     let c = unsafe { poll_call(ring, r, 0x77, &[sensor_read_hdr()]) };
     assert_eq!(done(c), (Status::CapPerms.to_syscall_ret() as i32, CQE_F_REFUSED));
     assert_eq!(
@@ -1361,28 +1138,24 @@ fn a_poller_refusal_is_recorded_against_the_owner_as_the_syscall_would_be() {
             (ty::ENDPOINT.denial_code(), CapError::Stale.code()),
         ]
     );
-    // Two more of the owner's own: its bound of four is spent.
+    // The owner's bound of four is spent.
     for _ in 0..2 {
         let _ = crate::handlers::sys_file_read_typed(0, 0, 0);
     }
     assert_eq!(typed_seen().len(), 4);
-    // The poller refuses the owner's entry again: suppressed, like the owner's
-    // fifth refusal.
+
     let c = unsafe { poll_call(ring, r, 0x77, &[sensor_read_hdr()]) };
     assert_eq!(done(c).1, CQE_F_REFUSED);
     assert_eq!(typed_seen().len(), 4, "the poller's refusal was charged to the poller, not the owner");
 }
 
-/// **The actuation gate per entry under SQPOLL.** Motor entries the poller
-/// runs under a latched e-stop hold both wheels at duty 0 and are answered
-/// `REFUSED`, as the submitted entries are; released, the poller's entry is
-/// the OWNER's command at the effect gate.
+
 #[test]
 fn a_poller_motor_entry_under_a_latched_estop_holds_both_wheels_at_duty_zero() {
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
     azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
-    // Before any grant: a wheel initialised again stales the capabilities granted for it.
+    // A wheel initialised again stales the capabilities granted for it.
     wheels();
     let eps = [
         grant_ep(owner, azos_devif::key::MOTOR, 0, CapPerms::RW, 0),
@@ -1406,36 +1179,18 @@ fn a_poller_motor_entry_under_a_latched_estop_holds_both_wheels_at_duty_zero() {
     assert_eq!(crate::motor_commander::commander(0), commander_of(owner), "the poller's command named another commander");
 }
 
-/// The commander a wheel driven by `tid` names: `tid`, or nobody when the
-/// kernel keeps no commanders (Kconfig `MOTOR_COMMANDER_EXIT_STOP` off), so
-/// the assertion discriminates in either build.
+/// `tid`, or nobody when `MOTOR_COMMANDER_EXIT_STOP` is off.
 fn commander_of(tid: u32) -> u32 {
     if azos_limits::MOTOR_COMMANDER_EXIT_STOP { tid } else { 0 }
 }
 
-/// [`poll_one`] for an `OP_CALL` of `words` on `ep`, in the window at 0.
+
 unsafe fn poll_call(ring: *mut IoRing, r: u32, ep: u32, words: &[u64]) -> CqEntry {
     put_window(ring, 0, words);
     poll_one(ring, r, sqe(azos_ipc::io_ring::OP_CALL, ep, 0, words.len() as u32))
 }
 
-// ── OVSwrap review F1: a gifted or stale `Cap<File>` through the poller ────
-
-/// **The poller reads a file only if the descriptor is the ring OWNER's.**
-/// A `Cap<File>` holds a bare descriptor number; a move copies it into another
-/// task's table without re-stamping the owner, and the number is reused once
-/// its opener closes it or exits. The owner here holds a `Cap<File>` on fd 3
-/// while fd 3 is stamped to ANOTHER task (the victim that reopened the
-/// number). Run as the poller — a kernel task, `user_pt == 0`, which the
-/// running-task check (`fd_access_allowed`) admits for every descriptor — the
-/// read and the write must come back `-1` and touch nothing. With fd 3
-/// stamped back to the owner, the same entries run: the refusal is the owner
-/// check, not a broken ring.
-///
-/// **Canary (by hand).** In `ioring_ops::file_io`, call
-/// `ops.read`/`ops.write` instead of `read_as`/`write_as`: the poller's read
-/// completes 16 with the victim's bytes and the write lands, and this test
-/// fails on "the poller read a descriptor the owner does not own".
+/// A move copies the descriptor number without re-stamping. The poller is `user_pt == 0`, so `fd_access_allowed` would admit every descriptor.
 #[test]
 fn a_poller_file_entry_on_a_descriptor_the_owner_does_not_own_is_refused() {
     use azos_caps::cap::targets::File;
@@ -1446,7 +1201,7 @@ fn a_poller_file_entry_on_a_descriptor_the_owner_does_not_own_is_refused() {
     const VICTIM: u32 = 0x7c1e_0001;
     FD3_OWNER.store(VICTIM, Ordering::SeqCst);
 
-    // The poller is a kernel task: no user page table.
+
     let pt = azos_sched::current_user_pt();
     azos_sched::set_current_user_pt(0);
     unsafe { (&mut (*ring).data_buf)[..16].fill(0) };
@@ -1460,7 +1215,7 @@ fn a_poller_file_entry_on_a_descriptor_the_owner_does_not_own_is_refused() {
     assert_eq!(done(w), (-1, 0), "the poller wrote a descriptor the owner does not own");
     assert_eq!(wrote, 0, "a refused write reached the file");
 
-    // Control: the owner's own descriptor, same poller context.
+
     FD3_OWNER.store(owner, Ordering::SeqCst);
     azos_sched::set_current_user_pt(0);
     let c = unsafe { poll_one(ring, r, sqe(OP_FILE_READ, rw, 0, 16)) };
@@ -1468,8 +1223,7 @@ fn a_poller_file_entry_on_a_descriptor_the_owner_does_not_own_is_refused() {
     assert_eq!(done(c), (16, 0), "the owner's own descriptor was refused");
 }
 
-/// `fd_owned_by`: only the stamped owner, no kernel pass, never the vacant
-/// marker, never an unowned descriptor.
+/// No kernel pass, never the vacant marker, never an unowned descriptor.
 #[test]
 fn fd_owned_by_admits_only_the_stamped_owner() {
     use crate::file_ops::fd_owned_by;
@@ -1479,16 +1233,7 @@ fn fd_owned_by_admits_only_the_stamped_owner() {
     assert!(!fd_owned_by(Some(0), 0, 0), "the vacant marker matched itself");
 }
 
-/// **An op mask gates the ring's own ops and the entries it runs for its
-/// owner.** `SYS_IORING_SUBMIT` is the `WRITE` class of the ring (it moves
-/// data) and the destroy is `CTL`; a file entry resolves the owner's handle as
-/// the op it is (`NODE_READ` is `READ`, `NODE_WRITE` is `WRITE`). A refusal of
-/// an entry completes it `CapPerms` with `CQE_F_REFUSED`, as an unmasked
-/// handle without the right does.
-///
-/// **Canary.** Resolve `file_io` with `get` (no op): the allowed read below
-/// completes `CapPerms`. Resolve the submit with `get_uncontained`: the
-/// `WRITE` copy's submit is refused.
+/// `SYS_IORING_SUBMIT` is the ring's `WRITE` class. Destroy is `CTL`. `NODE_READ` is `READ`, `NODE_WRITE` is `WRITE`.
 #[test]
 fn an_op_mask_gates_the_ring_ops_and_its_entries() {
     use super::harness::{classes, op_masked};
@@ -1500,7 +1245,7 @@ fn an_op_mask_gates_the_ring_ops_and_its_entries() {
     let (cap, _va, ring) = create(pt);
     let denied = Status::CapPerms.to_syscall_ret();
 
-    // The ring's own ops.
+
     let (wr_ring, rd_ring, ctl_ring) = (
         op_masked(s.tid, cap, classes(&[CLASS_WRITE])),
         op_masked(s.tid, cap, classes(&[CLASS_READ])),
@@ -1510,7 +1255,7 @@ fn an_op_mask_gates_the_ring_ops_and_its_entries() {
     assert_eq!(sys_ioring_submit_typed(rd_ring, 0, 0), denied);
     assert_eq!(sys_ioring_submit_typed(ctl_ring, 0, 0), denied);
 
-    // The entries, through the unmasked ring.
+
     let rw = grant::<File>(s.tid, CapPerms::RW, 3);
     let (rd_file, wr_file) = (
         op_masked(s.tid, rw, classes(&[CLASS_READ])),
@@ -1525,18 +1270,13 @@ fn an_op_mask_gates_the_ring_ops_and_its_entries() {
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_WRITE, rd_file as u32, 0, 8)) };
     assert_eq!(done(c), (denied as i32, CQE_F_REFUSED), "a WRITE entry through the READ copy");
 
-    // The destroy: CTL.
+
     assert_eq!(sys_ioring_destroy_typed(wr_ring), denied);
     assert_eq!(sys_ioring_destroy_typed(rd_ring), denied);
     assert_eq!(sys_ioring_destroy_typed(ctl_ring), 0);
 }
 
-// ── Queued block requests (Kconfig IORING_ASYNC) ──────────────────────────
-//
-// The kernel's `block_start` / `block_poll` / `block_orphan` / `block_service`
-// against the real partition table and the request-layer stand-in of
-// `shims/drivers` (`set_raw_layer`): a request lends the layer a buffer and the
-// device touches it only when somebody waits for it, as the real layer does.
+// A request lends the layer a copy. The device touches it only when somebody waits.
 
 mod queued_blocks {
     use super::*;
@@ -1544,11 +1284,11 @@ mod queued_blocks {
     use azos_drv_block::partition::{self, Partition, Scheme, Table, MAX_PARTS};
     use azos_ipc::io_ring::{BlockStart, OP_BLOCK_READ, OP_BLOCK_WRITE};
 
-    /// Every request that reached the device: `(write, absolute sector, count, bytes of a write)`.
+    /// `(write, absolute sector, count, bytes of a write)`.
     static DEVICE: Mutex<Vec<(bool, u64, u32, Vec<u8>)>> = Mutex::new(Vec::new());
-    /// The device fails every request.
+
     static FAILS: AtomicBool = AtomicBool::new(false);
-    /// Sectors reported to the write observer.
+
     static OBSERVED: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 
     fn probe(write: bool, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
@@ -1572,8 +1312,7 @@ mod queued_blocks {
         DEVICE.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Partition 0 = LBA 2048 + 4096 (badge 1), partition 1 = LBA 8192 + 1024 (badge 2);
-    /// a request layer of 8-sector commands; the probe armed.
+    /// Partition 0 is LBA 2048 + 4096 (badge 1). Partition 1 is LBA 8192 + 1024 (badge 2). Commands are 8 sectors.
     fn scene() {
         partition::reset_for_tests();
         let none = Partition { start: 0, sectors: 0, mbr_type: 0 };
@@ -1589,7 +1328,7 @@ mod queued_blocks {
         azos_drv_block::write_observer::set(observer);
     }
 
-    /// Run the worker's turn until nothing is left queued, and leave nothing behind.
+
     fn drain_layer() {
         while (KERNEL_IORING_OPS.block_service)() {}
     }
@@ -1616,17 +1355,7 @@ mod queued_blocks {
         }
     }
 
-    /// **A write is queued, not run; the device sees the SUBMIT's bytes when the
-    /// worker waits for it.** The request layer is given the table's own
-    /// buffer (a copy), so the caller's window can change meanwhile and the
-    /// device still gets what was submitted. The partition start is added, the
-    /// write observer hears of the run only after the device answered, and the
-    /// entry is answered with the byte count.
-    ///
-    /// **Canaries.** Lend the layer the caller's pointer instead of the bounce:
-    /// the device reads 0xEE. Notify the observer in `block_start`: `observed`
-    /// is not empty before the service. Poll without the `Done` state: the
-    /// first poll answers.
+    /// The layer is lent the table's copy, so a later change to the caller's window does not reach the device.
     #[test]
     fn a_queued_write_is_run_by_the_worker_from_a_copy_taken_at_the_submit() {
         if !azos_limits::IORING_ASYNC { return; }
@@ -1649,13 +1378,12 @@ mod queued_blocks {
         assert_eq!(*OBSERVED.lock().unwrap(), vec![(2055, 2)]);
         assert_eq!((KERNEL_IORING_OPS.block_poll)(t, window.as_mut_ptr(), 1024), Some(1024));
         assert_eq!(window, vec![0xEE; 1024], "a write answer touched the window");
-        // Collected once: the token is not live any more.
+
         assert_eq!((KERNEL_IORING_OPS.block_poll)(t, window.as_mut_ptr(), 1024), Some(EIO));
         done();
     }
 
-    /// A read lands the device's bytes in the caller's window at the poll, not
-    /// before, and the table holds nothing afterwards.
+
     #[test]
     fn a_queued_read_reaches_its_window_only_when_polled() {
         if !azos_limits::IORING_ASYNC { return; }
@@ -1671,8 +1399,7 @@ mod queued_blocks {
         done();
     }
 
-    /// A failed device request is `Io`, a write still tells the observer (the
-    /// run may have landed in part), and the slot is free again.
+    /// A failed write still tells the observer. The run may have landed in part.
     #[test]
     fn a_failed_request_answers_eio_and_a_write_still_notifies_the_cache() {
         if !azos_limits::IORING_ASYNC { return; }
@@ -1687,14 +1414,7 @@ mod queued_blocks {
         done();
     }
 
-    /// A run outside the partition is refused and recorded as the synchronous
-    /// path refuses it, and never reaches the layer: a write one past the end,
-    /// a read crossing it, a read past it. A run the layer cannot take
-    /// (no queue on this board, a queue that takes nothing, more sectors than
-    /// one command) is `Unqueueable`, and costs no slot.
-    ///
-    /// **Canary** (`block-scope-canary`, a gate row): `scope` drops the end
-    /// check, and the first refusal reads `Queued`.
+    /// `block-scope-canary`: `scope` drops the end check, and the first refusal reads `Queued`.
     #[test]
     fn a_run_outside_the_partition_is_refused_and_an_unqueueable_one_falls_back() {
         if !azos_limits::IORING_ASYNC { return; }
@@ -1717,7 +1437,7 @@ mod queued_blocks {
         set_raw_layer(None, false);
         assert_eq!(start(true, 0, &buf), BlockStart::Unqueueable, "a disk not behind the request layer");
         set_raw_layer(Some(8), false);
-        // None of those held a slot of the table.
+
         let mut tokens = Vec::new();
         for i in 0..128u64 {
             match start(false, i, &buf) {
@@ -1733,9 +1453,7 @@ mod queued_blocks {
         done();
     }
 
-    /// The table holds as many requests as the layer can: one more is
-    /// `Unqueueable` (the entry then takes the synchronous path), and freeing
-    /// one makes room.
+
     #[test]
     fn a_full_table_leaves_the_next_request_to_the_synchronous_path() {
         if !azos_limits::IORING_ASYNC { return; }
@@ -1760,12 +1478,7 @@ mod queued_blocks {
         done();
     }
 
-    /// An orphaned request still runs (a write was accepted), the worker
-    /// collects it and frees its buffer, and nobody can ask for its answer.
-    ///
-    /// **Canary.** Do nothing in `block_orphan`: the answer stays in the table
-    /// and `block_service` leaves the slot held (the layer's queue is empty but
-    /// a later `block_poll` of the same token still answers).
+
     #[test]
     fn an_orphaned_request_is_run_and_freed_by_the_worker() {
         if !azos_limits::IORING_ASYNC { return; }
@@ -1778,14 +1491,14 @@ mod queued_blocks {
         drain_layer();
         assert_eq!(device().len(), 1, "an accepted write was dropped with its ring");
         assert_eq!((KERNEL_IORING_OPS.block_poll)(t, buf.as_ptr() as *mut u8, 512), Some(EIO), "the slot was left held");
-        // The worker's turn with nothing in flight is a no-op.
+
         assert!(!(KERNEL_IORING_OPS.block_service)());
         done();
     }
 
-    /// Sectors (absolute) the write-back cache holds unwritten, if any.
+
     static DIRTY: Mutex<Option<(u64, u32)>> = Mutex::new(None);
-    /// Ranges the read observer was called for.
+
     static READS: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 
     fn dirty_probe(sector: u64, count: u32) -> bool {
@@ -1795,8 +1508,7 @@ mod queued_blocks {
         }
     }
 
-    /// FAT32's `fat32_before_medium_read`: writes the range back, which empties
-    /// the dirty set.
+    /// `fat32_before_medium_read` writes the range back and empties the dirty set.
     fn read_observer(sector: u64, count: u32) {
         READS.lock().unwrap_or_else(|e| e.into_inner()).push((sector, count));
         if dirty_probe(sector, count) {
@@ -1810,30 +1522,22 @@ mod queued_blocks {
         azos_drv_block::write_observer::set_read(read_observer, dirty_probe);
     }
 
-    /// **A read of a range the write-back cache holds dirty is not started by
-    /// the submit.** `block_start` answers `Dirty` with no request queued, no
-    /// device command and no call of the read observer (which would write the
-    /// sectors out and wait for the device); a range the cache does not hold
-    /// is queued, and the observer is not called for it either.
-    ///
-    /// **Canaries.** Call `note_external_read` in `block_start` (the old
-    /// code): `READS` is not empty after the dirty start. Drop the
-    /// `read_would_wait` test: the dirty start answers `Queued`.
+    /// `block_start` answers `Dirty` and queues nothing. The read observer would write the sectors out and wait.
     #[test]
     fn a_read_of_a_dirty_cached_range_is_not_started_by_the_submit() {
         if !azos_limits::IORING_ASYNC { return; }
         let _g = serial();
         scene();
-        // Partition 0 starts at 2048: sector 3 is absolute 2051.
+        // Partition 0 starts at 2048, so sector 3 is absolute 2051.
         dirty_scene(Some((2051, 1)));
         let buf = vec![0u8; 1024];
         assert_eq!(start(false, 2, &buf), BlockStart::Dirty, "sectors 2050..2052 hold 2051");
         assert!(raw_queued().is_empty(), "a dirty read took a request slot");
         assert!(READS.lock().unwrap().is_empty(), "the submit called the write-back observer");
         assert!(device().is_empty());
-        // A write over the same range is queued as usual.
+
         let t = token(start(true, 3, &buf[..512]));
-        // A read elsewhere, and the range with the cache empty: queued.
+
         let t2 = token(start(false, 100, &buf));
         assert!(READS.lock().unwrap().is_empty(), "the submit called the write-back observer for a clean range");
         drain_layer();
@@ -1848,13 +1552,7 @@ mod queued_blocks {
         done();
     }
 
-    /// **Through the ring.** A submit of a read over dirty cached sectors
-    /// completes nothing, calls no observer and reaches no device; the worker's
-    /// pass writes the cache back (the observer) before it reads, and posts the
-    /// bytes. A read after it, over the same sectors, is queued again.
-    ///
-    /// **Canary.** Treat `Dirty` as `Unqueueable` in `dispatch_block`: the
-    /// submit returns 1 and `READS` holds the range before the worker runs.
+
     #[test]
     fn a_dirty_cached_read_entry_is_written_back_and_run_by_the_worker() {
         if !azos_limits::IORING_ASYNC { return; }
@@ -1884,7 +1582,7 @@ mod queued_blocks {
             assert_eq!(device().iter().map(|d| (d.0, d.1, d.2)).collect::<Vec<_>>(), vec![(false, 2056, 2)]);
             (*ring).cq_head.store((*ring).cq_tail.load(Ordering::Acquire), Ordering::Release);
 
-            // The cache is clean now: the same read is queued by the submit.
+
             let tail = (*ring).sq_tail.load(Ordering::Acquire);
             (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = entry(OP_BLOCK_READ, 0, 1024, 8, 2);
             (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
@@ -1897,12 +1595,7 @@ mod queued_blocks {
         done();
     }
 
-    /// **Through the ring, on the kernel table.** An owner holding the
-    /// partition's endpoint submits a write and a read: the submit completes
-    /// nothing, the worker's pass does, the write `CQE_F_QUEUED` and the read
-    /// unflagged with the device's bytes in the entry's window; the ring
-    /// destroyed with a request in flight leaves the table empty after the
-    /// worker's turn.
+
     #[test]
     fn block_entries_complete_through_the_cq_on_the_kernel_table() {
         if !azos_limits::IORING_ASYNC { return; }
@@ -1936,7 +1629,7 @@ mod queued_blocks {
             assert_eq!(device().iter().map(|d| (d.0, d.1, d.2)).collect::<Vec<_>>(), vec![(true, 2057, 1), (false, 2068, 2)]);
             (*ring).cq_head.store((*ring).cq_tail.load(Ordering::Acquire), Ordering::Release);
 
-            // A request in flight when the ring goes.
+
             let tail = (*ring).sq_tail.load(Ordering::Acquire);
             (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = entry(OP_BLOCK_WRITE, 0, 512, 9, 3);
             (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
@@ -1951,13 +1644,7 @@ mod queued_blocks {
     }
 }
 
-/// **Who runs a file entry.** With Kconfig `IORING_ASYNC` a task that may block
-/// still hands its file entries to the worker (`file_inline` answers `false`);
-/// the runtime canary `ioring-rt-inline` puts the inline run back for every
-/// task. Without the option the answer is `true`.
-///
-/// **Canary.** Answer `true` unconditionally in `file_inline`: the first line
-/// goes red.
+/// With `IORING_ASYNC`, `file_inline` is false. The runtime canary `ioring-rt-inline` puts the inline run back.
 #[test]
 fn a_file_entry_runs_inline_only_without_ioring_async_or_under_the_canary() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -1970,15 +1657,9 @@ fn a_file_entry_runs_inline_only_without_ioring_async_or_under_the_canary() {
     crate::ioring_ops::RT_INLINE_CANARY.store(false, SeqCst);
 }
 
-// ── The IDL entry (`OP_CALL`) ─────────────────────────────────────────────
-//
-// One entry carries an IDL request on a kernel-hosted endpoint handle, and the
-// kernel answers it with the call's own resolve, mask, profile and dispatch
-// (`ioring_ops::idl_call`). The oracle is the call itself: `khost::serve` on
-// the same request.
+// The oracle is `khost::serve` on the same request.
 
-/// Grant `tid` an endpoint to the kernel-hosted interface `key` for `badge`,
-/// with `perms` and the op mask `ops` (0: none), and answer its handle.
+/// `ops` of 0 is no mask.
 fn grant_ep(tid: u32, key: u16, badge: u32, perms: CapPerms, ops: u64) -> u32 {
     azos_ipc::endpoint::kernel_endpoint_cap_ops(tid, perms, key, badge, ops)
         .expect("cap table full")
@@ -1986,7 +1667,7 @@ fn grant_ep(tid: u32, key: u16, badge: u32, perms: CapPerms, ops: u64) -> u32 {
         .as_raw()
 }
 
-/// The message window of the entry at `off`.
+
 unsafe fn put_window(ring: *mut IoRing, off: usize, words: &[u64]) {
     for (i, w) in words.iter().enumerate() {
         (&mut (*ring).data_buf)[off + i * 8..off + i * 8 + 8].copy_from_slice(&w.to_ne_bytes());
@@ -2001,7 +1682,7 @@ unsafe fn window(ring: *const IoRing, off: usize) -> [u64; azos_ipc::io_ring::CA
     out
 }
 
-/// Queue the request `words` on endpoint `ep` in the window at `off`.
+
 unsafe fn queue_call(ring: *mut IoRing, ep: u32, off: u32, words: &[u64], tag: u64) {
     put_window(ring, off as usize, words);
     let tail = (*ring).sq_tail.load(Ordering::Acquire);
@@ -2010,7 +1691,7 @@ unsafe fn queue_call(ring: *mut IoRing, ep: u32, off: u32, words: &[u64], tag: u
     (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
 }
 
-/// Submit what is queued and take every completion.
+
 unsafe fn submit_queued(cap: u64, ring: *mut IoRing) -> Vec<CqEntry> {
     let cq = (*ring).cq_tail.load(Ordering::Acquire);
     assert!(sys_ioring_submit_typed(cap, 0, 0) >= 0);
@@ -2030,8 +1711,7 @@ fn motor_speed_hdr() -> u64 {
     azos_idl::header(M::ID, M::LEVEL, M::OP_SPEED)
 }
 
-/// The descriptor-form call on the same state: `khost::serve` for `tid`
-/// through `ep`, the oracle of an `OP_CALL`.
+
 fn served_reply(tid: u32, ep: u32, key: u16, words: &[u64]) -> [u64; azos_ipc::io_ring::CALL_WORDS] {
     let who = crate::khost::admit(key, tid, ep, words[0]).ok().expect("the capability resolves");
     let mut req = azos_abi::ipc_msg::MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_words: words.len() as u8, ..Default::default() };
@@ -2043,16 +1723,7 @@ fn served_reply(tid: u32, ep: u32, key: u16, words: &[u64]) -> [u64; azos_ipc::i
     out
 }
 
-/// **An IDL entry without the authority the call needs does nothing.** A handle
-/// the owner does not hold is refused with `CapPerms` and the refusal flag;
-/// an endpoint whose op mask omits `read` is refused the same way; an endpoint
-/// with `WRITE` alone is served and answers `DENIED`, the op's class check. In
-/// none of them are the encoders read. With `READ` the reply is the `Sensor`
-/// interface's sample of the encoders.
-///
-/// **Canary** (the capability check skipped): build the caller in `idl_call`
-/// from the handle's badge with every right in place of `khost::admit`'s: the
-/// masked and the WRITE-only entries read the encoders.
+
 #[test]
 fn an_idl_entry_without_the_capability_is_refused_and_reads_nothing() {
     let _g = serial();
@@ -2089,13 +1760,7 @@ fn an_idl_entry_without_the_capability_is_refused_and_reads_nothing() {
     assert_eq!((rep[5] as i64, rep[6] as i64), (21, -4));
 }
 
-/// **The profile is asked as for the call**: `SYS_IPC_CALL` first, then the
-/// interface once the handle names it. A row without the `sensor` interface
-/// refuses the held entry with `Refused` and reads nothing; audit mode runs it;
-/// listed, it runs. A row without `SYS_IPC_CALL` refuses it too.
-///
-/// **Canary.** Drop the `iface_allowed` test from `idl_call`: the unlisted
-/// entry reads the encoders.
+/// `SYS_IPC_CALL` is asked first, then the interface once the handle names it. Audit mode runs the entry.
 #[test]
 fn a_profile_without_the_sensor_interface_refuses_the_idl_entry() {
     let _g = serial();
@@ -2121,12 +1786,7 @@ fn a_profile_without_the_sensor_interface_refuses_the_idl_entry() {
     assert_eq!(run(listed), (0, 0), "a listed interface");
 }
 
-/// **The sensor read through the IDL entry is the call's**: the same reply
-/// words as `khost::serve` on the same request, and the encoders' bytes as the
-/// interface's record.
-///
-/// **Canary.** Copy the reply's words from index 1 in `idl_call`: the status
-/// word differs from the call's.
+
 #[test]
 fn the_idl_sensor_read_answers_what_the_call_answers() {
     let _g = serial();
@@ -2140,26 +1800,18 @@ fn the_idl_sensor_read_answers_what_the_call_answers() {
     assert_eq!(done(c[0]), (0, 0));
     let rep = unsafe { window(ring, 256) };
     let mut oracle = served_reply(s.tid, ep, azos_devif::key::SENSOR, &[sensor_read_hdr()]);
-    // The acquisition stamp is the read's own.
+
     oracle[4] = rep[4];
     assert_eq!(rep, oracle, "the IDL entry and the call disagree");
     assert_eq!((rep[5] as i64, rep[6] as i64), (1234, 5678));
 }
 
-/// **Both wheels through two IDL entries in one submit are the call's
-/// command, and the latch holds them the same way.** Driven: each wheel's
-/// `speed` writes its duty. Latched:
-/// both write duty 0 and the entries answer `REFUSED` (served: the halt rule
-/// is the interface's answer). Each reply equals the register-form call's on
-/// the same state.
-///
-/// **Canary.** Make `MotorServer::speed` answer `OK` whatever the motor
-/// layer said: the latched replies read `OK`.
+/// Latched, both wheels write duty 0 and the entries answer `REFUSED`. The halt rule is the interface's answer.
 #[test]
 fn two_idl_motor_entries_command_what_the_call_commands() {
     let _g = serial();
     let (s, pt) = ring3();
-    // Before any grant: a wheel initialised again stales the capabilities granted for it.
+    // A wheel initialised again stales the capabilities granted for it.
     wheels();
     let l = grant_ep(s.tid, azos_devif::key::MOTOR, 0, CapPerms::RW, 0);
     let r = grant_ep(s.tid, azos_devif::key::MOTOR, 1, CapPerms::RW, 0);
@@ -2195,11 +1847,7 @@ fn two_idl_motor_entries_command_what_the_call_commands() {
     assert_eq!(unsafe { window(ring, 0) }, served_reply(s.tid, l, azos_devif::key::MOTOR, &[motor_speed_hdr(), 60]));
 }
 
-/// **A task-hosted endpoint is not served from a pass**: `Unsupported`, refused,
-/// and the window untouched.
-///
-/// **Canary.** Answer a task-hosted endpoint with `Ok(())` in `idl_call`: the
-/// completion is not refused.
+
 #[test]
 fn an_idl_entry_on_a_task_hosted_endpoint_is_refused() {
     let _g = serial();
@@ -2212,20 +1860,12 @@ fn an_idl_entry_on_a_task_hosted_endpoint_is_refused() {
     assert_eq!(unsafe { window(ring, 0) }[..2], [motor_speed_hdr(), 1]);
 }
 
-/// **An actuator argument out of range is refused, not clamped**: a wheel
-/// speed past 100 (a reverse written as `u32` among them), a PWM duty past 100
-/// percent or past the period, a GPIO level other than 0 or 1 and a PID target
-/// past 100 percent answer `BAD_ARGUMENT` through an `OP_CALL`, and nothing is
-/// written. The motor layer and the PWM driver clamp, so a clamp here would be
-/// full speed forward.
-///
-/// **Canary.** Delete the `pct > 100` test from `MotorServer::speed`: the
-/// first entry drives wheel 0 at 100.
+/// The motor layer and the PWM driver clamp, so a clamp here would be full speed forward. A reverse arrives as a `u32`.
 #[test]
 fn an_actuator_argument_out_of_range_is_refused_not_clamped() {
     let _g = serial();
     let (s, pt) = ring3();
-    // Before any grant: a wheel initialised again stales the capabilities granted for it.
+    // A wheel initialised again stales the capabilities granted for it.
     wheels();
     let l = grant_ep(s.tid, azos_devif::key::MOTOR, 0, CapPerms::RW, 0);
     let _r = grant_ep(s.tid, azos_devif::key::MOTOR, 1, CapPerms::RW, 0);
@@ -2266,18 +1906,12 @@ fn an_actuator_argument_out_of_range_is_refused_not_clamped() {
     assert!(pwm_calls().is_empty(), "an out-of-range entry wrote {:?}", pwm_calls());
     assert!(matches!(azos_robot::motor_state(0), Some((_, 0))), "wheel 0 recorded a speed");
 
-    // In range, the same ops run.
+
     assert_eq!(call(l, &[motor_speed_hdr(), 100]), azos_devif::outcome::OK);
     assert_eq!(pwm_calls(), vec![(PwmOp::SetDutyPct, CH[0], 100)]);
 }
 
-/// **An interface whose ops may wait is not served from a pass**: `Clock`
-/// and `Power` (whose `sync` does block I/O) answer `Unsupported` with the
-/// refusal flag, the window untouched, from a real-time submitter too, as a
-/// task-hosted endpoint does. The device interfaces are (`khost::ring_served`).
-///
-/// **Canary.** Answer `true` from `khost::ring_served`: the clock entry is
-/// served.
+/// `Power::sync` does block I/O. `khost::ring_served` is what lets a device interface through.
 #[test]
 fn an_interface_that_may_wait_is_not_served_from_a_pass() {
     let _g = serial();
@@ -2307,9 +1941,7 @@ fn an_interface_that_may_wait_is_not_served_from_a_pass() {
     for k in [key::ADC, key::ENTROPY, key::CLOCK, key::POWER, key::NET, key::VOLUME, key::FRAME] {
         assert!(!crate::khost::ring_served(k, 0), "host key {k} is served from a pass");
     }
-    // The device rows follow their sources' declarations (the stand-ins': a
-    // value a task left, a bus read that waits when the bus does, register
-    // writes).
+    // A value a task left, a bus read that waits when the bus does, register writes.
     assert!(crate::khost::ring_served(key::SENSOR, board::ENCODER));
     assert!(crate::khost::ring_served(key::SENSOR, board::BATTERY), "a stream is a copy of what a task published");
     assert_eq!(crate::khost::ring_served(key::SENSOR, azos_abi::sensor_sample::instance::POWER), !azos_drv_bus::i2c::transfer_may_sleep());
@@ -2317,16 +1949,7 @@ fn an_interface_that_may_wait_is_not_served_from_a_pass() {
     assert_eq!(crate::khost::ring_served(key::I2C, 0), !azos_drv_bus::i2c::transfer_may_sleep());
 }
 
-/// **A device whose bus may sleep is not served from a pass, and its typed
-/// call still is.** With the I2C bus modelled as one that sleeps (a DesignWare
-/// or K1 controller waiting for a transaction), an `I2c` entry and the power
-/// monitor's `Sensor::read` (an I2C part) answer `Unsupported`, while the encoders
-/// (a value a task left) are served; a GPIO expander that declares `may_sleep` is
-/// refused the same way, and the board's pins are served. The call on the
-/// same endpoints is answered.
-///
-/// **Canary.** Answer `true` from `devices::i2c_ring_served`: the I2C entry is
-/// served on the sleeping bus.
+/// A DesignWare or K1 controller waiting for a transaction sleeps. The typed call on the same endpoints is still answered.
 #[test]
 fn a_device_whose_bus_may_sleep_is_not_served_from_a_pass() {
     struct Bus;
@@ -2368,17 +1991,11 @@ fn a_device_whose_bus_may_sleep_is_not_served_from_a_pass() {
     assert_eq!(run(enc, &[sensor_read_hdr()]), (0, 0), "the encoders are not on the bus");
     assert_eq!(run(board, &[gpio_write, 1]), (0, 0), "the board's pins do not sleep");
     assert_eq!(*EXPANDER_WRITES.lock().unwrap(), vec![], "the refused expander entry reached its driver");
-    // The typed call is the client's door to the same devices.
+
     assert_eq!(served_reply(s.tid, x, azos_devif::key::GPIO, &[gpio_write, 1])[0], 0);
 }
 
-/// **The poller asks the OWNER's profile for the interface**, as for the
-/// call: a row of the owner without the `sensor` interface refuses the owner's
-/// held sensor entry run by the poller (a kernel task, unfiltered); listed, it
-/// runs.
-///
-/// **Canary.** Answer `current_iface_verdict(key)` in both arms of
-/// `iface_allowed`: the unlisted entry runs.
+/// The poller is unfiltered. The owner's row is what refuses the sensor entry.
 #[test]
 fn a_poller_pass_asks_the_owners_profile_for_the_interface() {
     let _g = serial();
@@ -2395,13 +2012,7 @@ fn a_poller_pass_asks_the_owners_profile_for_the_interface() {
     assert_eq!(done(c), (0, 0), "the owner's listed interface was refused");
 }
 
-/// **The kill switch's line through the poller**: a `Gpio::set_dir` the
-/// poller runs for the owner on the line CONFIG.INI names is answered
-/// `REFUSED`, the driver sees nothing, and the `safety-line` record names the
-/// OWNER, not the poller.
-///
-/// **Canary.** `gpio-safety-guard-canary` (the safety lines are not kept):
-/// the set_dir is served `OK` and reaches the driver.
+/// `gpio-safety-guard-canary`: the set_dir is served `OK` and reaches the driver. The `safety-line` record names the owner.
 #[test]
 fn a_poller_set_dir_on_the_kill_switch_line_is_refused_and_recorded_for_the_owner() {
     struct Pin(u32);

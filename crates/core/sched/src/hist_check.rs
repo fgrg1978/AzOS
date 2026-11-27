@@ -1,22 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Child module of `scheduler.rs` (pulled in with `#[path]`), moved out of it unchanged.
+//! Pulled into `scheduler.rs` with `#[path]`.
 
 use super::{hist_key_of, HIST_KEY, MAX_TASKS, TASKS};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 pub static CHECKS: AtomicU32 = AtomicU32::new(0);
 pub static MISMATCH: AtomicU32 = AtomicU32::new(0);
 pub static PICK_DIFF: AtomicU32 = AtomicU32::new(0);
-/// Mismatching queries during which some slot's recorded key differed
-/// from the key its live fields give (a transition whose re-account
-/// had not run yet), and those during which none did (the scan read
-/// fields mid-write, or an `apply` was between its swap and its
-/// counter updates).
+/// Queries where some slot's recorded key lagged its live key.
 pub static MISMATCH_STALE_KEY: AtomicU32 = AtomicU32::new(0);
+/// Queries where no slot lagged: a mid-write scan, or `apply` between its swap and its counter updates.
 pub static MISMATCH_NO_STALE_KEY: AtomicU32 = AtomicU32::new(0);
-/// Drift episodes: a slot whose recorded key differed from its live key
-/// for `CONFIRM_TICKS` straight, same pair of keys throughout — a
-/// transition no re-account followed. Counted once per episode.
+/// A slot lagged the same key pair for `CONFIRM_TICKS`. Counted once per episode.
 pub static DRIFT: AtomicU32 = AtomicU32::new(0);
 pub static AUDITS: AtomicU32 = AtomicU32::new(0);
 
@@ -25,21 +20,16 @@ const CONFIRM_TICKS: u64 = 100_000; // 10 ms at 10 MHz
 static SINCE: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 static PAIR: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 
-/// Whether any slot's recorded key differs from its live key right now.
 pub(super) fn any_stale_key() -> bool {
     (0..MAX_TASKS).any(|i| unsafe { HIST_KEY[i].load(Ordering::Relaxed) != hist_key_of(i) })
 }
 
-/// Per-tick drift audit (called from the tick's `reap_stamped_sleepers`).
 pub(super) fn audit_tick(now: u64) {
     AUDITS.fetch_add(1, Ordering::Relaxed);
     for i in 0..MAX_TASKS {
         let rec = HIST_KEY[i].load(Ordering::Relaxed);
         let live = unsafe { hist_key_of(i) };
-        // A timer wake of this slot in progress on another hart is
-        // between its state CAS and its re-account: every hart programs
-        // the same nearest deadline, so ticks land in that window
-        // together. Not drift.
+        // A timer wake on another hart sits between its state CAS and its re-account. Every hart programs the same deadline, so ticks land in that window together.
         let waking = super::timer_sleepers::inflight(i);
         if rec == live || waking {
             SINCE[i].store(0, Ordering::Relaxed);

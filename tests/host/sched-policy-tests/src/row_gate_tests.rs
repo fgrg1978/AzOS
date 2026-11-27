@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/core/sched/src/row_gate.rs`: the live-instance count of a topology
-//! row, which a spawn, a row-changing exec and a fork child all draw on.
-//!
-//! * `a_fork_child_is_refused_past_its_rows_instances`: a row with
-//!   `instances = 2` holds a parent, takes one fork child, and refuses the
-//!   next; the exit of one gives the place back. Canary
-//!   `fork-row-instance-canary` (a fork child is never refused): red.
-//! * `a_row_with_one_instance_takes_no_fork_child`: the default row (1).
-//!   Same canary.
-//! * `a_row_that_never_counted_refuses_closed`: no recorded cap is no room.
-//!
-//! The wiring in `process.rs` (claim before the child exists, the child's row
-//! recorded, the release on each failure exit) is read from its source by
-//! `tests/host/syscall-tests` (`the_fork_claims_its_row_and_gives_it_back`).
+//! `instances = 2` holds a parent, takes one fork child, and refuses the next. The exit of one gives the place back. Canary `fork-row-instance-canary` (a fork child is never refused): red.
+//! Same canary: the default row (1) takes no fork child.
 
 use crate::row_gate::*;
 

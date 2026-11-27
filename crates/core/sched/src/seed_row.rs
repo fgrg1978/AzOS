@@ -1,19 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The topology row each task was seeded from, per pool slot. The spawn and
-//! fork paths record it; the capability layer and the effect gate's envelope
-//! probe read it, so it sits below both.
+//! Per pool slot, tagged with the TID so a reused slot cannot answer for the previous task.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::task::MAX_TASKS;
 
-/// Per pool slot: `tid << 32 | (row index + 1)`, 0 for none. Tagged with the
-/// TID so a reused slot never answers for its previous occupant.
+/// `tid << 32 | (row + 1)`. Zero means none.
 static ROW: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 
-/// Remember that `tid` was seeded from topology row `row` (an index into
-/// `Topology::tasks`).
 #[inline]
 pub fn record_row(tid: u32, row: usize) {
     if let Some(idx) = crate::idx_for_tid(tid) {
@@ -21,9 +16,7 @@ pub fn record_row(tid: u32, row: usize) {
     }
 }
 
-/// The seed row recorded for the process on slot `from`
-/// (its leader's) moves to slot `to`, which now holds the process's TID
-/// `tid` (an exec from a thread that was not the leader).
+/// Exec of a non-leader: the leader slot's row moves only if it still names `tid`.
 #[inline]
 pub fn hand_over(from: usize, to: usize, tid: u32) {
     if from >= MAX_TASKS || to >= MAX_TASKS {
@@ -35,7 +28,6 @@ pub fn hand_over(from: usize, to: usize, tid: u32) {
     }
 }
 
-/// The row `tid` was seeded from, if it was.
 #[inline]
 pub fn row_of(tid: u32) -> Option<usize> {
     let idx = crate::idx_for_tid(tid)?;

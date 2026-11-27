@@ -1,25 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! libFuzzer target: the ELF loader's header walk and per-segment checks.
-//!
-//! **What is real.** `elf_bounds.rs` (`crates/core/image/src/`) is pulled in
-//! unchanged (`#[path]`), and it holds
-//! everything `load_elf_into` (`process.rs`) decides from an image's bytes:
-//! `parse_header`, the program-header walk `SegWalk` (segment bounds, page
-//! sharing, the executable-headers rule, the entry point, the ABI note and the
-//! stack request) and `page_copy`, the per-page copy arithmetic. The loader maps
-//! pages through `vmm`/`pmm`, which do not build on the host, so only that
-//! mapping is left out. Each input runs under the machine types of all three
-//! ISAs and with the executable-headers rule on and off.
-//!
-//! Properties asserted for every accepted segment:
-//!  * every byte the copy loop would read lies inside the blob and inside
-//!    the segment's own `[p_offset, p_offset + p_filesz)`, and no copy is skipped;
-//!  * every page written lies in `[guard_limit, low_max)`;
-//!  * the segment's pages never start below the previous segment's end page
-//!    by more than the one page the loader deliberately shares;
-//!  * an accepted entry point lies in the file-backed part of an R-X segment,
-//!    inside the window, and has its ISA's instruction alignment.
+//! Header walk and per-segment checks from `elf_bounds`. Page mapping stays out: `vmm` and `pmm` do not build on the host. Each input runs on all three ISAs, with the executable-headers rule on and off.
+//! An accepted segment's copy stays inside the blob and `[p_offset, p_offset + p_filesz)`, and its pages stay in `[guard_limit, low_max)`. Pages overlap the previous segment by at most the one page the loader shares. An entry point lies in the file-backed part of an R-X segment, aligned for its ISA.
 #![no_main]
 
 #[allow(dead_code)]

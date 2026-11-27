@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `Cap<Thread>`: the handle `SYS_THREAD_CREATE` gives its caller for the
-//! thread it made (`ty::THREAD`), and the call that takes one,
-//! `SYS_IPC_REPLY_DELEGATE`.
-//!
-//! The resource is the thread's task id, which ring 3 never sees. A handle
-//! resolves only while that task lives, is not ending, and belongs to the
-//! holder's process: a thread that ended answers `CapStale` before anyone
-//! closes the slot. Task ids repeat only after the 32-bit counter wraps
-//! (`azos_sched::scheduler::NEXT_TID`), and the process check bounds what a
-//! handle kept across a wrap could name to a thread of the holder's own
-//! process, which shares its table and address space anyway.
+//! The resource is the task id, which ring 3 never sees. A dead or foreign thread answers `CapStale` before the slot is closed.
+//! After the 32-bit TID wrap, the process check limits a stale handle to a thread that already shares this table.
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
@@ -20,9 +11,7 @@ use azos_ipc::fastcall::{self, Delegated};
 
 use crate::invoke::{class_op, errno_cap};
 
-/// Give `me`'s table a handle to its new thread `thread`: `WRITE`, no `DUP`
-/// and no `TRANSFER`, so it neither multiplies nor leaves the process. `None`
-/// when the table is full.
+/// `None` when the table is full.
 pub(crate) fn mint(me: u32, thread: u32) -> Option<CapHandle> {
     // Canary `thread-cap-read-only-canary`: the handle carries no right to
     // delegate; `thread-cap-transferable-canary`: it may be copied and moved.

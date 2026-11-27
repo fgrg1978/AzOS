@@ -1,45 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The per-priority ready queues: intrusive doubly linked FIFO lists.
-//!
-//! **Why lists (NRCPUS-FLEET-AREA).** The queues were rings of
-//! `MAX_TASKS` slots each, `NUM_PRIORITIES` of them per CPU: `32 x MAX_TASKS`
-//! words a CPU, so that any one queue could hold every task. That is 1 MiB of
-//! each fleet CPU's per-CPU area (4096 tasks) and 64 MiB at 64 CPUs, for at
-//! most `MAX_TASKS` entries in the whole system: a task is in at most one
-//! queue at a time (the `queued` claim). A list needs one link per
-//! TASK, not per queue slot: a single `MAX_TASKS`-long link array shared by
-//! every queue of every CPU, plus three words per queue. Linux does the same
-//! (`sched_entity.run_node` / `rt_rq` lists threaded through the task).
-//!
-//! **Doubly linked, naming the list.** The fair pick and a priority change take
-//! a known task out of the middle with interrupts masked, under a queue a user
-//! can fill: [`ReadyList::remove`] reads that task and its two neighbours, for
-//! any length. Its [`Link`] says which list holds it, because a removal is also
-//! how a caller asks whether the task is there (`cpu_remove_anywhere`).
-//!
-//! **Encoding.** Every stored value is the slot itself, and a list ends at
-//! its `count`, not at a sentinel link: `head`, `tail` and the last member's
-//! link mean something only while `count > 0`. So an all-zero `ReadyList`
-//! (count 0) is the empty list (the per-CPU areas are zeroed), and no
-//! operation spends an instruction on a `+ 1`/`- 1` or on clearing a link.
-//! `links[i].next` is the successor of slot `i` in whichever list holds it,
-//! `prev` its predecessor, meaningful unless `i` is the head. Every stored value
-//! is read sign-extended (see [`rd`]), so one `< links.len()` compare
-//! range-checks it. With `slot + 1` links, a
-//! zero-terminated pop and zero-extended reads, a context switch paid +12
-//! instructions for lists over the rings they replaced (vsbench ctxsw-loaded,
-//! riscv64 -icount, 532 -> 544); these three changes removed that.
-//!
-//! **Concurrency.** Every mutation runs under the owning CPU's lock; the
-//! atomics are `Relaxed` for the same reason the ring's were (shared `&`
-//! without aliasing UB), not for lock-free readers. A reader walks under the
-//! same lock. Every walk is bounded by `count` and by `links.len()`, and stops
-//! at an out-of-range link, so a broken invariant ends a walk instead of
-//! looping or indexing out of bounds.
-//!
-//! Pure (`core` only), pulled into `tests/host/sched-wake-tests` with
-//! `#[path]`: the scheduler itself cannot run on the host.
+//! Intrusive doubly linked FIFO per priority. One link array for every queue. A task is in at most one queue. [`Link`] names its list, so a removal also answers whether the task is there.
+//! Stored values are slot ids. A list ends at `count`, not a sentinel, so an all-zero list is empty. `head`, `tail` and the last link mean something only while `count > 0`. Values are read sign-extended ([`rd`]), so one `< links.len()` compare range-checks them.
+//! Every mutation runs under the owning CPU's lock. The atomics are `Relaxed` because the references are shared, not because a reader is lock-free. A walk stops at `count`, at `links.len()`, or at an out-of-range link.
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 

@@ -1,66 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The sampling profiler, kernel side (Kconfig `PROFILER`, trace class
-//! `prof`; the walker, the record format and the reader are
-//! `azos_trace::prof`).
-//!
-//! # The tick
-//!
-//! The scheduler tick of each ISA calls [`on_tick`] with what it knows of
-//! the code it interrupted (its PC, frame pointer, stack pointer, and
-//! whether it ran in user mode). While the `prof` class is switched on, every
-//! `PROFILER_TICK_DIV`-th tick on a CPU walks the interrupted frame-pointer
-//! chain and writes one sample (a header record and the frames, two to a
-//! record) into the CPU's trace ring. With the class off, or `PROFILER` off,
-//! the hook is the trace mask's test or nothing at all: [`azos_trace::prof_on`]
-//! folds to `false` and the closure is never built.
-//!
-//! The tick runs with interrupts masked, so a sample's records follow one
-//! another on the ring; no lock is taken and nothing is allocated, which is
-//! why the user stack is read through its page table without committing a
-//! missing page ([`azos_mm::vmm::translate_user_readable_nofault`]) rather
-//! than through `copy_from_user`.
-//!
-//! # The PMU's sampling counter
-//!
-//! With Kconfig `PROFILER_PMU` a CPU whose PMU can interrupt on an overflow
-//! ([`azos_arch_api::Pmu::sample_arm`]) samples every `PROFILER_PMU_PERIOD`
-//! core cycles instead: its tick arms the counter the first time it sees the
-//! class on and takes no sample of its own from then on, and the PMU
-//! interrupt ([`on_overflow`]) samples exactly as the tick does, without
-//! `PROFILER_TICK_DIV`, and re-arms. Once the class is off, the next overflow
-//! disarms the counter, so a profiler that is off arms nothing. The PMU
-//! interrupt is maskable on every ISA (x86_64 included, see
-//! `azos_arch::pmu`), so the trace ring sees the tick's discipline.
-//!
-//! # Real-time CPUs
-//!
-//! A real-time CPU ([`azos_sched::cpu_is_real_time`]: `isolcpus`, a band
-//! task or an admitted reservation) is never armed, and a counter whose CPU
-//! became one disarms at its next overflow: the interrupt and its walk are
-//! jitter the CPU's reservations did not budget for. Its tick, which runs
-//! anyway, records the interrupted PC only ([`Origin::RtTick`], no walk), so
-//! `tracectl profile` shows where the CPU was and that its samples were
-//! refused.
-//!
-//! # Which stack
-//!
-//! A kernel-mode sample is bounded by the stack it was taken on: the
-//! interrupted stack pointer up to the top of the running task's kernel stack,
-//! or of this CPU's interrupt stack. A stack pointer on neither (the boot
-//! stack, early boot) walks nothing and records only the PC (`no-stack`).
-//! A user-mode sample is bounded by the interrupted user stack pointer and
-//! the user stack's size, below the top of the user address space.
-//!
-//! # A fatal trap or panic
-//!
-//! [`backtrace`] prints the panicking CPU's own call chain with the same
-//! walker, from the panic handler and from [`crate::panic::halt_report`] (the
-//! tail every fatal trap shares). The trap entry does not touch the frame
-//! pointer, so the chain runs through the handler into the code that
-//! faulted: its callers appear, the faulting function itself is the `sepc` /
-//! `elr` / `rip` the handler already prints. The addresses are for
-//! `addr2line -f -e <kernel ELF>`.
+//! Sampling profiler. Every `PROFILER_TICK_DIV`-th tick walks the interrupted frame-pointer chain into the CPU's trace ring. The tick is interrupt-masked and allocates nothing, so a user stack is translated without faulting in a missing page.
+//! `PROFILER_PMU` samples every `PROFILER_PMU_PERIOD` cycles instead. The tick arms the counter and stops sampling. The overflow re-arms. Class off: the next overflow disarms, so an idle profiler arms nothing.
+//! A real-time CPU is never armed. The walk is jitter its reservations did not budget. Its tick records the PC only (`Origin::RtTick`).
+//! A kernel sample stays inside the interrupted kernel or interrupt stack. Anywhere else records the PC and walks nothing. [`backtrace`] uses the same walker. Trap entry leaves the frame pointer, so the chain runs through the handler. The faulting PC is the `sepc`, `elr` or `rip` already printed.
 
 use azos_arch::Pmu as _;
 use azos_trace::prof::{self, Layout, Origin, Stop, Walk, MAX_DEPTH};
@@ -184,8 +127,6 @@ fn sample(i: Interrupted, cpu: usize, origin: Origin) {
     });
 }
 
-// ── Kernel stacks ───────────────────────────────────────────────────────────
-
 /// The stack `sp` is on, as `(sp, top)`: the running task's kernel stack, or
 /// this CPU's interrupt stack. `None` when it is neither.
 fn kernel_stack(sp: usize, cpu: usize) -> Option<(u64, u64)> {
@@ -246,8 +187,6 @@ fn walk_kernel(i: &Interrupted, cpu: usize, out: &mut [u64]) -> Walk {
     }
 }
 
-// ── The user stack ──────────────────────────────────────────────────────────
-
 /// A return address into user code: above the null page, below the top of the
 /// user address space.
 fn user_text(a: u64) -> bool {
@@ -274,8 +213,6 @@ fn walk_user(i: &Interrupted, out: &mut [u64]) -> Walk {
     let hi = lo.saturating_add(azos_limits::USER_STACK_MAX_BYTES as u64).min(azos_sched::process::USER_STACK_TOP as u64);
     prof::walk(&LAYOUT, i.pc as u64, i.fp as u64, lo, hi, user_text, read_user, out)
 }
-
-// ── A fatal trap or panic ───────────────────────────────────────────────────
 
 #[cfg(target_arch = "riscv64")]
 macro_rules! regs {

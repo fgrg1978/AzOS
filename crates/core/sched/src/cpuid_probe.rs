@@ -1,25 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `current_cpu_id()` cross-check (feature `cpuid-probe`; gate only).
-//!
-//! `current_cpu_id()` reads a register the boot code parks the hart id in:
-//! `tp` on riscv64 (an ordinary GPR) and `TPIDR_EL1` on aarch64. This module
-//! re-derives the id from a source that register cannot reach and counts
-//! every disagreement, at EVERY call of `current_cpu_id()` once [`arm`] ran:
-//!
-//! - riscv64: the id word 4 bytes below this hart's `stvec` slot (a per-hart
-//!   CSR U-mode cannot write; the boot hart's is slot 0) — the very
-//!   derivation `trap_entry.S` uses for K-C16;
-//! - aarch64: the logical CPU `azos_percpu` maps this PE's `MPIDR_EL1`
-//!   affinity to (`usize::MAX` for an affinity the map lacks).
-//!
-//! It also counts accessor reads (`scheduler::on_this_hart`: every `current_*`
-//! reader of the running task) that finished on a hart other than the one
-//! whose slot they loaded (a lie, or a migration between the id read and the
-//! load: the one an earlier reading needed; the window now masks
-//! interrupts, so only a lie counts). Nothing here
-//! prints from the hot path: a mismatch only bumps counters and keeps its
-//! first sample, read back by [`snapshot`].
+//! Cross-check of `current_cpu_id()` (feature `cpuid-probe`, gate only). The id register is `tp` on riscv64 and `TPIDR_EL1` on aarch64. Once [`arm`] ran, every call is checked against a source that register cannot reach.
+//! riscv64: the id word 4 bytes below this hart's `stvec` slot (the boot hart's is slot 0). aarch64: the logical CPU `azos_percpu` maps this PE's `MPIDR_EL1` affinity to (`usize::MAX` when the map lacks it).
+//! Accessor reads that finish on a different hart are counted too. Interrupts are masked across the window, so a migration cannot explain it. A mismatch only bumps counters. [`snapshot`] reads the first sample.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -44,10 +27,7 @@ pub fn hw_cpu_id() -> usize {
         let stvec: usize;
         // SAFETY: reading a CSR has no side effect.
         unsafe { core::arch::asm!("csrr {}, stvec", out(reg) stvec, options(nostack, nomem)) };
-        // SAFETY: `arm()` runs after the boot hart installs its
-        // `trap_hart_vectors` slot (`trap_init`) and every secondary installs
-        // its own in boot.S before any Rust; each carries its id word at -4,
-        // mapped readable.
+        // SAFETY: `arm()` runs after the boot hart installs its `trap_hart_vectors` slot, and every secondary installs its own in boot.S before any Rust. Each carries its id word at -4, mapped readable.
         let word = unsafe { core::ptr::read_volatile(((stvec & !3) - 4) as *const i32) };
         word as usize
     }
@@ -65,7 +45,6 @@ pub fn hw_cpu_id() -> usize {
     }
 }
 
-/// Called by `current_cpu_id()` with the id it is about to return.
 #[inline(always)]
 pub fn observe(id: usize) {
     if !ARMED.load(Ordering::Relaxed) {
@@ -86,8 +65,7 @@ fn mismatch(id: usize, hw: usize) {
     let _ = FIRST.compare_exchange(u64::MAX, sample, Ordering::Relaxed, Ordering::Relaxed);
 }
 
-/// An accessor read `cpu`, then that hart's slot: counts the calls that are
-/// no longer on hart `cpu` once the load is done.
+/// An accessor read `cpu`, then that hart's slot. Counts calls that are no longer on hart `cpu` once the load is done.
 #[inline(always)]
 pub fn note_accessor(cpu: usize) {
     if ARMED.load(Ordering::Relaxed) && hw_cpu_id() != cpu {
@@ -106,14 +84,11 @@ pub fn snapshot() -> (u64, u64, Option<(u32, u32)>, u64) {
     )
 }
 
-/// The boot hart at the old fork-probe position: secondaries are running
-/// tasks, this hart has never scheduled. Reads `current_cpu_id()` and
-/// `current_user_pt()` `iters` times; returns `(wrong id, nonzero user_pt)`.
-/// Either count above zero is the anomaly.
+/// The boot hart has never scheduled, and secondaries are running tasks. Reads `current_cpu_id()` and `current_user_pt()` `iters` times. Returns `(wrong id, nonzero user_pt)`. Either count above zero is the anomaly.
 pub fn boot_hart_hammer(boot_id: usize, iters: u32) -> (u32, u32) {
     let (mut wrong, mut pt) = (0u32, 0u32);
     for _ in 0..iters {
-        // percpu-hint: gate probe on the boot hart before it schedules: it does not move
+        // percpu-hint: the boot hart has not scheduled, so it does not move.
         if crate::smp::current_cpu_id() != boot_id {
             wrong += 1;
         }
@@ -124,18 +99,8 @@ pub fn boot_hart_hammer(boot_id: usize, iters: u32) -> (u32, u32) {
     (wrong, pt)
 }
 
-/// Canary (`cpuid-probe-canary`; gate only): make the id register lie on
-/// purpose. For each other hart `c`, with interrupts off: `tp` /
-/// `TPIDR_EL1` := `c`, read `current_user_pt()`, and when that finds a user
-/// page table, call fork exactly as the old fork probe did (kernel context,
-/// zeroed `sepc`/`user_sp`/registers). Restores the register before
-/// interrupts come back on. Run on the boot hart at the old fork-probe
-/// position and from a kernel task once user tasks exist.
-///
-/// What it proves: if `current_cpu_id()` lied, the probe observes the
-/// mismatch, and the old fork probe would have printed the CHILD'S TID
-/// (>= 1) — never `rc=0`, which `fork` cannot return to its caller.
-/// Returns `(c, user_pt, fork rc)` for the first hart whose slot had one.
+/// Canary (`cpuid-probe-canary`, gate only): make the id register lie. For each other hart `c`, interrupts off, set `tp` / `TPIDR_EL1` to `c`, read `current_user_pt()`, and if that is a user page table call fork in kernel context with zeroed `sepc`, `user_sp` and registers. Restore the register before interrupts return.
+/// If `current_cpu_id()` lied, the probe observes the mismatch, and fork's caller would see the child's TID (>= 1), never `rc=0`. Returns `(c, user_pt, fork rc)` for the first hart whose slot had one.
 #[cfg(feature = "cpuid-probe-canary")]
 pub fn poison_and_fork(ncpu: usize) -> Option<(usize, usize, i64)> {
     use azos_arch::Interrupts;

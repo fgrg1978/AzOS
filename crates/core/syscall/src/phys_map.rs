@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Physical ranges lent to the calling task: a device's register window, a ring
-//! page, the per-task vDSO page.
-//!
-//! Each is a record of the task's address space (`azos_mm::pager::reserve_phys`),
-//! placed in the mmap area like a shared object, with its leaves made after the
-//! record: a failure to map releases the record, which takes the leaves done
-//! with it, and the space's end clears them without freeing a frame. The
-//! caller owns the range. Ring 3 cannot `munmap` or `mprotect` one (the pager
-//! refuses a physical range), so the owner's release is the only way out.
+//! Physical ranges lent to the calling task: a device window, a ring page, the per-task vDSO page. Each is a `reserve_phys` record in the mmap area. Leaves are made after the record, so a failed map releases the record and the leaves with it. Ending the space clears them without freeing a frame.
+//! Ring 3 cannot `munmap` or `mprotect` a physical range. The owner's release is the only way out.
 
 use azos_arch::PAGE_SIZE;
 use azos_arch_api::MemType;

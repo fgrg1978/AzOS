@@ -1,23 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the kernel-hosted `LinkKey` interface (U06-9, an endpoint op
-// since D6 part A) -- `crates/core/syscall/src/link_key.rs::Server`.
-//
-// The server lives at THIS crate's root (`crate::link_key`, pulled in with
-// `#[path]` by `lib.rs`, the same way `crate::motor_cmd` is: it names
-// `crate::handlers::{E_CONTAINED, note_typed_denial_for}`, both `pub(crate)`,
-// so it has to sit where `mod handlers` is a sibling rather than a parent).
-// This file is included inside `mod handlers { .. }` in `lib.rs` like every
-// other guard file in this crate, and reaches the server under test through
-// the full path `crate::link_key::...`.
-//
-// Three outcomes: (a) a holder of `READ` gets the link's static key, derived in
-// the kernel, never the board key itself; (b) a caller without `READ` is refused
-// before the hook ran; (c) an absent or all-zero key is `NOT_READY` and no byte
-// of it leaves. The node identity (`node_key`) needs
-// `READ` like the other ops; what keeps the rows that only need it from the
-// seed is the capability's op mask, tested end to end at the bottom (the
-// resolve, `khost::admit`, the generated client).
+// READ returns the link's static key, never the board key. No READ is refused before the hook. An absent or all-zero key is NOT_READY and no byte leaves. `node_key` needs READ. The op mask is what keeps seed-only rows out.
 
 use super::harness::serial;
 use azos_abi::cap::CapPerms;

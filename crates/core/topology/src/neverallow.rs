@@ -1,25 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `neverallow`: grants no topology may make, whatever its file says.
-//!
-//! SELinux's lesson. An allow rule is data the policy author writes; a
-//! `neverallow` rule is an assertion about all of that data, checked when the
-//! policy is built, so a later edit that opens a hole is refused instead of
-//! shipped. Here the data is the signed topology (`CAPS.TOM`), and the
-//! assertions are the table [`RULES`]. They are checked
-//!
-//! * by [`Topology::admission_check`](crate::Topology::admission_check), so by
-//!   every path that installs a topology: the signed candidate (refused, the
-//!   kernel falls back to the built-in one or halts as Kconfig
-//!   `TOPOLOGY_SOURCE` says), the built-in topology (the board halts), the
-//!   host emitter `topo_emit` and `load_signed`;
-//! * by `make check-neverallow` (`tools/lint/check_neverallow.py`), which builds
-//!   the topology of every preset and runs [`check`] on it with the option
-//!   forced on.
-//!
-//! A refusal is [`AdmissionError::Neverallow`](crate::AdmissionError), and the
-//! kernel writes a decision record for it (`azos_decision::Rule::Neverallow`):
-//! the rule, the row, the kind of the grant that matched.
+//! Grants no topology may make, whatever its file says. [`Topology::admission_check`](crate::Topology::admission_check) refuses a hit. The decision record is the rule, the row, and the kind.
 //!
 //! # The rules
 //!
@@ -41,24 +22,8 @@
 //! | `linux-row-native-only` | a row of a non-native class (a personality process, a foreign driver server) that acts as an agent |
 //! | `projection-endpoint-reserved` | a grant on a projection endpoint (`endpoint.proj-*`) |
 //!
-//! # Exceptions
-//!
-//! A rule's exception names who may hold the listed grants despite the rule
-//! (a kind and a target each, [`Permit`]) and why, in [`Rule::exceptions`]:
-//! a row by its name, or the rows of a role ([`Holder`]). It lives in this
-//! table, in the kernel image, which the kernel's own signature chain covers;
-//! a topology file cannot add one. An exception excuses those grants of that
-//! holder from that rule and nothing else: the same row holding another
-//! motor, or another kind of actuator, is refused like any other row's. Every
-//! exception states why, and a host test refuses an empty reason. Adding one
-//! is a reviewed change to this file, not a line in a topology.
-//!
-//! A role exception differs in one way: which rows have the role is the
-//! topology's word (`auditor = true`, [`TaskSpec::auditor`]). The signed
-//! topology is the device owner's, who is the one to certify an auditor; a
-//! package's row may take the role only under a signer the owner certified
-//! (`azos_pkg::admit`, before this table is consulted). So a row still cannot
-//! vouch for itself: its signer, or the owner, vouches for it.
+//! An exception lives in this table, in the kernel image. A topology file cannot add one. It excuses those grants of that holder from that rule only.
+//! A role (`auditor = true`) is the topology's word. A package row takes it only under a signer the owner certified, before this table. A row cannot vouch for itself.
 
 use azos_abi::cap::{CapKind, CapPerms};
 

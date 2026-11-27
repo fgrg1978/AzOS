@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The freezer's rule (`crates/core/sched/src/freeze_rule.rs`): what a task
-//! of a frozen row does at its return to user mode.
+//! What a task of a frozen row does at its return to user mode.
 
 use crate::freeze_rule::*;
 
@@ -31,8 +30,6 @@ fn a_thawed_row_runs() {
     assert_eq!(decide(UI, Cause::None, &sources(), &set(&[UI])), Verdict::Run);
 }
 
-/// Only the wake its source declares thaws: the button's event, the timer
-/// row's own timer.
 #[test]
 fn source_wake_thaws_its_set() {
     let s = sources();

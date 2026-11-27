@@ -1,133 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The IPC fast path (Kconfig `IPC_FASTPATH`, Chain E stage a).
+//! A register-form call or reply-and-accept whose peer is parked is finished here, after the filter and before the syscall table.
+//! `None` sends the call on with nothing done. The handoff goes through `ipc_fast_handoff`, so the switch work is not skipped.
 //!
-//! A register-form call (`SYS_IPC_CALL` with `a1 == 0`) or reply-and-accept
-//! (`SYS_IPC_REPLY_ACCEPT`) whose peer is parked in the matching
-//! wait is finished here, from the trap entry, after the syscall filter and
-//! before the syscall table. The kernel's shared trap layer
-//! (`kernel/src/trap/kernel.rs`: the lean entry's IPC branch and `dispatch`)
-//! calls [`entry`] on every ISA, with the trap frame behind [`IpcRegs`] (one
-//! impl per ISA: riscv64 `EcallRegs`, aarch64 `SvcRegs`, x86_64
-//! `SyscallRegs`); `None` sends the call on to the table exactly as before,
-//! with nothing done.
-//!
-//! # What is skipped, and why that is safe
-//!
-//! The ordinary call queues its record on the endpoint, wakes the server,
-//! and the server's accept takes the record off the queue; the ordinary
-//! reply publishes the answer, looks for a next call, and the client's
-//! collect retry loop finds the answer. Here, with the peer known to be
-//! parked in exactly that wait:
-//!
-//! * the call writes its record straight to ACCEPTED (what the accept would
-//!   leave) and deposits its handle in the server's per-task-slot word, under
-//!   the endpoint's lock and only after the server is claimed, so a claim that
-//!   fails leaves nothing written and the server cannot run before the
-//!   deposit is visible to it. The server's accept, wherever it resumes, takes
-//!   the deposit before it looks at the queues: no queue, no ready mask, no
-//!   `take_ep`. The record's tags are the same as the ordinary path's, so a
-//!   server's death or the endpoint's destruction completes the call exactly
-//!   as it completes an accepted one;
-//! * the reply is the ordinary reply's record work, taken only when the
-//!   server has no other call queued (so the ordinary path would also block it
-//!   for the next one) and the client is claimed under the same lock hold;
-//! * both then hand off through the scheduler's own direct switch
-//!   (`ipc_fast_handoff`: the wake's bookkeeping, `ipc_direct::allowed`, the
-//!   state-word CASes, `wait_reason`, `context_saving`, the K-C24 rescue,
-//!   `set_current_task`, `tp`, `CURRENT_TID/PRIO`, `asid::prepare_switch`,
-//!   `qsbr::switch`, lockdep, the histogram and every observability hook of
-//!   that switch), so nothing the switch does is skipped;
-//! * a resumed side that does not find what it was woken for (a drained
-//!   endpoint, a spurious wake, a slow-path wake) goes on in the ordinary
-//!   code at the same point the ordinary path would be.
-//!
-//! Preconditions (otherwise the ordinary path, unchanged): four words and no
-//! capability to move (`a5 == 0`); the destination resolves (a refusal is
-//! answered `-1` here, as the arm answers it, so the denial is recorded
-//! once; a call refused after that goes on in the arm's own code from the
-//! resolved destination, not from the top); the server is not the caller,
-//! not exiting, and its call edge is lazy
-//! (see below); the peer is parked (`Blocked` on exactly the reason the ordinary
-//! wake would match, no stamp, saved); no call is queued on the endpoint or
-//! for the server anywhere; the caller's record is free; preemption is enabled
-//! and no forced stop is pending for the current task; the runtime canary
-//! `ipc-force-slow` is not armed.
-//!
-//! A call lends its priority through a wait-graph edge. The fast call records the caller's edge
-//! exactly as the ordinary call does, before the call is published
-//! (`blocked_on`, the lazy flag, the fence: `waitgraph::block_on_quiet`), and
-//! only when the edge stays lazy: the caller is not more urgent than the
-//! server, carries no boost, and the server is blocked on nothing (no chain
-//! to carry, no cycle to check), so the graph lock is not taken (but, as by
-//! the ordinary call, to set a server slot's call node owner, once per
-//! slot). Any other call (one that boosts, a chain) takes the ordinary
-//! path, which lends through the lock. The runtime canary
-//! `ipc-call-no-edge` leaves the fast call without an edge as it leaves the
-//! ordinary one. The record
-//! keeps the edge's token, so the reply, the drain, the collect and the
-//! abandon retire it as they retire an ordinary call's; the fast reply
-//! answers only a call whose edge is still lazy (one a walk materialized
-//! boosts its server, and its reply takes the ordinary path) and retires it
-//! before the caller runs.
-//!
-//! Compiled out ([`ENABLED`] false): without the endpoint queues, with
-//! `pifast-donation-canary` (the donation rule is what condition 8 checks),
-//! `kheap-census` (the dispatch's per-syscall census) and `ipc-trace` (the
-//! arms' trace lines), and without `sched-ipc-affinity`.
-//!
-//! # Resume points (Kconfig IPC_FASTPATH_RESUME, Chain E commit 9)
-//!
-//! A side that blocks in the hand-off returns, when it runs again, through
-//! the hand-off, this module, the ISA's dispatch and trap handler to the
-//! syscall exit: five epilogues and the exit's checks, on every resume, for
-//! a syscall whose answer the peer that woke it already holds. So a side
-//! that blocks in the hand-off leaves a resume point
-//! ([`IpcRegs::resume_point`]: its trap frame and its ISA's resume stub,
-//! which leaves through the syscall exit its entry took). The fast path that
-//! claims it next, on the other side, finishes its syscall for it under the
-//! endpoint lock, as seL4's fast path does: the call or the answer goes
-//! straight into the peer's registers ([`IpcRegs::finish_at`], with the
-//! exit's own frame step) instead of through the deposit or the record
-//! (`ep_queue`'s `Claim::hand_call` / `hand_reply`), and the peer's saved
-//! context is pointed at the stub (the scheduler's `ipc_fast_start_at`), so
-//! whichever switch runs it next starts it at its exit. What the unwound
-//! resume did, and where it is now:
-//!
-//! * `finish_switch` (the reap of a Zombie the switch left, `ctx-probe`'s
-//!   check): the stub's call of the scheduler's `azos_ipc_fast_exit`, when
-//!   the switch left a Zombie (always, in a build with `ctx-probe`);
-//! * the hand-off's `restore(irq)` (and `block_current`'s, when the hand-off
-//!   enqueued its peer and slept in the scheduler): nothing; the exit
-//!   restores the frame's interrupt state, which is ring 3's;
-//! * the census steps of that return path (`switch-census`'s
-//!   `after_switch`, `ipc-census`'s `BLOCK_SLEPT`): resume points are
-//!   compiled out with either;
-//! * the spend of the point (the scheduler's, on the hand-off's return):
-//!   the claim took it;
-//! * the server's take of the deposit / the caller's collect and the record's
-//!   free, and the register writes: the hand-over, under the lock, which
-//!   leaves the record exactly as the take or the collect would (a call
-//!   with a donation is answered through the record, its collect returns it);
-//! * the dispatch's return and the handler's: nothing (they pass the result);
-//! * the syscall's exit work: the result and the pc step (riscv64) by
-//!   [`IpcRegs::finish_at`]; the exit tracepoint, a Linux task's signal work
-//!   and an exec hand-off are each a reason not to finish the syscall at the
-//!   claim (tracing on, signal work pending, the task's exec slot set: it
-//!   then resumes where it blocked); lockdep's no-lock check:
-//!   `azos_ipc_fast_exit`, always, in a build with lockdep; `swcensus`'s
-//!   exit step: compiled out with it (above); QSBR's exception boundary: nothing without RCU_NOCBS_CPUS
-//!   ([`RESUME`] is false with it); the `lat-trace` exit hook: the ISA leaves
-//!   no point under `lat-trace`;
-//! * the exit itself: the same instructions, entered from the stub, with no
-//!   address-space write (the switch made it).
-//!
-//! Neither path checks a pending kill or `need_resched` at a syscall's
-//! exit: a forced stop ends a task at its killable waits and at the timer
-//! tick from user mode, and the reschedule is the interrupt return's. Every
-//! other resume of a task that left a point (a drain, a kill, an ordinary
-//! call or reply, the scheduler) finds its context as it saved it, returns
-//! where it blocked and spends the point, as before.
+//! The deposit is written under the endpoint lock, and only after the server is claimed. A failed claim leaves nothing written.
+//! The fast edge is recorded only while it stays lazy. Any other call takes the ordinary path.
+//! Runtime canary `ipc-force-slow` is not armed.
+//! Runtime canary `ipc-call-no-edge` leaves the fast call without an edge as it leaves the ordinary one.
+//! `pifast-donation-canary`: the donation rule is what condition 8 checks.
+//! A side that blocks in the hand-off leaves a resume point. The next claim finishes its syscall under the endpoint lock.
+//! Tracing, pending signal work, or an exec slot set are reasons not to finish at the claim. A kill is not checked at this exit.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

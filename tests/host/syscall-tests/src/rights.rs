@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Rights S3 at the syscall: `TRANSFER` is the right to give a capability to
-// another Domain, `MAP` the right to have a region in an address space
-// (`SYS_MO_MAP` of a `Cap<Shm>`; `READ` alone no longer maps).
-//
-// Driven through the pulled handlers as ring-3 callers with their own
-// capability tables and real page tables, as `typed_ipc.rs` does; the last test
-// audits the grants of the default topology, which is what the services'
-// flows (the name server's lend, the introspection tool's map) stand on.
-//
-// A child module of `handlers` (`mod rights { use super::*; include!("rights.rs"); }`).
+// `TRANSFER` gives a capability away. `MAP` puts a region in an address space. `READ` alone does not map.
 
 use super::harness::serial;
 use crate::ipc_handlers::*;

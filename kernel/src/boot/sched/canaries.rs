@@ -3,64 +3,52 @@
 
 #[inline(always)]
 pub(in crate::boot) fn install_ipc_runtime() {
-    // Runtime canary: a dead server's in-service calls are never
-    // completed with PeerDied.
+    // Runtime canary: a dead server's in-service calls are never completed with PeerDied.
     if canary!("ipc-no-peer-died") {
         azos_ipc::ep_queue::canary_no_peer_died();
     }
     if canary!("port-calls-none") {
         azos_ipc::ep_queue::canary_port_calls_none();
     }
-    // Chain E stage a runtime canary: the IPC fast path (Kconfig
-    // IPC_FASTPATH) is off, every call takes the ordinary path (ktest
-    // `ipc_fastpath_taken_when_parked`; vsbench shows the ordinary cost).
+    // Runtime canary: the IPC fast path is off. Every call takes the ordinary path.
     if canary!("ipc-force-slow") {
         azos_syscall::fastpath::force_slow();
     }
-    // Chain E commit 9 runtime canaries (Kconfig IPC_FASTPATH_RESUME): no
-    // resume point is left (ktest `ipc_fastpath_resumes_at_the_point`; vsbench
-    // shows the unwound cost), or one is kept by a resume that did not use it
-    // (ktests `ipc_fastpath_resume_point_*`).
+    // Runtime canary: no resume point is left, or one is kept by a resume that did not use it.
     if !canary!("ipc-resume-off") {
         azos_syscall::fastpath::set_resume_stub(crate::entry::ipc_resume_stub());
     }
     if canary!("ipc-resume-stale") {
         azos_sched::scheduler::canary_ipc_resume_stale();
     }
-    // N6 runtime canary: the dispatch-class walk runs its precedence
-    // backwards (idle > fair > RT > DL > stop).
+    // Runtime canary: class precedence runs backwards (idle > fair > RT > DL > stop).
     if canary!("sched-class-invert") {
         azos_sched::scheduler::classes::canary_invert_precedence();
     }
     if canary!("ipc-handover-abort-no-wake") {
         azos_ipc::endpoint::canary_handover_abort_no_wake();
     }
-    // Runtime canary: a futex requeue wakes every waiter and
-    // moves none (ktest `futex_requeue_wakes_one_not_the_herd`).
+    // Runtime canary: a futex requeue wakes every waiter and moves none.
     if canary!("futex-requeue-wake-all") {
         azos_sched::futex::canary_requeue_wake_all();
     }
-    // N6b runtime canary: a reservation is ranked inside its
-    // level again (ktest `sched_dl_above_rt`).
+    // Runtime canary: a reservation is ranked inside its level.
     if canary!("sched-dl-in-level") {
         azos_sched::classes::canary_dl_in_level();
     }
-    // N6b runtime canary: `SYS_SCHEDCTL` binds RT and DL without a time
-    // warrant (ktest `schedctl_self_promotion_refused`).
+    // Runtime canary: `SYS_SCHEDCTL` binds RT and DL without a time warrant.
     if canary!("schedctl-no-warrant") {
         azos_syscall::schedctl::canary_no_warrant();
     }
-    // N12 runtime canary: an ASID rollover does not flush the TLB.
+    // Runtime canary: an ASID rollover does not flush the TLB.
     if canary!("asid-rollover-noflush") {
         azos_sched::asid::CANARY_NO_ROLLOVER_FLUSH.store(true, core::sync::atomic::Ordering::Relaxed);
     }
-    // N12b runtime canary: switch-ins do not record their hart in the
-    // per-address-space hart mask.
+    // Runtime canary: switch-ins do not record their hart in the per-address-space hart mask.
     if canary!("tlb-space-mask-drop") {
         azos_arch_api::tlb_gen::CANARY_SPACE_MASK_DROP.store(true, core::sync::atomic::Ordering::Relaxed);
     }
-    // N12c runtime canary: a re-tag takes a fresh ASID per thread instead of
-    // the space's recorded one.
+    // Runtime canary: a re-tag takes a fresh ASID per thread instead of the space's.
     if canary!("asid-per-thread") {
         azos_sched::asid::CANARY_ASID_PER_THREAD.store(true, core::sync::atomic::Ordering::Relaxed);
     }

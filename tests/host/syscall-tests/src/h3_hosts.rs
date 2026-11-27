@@ -1,18 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the `Spi`, `Can`, `Uart` and `Adc` interfaces the kernel
-// hosts (`crates/core/devhost/src/devices.rs`, dispatched by
-// `khost.rs::serve`). The adapters behind the servers are stand-ins that only
-// record that they were reached (`shims/drivers/src/h3_ports.rs`; the
-// adapters are tested against their drivers in `tests/host/drivers-tests`):
-// what is asked here is the SERVER's contract, which op class each op
-// demands (both directions), that a refusal is recorded and never reaches the
-// adapter, that containment refuses the acting class only, that the badge
-// names the resource, and that the real dispatch (an endpoint capability from
-// `kernel_endpoint_cap`, the generated client, `khost::serve`) serves an
-// authorized op once and never serves a `once_only` op twice.
-//
-// Included inside `mod handlers { .. }`, like `device_guards.rs`.
+// Op class both ways. A refusal is recorded and never reaches the adapter. Containment refuses the acting class only. A `once_only` op is served once.
 
 use super::harness::serial;
 use azos_abi::cap::CapPerms;
@@ -133,7 +121,6 @@ fn rights_table<S>(rows: &[Row<'_, S>], server: impl Fn(&Scene, CapPerms) -> S, 
 
 const SPI_BADGE: u32 = spi::badge(1, 3);
 
-// ── Spi ───────────────────────────────────────────────────────────────────
 
 /// **Every byte on the wire needs `WRITE`, the port's setup needs `EXEC`, and
 /// there is no `READ` op**: `read` is a command byte and then a read, so it is
@@ -207,7 +194,6 @@ fn containment_refuses_spi_traffic_but_not_its_setup_and_records_nothing() {
     assert_eq!(denials(), vec![]);
 }
 
-// ── Can ───────────────────────────────────────────────────────────────────
 
 fn frame() -> Frame {
     Frame::new(0x123, 0, &[1, 2, 3])
@@ -276,7 +262,6 @@ fn containment_refuses_a_can_frame_but_not_listening() {
     assert_eq!(denials(), vec![]);
 }
 
-// ── The real dispatch ─────────────────────────────────────────────────────
 
 /// The far end of a client: a real endpoint capability minted for the task
 /// (`kernel_endpoint_cap`, what a topology row grants), the caller read back
@@ -406,7 +391,6 @@ fn a_once_only_op_is_not_retried_and_an_idempotent_one_is() {
     assert_eq!((cw.delivered.get(), calls()), (1, vec![("can.send", 0, 0x123)]), "a frame is on the bus once");
 }
 
-// ── Queues: Uart and Adc ──────────────────────────────────────────────────
 
 /// A queue region the client made: a zero-filled, physically contiguous,
 /// read-write region (a zero region is an empty ring). The handle carries
@@ -688,7 +672,6 @@ fn a_push_wakes_a_reader_that_announced_it_sleeps() {
     );
 }
 
-// ── Adc batches ───────────────────────────────────────────────────────────
 
 /// The stand-in converter runs 128 Hz: one period in nanoseconds.
 const PERIOD_NS: u64 = 1_000_000_000 / 128;
@@ -794,7 +777,6 @@ fn each_adc_channel_has_its_own_batch_and_the_badge_is_bounded() {
     assert_eq!(nobody.stop_batch(), Out::err(outcome::NO_RESOURCE));
 }
 
-// ── The real dispatch of the queue ops ────────────────────────────────────
 
 /// **A queue op is served through the capability, the generated client and
 /// `khost::serve`**: the request carries the handles as capability entries, the
@@ -887,7 +869,6 @@ fn a_task_exit_ends_the_attachments_it_made_and_only_those() {
     ipc_task_pool::shim_kill(other_tid);
 }
 
-// ── The pump holds no lock while an adapter works ─────────────────────────
 
 /// A hook that runs `f` once, the first time the adapter pass reaches it.
 fn once(f: impl FnOnce() + 'static) -> Option<Box<dyn FnMut()>> {
@@ -995,7 +976,6 @@ fn a_task_exit_during_a_pass_ends_the_attachments() {
     idle_devices(&s);
 }
 
-// ── The pump task ─────────────────────────────────────────────────────────
 
 /// Makes the scheduler refuse task creation for the test's length.
 struct NoTasks;
@@ -1069,7 +1049,6 @@ fn an_attach_that_cannot_get_a_pump_task_is_undone() {
     idle_devices(&s);
 }
 
-// ── Plugged serial lines (the USB CDC-ACM port) ───────────────────────────
 
 /// A stand-in for a hot-plugged line: it records what reached it, holds the
 /// chunks it "received", and says who holds it. It is as strict as the real

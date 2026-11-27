@@ -23,7 +23,6 @@ fn last_seq() -> u64 {
     s
 }
 
-/// A task whose table has one free slot left, so every grant is that slot's.
 fn one_free_slot(t: &Task) {
     let free = cap_store::with_table(t.tid, |tb| tb.free_slots()).unwrap();
     for i in 0..free - 1 {
@@ -39,9 +38,7 @@ fn close(t: &Task, c: Cap<Port>) {
     assert!(cap_store::with_table(t.tid, |tb| tb.delete_raw(c.raw())).unwrap());
 }
 
-/// The bug: 2,047 grants of a slot and it was lost for the domain's life. Three
-/// whole cycles through the only free slot, and the record says when each
-/// restart happened. **Canary** `canary_gen_retire`: the next test.
+// Canary `canary_gen_retire`: the next test.
 #[test]
 fn a_domain_opens_and_closes_past_every_cycle_with_one_slot() {
     let _g = wguard();
@@ -55,8 +52,7 @@ fn a_domain_opens_and_closes_past_every_cycle_with_one_slot() {
         assert_eq!(cap_store::get(t.tid, c, CapPerms::READ), Ok(i));
         close(&t, c);
     }
-    // A sweep restarts every parked slot of every domain, so a slot another test left
-    // parked can restart during this loop: only this domain's records count.
+    // A sweep restarts every parked slot, so only this domain's records count.
     let mut restarts = records(Rule::CapSlotRestart, since);
     restarts.retain(|r| r.subject == key(&t));
     assert_eq!(restarts.len(), 3);
@@ -64,8 +60,6 @@ fn a_domain_opens_and_closes_past_every_cycle_with_one_slot() {
     assert_eq!(restarts[2].n[1], 3);
 }
 
-/// Without the restart the same loop ends in a refusal at the end of the first
-/// cycle, the bug's shape with a wider field.
 #[test]
 fn canary_gen_retire_loses_the_slot() {
     let _g = wguard();
@@ -87,9 +81,6 @@ fn canary_gen_retire_loses_the_slot() {
     cap_store::with_table(t.tid, |tb| tb.unpark());
 }
 
-/// A stale handle is refused at every grant across the point the generation
-/// used to retire, and across the top of the cycle; at the restart only the
-/// recurrence the design names comes back, and nothing else does.
 #[test]
 fn a_stale_handle_is_refused_across_the_old_limit_and_the_restart() {
     let _g = wguard();
@@ -124,9 +115,6 @@ fn a_stale_handle_is_refused_across_the_old_limit_and_the_restart() {
 }
 
 // REQ-001
-/// A reference between domains does not revive: a copy whose parent was revoked
-/// went with it, and a copy whose parent was deleted was hung elsewhere, so a
-/// later occupant at the very generation the parent had is nobody's parent.
 #[test]
 fn a_warrant_does_not_revive_across_a_restart() {
     let _g = wguard();
@@ -152,8 +140,6 @@ fn a_warrant_does_not_revive_across_a_restart() {
     assert!(live(&b, copy), "revoking the later occupant does not reach the old parent's copy");
 }
 
-/// A grant that finds no slot leaves a record of why: live slots, parked ones,
-/// and how many refusals, at powers of two so a loop does not flood the ring.
 #[test]
 fn a_full_table_refuses_with_a_record() {
     let _g = wguard();
@@ -174,8 +160,6 @@ fn a_full_table_refuses_with_a_record() {
     assert!(cap_store::grant::<Port>(t.tid, CapPerms::RW, 4).is_some(), "a slot freed is a slot granted");
 }
 
-/// A sender that names more capabilities than the receiver has slots is
-/// refused with the same record, before anything moves.
 #[test]
 fn a_transfer_into_a_full_table_refuses_with_a_record() {
     let _g = wguard();
@@ -188,13 +172,7 @@ fn a_transfer_into_a_full_table_refuses_with_a_record() {
     assert_eq!(records(Rule::CapTableFull, since).len(), 1);
 }
 
-/// `SYS_CAP_REVOKE` on a capability whose slot is at the last generation, in a
-/// table with no other free slot: the slot would park on the free and the
-/// re-grant find nothing, so the call is refused (`NoSpace`) with the
-/// capability still held.
-///
-/// **Canary** `revoke-parks-loses-cap-canary`: the free is not checked first and
-/// the caller ends with nothing.
+// Canary `revoke-parks-loses-cap-canary`: the free is not checked first and the caller ends with nothing.
 #[test]
 fn a_revoke_of_children_keeps_the_callers_capability_when_its_slot_would_park() {
     let _g = wguard();
@@ -213,12 +191,7 @@ fn a_revoke_of_children_keeps_the_callers_capability_when_its_slot_would_park() 
     assert_eq!(cap_store::get(t.tid, c, CapPerms::READ), Ok(i), "still held, same handle");
 }
 
-/// A client's late close of a handle whose slot was freed and granted again is
-/// refused as stale and the new capability stays: every close compares the
-/// generation, whichever task made the close.
-///
-/// **Canary** `cap-close-no-gen-canary`: the close names the slot, so the late
-/// close deletes the new occupant.
+// Canary `cap-close-no-gen-canary`: the close names the slot, so the late close deletes the new occupant.
 #[test]
 fn late_close_spares_reused_slot() {
     let _g = wguard();

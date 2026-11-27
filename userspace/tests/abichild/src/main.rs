@@ -1,47 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The processes `abitest` starts to watch them live and die.
-//!
-//! A native process is created by `SYS_SPAWN_EX` and by nothing else, so a
-//! test that needs a child (to be waited on, killed by a fault, orphaned,
-//! reaped, listed in the kernel's task list) needs an image to start. This is that
-//! image: `argv[1]` names what the process does and the rest of `argv` are its
-//! parameters (decimal text, a name). Each mode is one behaviour the parent
-//! checks from outside: how it ended (its exit code, `128 + signal` for a
-//! fault), what it left behind, who adopted what it started.
-//!
-//! The image has a row of its own (`ABICHILD.ELF`, QEMU test topologies only):
-//! the right to start itself, which the process-tree modes (`orphan-mid`,
-//! `subreaper`) use, and the task list they watch it by (the
-//! task view and the introspection regions).
-//!
-//! Modes, with the parent's check in `userspace/tests/abitest`:
-//!
-//! * `exit N` - exits with N (`wait`, `waitpid`, `wait_status`, the zombie
-//!   notices, the exit storm).
-//! * `fault-udf`, `fault-null` - an undefined instruction, a store through
-//!   NULL: killed alone, the parent told `128 + SIGILL` / `128 + SIGSEGV`.
-//! * `touch PAGES CODE` - grows its break, writes every page, exits with CODE
-//!   (the memory it held comes back at its exit).
-//! * `nap MS` - a process that lives MS milliseconds.
-//! * `storm-spin`, `storm-fault`, `threads-exit` - a process whose threads
-//!   spin or fault while its exit stops them all.
-//! * `store-code`, `store-rodata`, `read-into-code`, `call-rodata`,
-//!   `mmap-ro`, `mmap-none` - the memory permissions the loader and `mmap`
-//!   promise (W^X, read-only data not executable, `prot` honoured).
-//! * `udp-server IP PORT` - answers one datagram.
-//! * `foreign` - registers a foreign-ABI trap entry and runs a program that
-//!   traps three times.
-//! * `receipt` - pledges away the read class, is refused twice, and reads each
-//!   refusal's receipt from its own vDSO task page (`VTP_LAST_DECISION`).
-//! * `orphan-mid WANT`, `orphan-leaf WANT`, `orphan-sentinel ORPHAN`,
-//!   `subreaper` - the re-parenting of orphans to init or to a subreaper. Once
-//!   adopted, the orphan waits until its adopter, having listed it, starts a
-//!   sentinel child: the orphan sees a second child of the adopter in the task
-//!   list and exits. No capability carries the release (the adopter holds
-//!   none for a grandchild: a Domain handle comes only from a spawn) and no
-//!   timing assumption stands in for "listed"; the wait's ceiling only ends a
-//!   stuck adopter.
+//! `argv[1]` names the mode. A fault exits as `128 + signal`.
+//! An adopted orphan waits until its adopter starts a sentinel. No capability carries that release: a Domain handle comes only from a spawn.
 
 #![no_std]
 #![no_main]

@@ -1,34 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The privileged families the kernel hosts (endpoint
-//! interfaces since D6 part A): `Flight`, `Behavior`, `Config` and `Ota`, the
-//! ring-3 forms of the recovery console's `flight`, `behavior`, `config` and
-//! `ota` commands, for the `FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF` and
-//! `OTA.ELF` tools.
-//!
-//! As `power`: the right an op needs is its class (`READ` observes, `WRITE`
-//! changes), checked FIRST, over the CALLING image's capability, on every call;
-//! a refusal is recorded and does nothing. The console's table
-//! (`azos_caps::authority_policy`) names the same commands.
-//!
-//! **The operations are the console's own code**, reached through
-//! [`FamilyOps`], which the kernel installs at boot over
-//! `crates/core/shell`'s family functions -- the same functions the
-//! console's commands call. This crate is core and cannot name the shell.
-//! Without an installed implementation (a kernel built without the Robot
-//! domain for flight/behavior) an op answers `UNSUPPORTED` after the right
-//! check.
-//!
-//! **Subtree policy (SUBTREE-POLICY).** This file is also where the topology's
-//! `[policy.NAME]` rows meet the creation syscalls: [`install_policy`] binds
-//! the rows of a task row to the Domain it runs in (at spawn, before the child
-//! is released), and [`creation_gate`] is the one check `DOMAIN_CREATE_ENDPOINT`,
-//! `DOMAIN_CREATE_PORT` and `SYS_MO_CREATE` make before they create anything:
-//! the caller's own limits and the `subtree` limits of up to
-//! `azos_sched::domain::WALK_MAX` (8) ancestors, so a parent's limit holds
-//! whatever the descendant is granted. A refusal is recorded by
-//! `domain::check_create` (`subtree-policy`; the record's subject is the
-//! caller's Domain key where the rule table says "node") and answers `Denied`.
+//! The right is checked first, on the calling image. No installed [`FamilyOps`] answers `Unsupported` after that. This crate cannot name the shell.
+//! [`creation_gate`] is the check before an endpoint, a port, or a memobj: the caller and up to `WALK_MAX` ancestors. A parent's limit holds. Refusal is `Denied`.
 
 use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;

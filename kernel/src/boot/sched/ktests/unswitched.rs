@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-// A block `do_schedule` could not switch away from returns to its caller with
-// the task executing, and a caller that then finds its condition true runs on
-// with no wake to stamp it: the word must say `Running`, or the next switch
-// parks it for good (a kmutex's new holder, and every waiter behind it). A
-// helper queued here with its save held "in progress" makes the pick wait out
-// the save gate and give up, the one route that needs no timing. The same for a
-// yield, which must keep the task out of the queue. Late. Canary
-// `unswitched-block-stays`: `not ok`.
+// A block `do_schedule` could not switch away from must stay `Running`. The next switch would otherwise park the task for good. Canary `unswitched-block-stays`.
 
 use azos_sync::waitqueue::WaitQueue;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};

@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `crates/core/sync/src/wait_seam.rs` against a deterministic fake: one
-//! installer routes every call, nothing installed is the poll path, and a wake
-//! that comes before the block is not lost.
-//!
-//! The seam is process-wide, so every test holds `ONE` and starts from a
-//! cleared seam.
+//! One installer routes every call. Nothing installed is the poll path. A wake that arrives before the block is not lost. The seam is process-wide, so every test holds `ONE` and starts cleared.
 
 use azos_sync_tests::wait_seam::{self, WaitSeam};
 use std::collections::HashMap;

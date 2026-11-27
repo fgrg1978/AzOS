@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What `crates/core/sched/src/signal_state.rs` needs of its parent module,
-//! standing in for the scheduler: eight slots, slot `i` holding TID
-//! `FIRST_TID + i`, and a settable "current task". The signal words are the
-//! kernel's own.
+//! Eight slots for `signal_state`. Slot `i` starts at TID `FIRST_TID + i`. The signal words are the kernel's.
 
 use crate::task::MAX_TASKS;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};

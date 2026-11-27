@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A `node` row that is no directory tree is a launch grant: `EXEC` on one
-//! image (`TOOLBOX.ELF`) or on every image of one signed package (`pkg.` and
-//! the 64 lower-case hex digits of its id). The parser refuses any other
-//! spelling, so a grant that would be seeded to nothing is an error at parse.
+//! A `node` row that is not a directory tree is a launch grant: `EXEC` on one image, or on every image of one signed package (`pkg.` plus 64 hex digits). Any other spelling is a parse error, so a grant seeded to nothing never gets that far.
 
 use azos_abi::cap::{launch_name, CapKind, CapPerms};
 use azos_topology::builder::default_minimal;

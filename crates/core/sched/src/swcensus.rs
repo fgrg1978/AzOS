@@ -1,34 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `SWITCH_CENSUS` (Kconfig; cargo `switch-census`): where the
-//! instructions of a yield that switches go, phase by phase. Off by default;
-//! every hook compiles to nothing without the feature, so the census-off cost
-//! is zero.
-//!
-//! The clock is the core's own counter: `rdcycle` on riscv64, `cntvct_el0`
-//! (scaled to ns at the dump) on aarch64. Under QEMU `-icount shift=0` both count guest
-//! instructions exactly, so every figure is an instruction count. Each
-//! boundary costs the census itself a few instructions (a counter read and
-//! plain loads/stores), charged to the phase that ends there.
-//!
-//! Phases, in the order a yield that switches runs them:
-//!
-//! - `trap`: the previous syscall's return to user mode, user mode, and this
-//!   syscall's trap entry (`ecall_exit` to `ecall_enter`);
-//! - `entry`: the syscall handler's entry to `yield_as` (dispatch, filter);
-//! - `pick`: `yield_as` entry to a picked task (dequeue);
-//! - `req`: re-queueing the outgoing task;
-//! - `gate`: the next task's context-saving gate;
-//! - `acct`: state, accounting and hooks up to the `context_switch` call;
-//! - `asm`: `context_switch` itself (registers, address space), to its return
-//!   in the next task;
-//! - `post`: back in the next task, to the end of the syscall handler.
-//!
-//! A dump is printed by `DOMAIN_TASKINFO` when at least
-//! `SWITCH_CENSUS_DUMP_MIN` (Kconfig) switches happened since the previous
-//! `DOMAIN_TASKINFO` from any task: in vsbench's `switch-loaded`, that is
-//! exactly the measured window. Meaningful at `-smp 1` (one set of globals
-//! for all harts).
+//! `SWITCH_CENSUS`: where a yielding switch's instructions go. Off, every hook compiles to nothing.
+//! `rdcycle` on riscv64. `cntvct_el0` scaled to ns at the dump on aarch64. Under QEMU `-icount shift=0` both count guest instructions. A boundary's own instructions are charged to the phase that ends. One set of globals, so the figures are for `-smp 1`.
 
 #[cfg(feature = "switch-census")]
 mod imp {
@@ -45,7 +18,6 @@ mod imp {
     const N: usize = 8;
     const NAMES: [&str; N] = ["trap", "entry", "pick", "req", "gate", "acct", "asm", "post"];
 
-    // States of the one path being followed.
     const NONE: u64 = 0;
     const ECALL: u64 = 1;
     const YIELD: u64 = 2;
@@ -58,12 +30,11 @@ mod imp {
     static SWITCHES: AtomicU64 = AtomicU64::new(0);
     static SW_EPOCH: AtomicU64 = AtomicU64::new(0);
     static YIELDS: AtomicU64 = AtomicU64::new(0);
-    /// Switches into each task slot (first 64 slots) since the last dump.
+    /// Switches into each of the first 64 slots since the last dump.
     static INTO: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
     static LAST: AtomicU64 = AtomicU64::new(0);
     static STATE: AtomicU64 = AtomicU64::new(NONE);
 
-    /// Least switches since the last dump that make one worth printing.
     const DUMP_MIN: u64 = azos_limits::SWITCH_CENSUS_DUMP_MIN as u64;
 
     #[inline(always)]
@@ -88,8 +59,6 @@ mod imp {
     #[inline(always)]
     fn add(a: &AtomicU64, v: u64) { a.store(a.load(Relaxed).wrapping_add(v), Relaxed); }
 
-    /// Charge the time since the previous boundary to `phase` when the path
-    /// was in state `from`, then move to state `to`.
     #[inline(always)]
     fn step(from: u64, phase: usize, to: u64) {
         let t = now();

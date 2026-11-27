@@ -1,51 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel tracer's region and its older entry points (TRACE).
-//!
-//! The tracer itself is `azos_trace` (per-CPU lock-free rings, the runtime
-//! class mask, the tracepoints). This module owns what needs the IPC layer:
-//! the shared-memory region the rings live in (a kernel-owned contiguous
-//! `Cap<Shm>`-pool region, so its mappings are booked and torn down with every
-//! other region's), the mapping a reader
-//! holding `Cap<Trace>` asks for, and the panic path's dump.
-//!
-//! This used to be a 512-event ring of its own, recorded into
-//! with a shared `fetch_add` from every CPU and readable only through the
-//! UART. [`trace_event`] keeps its signature for the two callers that still
-//! use it (seccomp denials and Linux signal delivery) and forwards to the
-//! typed tracepoints.
+//! Shared-memory region and legacy entry points for the kernel tracer.
 
 use crate::memobj::{self, MemPerms, MemSpec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 const _: () = assert!(azos_trace::MAX_CPUS == azos_sync::isr_depth::MAX_HARTS);
 
-// The categories [`trace_event`] takes (AQ8 numbering, kept for its callers).
-
-/// An interrupt (forwarded as an IRQ entry).
 pub const TRACE_IRQ: u8 = 1;
-/// A context switch.
 pub const TRACE_SCHED: u8 = 2;
-/// A syscall; `d1 == 0xDEAD` marks a seccomp denial.
 pub const TRACE_SYSCALL: u8 = 3;
-/// A page fault: `[addr, cause, tid, 0]`.
+/// Page fault: `[addr, cause, tid, 0]`.
 pub const TRACE_FAULT: u8 = 6;
-/// A signal delivered to a Linux task: `[tid, signo, sender, action]`.
+/// Signal delivered to a Linux task: `[tid, signo, sender, action]`.
 pub const TRACE_SIGNAL: u8 = 9;
 
 /// `d1` of a [`TRACE_SYSCALL`] event that records a seccomp denial.
 pub const TRACE_SYSCALL_DENIED: u32 = 0xDEAD;
 
-/// The region's packed `Cap<Shm>`-pool reference, `u32::MAX` until created.
+/// Packed `Cap<Shm>` reference, `u32::MAX` until the region exists.
 static REGION_REF: AtomicU32 = AtomicU32::new(u32::MAX);
 static REGION_PAGES: AtomicU32 = AtomicU32::new(0);
 
-/// Create the region for `ncpu` CPUs and install the tracer into it, at
-/// boot, before any secondary CPU runs. `ts_hz` is the timebase rate the
-/// clock vDSO publishes; `text` the kernel text `[start, end)` the static
-/// keys live in. Nothing with `KTRACE` off. When `ncpu` rings of
-/// `KTRACE_RING_ENTRIES` do not fit one region, the entries are halved
-/// until they do, and the boot says so.
+/// Create the region for `ncpu` CPUs before any secondary runs.
+/// `ts_hz` is the vDSO timebase. Rings shrink until they fit one region.
 pub fn init(ncpu: usize, ts_hz: u64, text: (usize, usize)) {
     if !azos_trace::ENABLED {
         return;
@@ -84,14 +62,13 @@ pub fn init(ncpu: usize, ts_hz: u64, text: (usize, usize)) {
     );
 }
 
-/// The region's packed pool reference and its size in bytes, once created.
+/// Packed pool reference and size in bytes, once the region exists.
 pub fn region_ref() -> Option<(u32, usize)> {
     let r = REGION_REF.load(Ordering::Acquire);
     (r != u32::MAX).then(|| (r, REGION_PAGES.load(Ordering::Relaxed) as usize * azos_arch::PAGE_SIZE))
 }
 
-/// Record an event in the AQ8 form. Forwards to the typed tracepoints; a
-/// category with no class is ignored.
+/// AQ8 event. A category with no trace class is ignored.
 #[inline]
 pub fn trace_event(category: u8, d0: u32, d1: u32, d2: u32, d3: u32) {
     match category {
@@ -111,9 +88,7 @@ pub fn trace_event(category: u8, d0: u32, d1: u32, d2: u32, d3: u32) {
     }
 }
 
-/// Print each CPU's last `last_n` records (the panic path, and
-/// the tracer's reader), from the kernel's own view of each ring: what a
-/// reader has or has not drained does not change it.
+/// Last `last_n` records per CPU, from the kernel's view of each ring.
 pub fn trace_dump(last_n: usize) {
     let region = if azos_trace::ENABLED { azos_trace::region() } else { None };
     let Some((_, ncpu, entries)) = region else {
@@ -135,33 +110,24 @@ pub fn trace_dump(last_n: usize) {
     }
 }
 
-/// Records written on every CPU so far (statistics).
 pub fn trace_total() -> u32 {
     let ncpu = azos_trace::region().map(|(_, n, _)| n).unwrap_or(0) as usize;
     (0..ncpu).map(|c| azos_trace::cpu_stats(c).0).fold(0u32, u32::wrapping_add)
 }
 
-// ── Static keys (Kconfig `KTRACE_STATIC_KEYS`) ──────────────────────────────
-//
-// Every tracepoint is a site linked as a branch to its class's mask test
-// (`azos_trace::jump`). Boot rewrites the sites of the classes the mask
-// leaves off to nops, through `azos_mm::text_poke`; a mask change rewrites
-// the changed classes' sites. Order, both ways: the mask first, the text
-// after, so a site in either state at any instant runs correct code (a
-// branch re-tests the mask). A kernel that could not set the patcher up
-// leaves every site a branch: the mask test, correct and slower.
+// Mask first, then the site text: a branch re-tests the mask, a nop does not.
 
 /// Serialises mask changes with their text rewrites.
 static KEYS: azos_sync::SpinLock<()> = azos_sync::SpinLock::new(());
 
-/// The word `site` holds now, read through its own (read-execute) mapping.
+/// Word at `site`, read through the site's own read-execute mapping.
 fn site_word(s: &azos_trace::jump::KeySite) -> u32 {
     // SAFETY: a site address from the linked table, inside the kernel text,
     // which is readable.
     unsafe { core::ptr::read_volatile(s.site as usize as *const u32) }
 }
 
-/// The five bytes an x86_64 site (`KIND_X86_JMP`, any alignment) holds now.
+/// Five bytes of an x86_64 site (`KIND_X86_JMP`, any alignment).
 fn site_bytes(s: &azos_trace::jump::KeySite) -> [u8; 5] {
     let mut b = [0u8; 5];
     for (i, o) in b.iter_mut().enumerate() {
@@ -171,7 +137,6 @@ fn site_bytes(s: &azos_trace::jump::KeySite) -> [u8; 5] {
     b
 }
 
-/// Is the site the branch (`Ok(true)`) or the nop (`Ok(false)`) now?
 fn site_state(s: &azos_trace::jump::KeySite) -> Result<bool, azos_trace::jump::SiteError> {
     if s.kind == azos_trace::jump::KIND_X86_JMP {
         s.x86_state(&site_bytes(s))
@@ -180,24 +145,8 @@ fn site_state(s: &azos_trace::jump::KeySite) -> Result<bool, azos_trace::jump::S
     }
 }
 
-/// Rewrite the sites of the classes in `classes` to match the class mask
-/// (branch for a class in it, nop otherwise). `(rewritten, refused)`.
-///
-/// A batch at a time (Kconfig `KTRACE_KEY_BATCH` sites), each under
-/// [`KEYS`] with interrupts off, re-reading the mask under it: the lock's
-/// hold is one batch's rewrite, not every site's. One hold across all of
-/// them grew with the number of tracepoints: the boot's 26 sites held it
-/// 113,000 instructions on riscv64 (`-icount`), past LOCK_MAX_HOLD_US. A
-/// mask change between two batches is safe: the later batches read the new
-/// mask, and that change's own `apply` covers every site of the classes it
-/// changed, so the text converges on the last mask either way.
-///
-/// An x86_64 site (`KIND_X86_JMP`) is not a word to batch: x86 names no
-/// instruction another CPU may fetch while it changes, so each is its own
-/// `int3` sequence (`text_poke::write_bp5`: three writes, each with its
-/// serialising IPI to every CPU), one site per hold. [`KEYS`] is waited for
-/// with interrupts on (`text_poke::lock_text`), so a CPU waiting for it still
-/// takes those IPIs.
+/// Rewrite sites in `classes` to the mask (branch on, nop off). `(rewritten, refused)`.
+/// One batch per [`KEYS`] hold, re-reading the mask. An x86 site is its own `int3` sequence.
 fn apply(classes: u32) -> (usize, usize) {
     use azos_trace::jump::{KeySite, KIND_X86_JMP};
     const BATCH: usize = azos_limits::KTRACE_KEY_BATCH as usize;
@@ -248,8 +197,7 @@ fn apply(classes: u32) -> (usize, usize) {
             batch[n] = (s.site as usize, want);
             n += 1;
         }
-        // An x86_64 site is the only kind of its kernel, so no word batch is
-        // pending beside it.
+        // An x86_64 site is the only kind of its kernel, so no word batch is pending beside it.
         if let Some(e) = x86_refused {
             drop(_g);
             azos_records::kerr!("[TRACE] static keys: text write refused ({:?})", e);
@@ -279,10 +227,8 @@ fn apply(classes: u32) -> (usize, usize) {
     (done, refused)
 }
 
-/// Set the patcher up and bring every site in line with the boot mask.
 fn keys_init(text: (usize, usize)) {
-    // The trace classes' sites only: keys >= 32 are other boot-once sites
-    // (aarch64 PAN, `azos_trace::jump::KEY_A64_PAN`) with their own census.
+    // Keys >= 32 are other boot-once sites (aarch64 PAN, `azos_trace::jump::KEY_A64_PAN`).
     let sites = || azos_trace::key_sites().iter().filter(|s| s.key < 32);
     let Some(alias) = azos_mm::text_poke::init(text.0, text.1) else {
         azos_records::kwarn!(
@@ -290,9 +236,7 @@ fn keys_init(text: (usize, usize)) {
         return;
     };
     let (done, refused) = apply(azos_trace::CLASSES);
-    // The census reads the sites without KEYS: it reports, it decides
-    // nothing, and under the lock it was another 22,000 instructions of
-    // hold (a page-table walk per site).
+    // Census stays outside KEYS: it only reports, and a walk per site is a long hold.
     let (mut nop, mut branch, mut rx) = (0, 0, 0);
     for s in sites() {
         match site_state(s) {
@@ -311,16 +255,12 @@ fn keys_init(text: (usize, usize)) {
     );
 }
 
-/// Set the runtime class mask and, with static keys, rewrite the sites of
-/// every class that changed. The one door for a mask change
-/// (the tracer's `LOG_TRACE_SET_MASK` op, the cost probe). Returns the
-/// previous mask.
+/// Set the class mask and rewrite sites whose class changed. Returns the previous mask.
 pub fn set_mask(m: u32) -> u32 {
     if !azos_trace::STATIC_KEYS {
         return azos_trace::set_mask(m);
     }
-    // The mask first, under KEYS; the text after, a batch per hold
-    // ([`apply`] re-reads the mask under each).
+    // Mask under KEYS first. [`apply`] re-reads it under each batch.
     let (prev, now) = {
         let _g = azos_mm::text_poke::lock_text(&KEYS);
         let prev = azos_trace::set_mask(m);

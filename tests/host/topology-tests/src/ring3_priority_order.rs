@@ -1,30 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The ring-3 priorities of the built-in topology are the ones its rows state,
-//! and they follow the rows' service graph.
-//!
-//! * No row relies on a clamp: every row's priority is inside its class's
-//!   range (the number the row declares is the number `row_sched` applies),
-//!   and no ring-3 image row without a reservation sits below the ring-3
-//!   floor (12) that `topo_sched::resolve` would raise it to.
-//! * Every server strictly outranks every client it serves
-//!   (`Topology::server_not_above_client`): no
-//!   server runs below a client, and none only equals one.
-//! * The interactive session (`SH.ELF`) runs below every server it depends on
-//!   (the terminal, name and input servers) and is not equal to any ring-3
-//!   driver.
-//! * `INADRV.ELF`, the one ring-3 row with a real-time reservation, is one
-//!   `topo_sched::row_reservation` admits: a profile in a class with admission
-//!   control, outside the band, placed by boot admission on any CPU count,
-//!   with the chip's own sample period.
-//!
-//! **Canaries.** Put `INPUTD.ELF` back at `TOOL_PRIORITY` in `builder.rs`:
-//! `the_session_s_servers_outrank_it` and `every_server_outranks_its_clients`
-//! are red. Put `GPIODRV.ELF` back at `0`: `no_row_relies_on_the_clamp` is
-//! red. Put `SH.ELF` back at 25: `every_server_outranks_its_clients`
-//! (TERMD.ELF only equals it) and `the_session_s_servers_outrank_it` are red. Push `INADRV.ELF` with
-//! `push_task` (no profile): `the_ina219_driver_holds_an_admitted_reservation`
-//! is red.
+//! No row relies on the clamp. Every server strictly outranks every client, and `SH.ELF` sits below the servers it depends on.
+//! Canaries. `INPUTD.ELF` at `TOOL_PRIORITY` turns `the_session_s_servers_outrank_it` and `every_server_outranks_its_clients` red. `GPIODRV.ELF` at `0` turns `no_row_relies_on_the_clamp` red. `SH.ELF` at 25 turns those two red. `INADRV.ELF` via `push_task` turns `the_ina219_driver_holds_an_admitted_reservation` red.
 
 use azos_topology::builder::{default_minimal, SH_PRIORITY, TASK_SH_IMAGE};
 use azos_topology::deadline::LevelOrder;

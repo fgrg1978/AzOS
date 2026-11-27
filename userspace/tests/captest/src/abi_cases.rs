@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The capability and IPC cases both kernels must answer alike.
-//!
-//! This file is compiled twice from this one source: into `captest` (the main
-//! kernel's ring-3 test, `main.rs`) and into the micro kernel's `CAPTEST.ELF`
-//! task (`micro/src/tasks/captest.rs`, `#[path]`). It names no kernel, no
-//! library and no word width: a case is an operation of the frozen ABI
-//! (`azos_abi`) issued through [`Env`] with word-sized arguments, and an
-//! expectation the ABI fixes. A kernel that answers differently is the bug, on
-//! whichever side it lives.
-//!
-//! Every case needs only what any task holds: nothing is granted by a row. The
-//! cases that need a particular grant (a sensor, an endpoint to call) stay
-//! with the kernel that declares it.
+//! Compiled twice, into `captest` and the micro kernel's `CAPTEST.ELF`. It names no kernel and no word width. A kernel that answers differently is the bug.
+//! A case that needs a particular grant stays with the kernel that declares it.
 
 use azos_abi::cap::{ty, CapHandle};
 use azos_abi::error::Status;

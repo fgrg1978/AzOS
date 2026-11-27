@@ -1,52 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Deadline feasibility: can the declared real-time tasks all meet their
-//! deadlines on the CPUs they may run on?
-//!
-//! **Why this exists.** `ClassSpec::admission_control` was parsed, declared
-//! `true` for the safety classes, and read by nothing: a safety property the
-//! topology promised and the kernel never enforced. And `task_set_deadline` had
-//! an admission check of its own (`scheduler::deadline_admission_check`, deleted
-//! with the rest of that path) that summed utilisation over ALL tasks
-//! regardless of CPU, so it accepted a set no single CPU could run, and had no
-//! caller anyway. This module is the check
-//! itself, pure and allocation-free, so the topology can be REFUSED AT BOOT
-//! instead of running with "stochastic deadline misses".
-//!
-//! # The model
-//!
-//! Partitioned EDF: each task runs on exactly one CPU, and each CPU schedules its
-//! own tasks by earliest deadline. A task set is feasible on one CPU if its
-//! summed **density** is at most 100%, where a task's density is
-//! `runtime / min(deadline, period)`.
-//!
-//! * Density, not utilisation. `runtime / period` is the exact bound only for
-//!   implicit deadlines (`deadline == period`); with a constrained deadline it
-//!   under-counts. A task that needs 2 ms of every 10 ms but must finish within 4 ms
-//!   of release is a 50% task to the CPU, not a 20% one.
-//! * Exact for what the kernel enforces. For sporadic `(runtime, deadline,
-//!   period)` tasks density is only sufficient: demand-bound analysis (QPA)
-//!   admits more. But a row runs inside a CBS server, and the server's wake rule
-//!   (`azos_sched::rt_core::Cbs::release`) gives a task that wakes past its
-//!   deadline a new budget at once, so a server can draw `runtime` every
-//!   `deadline`, not every `period`; for servers of that rate the density sum is
-//!   the exact EDF bound. A demand-bound admission would promise deadlines one
-//!   self-suspending row can break (`tests/host/sched-policy-tests`,
-//!   `rt_exactness`).
-//! * Levels. The scheduler orders a hart's reservations by absolute deadline
-//!   across priority levels (EDF across levels, the default), so their levels
-//!   do not enter the test. Only under fixed priority between levels (the
-//!   `sched-dl-in-level` canary) does a CPU also have to pass the cross-level
-//!   rule (`azos_abi::rt_levels::levels_check`); the caller passes the order
-//!   the scheduler dispatches in.
-//! * Placement is first-fit by decreasing density, tasks with equal density taken
-//!   in declaration order, so the verdict is deterministic. Bin packing is NP-hard
-//!   in general, so a set that only a cleverer packing would fit can be refused
-//!   too; the same side of the same trade.
-//!
-//! Everything is `u64` arithmetic on parts-per-million with the division rounded
-//! UP: a task's density is never under-stated. Nothing here can panic, because
-//! `panic = "abort"` makes a panic at boot a board that never starts.
+//! Partitioned EDF. Density is `runtime / min(deadline, period)`, in ppm, division rounded up. A CBS wake past the deadline gets a new budget at once, so a server can draw `runtime` every `deadline`.
+//! First-fit by decreasing density, ties in declaration order. A set only a cleverer packing would fit is refused. Nothing here panics: `panic = "abort"` at boot never starts the board.
+//! Under EDF across levels, levels do not enter the test; the `sched-dl-in-level` canary orders by level instead ([`LevelOrder::Fixed`]) and adds `azos_abi::rt_levels::levels_check`.
 
 use crate::types::MAX_CLASSES;
 

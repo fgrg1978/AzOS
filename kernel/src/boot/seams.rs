@@ -5,10 +5,7 @@
 
 use crate::*;
 
-/// The Linux runtime (`userspace/services/lxrt`), built before the kernel
-/// (`make $AZOS_OUT/build/linux_rt.elf`, a prerequisite of the image-hash table every
-/// kernel target depends on, when Kconfig `PERSONALITY_LINUX_RUNTIME` is on) and embedded
-/// so the kernel image's signature covers it.
+/// Embedded so the kernel image's signature covers it.
 #[cfg(all(feature = "personality-linux-runtime", target_arch = "riscv64"))]
 static LINUX_RUNTIME_ELF: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/build/linux_rt.elf"));
 #[cfg(all(feature = "personality-linux-runtime", target_arch = "aarch64"))]
@@ -18,32 +15,15 @@ static LINUX_RUNTIME_ELF: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/bui
 #[cfg(all(feature = "personality-linux-runtime", not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))))]
 compile_error!("Kconfig PERSONALITY_LINUX_RUNTIME hosts the Linux personality on riscv64, aarch64 and x86_64 only");
 
-/// Allocate and publish the vDSO page: the shared timing page every
-/// user process maps read-only at `VDSO_USER_BASE` so ring 3 can read
-/// kernel time data without an ecall/svc.
-///
-/// Shared between both `kernel_main`s (riscv64 called this in place; aarch64 never called it at all — `azos_mm::vdso::
-/// vdso_phys()` stayed 0 there, so `crates/core/sched/src/process.rs`'s exec
-/// path found `vdso_phys != 0` false and silently skipped the map on every
-/// aarch64 process; `abitest` then took a page fault the moment it read
-/// `VDSO_USER_BASE`, since nothing — not even the ecall fallback the
-/// module doc describes — was mapped there at all). `timebase_hz` is the
-/// clock's rate, Kconfig `TIMER_FREQ`.
-///
-/// The `VDSO_FLAG_RDTIME_NATIVE` flag says ring 3 reads the counter itself:
-/// riscv64 sets it when the boot hart's trap-probe of `time` passes; x86_64 and
-/// aarch64 with `counter_scale` (`ArchEntry::vdso_counter_scale`), the counter's
-/// conversion to the clock, which ring 3 applies to its own `rdtsc` or
-/// `cntvct_el0`.
+/// Ring 3 maps this read-only at `VDSO_USER_BASE`. `timebase_hz` is Kconfig `TIMER_FREQ`.
+/// `VDSO_FLAG_RDTIME_NATIVE`: riscv64 after the boot hart's `time` probe. x86_64 and aarch64 publish `counter_scale` for `rdtsc` or `cntvct_el0`.
 pub(crate) fn install_vdso(timebase_hz: u64, counter_scale: Option<(u64, u64, u64)>) {
     {
         azos_mm::vdso::vdso_init();
-        // Kconfig PERSONALITY_LINUX_RUNTIME: the ring-3 half of the Linux personality,
-        // which `spawn` maps into every Linux process.
+        // `spawn` maps this into every Linux process.
         #[cfg(feature = "personality-linux-runtime")]
         azos_sched::foreign::set_runtime_image(LINUX_RUNTIME_ELF);
-        // The code page: the native syscall entries, and the riscv64
-        // sigreturn trampoline Linux handlers return to.
+        // The riscv64 sigreturn trampoline Linux handlers return to.
         #[cfg(feature = "personality-linux")]
         azos_mm::vdso::code_page_init(&azos_linux_abi::signal::RV_SIGRETURN_CODE);
         #[cfg(not(feature = "personality-linux"))]
@@ -52,9 +32,7 @@ pub(crate) fn install_vdso(timebase_hz: u64, counter_scale: Option<(u64, u64, u6
             azos_mm::vdso::vdso_set_flags(azos_abi::vdso::VDSO_FLAG_SYSCALL_VDSO_ONLY);
         }
         azos_mm::vdso::vdso_set_timebase(timebase_hz);
-        // riscv64: ring 3 reads `time` itself when the boot hart's read of it
-        // did not trap into S-mode (`cpu::time_readable` says why that is the
-        // U-mode answer too). `vdso-force-syscall` keeps the trap.
+        // Ring 3 reads `time` itself when the boot hart's read did not trap. `vdso-force-syscall` keeps the trap.
         #[cfg(all(not(feature = "vdso-force-syscall"), target_arch = "riscv64"))]
         {
             let readable = azos_arch::cpu::time_readable();
@@ -63,9 +41,7 @@ pub(crate) fn install_vdso(timebase_hz: u64, counter_scale: Option<(u64, u64, u6
             }
             kprintln!("[VDSO] rdtime from U-mode: {} (trap-probe)", if readable { "yes" } else { "no, DOMAIN_UPTIME" });
         }
-        // An ISA whose ring-3 counter runs at another rate (x86_64's TSC)
-        // publishes the kernel's own conversion; ring 3 then reads the
-        // counter natively, with the clock's semantics.
+        // x86 TSC and aarch64 cntvct run at another rate. Ring 3 applies this conversion.
         if let Some((counter_base, ticks_base, mult)) = counter_scale {
             azos_mm::vdso::vdso_set_counter_scale(counter_base, ticks_base, mult);
             azos_mm::vdso::vdso_set_flags(azos_mm::vdso::VDSO_FLAG_RDTIME_NATIVE);
@@ -78,16 +54,11 @@ pub(crate) fn install_vdso(timebase_hz: u64, counter_scale: Option<(u64, u64, u6
     }
 }
 
-/// riscv64: the vDSO `hwcap` bits every CPU's device-tree ISA declares
-/// (`boot_hooks` stores them right after the DTB walk, before
-/// [`install_vdso`]). aarch64 reads its ID registers instead.
+/// riscv64: every CPU's device-tree ISA, stored before [`install_vdso`]. aarch64 reads its ID registers.
 #[cfg(target_arch = "riscv64")]
 pub(crate) static DTB_HWCAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// A CPU coming up, before it counts as online: the `hwcap` word keeps only what
-/// this CPU has too, since a task may migrate here, and the kernel's SHA-256
-/// follows it. No task runs on this CPU yet and a hash already running stays on
-/// a CPU that has the instructions.
+/// Before the CPU counts as online. A task may migrate here, so the word keeps only what this CPU has. A hash already running stays on a CPU that has the instructions.
 pub(crate) fn narrow_hwcap_to_this_cpu(cpu: usize) {
     let mine = detect_hwcap();
     // arch-only: riscv64's weak CPU is in the device tree.
@@ -109,9 +80,7 @@ pub(crate) fn narrow_hwcap_to_this_cpu(cpu: usize) {
     sha256_after_narrowing(shared);
 }
 
-/// The boot selection is sealed (`select_hook` panics from then on) and CPUs
-/// narrow the word concurrently, so a CPU only ever leaves the instructions for
-/// the portable path, and no order of CPUs can bring them back.
+/// The boot selection is sealed, and CPUs narrow the word concurrently, so a CPU can only drop instructions.
 fn sha256_after_narrowing(shared: u64) {
     // arch-only: FEAT_SHA256 is the only backend chosen by a bit a CPU can lack
     // here; riscv64's word already is the weakest before the selection.
@@ -123,9 +92,7 @@ fn sha256_after_narrowing(shared: u64) {
     let _ = shared;
 }
 
-/// Runtime canary `asym-weak-last-cpu`: the bit the last CPU claims to lack,
-/// because QEMU has one CPU type per machine: the one the kernel's own SHA-256
-/// reads on aarch64.
+/// Runtime canary `asym-weak-last-cpu`: the bit the last CPU claims to lack. QEMU has one CPU type, so this is the bit the kernel's SHA-256 reads on aarch64.
 // arch-only: each ISA numbers its hwcap bits.
 #[cfg(not(target_arch = "riscv64"))]
 fn weak_cpu_lacks() -> u64 {
@@ -183,28 +150,19 @@ pub(crate) fn sha256_follows(bit: u64) -> bool {
     }
 }
 
-/// The vDSO `hwcap` word (the AT_HWCAP analogue): what this CPU
-/// implements, from the ID registers (aarch64), CPUID (x86_64) or the
-/// device tree (riscv64), never from build flags, under each extension's
-/// Kconfig policy. An extension the OS must switch on for ring 3 is
-/// published only when the kernel did (riscv64 V needs `rvv`, which saves
-/// the vector state, as Linux's HWCAP does; x86_64 and aarch64 read the
-/// enabling register). Under `hwcap-clear-canary` the bits lxbase.ko keys its CRC path on
-/// are cleared, so the gate can prove the fallback is taken.
+/// From the ID registers, CPUID or the device tree, never from build flags. An extension ring 3 must have switched on is published only then. riscv64 V needs `rvv`.
+/// Under `hwcap-clear-canary` the bits lxbase.ko keys its CRC path on are cleared.
 pub(crate) fn detect_hwcap() -> u64 {
-    // The hwcap bits are named inside each ISA's branch: each ISA numbers
-    // its own from 0, and imports only its own table.
+    // Each ISA numbers its bits from 0 and imports only its own table.
     #[cfg(target_arch = "aarch64")]
     let h = {
         use azos_abi::vdso::*;
-        // Kconfig `n` (azos_arch_api::isa::aarch64) hides an extension
-        // from ring 3 and from the kernel's own SHA-256 selection below.
+        // Kconfig `n` hides an extension from ring 3 and from the kernel's SHA-256 selection.
         use azos_arch_api::isa::aarch64 as p;
         use azos_arch::sysregs::{read_sctlr_el1, SCTLR_EL1_ATA0, SCTLR_EL1_ENIA};
         let regs = azos_arch::cpu::features::read_id_regs();
         let f = regs.features();
-        // PAuth, BTI, MTE and SVE also need the kernel to switch them on
-        // for EL0; each reads that switch, not a constant.
+        // PAuth, BTI, MTE and SVE read the enable, not a constant.
         let sctlr = read_sctlr_el1();
         let pauth_on = sctlr & SCTLR_EL1_ENIA != 0;
         let bti_on = azos_arch::mmu::user_text_is_guarded();
@@ -225,10 +183,7 @@ pub(crate) fn detect_hwcap() -> u64 {
     let h = {
         use azos_abi::vdso::*;
         use azos_arch::mmu::cpu::{read_cr4, CR4_CET, CR4_FSGSBASE, CR4_PKE};
-        // Kconfig `n` (azos_arch_api::isa::x86_64) hides an extension from
-        // ring 3. FSGSBASE, PKU and CET also need their CR4 enable, and
-        // AVX2/FMA the YMM state in XCR0 (`fp::init_cpu` ran in
-        // `trap_init`): each reads that switch, not a constant.
+        // Kconfig `n` hides an extension from ring 3. FSGSBASE, PKU and CET read CR4. AVX2 and FMA read the YMM state in XCR0.
         use azos_arch_api::isa::x86_64 as p;
         let f = azos_arch::cpu::features::detect();
         let cr4 = read_cr4();
@@ -267,12 +222,7 @@ pub(crate) fn detect_hwcap() -> u64 {
     h | pmu_hwcap()
 }
 
-/// The `[PMU]` boot line: what the probe found ([`azos_arch::pmu::verify`]
-/// ran on this CPU just before), then, when a programmable counter exists, a
-/// self-test of `Pmu::event`: mispredicted branches over a loop whose
-/// branches are data-dependent. A counter that reads 0 there on real
-/// hardware is the line's tell that the event selector or the firmware's
-/// counter grant is wrong; under QEMU TCG it is expected to read 0.
+/// What the probe found, then a self-test of mispredicted branches. A counter that reads 0 on hardware means the event selector or the firmware grant is wrong. QEMU TCG is expected to read 0.
 pub(crate) fn pmu_report(isa: &str, caps: azos_arch::pmu::PmuCaps) {
     use azos_arch::Pmu as _;
     if caps.events == 0 {
@@ -300,9 +250,7 @@ pub(crate) fn pmu_report(isa: &str, caps: azos_arch::pmu::PmuCaps) {
     }
 }
 
-/// The PMU bits of the hwcap word: a counter the probe found live AND the
-/// kernel opened to ring 3 (Kconfig `PMU_USER`), so a program that checks the
-/// bit never traps on the read. Read after `cpu_features`, which probes.
+/// A counter the probe found live and the kernel opened to ring 3 (`PMU_USER`). Read after `cpu_features`.
 fn pmu_hwcap() -> u64 {
     use azos_arch::Pmu as _;
     use azos_abi::vdso::*;
@@ -347,11 +295,7 @@ pub(crate) fn note_dtb_isa(zbb: bool, zbc: bool, zknh: bool, v: bool) {
     DTB_HWCAP.store(h, core::sync::atomic::Ordering::Release);
 }
 
-/// The kernel's SHA-256 (module verify, image digests) on the CPU's SHA-2
-/// instructions when the hwcap word says it has them: aarch64
-/// FEAT_SHA256, riscv64 Zknh, else riscv64 Zbb rotates, else generic. Each
-/// path is kept only after its self-test (`azos_crypto::sha256`). Runs at
-/// boot, before anything else hashes, and again if a CPU narrows the word.
+/// aarch64 FEAT_SHA256, riscv64 Zknh, else Zbb rotates, else generic. Each path stays only after its self-test. Before anything else hashes.
 fn select_sha256(h: u64) {
     #[cfg(target_arch = "aarch64")]
     let name = if h & azos_abi::vdso::HWCAP_A64_SHA2 != 0
@@ -372,13 +316,11 @@ fn select_sha256(h: u64) {
     kprintln!("[CRYPTO] sha256 blocks: {}", name);
 }
 
-/// aarch64: FEAT_SHA256 blocks with the SIMD registers taken from ring 3
-/// for at most 16 blocks (1 KiB) at a time, IRQs masked meanwhile.
+/// aarch64: at most 16 blocks (1 KiB) with the SIMD registers taken from ring 3, IRQs masked.
 #[cfg(target_arch = "aarch64")]
 fn sha256_ce(state: &mut [u32; 8], blocks: &[u8]) {
     for run in blocks.chunks(16 * 64) {
-        // SAFETY: selected only when ID_AA64ISAR0_EL1 reports FEAT_SHA256;
-        // `with_kernel_simd` frees the SIMD registers and masks IRQs.
+        // SAFETY: selected only when ID_AA64ISAR0_EL1 reports FEAT_SHA256. `with_kernel_simd` frees the SIMD registers and masks IRQs.
         crate::entry::aarch64::fp::with_kernel_simd(|| unsafe {
             azos_arch::ext::sha2_ce::sha256_blocks(state, run)
         });
@@ -426,113 +368,28 @@ fn print_hwcap(h: u64) {
     kprintln!("[VDSO] hwcap={:#x}:{}", h, core::str::from_utf8(&buf[..n]).unwrap_or(""));
 }
 
-/// Ring-3-facing seams every board installs once, at the same relative
-/// point in boot, on either ISA: the RAM file systems, the `FileOps` seam behind
-/// `NODE_OPENAT`/`SYS_SPAWN_EX` (`crates/core/syscall`'s
-/// `file_ops` module), the actuation gate, and the io_ring motor/PWM ops.
-///
-/// **Why this exists.** riscv64's `kernel_main` used to inline all of this
-/// directly in its own body; aarch64's never called any of it — not a
-/// deliberate omission, just code nobody ported. `crates/core/syscall::file_ops`
-/// returns `-1` from every entry point until [`azos_syscall::file_ops::
-/// set_file_ops`] runs (see that module's doc), which is exactly the
-/// failure this task found: `SYS_OPEN` (and `SYS_SPAWN_EX`, which reads the
-/// child image through the same seam) failing on aarch64 with a FAT32
-/// volume correctly mounted underneath it. `azos_safety_core::actuation
-/// ::install()` was the same story for the e-stop gate. Hoisted here, once,
-/// so both ISAs call the identical code rather than growing a second copy —
-/// the seams this touches are core (`crates/core/syscall`, `crates/domains/robot/safety-core`,
-/// `crates/core/ipc`), never per-ISA.
-///
-/// `#[inline(always)]`: riscv64's `kernel_main` used to have this inlined
-/// directly, and every function body inside (`KernelFileOps`'s methods,
-/// `fd_caller_may_use`, `fd_quota_available`) is unchanged byte-for-byte —
-/// only their enclosing scope moved. Forcing the inline keeps riscv64's
-/// codegen at that call site the same as before this hoist; without it the
-/// compiler is free to leave a real call there instead.
-/// `lat-fat`: where `KERNEL_FD_TABLE` lives, so the F1 report names it.
+/// Where `KERNEL_FD_TABLE` lives, so the `lat-fat` smoke can name it.
 #[cfg(feature = "lat-fat")]
 pub(crate) static FD_TABLE_ADDR: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
 #[inline(always)]
 pub(crate) fn install_ring3_seams() {
-    // A hosted op's refusal is recorded by the dispatcher's recorder, which the
-    // device hosts below it cannot name.
+    // A hosted op's refusal is recorded by the dispatcher's recorder. The device hosts below it cannot name that.
     azos_devhost::denial::set_sink(azos_syscall::handlers::note_typed_denial_recorded);
     azos_devhost::denial::set_untyped_sink(azos_syscall::handlers::record_cap_denial);
     azos_fs::init();
     kprintln!("[FS] tmpfs mounted at / and /tmp");
 
-    // The filesystem behind the file syscalls.
-    //
-    // `crates/core/syscall` is core — it is the gate ring 3 passes through to reach
-    // the motors — and `crates/fs` is scaffolding, so the syscall crate names a
-    // `FileOps` trait and the kernel, the composition root, supplies the VFS
-    // behind it. Same shape as `KernelLogStorage` for the flight recorder; this
-    // one closed the last of the TCB violations.
-    //
-    // Installed HERE, above the FAT32 block and not inside it: `/fat` is one
-    // filesystem among several, and the RAM file systems answer file
-    // syscalls on a board with no disk at all. Installing on mount success
-    // would have made `open` return -1 in every scenario that boots without a
-    // drive.
+    // Installed with or without a disk. Waiting for the FAT32 mount would make `open` return -1 on a board that has none.
     {
         struct KernelFileOps;
 
-        /// **A `Mutex`, and for the same reason `BLK_LOCK` is one.**
-        ///
-        /// `open` holds this across `vfs_open`, which loads the ENTIRE file
-        /// from FAT32 — a real, synchronous disk read that descends into the
-        /// block driver's hardware poll. `close` holds it across `vfs_close`,
-        /// which writes a dirty file back. So the two most ordinary filesystem
-        /// syscalls in the system hold a global lock for as long as the disk
-        /// takes.
-        ///
-        /// Under a `SpinLock` that section became non-preemptible with K-C29
-        /// step 2, and it inherits the block driver's worst case transitively:
-        /// fixing the driver's own lock does nothing for this one.
-        ///
-        /// Copying the table out and writing it back — what `read_whole` does
-        /// below — does NOT work for `open`. That path opens on a throwaway
-        /// copy and never persists the descriptor; a real `open` has to, and
-        /// two concurrent opens would each copy, each pick the same slot, and
-        /// one would silently clobber the other. The lock genuinely has to be
-        /// held for the duration. What it must not be is non-preemptible while
-        /// it is.
-        ///
-        /// This lived in `crates/core/syscall/src/handlers.rs` until the seam went
-        /// in. Nothing about the reasoning changed with the move — but the
-        /// reasoning is about holding a lock across a FAT32 read, which is an
-        /// implementation concern and belongs on this side of the boundary.
+        /// A `Mutex`: `open` holds it across a FAT32 read. A `SpinLock` would stay non-preemptible for the whole disk wait. Two opens on copies would take the same slot.
         static KERNEL_FD_TABLE: azos_sync::kmutex::Mutex<azos_fs::FdTable> =
             azos_sync::kmutex::Mutex::new(azos_fs::FdTable::new());
 
-        /// May the running task operate on `fd`?
-        ///
-        /// **This check did not exist.** The owner was stamped in `open`
-        /// and read at task death, and nothing consulted it in between:
-        /// `vfs_read`/`vfs_write`/`vfs_close`/`vfs_lseek`/`fd_dup`
-        /// test only `fd < MAX_FDS && in_use`. `KERNEL_FD_TABLE`
-        /// is one machine-wide array of 16 slots and the syscall filter is
-        /// opt-in, so **any ring-3 task could read, write, seek, dup or
-        /// close any descriptor any other task had open** — sixteen
-        /// guesses covers the table. That is the same finding
-        /// `socket_access_ok` was written to close for sockets, on the one
-        /// table of five that never got it.
-        ///
-        /// It has to live here and not in `crates/core/syscall`: that crate is
-        /// deliberately forbidden from knowing a descriptor is a table
-        /// index (the `FileOps` seam exists for that), and the stamp is on
-        /// this side of it.
-        ///
-        /// Kernel callers pass: `current_user_pt() == 0` is how the rest of
-        /// this kernel recognises them, and a descriptor a kernel task
-        /// opened keeps `FD_NO_OWNER`, which no ring-3 tid can equal —
-        /// `fd_set_owner` refuses to stamp that value.
-        ///
-        /// The owner is the PROCESS (`current_proc_tid`), so every
-        /// thread of a process uses its descriptors.
+        /// The owner is the process (`current_proc_tid`). Kernel callers pass (`current_user_pt() == 0`). `FD_NO_OWNER` matches no ring-3 tid.
         #[inline]
         fn fd_caller_may_use(t: &azos_fs::FdTable, fd: i32) -> bool {
             azos_syscall::file_ops::fd_access_allowed(
@@ -543,12 +400,7 @@ pub(crate) fn install_ring3_seams() {
             )
         }
 
-        /// Has the running task room for one more descriptor?
-        ///
-        /// Kernel callers are not charged: their descriptors carry
-        /// `FD_NO_OWNER` and are not reclaimed on task death, so a quota on
-        /// them would bound the kernel against itself. Ring 3 is what the
-        /// table needs protecting from.
+        /// Kernel descriptors carry `FD_NO_OWNER` and are not reclaimed, so a quota on them would bound the kernel against itself.
         #[inline]
         fn fd_quota_available(t: &azos_fs::FdTable) -> bool {
             if azos_sched::current_user_pt() == 0 {
@@ -561,18 +413,13 @@ pub(crate) fn install_ring3_seams() {
             azos_fs::fd_count_owned(t, tid) < azos_fs::FDS_PER_TASK
         }
 
-        /// Gate canary `fd-table-pi-canary`: the device part
-        /// of a descriptor operation runs with `KERNEL_FD_TABLE` held again,
-        /// the locked shape; the `lat-fat` smoke's `pi_io_site` must
-        /// name the table.
+        /// Gate canary `fd-table-pi-canary`: the device part runs with `KERNEL_FD_TABLE` held. The `lat-fat` smoke's `pi_io_site` must name the table.
         #[inline(always)]
         fn fd_canary_hold() -> Option<azos_sync::kmutex::MutexGuard<'static, azos_fs::FdTable>> {
             if cfg!(feature = "fd-table-pi-canary") { Some(KERNEL_FD_TABLE.lock()) } else { None }
         }
 
-        /// Close `fd` (already checked by the caller, under `t`): the slot
-        /// under the lock, the flush of a dirty proxy outside it (`KERNEL_FD_TABLE` is a `Mutex`, never held across a device
-        /// wait). Takes the guard and releases it.
+        /// The slot under the lock. A dirty proxy flushes after the guard drops: the `Mutex` is never held across a device wait.
         fn fd_close_unlocked(
             mut t: azos_sync::kmutex::MutexGuard<'_, azos_fs::FdTable>, fd: i32,
         ) -> i32 {
@@ -587,12 +434,7 @@ pub(crate) fn install_ring3_seams() {
             }
         }
 
-        /// `read` (`write` false) or `write` of `fd`, checked by the caller
-        /// under `t`: a device-backed streaming file transfers with the
-        /// table released, under its description's position lock (owner
-        /// rule F1; `azos_fs::fd_stream_transfer`); tmpfs, proxy and
-        /// device files (a copy: no device wait) under the
-        /// lock as before. Takes the guard and releases it.
+        /// A streaming file transfers with the table released, under its position lock. A copy stays under the lock.
         fn fd_transfer(
             mut t: azos_sync::kmutex::MutexGuard<'_, azos_fs::FdTable>,
             fd: i32, write: bool, buf: *mut u8, len: usize,
@@ -612,14 +454,9 @@ pub(crate) fn install_ring3_seams() {
 
         impl azos_syscall::file_ops::FileOps for KernelFileOps {
             fn open_at(&self, root: &[u8], rel: &[u8], flags: azos_abi::fs::OpenFlags) -> i64 {
-                // Quota BEFORE the open (fail fast), and again under the lock
-                // that allocates the slot (`fd_adopt` below).
+                // Again under the lock that allocates the slot.
                 if !fd_quota_available(&KERNEL_FD_TABLE.lock()) { return -1; }
-                // Owner rule F1: every device access of an open (the backend
-                // lookup, the proxy load, the create) happens inside
-                // `vfs_open_at`, before its slot is allocated, so it runs on a
-                // scratch table with `KERNEL_FD_TABLE` released; the
-                // descriptor then moves into the table under the lock.
+                // Device access runs on a scratch table with `KERNEL_FD_TABLE` released. The descriptor moves in under the lock.
                 let mut scratch = azos_fs::ScratchFds::new();
                 let sfd = {
                     let _c = fd_canary_hold();
@@ -627,16 +464,7 @@ pub(crate) fn install_ring3_seams() {
                 };
                 if sfd < 0 { return -1; }
                 let mut t = KERNEL_FD_TABLE.lock();
-                // Quota BEFORE allocation, under the lock that allocates.
-                // `MAX_FDS` is the whole machine's table — sixteen slots — and
-                // nothing capped what one task could take of it, so a ring-3
-                // program opening files in a loop denied descriptors to
-                // everyone, the flight recorder's rotation and the ELF loader
-                // included. Counting and then taking the lock would let two of
-                // a task's own threads both pass; that is the bug one level
-                // down, and it is why this sits inside the guard rather than
-                // above it. Same rule and same reasoning as
-                // `MAX_SOCKETS_PER_TASK`.
+                // Under the allocating lock. Counting first would let two threads of one task both pass.
                 if !fd_quota_available(&t) {
                     drop(t);
                     azos_fs::fd_free(&mut scratch, sfd);
@@ -648,11 +476,7 @@ pub(crate) fn install_ring3_seams() {
                     azos_fs::fd_free(&mut scratch, sfd);
                     return -1;
                 }
-                // Stamp the owner here, under the same lock that allocated the
-                // slot. `crates/fs` deliberately does not know about the
-                // scheduler; the kernel is the only place that holds the table
-                // AND knows who is running. A descriptor opened by a kernel
-                // task keeps `FD_NO_OWNER` and is never auto-reclaimed.
+                // Under the lock that allocated the slot. The filesystem does not know who is running. A kernel opener keeps `FD_NO_OWNER`.
                 if fd >= 0 {
                     let tid = azos_sched::current_proc_tid();
                     if tid != azos_fs::FD_NO_OWNER && tid != u32::MAX {
@@ -662,20 +486,8 @@ pub(crate) fn install_ring3_seams() {
                 fd as i64
             }
             fn release_all(&self, tid: u32) -> usize {
-                // CLOSED, not freed raw: a FAT32 file's bytes and
-                // size sit in its inode until `vfs_close` flushes them, and a
-                // program the user shell runs routinely exits with a moved
-                // descriptor still open (`args > f`) — freeing the slot raw
-                // lost the file. What `vfs_close` misses is still reclaimed.
-                // One descriptor at a time, each flushed with the table
-                // released (`fd_close_unlocked`).
-                //
-                // Every task exit comes here and most exiting tasks own no
-                // descriptor: one acquisition says so, instead of MAX_FDS + 1
-                // of this machine-wide sleeping lock (the F7 note of the arm
-                // chaos soak: two RT tasks exiting on CPUs 1 and 2 met here).
-                // A descriptor stamped for `tid` after this check is missed,
-                // as one stamped after the final sweep below always was.
+                // Closed, not freed raw: the bytes sit in the inode until `vfs_close` flushes them.
+                // One acquisition when the task owns nothing. A descriptor stamped after this check is missed.
                 if tid == azos_fs::FD_NO_OWNER
                     || azos_fs::fd_count_owned(&KERNEL_FD_TABLE.lock(), tid) == 0
                 {
@@ -743,16 +555,10 @@ pub(crate) fn install_ring3_seams() {
             fn dup(&self, fd: i32) -> i64 {
                 let mut t = KERNEL_FD_TABLE.lock();
                 if !fd_caller_may_use(&t, fd) { return -1; }
-                // A dup allocates a slot like an open does. Charging only
-                // `open` would put the whole table one `dup` loop away.
+                // A dup allocates a slot. Charging only `open` would put the table one `dup` loop away.
                 if !fd_quota_available(&t) { return -1; }
                 let new_fd = azos_fs::fd_dup(&mut *t, fd);
-                // A duplicate inherits the owner, or it would be unusable by
-                // the task that just made it — `fd_dup` copies the whole entry
-                // including `owner_task`, so this is an assertion of intent
-                // rather than a fix. Stamped explicitly anyway: if that copy
-                // ever narrows, the duplicate must not become ownerless and
-                // therefore reachable by everyone.
+                // A duplicate inherits the owner. If the copy ever narrows, an ownerless duplicate would be reachable by everyone.
                 if new_fd >= 0 {
                     let tid = azos_sched::current_proc_tid();
                     if tid != azos_fs::FD_NO_OWNER && tid != u32::MAX {
@@ -806,26 +612,16 @@ pub(crate) fn install_ring3_seams() {
                 Ok(Some((name, ent.size.min(u32::MAX as u64) as u32, ent.is_dir)))
             }
             fn read_whole(&self, path: &[u8], dst: &mut [u8]) -> usize {
-                // A throwaway table: the descriptor this opens is never handed
-                // to anyone, so it must not consume a slot in the real one. A
-                // `ScratchFds`, not a copy of `KERNEL_FD_TABLE`: with open
-                // descriptions the copy was 8 KiB on fleet and overran the
-                // frame budget.
+                // Never handed out, so it must not take a real slot. A copy of the table was 8 KiB and overran the frame budget.
                 let mut table = azos_fs::ScratchFds::new();
                 let fd = azos_fs::vfs_open(&mut table, path, azos_fs::O_RDONLY);
                 if fd < 0 { return 0; }
                 let mut total = 0usize;
                 loop {
-                    // Never hand `vfs_read` a length that would run past the
-                    // buffer: the remaining-space clamp is what makes the cap
-                    // real.
+                    // The remaining-space clamp is what makes the cap real.
                     let want = dst.len().saturating_sub(total);
                     if want == 0 {
-                        // The file reached the cap. Refuse the whole read
-                        // rather than return a prefix the caller would exec as
-                        // a truncated image and misreport as a corrupt ELF. A
-                        // file of exactly `dst.len()` is refused too, erring
-                        // toward the safe side.
+                        // No prefix: the caller would exec it as a truncated ELF. A file of exactly `dst.len()` is refused too.
                         azos_fs::vfs_close(&mut table, fd);
                         return 0;
                     }
@@ -835,17 +631,14 @@ pub(crate) fn install_ring3_seams() {
                         want,
                     );
                     if n <= 0 { break; }
-                    // Defensive clamp: a driver returning more than `want` must
-                    // not be able to walk `total` past the buffer end.
+                    // A driver returning more than `want` must not walk `total` past the buffer.
                     total = total.saturating_add((n as usize).min(want)).min(dst.len());
                 }
                 azos_fs::vfs_close(&mut table, fd);
                 total
             }
 
-            /// `read_whole` in runs of at most
-            /// [`HASH_RUN`] bytes, each handed to `sink` as soon as it is in
-            /// `dst`.
+            /// Runs of at most [`HASH_RUN`] bytes, each handed to `sink` as soon as it is in `dst`.
             fn read_whole_with(&self, path: &[u8], dst: &mut [u8], sink: &mut dyn FnMut(&[u8])) -> usize {
                 const HASH_RUN: usize = 16 * 1024;
                 let mut table = azos_fs::ScratchFds::new();
@@ -882,8 +675,7 @@ pub(crate) fn install_ring3_seams() {
                 })
             }
 
-            /// The VFS's `vfs_stat` (the backend mounted under the path), as
-            /// the native record; the syscall layer fills its rights.
+            /// The backend mounted under the path. The syscall layer fills the rights.
             fn stat(&self, path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
                 self.stat_beneath(azos_fs::vfs::ROOT_DIR, path)
             }
@@ -891,10 +683,7 @@ pub(crate) fn install_ring3_seams() {
                 azos_fs::vfs::vfs_stat_beneath(root, path).map(|st| st.native()).map_err(fs_errno)
             }
 
-            // ── Owner round 23: rmdir, rename, truncate, fsync, statfs ──
-            //
-            // Straight onto the VFS's P2 entry points; `fs_errno` is the one
-            // `FsErr` -> errno table.
+            // `fs_errno` is the one `FsErr` to errno table.
 
             fn rmdir(&self, root: &[u8], path: &[u8]) -> i64 {
                 match azos_fs::vfs::vfs_rmdir_beneath(root, path) { Ok(()) => 0, Err(e) => fs_errno(e) }
@@ -910,8 +699,7 @@ pub(crate) fn install_ring3_seams() {
                 if !fd_caller_may_use(&t, fd) {
                     return azos_abi::error::Status::BadHandle.to_syscall_ret();
                 }
-                // Owner rule F1: the write and the sync outside the table's
-                // lock, on a copy of a dirty proxy's bytes.
+                // The write and the sync stay outside the table lock, on a copy of a dirty proxy.
                 let work = azos_fs::fd_fsync_begin(&t, fd);
                 drop(t);
                 let r = work.and_then(|w| {
@@ -939,18 +727,11 @@ pub(crate) fn install_ring3_seams() {
                     }
                     azos_fs::fd_file_backing(&t, fd).and_then(|(b, _)| b.fs)
                 };
-                // The synchronous answer K1 replaced: the submitter waits
-                // for the device (ktest `ioring_fsync_completes_after_flush`).
+                // The submitter waits for the device (ktest `ioring_fsync_completes_after_flush`).
                 if canary!("ioring-fsync-inline") {
                     return match self.fsync(fd) { 0 => Ok(0), e => Err(e) };
                 }
-                // The ticket of the backend that holds the file (FAT32: the
-                // volume's flush), asked outside the table's lock (F1). A
-                // file whose backend has no ticketed flush (tmpfs, azvol, a
-                // proxy) or no backend at all is made durable here, as the
-                // default seam does: a FAT32 ticket would say nothing about
-                // it. `fsync_done` reads only FAT32 tickets, the only ones
-                // handed out.
+                // Asked outside the table lock. A backend with no ticketed flush is made durable here. `fsync_done` reads only FAT32 tickets.
                 match backend.and_then(|b| b.flush_request()) {
                     Some(ticket) => Ok(ticket),
                     None => match self.fsync(fd) { 0 => Ok(0), e => Err(e) },
@@ -962,16 +743,13 @@ pub(crate) fn install_ring3_seams() {
                     .map(|r| if r.is_ok() { 0 } else { azos_abi::error::Status::Io.to_syscall_ret() })
             }
             fn sync_all(&self) -> azos_syscall::file_ops::SyncAllOut {
-                // The QEMU row `sh: power-off keeps a written file` must lose
-                // the file with both layers' sync gone (the power service's
-                // `Power::sync` and the orderly path both come here).
+                // `sh: power-off keeps a written file` must lose the file with both layers' sync gone.
                 if canary!("power-off-sync-skip") {
                     return azos_syscall::file_ops::SyncAllOut::default();
                 }
                 use azos_time::{now, TIMER_FREQ};
                 let step = azos_limits::POWER_OFF_STEP_TIMEOUT_MS as u64 * TIMER_FREQ / 1000;
-                // A look every millisecond while FAT32's `fs-wb` task or the log
-                // flusher writes; the waiter sleeps, so they get the CPU.
+                // The waiter sleeps, so `fs-wb` and the log flusher get the CPU.
                 let look = |deadline: u64| {
                     let until = now().saturating_add((TIMER_FREQ / 1000).max(1)).min(deadline);
                     azos_sched::task_block(azos_sched::WaitReason::Timer(until));
@@ -988,11 +766,7 @@ pub(crate) fn install_ring3_seams() {
                 azos_syscall::file_ops::SyncAllOut { volumes: r.volumes, failed: r.failed, timed_out: r.timed_out }
             }
             fn clean_unmount(&self) -> bool {
-                // Canary (QEMU row `boot count: orderly reboot`): the boot
-                // volume left mounted, so the next boot checks it. The unmount
-                // writes the cache back too, so `power-off-sync-skip` (the
-                // row `power-off keeps a written file canary`: every
-                // write-back gone) skips it as well.
+                // Canary (QEMU row `boot count: orderly reboot`): the boot volume stays mounted so the next boot checks it. `power-off-sync-skip` (the row `power-off keeps a written file canary`) skips the unmount too.
                 if canary!("power-off-unmount-skip") || canary!("power-off-sync-skip") {
                     return false;
                 }
@@ -1037,10 +811,7 @@ pub(crate) fn install_ring3_seams() {
         static KERNEL_FILE_OPS: KernelFileOps = KernelFileOps;
         azos_syscall::file_ops::set_file_ops(&KERNEL_FILE_OPS);
 
-        // The orderly power-off's last steps (`handlers::orderly_storage_down`,
-        // after the filesystems and the boot disk): the devices the kernel
-        // holds. A USB disk first, the TPM last: nothing uses it after its
-        // Shutdown.
+        // After the filesystems and the boot disk. A USB disk first, the TPM last.
         fn orderly_devices_down() {
             #[cfg(feature = "usb-storage")]
             crate::boot::usb::storage_shutdown();
@@ -1048,11 +819,7 @@ pub(crate) fn install_ring3_seams() {
             crate::boot::tpm::shutdown();
         }
         azos_syscall::handlers::set_orderly_devices_hook(orderly_devices_down);
-        // An orderly reboot or power-off before the
-        // boot is confirmed voids this boot's mark instead of counting as a
-        // crash (`ota_void_unconfirmed_boot`, with the A/B slots). The shell
-        // calls it directly; `sys_reboot`/`sys_shutdown` reach it through this
-        // hook, which also leaves the next boot a fresh entropy seed.
+        // An orderly reboot before the boot is confirmed voids the mark instead of counting as a crash, and leaves a fresh entropy seed.
         fn orderly_power_off() {
             // The security log's last seal, while logd can still write it.
             crate::boot::seclog::seal_at_power_off();
@@ -1061,8 +828,7 @@ pub(crate) fn install_ring3_seams() {
             crate::boot::entropy_seed_refresh_at_power_off();
         }
         azos_syscall::handlers::set_orderly_power_hook(orderly_power_off);
-        // Native modules (Kconfig AZ_MODULES) are signed by a module key of
-        // their own; the topology and the update key never sign one.
+        // Signed by a module key. The topology and the update key never sign one.
         #[cfg(feature = "az-modules")]
         {
             fn az_verdict(head: &[u8], len: u64, digest: &azos_crypto::sha256::Digest) -> Result<u32, azos_azmod::Refusal> {
@@ -1070,8 +836,7 @@ pub(crate) fn install_ring3_seams() {
                 let others = [&azos_topology::verify::TRUSTED_PUBKEY, &azos_ota::secure_boot::SECURE_BOOT_PUBKEY];
                 azos_azmod::kernel_verdict(head, len, digest, &azos_azmod::Trust { modules: &modules, others })
             }
-            // The rollback floors live in BOOTMETA, beside the update's: without
-            // the A/B slots there is no BOOTMETA to keep them, and none is kept.
+            // The floors live in BOOTMETA. Without the A/B slots there is nowhere to keep them.
             #[cfg(feature = "boot-slots")]
             fn az_floor(name: &[u8]) -> Option<u32> {
                 azos_ota::ota_mod_floor(name)
@@ -1099,11 +864,7 @@ pub(crate) fn install_ring3_seams() {
             core::sync::atomic::Ordering::Relaxed);
     }
 
-    // The config/OTA typed calls run the console's own command bodies
-    // (`azos_recovery::families`), flight and behavior the robot's
-    // (`azos_safety_core::console`), which a core crate cannot name. Installed
-    // with the other seams, before any ring-3 task exists; without the Robot
-    // domain flight and behavior answer `Unsupported`.
+    // A core crate cannot name the console bodies. Without the Robot domain, flight and behavior answer `Unsupported`.
     {
         struct KernelFamilyOps;
         impl azos_syscall::families::FamilyOps for KernelFamilyOps {
@@ -1137,30 +898,15 @@ pub(crate) fn install_ring3_seams() {
         azos_syscall::families::set_family_ops(&KERNEL_FAMILY_OPS);
     }
 
-    // The actuation gate. Installed here, next to the other seams. It lives in
-    // `crates/domains/robot/safety-core`, which sees both the motor driver and the safety
-    // layer — `crates/domains/robot/robot` does not depend on `crates/domains/robot/behavior`.
-    //
-    // Until this ran, the thesis was not true. `motor_envelope` and the e-stop
-    // were applied by `rt_motor_task` alone, and `sys_motor_speed` /
-    // `sys_motor_enable` reach `motor_set` without passing through it. The
-    // autorun task grants `Motor(0)`/`Motor(1)` to a TID that `exec_user`
-    // reuses, so a ring-3 program held those capabilities and could drive the
-    // motors at any speed — including immediately after an e-stop, which is a
-    // one-shot stop plus a flag only the RT task reads. Nothing re-stopped it.
+    // `sys_motor_speed` reaches `motor_set` without the RT task. The e-stop is a one-shot the RT task alone used to read.
     #[cfg(feature = "use-robot")]
     azos_safety_core::actuation::install();
-    // The physical kill switch (Kconfig KILL_SWITCH): its report and
-    // its task run from the provider table's boot phases.
+    // Its report and its task run from the provider table's boot phases.
     #[cfg(feature = "kill-switch")]
     if let Err(e) = azos_actuation::providers::install(&azos_kill_switch::KILL_SWITCH) {
         panic!("the kill switch was refused by the provider table: {:?}", e);
     }
-    // The part every domain shares: recorders, ring-3 e-stop, and
-    // the `gate_installed` flag the loader checks. After the robot's install,
-    // so a robot image prints the same lines in the same order as before.
-    // The actuation core sits below the syscall layer, so the kernel names the
-    // layer's seams for it.
+    // After the robot's install, so a robot image prints the same lines in the same order. The actuation core cannot name the syscall layer.
     fn motor_served(e: &azos_syscall::motor_host::MotorEffect) -> bool {
         azos_actuation::gate::motor_served(e.toward_safe, e.wheel, e.tid)
     }
@@ -1184,23 +930,16 @@ pub(crate) fn install_ring3_seams() {
         link_send_exempt,
     };
     azos_actuation::gate::install(&ACTUATION_SEAMS);
-    // The storage-delete kind of the effect gate (Kconfig EFFECT_WRITE_AHEAD).
-    // Installed here rather than by `azos_actuation`: `fs` is scaffolding,
-    // and a core crate may not depend on it (tools/lint/tcb_check.sh).
+    // Installed here: a core crate may not depend on `fs`.
     #[cfg(feature = "effect-gate")]
     azos_fs::set_delete_gate(azos_actuation::delete_gate);
-    // After the actuation hooks: an io_ring motor or PWM entry goes through the
-    // same typed functions, and so the same halt rule.
+    // An io_ring motor or PWM entry goes through the same halt rule.
     azos_ipc::io_ring::io_ring_register_ops(&azos_syscall::ioring_ops::KERNEL_IORING_OPS);
-    // The io_ring SQ poller's spawn and wake. Registering them starts nothing:
-    // a poller exists only for a ring whose owner's topology row declares
-    // `sqpoll_idle_ms` (see the autorun seed) and that asked for one.
+    // Registering starts nothing. A poller exists only for a row that declares `sqpoll_idle_ms` and asked for one.
     azos_syscall::ioring_sqpoll::install();
 }
 
-// The device hosts' refusal recorders are installed before the hooks are
-// sealed: installed and sealed means no later installer could have set them,
-// and a hosted op's refusal is recorded from the first ring-3 task on.
+// Installed before the hooks are sealed, so no later installer can set them.
 #[cfg(feature = "ktest")]
 azos_ktest::ktest! {
     fn devhost_denial_sinks_installed_before_the_seal() {

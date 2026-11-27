@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The placement class of each kernel task (Kconfig `TASK_*_PLACE`,
-//! config/kernel/Kconfig.tasks), read at compile time: a value that is not a class
-//! does not build. [`pin`] resolves a class against this boot's CPUs
-//! (`azos_percpu::place`); every `task_create_affinity` of a kernel task
-//! takes its CPU from there, never from a literal (tools/lint/task_place_lint.py).
+//! Placement class of each kernel task, from Kconfig at compile time. A value that is not a class does not build. [`pin`] resolves it against this boot's CPUs. No kernel task is created on a literal CPU.
 
 use azos_percpu::place::Place;
 
-/// [`azos_percpu::place::pin_avoiding`] the boot's real-time CPUs
-/// (`azos_sync::qsbr::rt_cpus`): the cluster, RCU_NOCBS_CPUS and `isolcpus`.
+/// [`azos_percpu::place::pin_avoiding`] the boot's real-time CPUs: the cluster, `RCU_NOCBS_CPUS` and `isolcpus`.
 pub(crate) fn pin(p: Place) -> i8 {
     azos_percpu::place::pin_avoiding(p, azos_sync::qsbr::rt_cpus())
 }

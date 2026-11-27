@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// `statat` reads its name like `openat` does, so its argument handling is
-// pinned from ring 3 below, where a wild pointer is a refused copy, not a
-// fault. Every name is beneath a directory handle on `/` ([`root`]).
+// `statat` reads its name like `openat`. A wild pointer is a refused copy, not a fault.
 
 use super::harness::serial;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -108,15 +106,8 @@ fn stat_writes_the_documented_layout() {
     assert_eq!(super::sys_statat(d, other.as_ptr() as u64, out.as_mut_ptr() as u64), -(azos_abi::error::Status::NotFound as i64));
 }
 
-/// **A stat reports what the caller's trees allow on the name, not what the
-/// filesystem says.** Beneath a root held `READ` a name is `READ`; once a
-/// tree held with `WRITE` covers it, `READ | WRITE`. A write tree on a file
-/// itself (not above it) does not count, as no open of the file through it
-/// could write; one on a directory itself does, as its names can be made
-/// and removed through it.
-///
-/// **Canary** `rights-always-rw-canary`: every name reports `READ | WRITE`,
-/// so the first assertion fails.
+/// A stat reports what the caller's trees allow, not what the filesystem says. A write tree on the file itself does not count. One on a directory does.
+/// **Canary** `rights-always-rw-canary`: every name reports `READ | WRITE`, so the first assertion fails.
 #[test]
 fn a_stat_reports_what_the_trees_allow() {
     use azos_abi::cap::CapPerms;
@@ -146,8 +137,6 @@ fn a_stat_reports_what_the_trees_allow() {
     assert_eq!(stat(name), CapPerms::RW, "a write tree above the file");
     assert_eq!(stat(dir), CapPerms::RW, "a write tree on the directory itself");
 }
-
-// ── Owner round 23: rmdir, rename, truncate, fsync, statfs ───────────────────
 
 static CALLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 

@@ -1,32 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! How a task obtains the kernel's introspection regions (Kconfig INSPECT).
-//!
-//! The kernel (`kernel/src/boot/inspect.rs`) creates two kernel-owned,
-//! read-only MemObjs and publishes their packed references here
-//! ([`publish`]). A task gets a `Cap<Shm>` to one by its topology row: it
-//! declares `MemObj inspect.public` or `MemObj inspect.admin`, the kernel seeds the capability
-//! ([`seed_mint`], installed as the row minter), and the task finds it with
-//! `SYS_CAP_LOOKUP(Shm, SHM_INSPECT_PUBLIC | SHM_INSPECT_ADMIN)`
-//! ([`lookup_resource`]) and maps it read-only. After the map a read is a
-//! load: no system call, no copy.
-//!
-//! # Authority
-//!
-//! * `READ` and `MAP` and nothing else (the row says `perm = "rm"`): a `WRITE`,
-//!   `DUP` or `TRANSFER` request is refused, so the holder cannot write the
-//!   tree and cannot hand the region on. `MAP` is there because the holder
-//!   maps it; `READ` alone would map nothing.
-//! * `inspect.admin` names other tasks, so it needs the **admin warrant**:
-//!   the full task view (`Cap<Task>` `READ` on `"tasks"`) must already be in
-//!   the task's table when the grant is made. A row lists the task view before
-//!   the admin region. The warrant is checked when the capability is granted;
-//!   a mapping made then outlives it.
-//! * A **view** region (`inspect.names`, `inspect.rpc`, `inspect.mcp`,
-//!   `inspect.components`, `inspect.logins`, `inspect.clock`: [`ViewKind`])
-//!   carries what one service needs of the signed topology's wiring. Only the
-//!   rows that declare it are granted it; the kernel builds it for exactly
-//!   those rows (`kernel/src/boot/inspect_views.rs`).
+//! Rows `inspect.public`, `inspect.admin` and `inspect.<view>` mint `READ|MAP` on a kernel MemObj.
+//! `inspect.admin` needs the task view already in the table. A mapping outlives that check.
 //!
 //! Gate canary: `inspect-view-canary` grants every published view along with
 //! the public region, to a row that declares none of them.
@@ -40,7 +15,6 @@ static PUBLIC: AtomicU32 = AtomicU32::new(NONE);
 static ADMIN: AtomicU32 = AtomicU32::new(NONE);
 static VIEWS: [AtomicU32; ViewKind::ALL.len()] = [const { AtomicU32::new(NONE) }; ViewKind::ALL.len()];
 
-/// The view regions: what one service reads of the topology's wiring.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewKind {
     Names = 0,
@@ -58,7 +32,6 @@ impl ViewKind {
         ViewKind::Device,
     ];
 
-    /// The target a row names it by.
     pub const fn target(self) -> &'static str {
         match self {
             ViewKind::Names => "inspect.names",
@@ -71,7 +44,6 @@ impl ViewKind {
         }
     }
 
-    /// The `SYS_CAP_INFO(Shm, ..)` key a task finds it by.
     pub const fn key(self) -> u32 {
         use azos_abi::cap::*;
         match self {
@@ -94,24 +66,18 @@ impl ViewKind {
     }
 }
 
-/// Publish the view region `v`'s packed `Cap<Shm>` reference. Boot, once per
-/// view, before any task is seeded.
+/// Boot, once per view, before any task is seeded.
 pub fn publish_view(v: ViewKind, region: u32) {
     VIEWS[v as usize].store(region, Ordering::Release);
 }
 
-/// What a row asks for and the capability carries: read the tree through a
-/// mapping of the region.
+/// `READ|MAP` and nothing else.
 pub const VIEW: CapPerms = CapPerms::READ.union(CapPerms::MAP);
 
-/// The target of the public region's row.
 pub const TARGET_PUBLIC: &str = "inspect.public";
-/// The target of the admin region's row.
 pub const TARGET_ADMIN: &str = "inspect.admin";
 
-/// Publish the regions' packed `Cap<Shm>` references: the public one, and the
-/// admin one when the configuration has it. Boot, once, before any task is
-/// seeded.
+/// Boot, once, before any task is seeded. `admin` absent stores the unpublished sentinel.
 pub fn publish(public: u32, admin: Option<u32>) {
     PUBLIC.store(public, Ordering::Release);
     ADMIN.store(admin.unwrap_or(NONE), Ordering::Release);
@@ -122,10 +88,7 @@ fn published(a: &AtomicU32) -> Option<u32> {
     (r != NONE).then_some(r)
 }
 
-/// The topology minter for `inspect.public`, `inspect.admin` and the views.
-/// `None` for any other target, a region that is not published, any rights
-/// but exactly `READ|MAP`, the admin region without the task view, or a full
-/// table.
+/// `None` for another target, an unpublished region, rights other than `READ|MAP`, admin without the task view, or a full table.
 pub fn seed_mint(tid: u32, target: &str, perms: CapPerms) -> Option<CapHandle> {
     if perms != VIEW {
         return None;
@@ -156,11 +119,7 @@ pub fn seed_mint(tid: u32, target: &str, perms: CapPerms) -> Option<CapHandle> {
     crate::cap::objref::grant_packed::<crate::cap::targets::Shm>(tid, perms, region).map(|c| c.raw())
 }
 
-/// `SYS_CAP_INFO`'s `Shm` resource, translated: an introspection key
-/// (`azos_abi::cap::SHM_INSPECT_*`) becomes the published region's index,
-/// which is what a `Shm` lookup compares. Any other value, and a key whose
-/// region is not published, is returned as given (it then matches nothing: a
-/// key is above every pool index).
+/// An `SHM_INSPECT_*` key becomes the published region's index. Anything else, including an unpublished key, is returned unchanged.
 pub fn lookup_resource(resource: u32) -> u32 {
     use azos_abi::cap::{SHM_INSPECT_ADMIN, SHM_INSPECT_PUBLIC};
     let slot = match resource {
@@ -183,14 +142,13 @@ mod tests {
     use azos_abi::cap::{SHM_INSPECT_ADMIN, SHM_INSPECT_PUBLIC};
     use std::sync::{Mutex, MutexGuard};
 
-    /// The published refs are process-wide statics: one test at a time.
+    /// Process-wide statics: one test at a time.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     fn serial() -> MutexGuard<'static, ()> {
         ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A task with a table of its own (the host scheduler shim binds the slot).
     fn bound(tid: u32) -> u32 {
         azos_sched::shim_bind(tid, tid as usize);
         tid
@@ -227,7 +185,6 @@ mod tests {
         publish(0, Some(1));
         let tid = bound(26);
         assert!(seed_mint(tid, TARGET_ADMIN, VIEW).is_none(), "no warrant, no admin region");
-        // The public region is not the warrant either.
         assert!(seed_mint(tid, TARGET_PUBLIC, VIEW).is_some());
         assert!(seed_mint(tid, TARGET_ADMIN, VIEW).is_none());
         crate::cap_store::grant::<crate::cap::targets::Task>(tid, CapPerms::READ, 0).expect("the task view");

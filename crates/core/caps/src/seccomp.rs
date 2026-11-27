@@ -1,64 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Syscall filter profiles (AQ11): whitelists per task role, and one per
-//! shipped ring-3 binary.
-//!
-//! Profiles restrict which syscalls a task can use. Once installed — by the
-//! task itself (`DOMAIN_SET_FILTER`), or by the kernel at exec from
-//! [`IMAGE_PROFILES`] — the filter cannot be removed or replaced (one-way).
-//!
-//! Role profiles (the `DOMAIN_SET_FILTER` id space):
-//!   UNRESTRICTED — all syscalls allowed (kernel tasks, default)
-//!   MINIMAL      — `COMMON`: exit, getpid, yield, sleep, and the program
-//!                  break and the console write (`SYS_INVOKE` with the `LOG_CONSOLE_WRITE`
-//!                  class).
-//!
-//! There is no role profile for hardware. Every device (gpio, i2c, pwm,
-//! motor, sensor ...) is an endpoint op reached through the IPC call every
-//! client issues, so a role cannot name it by syscall number. What an image
-//! may reach is its [`IMAGE_PROFILES`] row: a syscall bitmap plus the
-//! `ifaces` word naming the device interfaces it may call.
+//! One-way once installed, by the task (`DOMAIN_SET_FILTER`) or at exec from [`IMAGE_PROFILES`]. Devices are endpoint ops, so no role profile names them. An image's row is a syscall bitmap plus an `ifaces` word.
 
 use crate::task::SyscallFilter;
 
-// Every syscall number the ABI can assign must be answered from the filter's
-// bitmap, not from the list scan that exists for wider numbers: otherwise a
-// syscall added past the bitmap would still be filtered correctly but would
-// quietly pay the scan the bitmap removed. `filter.rs` cannot name
-// `azos_abi` (it is dependency-free for the host test crates), so the
-// bound is checked here, where the ABI is already in scope.
+// A number past the bitmap would still be filtered, but by the scan the bitmap removed. `filter.rs` cannot name `azos_abi`.
 const _: () = assert!(
     azos_abi::syscall_nr::SYS_NR_RESERVED_UPPER
         < crate::filter::SYSCALL_FILTER_BITMAP_BITS as u64,
     "the ABI's syscall range outgrew the seccomp bitmap: raise SYSCALL_FILTER_BITMAP_BITS",
 );
 
-// `filter.rs` cannot name `azos_abi` either: the kinds an op can name are
-// checked against its `ops` array here.
+// `filter.rs` cannot name `azos_abi`: the kinds an op can name are checked against its `ops` array here.
 const _: () = assert!(
     crate::filter::FILTER_OP_KINDS == azos_abi::invoke::OP_KINDS,
     "the filter's per-kind op classes must hold every kind an op can name",
 );
 
-// Syscall numbers for building profiles, DERIVED rather than restated.
-//
-// These were 29 private literals with a comment saying they "must match
-// azos_syscall::numbers exactly" and nothing making them. The reason they
-// were literals is real — `azos_syscall` depends on `azos_caps`, so
-// this crate importing it would close a cycle — but `azos_abi` has no
-// dependencies at all, so the number can come from the same place the kernel
-// and ring 3 now get it from (`crates/core/syscall/src/numbers.rs` and
-// `crates/core/libsys` both re-export it).
-//
-// The failure this removes: renumber a syscall on one side and the profile
-// silently whitelists a DIFFERENT call — a seccomp filter that permits what it
-// was written to forbid, with nothing red anywhere. `tests/host/seccomp-tests`
-// exists to compare the two tables; it now compares a value against itself,
-// which is the point. Kept as a tripwire for anyone who reintroduces a
-// literal here.
-//
-// The `as u16` narrowing is safe by construction: the same suite asserts every
-// assigned number stays inside the frozen range, which is far below u16::MAX.
+// From `azos_abi`. This crate cannot import `azos_syscall` (that crate depends on this one). A literal here would whitelist a different call after a renumber.
 const SYS_EXIT: u16 = azos_abi::syscall_nr::SYS_EXIT as u16;
 const SYS_GETPID: u16 = azos_abi::syscall_nr::SYS_GETPID as u16;
 const SYS_YIELD: u16 = azos_abi::syscall_nr::SYS_YIELD as u16;
@@ -77,60 +36,14 @@ const COMMON: &[u16] = &[
     SYS_INVOKE,
 ];
 
-// WHY A CAP-TYPED ENTRY IS A NARROWER ENTRY.
-//
-// A cap-typed call takes the resource from a capability resolved against the
-// CALLER'S OWN cap table (`cap_store::with_table(tid, ..)`), not from an
-// argument the caller chooses, so a task holding no such cap cannot express
-// the request at all. Devices went further (D6): they have no syscall number,
-// so no profile lists them; the image row's `ifaces` word is the gate.
-//
-// THE RULE FOR ADDING A TYPED CALL HERE IS ENFORCED, NOT JUST DESCRIBED
-//. The check lives in `tests/host/seccomp-tests`:
-//
-//   * `TYPED_GRANTS` there is the single table of "this typed call is in a
-//     profile, and here is why": `NarrowerTwin(untyped)` for one whose
-//     untyped twin is still in the same profile (the socket family), or
-//     `OwnerGranted(reason)`.
-//   * `every_typed_syscall_in_a_profile_carries_a_written_reason` fails if a
-//     member of `azos_abi::syscall_nr::CAP_TYPED_SYSCALLS` appears in a
-//     profile below with no row. Adding one here and nowhere else is a red.
-//   * `a_narrower_twin_is_only_narrower_if_the_untyped_call_is_there`
-//     checks the socket rows: their untyped partner IS present.
-//
-// The set comes from the ABI rather than a number range because the table is
-// ordered by family, not by whether a call takes a capability.
-//
-// NOT IN ANY ROLE PROFILE: `SYS_CAP_INFO`. It is task-initiated, and
-// `activate_profile` below returns `SECCOMP_E_ALREADY` when a filter is
-// already enabled — the sandbox is one-way and can never be relaxed to admit
-// it later. For a task that sandboxes ITSELF the pattern is: look capability
-// handles up FIRST, set the filter (`DOMAIN_SET_FILTER`) AFTER. Putting a
-// discovery call in COMMON would widen every role profile, `PROFILE_MINIMAL`
-// included, for a call no self-confined task needs to make.
-//
-// The image profiles at the bottom of this file DO grant it, to exactly the
-// binaries that call it. The kernel installs those before the program runs,
-// so the look-up-first ordering is not available to them — and the call reads
-// only the caller's own capability table (`caps::sys_cap_info` in
-// `crates/core/syscall/src/caps.rs`, `cap_store::with_table(tid, ..)`): it
-// names what the task already holds and grants nothing.
+// A typed call takes its resource from the caller's own table, so a task with no such cap cannot express it. `SYS_CAP_INFO` is in no role profile: the filter is one-way (`SECCOMP_E_ALREADY`) and cannot be opened later to admit a lookup. Image profiles grant it to the binaries that call it, installed before the program runs.
 
-/// Build a SyscallFilter from a profile ID.
-///
-/// Returns `None` for an id that names no profile. The `Option` is the
-/// whole point: `PROFILE_UNRESTRICTED` legitimately maps to a *disabled*
-/// filter, so a bare `SyscallFilter` return value cannot distinguish
-/// "the caller asked for no sandbox" from "the caller asked for a
-/// sandbox that does not exist". The previous `_ => disabled()` arm
-/// collapsed the two, so a typo'd profile id silently produced an
-/// unrestricted task while every caller was told it had succeeded.
-/// Callers MUST decide explicitly what an unknown id means for them.
+/// `None` names no profile. `PROFILE_UNRESTRICTED` is a disabled filter, which a missing id must not become.
 pub fn profile_to_filter(profile_id: u64) -> Option<SyscallFilter> {
     Some(match profile_id {
         PROFILE_UNRESTRICTED => SyscallFilter::disabled(),
         PROFILE_MINIMAL => build_filter(&[]),
-        _ => return None, // unknown id — NOT "unrestricted"; see the doc above
+        _ => return None,
     })
 }
 

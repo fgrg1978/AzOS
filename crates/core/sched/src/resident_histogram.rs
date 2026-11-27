@@ -1,89 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! O(`NUM_PRIORITIES`) per-CPU resident placement histogram (U02-3, task
-//! 3a: `find_best_cpu` used to scan all `MAX_TASKS` from the timer ISR
-//! and under `POOL_LOCK` on every fork).
-//!
-//! No `unsafe`, no global state: `scheduler` holds the one real instance
-//! plus one recorded [`key`] per pool slot, and after every write to a
-//! field the placement score depends on (`state`, `priority`,
-//! `cpu_affinity`, `context.tp`, `TASK_VALID`) it recomputes that slot's
-//! key and applies the old→new delta here. Everything in this file is
-//! free code the host test runner (`tests/host/sched-wake-tests`) exercises
-//! directly against the old full scan (`task::resident_load_contribution`).
-//!
-//! ## Why a histogram, not one scalar per CPU
-//!
-//! `find_best_cpu`'s score (`task::resident_load_contribution`) is
-//! relative to the CANDIDATE task's own priority bucket:
-//! `outranks = resident_competes(state) && resident_bucket <
-//! target_bucket`. A single per-CPU counter cannot answer "how many
-//! residents outrank a priority I am only told at query time" — the
-//! histogram can, as a prefix sum over buckets `0..target_bucket`
-//! (`NUM_PRIORITIES` = 32 today, so the query is O(32) per CPU instead of
-//! O(`MAX_TASKS`), independent of the profile's `MAX_TASKS`).
-//!
-//! ## The two counts this keeps, per CPU
-//!
-//! - `total[cpu]`: every valid, non-`Zombie` resident, regardless of
-//!   state (mirrors `find_best_cpu`'s own pre-filter, which skips only
-//!   `Zombie`).
-//! - `competing[cpu][bucket]`: valid, non-`Zombie`, non-`Blocked`
-//!   ("competing", `task::resident_competes`) residents, by priority
-//!   bucket. `blocking`/`rt_blocking` are prefix sums of this.
-//!
-//! ## Why a recorded key per slot, not typed per-transition mutators
-//!
-//! The first wiring called `add`/`migrate`/`set_competing`/`move_bucket`
-//! at six enumerated transitions, each with the competing-ness the caller
-//! believed the task had. A live `-smp 4` boot cross-checking every query
-//! against the scan disagreed during boot. Reading the code found four
-//! classes of transition the enumeration did not describe: `boost_ready_task`
-//! / `restore_ready_task` move the bucket with no call; `block_current`'s
-//! commit returns `true` on an already-`Blocked` re-entry (a second
-//! "stop competing" for one task) and `false` after consuming a stamp on a
-//! `Blocked` task (a resume with no "start competing"); `do_schedule`'s
-//! K-C24 rescue CAS takes `Blocked` → `Ready`; and creation queries with
-//! `exclude` naming a slot that `alloc_slot` has already published.
-//!
-//! A per-slot key removes the class: the caller does not describe the
-//! transition, it only says "this slot's fields may have changed". The
-//! delta is computed from what the slot was last ACCOUNTED as (the key,
-//! swapped atomically) to what its fields say now. Two properties follow:
-//!
-//! 1. The histogram always equals the sum of the recorded keys, under any
-//!    interleaving of concurrent `apply`s: each key value is swapped in by
-//!    exactly one caller and swapped out by exactly one caller, so it is
-//!    added once and removed once. This needs wrapping arithmetic — a
-//!    removal may land before the matching addition, and a saturating
-//!    counter would clip that transient -1 to 0 and drift permanently.
-//!    Readers clamp a transient negative to 0.
-//! 2. A missed call is self-healing: the next recompute for that slot, for
-//!    whatever reason, corrects it.
-//!
-//! Every counter is atomic with `Ordering::Relaxed` (bucket counts packed
-//! as `u16` lanes in `AtomicU64` words, see [`LANES`]), not a lock:
-//! `find_best_cpu`'s answer has always been "approximate and unlocked" (a
-//! stale sample costs at worst one suboptimal placement — see
-//! `task::pick_cpu_by_load`), and under O3.1 a non-irqsave lock touched
-//! from both the tick ISR and syscall context on one hart can self-deadlock.
+//! Per-CPU histogram of residents by priority bucket. A scalar cannot answer "how many outrank a priority known only at query time".
+//! Each slot stores the key it was last accounted as. `apply` removes that and adds the new one. Removal can land first, so the counters wrap. A saturating counter would clip the transient -1 and drift. Readers clamp a negative to 0.
+//! Relaxed atomics, not a lock: the tick and a syscall on one hart would self-deadlock, and a stale sample costs one bad placement.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// One CPU's placement score, in the shape `find_best_cpu` already
-/// returns via `task::pick_cpu_by_load`.
 pub type Load = crate::task::CpuLoad;
 
-/// Duplicated from `scheduler::MAX_CPUS`, deliberately: `scheduler.rs`
-/// cannot be pulled into the host test runner (`tests/host/sched-wake-tests`),
-/// so this module cannot name it. `scheduler.rs` has a `const _: () =
-/// assert!(...)` tying the two together.
+/// Not `scheduler::MAX_CPUS`: that module cannot be linked into the host runner. A const assert ties them.
 pub const MAX_CPUS: usize = azos_limits::NR_CPUS;
 
-/// A slot's recorded contribution, packed into one `u32` so it can be
-/// swapped atomically. `NONE` (all zero — what a `zeroed()` static holds)
-/// means "contributes nothing": a free slot, a `Zombie`, or a slot not yet
-/// accounted.
+/// `NONE` is 0: a free slot, a zombie, or a slot not yet accounted.
 pub mod key {
     pub const NONE: u32 = 0;
     const ACCOUNTED: u32 = 1;
@@ -96,7 +24,6 @@ pub mod key {
     const _: () = assert!(crate::task::NUM_PRIORITIES <= (BUCKET_MASK as usize) + 1);
     const _: () = assert!(super::MAX_CPUS <= (CPU_MASK as usize) + 1);
 
-    /// A live, non-`Zombie` resident at `cpu`, in `bucket`, competing or not.
     #[inline]
     pub const fn pack(cpu: usize, bucket: usize, competes: bool) -> u32 {
         ACCOUNTED
@@ -122,40 +49,30 @@ pub mod key {
     }
 }
 
-/// Bucket counts are packed four to a word, one `u16` lane each, so a
-/// prefix sum over buckets reads `NUM_PRIORITIES / 4` words and adds each
-/// word's lanes with one multiply ([`lane_sum`]) instead of loading every
-/// bucket. A lane cannot overflow into its neighbour: a count is at most
-/// `MAX_TASKS`, asserted below 2^16.
+/// Four `u16` lanes per word. A lane cannot spill: a count is at most `MAX_TASKS`, asserted below 2^16.
 const LANES: usize = 4;
 const WORDS: usize = crate::task::NUM_PRIORITIES.div_ceil(LANES);
 const _: () = assert!(crate::task::MAX_TASKS < (1 << 16));
 
-/// `competing[cpu]` is one CPU's bucket row, packed.
 type Row = [AtomicU64; WORDS];
 
-/// Per-CPU resident placement histogram. `MAX_CPUS` rows.
 pub struct ResidentHistogram {
     total: [AtomicU32; MAX_CPUS],
     competing: [Row; MAX_CPUS],
 }
 
-/// Sum of a word's four `u16` lanes: the multiply accumulates every lane
-/// into the top one. Exact while the lanes sum below 2^16 (a CPU's
-/// residents, at most `MAX_TASKS`).
+/// `0x0001_0001_0001_0001` adds the four lanes into the top one. Exact while they sum below 2^16.
 #[inline]
 fn lane_sum(x: u64) -> u32 {
     (x.wrapping_mul(0x0001_0001_0001_0001) >> 48) as u32
 }
 
-/// The `u64` that adds one to `bucket`'s lane of its word.
 #[inline]
 fn lane_one(bucket: usize) -> u64 {
     1u64 << (16 * (bucket % LANES))
 }
 
-/// A counter read that a concurrent `apply` may have left transiently
-/// negative (wrapped): clamp to 0 rather than report ~4 billion residents.
+/// A racing debit can wrap the counter. A negative is zero residents, not four billion.
 #[inline]
 fn read_clamped(a: &AtomicU32) -> u32 {
     let v = a.load(Ordering::Relaxed);

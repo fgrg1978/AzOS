@@ -1,46 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Front mmap-file (storage L11, part B): `NODE_MMAP`, the first user of the
-// page cache, against the REAL `file_map.rs`, `handlers.rs` (munmap, mprotect,
-// fsync), `pager.rs`, `mapping.rs`, `vmm.rs` and `memobj.rs` on the shim arena.
-// The file is a byte vector behind the real `PageBacking` seam, which counts
-// what the cache asked of it.
-//
-// What each row pins, and the mutation that turns it red (by hand;
-// discriminates / does not / did not compile):
-//
-// * `shared_mappers_get_one_frame`: two tasks map the same file and the frame
-//   each page table holds is the cache's own, equal in both; a store by one is
-//   read by the other. Mutation: `object_of` always making a new object ->
-//   the frames differ: red.
-// * `a_shared_store_reaches_the_file_at_fsync_and_at_unmap`: the file changes
-//   only at the sync or the unmap, never lengthens, and the booking, the
-//   reference and the window go with the mapping. Mutation: `unmap_finish`
-//   not writing back -> the unmap half red; `flush_fd` a no-op -> the sync
-//   half red.
-// * `a_private_mapping_copies_the_page_and_never_writes`: the private page is
-//   not the cache's frame, a store to it is invisible to the shared mapper and
-//   to the file, and unmapping gives its frame and charge back. Mutation:
-//   `resolve_file_fault` mapping the cache frame for a private region -> red.
-// * `a_mapping_across_windows_is_one_range_of_two_objects`.
-// * `a_cut_through_a_file_mapping_is_refused`, `mprotect_leaves_a_file_mapping_alone`.
-// * `a_window_is_mapped_once_per_task`.
-// * `refusals`: the seam's `None`, a read-only descriptor, a bad range, flags.
-// * `the_exit_of_a_mapper_writes_its_stores_to_the_file`, `a_store_after_the_last_sync_still_reaches_the_file_at_exit`, `the_exit_of_a_mapper_writes_back_only_its_own_windows`.
-// * `a_fork_child_gets_the_private_regions_only`.
-// * `a_refused_fork_leaves_the_parents_file_counts` (canary `fork-file-count-late-canary`, a gate row).
-//
-// Canaries (by hand; discriminates / does not / did not compile):
-// * `exit_writeback` doing nothing: the three exit rows red.
-// * `exit_writeback` after `memobj_release_all` (the booking gone):
-//   `a_store_after_the_last_sync_still_reaches_the_file_at_exit` red, the
-//   others green (their stores were marked dirty by the fault).
-// * `exit_writeback` writing back every window, not the task's own:
-//   `the_exit_of_a_mapper_writes_back_only_its_own_windows` red.
-// * Does not discriminate: the once-per-object dedupe (a second write of a
-//   clean page writes nothing); the `Full` fallback (no row maps 33 windows).
-//
-// Included into `mod handlers` (see `lib.rs`), so `sys_*` resolve directly.
+// `NODE_MMAP` against the real page cache. The file is a byte vector behind `PageBacking`.
+// Canary `fork-file-count-late-canary`: the parent's file counts are taken late.
 
 use super::harness::serial;
 use crate::file_ops::FileMapSource;

@@ -1,52 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `QUEUE_NICQ_*` ops (`azos_abi::invoke`): a NIC queue taken from the
-//! kernel's stack and run from ring 3 on a pair of rings the program made
-//! (`azos_abi::nic_queue`, the netmap and AF_XDP shape).
-//!
-//! # The rings
-//!
-//! Each ring is a region the program made (zero-filled, read-write,
-//! physically contiguous: `SHM_KIND_CONTIG`), resolved in place like every
-//! queue a client hands the kernel (`crate::devices::ring_region`): the kernel
-//! keeps the packed reference and the geometry it chose from the region's
-//! size, never an address, and asks the region table again for every ring
-//! step (`memobj_with_span_ref`), so a region freed after the attach is a
-//! refused step, which ends the attachment, and never a write into a frame
-//! that belongs to someone else. The layout is `azos_rings::region::SpscBytes`
-//! with [`SLOT_BYTES`] slots, written by the attach into each region's header
-//! so the program builds its views from the mapping.
-//!
-//! * **Receive** (kernel producer): the receive pass hands every frame of the
-//!   taken queue to [`rx_sink`] with the stamp read at the driver boundary
-//!   (`azos_net::nic_queue::pass`); the frame is pushed behind a `DESC_RX`
-//!   descriptor. A full ring drops the newest frame and counts it (the
-//!   producer never waits for ring 3). The reader is rung once per pass, at
-//!   [`rx_end`], when it said it may be asleep.
-//! * **Transmit** (program producer): [`QUEUE_NICQ_KICK`] pops every slot,
-//!   checks it and posts it; the frames of one kick share a doorbell, rung when
-//!   the kick ends. A slot that asked for a stamp gets a `DESC_TX_DONE` on the
-//!   receive ring with the departure stamp, and its frame is announced at once.
-//!
-//! The region is the program's: every index and word in it is untrusted. The
-//! receive producer keeps its own head and reads only the tail, as a number;
-//! the transmit pop masks both indices into the ring and clamps the length
-//! to a slot (`SpscBytes::try_pop`), and the frame is checked whole before it
-//! is sent.
-//!
-//! # Locks
-//!
-//! The attachment table's lock is taken before the region table's (a push, a
-//! pop), never the other way round, and is never held while a NIC driver
-//! works: a kick copies a frame out under the region lock, sends it with no
-//! lock of this module held, and takes the table again for the completion,
-//! which it publishes only if the attachment is still the one it started from
-//! (`gen`). Wakes run after both locks are released.
-//!
-//! # Ownership
-//!
-//! An attachment belongs to the task that made it: only it kicks and detaches,
-//! and its exit ends it ([`release_all`], from the kernel's task-exit hook).
+//! A NIC queue on rings the program made. The kernel keeps a packed reference and the geometry, never an address, and re-resolves every step. A freed region ends the attachment.
+//! Every index in the region is untrusted. Receive keeps its own head and reads only the tail. A full ring drops the newest frame. Transmit frames of one kick share a doorbell.
+//! Attachment lock before the region lock, never across a driver call. A completion publishes only if `gen` is still the one the kick started from. Only the owning task kicks or detaches. Exit ends it.
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;

@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_sync`.
-//!
-//! **WHY this exists.** `crates/core/ipc/src/{port,memobj,io_ring}.rs` all sit on
-//! `azos_sync::SpinLock`, and the real `SpinLock` calls
-//! `azos_arch::cpu` (RV64 `sstatus` reads/writes in inline asm) from
-//! `lock_irqsave()`. That cannot be compiled or executed on the host, so the
-//! `#[path]` trick used by `tests/host/cap-tests` stops at the first
-//! `lock_irqsave()`. This crate provides the same *surface* backed by a
-//! `std::sync::Mutex`, and is pulled in under the name `azos_sync` via a
-//! Cargo dependency rename — the kernel never sees it.
-//!
-//! Deliberate difference: poison recovery. A test that panics while holding
-//! the lock would leave a real spinlock latched forever and hang the whole
-//! test binary; recovering the inner value turns that into one failed test.
+//! Host stand-in for `azos_sync`. The real `SpinLock` calls `azos_arch` inline asm from `lock_irqsave`, which the host cannot compile.
+//! A panic while holding the lock recovers the inner value. A latched spinlock would hang the test binary.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard};

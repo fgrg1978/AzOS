@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// The address space object's life (`crates/core/mm/src/aspace.rs`), against
-// the real `aspace.rs`, `pager.rs` and `vmm.rs` on the shim arena, whose
-// object cache hands a freed object out again first, as the kernel's does.
-//
-// * A space that ends takes its records with it, so the next space made from
-//   the same object starts with none (the code half of `mm.tla`'s
-//   `DestroyLeavesNothing`). Canary `as-stale-root-canary`: the end leaves the
-//   records in the object, and the next space has the dead one's region.
-// * A reference kept past its space's end (the reclaimer reads them from task
-//   slots) reaches nothing, also once the object is another space. Canary
-//   `as-stale-ref-canary`: the root is not compared, and the stale reference
-//   sees the next space's region.
-//
-// Included into `mod handlers` (see `lib.rs`).
+// Ending a space takes its records. Canary `as-stale-root-canary`: the end leaves the records, and the next space has the dead one's region.
+// A reference kept past the end reaches nothing. Canary `as-stale-ref-canary`: the root is not compared, and the stale reference sees the next space's region.
 
 use super::harness::serial;
 use azos_arch::mmu::PAGE_SIZE;

@@ -1,52 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Kconfig MM_THP_RESV: host rows for the page-table half of the superpage
-// reservations, on the real `pager.rs`, `vmm.rs`, `cow.rs` and `resv.rs`
-// over the shim arena and the real Sv39 walker. (The bookkeeping alone is in
-// `tests/host/mm-tests/src/thp_resv.rs`.)
-//
-// Built with MM_THP_RESV=y these rows pin the promotion and everything that
-// has to settle a promoted block; with it n they pin that nothing is
-// reserved or promoted. What each pins, and its canary:
-//
-// * The first fault of an untouched, wholly covered block takes an aligned
-//   run and the pages come from it in order; the last fills it and the
-//   level-0 table becomes ONE level-1 leaf. Canary: `promote_user_block`
-//   skipping its entry check (`ARCH.pte_is_cow(e)`) does not show here (no
-//   COW page in these rows); skipping the CAS leaves `leaf_level` at 0.
-// * A promoted block is still a user leaf for `user_page`, `translate_user`
-//   and the write checks. Canary: `user_page` without its `promoted_leaf`
-//   arm answers `Other` and `fill_promotes...` / `mprotect...` go red.
-// * `munmap` of the whole block frees its 512 frames, of a part splits it
-//   first. Canary: `release_megas` removed: the frames leak and
-//   `munmap_of_the_whole...` goes red.
-// * `mprotect` of the whole block rewrites the leaf, of a part splits it.
-// * A fork splits the parent's promoted blocks (the clone shares 4 KiB
-//   leaves only). Canary: drop `fork_begin` from `cow::fork_cow_shared_held`: the
-//   clone refuses the block and `fork_splits...` goes red.
-// * Promotion waits for every running fork walk of the space, not the first
-//   to end (`a_block_filled_while_any_fork_walk_runs_is_not_promoted`).
-// * A cut of the region (munmap, mprotect of a part) returns the run's unused
-//   frames. Canary: drop `break_range` from `pager::protect_range`:
-//   `mprotect_of_a_part_of_a_reservation...` goes red.
-// * Break-before-make (`Mmu::block_change_needs_bbm`, the shim answers it on
-//   demand): the shootdown of a promotion finds the slot PARKED (invalid, not
-//   the old table, not the leaf), and the leaf lands after it; a split does
-//   the same; a software walk that meets the park waits for the leaf. Without
-//   the requirement the shootdown sees the leaf and nothing is ever parked.
-//   Canaries: `promote_user_block` storing the leaf before the shootdown, or
-//   skipping the park: `the_shootdown_of_a_promotion_finds_the_slot_parked`
-//   goes red; `translate` reading the slot with `read_volatile` instead of
-//   `l1_read`, or `l1_slot_is_empty` likewise: `a_walker_that_meets_the_park_waits_for_the_leaf`
-//   goes red.
-// * A hardware fault on a level-0 word a run break has parked waits for the
-//   plain leaf and retries the access (`vmm::wait_out_parked_fault`).
-//   Canary: drop the call from `vmm::handle_demand_fault`:
-//   `a_fault_on_a_word_a_run_break_has_parked_waits_for_the_plain_leaf` goes red.
-// * Teardown frees a promoted block's frames and a partly used block's run.
-//   Canary: drop the promoted arm of `destroy_user_pagetable`.
-//
-// Included into `mod handlers` (see `lib.rs`), so `sys_*` resolve directly.
+// Superpage rows on the real pager, vmm, cow and resv. With MM_THP_RESV a filled block becomes one leaf. Without it nothing is reserved.
+// What each row pins, and its canary:
+// Canary: `promote_user_block` skipping the CAS leaves `leaf_level` at 0.
+// Canary: `user_page` without its `promoted_leaf` arm answers `Other` and `fill_promotes...` / `mprotect...` go red.
+// Canary: `release_megas` removed: the frames leak and `munmap_of_the_whole...` goes red.
+// Canary: drop `fork_begin` from `cow::fork_cow_shared_held`: the clone refuses the block and `fork_splits...` goes red.
+// Canary: drop `break_range` from `pager::protect_range`: `mprotect_of_a_part_of_a_reservation...` goes red.
+// Canaries: `promote_user_block` storing the leaf before the shootdown, or skipping the park: `the_shootdown_of_a_promotion_finds_the_slot_parked` goes red; `translate` reading the slot with `read_volatile` instead of `l1_read`, or `l1_slot_is_empty` likewise: `a_walker_that_meets_the_park_waits_for_the_leaf` goes red.
+// Canary: drop the call from `vmm::handle_demand_fault`: `a_fault_on_a_word_a_run_break_has_parked_waits_for_the_plain_leaf` goes red.
+// Canary: drop the promoted arm of `destroy_user_pagetable`.
 
 use super::harness::serial;
 use azos_arch::mmu::PAGE_SIZE;

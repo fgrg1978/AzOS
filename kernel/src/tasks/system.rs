@@ -7,11 +7,7 @@ use azos_arch::{ArchEntry as _, Cpu as _};
 #[cfg(all(target_arch = "riscv64", feature = "ipc-census"))]
 use crate::*;
 
-/// One idle wait of the calling hart, through the `IdleGovernor`
-/// seam (`ShallowOnly`, a `const`, so this folds to the bare wait the
-/// idle task executed before the seam existed: no clock read, as the
-/// default build's `.text` is held unchanged, I4). The next armed timer is
-/// asked for lazily: only a governor that needs it will compute it.
+/// Folds to the bare wait. The next armed timer is computed only when the governor asks.
 #[cfg(not(feature = "energy"))]
 #[inline(always)]
 fn idle_wait() {
@@ -25,25 +21,14 @@ fn idle_wait() {
     }
 }
 
-/// With `energy`: the governors the boot selected (`Seams::select`), E3's
-/// frequency decision at idle entry and E4's idle-state choice, entered at the
-/// depth TEO picked through the arch idle seam, `Cpu::cpu_idle(depth)`, whose
-/// measured sleep feeds the next choice (`azos_sched::energy::idle_wait`).
+/// The boot-selected governor. Measured sleep feeds the next choice.
 #[cfg(feature = "energy")]
 #[inline(always)]
 fn idle_wait() {
     azos_sched::energy::idle_wait(azos_sched::smp::current_cpu_id(), |depth| azos_arch::ARCH.cpu_idle(depth));
 }
 
-/// Refresh the vDSO timing page as an idle hart wakes (owner
-/// decision round 50). Every timer interrupt refreshes it, as before; this
-/// covers a wake by IPI or device interrupt, which used to rely on hart 0's
-/// fixed idle keepalive having refreshed it within 100 ms. Hart 0 now has no
-/// keepalive unless a watchdog is armed, so a ring-3 task woken by anything
-/// but a timer must not read a page from the last timer interrupt, possibly
-/// seconds old. While every hart is idle no ring-3 code runs, so a page
-/// refreshed at each wake is never older than the page a running hart's own
-/// tick keeps.
+/// A wake by IPI or device interrupt. Hart 0 has no keepalive unless a watchdog is armed, so the page must not stay at the last timer interrupt.
 #[inline(always)]
 fn vdso_refresh_on_wake() {
     // The ISA's clock source (`ArchEntry::vdso_clock`): riscv64 `rdtime` at

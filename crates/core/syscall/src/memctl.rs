@@ -1,25 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `MemCtl` interface the kernel hosts: the owner of a volatile memory
-//! object says when reclaim may drop it (`azos_devif::memctl` has the
-//! contract; `azos_ipc::memobj`, "Volatile objects", the mechanism).
-//!
-//! The ops are endpoint ops and not syscalls: they change what the kernel may
-//! take, which is authority, but they are rare (once per use of the object)
-//! and the interface needs no number of its own. The object is named by a
-//! `Cap<Shm>` carried in the request; it stays in the caller's table and is
-//! resolved there (`khost::takes_caps`).
-//!
-//! User: `infsrv`, the inference service (`userspace/services/infsrv`). Its
-//! blob arena, the weights of every loaded model, is a volatile object it can
-//! make again from the signed bundles on the volume: it marks it droppable
-//! between calls and held during one, and loads the bundles again when
-//! `set_nonvolatile` says it was purged. The other callers are the host tests
-//! (`syscall-tests`, `memctl_guards`; `devif-tests`, `memctl`).
-//!
-//! Availability: the purge stage is part of the reclaim pass, which exists
-//! only with `MM_RECLAIM_COMPRESS`. On a `MM_RECLAIM_OFF` image the ops work
-//! and the object is created, marked and unmarked, but it is never purged.
+//! When reclaim may drop a volatile MemObj. The `Cap<Shm>` stays in the caller's table.
+//! With `MM_RECLAIM_OFF` the object is never purged.
 
 use azos_abi::cap::{CapHandle, CapPerms};
 use azos_abi::invoke::CLASS_CTL;
@@ -31,16 +13,10 @@ use azos_ipc::memobj::{memobj_set_volatile_ref, MemObjError};
 use crate::invoke::class_op;
 use crate::khost::Caller;
 
-/// The `MemCtl` interface served for one caller.
 pub struct Server(pub Caller);
 
 impl Server {
-    /// Make the object `mem` names droppable (`volatile`) or in use again.
-    ///
-    /// In order: the endpoint's `WRITE` (one capability-denial record on
-    /// refusal); the handle (a memory object the caller holds with `READ`:
-    /// a right it lacks is recorded as a typed denial, anything else is
-    /// `BAD_ARGUMENT`); the object (volatile, and the caller its owner).
+    /// Endpoint `WRITE`, then the caller's `READ` on the `Cap<Shm>`, then the caller owns a volatile object.
     fn set(&self, mem: WireCap<VolatileMem>, volatile: bool) -> Out<bool> {
         if let Err(e) = self.0.gate::<bool>(CapPerms::WRITE) {
             return e;
@@ -58,7 +34,7 @@ impl Server {
             }
             None => return Out::err(outcome::BAD_ARGUMENT),
         };
-        // The process owns the object, not the thread (`current_proc_tid`).
+        // The process owns the object, not the thread.
         let owner = azos_sched::group::proc_tid(tid);
         match memobj_set_volatile_ref(owner, r, volatile) {
             Ok(purged) => Out::ok(purged),

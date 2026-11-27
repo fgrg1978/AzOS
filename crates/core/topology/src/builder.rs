@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Programmatic topology builders.
-//!
-//! Useful when:
-//!
-//! - The kernel installs the built-in default topology at boot
-//!   (`fill_default_minimal`, from `kernel/src/boot/topology.rs`); this is
-//!   the topology every build boots today.
-//! - Tests want to construct a topology without parsing TOML.
-//!
-//! Loading a signed TOML pair from FAT32 (`parser`, `verify`) is
-//! implemented but not called by the kernel at boot.
+//! The built-in topology the kernel installs, and the shapes tests build without parsing TOML.
 
 use azos_abi::cap::{CapKind, CapPerms};
 
@@ -20,11 +10,7 @@ use crate::types::{
     UsbAuthorize, UsbSpec, VolumeSpec,
 };
 
-// ──────────────────────────────────────────────────────────────────────────
-// Static literals — used as borrows in the resulting topology
-// ──────────────────────────────────────────────────────────────────────────
-
-/// Vendor id of the SMSC (Microchip) USB Ethernet functions on the Raspberry Pi 3 B's hub.
+/// SMSC USB Ethernet on the Raspberry Pi 3 B hub.
 const USB_VID_SMSC: u16 = 0x0424;
 
 const NAME_SAFETY: &[u8] = b"safety_critical";
@@ -83,7 +69,6 @@ const TASK_ABICHILD_IMAGE: &[u8] = b"ABICHILD.ELF";
 #[cfg(feature = "ipc-endpoint-canary")]
 const TASK_UHELLO_IMAGE: &[u8] = b"UHELLO.ELF";
 
-// ── Board service registry ──────────────────────
 //
 // `Makefile`'s disk-image ELF list used to be hand-maintained and drifted
 // from what the project actually is (robot-shaped, decided before the
@@ -411,7 +396,6 @@ const INFER_CALL_CAP: CapSpec<'static> = CapSpec {
     perms: CapPerms::WRITE,
     target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_INFER), transfer: false, ops: 0,
 };
-// ── The three hardware families, granted per RESOURCE ────────────────────
 //
 // No ring-3 task used to be granted a gpio, i2c or pwm endpoint at
 // all, so the interfaces behind them had no possible caller and the guards

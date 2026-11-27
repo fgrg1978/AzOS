@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_sched`, reduced to the one thing
-//! `crates/core/caps/src/cap_store.rs` actually calls: the TID → task-pool-slot
-//! lookup.
-//!
-//! Identical in shape to `tests/host/cap-tests/shims/sched` (copied, not
-//! path-shared — see that crate's copy for the full rationale on why the
-//! real scheduler cannot be used here). This crate's tests only need the
-//! "make a TID live at a slot" half of the control surface
-//! ([`shim_bind`]); the stale/alias-race helpers are carried along so a
-//! future addition to this suite does not need to touch the shim again.
+//! Host stand-in for `azos_sched`: the TID to pool-slot lookup `cap_store` calls. The real scheduler does not host-compile.
 
 use std::sync::Mutex;
 

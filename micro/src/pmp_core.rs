@@ -1,22 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! RISC-V PMP entry encoding. Pure: no CSR is touched here (`hw.rs` writes
-//! the words this file computes), so the host suite checks every encoding
-//! against the privileged spec's.
-//!
-//! One `pmpcfg` byte per entry (`R`, `W`, `X`, the address-matching mode `A`
-//! in bits 3..4, `L` in bit 7) and one `pmpaddr` word holding the address
-//! shifted right by two. A region is one NAPOT entry when it is a
-//! power-of-two block aligned to its size, else a TOR pair: the entry below
-//! holds the base (switched off, it only supplies the lower bound) and the
-//! TOR entry the end. M-mode ignores unlocked entries, so no entry here
-//! sets `L`: the kernel validates the pointers it dereferences itself.
+//! RISC-V PMP encoding. No CSR is written here. One `pmpcfg` byte (`R`, `W`, `X`, address mode `A` in bits 3..4, `L` in bit 7) and one `pmpaddr` shifted right by two. A power-of-two block aligned to its size is one NAPOT entry. Otherwise a TOR pair: the entry below holds the base, switched off, and the TOR entry the end. M-mode ignores unlocked entries, so nothing here sets `L`.
 
-/// Read.
 pub const R: u8 = 1;
-/// Write.
 pub const W: u8 = 2;
-/// Execute.
 pub const X: u8 = 4;
 
 const A_OFF: u8 = 0;
@@ -24,17 +11,15 @@ const A_TOR: u8 = 1 << 3;
 const A_NA4: u8 = 2 << 3;
 const A_NAPOT: u8 = 3 << 3;
 
-/// One PMP entry as the CSRs hold it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PmpEntry {
-    /// The `pmpcfg` byte.
+    /// `pmpcfg` byte.
     pub cfg: u8,
-    /// The `pmpaddr` word: the address shifted right by two.
+    /// `pmpaddr`: the address shifted right by two.
     pub addr: usize,
 }
 
 impl PmpEntry {
-    /// A switched-off entry: matches nothing.
     pub const OFF: Self = Self { cfg: A_OFF, addr: 0 };
 }
 

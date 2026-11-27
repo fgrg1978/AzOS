@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `DevicePower` endpoints (`endpoint.pm-<device>`): the drivers' rows
-//! serve them, the power service's row calls them, and the kernel badges the
-//! calling grant with the device's key and the op classes of its rights, so
-//! that the service finds each endpoint by the key its row stamped.
+//! Drivers serve `endpoint.pm-<device>`. `POWER.ELF` calls them. The kernel badges that grant with the device key.
 
 use azos_abi::cap::{CapKind, CapPerms};
 use azos_devif::power::runtime::{self, badge_key, ENDPOINT_PREFIX, DEVICES};
@@ -27,13 +24,8 @@ fn grants_of<'a>(
     })
 }
 
-/// Every device that serves `DevicePower` has exactly one row that serves its
-/// endpoint (the driver's) and one that calls it (`POWER.ELF`, with `EXEC`),
-/// and no endpoint with the prefix names a device the service does not know.
-///
-/// **Canary.** Rename a device in `runtime::DEVICES`, or drop either row's
-/// grant in `builder.rs`: this goes red. The `ina` pair exists only where
-/// the monitor has a ring-3 row.
+/// One serving row and one calling row (`POWER.ELF` EXEC). The `ina` pair exists only where the monitor has a ring-3 row.
+/// **Canary.** Rename a device in `runtime::DEVICES`, or drop either row's grant in `builder.rs`: this goes red.
 #[test]
 fn every_device_has_one_server_row_and_the_power_row_calls_it() {
     let topo = azos_topology::default_minimal();
@@ -53,7 +45,6 @@ fn every_device_has_one_server_row_and_the_power_row_calls_it() {
         assert_eq!(calling[0].0, b"POWER.ELF", "{target} is called by the power service");
         assert_eq!(calling[0].1, CapPerms::EXEC, "the power service controls the device, nothing more");
     }
-    // No stray endpoint in the family.
     for r in topo.tasks() {
         for c in topo.caps_of(r) {
             if c.kind == CapKind::Endpoint && c.target.as_str().starts_with(ENDPOINT_PREFIX) {
@@ -63,13 +54,8 @@ fn every_device_has_one_server_row_and_the_power_row_calls_it() {
     }
 }
 
-/// Seeding `POWER.ELF`'s row gives it, for each device, one endpoint capability
-/// whose badge carries the device's key and the classes read and exec, and no
-/// class of acting for a caller (`WRITE`); the driver's own grant is unbadged.
-/// The keys differ, so the service tells the devices apart by them.
-///
-/// **Canary.** Remove the `grant_badge` arm of `cap_seed.rs`: the badge is 0,
-/// every key lookup fails and this goes red.
+/// The calling badge carries the device key and read|exec, not `WRITE`. Keys differ. The driver's grant is unbadged.
+/// **Canary.** Remove the `grant_badge` arm of `cap_seed.rs`: the badge is 0 and every key lookup fails.
 #[test]
 fn the_power_row_is_badged_with_each_devices_key_and_its_classes() {
     let _g = crate::harness::serial();
@@ -106,8 +92,6 @@ fn the_power_row_is_badged_with_each_devices_key_and_its_classes() {
     assert_eq!(keys.len(), if azos_topology::builder::INADRV_ROW { 2 } else { 1 }, "one key per device");
 }
 
-/// The serving grant is not badged (a server's own capability carries none),
-/// and a calling grant of another endpoint is not badged either.
 #[test]
 fn only_the_calling_grant_of_a_device_endpoint_carries_a_badge() {
     let _g = crate::harness::serial();
@@ -124,7 +108,6 @@ fn only_the_calling_grant_of_a_device_endpoint_carries_a_badge() {
         t.lookup_where(crate::cap::ty::ENDPOINT, |_, b, _| b != 0).is_none()
     })
     .unwrap());
-    // A device the family does not know is a plain endpoint, unbadged.
     let third = fresh_tid();
     assert!(seed_one_cap(third, CapKind::Endpoint, CapPerms::EXEC, "endpoint.pm-nothing").is_some());
     assert!(cap_store::with_table(third, |t| {

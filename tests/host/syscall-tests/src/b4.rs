@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Provenance labels (innovation B4) at the syscall layer: what a send may put
-// in the descriptor's label word. `ipc_deadline::check` is the rule every v2
-// call passes before anything is queued (`ipc_v2::xfers` repeats the label
-// test for the reply, which has no deadline). The sender's own principal is
-// added after this check by `ipc_v2` from the per-task table
-// (`azos_ipc::endpoint::label`, tested with `endpoint.rs`); this suite holds
-// the descriptor's side, against the real `azos_abi` layout.
+// `ipc_deadline::check` runs before a v2 call is queued. The sender's principal is added after it.
 
 use super::harness::serial;
 use crate::ipc_deadline::check;
@@ -19,11 +13,7 @@ fn labelled(label: u32) -> MsgDesc {
     MsgDesc { version: MSG_VERSION, label, ..MsgDesc::default() }
 }
 
-/// A label that arrives is provenance, not an error: every combination of the
-/// known kinds passes the check (the call is not refused for carrying what an
-/// upstream sender put in it). **Canary.** Test `d.label != 0` in
-/// `ipc_deadline::check` (the old reserved-word rule): every combination but
-/// the empty one goes red.
+// Canary: test `d.label != 0` in `ipc_deadline::check` and every combination but the empty one goes red.
 #[test]
 fn a_label_of_known_kinds_is_not_refused() {
     let _g = serial();
@@ -33,9 +23,7 @@ fn a_label_of_known_kinds_is_not_refused() {
     assert_eq!(LABEL_KNOWN, LABEL_SYSTEM | LABEL_SERVICE | LABEL_USER | LABEL_AGENT | LABEL_REMOTE);
 }
 
-/// A bit that is not a kind is reserved and refused with `Invalid`, and it is
-/// not a deadline refusal: no decision record (the descriptor is malformed,
-/// not late). **Canary.** Accept any label in `check`: all 28 go red.
+// Canary: accept any label in `check` and all 28 go red.
 #[test]
 fn a_reserved_label_bit_is_refused_as_malformed() {
     let _g = serial();
@@ -50,8 +38,6 @@ fn a_reserved_label_bit_is_refused_as_malformed() {
     assert_eq!(azos_decision::total(), before, "a malformed label is not a decision");
 }
 
-/// The label sits at its minor-0 offset, followed by the minor-1 tail: a user
-/// copy of the descriptor covers both.
 #[test]
 fn the_label_keeps_its_offset_in_the_descriptor() {
     assert_eq!(core::mem::size_of::<MsgDesc>(), 248);
@@ -63,11 +49,7 @@ fn the_label_keeps_its_offset_in_the_descriptor() {
     assert_eq!(u32::from_ne_bytes([bytes[228], bytes[229], bytes[230], bytes[231]]), LABEL_AGENT);
 }
 
-/// A task started by an agent, a user's session or a service is that principal
-/// unless its own row says otherwise: the most restrictive kind wins when the
-/// parent is several (a thread of an agent in a user's session), and a parent
-/// that is `System` or has no principal gives nothing. **Canary.** Return
-/// `None` for every parent and a user's session starts system tasks.
+// Canary: return `None` for every parent and a user's session starts system tasks.
 #[test]
 fn a_child_takes_the_most_restrictive_principal_of_its_spawner() {
     use azos_abi::ipc_msg::{inherited_principal, principal_bit};

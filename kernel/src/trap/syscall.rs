@@ -1,32 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The syscall flow, written once for every ISA.
-//!
-//! An ISA's entry asm saves the frame and calls a thin `extern "C"` wrapper
-//! (`entry/<isa>/trap.rs`) that instantiates [`enter`] for its frame type; the
-//! frame decode is the [`Frame`] impl next to it. In order:
-//!
-//! 1. interrupts on (Linux model; the trap return masks
-//!    them again before it touches `sepc` / `ELR` / `RCX`);
-//! 2. the filter verdict: seccomp is the first thing every call meets, as it
-//!    always was; then, for a native call, its call site (Kconfig
-//!    SYSCALL_VDSO_ONLY: the trap must be its number's vDSO entry);
-//! 3. **the prologue**: the entry tracepoint, the entry counted in the
-//!    running Domain by the call's foundational case, and the Domain's pledge
-//!    mask (`DOMAIN_PLEDGE`) asked whether it lets the call through;
-//! 4. the call itself, unless the mask refused it (then the result is
-//!    `Denied` and nothing ran): the two calls answered from the number alone
-//!    (`getpid`, `yield`), the IPC fast path first when the entry is the lean
-//!    one, else the dispatch; then the result, the exit tracepoint, the step
-//!    over the trap instruction;
-//! 5. at the return to user mode: an `exec`'s new frame, then signal and
-//!    foreign-trap work.
-//!
-//! A Linux task's number is not in the native table, so its entry is counted in
-//! the Domain's slot 0 (no case) and judged by the mask's bit 0. What a task may
-//! call is two filters' to say: its `seccomp` filter's (per task, from its
-//! image, native and Linux numbers alike), then its Domain's pledge (chosen by
-//! the program, one way). `exit` and `thread_exit` are in every mask.
+//! Interrupts stay on during the call. The trap return masks them again before it touches `sepc`, `ELR` or `RCX`.
+//! Seccomp is first. `SYSCALL_VDSO_ONLY` means the trap must be that number's vDSO entry.
+//! A Linux number has no native case, so it is counted in slot 0 and judged by bit 0 of the pledge mask. `exit` and `thread_exit` are in every mask.
 
 use azos_abi::error::Status;
 use azos_abi::invoke::pledge_bit;
@@ -34,10 +10,7 @@ use azos_abi::syscall_nr::syscall_case;
 
 use super::frame::{EntryKind, Frame, SyscallServices};
 
-/// The prologue of one syscall: its entry tracepoint, its entry counted by case
-/// in the running Domain and judged by the Domain's pledge mask. The one place
-/// the kernel counts an entry. `kind` is the filter's verdict: a Linux task's
-/// number has no case. `false`: the mask refuses the call, which must not run.
+/// `false` means the pledge mask refuses the call, so it must not run. A Linux number has no case.
 #[inline(always)]
 pub fn prologue<S: SyscallServices<F>, F: Frame>(frame: &F, num: u64, kind: EntryKind) -> bool {
     if S::trace_on() {

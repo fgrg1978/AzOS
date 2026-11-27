@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the kernel-hosted `Entropy` interface (an endpoint
-// op since D6 part A) -- `crates/core/syscall/src/entropy.rs::Server`, and
-// `crates/core/syscall/src/khost.rs::serve` in front of it.
-//
-// Included inside `mod handlers { .. }` like `link_key_guards.rs`, and reaches
-// the server through `crate::entropy::...` for the same reason that file
-// gives.
-//
-// Every test counts the fill hook's calls, so "refused before the pool was
-// touched" is asserted, not inferred from the outcome.
+// The hosted `Entropy` endpoint. Every test counts the fill hook, so a refusal before the pool is touched is asserted.
 
 use super::harness::serial;
 use azos_abi::cap::CapPerms;
@@ -96,11 +87,8 @@ fn bytes(w: &[u64]) -> Vec<u8> {
     w.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-/// A holder with `READ` on a seeded pool gets exactly the bytes the pool
-/// produced, in little-endian words, and the rest of the reply is zero.
-///
-/// **Canary.** Copy `buf[..len]` after the wipe instead of before it: the
-/// byte assertion reads zeros.
+/// Little-endian words. The rest of the reply is zero.
+/// **Canary.** Copy `buf[..len]` after the wipe instead of before it: the byte assertion reads zeros.
 #[test]
 fn seeded_pool_fills_the_words() {
     let _g = serial();
@@ -149,12 +137,8 @@ fn the_right_is_checked_first() {
     crate::entropy::__entropy_clear_for_tests();
 }
 
-/// A feed needs `WRITE`, takes 1..=`FEED_WORDS` words, and mixes exactly the
-/// first `n` of them, little endian, in the feeder's name; a refused feed
-/// mixes nothing. The draw's `READ` does not feed.
-///
-/// **Canary.** Skip the `allows` check in `feed`: the `READ`-only caller's
-/// words reach the pool.
+/// A feed mixes the first `n` words, little endian, in the feeder's name. The draw's `READ` does not feed.
+/// **Canary.** Skip the `allows` check in `feed`: the `READ`-only caller's words reach the pool.
 #[test]
 fn a_feed_needs_write_and_mixes_exactly_its_words() {
     let _g = serial();
@@ -176,12 +160,8 @@ fn a_feed_needs_write_and_mixes_exactly_its_words() {
     assert_eq!(server(tid, CapPerms::WRITE).feed(words, 1), Out::err(outcome::NOT_READY), "no mixer installed");
 }
 
-/// An unseeded pool answers `NOT_READY`, writes nothing, and the FIRST
-/// refusal of the boot -- only the first -- goes to the recorder, with the
-/// caller's TID. Every refusal is counted.
-///
-/// **Canary.** Drop the `REFUSAL_RECORDED` swap: `RECORDED` reads 3.
-/// Answer `BUSY` instead: the first assertion fails.
+/// Only the first `NOT_READY` of the boot is recorded, with the caller's TID.
+/// **Canary.** Drop the `REFUSAL_RECORDED` swap: `RECORDED` reads 3. Answer `BUSY` instead: the first assertion fails.
 #[test]
 fn unseeded_pool_refuses_and_records_once() {
     let _g = serial();
@@ -221,10 +201,7 @@ fn no_hook_fails_closed() {
     crate::entropy::__entropy_clear_for_tests();
 }
 
-/// The wire: a request in the IDL's form, served through `khost::serve` by
-/// host key, comes back as the generated client reads it; an unknown key is
-/// the IDL's bad-interface status, not silence.
-///
+/// An unknown key is the IDL's bad-interface status, not silence.
 /// **Canary.** Route `key::ENTROPY` to the wrong arm: the status word is not 0.
 #[test]
 fn served_through_the_host_key_over_the_wire() {

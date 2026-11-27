@@ -1,36 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The order of the fair queue: the pick of `eevdf_core.rs` in O(log n), for
-//! any order of arrivals.
-//!
-//! An AVL tree keyed by (virtual deadline, level, arrival), so the in-order
-//! walk is the order the ready lists give among equal deadlines: a lower
-//! priority level first, then FIFO. Each node carries the least `v` of its
-//! subtree, so the first eligible node in key order is found by one descent: go
-//! left while the left subtree holds an eligible `v` (eligibility is `v <= V`,
-//! so the subtree's least `v` is the test), else take this node if it is
-//! eligible, else go right. The mean `V` comes from the sums of the whole tree,
-//! kept as entities are linked and unlinked.
-//!
-//! The pick runs with interrupts masked and an unprivileged user chooses the
-//! arrivals, so the height has a worst case and not an expected one: at most
-//! 1.44 log2(n + 2), reached by no sequence a user can pace past it. Nothing
-//! here recurses, and every walk stops at [`MAX_HEIGHT`].
-//!
-//! The nodes live in a table indexed by task slot ([`Store`]), one per task
-//! because a task is on one queue at a time; a node is linked while its weight
-//! is not 0, and holds the numbers the entity had when it was linked, which is
-//! what unlinking subtracts from the sums. It also names the tree holding it: a
-//! tree refuses a node another tree holds, whose links it may not touch.
-//!
-//! Pure (`core` only): the kernel's `fairq.rs` owns one [`Tree`] per CPU under
-//! that CPU's lock, and `tests/host/sched-policy-tests` pulls this file in.
+//! AVL keyed by (virtual deadline, level, arrival). The pick runs with interrupts masked and a user paces the arrivals, so every walk stops at [`MAX_HEIGHT`] instead of trusting an expected height.
+//! A node's index is its task slot. It stores the numbers it was linked with, which is what unlinking subtracts. A tree refuses a node another tree holds.
 
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::eevdf_core::{Avg, Choice, Ent};
 
-/// No child, no parent.
 pub const NIL: u32 = u32::MAX;
 
 const SEQ_MASK: u64 = (1 << 56) - 1;
@@ -40,26 +16,23 @@ pub const MAX_HEIGHT: u32 = 46;
 /// Picks [`take`] tries while a running task can keep the CPU for the next pass.
 pub const TAKE_TRIES: usize = 4;
 
-/// One entity's node. Linked while `weight != 0`.
+/// Linked while `weight != 0`. `min_v` is the least vruntime in the subtree. `tie` is level then arrival.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
     pub left: u32,
     pub right: u32,
     pub parent: u32,
     pub weight: u32,
-    /// Of the subtree: a leaf is 1.
+    /// A leaf is 1.
     pub height: u32,
-    /// The [`Tree::id`] holding it, while linked.
+    /// [`Tree::id`] while linked.
     pub owner: u32,
     pub deadline: i64,
     pub vruntime: i64,
-    /// The least `vruntime` of this node and everything below it.
     pub min_v: i64,
-    /// Level and arrival number: the order among equal deadlines.
     pub tie: u64,
 }
 
-/// The table of nodes. `i` is below the number of tasks the caller manages.
 pub trait Store {
     fn node(&self, i: usize) -> Node;
     fn set(&self, i: usize, n: Node);
@@ -143,13 +116,11 @@ impl<const N: usize> Store for AtomicNodes<N> {
     }
 }
 
-/// What [`Tree::remove`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unlink {
     Done,
-    /// The node is linked nowhere.
     Absent,
-    /// Another tree holds the node: nothing was touched.
+    /// Another tree holds the node. Nothing was touched.
     Foreign,
 }
 
@@ -170,7 +141,6 @@ fn set_parent<S: Store>(s: &S, t: u32, parent: u32) {
     }
 }
 
-/// What [`pull`] found.
 struct Pulled {
     node: Node,
     left_height: u32,
@@ -206,7 +176,6 @@ fn pull<S: Store>(s: &S, t: u32) -> Pulled {
     Pulled { node: n, left_height, right_height, moved }
 }
 
-/// One queue's order and sums.
 #[derive(Debug)]
 pub struct Tree {
     root: u32,
@@ -222,12 +191,10 @@ impl Tree {
         Self { root: NIL, len: 0, id, seq: 0, avg: Avg::new() }
     }
 
-    /// The topmost node, [`NIL`] when empty.
     pub fn root(&self) -> u32 {
         self.root
     }
 
-    /// Linked entities.
     pub fn len(&self) -> usize {
         self.len as usize
     }
@@ -262,8 +229,6 @@ impl Tree {
         s.set(parent as usize, p);
     }
 
-    /// `t`'s child on the other side takes its place and `t` goes `to_left`.
-    /// Returns the parent of the node now on top.
     fn rotate<S: Store>(&mut self, s: &S, t: u32, to_left: bool) -> u32 {
         let mut a = s.node(t as usize);
         let c = if to_left { a.right } else { a.left };
@@ -377,7 +342,6 @@ impl Tree {
         true
     }
 
-    /// Unlink task `idx`.
     pub fn remove<S: Store>(&mut self, s: &S, idx: usize) -> Unlink {
         let n = s.node(idx);
         if n.weight == 0 {
@@ -484,14 +448,10 @@ impl Tree {
         }
     }
 
-    /// The node with the earliest deadline. The tree is not empty.
     fn first<S: Store>(&self, s: &S) -> usize {
         leftmost(s, self.root).unwrap_or(self.root) as usize
     }
 
-    /// The invariants: key order, balance, the links both ways, the height and
-    /// the least `v` of every node, the count and the sums against the nodes
-    /// found.
     pub fn check<S: Store>(&self, s: &S) -> Result<(), &'static str> {
         let mut seen = 0;
         let mut prev = None;

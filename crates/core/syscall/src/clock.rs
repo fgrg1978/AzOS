@@ -1,41 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's clock discipline and the `Clock` interface it hosts.
-//!
-//! One [`Discipline`] steers the wall clock (`REAL`, and `TAI` with it); this
-//! file is where its decisions reach the vDSO page and the decision recorder.
-//! Two feeders, one path ([`feed`]):
-//!
-//! * the SNTP client in the kernel ([`ntp_exchange`], installed as
-//!   `azos_net::ntp`'s exchange sink at boot), and
-//! * any task that holds the `clock` endpoint with `WRITE` ([`Server::sample`]):
-//!   the PTP daemon.
-//!
-//! **Slewing needs a clock.** A slew is a rate, and the page holds an offset,
-//! so [`tick`] moves the offset a little at a time: called from the timer
-//! interrupt on every hart (`vdso_notify::vdso_task_tick`), it returns at once
-//! unless the discipline has something standing ([`ACTIVE`]) and a period has
-//! passed ([`PERIOD_NS`]), and it never waits for the lock (a hart that finds
-//! it taken skips; the next tick applies what accrued, the discipline measures
-//! from its own last tick).
-//!
-//! **Steps are decisions.** A step moves every deadline's wall-clock reading
-//! at once, so it is recorded (`Rule::ClockStep`: the clock, the delta, the
-//! threshold it crossed; `Admit` when made, `Refuse` when the clock would not).
-//! The boot step (the first sample, from a clock nobody set) is recorded too.
-//! The records are written after the discipline's lock is released: a
-//! `Refuse` goes to the durable sink.
-//!
-//! **The real-time clock is where the wall clock starts, and where a
-//! reference leaves it.** At boot [`seed_wall`] sets the wall clock from the
-//! board's RTC (`kernel/src/boot/rtc.rs`, installed with [`install_rtc`]) so
-//! the records written before any network carry a date: a step, recorded like
-//! the others. The discipline is NOT told: it stays `Unset`, so the first
-//! reference still steps without confirming (an RTC is minutes or years off,
-//! and a clock that "was set" would refuse a step over the panic threshold;
-//! `status` says `STATE_SEEDED`). When a reference steps the wall clock, the
-//! RTC is set from it ([`persist_wall`]), so the next boot starts from a
-//! time a reference gave.
+//! A slew is a rate and the page holds an offset, so [`tick`] moves the offset a little and never waits for the lock.
+//! A step is recorded after the discipline lock is released.
+//! [`seed_wall`] sets the wall clock from the RTC and leaves the discipline `Unset`, so the first reference still steps. `status` says `STATE_SEEDED`.
 
 use azos_abi::cap::CapPerms;
 use azos_abi::time::ClockId;

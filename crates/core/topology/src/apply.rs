@@ -1,39 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What a topology row asks the scheduler for: the class and the priority a
-//! task named by that row runs at.
-//!
-//! Every user-space task takes its scheduler class from the
-//! topology. Nothing used to read `TaskSpec::priority` or `class_name`
-//! outside admission; the loader and `SYS_SPAWN_EX` created every ring-3 task at
-//! the scheduler's default. This is the pure half of applying it — the lookup
-//! and the clamp — so a host test can pin it; the kernel side maps the class
-//! name onto the classes its scheduler has and writes the task.
-//!
-//! # Priority semantics
-//!
-//! `priority` is ABSOLUTE (lower = more urgent), as the topology format's worked example
-//! uses it (`shell`: `best_effort`, `priority = 20`, range `[16, 30]`). A value
-//! outside its class's `priority_range` is clamped into it, never rejected:
-//! the parser accepts any `u8` and a row that says `0` in `best_effort` means
-//! "the most urgent best-effort task", which is the bottom of the range.
+//! Class and priority a topology row asks for. `priority` is absolute (lower = more urgent). A value outside its class's `priority_range` is clamped into it, never rejected: the parser accepts any `u8`, and `0` in `best_effort` is the bottom of that range.
 
 use crate::types::{MaybeStr, Topology};
 
 /// The scheduler parameters a topology row resolves to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowSched<'a> {
-    /// No row is named `name`. The task keeps the priority it was created
-    /// with.
+    /// No row is named `name`. The task keeps the priority it was created with.
     NoRow,
-    /// The row names a class the topology does not declare. `admission_check`
-    /// refuses such a topology, so an installed one never yields this; it is
-    /// here so the function is total.
+    /// Class name the topology does not declare. Admission refuses that topology, so an installed one never yields this.
     UndeclaredClass,
     /// The row's class and its priority clamped into the class's range.
     Apply {
-        /// The class name, as declared. Whether the running scheduler has a
-        /// class of that name is the kernel's question, not this crate's.
+        /// Class name as declared. Whether the scheduler has that class is the kernel's question.
         class_name: MaybeStr<'a>,
         /// The row's `priority`, as written.
         declared: u8,
@@ -61,13 +41,8 @@ impl<'a> Topology<'a> {
     }
 }
 
-/// Bound a ring-3 task's priority to `[floor, ceil]` (lower number = more
-/// urgent). Returns the bounded value and whether it was RAISED to `floor`.
-///
-/// `floor` is the scheduler's `RT_PRIORITY_THRESHOLD` (12): below it the tick
-/// never preempts, so a ring-3 task there could starve `net-poll`/`sys-wdt`
-///. `ceil` is `IDLE_PRIORITY - 1` (31 is how the
-/// scheduler recognises idle). Pure, so the host suite pins it.
+/// Bound a ring-3 priority to `[floor, ceil]` (lower = more urgent). Returns the value and whether it was raised to `floor`.
+/// `floor` is `RT_PRIORITY_THRESHOLD` (12): below it the tick never preempts, so a ring-3 task there starves `net-poll` and `sys-wdt`. `ceil` is `IDLE_PRIORITY - 1` (31 is how the scheduler recognises idle).
 pub const fn ring3_priority(priority: u32, floor: u32, ceil: u32) -> (u32, bool) {
     if priority < floor {
         (floor, true)

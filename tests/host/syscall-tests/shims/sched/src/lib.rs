@@ -1,49 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host stand-in for `azos_sched`, used only by `tests/host/syscall-tests`.
-//!
-//! **WHY this exists.** The real `azos_sched` is RV64-only (context
-//! switch asm, CSRs, PLIC) and enormous — `handlers.rs` reaches into it 125
-//! times, but only a handful of calls matter to this crate's tests.
-//!
-//! **Settable test doubles — "who is calling right now", nothing more:**
-//! `current_user_pt` / `current_task_tid`, which `socket_access_ok`
-//! (`handlers.rs:861`) uses to decide whether the caller is a kernel task
-//! (bypass) or a specific user task (checked against the socket's owner
-//! stamp), and which every mmap/munmap guard reads first. These are state,
-//! not behaviour: no claim about scheduling is made or tested.
-//!
-//! **`update_user_brk` is real, with the kernel's own semantics**
-//! (`crates/core/sched/src/scheduler.rs:3147`): `0` reads the current break, any
-//! other value sets it and returns it. `sys_mmap` and `sys_brk`
-//! both take it as the base of the range they hand out, so the null-brk
-//! refusal (`base < USER_GUARD_LIMIT`) and the VA-ceiling check (`end_va`
-//! against the ceiling of [`user_mmap_area`]) are both functions of it — a `todo!()` here
-//! means zero mmap coverage. [`shim_set_brk`] is the test-only writer.
-//!
-//! **`copy_from_user` / `copy_to_user` / `copy_cstr_from_user` keep only
-//! their front transcribed.** The originals live in
-//! `crates/core/sched/src/process.rs`, inside a 4,000-line RV64 module (fork,
-//! context switch, ELF loading) that cannot be `#[path]`-pulled. What is
-//! retyped is the zero-length/overflow guard and the kernel-task branch; the
-//! per-page loop and **the decision that matters — is this user VA mapped,
-//! with USER and the right R/W bit** — are the real `azos_mm::uaccess` loop
-//! (front uaccess-pin), which walks with the real `azos_mm::vmm`. So a test
-//! that shows `sys_connect` refusing a pointer whose 16-byte read crosses into
-//! an unmapped page is exercising the kernel's real Sv39 permission walk and
-//! copy loop. Read any such test as proving what `sys_connect` does with a
-//! refusal, not as coverage of `process.rs` itself.
-//!
-//! Every other function signature here matches the real one exactly (so
-//! `handlers.rs` compiles unchanged) but is `todo!()`: no test in this crate
-//! reaches any handler that calls them. A stub that returned a plausible
-//! value instead of panicking would make some other function's behaviour
-//! silently look like part of what this crate proves.
+//! Host stand-in for `azos_sched`. `current_user_pt` and `current_task_tid` say who is calling. `update_user_brk` is the kernel's: `0` reads, anything else sets. `sys_mmap` and `sys_brk` take it as the base, so a `todo!()` here is zero mmap coverage.
+//! The user copies keep the zero-length guard and the kernel-task branch. Whether a user VA is mapped, with USER and the right R/W bit, is the real `azos_mm::uaccess` walk. Every other signature matches the kernel and is `todo!()`. A plausible return would look like proof.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// The "current task" the pulled `handlers.rs` observes. `0` for `user_pt`
-/// means "kernel context" — the bypass branch every AQ6 gate takes.
+/// Who `handlers.rs` thinks is calling. `user_pt` of 0 is kernel context, the bypass.
 static CURRENT_USER_PT: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_TASK_TID: AtomicU32 = AtomicU32::new(0);
 

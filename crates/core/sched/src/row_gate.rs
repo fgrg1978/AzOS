@@ -1,25 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The live-instance count of each topology row: a gate, not a statistic.
-//! Every claim is a compare-exchange against the cap, so two harts cannot both
-//! take the last instance. Rows are identified by index + 1, as
-//! `TaskMem::row` stores them; row 0 is "no row" and counts nothing.
-//!
-//! Kept free of the scheduler so the host suite pulls it in unchanged
-//! (`tests/host/sched-policy-tests`).
+//! Live instances of each topology row. A claim is a compare-exchange, so two harts cannot both take the last.
+//! Row index + 1, as `TaskMem::row` stores it. Row 0 counts nothing.
 
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
 const ROW_SLOTS: usize = azos_limits::MAX_TASKS;
 
 static ROW_LIVE: [AtomicU32; ROW_SLOTS] = [const { AtomicU32::new(0) }; ROW_SLOTS];
-/// The `instances` each row last claimed with (topology-constant per row), so
-/// a fork, which has no topology to ask, claims against the same cap.
+/// Cap last claimed for the row. A fork has no topology to ask, so it reuses this.
 static ROW_CAP: [AtomicU16; ROW_SLOTS] = [const { AtomicU16::new(0) }; ROW_SLOTS];
 
-/// Take one live-instance count of `row` (index + 1) whose `instances` is
-/// `cap`. `true` for row 0 (no row: nothing is counted). `false`, and
-/// nothing taken, when `cap` instances are already live.
+/// Take one instance of `row` (index + 1) under `cap`. `true` for row 0. `false` when `cap` are already live.
 pub fn row_claim(row: u16, cap: u16) -> bool {
     let i = row as usize;
     if i == 0 || i > ROW_SLOTS {
@@ -41,9 +33,7 @@ pub fn row_claim(row: u16, cap: u16) -> bool {
     }
 }
 
-/// [`row_claim`] for a fork child of a task that holds a count of `row`, with
-/// the cap that count was claimed under. `false` when the row is full.
-///
+/// Fork child of `row`, against the cap that count was claimed under. `false` when the row is full.
 /// Canary `fork-row-instance-canary`: a fork child is never refused.
 pub fn row_claim_for_fork(row: u16) -> bool {
     if cfg!(feature = "fork-row-instance-canary") {
@@ -56,12 +46,10 @@ pub fn row_claim_for_fork(row: u16) -> bool {
     row_claim(row, ROW_CAP[i - 1].load(Ordering::Relaxed))
 }
 
-/// The `instances` cap [`row_claim`] last saw for `row`; 0 when never claimed.
 pub fn row_cap(row: u16) -> u16 {
     ROW_CAP.get((row as usize).wrapping_sub(1)).map_or(0, |c| c.load(Ordering::Relaxed))
 }
 
-/// Give back a count taken by [`row_claim`]. Saturates at 0.
 pub fn row_release(row: u16) {
     let i = row as usize;
     if i == 0 || i > ROW_SLOTS {
@@ -70,7 +58,6 @@ pub fn row_release(row: u16) {
     let _ = ROW_LIVE[i - 1].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| v.checked_sub(1));
 }
 
-/// Instances of `row` (index + 1) live now.
 pub fn row_live(row: u16) -> u32 {
     let i = row as usize;
     if i == 0 || i > ROW_SLOTS {
@@ -79,10 +66,7 @@ pub fn row_live(row: u16) -> u32 {
     ROW_LIVE[i - 1].load(Ordering::Relaxed)
 }
 
-/// The hart a task that has exec'd into a row is pinned to: the one its
-/// reservation names (a one-bit `cpu_mask`), else none (`-1`). A reservation
-/// that is withdrawn leaves the old pin behind, so the exec sets it again.
-///
+/// Hart from a one-bit `cpu_mask`, else `-1`. A withdrawn reservation leaves the old pin, so exec sets it again.
 /// Canary `exec-pin-kept-canary`: every task is pinned to hart 0.
 pub fn exec_pin(cpu_mask: Option<u64>) -> i8 {
     if cfg!(feature = "exec-pin-kept-canary") {

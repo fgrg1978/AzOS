@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Domain's reclaim watermarks (Kconfig `MM_RECLAIM_COMPRESS`), on the real
-//! `domain.rs` and the real `PageBudget`: the frame limit a topology row
-//! declares (`domain::set_limit`, the call `exec` and `set_current_user_page_limit`
-//! make) is also where the Domain's reclaim starts and stops, so a Domain with
-//! a limit asks for a storm when its charge crosses the high watermark, one
-//! without a limit never does, and a reused slot keeps nothing of the Domain
-//! that had it.
-//!
-//! Both branches of the Kconfig run: `KCONFIG_CONFIG` with `MM_RECLAIM_COMPRESS=y`
-//! (watermarks follow `MM_RECLAIM_HIGH_PCT` / `MM_RECLAIM_LOW_PCT` of the
-//! limit) and the default `MM_RECLAIM_OFF` (none).
-//!
+//! A row's frame limit is where reclaim starts and stops. A Domain with no limit never asks. A reused slot keeps nothing.
+//! `MM_RECLAIM_COMPRESS` scales the watermarks by `MM_RECLAIM_HIGH_PCT` / `MM_RECLAIM_LOW_PCT`. Off, there are none.
 //! Canaries (by hand; discriminates / does not / did not compile):
 //! * `domain::set_limit` calling `PageBudget::set_limit` (no marks):
 //!   `a_rows_limit_gives_the_domain_its_watermarks` red (with reclaim on).

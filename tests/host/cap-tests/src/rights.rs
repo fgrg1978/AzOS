@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Rights S3: `TRANSFER` is the right to give a capability to another Domain,
-// `DUP` the right to copy it, `MAP` the right to have a region in an address
-// space. Table-level checks of the first two and of what the weak mask keeps;
-// the map itself is `memobj.rs`'s test and `syscall-tests/src/rights.rs`.
-//
-// A child module of `cap_store_tests` (`mod rights { include!("rights.rs"); }`,
-// next to `b4`): the module lock, the test clock and the slot helpers are the
-// ones the warrant tests use. Each test names the break that turns it red.
+// `TRANSFER` gives a capability to another domain, `DUP` copies it, `MAP` puts a region in an address space. Weak keeps a subset of those.
 
 use super::*;
 use crate::cap_store::CapXfer;

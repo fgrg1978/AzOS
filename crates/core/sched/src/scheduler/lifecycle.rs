@@ -1,34 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Task lifecycle half of the scheduler: init and start, task creation,
-//! exit / stop / wait, the boot-time offline-hart rescue, the exit notes and
-//! the switch entry points they end in. Child of `scheduler` (moved out of
-//! `scheduler/mod.rs` unchanged).
+//! Exit, wait and the switch entry points. Kept in the `scheduler` module so they see the pool.
 
 use super::*;
 pub use azos_abi::ushell::StopReason;
 use azos_arch::ArchPlatform;
 
-// ---- Public API ----
 
-/// Initialize the scheduler. Call once before `task_create` / `start`.
+/// Once, before `task_create` / `start`.
 pub fn init() {
-    // PER_CPU is initialized via EMPTY_CPU const (current_idx = usize::MAX).
-    // Static storage is already zero-initialized (BSS).
-
-    // U02-3 measurement (owner order 4-1): decide the timer wheel by a
-    // number, not a guess. Runs here — before any real task exists, so
-    // filling the pool cannot collide with anything else — self-
-    // contained, no `main.rs` edit needed.
+    // Before any task exists, so filling the pool cannot collide.
     #[cfg(feature = "sched-tick-probe")]
     {
         run_tick_sweep_probe(false);
         run_tick_sweep_probe(true);
     }
 
-    // The placement query's own cost, which `run_tick_sweep_probe` never
-    // reaches (nothing there is dispatched). Two fill levels: the scan
-    // scales with the resident count, the histogram should not.
+    // The sweep probe never dispatches, so the placement cost is measured on its own.
     #[cfg(feature = "sched-tick-probe")]
     {
         run_placement_probe(15);
@@ -1802,7 +1790,6 @@ pub fn start() -> ! {
     unreachable!()
 }
 
-// ---- Boot-time offline-hart rescue ----
 
 /// Move every ready task stranded on a hart that failed to start during SMP
 /// bring-up onto a hart that actually came up.
@@ -2628,7 +2615,6 @@ pub fn take_exit_note(parent_tid: u32) -> Option<(u32, i32)> {
     None
 }
 
-// ── Child-exit waits and stop requests ─────────────────────────────────────
 //
 // Per slot, beside `PARENT_TID` and for the same reason (not in `Task`, whose
 // layout is frozen). Each entry that names a task carries the task's TID, so

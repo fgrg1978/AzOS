@@ -1,37 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side runner for `crates/core/caps/src/cap.rs` and the general (non-delegation)
-//! behaviour of `crates/core/caps/src/cap_store.rs`.
-//!
-//! The kernel `azos_ipc` crate cannot be compiled for the host
-//! (it depends on RV64-only crates). But `cap.rs` itself only depends
-//! on `azos_abi`, which is host-friendly. We pull `cap.rs` in
-//! directly via `#[path]` and let the embedded `#[cfg(test)] mod tests`
-//! run on the host.
-//!
-//! `cap_store.rs` needs two more crates — `azos_sync` (RV64 CSR asm in
-//! `SpinLock`) and `azos_sched` (the whole scheduler) — so those are
-//! replaced by the host shims under `shims/` via a Cargo dependency rename.
-//! The kernel build never sees them.
-//!
-//! **History.** This crate used to host 22 tests for `cap_store::delegate`,
-//! the kernel side of `SYS_CAP_GRANT` (cross-task capability delegation from
-//! ring 3). `SYS_CAP_GRANT` was removed: the capability model
-//! says capabilities are granted at boot, not allocated
-//! dynamically, and the syscall contradicted that (it also shipped without
-//! the gate it was specified with — a `CapMaster<T>` the issuer must hold — which was
-//! never implemented). `delegate`, its error type, its inbound-delegation
-//! quota, and the 21 tests that exercised `cap_store::delegate` directly were
-//! removed with it.
-//!
-//! One test survives: `cap_store_tests::a_reused_slot_wipes_the_previous_owners_table`
-//! does not call `delegate` at all — it exercises `claim_slot`'s
-//! owner-mismatch wipe through the general `grant`/`get`/`occupied` surface,
-//! which is unrelated to delegation and stays. It needs the same
-//! `shim_kill`/`shim_bind` control surface the delegation tests needed (make
-//! a TID live or dead at a chosen slot), which `tests/host/ipc-tests`'
-//! scheduler shim does not provide (fixed identity TID→slot map, no way to
-//! make a TID dead) — so this crate, not that one, is where it belongs.
+//! `cap.rs` is `#[path]` because `azos_ipc` is RV64-only. `cap_store`'s `SpinLock` and scheduler are the host shims.
 
 #[path = "../../../../crates/core/caps/src/cap.rs"]
 pub mod cap;
@@ -42,10 +11,6 @@ pub mod cap_store;
 #[path = "../../../../crates/core/caps/src/file_cap.rs"]
 pub mod file_cap;
 
-// ──────────────────────────────────────────────────────────────────────────
-// cap_store — general (non-delegation) behaviour
-// ──────────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod cap_store_tests {
     use crate::cap::targets::Port;
@@ -55,20 +20,13 @@ mod cap_store_tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Mutex, MutexGuard};
 
-    /// `cap_store`'s tables, its `OWNER` array and the scheduler shim are all
-    /// process-global, and `cargo test` runs test functions in parallel. Every
-    /// test in this module takes this lock for its whole body.
+    /// Process-global tables. `cargo test` runs these functions in parallel.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    /// The warrant tests below take table slots from here up, with TIDs of
-    /// their own, rebinding the same slots test after test (a new TID at a
-    /// slot is a new domain: the wipe-on-claim path). The older tests above
-    /// keep the slots under it.
+    /// A new TID at a reused slot is a new domain, the wipe-on-claim path.
     const WARRANT_SLOT0: usize = 44;
 
-    /// Hands out task identities that no other test has used. Slots are never
-    /// recycled between tests, so one test can never observe another's
-    /// `OWNER` registration or leftover cap slots.
+    /// Slots are never recycled, so one test cannot see another's `OWNER` row.
     static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
     struct Task {
@@ -91,8 +49,7 @@ mod cap_store_tests {
         Task { tid, slot }
     }
 
-    /// Take the module lock. Deliberately recovers from poisoning: one failing
-    /// test should not cascade into the rest.
+    /// Recovers from poisoning so one failure does not fail the rest.
     fn guard() -> MutexGuard<'static, ()> {
         TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -101,45 +58,37 @@ mod cap_store_tests {
         include!("generation.rs");
     }
 
-    // Macaroon-style caveats (`macaroon.rs`): a child module, so it shares this
-    // module's lock, test clock and slot helpers.
+
     mod macaroon {
         include!("macaroon.rs");
     }
 
-    // The device generation (`devgen.rs`).
+
     mod devgen {
         include!("devgen.rs");
     }
 
-    // The QUOTA caveat charged at the gate (`quota.rs`).
+
     mod quota {
         include!("quota.rs");
     }
 
-    // Receipt-conditioned warrants and the caveated derive (`b3.rs`), a child
-    // module for the same reason.
+
     mod b3 {
         include!("b3.rs");
     }
 
-    // The provenance label and the one-shot declassify warrant (`b4.rs`).
+
     mod b4 {
         include!("b4.rs");
     }
 
-    // Rights S3: TRANSFER, DUP and MAP at the table (`rights.rs`).
+
     mod rights {
         include!("rights.rs");
     }
 
-    // ── capability transfer in fast IPC: `cap_store::move_cap` ──────────────────
-    //
-    // A MOVE, never a creation. Every test below pins one
-    // half of that sentence, because "it worked" for a transfer is also what a
-    // silent duplication looks like from the receiver's side.
 
-    // ── KMEM-CHARGE: the capability table is kernel memory kept for its Domain ──
 
     #[test]
     fn a_domain_is_charged_for_its_capability_table_once_when_it_claims_it() {
@@ -187,8 +136,7 @@ mod cap_store_tests {
         let moved = cap_store::move_cap(a.tid, b.tid, src.raw(), Some(CapPerms::RW))
             .expect("the move is allowed");
 
-        // The half that proves it is a move and not a copy: the sender's
-        // count goes to zero, and its handle stops resolving.
+
         assert_eq!(cap_store::occupied(a.tid), 0, "the sender still holds it — this is a COPY");
         assert_eq!(cap_store::occupied(b.tid), 1);
         assert_eq!(
@@ -196,7 +144,7 @@ mod cap_store_tests {
             Err(CapError::Stale),
             "the sender's old handle still resolves after the move",
         );
-        // And the receiver holds the same object, under its own fresh handle.
+
         let recv: Cap<Port> = Cap::from_raw(moved);
         assert_eq!(cap_store::get(b.tid, recv, CapPerms::RW), Ok(7));
     }
@@ -208,9 +156,7 @@ mod cap_store_tests {
         let b = fresh_task();
         let src: Cap<Port> = cap_store::grant(a.tid, CapPerms::READ.union(CapPerms::DELEGATE), 3).unwrap();
 
-        // Raising is refused, and refused BEFORE anything moves. `TRANSFER`
-        // is held here so this specifically exercises the RIGHTS check, not
-        // the `TRANSFER` gate a missing bit would also trigger.
+        // `TRANSFER` is held, so this is the rights check.
         assert_eq!(
             cap_store::move_cap(a.tid, b.tid, src.raw(), Some(CapPerms::RW)),
             Err(CapError::MissingPerms),
@@ -218,8 +164,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::occupied(a.tid), 1, "a refused move still took the capability");
         assert_eq!(cap_store::occupied(b.tid), 0, "a refused move still installed one");
 
-        // Lowering to the same rights is allowed, and the receiver gets
-        // exactly what was asked for, not what the sender held.
+
         let c = fresh_task();
         let src2: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 4).unwrap();
         let moved = cap_store::move_cap(a.tid, c.tid, src2.raw(), Some(CapPerms::READ)).unwrap();
@@ -235,10 +180,7 @@ mod cap_store_tests {
     #[test]
     fn a_move_with_no_rights_argument_keeps_exactly_what_the_sender_held() {
         let _g = guard();
-        // `None` is the shape the SYSCALL path uses: it has not read the
-        // sender's slot and cannot name its permissions. Untested, the
-        // difference between "keeps them" and "grants RW to everything"
-        // is invisible — both make a passing exchange.
+        // `None` is the syscall path: it has not read the sender's slot.
         let a = fresh_task();
         let b = fresh_task();
         let src: Cap<Port> =
@@ -257,11 +199,7 @@ mod cap_store_tests {
     #[test]
     fn a_move_to_the_same_task_does_not_deadlock_and_still_validates() {
         let _g = guard();
-        // THE one that hangs a hart if the branch is missing: both TIDs
-        // resolve to one slot, and "lock both tables" takes one
-        // non-reentrant spinlock twice. A test that merely returns proves
-        // the branch exists — if it regresses, this test never finishes,
-        // which is exactly how the board would fail.
+        // Both TIDs are one slot. Locking both tables takes one non-reentrant spinlock twice, and the test hangs.
         let a = fresh_task();
         let src: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW, 9).unwrap();
 
@@ -269,9 +207,7 @@ mod cap_store_tests {
         assert_eq!(same, src.raw(), "a self-move churned the handle");
         assert_eq!(cap_store::occupied(a.tid), 1, "a self-move lost the capability");
 
-        // It is a no-op, but not an unchecked one: a stale handle and a
-        // rights escalation are refused on this path too, or the self-move
-        // would be the one hole in both rules.
+
         cap_store::revoke(a.tid, src);
         assert_eq!(
             cap_store::move_cap(a.tid, a.tid, src.raw(), Some(CapPerms::RW)),
@@ -306,7 +242,7 @@ mod cap_store_tests {
         let b = fresh_task();
         let src: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 11).unwrap();
 
-        // Fill the receiver.
+
         let mut filled = 0;
         while cap_store::grant::<Port>(b.tid, CapPerms::READ, 1).is_some() {
             filled += 1;
@@ -317,23 +253,12 @@ mod cap_store_tests {
             cap_store::move_cap(a.tid, b.tid, src.raw(), Some(CapPerms::RW)),
             Err(CapError::NoSpace),
         );
-        // The half decision 38 demands: no half-moved state. The sender still
-        // holds it, and its handle still resolves.
+        // No half-moved state. The sender still holds it.
         assert_eq!(cap_store::get(a.tid, src, CapPerms::RW), Ok(11),
                    "the sender lost the capability to a move that failed");
     }
 
-    /// `TRANSFER` gates the
-    /// move to a DIFFERENT task. A capability minted without it — the default
-    /// for every minter in the tree today that is not an object's own creator
-    /// or a `transfer = true` row — cannot be moved at all, refused before
-    /// either table is touched, whatever `rights` asks for. `DUP` is not
-    /// `TRANSFER`: a capability that may be copied still may not be given away.
-    /// A self-move (`a_move_to_the_same_task_does_not_deadlock_and_still_validates`)
-    /// is exempt: it is not a transfer to anyone new.
-    ///
-    /// **Canary.** Drop the `TRANSFER` check from `move_cap`: this test's `Err`
-    /// assertions read `Ok(_)`.
+    /// `DUP` is the right to copy, not to give away. A self-move is not a transfer.
     #[test]
     fn a_capability_without_transfer_cannot_be_moved_to_another_task() {
         let _g = guard();
@@ -355,7 +280,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::occupied(b.tid), 0, "the refused move still installed one");
         assert_eq!(cap_store::get(a.tid, src, CapPerms::RW), Ok(13), "the sender's capability survives");
 
-        // DUP alone is the right to copy, not to give away.
+
         let dup_only: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW.union(CapPerms::DUP), 16).unwrap();
         assert_eq!(
             cap_store::move_cap(a.tid, b.tid, dup_only.raw(), None),
@@ -363,16 +288,16 @@ mod cap_store_tests {
             "DUP without TRANSFER"
         );
 
-        // TRANSFER alone is enough for a MOVE: a move copies nothing.
+
         let xfer_only: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW.union(CapPerms::TRANSFER), 17).unwrap();
         assert!(cap_store::move_cap(a.tid, b.tid, xfer_only.raw(), None).is_ok(), "TRANSFER held: the move succeeds");
 
-        // Granting TRANSFER (with DUP) is what makes the very same capability transferable.
+
         let src2: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 14).unwrap();
         assert!(cap_store::move_cap(a.tid, b.tid, src2.raw(), None).is_ok(), "TRANSFER held: the move succeeds");
     }
 
-    // ── 128-bit slot, badge, all-or-nothing transfer ──────────
+
 
     use crate::cap::targets::Endpoint;
     use crate::cap::CapExt;
@@ -384,12 +309,7 @@ mod cap_store_tests {
     }
 
     // REQ-002
-    /// `revoke_derived` revokes every copy derived from a capability (here and
-    /// in the task it was moved to) and keeps the capability: the replacement
-    /// handle works, the old one and the copies are stale.
-    ///
-    /// **Canary.** Make `revoke_derived` return the old handle without clearing
-    /// the slot: the copies stay live and the stale check is red.
+
     #[test]
     fn revoking_a_capability_revokes_what_was_derived_from_it_and_keeps_it() {
         let _g = guard();
@@ -416,12 +336,7 @@ mod cap_store_tests {
         assert!(matches!(cap_store::revoke_derived(srv.tid, ep.raw()), Err(CapError::Stale | CapError::Revoked)));
     }
 
-    /// **A sticky badge is kept by every copy** (`CapExt::STICKY`, the
-    /// decision server's export-only right): its holder derives copies with
-    /// badges of its own, each with the source's bits beside them, and a copy of
-    /// a copy keeps them too; a source badged without the flag is still not
-    /// derived from. **Canary** `sticky-badge-dropped-canary`: the copy loses the
-    /// source's bits.
+    /// `sticky-badge-dropped-canary`: the copy loses the source's bits.
     #[test]
     fn sticky_badge_survives_every_copy() {
         let _g = guard();
@@ -440,8 +355,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::mint_badged(srv.tid, plain.raw(), 5, CapPerms::WRITE).err(), Some(CapError::MissingPerms));
     }
 
-    /// A copy derived with a deadline lapses at it, and never later than its
-    /// source's.
+    /// A copy lapses at its own deadline, and never later than its source's.
     #[test]
     fn a_derived_copy_carries_the_earlier_of_the_two_deadlines() {
         let _g = guard();
@@ -463,7 +377,7 @@ mod cap_store_tests {
         let ep: Cap<Endpoint> = cap_store::grant(srv.tid, CapPerms::RW_DELEGATE, 3).unwrap();
         assert_eq!(badge_of(srv.tid, ep.raw()), Some(0), "a granted capability is unbadged");
         if !crate::cap::SLOT_EXT {
-            // Kconfig CAP_SLOT_EXT=n: one-word slots, nothing is badged.
+            // `CAP_SLOT_EXT=n`: one-word slots, nothing is badged.
             let r = cap_store::mint_badged(srv.tid, ep.raw(), 0xC11E, CapPerms::RW_DELEGATE);
             assert_eq!(r, Err(CapError::MissingPerms));
             assert_eq!(cap_store::with_table(srv.tid, |t| t.ext_of(ep.raw())).flatten(), Some(CapExt::NONE));
@@ -478,7 +392,7 @@ mod cap_store_tests {
             "the copy links to its parent slot"
         );
         assert_eq!(w.depth, 1);
-        // A badge is set once; a badge of 0 is no badge; rights never grow.
+        // A badge of 0 is no badge. Rights never grow.
         let again = cap_store::mint_badged(srv.tid, b, 9, CapPerms::RW_DELEGATE);
         assert_eq!(again, Err(CapError::MissingPerms));
         let zero = cap_store::mint_badged(srv.tid, ep.raw(), 0, CapPerms::RW_DELEGATE);
@@ -495,11 +409,7 @@ mod cap_store_tests {
         assert_eq!(badge_of(srv.tid, b), None, "stale in the sender");
     }
 
-    /// N11b, the fork rule: a fork child never holds a badge. Its
-    /// slots are written by `install_at` into a table `clear_all` wiped,
-    /// which leaves the extension words; `install_at` must write NONE.
-    /// Canary `canary_install_keeps_ext`: that store is skipped and the
-    /// previous owner's badge shows through (the second half below).
+    /// `canary_install_keeps_ext`: the store is skipped and the previous owner's badge shows through.
     #[test]
     fn a_fork_install_never_inherits_a_stale_badge() {
         let _g = guard();
@@ -511,14 +421,13 @@ mod cap_store_tests {
             let ep = t.grant_raw(crate::cap::ty::ENDPOINT, CapPerms::RW_DELEGATE, 3).unwrap();
             let b = t.mint_badged(0x10001, ep, 0xBAD6E, CapPerms::RW_DELEGATE).unwrap();
             assert_eq!(t.ext_of(b).map(|e| e.badge), Some(0xBAD6E));
-            // The table goes to a new owner (a fork child's claim wipes it),
-            // and the child gets the parent's handle at the same slot.
+            // A fork child's claim wipes the table. The child gets the parent's handle at the same slot.
             t.clear_all();
             assert!(t.install_at(b, CapPerms::RW_DELEGATE, 3, &crate::cap::Warrant::ROOT));
             t.ext_of(b).map(|e| e.badge)
         };
         assert_eq!(badge_after_reuse(), Some(0), "a fork child reads a previous owner's badge");
-        // The canary bites: without the store the stale badge shows through.
+        // Without the store the stale badge shows through. The canary bites.
         crate::cap::canary_install_keeps_ext(true);
         let stale = badge_after_reuse();
         crate::cap::canary_install_keeps_ext(false);
@@ -535,16 +444,15 @@ mod cap_store_tests {
         let c2: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 12).unwrap();
         let mv = |h: CapHandle| CapXfer::new(h, false);
         let mut out = [CapHandle(0); 4];
-        // One bad entry (no TRANSFER right on it) refuses the whole message; with
-        // KEEP the sender still holds every capability, the receiver none.
+
         let nodup: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW, 13).unwrap();
         let xs = [mv(c0.raw()), mv(c1.raw()), mv(nodup.raw())];
         assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, true, &mut out), Err(CapError::MissingPerms));
         assert_eq!((cap_store::occupied(a.tid), cap_store::occupied(b.tid)), (4, 0));
-        // The same slot twice is refused.
+
         let xs = [mv(c0.raw()), mv(c0.raw())];
         assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, true, &mut out), Err(CapError::MissingPerms));
-        // All good: every one lands, rights attenuated where asked, DUP keeps.
+
         let xs = [mv(c0.raw()), CapXfer { rights: Some(CapPerms::READ), ..CapXfer::new(c1.raw(), true) }, mv(c2.raw())];
         assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, false, &mut out), Ok(3));
         assert_eq!(cap_store::occupied(b.tid), 3);
@@ -553,9 +461,7 @@ mod cap_store_tests {
         let r1: Cap<Port> = Cap::from_raw(out[1]);
         assert_eq!(cap_store::get(b.tid, r1, CapPerms::WRITE), Err(CapError::MissingPerms), "attenuated");
         assert_eq!(cap_store::get(b.tid, r1, CapPerms::READ), Ok(11));
-        // Without KEEP a refused message consumes the sender's MOVE entries.
-        // (A fresh capability: consuming `c1` would revoke the copy `b` holds
-        // of it, which is the warrant tree's rule and not this test's subject.)
+        // Consuming `c1` would revoke the copy `b` holds. That is the warrant rule.
         let c3: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 15).unwrap();
         let xs = [mv(c3.raw()), mv(nodup.raw())];
         assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, false, &mut out), Err(CapError::MissingPerms));
@@ -570,7 +476,7 @@ mod cap_store_tests {
         let b = fresh_task();
         let c0: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 20).unwrap();
         let c1: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 21).unwrap();
-        // Fill the receiver to one free slot.
+
         let free = cap_store::with_table(b.tid, |t| t.free_slots()).unwrap();
         for i in 0..free - 1 {
             let _: Cap<Port> = cap_store::grant(b.tid, CapPerms::RW, 1000 + i as u32).unwrap();
@@ -582,12 +488,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(a.tid, c1, CapPerms::READ), Ok(21));
     }
 
-    /// A `Cap<File>` is refused before a message moves anything: the
-    /// descriptor's owner is not re-stamped by a message transfer, so the
-    /// receiver would hold an unusable handle and the sender would lose its
-    /// descriptor. Other kinds pass, a moved socket among them.
-    ///
-    /// **Canary** `file-message-transfer-canary`: the check passes everything.
+    /// `file-message-transfer-canary`: the check passes everything. A message does not re-stamp the descriptor's owner.
     #[test]
     fn a_message_may_not_carry_a_file_descriptor_capability() {
         use crate::cap::targets::File;
@@ -606,11 +507,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(a.tid, file, CapPerms::READ), Ok(3), "nothing was consumed");
     }
 
-    /// A `Cap<Socket>` moves in a message but is not copied: its socket has
-    /// one owner, so a copy in a second Domain could never be used. Nothing
-    /// is consumed by the refusal.
-    ///
-    /// **Canary** `socket-dup-message-canary`: the copy passes.
+    /// `socket-dup-message-canary`: the copy passes. A socket has one owner.
     #[test]
     fn a_socket_copy_is_refused() {
         let _g = wguard();
@@ -624,10 +521,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(a.tid, sock, CapPerms::READ), Ok(4), "nothing was consumed");
     }
 
-    /// A `Cap<Socket>` without `TRANSFER` (a copy lowered below it) is not
-    /// moved: the receiver gets nothing, and with `keep` the sender holds it.
-    ///
-    /// **Canary** `move-without-transfer-canary`: the move lands.
+    /// `move-without-transfer-canary`: the move lands.
     #[test]
     fn a_socket_without_transfer_stays() {
         let _g = wguard();
@@ -640,11 +534,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(a.tid, copy, CapPerms::READ), Ok(5), "the sender lost it");
     }
 
-    /// A refused move without `keep` leaves a `Cap<Socket>` with its sender:
-    /// the socket stays open while a handle names it. The other MOVE entries
-    /// are consumed as before.
-    ///
-    /// **Canary** `socket-refusal-consumes-canary`: the socket's handle goes.
+    /// `socket-refusal-consumes-canary`: the socket's handle goes. The socket stays open while a handle names it.
     #[test]
     fn refused_socket_move_keeps_it() {
         let _g = wguard();
@@ -674,9 +564,7 @@ mod cap_store_tests {
         }
     }
 
-    /// A claim refused for one entry gives back the claims the entries
-    /// before it made, and the transfer moves and consumes nothing: the
-    /// refusal is the receiver's.
+
     #[test]
     fn refused_claim_releases_the_rest() {
         let _g = wguard();
@@ -702,13 +590,7 @@ mod cap_store_tests {
         SWEPT.lock().unwrap_or_else(|e| e.into_inner()).push((resource, owner));
     }
 
-    /// A refusal the receiver causes (its table is full) leaves the sender's
-    /// MOVE entries where they were, with or without `keep`; a refusal the
-    /// sender causes (a handle without `TRANSFER`) still consumes them, and a
-    /// consumed `Cap<Shm>` reaches the swept hook so its mapping goes too.
-    ///
-    /// **Canary** `cap-refusal-consumes-always-canary`: the receiver's refusal
-    /// consumes as well.
+    /// `cap-refusal-consumes-always-canary`: the receiver's refusal consumes as well. A consumed `Cap<Shm>` reaches the swept hook.
     #[test]
     fn a_refusal_the_receiver_causes_leaves_the_senders_move_entries() {
         use crate::cap::targets::Shm;
@@ -729,7 +611,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(a.tid, port, CapPerms::READ), Ok(70), "the receiver's full table costs the sender nothing");
         assert_eq!(cap_store::get(a.tid, shm, CapPerms::READ), Ok(71));
         assert!(SWEPT.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "no mapping released: the capability is still held");
-        // The sender's own fault consumes, and the Shm entry takes its mapping along.
+
         let nodup: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW, 72).unwrap();
         let xs = [CapXfer::new(shm.raw(), false), CapXfer::new(nodup.raw(), false)];
         assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, false, &mut out), Err(CapError::MissingPerms));
@@ -746,8 +628,7 @@ mod cap_store_tests {
         let b = fresh_task();
         let d: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 30).unwrap();
         let m: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 31).unwrap();
-        // The MOVE entry is attenuated below DUP: putting it back is the
-        // kernel's, so the DUP gate of a task's transfer must not refuse it.
+        // Putting it back is the kernel's, so the DUP gate must not refuse it.
         let xs = [
             CapXfer::new(d.raw(), true),
             CapXfer { rights: Some(CapPerms::READ), ..CapXfer::new(m.raw(), false) },
@@ -758,9 +639,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::undo_move_caps(a.tid, b.tid, &xs, &got), 0, "every MOVE entry went back");
         assert_eq!(cap_store::occupied(b.tid), 0, "the holder keeps a capability of a message it never took");
         assert_eq!(cap_store::get(a.tid, d, CapPerms::RW), Ok(30), "the DUP sender lost its own handle");
-        // Exactly one handle each: the DUP copy was destroyed, not returned.
-        // (the MOVE entry back plus the DUP original; three when the copy
-        // comes back too, one when the MOVE entry does not).
+
         assert_eq!(cap_store::occupied(a.tid), 2, "the sender holds a DUP capability twice");
     }
 
@@ -781,34 +660,29 @@ mod cap_store_tests {
     #[test]
     fn a_reused_slot_wipes_the_previous_owners_table() {
         let _g = guard();
-        // The `OWNER` backstop, stated as behaviour rather than as a comment.
-        // It converts "domain B inherits domain A's caps" into "domain A's
-        // caps are destroyed", fail-closed, on a path that skips `reset`.
+        // The `OWNER` wipe-on-claim is the backstop for a path that skips `reset`.
         let a = fresh_task();
         let slot = a.slot;
         let src: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 1).unwrap();
         assert_eq!(cap_store::occupied(a.tid), 1);
 
-        // A dies; a new task (a new domain) draws the same pool slot.
+
         shim_kill(a.tid);
         let heir_tid = NEXT_ID.fetch_add(1, Ordering::SeqCst);
         shim_bind(heir_tid, slot);
 
-        // The heir sees an empty table, not A's cap.
+
         assert_eq!(cap_store::occupied(heir_tid), 0);
         assert_eq!(
             cap_store::get(heir_tid, src, CapPerms::READ),
             Err(CapError::Stale)
         );
 
-        // The flip side this test used to pin (a dead TID's lookup wiping the
-        // live heir's table) is gone with the TID-keyed `OWNER`: the claim is
-        // the domain's key now, which a TID does not alter. A dead TID can
-        // match a slot only across the 2^32 TID wrap, as before.
+        // The claim is the domain's key. A dead TID matches a slot only across the 2^32 wrap.
         shim_kill(a.tid);
     }
 
-    // ── D2: a thread is in its creator's domain, and so has its table ────
+
 
     #[test]
     fn a_threads_table_is_its_domains_and_only_the_last_exit_wipes_it() {
@@ -817,8 +691,7 @@ mod cap_store_tests {
         let thread = fresh_task();
         azos_sched::shim_join(thread.tid, lead.tid);
 
-        // One table, whichever member resolves: a grant by the thread is the
-        // leader's, and the leader's is the thread's.
+        // One table. A grant by the thread is the leader's.
         let c: Cap<Port> = cap_store::grant(thread.tid, CapPerms::RW_DELEGATE, 7).unwrap();
         assert_eq!(cap_store::occupied(lead.tid), 1, "the thread's grant is in the domain's table");
         assert_eq!(cap_store::get(lead.tid, c, CapPerms::READ), Ok(7), "the leader resolves it");
@@ -826,7 +699,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(thread.tid, d, CapPerms::READ), Ok(8), "and the thread the leader's");
         assert_eq!(cap_store::table_slot(thread.tid), cap_store::table_slot(lead.tid));
 
-        // The thread's exit leaves the table; the last member's wipes it.
+
         cap_store::reset(thread.tid);
         assert_eq!(cap_store::occupied(lead.tid), 2, "a thread's exit must not take the domain's table");
         shim_kill(thread.tid);
@@ -835,28 +708,7 @@ mod cap_store_tests {
         shim_kill(lead.tid);
     }
 
-    // ── the fork-time bootstrap grant survives slot reuse ──
-    //
-    // `endpoint::endpoint_inherit_at_fork` (`crates/core/ipc/src/endpoint.rs`)
-    // mints a child's capability with `objref::grant_packed`, which is
-    // `cap_store::grant` plus an epoch check — the slot-reuse guarantee
-    // below is `cap_store`'s, inherited rather than re-implemented, so this
-    // test exercises it directly through `grant`/`get` with a real
-    // `Cap<Endpoint>` rather than duplicating `tests/host/ipc-tests`'
-    // `endpoint.rs` mount (whose identity-mapped `idx_for_tid` shim cannot
-    // represent one pool slot outliving the TID that first occupied it —
-    // this crate's `shim_bind`/`shim_kill` control surface exists for
-    // exactly that, see this module's own history note above).
-    //
-    // Deliberately does NOT call `cap_store::reset` on the dying child
-    // before killing it — same choice
-    // `a_reused_slot_wipes_the_previous_owners_table` makes, and for the
-    // same reason: `task_release_all`'s exit hook calling `cap_store::reset`
-    // is the normal path, but the `OWNER` array's lazy wipe-on-claim is the
-    // documented BACKSTOP for when it does not run. A test that resets first
-    // would prove the normal path works and say nothing about the backstop
-    // the fork-time bootstrap grant leans on to keep a re-let slot from inheriting a dead
-    // predecessor's fork grant.
+    // No `reset` before the kill. The `OWNER` wipe-on-claim is the backstop the fork grant leans on.
     #[test]
     fn a_re_let_slot_does_not_inherit_a_dead_predecessors_fork_grant() {
         let _g = guard();
@@ -868,9 +720,7 @@ mod cap_store_tests {
             cap_store::grant(child.tid, CapPerms::WRITE, 0x4242).expect("fresh table has room");
         assert_eq!(cap_store::occupied(child.tid), 1);
 
-        // The child dies with no explicit cleanup, and a new task draws its
-        // pool slot — `try_task_create_affinity` reuses the lowest free
-        // index, so this is the common case, not a rare one.
+        // `try_task_create_affinity` reuses the lowest free index.
         shim_kill(child.tid);
         let heir_tid = NEXT_ID.fetch_add(1, Ordering::SeqCst);
         shim_bind(heir_tid, slot);
@@ -887,12 +737,7 @@ mod cap_store_tests {
         shim_kill(heir_tid);
     }
 
-    // ── The warrant tree ────────────────────────────
-    //
-    // Derivation attenuates, revoking a warrant revokes its subtree across
-    // domains, every holder is told, a deadline fails like a revoke, a reused
-    // slot or domain never resurrects a descendant, and the sweep is bounded.
-    // Each test names the break that turns it red.
+
 
     use crate::cap::{Warrant, WARRANT_DEPTH_MAX, ty};
     use std::sync::atomic::AtomicU64;
@@ -904,8 +749,7 @@ mod cap_store_tests {
         NOW.load(Ordering::SeqCst)
     }
 
-    /// A domain of its own at table slot `slot` (a fresh TID: if the slot was
-    /// used before, this is a new domain at a reused table).
+    /// A fresh TID at a used slot is a new domain.
     fn wtask(slot: usize) -> Task {
         assert!((WARRANT_SLOT0..azos_sched::task::MAX_TASKS).contains(&slot), "warrant tests own slots {WARRANT_SLOT0}..");
         crate::cap::set_clock(clock);
@@ -914,7 +758,7 @@ mod cap_store_tests {
         Task { tid, slot }
     }
 
-    /// The module lock, with the clock back at 0.
+
     fn wguard() -> MutexGuard<'static, ()> {
         let g = guard();
         NOW.store(0, Ordering::SeqCst);
@@ -933,8 +777,7 @@ mod cap_store_tests {
         cap_store::grant::<Port>(t.tid, perms, res).unwrap().raw()
     }
 
-    /// A root with a deadline and a quota of its own (the kernel's grant API
-    /// for a warrant a boot or a manager hands out).
+
     fn root_with(t: &Task, perms: CapPerms, res: u32, w: Warrant) -> CapHandle {
         cap_store::with_table(t.tid, |tb| tb.grant_warranted(ty::PORT, perms, res, CapExt::NONE, w))
             .unwrap()
@@ -966,10 +809,7 @@ mod cap_store_tests {
         azos_decision::warrant_ref(key(t), h.slot(), h.generation())
     }
 
-    /// Derivation attenuates and links. **Canary.** In `narrow_warrant` let
-    /// any requested rights through (`Some(r) => r`): the READ-only copy
-    /// holds WRITE and the first assertion goes red; drop the parent link in
-    /// `derive_warrant` (`parent: 0`): the parent assertion goes red.
+
     #[test]
     fn derive_attenuates_and_records_its_parent() {
         let _g = wguard();
@@ -981,22 +821,18 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(b.tid, ch(b1), CapPerms::READ), Ok(5));
         let w = warrant(&b, b1);
         assert_eq!((w.parent, w.depth), (rref(&a, r), 1), "a child of the source, one link down");
-        // The next link: parent is B's slot, depth 2, rights narrow again.
+
         let c1 = dup_rights(&b, &c, b1, CapPerms::READ).unwrap();
         let w = warrant(&c, c1);
         assert_eq!((w.parent, w.depth), (rref(&b, b1), 2));
         assert_eq!(cap_store::get(c.tid, ch(c1), CapPerms::WRITE), Err(CapError::MissingPerms));
-        // A move keeps the place in the tree: the parent stays the parent.
+        // A move keeps the parent.
         let d = wtask(47);
         let c2 = cap_store::move_cap(c.tid, d.tid, dup(&b, &c, b1).unwrap(), None).unwrap();
         assert_eq!(warrant(&d, c2).parent, rref(&b, b1), "a moved copy is still a child of where it came from");
     }
 
-    /// Widening is refused, in rights, deadline and depth, and a
-    /// refused derive leaves nothing behind. **Canary.** In `derive_warrant`
-    /// make the depth test `>= usize::MAX`: the
-    /// depth assertion goes red; make `expiry_ns` `spec.expiry_ns` alone: the
-    /// deadline assertion goes red.
+
     #[test]
     fn widening_is_refused() {
         let _g = wguard();
@@ -1004,23 +840,23 @@ mod cap_store_tests {
         let r = root_with(&a, CapPerms::RW_DELEGATE, 6, Warrant { expiry_ns: 1000, ..Warrant::ROOT });
         let read = CapPerms::READ.union(CapPerms::DELEGATE);
         let b1 = dup_rights(&a, &b, r, read).unwrap();
-        // Rights: the copy cannot give more than it holds.
+
         let c = wtask(46);
         assert_eq!(dup_rights(&b, &c, b1, CapPerms::RW), Err(CapError::MissingPerms));
         assert_eq!(cap_store::occupied(c.tid), 0, "a refused derive leaves nothing behind");
-        // Deadline: never later than the source's; earlier is honoured.
+        // Never later than the source's deadline.
         let later = dup_x(&a, &b, CapXfer { expiry_ns: 5000, ..CapXfer::new(r, true) }).unwrap();
         assert_eq!(warrant(&b, later).expiry_ns, 1000, "the earlier deadline wins");
         let sooner = dup_x(&a, &b, CapXfer { expiry_ns: 400, ..CapXfer::new(r, true) }).unwrap();
         assert_eq!(warrant(&b, sooner).expiry_ns, 400);
         assert_eq!(warrant(&b, b1).expiry_ns, 1000, "inherited when not asked");
-        // Badged mint is a derive too: it cannot widen.
+
         if crate::cap::SLOT_EXT {
             let ep: Cap<Endpoint> = cap_store::grant(a.tid, CapPerms::WRITE.union(CapPerms::DUP), 9).unwrap();
             assert_eq!(cap_store::mint_badged(a.tid, ep.raw(), 7, CapPerms::RW), Err(CapError::MissingPerms));
             assert!(cap_store::mint_badged(a.tid, ep.raw(), 7, CapPerms::WRITE).is_ok());
         }
-        // Depth: a chain of WARRANT_DEPTH_MAX links is the longest.
+        // `WARRANT_DEPTH_MAX` links is the longest chain.
         let (x, y) = (wtask(48), wtask(49));
         let mut cur = dup(&a, &x, r).unwrap(); // depth 1, held by x
         let mut from = (&x, &y);
@@ -1032,11 +868,7 @@ mod cap_store_tests {
         assert_eq!(dup(from.0, from.1, cur), Err(CapError::NoSpace), "one link past the limit");
     }
 
-    /// Revoking a warrant revokes the subtree, across domains; the revoker's
-    /// siblings and unrelated capabilities stay. **Canary.** In `warrant_alive`
-    /// return `true`: the grandchild survives and the first loop goes red; make
-    /// `sweep_dead` stop after the first pass in `sweep` (`0..1`): only the
-    /// children go and the grandchild assertion goes red.
+
     #[test]
     fn revoking_a_warrant_revokes_its_subtree_across_domains() {
         let _g = wguard();
@@ -1048,11 +880,11 @@ mod cap_store_tests {
         let c1 = dup(&b, &c, b1).unwrap(); // a grandchild in a third domain
         let c2 = dup(&b, &c, b2).unwrap();
         let unrelated = dup(&a, &c, other).unwrap();
-        // Revoking a middle warrant takes its subtree only.
+
         cap_store::revoke(b.tid, ch(b1));
         assert!(!live(&b, b1) && !live(&c, c1), "the subtree of b1 is gone");
         assert!(live(&b, b2) && live(&c, c2) && live(&a, r), "its sibling and its parent are not");
-        // Revoking the root takes everything below it, in both domains.
+
         cap_store::revoke(a.tid, ch(r));
         for (t, h) in [(&a, r), (&b, b2), (&c, c2)] {
             assert!(!live(t, h), "domain {} still holds a descendant of a revoked warrant", t.slot);
@@ -1061,18 +893,14 @@ mod cap_store_tests {
         assert_eq!(cap_store::occupied(b.tid), 0);
     }
 
-    // ── Delete is not revoke ────────────────────────
-    //
-    // A close or an exit frees the capability's own slot; what was derived from
-    // it stays, hung under the freed slot's own parent. Only an explicit
-    // revoke frees a subtree. Each test names the break that turns it red.
+    // A close frees the slot. What was derived stays, hung under that slot's parent.
 
-    /// Delete `h` from `t`'s table, as a close does.
+
     fn close(t: &Task, h: CapHandle) {
         cap_store::with_table(t.tid, |tb| tb.delete(ch(h))).unwrap();
     }
 
-    /// Delete `h` and keep the sweep from running: the re-parent row stands.
+    /// The re-parent row stands until the sweep runs.
     fn close_unswept(t: &Task, h: CapHandle) {
         cap_store::with_table(t.tid, |tb| {
             tb.delete(ch(h));
@@ -1081,19 +909,13 @@ mod cap_store_tests {
         .unwrap();
     }
 
-    /// Run the sweep that `close_unswept` held back.
+
     fn sweep_now() {
         crate::cap::sweep_owed();
         cap_store::sweep();
     }
 
-    /// A close frees the slot and nothing below it; the copy hangs under the
-    /// closed slot's parent, keeps its place in the tree, and is reached by an
-    /// explicit revoke of any ancestor. **Canary.** Free a deleted slot in
-    /// `Free::Revoke` mode (`CapTable::delete`): the copy dies at the first
-    /// assertion; make `fate_of` answer `Fate::Free` for a deleted parent: the
-    /// same; skip the `Fate::Reparent` store in `sweep_dead`: the parent
-    /// assertion goes red; re-parent to 0 always: the last assertion does.
+    /// A close frees the slot and nothing below it. The copy hangs under the closed slot's parent.
     #[test]
     fn a_close_leaves_what_was_derived_and_an_explicit_revoke_still_reaches_it() {
         let _g = wguard();
@@ -1113,11 +935,7 @@ mod cap_store_tests {
         assert!(!live(&c, c1), "an explicit revoke of the ancestor reaches the copy");
     }
 
-    /// A delete under a full row table still fails closed (the copies go),
-    /// and says so: a `Rule::CapRevoke` record names the slot and carries
-    /// `REVOKE_FORWARD_FULL`, so the holder of the copy can tell the cascade
-    /// from a revoke it asked for. **Canary** `forward-full-silent-canary`:
-    /// the record is not written.
+    /// `forward-full-silent-canary`: the record is not written. `REVOKE_FORWARD_FULL` tells a cascade from a revoke the holder asked for.
     #[test]
     fn a_delete_with_no_spare_row_revokes_the_copies_and_records_why() {
         let _g = wguard();
@@ -1139,15 +957,13 @@ mod cap_store_tests {
         assert!(!live(&b, b1), "fails closed: the copy went with its parent's delete");
         assert_eq!(recs.len(), 1, "and the cascade is on record");
         assert_eq!((recs[0].verdict, recs[0].subject, recs[0].n[0]), (azos_decision::Verdict::Deny as u8, key(&a), from));
-        // Leave the row table as found.
+
         for _ in 0..4 {
             sweep_now();
         }
         assert!(!crate::cap::forwards_standing(), "the filler rows retired");
     }
 
-    /// An exit under a full row table writes one record for the whole wipe,
-    /// counting the slots whose copies were revoked. **Canary**
     /// `forward-full-per-slot-canary`: a record per slot.
     #[test]
     fn a_wipe_under_a_full_row_table_writes_one_record() {
@@ -1175,10 +991,7 @@ mod cap_store_tests {
         assert!(!crate::cap::forwards_standing());
     }
 
-    /// A close of a root makes its copies roots: nothing is left to revoke
-    /// them by, and they keep their own limits. **Canary.** Skip the
-    /// `derived` decrement in `sweep_dead`'s root case: the third assertion
-    /// goes red (the table's count of derived slots drifts).
+
     #[test]
     fn closing_a_root_makes_its_copies_roots_with_their_own_limits() {
         let _g = wguard();
@@ -1195,12 +1008,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(b.tid, ch(b1), CapPerms::READ), Err(CapError::Revoked), "its deadline still ends it");
     }
 
-    /// An exit is a delete of every slot: what the domain shared stays, hung
-    /// under each slot's own parent (a root's copies become roots, a copy's
-    /// copies keep it as their parent); only a revoke by the holder that
-    /// remains reaches them. **Canary.** Make `clear_all` owe a revocation
-    /// (`revocation_cleared()` and `SWEEP_PENDING` for `had_kids`, as before
-    /// 20-10): the copies die at the first assertion.
+    /// An exit frees every slot. What was shared stays, hung under each slot's parent.
     #[test]
     fn a_domains_exit_leaves_what_it_shared() {
         let _g = wguard();
@@ -1217,14 +1025,7 @@ mod cap_store_tests {
         assert!(!live(&c, c1), "B revokes what it passed on");
     }
 
-    /// While a delete's row stands (the copies not yet hung under their new
-    /// parent) and an unrelated revocation is in flight, a copy below the
-    /// deleted slot is still used: the walk of the parent chain goes through
-    /// the deleted link to the first live one, and a copy of the revoked one
-    /// is refused. After the sweep the row is gone and the copy hangs under
-    /// the live ancestor. **Canary.** Drop the `step_deleted` fallback in
-    /// `warrant_step`: the first assertion goes red (a deleted link read as
-    /// revoked).
+    /// While the row stands, the parent walk goes through the deleted link to the first live one.
     #[test]
     fn a_deleted_link_is_not_a_revoked_one_to_the_chain_walk() {
         let _g = wguard();
@@ -1234,8 +1035,7 @@ mod cap_store_tests {
         let c1 = dup(&b, &c, b1).unwrap();
         let own = root(&b, CapPerms::RW_DELEGATE, 6);
         let d1 = dup(&b, &d, own).unwrap();
-        // In one locked step: delete b1, revoke `own` (opens the window), and
-        // take the sweep's duty so that nothing is swept.
+        // Delete, revoke, and take the sweep's duty so nothing is swept.
         cap_store::with_table(b.tid, |t| {
             t.delete(ch(b1));
             assert!(t.revoke_raw(own));
@@ -1253,13 +1053,7 @@ mod cap_store_tests {
         assert!(!live(&d, d1));
     }
 
-    /// Links deleted one after the other with no sweep between resolve to the
-    /// first live ancestor, and a copy installed by a move meanwhile names
-    /// that ancestor, not a link the sweep is about to retire. **Canary.**
-    /// Drop the `warrant_settle` call in `admit_warrant`: the moved copy's
-    /// parent is the deleted link and the last assertion goes red; make
-    /// `fate_of` stop after one hop: the copy under two deleted links is
-    /// freed.
+
     #[test]
     fn several_deleted_links_resolve_to_the_first_live_ancestor() {
         let _g = wguard();
@@ -1271,7 +1065,7 @@ mod cap_store_tests {
         close_unswept(&b, b1);
         close_unswept(&c, c1);
         assert_eq!(cap_store::get(d.tid, ch(d1), CapPerms::READ), Ok(5));
-        // A move installs a copy of d1's warrant while both rows stand.
+
         let moved = cap_store::move_cap(d.tid, e.tid, d1, None).unwrap();
         assert_eq!(warrant(&e, moved).parent, rref(&a, r), "the live ancestor, not a deleted link");
         sweep_now();
@@ -1280,16 +1074,7 @@ mod cap_store_tests {
         assert!(!live(&e, moved));
     }
 
-    /// A MOVE of a slot that has copies keeps their depth: they hang under the
-    /// moved slot, which is exactly as deep as the one it left, so a sweep that
-    /// lifted them a level (as a delete does) would let repeated moves walk a
-    /// chain past `WARRANT_DEPTH_MAX` unseen. The depth stays exact through
-    /// many moves, the limit still binds the chain below, an explicit revoke
-    /// of the root still reaches the deepest copy, and a DELETE after those
-    /// moves lifts the copy by one. **Canary.** `--features
-    /// move-lifts-depth-canary` (`sweep_dead` lowers the depth by one for every
-    /// re-parent, as it did): the first depth assertion goes red on the first
-    /// move.
+    /// `move-lifts-depth-canary`: `sweep_dead` lowers the depth by one for every re-parent. Repeated moves would then walk past `WARRANT_DEPTH_MAX`.
     #[test]
     fn a_move_with_copies_keeps_their_depth_and_the_limit_binds() {
         let _g = wguard();
@@ -1307,7 +1092,7 @@ mod cap_store_tests {
             assert_eq!(warrant(at.1, s).depth, 1, "the moved slot keeps its own depth");
             at = (at.1, at.0);
         }
-        // The chain below the copy can still only grow to the limit.
+
         let (mut cur, mut from) = (k, (&c, &e));
         for _ in 2..WARRANT_DEPTH_MAX {
             cur = dup(from.0, from.1, cur).unwrap();
@@ -1315,12 +1100,12 @@ mod cap_store_tests {
         }
         assert_eq!(warrant(from.0, cur).depth as usize, WARRANT_DEPTH_MAX);
         assert_eq!(dup(from.0, from.1, cur), Err(CapError::NoSpace), "no link past the limit after the moves");
-        // The deepest copy is still reached by the revoke of the root.
+
         cap_store::revoke(a.tid, ch(r));
         assert!(!live(from.0, cur) && !live(&c, k) && !live(at.0, s));
     }
 
-    /// A DELETE after a MOVE lifts a copy one level, from the exact depth.
+
     #[test]
     fn a_close_after_a_move_lifts_the_copy_by_one() {
         let _g = wguard();
@@ -1336,12 +1121,7 @@ mod cap_store_tests {
         assert_eq!(warrant(&c, k).parent, rref(&a, r));
     }
 
-    /// A row goes in while its slot is alive and only takes effect once the
-    /// slot is gone: a sweep that runs in between (another hart's) neither
-    /// retires it nor lets a lookup miss it. **Canary.** Give the row a real
-    /// sequence number in `forward_push` (not `ROW_PENDING`): the second
-    /// assertion goes red; drop the `seq == ROW_PENDING` test of
-    /// `forward_commit`: the row never commits and the last one goes red.
+    /// A row is `ROW_PENDING` while its slot is alive. Another hart's sweep must not retire it.
     #[test]
     fn a_pending_row_is_not_retired_before_its_slot_is_freed() {
         let _g = wguard();
@@ -1356,11 +1136,7 @@ mod cap_store_tests {
         assert!(!crate::cap::forwards_standing(), "committed, the next sweep retires it");
     }
 
-    /// A delete that finds the row table full revokes instead: the copies go,
-    /// never survive unchecked. Standalone tables (two domains' worth of
-    /// slots with copies fill the rows, a third delete overflows). **Canary.**
-    /// Make `release_warrant` ignore a delete with no row (`forward_refused`): the third delete owes
-    /// nothing and the assertions go red.
+    /// A full row table revokes instead. The copies do not survive unchecked.
     #[test]
     fn a_delete_with_no_row_to_spare_revokes_its_copies() {
         let _g = wguard();
@@ -1393,11 +1169,7 @@ mod cap_store_tests {
     }
 
 
-    /// Every holder whose slot is revoked is told: a pending notice the next
-    /// refusal of a dead handle answers as `Revoked`, once per revoked slot, in
-    /// every domain it reached (also one that never used the handle).
-    /// **Canary.** Remove `self.post_notice()` from `sweep_dead`: the first
-    /// assertion goes red.
+    /// One notice per revoked slot, including a domain that never used the handle. The next refusal answers `Revoked`.
     #[test]
     fn every_revoked_holder_gets_a_notice() {
         let _g = wguard();
@@ -1408,30 +1180,14 @@ mod cap_store_tests {
         cap_store::revoke(a.tid, ch(r));
         assert_eq!(cap_store::get(b.tid, ch(b1), CapPerms::READ), Err(CapError::Revoked), "told, in B");
         assert_eq!(cap_store::get(b.tid, ch(b1), CapPerms::READ), Err(CapError::Stale), "once");
-        // C never used its handle: the notice waited for it, and is for its
-        // slot once. A handle that never existed in C does not spend it.
+        // A handle that never existed does not spend the notice.
         assert_eq!(cap_store::get(c.tid, ch(c1), CapPerms::READ), Err(CapError::Revoked), "told, in C");
         assert_eq!(cap_store::get(c.tid, ch(c1), CapPerms::READ), Err(CapError::Stale));
-        // The revoker revoked its own slot: nobody to tell.
+
         assert_eq!(cap_store::get(a.tid, ch(r), CapPerms::READ), Err(CapError::Stale), "the revoker is not a revoked holder");
     }
 
-    /// The lazy-revocation window is closed: a capability derived from a
-    /// revoked one is refused on its next use even before the sweep frees it,
-    /// at any depth of the chain, on every path a capability is used or held
-    /// (resolve, the resolve cache's word, presence, transfer), while a
-    /// capability under a live ancestor is not. The sweep's duty is taken
-    /// first (the trick of `a_reused_slot_or_domain_does_not_resurrect_a_
-    /// descendant`), so nothing below the revoked slot has been freed.
-    /// **Canary.** `--features revoke-chain-canary` (`revocation_in_flight`
-    /// never open): the first `Revoked` assertion goes red; make
-    /// `chain_alive` answer `true` after the first live link
-    /// (`Some(_) => return true`): the grandchild goes red;
-    /// make `word_grants` ignore `revocation_in_flight`: the cache assertion
-    /// goes red; drop the `self.usable(i, w)` of `holds_kind_with`: the
-    /// presence assertion goes red; drop the `is_void` test in `xfer_plan`:
-    /// the transfer assertion goes red; make the walk's bound
-    /// `WARRANT_DEPTH_MAX - 1`: the deepest-chain assertion goes red.
+    /// `revoke-chain-canary`: `revocation_in_flight` never opens, so a derived capability is used before the sweep frees it.
     #[test]
     fn a_descendant_of_a_revoked_warrant_is_refused_before_the_sweep() {
         let _g = wguard();
@@ -1444,8 +1200,7 @@ mod cap_store_tests {
         let tb = |t: &Task| cap_store::table_slot(t.tid).unwrap();
         assert_eq!(cap_store::get(c.tid, ch(c1), CapPerms::READ), Ok(5), "alive before the revoke");
 
-        // Revoke the root and keep the sweep from running: the child and the
-        // grandchild still hold their slots.
+        // The sweep is not run, so the child and the grandchild still hold their slots.
         cap_store::with_table(a.tid, |t| {
             assert!(t.revoke_raw(r));
             assert!(crate::cap::sweep_take());
@@ -1456,17 +1211,17 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(b.tid, ch(b1), CapPerms::READ), Err(CapError::Revoked), "the child is refused");
         assert_eq!(cap_store::get(c.tid, ch(c1), CapPerms::READ), Err(CapError::Revoked), "so is the grandchild: the walk reaches the root");
         assert_eq!(cap_store::get(d.tid, ch(live_child), CapPerms::READ), Ok(6), "a live ancestor refuses nothing");
-        // The cache's view: no word grants while the window is open.
+
         let (wb, wd) = (cap_store::slot_word(tb(&b), b1), cap_store::slot_word(tb(&d), live_child));
         assert_eq!(crate::cap::CapTable::word_grants(wb, b1, ty::PORT, CapPerms::READ), None);
         assert_eq!(crate::cap::CapTable::word_grants(wd, live_child, ty::PORT, CapPerms::READ), None, "no cache while a sweep is owed");
-        // Presence tests do not count it; a transfer of it is refused.
+
         assert!(cap_store::with_table(c.tid, |t| !t.holds_kind_with(ty::PORT, CapPerms::READ)).unwrap());
         assert!(cap_store::with_table(d.tid, |t| t.holds_kind_with(ty::PORT, CapPerms::READ)).unwrap());
         assert_eq!(dup(&c, &d, c1), Err(CapError::Revoked));
         assert_eq!(cap_store::move_cap(b.tid, d.tid, b1, None), Err(CapError::Revoked));
 
-        // The sweep frees them and shuts the window; the cache resumes.
+
         crate::cap::sweep_owed();
         cap_store::sweep();
         assert!(!crate::cap::revocation_in_flight(), "a confirming sweep shuts the window");
@@ -1476,12 +1231,7 @@ mod cap_store_tests {
         assert_eq!(crate::cap::CapTable::word_grants(wd, live_child, ty::PORT, CapPerms::READ), Some(6));
     }
 
-    /// The walk's bound: the longest legal chain (`WARRANT_DEPTH_MAX` links)
-    /// is walked to its root while another revocation is in flight and is not
-    /// refused, and when its own root is revoked its deepest link is.
-    /// **Canary.** Make the walk's bound `WARRANT_DEPTH_MAX - 1` in
-    /// `chain_alive`: the first assertion goes red (a live chain fails
-    /// closed); answer `true` after the first live link: the second does.
+    /// `WARRANT_DEPTH_MAX` links is walked to its root while another revocation is in flight.
     #[test]
     fn the_chain_walk_covers_the_deepest_legal_chain() {
         let _g = wguard();
@@ -1495,7 +1245,7 @@ mod cap_store_tests {
         }
         let deepest = &tasks[n - 1];
         assert_eq!(warrant(deepest, cur).depth as usize, WARRANT_DEPTH_MAX);
-        // Another warrant is revoked, its sweep not run: the window is open.
+
         let (x, y) = (wtask(WARRANT_SLOT0 + n), wtask(WARRANT_SLOT0 + n + 1));
         let xr = root(&x, CapPerms::RW_DELEGATE, 7);
         let _xc = dup(&x, &y, xr).unwrap();
@@ -1505,7 +1255,7 @@ mod cap_store_tests {
         })
         .unwrap();
         assert_eq!(cap_store::get(deepest.tid, ch(cur), CapPerms::READ), Ok(5), "a live chain of the longest depth is walked");
-        // Its own root revoked, the sweep still not run: the deepest is refused.
+
         cap_store::with_table(tasks[0].tid, |t| {
             assert!(t.revoke_raw(r));
             assert!(crate::cap::sweep_take());
@@ -1518,13 +1268,7 @@ mod cap_store_tests {
         assert!(cap_store::get(deepest.tid, ch(cur), CapPerms::READ).is_err());
     }
 
-    /// A warrant past its deadline fails like a revoked one, on every path a
-    /// capability is used or held; a cache keyed on the slot word never holds it.
-    /// **Canary.** Drop the `w_expires` test from `get_uncontained`: the
-    /// get assertion goes red; drop it from `word_grants`: the cache assertion
-    /// goes red; drop `self.usable(i, w)` from `holds_kind_with`: the
-    /// presence assertion goes red; drop the `is_void` test in `xfer_plan`:
-    /// the transfer assertion goes red.
+    /// A cache keyed on the slot word never holds a warrant past its deadline.
     #[test]
     fn an_expired_warrant_fails_like_a_revoked_one() {
         let _g = wguard();
@@ -1539,36 +1283,27 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(a.tid, ch(r), CapPerms::READ), Err(CapError::Revoked), "at the deadline");
         assert_eq!(cap_store::get(b.tid, ch(b1), CapPerms::READ), Err(CapError::Revoked), "the child inherited it");
         assert_eq!(cap_store::get(a.tid, ch(plain), CapPerms::READ), Ok(6), "no deadline, no expiry");
-        // Presence tests do not count it.
+
         assert!(cap_store::with_table(b.tid, |t| !t.holds_kind_with(ty::PORT, CapPerms::READ)).unwrap());
-        // It does not move or copy on.
+
         let c = wtask(46);
         assert_eq!(dup(&a, &c, r), Err(CapError::Revoked));
         assert_eq!(cap_store::move_cap(a.tid, c.tid, r, None), Err(CapError::Revoked));
-        // The cache's view: a word with a deadline grants nothing; one without does.
+        // A word with a deadline grants nothing. One without does.
         let w_exp = cap_store::slot_word(cap_store::table_slot(a.tid).unwrap(), r);
         let w_plain = cap_store::slot_word(cap_store::table_slot(a.tid).unwrap(), plain);
         assert_eq!(crate::cap::CapTable::word_grants(w_exp, r, ty::PORT, CapPerms::READ), None);
         assert_eq!(crate::cap::CapTable::word_grants(w_plain, plain, ty::PORT, CapPerms::READ), Some(6));
     }
 
-    /// A slot's generation never repeats and a domain key's does not within
-    /// 65,535 reuses, so a reference to a revoked slot, re-granted before the
-    /// sweep ran, is dead; so is one to a domain that was replaced, and a
-    /// reference to a replaced domain's slot never names the new domain's.
-    /// **Canary.** Ignore the generation in `CapTable::parent_of`: the
-    /// re-granted slot looks like the parent and the first assertion goes red;
-    /// drop the `OWNER` test in `step_slot`: the third does. (A replaced
-    /// domain's wipe is a delete: its descendant stays, hung under the root,
-    /// `a_domains_exit_leaves_what_it_shared`.)
+    /// A slot generation never repeats. A domain key does not within 65,535 reuses.
     #[test]
     fn a_reused_slot_or_domain_does_not_resurrect_a_descendant() {
         let _g = wguard();
         let (a, b) = (wtask(44), wtask(45));
         let r = root(&a, CapPerms::RW_DELEGATE, 5);
         let b1 = dup(&a, &b, r).unwrap();
-        // Free the parent and give the same slot to another capability in one
-        // locked step, with the sweep's duty taken: nothing swept yet.
+        // The sweep's duty is taken, so nothing has been swept.
         let again = cap_store::with_table(a.tid, |t| {
             assert!(t.revoke_raw(r));
             assert!(crate::cap::sweep_take());
@@ -1580,7 +1315,7 @@ mod cap_store_tests {
         cap_store::sweep();
         assert!(!live(&b, b1), "a child of generation g outlived a re-grant at g+1");
         assert!(live(&a, again), "and the new occupant is untouched");
-        // A replaced domain: its table is wiped when the new one claims it.
+
         let c = wtask(46);
         let r2 = root(&a, CapPerms::RW_DELEGATE, 7);
         let c1 = dup(&a, &c, r2).unwrap();
@@ -1588,8 +1323,7 @@ mod cap_store_tests {
         let _ = cap_store::grant::<Port>(a2.tid, CapPerms::RW_DELEGATE, 7).unwrap(); // the same slot and generation, maybe
         assert!(live(&c, c1), "the previous domain's wipe is a delete: its descendant stays");
         assert_eq!(warrant(&c, c1).parent, 0, "hung under the wiped slot's own parent, a root");
-        // A reference to a slot of the previous domain, which the new one holds
-        // at the same index and generation: the domain key tells them apart.
+        // Same index and generation. The domain key tells them apart.
         let new_root = cap_store::grant::<Port>(a2.tid, CapPerms::RW_DELEGATE, 8).unwrap().raw();
         let stale_ref = azos_decision::warrant_ref(key(&a) ^ 0x10000, new_root.slot(), new_root.generation());
         assert_ne!(stale_ref, rref(&a2, new_root));
@@ -1600,13 +1334,7 @@ mod cap_store_tests {
         assert!(live(&a2, new_root));
     }
 
-    /// Moving a capability out of a slot that was delegated from does not
-    /// revoke what it delegated: the copies follow the capability, hung under
-    /// its new slot, so revoking it where it is now still reaches them; the
-    /// moved capability keeps its own parent, so revoking an ancestor still
-    /// reaches it in the new domain. **Canary.** In `move_locked` grant with
-    /// `Warrant::ROOT`: the second half goes red; skip `take_out`'s row: the
-    /// first half goes red (the copy is orphaned and swept).
+    /// The copies follow the capability to its new slot. It keeps its own parent.
     #[test]
     fn a_move_keeps_the_place_and_what_the_slot_delegated_follows() {
         let _g = wguard();
@@ -1621,7 +1349,7 @@ mod cap_store_tests {
         assert!(!live(&b, b1), "revoking the moved capability reaches its copies");
         let r = root(&a, CapPerms::RW_DELEGATE, 5);
         let moved = cap_store::move_cap(a.tid, c.tid, r, None).unwrap();
-        // A child moved to another domain is still revoked with its ancestor.
+
         let c1 = dup(&c, &b, moved).unwrap();
         let d1 = cap_store::move_cap(b.tid, d.tid, c1, None).unwrap();
         assert!(live(&d, d1));
@@ -1629,19 +1357,14 @@ mod cap_store_tests {
         assert!(!live(&d, d1), "a moved descendant outlived its ancestor");
     }
 
-    /// A fork's copy of a derived descriptor keeps its place in the tree: the
-    /// original's parent and depth, and its deadline. Revoking an ancestor
-    /// reaches the copy, and forking sheds neither. **Canary.** In
-    /// `install_at` store `Warrant::ROOT` again: the copy survives the revoke
-    /// and its deadline is gone, and both assertions go red.
+
     #[test]
     fn a_fork_copy_stays_under_every_ancestor() {
         let _g = wguard();
         let (a, b, child) = (wtask(44), wtask(45), wtask(46));
         let r = root_with(&a, CapPerms::RW_DELEGATE, 5, Warrant { expiry_ns: 1000, ..Warrant::ROOT });
         let b1 = dup(&a, &b, r).unwrap();
-        // The fork: the child's table answers to the very handle, carrying the
-        // original's warrant (what `foreign_fork::inherit_one` does).
+        // `foreign_fork::inherit_one` copies the warrant onto the same handle.
         let w = warrant(&b, b1);
         assert!(cap_store::with_table(child.tid, |t| t.install_at(b1, CapPerms::RW_DELEGATE, 5, &w)).unwrap());
         assert_eq!(warrant(&child, b1), w, "the copy is a sibling: same parent, same depth, same deadline");
@@ -1653,11 +1376,7 @@ mod cap_store_tests {
         assert!(!live(&b, b1) && !live(&child, b1), "forking escaped a revoke of the ancestor");
     }
 
-    /// The Linux personality's fork copies a descriptor's capability with
-    /// `grant_like`: under every ancestor of the original, with its deadline
-    /// (`dup_handle_into` re-granted it as a new root before). **Canary.** In
-    /// `grant_like` store `Warrant::ROOT` again: the copy survives the revoke
-    /// and its deadline is gone, and both assertions go red.
+    /// `grant_like` keeps every ancestor and the deadline.
     #[test]
     fn a_linux_fork_copy_is_a_sibling_not_a_new_root() {
         let _g = wguard();
@@ -1676,12 +1395,7 @@ mod cap_store_tests {
         assert!(cap_store::grant_like(b.tid, b1, child.tid, 78).is_none(), "a revoked source is not copied");
     }
 
-    /// The Linux personality's fork reads a descriptor's capability under one
-    /// table lock and installs the copy under another, so a revoke of an
-    /// ancestor can finish in between: every table swept had no copy yet, and
-    /// the copy would be live under a revoked parent for good. `grant_like`
-    /// looks at the parent again after the install. **Canary.** Drop that look:
-    /// the copy is kept and live.
+    /// The read and the install take different table locks, so a revoke can finish between them. `grant_like` looks again after the install.
     #[test]
     fn a_fork_copy_made_across_a_revoke_is_not_kept() {
         let _g = wguard();
@@ -1697,12 +1411,7 @@ mod cap_store_tests {
         );
     }
 
-    /// A fork child's bare placeholder may stand for a row capability only
-    /// when that capability is a plain root: a badge (`grant_badged`), an op
-    /// mask (`grant_op_masked`), a deadline or a derive each fail
-    /// `is_plain_root`, so `foreign_fork` keeps the row's own mint there.
-    /// **Canary.** Make `is_plain_root` answer true for every live slot: the
-    /// badged, masked, deadlined and derived assertions go red.
+    /// A badge, an op mask, a deadline or a derive each fail `is_plain_root`.
     #[test]
     fn only_a_plain_root_stands_for_a_row_capability() {
         let _g = wguard();
@@ -1722,18 +1431,13 @@ mod cap_store_tests {
         assert!(!is_plain(&a, gone), "a handle that names nothing is not plain");
     }
 
-    /// The sweep is bounded: at most `WARRANT_DEPTH_MAX + 1` passes, each at
-    /// most the tables' slots, and it is exactly that when every link of a chain
-    /// sits in a lower table than its parent (a pass clears one level). A wide
-    /// tree takes two. **Canary.** Run one pass fewer in `sweep`
-    /// (`0..WARRANT_DEPTH_MAX`): the chain keeps its deepest link and the
-    /// revoked count goes red.
+    /// At most `WARRANT_DEPTH_MAX + 1` passes. A pass clears one level when each link sits in a lower table.
     #[test]
     fn the_sweep_is_bounded_by_the_depth() {
         let _g = wguard();
         let n = WARRANT_DEPTH_MAX + 1;
         assert!(WARRANT_SLOT0 + n <= azos_sched::task::MAX_TASKS, "the chain needs {n} table slots");
-        // Root in the highest table; each link in the next lower one.
+
         let tasks: Vec<Task> = (0..n).map(|i| wtask(WARRANT_SLOT0 + n - 1 - i)).collect();
         let r = root(&tasks[0], CapPerms::RW_DELEGATE, 5);
         let mut cur = r;
@@ -1749,7 +1453,7 @@ mod cap_store_tests {
             "the work is bounded by passes x tables x slots"
         );
         assert!(tasks.iter().skip(1).all(|t| cap_store::occupied(t.tid) == 0));
-        // Wide: one root, every other slot of a table derived from it.
+
         let (a, b) = (wtask(44), wtask(45));
         let r = root(&a, CapPerms::RW_DELEGATE, 5);
         let width = crate::cap::MAX_CAPS_PER_TASK.min(100);
@@ -1762,11 +1466,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::occupied(b.tid), 0);
     }
 
-    /// Every derive and every revoke writes a decision record naming the
-    /// capability, its parent and the domain, in the provenance form too.
-    /// **Canary.** Remove the `Rule::CapDerive` record in `move_caps_locked`:
-    /// the derive assertions go red; remove the one in `sweep`: the descendant
-    /// assertion goes red; remove the one in `revoke`: the direct one.
+
     #[test]
     fn derive_and_revoke_are_recorded_with_their_provenance() {
         use azos_decision::{ProvenanceRecord, Rule};
@@ -1794,14 +1494,9 @@ mod cap_store_tests {
         assert_eq!((desc.n[0], desc.n[1], desc.n[2]), (rref(&b, b1), rref(&a, r), 1), "revoked as a descendant of the root");
     }
 
-    // ── Weak warrants ──────────────────────────────
-    //
-    // A weak warrant, and everything derived from it, resolves read-only; the
-    // bit survives every derive; a table marked weak (a `shadow = true` row's
-    // task) makes everything granted into it weak; a use the mask refuses is a
-    // `Rule::ShadowRefusal` record.
+    // A weak warrant resolves read-only. A `shadow = true` table makes every grant into it weak.
 
-    /// The shadow-refusal records written after sequence `since`.
+
     fn shadow_records(since: u64) -> Vec<azos_decision::Record> {
         let mut v = Vec::new();
         azos_decision::for_each(|x| {
@@ -1812,10 +1507,7 @@ mod cap_store_tests {
         v
     }
 
-    /// A weak root holds the rights it was granted and resolves with `READ`
-    /// alone; the same grant strong is unchanged. **Canary.** Drop the `keep`
-    /// mask in `slot_word::perms` (abi), or the `WEAK` bit in `hot_flags`
-    /// (`canary_weak_drops_mask`, next test): the write assertions go red.
+    /// `canary_weak_drops_mask`: the `WEAK` bit is left out of `hot_flags` and the write assertions go red.
     #[test]
     fn a_weak_root_resolves_read_only_and_a_refused_write_is_recorded() {
         let _g = wguard();
@@ -1832,22 +1524,21 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(a.tid, ch(weak), CapPerms::WRITE), Err(CapError::MissingPerms));
         assert_eq!(cap_store::get(a.tid, ch(weak), CapPerms::DUP), Err(CapError::MissingPerms), "no DUP: not delegable");
         assert_eq!(cap_store::get(a.tid, ch(strong), CapPerms::WRITE), Ok(6));
-        // Two refusals the mask caused: counts 1 and 2 are both records.
+
         let recs = shadow_records(before);
         assert_eq!(recs.len(), 2, "{recs:?}");
         let w = recs[0].n[2];
         assert_eq!(recs[0].n[0], azos_decision::Rule::CapDenial as u64, "the rule that would have refused");
         assert_eq!((w & 0xff, (w >> 16) & 0xffff, w >> 32), (CapPerms::WRITE.bits() as u64, weak.slot() as u64, 1));
         assert_eq!(recs[1].n[2] >> 32, 2);
-        // A loop does not flood the ring: counts 3 and 4 add one record (4).
+        // A loop adds one record, not one per refusal.
         for _ in 0..2 {
             let _ = cap_store::get(a.tid, ch(weak), CapPerms::WRITE);
         }
         assert_eq!(shadow_records(before).len(), 3);
     }
 
-    /// A refusal the holder would have had anyway is no shadow refusal: the
-    /// record says what the mask took away.
+
     #[test]
     fn a_weak_slot_that_never_had_write_records_nothing() {
         let _g = wguard();
@@ -1858,9 +1549,7 @@ mod cap_store_tests {
         assert!(shadow_records(before).is_empty());
     }
 
-    /// Canary: with the weak bit left out of the published word the slot keeps
-    /// the rights it was granted. The test above fails the same way; this one
-    /// shows the canary is what does it.
+    /// The weak bit left out of the published word. This one shows the canary is what does it.
     #[test]
     fn the_canary_that_drops_the_mask_lets_a_write_through() {
         let _g = wguard();
@@ -1874,8 +1563,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(a.tid, ch(weak), CapPerms::WRITE), Err(CapError::MissingPerms));
     }
 
-    /// Every link below a weak root is weak, whatever the derive asks for, and
-    /// no request clears the bit.
+
     #[test]
     fn a_derive_chain_from_a_weak_warrant_stays_weak() {
         use crate::cap::{caveat, derive_warrant, narrow_warrant, Caveat, Caveats, DeriveSpec};
@@ -1897,21 +1585,19 @@ mod cap_store_tests {
             assert!(n.is_weak(), "a move lost the bit");
             (perms, w) = (p, d);
         }
-        // The last link, published in a table, resolves read-only.
+
         let _g = wguard();
         let a = wtask(44);
         let h = root_with(&a, perms, 7, w);
         assert!(warrant(&a, h).is_weak());
         assert_eq!(cap_store::get(a.tid, ch(h), CapPerms::READ), Ok(7));
         assert_eq!(cap_store::get(a.tid, ch(h), CapPerms::WRITE), Err(CapError::MissingPerms));
-        // Rights a weak slot resolves without cannot be asked for.
+
         let (src, weak) = (CapPerms::READ, Warrant::WEAK_ROOT);
         assert_eq!(derive_warrant(1, src, &weak, &DeriveSpec { rights: Some(CapPerms::WRITE), ..DeriveSpec::SAME }), Err(CapError::MissingPerms));
     }
 
-    /// A task admitted from a `shadow = true` row (its table marked before the
-    /// row is seeded): every minter's grant is weak, a strong capability moved in turns weak, a weak one cannot
-    /// be handed on, and the mark dies with the table.
+    /// The table is marked before the row is seeded. The mark dies with the table.
     #[test]
     fn a_shadow_tasks_table_makes_every_grant_weak() {
         let _g = wguard();
@@ -1924,7 +1610,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(a.tid, ch(first), CapPerms::READ), Ok(1));
         let before = azos_decision::total();
         assert_eq!(cap_store::get(a.tid, ch(first), CapPerms::WRITE), Err(CapError::MissingPerms));
-        // The first refusal is recorded under the shadow task's TID, a Refuse.
+
         let recs = shadow_records(before);
         assert_eq!(recs.iter().map(|r| (r.subject, r.verdict)).collect::<Vec<_>>(), vec![(a.tid, azos_decision::Verdict::Refuse as u8)]);
         let seeded = root(&a, CapPerms::RW_DELEGATE, 2);
@@ -1934,15 +1620,15 @@ mod cap_store_tests {
             assert_eq!(cap_store::get(a.tid, ch(h), CapPerms::READ), Ok(res));
             assert_eq!(cap_store::get(a.tid, ch(h), CapPerms::WRITE), Err(CapError::MissingPerms));
         }
-        // A strong holder's capability, lent into the shadow task, is weak there.
+
         let theirs = root(&b, CapPerms::RW_DELEGATE, 4);
         let lent = dup(&b, &a, theirs).unwrap();
         assert!(warrant(&a, lent).is_weak());
         assert_eq!(cap_store::get(a.tid, ch(lent), CapPerms::WRITE), Err(CapError::MissingPerms));
         assert_eq!(cap_store::get(b.tid, ch(theirs), CapPerms::WRITE), Ok(4), "the lender keeps its own");
-        // Nothing weak leaves the table.
+
         assert_eq!(dup(&a, &b, seeded), Err(CapError::MissingPerms));
-        // The next owner of the table is strong.
+
         cap_store::reset(a.tid);
         let c = wtask(44);
         let fresh = root(&c, CapPerms::RW, 8);
@@ -1951,9 +1637,7 @@ mod cap_store_tests {
         assert!(!cap_store::mark_weak(0), "no task, no mark");
     }
 
-    /// A shadow task's slot is released as the right it was granted: the
-    /// revoke event and the stored view carry the permissions as granted,
-    /// while the authority view (`peek_raw`) carries the masked ones.
+    /// The revoke event carries the permissions as granted. `peek_raw` carries the masked ones.
     #[test]
     fn a_weak_slot_is_released_as_the_right_it_was_granted() {
         use std::sync::Mutex as M;
@@ -1974,7 +1658,7 @@ mod cap_store_tests {
         assert_eq!(masked.unwrap().1, CapPerms::NONE, "authority: a weak write end holds nothing");
         assert_eq!(stored.unwrap().1, CapPerms::WRITE, "bookkeeping: it is still a write end");
 
-        // The revoke event names the end that went.
+
         cap_store::set_cap_event_hook(hook);
         EVENTS.lock().unwrap().clear();
         assert!(cap_store::delete_moved(a.tid, wr_only));
@@ -1989,12 +1673,7 @@ mod cap_store_tests {
         );
     }
 
-    /// An endpoint send that misses the cached word falls to the full
-    /// resolve, and the full resolve records the refusal. The word of a weak
-    /// slot grants nothing (so the send cache never holds it), `get` refuses
-    /// and writes the `ShadowRefusal`; a strong slot's word grants.
-    /// **Canary.** Remove the `shadow_refusal` call in `get_uncontained`: the
-    /// record count goes red.
+    /// A weak slot's word grants nothing, so the send cache never holds it.
     #[test]
     fn a_send_the_cached_word_declines_is_recorded_by_the_full_resolve() {
         use crate::cap::targets::Endpoint;
@@ -2019,11 +1698,7 @@ mod cap_store_tests {
         assert_eq!(shadow_records(before).len(), 1, "a strong holder is not a shadow refusal");
     }
 
-    /// The presence queries record the refusal the mask caused, once per
-    /// query, under the shadow task's TID; a query a strong table fails, or
-    /// one the slot would have failed anyway, records nothing.
-    /// **Canary.** Delete the `refused_by_mask` tail of `holds_kind_with`: the
-    /// first count goes red.
+    /// A query the slot would have failed anyway records nothing.
     #[test]
     fn a_presence_query_a_weak_slot_fails_is_recorded() {
         let _g = wguard();
@@ -2048,13 +1723,13 @@ mod cap_store_tests {
         assert_eq!(shadow_records(before).len(), 2, "holds_kind_resource_uncontained (count 3 is not a record)");
         assert!(!holds(&a, &|t| t.holds_kind_where(ty::FILE, CapPerms::WRITE, |r| r == 6)));
         assert_eq!(shadow_records(before).len(), 3, "holds_kind_where (count 4)");
-        // The slot never had the right: the mask did not refuse it, no record.
+
         let n = shadow_records(before).len();
         for _ in 0..4 {
             assert!(!holds(&a, &|t| t.holds_kind_with(ty::SOCKET, CapPerms::WRITE)));
         }
         assert_eq!(shadow_records(before).len(), n);
-        // A strong table that fails the same query records nothing either.
+
         assert!(!holds(&b, &|t| t.holds_kind_with(ty::FILE, CapPerms::WRITE)));
         assert_eq!(shadow_records(before).len(), n);
         for r in shadow_records(before) {
@@ -2064,17 +1739,8 @@ mod cap_store_tests {
 
 }
 
-/// `azos_limits::nospec` — the Spectre v1 mask `cap.rs` indexes the slot
-/// table with. On an aarch64 host (this project's) these run the kernel's own
-/// `cmp`/`sbc`/`csdb` sequence; on another host, the portable branch. The
-/// riscv64 sequence is checked in the kernel's disassembly (`dispatch_slow`).
-/// What these pin is the contract every call site relies on: the masked index
-/// is the index when it is in bounds, 0 past it, and `get` answers exactly what
-/// `slice::get` answers.
-///
-/// Canary (run by hand, aarch64 host): `sbc {m}, xzr, xzr`
-/// replaced by `mov {m}, #-1` fails `the_mask_is_zero_out_of_bounds`; the
-/// other three still pass.
+/// aarch64 runs `cmp`/`sbc`/`csdb`. The masked index is the index in bounds and 0 past it.
+/// `sbc {m}, xzr, xzr` replaced by `mov {m}, #-1` fails `the_mask_is_zero_out_of_bounds`.
 #[cfg(test)]
 mod nospec_tests {
     use azos_limits::nospec::{array_index_nospec, get, mask, ENABLED};
@@ -2116,8 +1782,7 @@ mod nospec_tests {
         use azos_abi::cap::{CapHandle, CapPerms, ty};
         let t = CapTable::empty();
         let h = t.grant_raw(ty::SOCKET, CapPerms::READ, 7).unwrap();
-        // The same handle with its slot moved past the table (the 9-bit
-        // field reaches 511; the table holds `MAX_CAPS_PER_TASK`).
+        // The 9-bit field reaches 511. The table holds `MAX_CAPS_PER_TASK`.
         let past = CapHandle::pack(ty::SOCKET, h.generation(),
                                    (MAX_CAPS_PER_TASK as u16).min(511));
         if (past.slot() as usize) < MAX_CAPS_PER_TASK { return; } // a 512-slot table

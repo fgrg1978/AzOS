@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `crates/core/sched/src/domain.rs`, the
-//! real file: the domain lifecycle (create, join, last exit frees), charge
-//! accounting against the budget, and generation reuse.
-//!
-//! The domain table is one process-wide static, so every test takes `serial`
-//! and leaves the table as it found it.
+//! The domain table is one process-wide static. Every test takes `serial` and leaves the table as it found it.
 
 use crate::domain::{self, Key, DOMAINS_MAX, NONE};
 use std::sync::{Mutex, MutexGuard};
@@ -16,7 +11,6 @@ pub(crate) fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Free every member of `key` (best effort, for cleanup).
 fn free_all(key: Key) {
     while domain::live(key) != 0 {
         domain::leave(key);

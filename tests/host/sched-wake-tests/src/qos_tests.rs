@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `crates/core/sched/src/qos.rs`, the real file: the switch
-//! path's per-hart tag cache (write only on change) and the rule of the tag
-//! a row's partition runs under on what the hardware can tag. The hardware write is a
-//! counting closure, the same seam `asid::qos_retag` fills with
-//! `Cpu::set_qos_tag`.
+//! The tag is written only when it changes. The closure counts, the same seam `asid::qos_retag` fills.
 
 use crate::qos::{effective, HartTags, HARTS};
 use azos_arch_api::qos::{Controller, Kind};

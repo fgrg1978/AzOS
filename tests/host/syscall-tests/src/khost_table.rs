@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for the table of hosted interfaces in
-// `crates/core/syscall/src/khost.rs`: which host keys have a row, which rows
-// take capability entries, and what an unhosted key answers.
-//
-// Included inside `mod handlers { .. }` like `h3_hosts.rs`.
+// Which host keys have a row, which rows take capability entries, and what an unhosted key answers.
 
 use super::harness::serial;
 use azos_abi::cap::CapPerms;
@@ -12,8 +8,6 @@ use azos_devif::key;
 use azos_idl::{IdlError, MsgDesc, MSG_VERSION};
 use crate::khost::Caller;
 
-/// The keys this build hosts: every interface with ops, less the ones whose
-/// server is behind a feature the build lacks.
 fn expected_keys() -> Vec<u16> {
     azos_devif::IFACES
         .iter()
@@ -26,11 +20,7 @@ fn expected_keys() -> Vec<u16> {
         .collect()
 }
 
-/// **Every interface with a server has exactly one row**, and no row names a
-/// key outside `azos_devif::IFACES`.
-///
-/// **Canary.** Delete one row of `HOSTED`: its key is missing here (and a row
-/// added twice does not compile).
+// Canary: delete one row of `HOSTED`: its key is missing here (and a row added twice does not compile).
 #[test]
 fn every_hosted_interface_has_exactly_one_row() {
     let mut have: Vec<u16> = crate::khost::hosted_keys().map(|(k, _)| k).collect();
@@ -40,15 +30,7 @@ fn every_hosted_interface_has_exactly_one_row() {
     assert_eq!(have, want);
 }
 
-/// **Which interfaces may carry capability entries**: the ones with an op that
-/// takes a queue (`Uart`, `Adc`), a memory object and a port (`Vm`, `Display`),
-/// a memory object (`MemCtl`, `Keys`, `Frame`) or a stream's queues (`Sound`). The row's
-/// column is derived from the IDL, so this list is the check that the derivation
-/// agrees with what the kernel-hosted call path (`ipc_v2::call_kernel_hosted`)
-/// has always allowed.
-///
-/// **Canary.** Declare `takes_caps: true` for `key::GPIO`'s row (or drop the
-/// `Cap` from `Uart::attach`): that line fails.
+// Canary: declare `takes_caps: true` for `key::GPIO`'s row (or drop the `Cap` from `Uart::attach`): that line fails.
 #[test]
 fn only_uart_adc_vm_display_memctl_keys_and_sound_requests_may_carry_capability_entries() {
     let listed = |k: u16| {
@@ -74,11 +56,7 @@ fn only_uart_adc_vm_display_memctl_keys_and_sound_requests_may_carry_capability_
     assert!(!crate::khost::takes_caps(u16::MAX));
 }
 
-/// **A key with no row answers `BadInterface`**: 0, `TIME` (an interface with
-/// no ops), one past the last key, and the keys of features this build lacks.
-///
-/// **Canary.** Answer an unknown key with the first row's dispatcher: the
-/// status is not `BadInterface`.
+// Canary: answer an unknown key with the first row's dispatcher: the status is not `BadInterface`.
 #[test]
 fn a_key_without_a_row_answers_bad_interface() {
     let _g = serial();

@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Who a PI word's owner name gives, through the kernel's own lookup
-//! (`pi_names.rs`), the PI futex ops and the wait graph: a name is looked up
-//! in the caller's process only, a slot another thread took since names
-//! nobody, a real owner is boosted and unboosted, and the hosted Linux
-//! runtime's thread ids give the thread that called itself so. Its own test
-//! binary: the graph and the state pool are process globals. One lock for the
-//! tests.
+//! A name is looked up in the caller's process only. The graph and the state pool are process globals.
 
 use azos_sync_tests::pi_futex::{block_commit, *};
 use azos_sync_tests::pi_names::*;

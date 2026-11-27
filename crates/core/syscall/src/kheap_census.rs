@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `kheap-census` printer (vsbench diagnostic, never shipped): the counters
-//! live in `azos_mm::kheap_census`, which cannot print; this module tags each
-//! syscall and, once a second of guest time, prints the cumulative tables as
-//! `[KHEAP-*]` lines. The first dump also runs a micro-benchmark of the
-//! allocator itself (`azos_mm::kheap::bench_raw`), census bookkeeping
-//! excluded, on the heap as the running system has shaped it.
+//! `kheap-census` printer, never shipped. The counters live in `azos_mm::kheap_census`, which cannot print. This tags each syscall and, once a second of guest time, prints the cumulative tables. The first dump also runs `bench_raw` on the heap as the running system has shaped it, census bookkeeping excluded.
 
 use azos_mm::kheap_census as c;
 use core::sync::atomic::Ordering::Relaxed;

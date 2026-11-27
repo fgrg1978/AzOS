@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Declassification warrants (innovation B4): the `DECLASSIFY` caveat of
-// `cap.rs`, a human's one-shot permission to take label bits off ONE message.
-// `CapTable::take_declassify` spends it (the kernel's `ipc_v2` call path calls
-// it with the capability the message goes through); the record it writes is
-// `Rule::Declassify`.
-//
-// A child module of `cap_store_tests` (`mod b4 { include!("b4.rs"); }`, next to
-// `b3`): the module lock, the test clock and the slot helpers are the ones the
-// warrant tests use. Each test names the break that turns it red.
+// `CapTable::take_declassify` spends the caveat once. The record is `Rule::Declassify`.
 
 use super::*;
 use crate::cap::targets::Port;

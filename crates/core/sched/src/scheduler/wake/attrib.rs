@@ -1,74 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Wake attribution: every Blocked -> Ready transition is logged with the
-//! source that caused it, in a ring the introspection tree publishes
-//! (`metrics/wake/`, Kconfig `WAKE_RING_ENTRIES`; 0 compiles all of it out).
-//!
-//! Pure: no scheduler state, so `tests/host/sched-wake-tests` compiles this
-//! file as is. `wake.rs` reads the facts (the woken task's wait reason, the
-//! waker's context) and calls in.
-//!
-//! # What a wake is attributed to
-//!
-//! [`Src`], decided where the wake is made, never guessed afterwards:
-//!
-//! | source      | the wake                                              | `detail`      |
-//! |-------------|-------------------------------------------------------|---------------|
-//! | `timer`     | a sleeper's deadline passed (the tick's sweep)        | 0             |
-//! | `irq`       | an event of a bound interrupt line reached its port   | the line      |
-//! | `isr`       | an interrupt handler of the kernel itself woke a task | 0             |
-//! | `ipc_call`  | a call woke the server blocked in accept              | caller TID    |
-//! | `ipc_reply` | a reply woke the client blocked on it                 | server TID    |
-//! | `futex`     | a futex wake                                          | waker TID     |
-//! | `notify`    | a notify-word wake                                    | waker TID     |
-//! | `ring`      | a ring doorbell                                       | waker TID     |
-//! | `port`      | an event posted to a port a task waited on            | waker TID     |
-//! | `waitq`     | a wait queue woke a task                              | waker TID     |
-//! | `wake`      | any other targeted wake of a timed sleeper (a signal, a stop request, a kernel task poking another) | waker TID |
-//! | `reap`      | the K-C25 reaper delivered a wake stamped earlier     | 0             |
-//!
-//! # What is logged
-//!
-//! Every wake is counted in the Domain of the task it woke (`domain::count_wake`,
-//! exact). The ring is the sample: the machine's own wakes (`timer`, `irq`,
-//! `isr`, `reap`) are all in it; the wakes tasks make (`ipc_call`, `ipc_reply`,
-//! `futex`, `notify`, `ring`, `port`, `waitq`, `wake`) are logged one in
-//! `2^WAKE_RING_SAMPLE_LOG2` per woken Domain (the first of a Domain among them),
-//! by the Domain's own count ([`logged`] is the rule, per path). They are the commonest wakes by far (an IPC round
-//! trip makes two), they cost the same each time, and logging each would put a
-//! ticket, a clock read and four stores on the IPC hand-off for entries that
-//! would fill the ring in a few hundred microseconds and push out the rare wakes
-//! `why woke` is for. `WAKE_RING_SAMPLE_LOG2` 0 logs them all.
-//!
-//! A wake that finds its target not yet asleep is stamped, not delivered
-//! (`wake_transition`): nothing was woken, so nothing is logged. A task that
-//! consumes such a stamp never slept.
-//!
-//! The IRQ line is known only to `irq_bind::irq_dispatch`, which publishes it
-//! in a per-CPU cell around the delivery ([`irq_enter`]/[`irq_leave`]); the
-//! wake that delivery makes reads the cell. A wake from interrupt context with
-//! no cell is `isr` and names no waker: the task the interrupt happened to
-//! interrupt is not the waker.
-//!
-//! # The ring
-//!
-//! One ring for the machine, lock-free, a seqlock per slot. A wake claims a
-//! ticket with one `fetch_add` (slot = ticket mod `ENTRIES`), then takes the
-//! slot by swapping its `tag` to `BUSY` ([`Ring::open`]), writes the words, and
-//! publishes the entry by writing the `tag` last with `Release` (the low 32
-//! bits of its ticket in the high half). The swap is the writers' exclusion: a
-//! wake preempted between its claim and its stores can arrive a whole lap late,
-//! when the slot already belongs to a later ticket or to a writer in the middle
-//! of its stores, and then it writes nothing (a sample lost, never a word
-//! overwritten). A reader takes the head, copies the newest entries whose tag
-//! carries the ticket of their position, and reads the tag again: a changed tag
-//! means a writer took the slot while it copied, and the entry is dropped, so a
-//! mixed entry never gets out. The writer never waits for a reader or another
-//! writer.
-//!
-//! Cost of the writer, over the plain ticket and four stores it had before the
-//! exclusion: one atomic swap and two compares with their branches (the refusal
-//! is out of line). See `Ring::open`.
+//! Every Blocked to Ready transition is logged with the source decided at the wake. `detail` is the IRQ line for `irq`, the caller or server TID for IPC, the waker TID for the task wakes, and 0 for `timer`, `isr` and `reap`.
+//! Machine wakes (`timer`, `irq`, `isr`, `reap`) all go in the ring. Task wakes are logged one in `2^WAKE_RING_SAMPLE_LOG2` per woken Domain. `0` logs them all. A wake that finds its target not yet asleep is stamped, not logged.
+//! The IRQ line lives in a per-CPU cell around delivery. A wake from interrupt context with no cell is `isr` and names no waker.
+//! One lock-free ring, a seqlock per slot. The writer claims a ticket, swaps `tag` to busy, writes, then publishes `tag` last. A writer that arrives a lap late writes nothing. A reader drops an entry whose tag changed while it copied.
 
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 

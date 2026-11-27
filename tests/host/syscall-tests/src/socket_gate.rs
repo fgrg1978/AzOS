@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host tests for `socket_access_ok` in `crates/core/syscall/src/handlers.rs`
-// (target 3, ~line 861).
-//
-// Its own doc records the vulnerability it closed: before this gate,
-// `azos_net::SOCKS` was one flat 16-entry array and every `socket_*`
-// syscall validated only `fd < MAX_SOCKETS` -- so "any task could enumerate
-// fd 0..15 and read another task's inbound TCP stream, inject bytes into
-// its outbound stream, or tear down its connection. That includes the OTA
-// channel and the companion link." These tests drive the real gate against the
-// real socket table (`azos_net::socket`, pulled in whole -- see
-// `tests/host/syscall-tests/shims/net`), with `azos_sched::current_user_pt`
-// / `current_task_tid` standing in for "who is calling right now" (see
-// `tests/host/syscall-tests/shims/sched`).
-
-// `azos_net::SOCKS` and the "current task" shim are both process statics
-// and `cargo test` runs test fns in parallel, so every test here takes the
-// crate-wide serial lock. It moved out of this file when the mmap/munmap
-// tests arrived: they touch the same "current task" registers, and two
-// modules with two locks do not exclude each other. See `src/harness.rs`.
+// A socket fd is the caller's, not any fd below `MAX_SOCKETS`.
+// The socket table and the current-task shim are process statics, so every test takes the crate lock.
 use super::harness::serial;
 
 fn open_socket_owned_by(tid: u32) -> i32 {
