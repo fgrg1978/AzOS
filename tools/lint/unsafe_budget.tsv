@@ -12,9 +12,9 @@
 # crate	blocks	fns	impls	attrs	forbid	share
 .	7	10	1	0	0	-
 arch/aarch64	230	53	1	3	0	76
-arch/api	48	22	1	0	0	49
+arch/api	48	22	1	0	0	50
 arch/facade	0	0	0	0	1	0
-arch/riscv	172	47	0	3	0	91
+arch/riscv	189	50	0	3	0	91
 arch/x86_64	171	22	5	11	0	57
 crates/core/abi	3	2	0	0	0	16
 crates/core/accel	1	0	0	0	0	-
@@ -58,7 +58,7 @@ crates/core/limits/robot	0	0	0	0	1	0
 crates/core/limits/storage	0	0	0	0	1	0
 crates/core/limits/sys	0	0	0	0	1	0
 crates/core/linux-abi	0	0	0	0	1	0
-crates/core/mm	327	50	13	0	0	83
+crates/core/mm	327	50	13	0	0	82
 crates/core/ota	0	0	0	0	0	0
 crates/core/percpu	2	4	1	0	0	74
 crates/core/personality	0	0	0	0	1	0
@@ -144,7 +144,7 @@ crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
 crates/net/stack	17	0	2	0	0	50
 crates/net/tftp	0	0	0	0	1	-
-kernel	424	15	10	52	0	55
+kernel	423	15	10	51	0	55
 micro	20	4	0	0	0	67
 tools/bench/linux_seccomp_launch	11	2	0	2	0	-
 tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-
