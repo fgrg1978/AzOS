@@ -1,18 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for swap after compression (Kconfig `MM_SWAP_BACKEND`): the real
-//! `crates/core/mm/src/swap.rs` over the real `zpool.rs`, with a byte map for
-//! a swap partition, and the swap partition type of the block crate's
-//! `partition.rs`. Evict and restore, the Domain's swap quota, a tampered,
-//! moved or replayed block, pinned memory, a real-time hart, the record per
-//! storm, a write that fails, and the books when pages leave, or other stores
-//! and a compaction run, while a segment is out of the lock (the disk's write
-//! runs a hook, with the pool's `RefCell` free: a swap step that held the pool
-//! across the device would panic on the hook's borrow).
-//!
-//! Not here: the kernel half (`pager.rs`'s restore arm and statics,
-//! `kernel/src/boot/swap.rs`'s block-queue device and decision record), which
-//! needs the boot gate.
+//! Evict and restore, the quota, a tampered or moved or replayed block, pinned memory, a real-time hart, and the books while a segment is out of the lock. The disk hook runs with the pool's `RefCell` free.
 //!
 //! Canaries (discriminate / do not / did not compile):
 //! * feature `swap-pinned-canary` (the storm asks `Pool::swap_pick` as if no Domain
@@ -838,8 +826,6 @@ fn a_pool_without_a_swap_area_picks_nothing() {
     assert_eq!(slots_for(0, SEG, SW), 0);
 }
 
-// ── the swap partition type ──────────────────────────────────────────────────
-
 const LINUX_DATA: [u8; 16] =
     [0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4];
 
@@ -935,8 +921,6 @@ fn the_swap_partition_is_found_claimed_and_hidden() {
     assert_eq!(part::extent(1), Some((1000, 1000)), "the kernel's own accounting still sees it");
     part::reset_for_tests();
 }
-
-// ── Discard of a slot a segment left (Kconfig `BLK_DISCARD`) ────────────
 
 /// A segment brought back gives its slot up; the slot is discarded once the
 /// commit has freed it, and the discard is the one of that slot.

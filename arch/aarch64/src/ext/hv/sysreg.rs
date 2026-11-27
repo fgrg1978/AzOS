@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The ISS of a trapped `MRS` / `MSR` (`ESR_ELx.EC` 0x18). Shared by source
-//! with the resident monitor, so it depends on nothing.
+//! ISS of a trapped `MRS` / `MSR` (`ESR_ELx.EC` 0x18), shared with the resident monitor.
 
-/// A trapped `MRS` / `MSR` (`ESR_EL2.EC` 0x18) decoded.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SysregTrap {
     pub op0: u8,
@@ -16,7 +14,6 @@ pub struct SysregTrap {
     pub read: bool,
 }
 
-/// Decode the ISS of a trapped system-register access.
 pub const fn sysreg_trap(esr: u64) -> Option<SysregTrap> {
     if (esr >> 26) & 0x3F != 0x18 {
         return None;

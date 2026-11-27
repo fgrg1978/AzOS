@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Swap after compression: a full pool segment is written whole and its frames freed. Never a single page. The books are the pool's.
-//!
-//! A staged segment is AES-128-CTR under a per-boot key kept in RAM only, then tagged `HMAC-SHA256(mac_key, slot || nonce || ciphertext)` cut to 16 bytes. A fresh nonce per write. Tag and nonce stay in the slot record, not on the medium: a changed, moved or replayed block is [`SwapError::Tamper`] and nothing is decrypted. The tag is checked before decryption, in constant time.
-//!
-//! No lock is held across a device wait. Two steps of a kind do not overlap ([`PoolError::Busy`], retry on [`Locked::step_end`]). A bad tag is tamper only while [`Pool::swap_in_current`] still holds that segment. The pool lock is never held across the device. The swap lock is not re-entrant.
-//!
-//! A storm is refused on a real-time hart: the block layer's check would stop the machine. A segment holding a pinned Domain's page is never written.
-//!
-//! An elastic area grows by [`GROW_SLOTS`], device first with no lock held, then the pool's slot count. [`swap_in`] never grows (it may hold the filesystem's locks). [`swap_trim`] returns the free tail after [`SHRINK_POLLS`] idle passes, slots first. One `Rule::SwapOut` record per storm; a storm that wrote nothing is a `Refuse`.
+//! A staged segment is AES-128-CTR under a per-boot key kept in RAM only, then tagged `HMAC-SHA256(mac_key, slot || nonce || ciphertext)` cut to 16 bytes. A fresh nonce per write. Tag and nonce stay in the slot record, not on the medium: a changed, moved or replayed block is `SwapError::Tamper` and nothing is decrypted. The tag is checked before decryption, in constant time.
+//! No lock is held across a device wait. Two steps of a kind do not overlap (`PoolError::Busy`, retry on `Locked::step_end`). A bad tag is tamper only while `Pool::swap_in_current` still holds that segment. The pool lock is never held across the device. The swap lock is not re-entrant. A storm is refused on a real-time hart: the block layer's check would stop the machine. A segment holding a pinned Domain's page is never written.
+//! An elastic area grows by `GROW_SLOTS`, device first with no lock held, then the pool's slot count. `swap_in` never grows (it may hold the filesystem's locks). `swap_trim` returns the free tail after `SHRINK_POLLS` idle passes, slots first. One `Rule::SwapOut` record per storm. A storm that wrote nothing is a `Refuse`.
 
 use core::ptr::NonNull;
 
@@ -18,24 +13,18 @@ use azos_crypto::hkdf::hmac_sha256;
 
 use crate::zpool::{self, Backing, Error as PoolError, Pool, SwapPick, SwapSlots, Swapped};
 
-/// Kconfig `MM_SWAP_BACKEND`.
 pub const ENABLED: bool = zpool::SWAP;
 /// On whenever swap is. Encryption is unconditional; the assert fails a build that turns it off.
 pub const ENCRYPT: bool = azos_limits::MM_SWAP_ENCRYPT;
 const _: () = assert!(ENCRYPT || !ENABLED, "swap is always encrypted");
 
-/// Bytes per sector of the swap area.
 pub const SECTOR: usize = 512;
-/// Bytes of a tag.
 pub const TAG: usize = 16;
 
 /// The swap area: whole sectors from its first. The kernel's is the block queue; a host row's is a sector map.
 pub trait SwapDev {
-    /// Write `buf` (a multiple of [`SECTOR`]) from sector `sector` of the area.
     fn write(&self, sector: u64, buf: &[u8]) -> Result<(), ()>;
-    /// Read `buf.len()` bytes (a multiple of [`SECTOR`]) from sector `sector`.
     fn read(&self, sector: u64, buf: &mut [u8]) -> Result<(), ()>;
-    /// Hint that `sectors` from `sector` hold nothing worth keeping. Default: nothing to do.
     fn discard(&self, _sector: u64, _sectors: u32) -> Result<(), ()> {
         Ok(())
     }
@@ -43,22 +32,19 @@ pub trait SwapDev {
     fn resizable(&self) -> bool {
         false
     }
-    /// Make the area `sectors` long. `Err` leaves it as it was or longer, never
-    /// shorter than asked. No lock held, one at a time.
+    /// `Err` leaves it as it was or longer, never shorter than asked. No lock held, one at a time.
     fn resize(&self, _sectors: u64) -> Result<(), ()> {
         Err(())
     }
 }
 
-/// A run of consecutive sectors of the medium, absolute addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Run {
     pub lba: u64,
     pub sectors: u32,
 }
 
-/// Where a swap file's sectors lie: `N` runs in file order. A request is cut
-/// along them, so a segment may cross a fragment.
+/// `N` runs in file order. A request is cut along them, so a segment may cross a fragment.
 #[derive(Clone, Copy)]
 pub struct RunMap<const N: usize> {
     runs: [Run; N],
@@ -71,9 +57,7 @@ impl<const N: usize> RunMap<N> {
         RunMap { runs: [Run { lba: 0, sectors: 0 }; N], n: 0, total: 0 }
     }
 
-    /// Replace the map with `runs` (an iterator that can be walked twice: the
-    /// first walk checks them, the second copies). `false`, and the map is as
-    /// it was, when they are more than `N` or one is empty.
+    /// Walked twice: once to check, once to copy. `false` leaves the map as it was.
     pub fn set_iter<I: Iterator<Item = Run> + Clone>(&mut self, runs: I) -> bool {
         if runs.clone().count() > N || runs.clone().any(|r| r.sectors == 0) {
             return false;
@@ -88,14 +72,10 @@ impl<const N: usize> RunMap<N> {
         true
     }
 
-    /// Sectors the map covers.
     pub fn sectors(&self) -> u64 {
         self.total
     }
 
-    /// The piece of the area that starts at area sector `sector` and lies in
-    /// one run: its medium address and its length, at most `want` sectors.
-    /// `None`: `sector` is past the map.
     pub fn piece(&self, sector: u64, want: u32) -> Option<Run> {
         let mut at = 0u64;
         for r in &self.runs[..self.n] {
@@ -109,34 +89,26 @@ impl<const N: usize> RunMap<N> {
     }
 }
 
-/// Kconfig `BLK_DISCARD` is not off: a segment brought back has its slot
-/// discarded.
+/// A segment brought back has its slot discarded, unless Kconfig `BLK_DISCARD` is off.
 const DISCARD: bool = !azos_limits::BLK_DISCARD_OFF;
 
-/// Slots an elastic area (a swap file) grows by, and the least it keeps
-/// (Kconfig `MM_SWAP_FILE_GROW_SEGMENTS`).
+/// Slots an elastic area grows by, and the least it keeps.
 pub const GROW_SLOTS: usize = azos_limits::MM_SWAP_FILE_GROW_SEGMENTS;
-/// Reclaim passes with the area untouched before its free tail is given back
-/// (Kconfig `MM_SWAP_FILE_SHRINK_POLLS`).
+/// Idle reclaim passes before the free tail is given back.
 pub const SHRINK_POLLS: u32 = azos_limits::MM_SWAP_FILE_SHRINK_POLLS as u32;
 
-/// Why a swap step did not happen. Every one leaves the pool consistent: a
-/// segment that was being written stays resident, one being read stays out.
+/// Every one leaves the pool consistent: a segment being written stays resident, one being read stays out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwapError {
-    /// The pool said no (see its error).
     Pool(PoolError),
-    /// The device failed.
     Io,
-    /// The block read back is not what was written (the tag does not match).
+    /// The tag does not match.
     Tamper,
-    /// No memory for the staging segment.
     NoMemory,
-    /// A real-time hart: swap never runs there.
     RtHart,
-    /// Another step of this kind is in flight. Nothing was touched; retry when [`Locked::step_end`] rings.
+    /// Nothing was touched. Retry when `Locked::step_end` rings.
     Busy,
-    /// Longer than one AES-CTR keystream (`azos_crypto::aes::CTR_MAX_LEN`); nothing was encrypted.
+    /// Longer than one AES-CTR keystream (`azos_crypto::aes::CTR_MAX_LEN`). Nothing was encrypted.
     TooLong,
 }
 
@@ -146,40 +118,27 @@ impl From<PoolError> for SwapError {
     }
 }
 
-/// How a storm ended. The record carries it for the reader of the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
-    /// `done` said the pool has room again.
     Done,
-    /// `max_segments` were written.
     Max,
-    /// No segment is full enough.
     NoSegment,
-    /// Every full segment holds a pinned Domain's page.
     Pinned,
-    /// Every full segment would take a Domain past its swap quota.
     Quota,
-    /// The swap area has no free slot.
     AreaFull,
-    /// No swap area.
     NoSwap,
-    /// The device failed.
     Io,
-    /// No memory for the staging segment.
     NoMemory,
-    /// Another step has a segment out. Segments this storm wrote stand.
+    /// Segments this storm wrote stand.
     Busy,
 }
 
-/// What one eviction storm did: the fields of its single `Rule::SwapOut`
-/// record.
+/// The one `Rule::SwapOut` record for a storm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SwapRecord {
-    /// Segments written out.
     pub segments: u32,
-    /// Bytes of live compressed pages in them.
     pub live_bytes: u64,
-    /// Bytes written, including the zero tail of each segment (one request each).
+    /// Includes the zero tail of each segment, one request each.
     pub written_bytes: u64,
     pub stop: Stop,
 }
@@ -191,47 +150,36 @@ impl SwapRecord {
         self.segments != 0
     }
 
-    /// Not a refusal: nothing was full enough, or `done` said there was room
-    /// before the first (`Refuse` is a segment that could not go).
+    /// `NoSegment`, `Done` and `Max` are not a `Refuse`. A `Refuse` is a segment that could not go.
     #[must_use]
     pub const fn refused(&self) -> bool {
         !self.paid() && !matches!(self.stop, Stop::NoSegment | Stop::Done | Stop::Max)
     }
 
-    /// The record's three numbers, in the rule's field order.
+    /// The three numbers, in the rule's field order.
     #[must_use]
     pub const fn fields(&self) -> [u64; 3] {
         [self.segments as u64, self.live_bytes, self.written_bytes]
     }
 }
 
-/// What the kernel decides about swap, once, at attach.
 #[derive(Clone, Copy)]
 pub struct Policy {
-    /// Is the Domain in this slot pinned (`mem = "locked"`, real-time)? Its
-    /// pages are never swapped. Runs under the pool's lock: it takes none.
+    /// `mem = "locked"`, real-time. Runs under the pool's lock and takes none.
     pub pinned: fn(owner: usize) -> bool,
-    /// Called once at the end of each storm, with the storm's record.
     pub record: fn(&SwapRecord),
-    /// Called when a block read back fails its tag: the swap slot. The kernel
-    /// logs it; the faulting task fails.
+    /// The faulting task fails.
     pub tamper: fn(slot: usize),
 }
 
-/// A value (the pool, or the swap state) behind a lock the caller owns.
 pub trait Locked<T> {
-    /// Run `f` on the value with its lock held. `f` takes no lock and does
-    /// no I/O.
+    /// `f` takes no lock and does no I/O.
     fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R;
 
-    /// A swap step has ended (its segment is parked or back, or it was given
-    /// up): whoever was answered [`SwapError::Busy`] may ask again. Called on
-    /// the swap state's `Locked`, with no lock held; the pool's has nothing to
-    /// ring.
+    /// Whoever got `SwapError::Busy` may ask again. The pool's lock has nothing to ring.
     fn step_end(&self) {}
 }
 
-/// The pool operations a swap loop needs: [`Pool`]'s, by name.
 pub trait Parkable {
     fn pick(&mut self, pinned: &dyn Fn(usize) -> bool) -> Result<SwapPick, PoolError>;
     fn stage(&self, pick: &SwapPick, dst: &mut [u8]) -> Result<(), PoolError>;
@@ -294,28 +242,23 @@ impl<
     }
 }
 
-/// A slot's record: the nonce and the tag of the last write of it. `nonce == 0`
-/// is a slot never written.
+/// `nonce == 0` is a slot never written.
 #[derive(Clone, Copy)]
 struct Rec {
     nonce: u64,
     tag: [u8; TAG],
 }
 
-/// Counters, for reports and tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stats {
     pub written: u64,
     pub read: u64,
     pub tampered: u64,
     pub io_errors: u64,
-    /// Times an elastic area grew, and shrank.
     pub grown: u64,
     pub shrunk: u64,
 }
 
-/// The swap area's keys and slot records. `SW` slots of `SEG` bytes.
-///
 /// Neither `Copy` nor `Clone`: the keys have one home.
 pub struct Swap<'d, const SW: usize, const SEG: usize> {
     dev: &'d dyn SwapDev,
@@ -325,13 +268,11 @@ pub struct Swap<'d, const SW: usize, const SEG: usize> {
     nonce: u64,
     recs: [Rec; SW],
     stats: Stats,
-    /// The slot a segment just left that is being discarded, or about to be
-    /// (see [`swap_in_step`]): a storm that picks it asks again later.
+    /// A storm that picks this slot asks again later.
     trimming: Option<usize>,
-    /// An elastic area is being resized ([`swap_grow`], [`swap_trim`]): one
-    /// at a time, the medium's size is not a thing two steps may change.
+    /// One resize at a time. The medium's size is not a thing two steps may change.
     resizing: bool,
-    /// Reclaim passes since a segment last moved ([`swap_trim`]).
+    /// Reclaim passes since a segment last moved.
     idle: u32,
 }
 
@@ -341,13 +282,10 @@ impl<const SW: usize, const SEG: usize> Drop for Swap<'_, SW, SEG> {
     }
 }
 
-/// The sector of the area where slot `slot` of `SEG`-byte segments starts.
 const fn sector_of<const SEG: usize>(slot: usize) -> u64 {
     (slot * (SEG / SECTOR)) as u64
 }
 
-/// `SW` slots of `SEG` bytes in a partition of `area_sectors` sectors: how
-/// many it holds.
 pub const fn slots_for(area_sectors: u64, seg: usize, max: usize) -> usize {
     let n = area_sectors / (seg / SECTOR) as u64;
     if n < max as u64 { n as usize } else { max }
@@ -356,7 +294,7 @@ pub const fn slots_for(area_sectors: u64, seg: usize, max: usize) -> usize {
 impl<'d, const SW: usize, const SEG: usize> Swap<'d, SW, SEG> {
     const GEOMETRY: () = assert!(SEG % SECTOR == 0 && SEG != 0, "swap: a segment is whole sectors");
 
-    /// Keys from the boot secret `key` (the caller wipes its copy).
+    /// The caller wipes its copy of `key`.
     pub fn new(dev: &'d dyn SwapDev, policy: Policy, key: &[u8; 32]) -> Self {
         let () = Self::GEOMETRY;
         let mut e = hmac_sha256(key, &[b"azos swap enc"]);
@@ -391,8 +329,6 @@ impl<'d, const SW: usize, const SEG: usize> Swap<'d, SW, SEG> {
         t
     }
 
-    /// Encrypt the staged image `img` for `slot`, tag it and remember the
-    /// nonce and tag (the record is the slot's).
     fn seal(&mut self, slot: usize, img: &mut [u8]) -> Result<(), SwapError> {
         self.idle = 0;
         self.nonce += 1;
@@ -404,9 +340,7 @@ impl<'d, const SW: usize, const SEG: usize> Swap<'d, SW, SEG> {
         Ok(())
     }
 
-    /// Verify then decrypt `img` of `slot` against `rec` as of the start of the
-    /// read. A mismatch is [`SwapError::Tamper`] here; a slot sealed again during
-    /// the read is the caller's to tell apart, and to count.
+    /// A mismatch is `SwapError::Tamper` here. A slot sealed again during the read is the caller's to tell apart.
     fn open(&self, rec: Rec, slot: usize, img: &mut [u8]) -> Result<(), SwapError> {
         let ok = rec.nonce != 0 && ct_eq(&self.tag_of(slot, rec.nonce, img), &rec.tag);
         if !ok && !cfg!(feature = "swap-verify-canary") {
@@ -418,8 +352,7 @@ impl<'d, const SW: usize, const SEG: usize> Swap<'d, SW, SEG> {
         Ok(())
     }
 
-    /// The slot's record now: what a reader that is about to read the slot
-    /// verifies against.
+    /// What a reader about to read the slot verifies against.
     fn rec_of(&mut self, slot: usize) -> Rec {
         self.idle = 0;
         self.recs[slot]
@@ -441,10 +374,8 @@ unsafe fn bytes<'a>(p: NonNull<u8>, n: usize) -> &'a mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(p.as_ptr(), n) }
 }
 
-/// Write one full pool segment out. `Ok(None)`: its pages left, nothing parked.
-/// `Err(Busy)`: another segment is leaving. No lock across the device write.
-/// `grow`: an elastic area with no free slot grows and the pick is asked again;
-/// a restore making room does not (it may hold the filesystem's locks).
+/// `Ok(None)`: its pages left, nothing parked. `Err(Busy)`: another segment is leaving.
+/// `grow`: an elastic area with no free slot grows and the pick is asked again. A restore making room does not. It may hold the filesystem's locks.
 fn swap_out_one<'d, P, L, SL, B, const SW: usize, const SEG: usize>(
     pool: &L,
     swap: &SL,
@@ -480,17 +411,12 @@ where
         match pool.with(|p| p.pick(&|o| pinned(o) && !cfg!(feature = "swap-pinned-canary"))) {
             Ok(pick) => break pick,
             Err(PoolError::Busy) => return Err(SwapError::Busy),
-            // No free slot: an elastic area adds some (every pass raises the
-            // slot count, which `SW` bounds, so the loop ends) and the pick
-            // is asked again.
+            // No free slot: an elastic area adds some (`SW` bounds the loop) and the pick is asked again.
             Err(PoolError::Full) if grow && swap_grow::<P, L, SL, SW, SEG>(pool, swap).is_ok() => {}
             Err(e) => return Err(e.into()),
         }
     };
-    // A slot being discarded is not written until the discard is over: the
-    // medium does not order a discard against a write that follows it. The
-    // storm gives the pick up and asks again when the step that holds the slot
-    // ends (`step_end`).
+    // A slot being discarded is not written until the discard is over: the medium does not order a discard against a write that follows it.
     if swap.with(|s| s.trimming == Some(pick.slot)) {
         pool.with(|p| p.abort(&pick));
         // Its own pick made others wait for a moment: they ask again.
@@ -506,9 +432,7 @@ where
     let r = (|| {
         match pool.with(|p| p.stage(&pick, img)) {
             Ok(()) => {}
-            // Every page left between the pick and the copy: nothing to park,
-            // like a commit that finds it gone. The pick is given up here (the
-            // segment must not stay `leaving`) and the caller tries the next.
+            // Every page left between the pick and the copy. The segment must not stay `leaving`.
             Err(PoolError::Gone) => {
                 pool.with(|p| p.abort(&pick));
                 return Ok(None);
@@ -538,10 +462,7 @@ where
     r
 }
 
-/// Write full segments out until `done`, `max_segments`, or a stop. Nothing is
-/// touched on a real-time hart. Returns the one `Rule::SwapOut` record (also
-/// passed to `record`). `Err(Busy)`: nothing written, another segment was
-/// already leaving.
+/// Nothing is touched on a real-time hart. `Err(Busy)`: nothing written, another segment was already leaving.
 pub fn swap_out_storm<'d, P, L, SL, B, const SW: usize, const SEG: usize>(
     pool: &L,
     swap: &SL,
@@ -589,8 +510,7 @@ where
             }
         }
     }
-    // A restore that meets the ceiling writes a segment out to make room and
-    // does not grow the area (see `swap_out_one`): leave it a free slot.
+    // A restore that meets the ceiling writes a segment out and does not grow the area. Leave it a free slot.
     if rec.segments != 0 && pool.with(|p| p.slots().free) == 0 {
         let _ = swap_grow::<P, L, SL, SW, SEG>(pool, swap);
     }
@@ -599,10 +519,8 @@ where
     Ok(rec)
 }
 
-/// Add up to [`GROW_SLOTS`] slots (fewer if the medium is short, never past `SW`).
-/// The device grows first, no lock held, then the pool's slot count, so no pick
-/// names a missing slot. `Err(AreaFull)`: not elastic, at `SW`, or no room for
-/// one more; `Err(Busy)`: another resize is under way.
+/// The device grows first, no lock held, then the pool's slot count, so no pick names a missing slot.
+/// `Err(AreaFull)`: not elastic, at `SW`, or no room for one more. `Err(Busy)`: another resize is under way.
 pub fn swap_grow<'d, P, L, SL, const SW: usize, const SEG: usize>(pool: &L, swap: &SL) -> Result<usize, SwapError>
 where
     P: Parkable,
@@ -638,10 +556,8 @@ where
     r
 }
 
-/// After [`SHRINK_POLLS`] idle passes, give the free tail back, rounded up to
-/// [`GROW_SLOTS`] so a shorter tail stays. `Some(slots)`: the new length.
-/// `None`: nothing free, recently used, a leave or resize in flight, or a
-/// discard still on a tail slot. No lock held.
+/// The free tail, rounded up to `GROW_SLOTS`, so a shorter tail stays. No lock held.
+/// `None`: nothing free, recently used, a leave or resize in flight, or a discard still on a tail slot.
 pub fn swap_trim<'d, P, L, SL, const SW: usize, const SEG: usize>(pool: &L, swap: &SL) -> Option<usize>
 where
     P: Parkable,
@@ -665,10 +581,7 @@ where
         if books.cap - keep < GROW_SLOTS.min(books.cap) || swap.with(|s| s.trimming.is_some_and(|t| t >= keep)) {
             return None;
         }
-        // Slots first: no pick names the tail from here on. A discard that
-        // started on a tail slot before the cut is looked for again after it
-        // (a parked slot is live until its restore commits, so one that is on
-        // a tail slot started before this and shows now).
+        // Slots first: no pick names the tail from here on. A discard that started on a tail slot is looked for again after the cut.
         if !pool.with(|p| p.set_cap(keep)) {
             return None;
         }
@@ -676,8 +589,7 @@ where
             pool.with(|p| p.set_cap(books.cap));
             return None;
         }
-        // The medium follows. A refusal leaves it longer than the slots, which
-        // costs space and nothing else: the next grow sets its length again.
+        // A refusal leaves the medium longer than the slots. The next grow sets its length again.
         let _ = dev.resize(sector_of::<SEG>(keep));
         Some(keep)
     })();
@@ -690,8 +602,7 @@ where
     r
 }
 
-/// Ring the waiters of a step that ended. A step that was itself `Busy` started
-/// nothing; ringing it spins the waiting fault on the CPU of the task that must finish.
+/// A step that was itself `Busy` started nothing. Ringing it spins the waiting fault on the CPU of the task that must finish.
 fn ring_unless_busy<'d, SL, T, const SW: usize, const SEG: usize>(swap: &SL, r: &Result<T, SwapError>)
 where
     SL: Locked<Swap<'d, SW, SEG>>,
@@ -701,10 +612,8 @@ where
     }
 }
 
-/// Read, verify and decrypt segment `sw` back into the pool. `Ok` also when
-/// its pages left during the read: the caller asks again. At the segment
-/// ceiling one other segment is written out first. `Err(Busy)` touches nothing.
-/// `Err(Tamper)` and `Err(Io)` leave the segment out: the page is never replaced by zeros.
+/// `Ok` also when its pages left during the read: the caller asks again. At the ceiling one other segment is written out first.
+/// `Err(Busy)` touches nothing. `Err(Tamper)` and `Err(Io)` leave the segment out: the page is never replaced by zeros.
 pub fn swap_in<'d, P, L, SL, B, const SW: usize, const SEG: usize>(
     pool: &L,
     swap: &SL,
@@ -749,8 +658,7 @@ where
             }
             Err(PoolError::Full) if !made_room => {
                 made_room = true;
-                // Under pressure by definition: the segment written out is
-                // what frees a frame run for this one.
+                // The segment written out is what frees a frame run for this one.
                 pool.with(|p| p.hold_room(true));
                 if let Err(e) = swap_out_one::<P, L, SL, B, SW, SEG>(pool, swap, bounce, false) {
                     pool.with(|p| p.hold_room(false));
@@ -766,8 +674,7 @@ where
     pool.with(|p| p.hold_room(false));
     // SAFETY: the pool handed the buffer over until commit or abort.
     let img = unsafe { bytes(buf, SEG) };
-    // The record the read verifies against, taken while the pool still holds
-    // `sw` (a slot it freed and sealed again later is the Gone case below).
+    // Taken while the pool still holds `sw`. A slot freed and sealed again is the Gone case below.
     let rec = swap.with(|s| s.rec_of(sw.slot));
     // The device wait: neither the swap lock nor the pool's is held.
     if dev.read(sector_of::<SEG>(sw.slot), img).is_err() {
@@ -778,9 +685,7 @@ where
     }
     if let Err(e) = swap.with(|s| s.open(rec, sw.slot, img)) {
         secure_zero(img);
-        // A block that fails its tag is tamper only if the segment it was read
-        // for is still the pool's. If not, its pages left and the slot was
-        // written again during the read: there is nothing to attach.
+        // Tamper only if the segment is still the pool's. If its pages left and the slot was written again, there is nothing to attach.
         let still_ours = pool.with(|p| p.in_current(sw));
         pool.with(|p| p.in_abort(buf));
         if !still_ours {
@@ -796,9 +701,7 @@ where
         return Err(e);
     }
     swap.with(|s| s.stats.read += 1);
-    // Discard after the slot is reserved and before it is released: the medium
-    // does not order a discard against a later write, and a `Gone` slot may
-    // already be someone else's. A failed discard is a hint lost.
+    // After the slot is reserved and before it is released: the medium does not order a discard against a later write. A `Gone` slot may already be someone else's.
     if DISCARD {
         swap.with(|s| s.trimming = Some(sw.slot));
     }

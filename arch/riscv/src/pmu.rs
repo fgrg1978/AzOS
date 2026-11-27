@@ -1,25 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Counters behind [`azos_arch_api::Pmu`] (Kconfig `RV_PMU`).
-//!
-//! `cycle` and `instret` are readable while `mcounteren` allows. [`select`]
-//! reads each once under a private trap vector: a withheld CSR reads 0 later
-//! instead of trapping. A counter that does not move is dropped ([`verify`]).
-//!
-//! [`Pmu::event`](azos_arch_api::Pmu::event) takes an `hpmcounterN` from the
-//! SBI PMU extension (`counter_config_matching` for event `sel`, started at
-//! 0). QEMU virt has none (`events=0`).
-//!
-//! Overflow sampling (Kconfig `PROFILER_PMU`) needs Sscofpmf: overflow sets
-//! `scountovf` and raises LCOFI (`scause` 13, `sie.LCOFIE`). The probe is
-//! cpu@0's `riscv,isa` token, then one trap-safe `scountovf` read
-//! ([`sscofpmf_select`]). The firmware owns the OF bit; `counter_start`
-//! clears it only while `sip.LCOFIP` is clear, so the interrupt is
-//! acknowledged first. QEMU: `-cpu rv64,sscofpmf=on`.
-//!
-//! Ring 3 reads what `PMU_USER` allows through `scounteren` (`TM` always,
-//! `CY`/`IR` for a live counter). `trap_init` leaves the clock;
-//! [`start_this_cpu`] writes the rest on every hart.
+//! `cycle` and `instret` are probed once under a private `stvec`. A withheld CSR would trap later. A counter that does not move is dropped.
+//! Sscofpmf overflow raises LCOFI (`scause` 13). `counter_start` clears OF only while `sip.LCOFIP` is clear, so acknowledge first.
 
 use azos_arch_api::isa::{riscv64 as policy, ExtPolicy};
 pub use azos_arch_api::pmu::{advanced, delta, mask, rate_per_us, PmuCaps, Source};
@@ -29,9 +11,8 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize
 /// `scounteren` before the probe has run: the clock for ring 3 and nothing else.
 pub const SCOUNTEREN_BOOT: usize = api::rv_scounteren(false, false);
 
-/// Counters are read at all (Kconfig `RV_PMU` is not `n`).
 static ON: AtomicBool = AtomicBool::new(false);
-/// `cycle` / `instret` readable and moving ([`select`], [`verify`]).
+/// Readable and moving. A counter that does not advance is dropped.
 static CYC_OK: AtomicBool = AtomicBool::new(false);
 static INS_OK: AtomicBool = AtomicBool::new(false);
 /// The probe's two readable bits (bit 0 `cycle`, bit 1 `instret`).
@@ -39,13 +20,11 @@ static READABLE: AtomicU8 = AtomicU8::new(0);
 /// Ring 3 may read them (Kconfig `PMU_USER`, with the counter live).
 static USER_C: AtomicBool = AtomicBool::new(false);
 static USER_I: AtomicBool = AtomicBool::new(false);
-/// SBI counter indices [`event`](azos_arch_api::Pmu::event) may be given
-/// (bit n: counter n), and the width of the first hardware one.
+/// Bit n: SBI counter n may be programmed. `EVENT_BITS` is the first hardware counter's width.
 static EVENT_MASK: AtomicUsize = AtomicUsize::new(0);
 static EVENT_BITS: AtomicU8 = AtomicU8::new(64);
 
-/// Per hart, the event its counter counts: `sel` (`u64::MAX`: none), the
-/// counter's SBI index and its CSR number.
+/// `sel` is `u64::MAX` when the hart has no event counter.
 struct Slot {
     sel: AtomicU64,
     idx: AtomicU8,
@@ -57,11 +36,9 @@ static SLOTS: [Slot; azos_limits::NR_CPUS] = [const {
     Slot { sel: AtomicU64::new(NO_EVENT), idx: AtomicU8::new(0), csr: AtomicU16::new(0) }
 }; azos_limits::NR_CPUS];
 
-/// Sscofpmf is in use ([`sscofpmf_select`]).
 static SSCOFPMF: AtomicBool = AtomicBool::new(false);
 
-/// Per hart, the overflow-sampling counter: its SBI index (`NO_SAMPLE`:
-/// disarmed) and its width, from `counter_get_info`.
+/// `NO_SAMPLE` means disarmed. Width comes from `counter_get_info`.
 struct Sampler {
     idx: AtomicU8,
     bits: AtomicU8,
@@ -72,8 +49,7 @@ static SAMPLERS: [Sampler; azos_limits::NR_CPUS] = [const {
     Sampler { idx: AtomicU8::new(NO_SAMPLE), bits: AtomicU8::new(0) }
 }; azos_limits::NR_CPUS];
 
-/// Boot hart, before [`start_this_cpu`]. `false` when Kconfig is `n` or the
-/// firmware has no programmable counter. `cycle` and `instret` do not count.
+/// `false` when Kconfig is `n` or the firmware has no programmable counter. `cycle` and `instret` do not count.
 pub fn select() -> bool {
     if matches!(policy::PMU, ExtPolicy::Never) {
         return false;
@@ -95,26 +71,21 @@ pub fn select() -> bool {
     true
 }
 
-/// Sscofpmf when `allowed`, cpu@0 claims it, and `scountovf` reads without a
-/// trap (M-mode may withhold it). `n` executes nothing. Sampling also needs
-/// the counter [`select`] found.
+/// M-mode may withhold `scountovf`. `n` executes nothing.
 pub fn sscofpmf_select(allowed: bool, claimed: bool) -> bool {
     let on = allowed && claimed && scountovf_probe();
     SSCOFPMF.store(on, Ordering::Relaxed);
     on
 }
 
-/// Is Sscofpmf in use ([`sscofpmf_select`])?
 pub fn sscofpmf() -> bool {
     SSCOFPMF.load(Ordering::Relaxed)
 }
 
-/// SBI hardware event for mispredicted branches (the boot self-test).
 pub fn branch_miss_event() -> u64 {
     api::SBI_HW_BRANCH_MISSES
 }
 
-/// Was a programmable hardware counter found ([`select`])?
 pub fn present() -> bool {
     EVENT_MASK.load(Ordering::Relaxed) != 0
 }
@@ -125,14 +96,12 @@ fn sbi(fid: usize, args: [usize; 6]) -> Option<isize> {
     (r.error == 0).then_some(r.value)
 }
 
-/// This hart's `scounteren`: the clock, plus the counters ring 3 may read.
-/// Every hart, boot and secondary (`secondary_irq_init`).
+/// Every hart, boot and secondary. The clock, plus whatever ring 3 may read.
 pub fn start_this_cpu() {
     crate::cpu::write_scounteren(api::rv_scounteren(USER_C.load(Ordering::Relaxed), USER_I.load(Ordering::Relaxed)));
 }
 
-/// Drop a counter that does not move. Open the live ones to ring 3 when
-/// `PMU_USER` allows; each secondary repeats that in [`start_this_cpu`].
+/// A counter that does not move is dropped. Live ones open to ring 3 when `PMU_USER` allows.
 pub fn verify() -> PmuCaps {
     if ON.load(Ordering::Relaxed) {
         let readable = READABLE.load(Ordering::Relaxed);
@@ -151,7 +120,6 @@ pub fn verify() -> PmuCaps {
     caps()
 }
 
-/// The capabilities as the boot left them.
 pub fn caps() -> PmuCaps {
     let src = |ok: &AtomicBool| if ok.load(Ordering::Relaxed) { Source::Isa } else { Source::None };
     PmuCaps {
@@ -163,8 +131,7 @@ pub fn caps() -> PmuCaps {
         event_bits: EVENT_BITS.load(Ordering::Relaxed),
         user_cycles: USER_C.load(Ordering::Relaxed),
         user_instructions: USER_I.load(Ordering::Relaxed),
-        // The first hardware counter's width: the one `sample_arm` is given
-        // is read again there.
+        // Width of the first hardware counter. `sample_arm` reads it again for the counter it is given.
         sample_bits: if sscofpmf() && present() { EVENT_BITS.load(Ordering::Relaxed) } else { 0 },
     }
 }
@@ -203,13 +170,11 @@ fn read_csr_instret(_readable: bool) -> u64 {
     0
 }
 
-/// One trap-safe run reading `cycle` and `instret`: bit 0 set if `cycle`
-/// read, bit 1 if `instret` did.
+/// Bit 0 `cycle` read, bit 1 `instret` read.
 fn csr_probe() -> u8 {
     #[cfg(target_arch = "riscv64")]
     {
-        // SAFETY: the routine installs its own stvec with interrupts off and
-        // restores both; it only reads two CSRs; no memory.
+        // SAFETY: private `stvec`, interrupts off, both restored. Two CSR reads. No memory.
         unsafe { azos_pmu_probe() as u8 }
     }
     #[cfg(not(target_arch = "riscv64"))]
@@ -218,10 +183,7 @@ fn csr_probe() -> u8 {
     }
 }
 
-// `azos_pmu_probe() -> a0` (bit 0 `cycle` read, bit 1 `instret` read). The
-// `seed.rs` probe's shape: sstatus.SIE cleared, a private stvec whose
-// handler clears the bit of the access that trapped (told apart by `sepc`)
-// and resumes after it, stvec and SIE restored. Clobbers t0-t4.
+// `a0`: bit 0 `cycle` read, bit 1 `instret` read. The handler tells the two accesses apart by `sepc`, clears that bit, and resumes after it.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     ".pushsection .text.azos_pmu_probe, \"ax\"",
@@ -258,12 +220,11 @@ unsafe extern "C" {
     fn azos_scountovf_probe() -> usize;
 }
 
-/// One trap-safe read of `scountovf` (CSR 0xDA0): true when it did not trap.
+/// CSR 0xDA0. True when the read did not trap.
 fn scountovf_probe() -> bool {
     #[cfg(target_arch = "riscv64")]
     {
-        // SAFETY: as `csr_probe`: a private stvec with interrupts off, both
-        // restored; one CSR read; no memory.
+        // SAFETY: private `stvec`, interrupts off, both restored. One CSR read. No memory.
         unsafe { azos_scountovf_probe() != 0 }
     }
     #[cfg(not(target_arch = "riscv64"))]
@@ -272,9 +233,7 @@ fn scountovf_probe() -> bool {
     }
 }
 
-// `azos_scountovf_probe() -> a0` (1: `scountovf` read). `azos_pmu_probe`'s
-// shape with one access: the handler answers 0 and resumes after it.
-// Clobbers t0-t3.
+// `a0` is 1 when `scountovf` read. The handler answers 0 and resumes after the access.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     ".pushsection .text.azos_scountovf_probe, \"ax\"",
@@ -304,8 +263,7 @@ core::arch::global_asm!(
 #[cfg(target_arch = "riscv64")]
 fn read_scountovf() -> usize {
     let v: usize;
-    // SAFETY: only reached with Sscofpmf in use (`sscofpmf_select` read it
-    // without a trap); no memory.
+    // SAFETY: only reached after `sscofpmf_select` read it without a trap. No memory.
     unsafe { core::arch::asm!("csrr {}, 0xda0", out(reg) v, options(nomem, nostack, preserves_flags)) };
     v
 }
@@ -326,8 +284,7 @@ fn clear_lcofip() {
 #[cfg(not(target_arch = "riscv64"))]
 fn clear_lcofip() {}
 
-/// Load counter `idx` with the value that wraps after `period` cycles and
-/// start it (`counter_start` with an initial value).
+/// Initial value wraps after `period` counts.
 fn sample_start(idx: u8, bits: u8, period: u64) -> bool {
     sbi(api::SBI_PMU_COUNTER_START,
         [idx as usize, 1, api::SBI_PMU_START_SET_INIT_VALUE, api::sample_init(bits, period) as usize, 0, 0]).is_some()
@@ -342,8 +299,7 @@ fn read_hpm(csr: u16) -> u64 {
             match csr {
                 $(x if x == 0xC00 + $n => {
                     let v: u64;
-                    // SAFETY: the SBI firmware handed this hart `hpmcounter<N>`
-                    // for an event (`event`), so S-mode may read it; no memory.
+                    // SAFETY: SBI handed this hart `hpmcounter<N>` for an event, so S-mode may read it. No memory.
                     unsafe {
                         core::arch::asm!(concat!("csrr {}, hpmcounter", $n), out(reg) v,
                                          options(nomem, nostack, preserves_flags))
@@ -377,9 +333,7 @@ impl azos_arch_api::Pmu for crate::api_impl::Riscv64 {
         if INS_OK.load(Ordering::Relaxed) { read_csr_instret(true) } else { 0 }
     }
 
-    /// An `hpmcounterN` the firmware allocates for SBI event index `sel`, per
-    /// hart; asking for another event stops the old counter and allocates
-    /// again.
+    /// Another event stops the old counter and allocates again. Per hart.
     fn event(&self, sel: u64) -> Option<u64> {
         use azos_arch_api::Cpu as _;
         let mask = EVENT_MASK.load(Ordering::Relaxed);

@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Is hardware virtualization usable on this CPU? (Kconfig `X86_SVM`,
-//! `X86_VMX`.)
-//!
-//! Two questions per vendor, asked in this order so no MSR is read on a CPU
-//! that lacks it (a `rdmsr` of an absent MSR is a #GP, which on a boot path
-//! is a crash):
-//!
-//! 1. CPUID says the extension exists (`CPUID.80000001:ECX[2]` SVM,
-//!    `CPUID.1:ECX[5]` VMX).
-//! 2. Firmware has not locked it off (`VM_CR.SVMDIS`; `IA32_FEATURE_CONTROL`
-//!    locked without "VMXON outside SMX"), and the second-level translation
-//!    the monitor needs exists (NPT; EPT with a 4-level walk and write-back,
-//!    `INVEPT`, and unrestricted guest: the AzOS guest starts with paging off
-//!    and its other CPUs in real mode, which VMX refuses without it).
-//!
-//! The decision is [`probe_with`], pure over the CPUID words and a closure
-//! that reads an MSR, so the host tests drive every combination. [`probe`]
-//! is the same on the real CPU. The verdict is [`Choice`]; [`record`] keeps
-//! the last one for whoever prints it after the console is up.
+//! An MSR is read only after CPUID says it exists. `rdmsr` of an absent MSR is a #GP, and on the boot path that is a crash.
+//! Unrestricted guest is required. An AzOS guest starts with paging off, and its other CPUs in real mode, which VMX refuses without it.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -32,54 +15,41 @@ pub const VM_CR_LOCK: u64 = 1 << 3;
 pub const VM_CR_SVMDIS: u64 = 1 << 4;
 /// `VM_HSAVE_PA`: the physical page `VMRUN` saves the host state into.
 pub const MSR_VM_HSAVE_PA: u32 = 0xC001_0117;
-/// `EFER.SVME`: SVM instructions enabled.
 pub const EFER_SVME: u64 = 1 << 12;
 
-/// `CPUID.80000001:ECX[2]`: SVM.
 pub const CPUID_E1_ECX_SVM: u32 = 1 << 2;
-/// `CPUID.1:ECX[5]`: VMX.
 pub const CPUID_L1_ECX_VMX: u32 = 1 << 5;
 
 /// `IA32_FEATURE_CONTROL` (Intel SDM vol. 3, 23.7).
 pub const MSR_IA32_FEATURE_CONTROL: u32 = 0x3A;
 /// Locked: the MSR is read-only until reset.
 pub const FC_LOCK: u64 = 1 << 0;
-/// VMXON is allowed inside SMX operation.
 pub const FC_VMXON_INSIDE_SMX: u64 = 1 << 1;
 /// VMXON is allowed outside SMX operation (what an OS without TXT needs).
 pub const FC_VMXON_OUTSIDE_SMX: u64 = 1 << 2;
 
 /// The capability MSRs (Intel SDM vol. 4, appendix A).
 pub const MSR_VMX_BASIC: u32 = 0x480;
-/// Primary processor-based controls (allowed-0 in the low word, allowed-1 in
-/// the high).
+/// Allowed-0 in the low word, allowed-1 in the high.
 pub const MSR_VMX_PROCBASED_CTLS: u32 = 0x482;
-/// Secondary processor-based controls.
 pub const MSR_VMX_PROCBASED_CTLS2: u32 = 0x48B;
-/// EPT and VPID capabilities.
 pub const MSR_VMX_EPT_VPID_CAP: u32 = 0x48C;
-/// What a probe found for one vendor's extension.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
-    /// Kconfig `n`: not even asked.
     Off,
-    /// The CPU does not have it.
     Absent,
-    /// The CPU has it and firmware locked it off (BIOS setting).
+    /// Firmware locked it off. Only a reset changes that.
     FirmwareDisabled,
-    /// Enabled, but without the second-level translation the monitor needs.
+    /// No second-level translation the monitor can use.
     NoNestedPaging,
-    /// Usable.
     Usable,
 }
 
 impl Status {
-    /// May a guest run?
     pub const fn usable(self) -> bool {
         matches!(self, Status::Usable)
     }
 
-    /// The word the boot line prints.
     pub const fn name(self) -> &'static str {
         match self {
             Status::Off => "off",
@@ -108,29 +78,19 @@ impl Status {
 /// `CPUID.8000000A` decoded (AMD APM vol. 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct SvmCaps {
-    /// SVM revision (EAX[7:0]).
     pub revision: u8,
-    /// Number of address space ids (EBX), ASID 0 being the host's.
+    /// EBX. ASID 0 is the host's.
     pub nasid: u32,
-    /// Nested paging (EDX[0]).
     pub npt: bool,
-    /// `SVML`: the SVM lock and key (EDX[2]).
     pub svm_lock: bool,
-    /// Next-RIP save on #VMEXIT (EDX[3]).
     pub nrips: bool,
-    /// VMCB clean bits (EDX[5]).
     pub vmcb_clean: bool,
-    /// Flush by ASID (EDX[6]).
     pub flush_by_asid: bool,
-    /// Decode assists (EDX[7]).
     pub decode_assists: bool,
-    /// Pause filter (EDX[10]).
     pub pause_filter: bool,
-    /// Virtual GIF (EDX[16]).
     pub vgif: bool,
 }
 
-/// Decode `CPUID.8000000A` EAX, EBX, EDX.
 pub const fn decode_svm_leaf(eax: u32, ebx: u32, edx: u32) -> SvmCaps {
     SvmCaps {
         revision: (eax & 0xFF) as u8,
@@ -161,33 +121,23 @@ pub const fn svm_status(allowed: bool, cpuid_svm: bool, vm_cr: u64, caps: &SvmCa
     }
 }
 
-/// The VMX capability MSRs the monitor depends on, decoded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct VmxCaps {
-    /// VMCS / VMXON revision identifier (`IA32_VMX_BASIC[30:0]`).
     pub revision: u32,
-    /// The VMCS may be accessed write-back (`[53:50]` = 6).
+    /// `[53:50]` = 6.
     pub wb_vmcs: bool,
-    /// Secondary controls exist (`PROCBASED_CTLS[63]`).
     pub secondary: bool,
-    /// "Enable EPT" can be set (`PROCBASED_CTLS2[33]`).
     pub ept: bool,
-    /// "Unrestricted guest" can be set (`PROCBASED_CTLS2[39]`): a real-mode guest.
+    /// `PROCBASED_CTLS2[39]`. A guest that starts with paging off.
     pub unrestricted_guest: bool,
-    /// 4-level EPT walk (`EPT_VPID_CAP[6]`).
     pub ept_4level: bool,
-    /// Write-back EPT paging structures and leaves (`[14]`).
     pub ept_wb: bool,
-    /// 2 MiB EPT leaves (`[16]`).
     pub ept_2m: bool,
-    /// 1 GiB EPT leaves (`[17]`).
     pub ept_1g: bool,
-    /// `INVEPT` (`[20]`).
     pub invept: bool,
 }
 
-/// Decode `IA32_VMX_BASIC`, `PROCBASED_CTLS`, `PROCBASED_CTLS2` and
-/// `EPT_VPID_CAP`. The secondary controls' allowed-1 half is the high word.
+/// The secondary controls' allowed-1 half is the high word.
 pub const fn decode_vmx_caps(basic: u64, proc: u64, proc2: u64, ept_vpid: u64) -> VmxCaps {
     let secondary = proc & (1 << 63) != 0;
     VmxCaps {
@@ -204,11 +154,7 @@ pub const fn decode_vmx_caps(basic: u64, proc: u64, proc2: u64, ept_vpid: u64) -
     }
 }
 
-/// Can VMXON run outside SMX with this `IA32_FEATURE_CONTROL`?
-///
-/// Locked without the "outside SMX" bit is the BIOS setting that disables
-/// VMX: only a reset changes it. Unlocked means the OS may set the bits and
-/// lock.
+/// Locked without the outside-SMX bit stays that way until reset.
 pub const fn feature_control_allows(fc: u64) -> bool {
     fc & FC_LOCK == 0 || fc & FC_VMXON_OUTSIDE_SMX != 0
 }
@@ -228,19 +174,14 @@ pub const fn vmx_status(allowed: bool, cpuid_vmx: bool, fc: u64, caps: &VmxCaps)
     }
 }
 
-/// Which hypervisor backend, if any.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    /// No hardware virtualization is usable.
     None,
-    /// AMD SVM with nested paging.
     Svm,
-    /// Intel VMX with EPT.
     Vmx,
 }
 
 impl Kind {
-    /// The word the boot line prints.
     pub const fn name(self) -> &'static str {
         match self {
             Kind::None => "none",
@@ -250,12 +191,10 @@ impl Kind {
     }
 }
 
-/// The outcome of the probe: the backend, and when there is none, why.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Choice {
     pub kind: Kind,
-    /// The status that decided it: `Usable` for a backend, the most
-    /// informative refusal for [`Kind::None`].
+    /// `Usable` for a backend, otherwise the most informative refusal.
     pub why: Status,
 }
 
@@ -268,10 +207,7 @@ const fn rank(s: Status) -> u8 {
     }
 }
 
-/// Pick the backend. No backend reports the most informative refusal:
-/// firmware-disabled, then no nested paging, then absent, then off. (A CPU
-/// with SVM disabled in firmware is "disabled by firmware", not "VMX
-/// absent".)
+/// Firmware-disabled outranks no nested paging, then absent, then off.
 pub const fn choose(svm: Status, vmx: Status) -> Choice {
     if svm.usable() {
         return Choice { kind: Kind::Svm, why: Status::Usable };
@@ -283,7 +219,6 @@ pub const fn choose(svm: Status, vmx: Status) -> Choice {
     Choice { kind: Kind::None, why }
 }
 
-/// Everything the probe found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Probe {
     pub svm: Status,
@@ -293,16 +228,12 @@ pub struct Probe {
 }
 
 impl Probe {
-    /// The backend this probe selects.
     pub const fn choice(&self) -> Choice {
         choose(self.svm, self.vmx)
     }
 }
 
-/// The probe over given CPUID words and an MSR reader. `svm_leaf` is
-/// `CPUID.8000000A` as `(eax, ebx, edx)`. `rdmsr` is called only for an MSR
-/// the CPUID words say exists, and only when the extension is `allowed`
-/// (the Kconfig choice is not `n`).
+/// `rdmsr` runs only for an MSR CPUID says exists, and only when that extension is allowed.
 pub fn probe_with(
     allow_svm: bool,
     allow_vmx: bool,
@@ -322,8 +253,7 @@ pub fn probe_with(
     let cpuid_vmx = leaves.l1_ecx & CPUID_L1_ECX_VMX != 0;
     let (fc, vmx_caps) = if allow_vmx && cpuid_vmx {
         let fc = rdmsr(MSR_IA32_FEATURE_CONTROL);
-        // The capability MSRs exist whenever CPUID says VMX does; reading them
-        // before the firmware verdict is what lets the boot line say why.
+        // CPUID already said VMX exists, so these MSRs are there. Read them before the firmware verdict or the boot line cannot say why.
         let basic = rdmsr(MSR_VMX_BASIC);
         let proc = rdmsr(MSR_VMX_PROCBASED_CTLS);
         let proc2 = if proc & (1 << 63) != 0 { rdmsr(MSR_VMX_PROCBASED_CTLS2) } else { 0 };
@@ -336,8 +266,7 @@ pub fn probe_with(
     Probe { svm, svm_caps, vmx, vmx_caps }
 }
 
-/// The probe on this CPU: [`probe_with`] over the real CPUID and MSRs. Off
-/// bare-metal x86_64 (the host stub) every word reads zero: nothing present.
+/// Off bare metal every word reads zero.
 pub fn probe(allow_svm: bool, allow_vmx: bool) -> Probe {
     let leaves = crate::cpu::features::read_cpuid();
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -351,7 +280,6 @@ pub fn probe(allow_svm: bool, allow_vmx: bool) -> Probe {
     }
 }
 
-/// `CPUID.8000000A` (EAX, EBX, EDX), guarded by the maximum extended leaf.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 fn read_svm_leaf() -> (u32, u32, u32) {
     use core::arch::x86_64::__cpuid_count;
@@ -362,7 +290,6 @@ fn read_svm_leaf() -> (u32, u32, u32) {
     (r.eax, r.ebx, r.edx)
 }
 
-/// `CPUID.8000000A` of this CPU, decoded.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn svm_caps_now() -> SvmCaps {
     let (a, b, d) = read_svm_leaf();
@@ -371,7 +298,6 @@ pub fn svm_caps_now() -> SvmCaps {
 
 static RECORD: AtomicU8 = AtomicU8::new(0);
 
-/// Keep `c` as the boot's verdict (the boot CPU, once).
 pub fn record_set(c: Choice) {
     let k = match c.kind {
         Kind::None => 0u8,

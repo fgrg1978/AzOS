@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Drives the kernel's reclaim task with real memory pressure (gate rows
-//! `reclaim:`, `tools/gate/reclaim_row.py`, which judges the lines this prints
-//! and the kernel's `[DECISION]` lines of the same boot).
-//!
-//! The Domain's frame budget (`MM_PRESSURE_TEST_PAGES`) is under the machine's
-//! RAM, and the charge comes back as pages leave for the pool, so the pages
-//! touched here go past all the free frames there were at the start only if
-//! reclaim really takes them.
-//!
-//! The pacing is the pressure events' own: this program holds back from
-//! `warning` until `normal`, as a client of `PORT_SRC_PRESSURE` should. A
-//! refused mmap is an answer too. Nothing here assumes the reclaim poll.
+//! The Domain's frame budget is under the machine's RAM. Touched pages pass the starting free count only if reclaim takes them.
+//! This program holds back from `warning` until `normal`. A refused mmap is an answer.
 
 #![no_std]
 #![no_main]

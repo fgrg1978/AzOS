@@ -1,25 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kernel heap leak tracking (Kconfig `KHEAP_LEAKS`, on top of the heap
-//! guard): every live block of the global allocator is on one list, with the
-//! number of its allocation, the CPU, and the call chain that made it
-//! (a scan of the stack for return addresses into the kernel's text: the
-//! kernel keeps no frame pointers, so the chain is approximate, outermost
-//! frames possibly missing and stale slots possibly present).
-//!
-//! A scenario takes a [`mark`] before it starts and asks [`since`] when it is
-//! over: the blocks allocated after the mark and still live. The ktest runner
-//! does it around every early test and prints what remains; the chain is
-//! symbolized with `tools/dev/symbolize_bt.py`.
-//!
-//! The record sits in front of the red zone, so an underflow reaches the red
-//! zone first and is reported before the list is touched. It outlives the
-//! free (the poisoned block keeps it), which is how a use-after-free or a
-//! second free names the allocation it is about.
-//!
-//! Not a leak detector in the reachability sense: a block still referenced
-//! by a cache, a registry or a task that has not exited is live, and so is
-//! reported. The caller decides which of those it expects.
+//! Every live heap block is listed with its allocation number, CPU, and an approximate call chain (no frame pointers).
+//! The record sits in front of the red zone and outlives the free, so a second free can still name the allocation.
+//! A block a cache still holds counts as live. [`since`] reports what is still allocated.
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -27,10 +10,8 @@ use azos_arch::ARCH;
 use azos_arch_api::Cpu;
 use azos_sync::SpinLock;
 
-/// Frames of call chain kept per block: Kconfig `KHEAP_LEAKS_FRAMES`.
 pub const FRAMES: usize = azos_limits::KHEAP_LEAKS_FRAMES as usize;
 
-/// What sits in front of a block's red zone.
 #[repr(C)]
 pub struct Record {
     next: *mut Record,
@@ -43,7 +24,6 @@ pub struct Record {
     frames: [usize; FRAMES],
 }
 
-/// Bytes the record takes in front of the red zone.
 pub const HDR: usize = core::mem::size_of::<Record>();
 
 struct Live(*mut Record);
@@ -52,16 +32,13 @@ unsafe impl Send for Live {}
 
 static LIVE: SpinLock<Live> = SpinLock::new(Live(core::ptr::null_mut()));
 static SEQ: AtomicU64 = AtomicU64::new(0);
-/// The kernel's stack walker (`set_walker`): fills the slice, returns how many.
 static WALKER: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the function that reads the calling CPU's call chain, innermost
-/// first. Blocks allocated before it is set carry no chain.
+/// Innermost frame first. Blocks allocated before this carry no chain.
 pub fn set_walker(f: fn(&mut [usize]) -> usize) {
     WALKER.store(f as usize, Relaxed);
 }
 
-/// A live block, as [`since`] reports it.
 #[derive(Clone, Copy, Default)]
 pub struct Leak {
     pub addr: usize,
@@ -72,15 +49,13 @@ pub struct Leak {
     pub frames: [usize; FRAMES],
 }
 
-/// The allocation number the next block gets.
+/// [`since`] reports blocks at or after this number.
 pub fn mark() -> u64 {
     SEQ.load(Relaxed)
 }
 
-/// Put the block at `base` (a [`Record`]'s worth of room first) on the list.
-///
 /// # Safety
-/// `base` is the start of a block of the guard, `body` its body.
+/// `base` is the start of a guard block, `body` its body.
 pub(crate) unsafe fn register(base: *mut u8, body: usize, size: usize) {
     let r = base as *mut Record;
     let mut frames = [0usize; FRAMES];
@@ -92,8 +67,7 @@ pub(crate) unsafe fn register(base: *mut u8, body: usize, size: usize) {
         let f: fn(&mut [usize]) -> usize = unsafe { core::mem::transmute(w) };
         f(&mut frames).min(FRAMES)
     };
-    // The chain's first entries are the allocator's own, whose number varies
-    // with inlining; the reader skips what it does not want.
+    // The first frames are the allocator's own. Inlining changes how many, so the reader skips them.
     unsafe {
         r.write(Record {
             next: core::ptr::null_mut(),
@@ -122,8 +96,6 @@ pub(crate) unsafe fn register(base: *mut u8, body: usize, size: usize) {
     crate::kheap::irq_restore(t);
 }
 
-/// Take the block at `base` off the list.
-///
 /// # Safety
 /// `base` was passed to [`register`] and not yet here.
 pub(crate) unsafe fn unregister(base: *mut u8) {
@@ -145,10 +117,7 @@ pub(crate) unsafe fn unregister(base: *mut u8) {
     crate::kheap::irq_restore(t);
 }
 
-/// The blocks allocated at or after `mark` and still live (the list is
-/// newest first, so the walk stops at the first older block), on `cpu` (any
-/// when `None`): how many, and their bytes as the callers asked for them.
-/// The newest `out.len()` of them are written to `out`.
+/// Newest first, so the walk stops at the first older block. Returns the count and the bytes callers asked for. `out` gets the newest that fit.
 pub fn since(mark: u64, cpu: Option<u32>, out: &mut [Leak]) -> (usize, usize) {
     let (mut n, mut bytes) = (0, 0);
     let t = crate::kheap::irq_off();
@@ -181,7 +150,6 @@ pub fn since(mark: u64, cpu: Option<u32>, out: &mut [Leak]) -> (usize, usize) {
     (n, bytes)
 }
 
-/// The record of the block whose record is at `base`, as text for a report.
 pub(crate) struct Site(pub *const u8);
 
 impl fmt::Display for Site {

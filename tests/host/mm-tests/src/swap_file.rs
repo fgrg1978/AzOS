@@ -1,32 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the swap file (Kconfig `MM_SWAP_BACKEND_FILE`): the real
-//! `swap.rs` over the real `zpool.rs`, with an area that changes size
-//! (`SwapDev::resize`) in place of a partition. The area grows when a storm
-//! finds no free slot, by whole segments and as far as the medium allows;
-//! its free tail is given back after the idle passes; the map from the
-//! file's sectors to the medium cuts a request along the runs.
-//!
-//! Not here: the kernel half (`kernel/src/boot/swap.rs`: the lock around the
-//! map, the filesystem calls), and the filesystems' side of `swap_runs` and
-//! `swap_resize` (`tests/host/fs-tests/src/swap_file.rs`).
-//!
-//! Canaries (discriminate / do not / did not compile):
-//! * `swap_out_step` not asking `swap_grow` on `Full`: `a_storm_with_no_free_slot_grows_the_area` red.
-//! * `swap_grow` not halving its step: `a_medium_with_less_room_gives_a_shorter_step_then_stops` red.
-//! * `swap_in`'s room-making passing `grow = true`: `a_restore_never_grows_the_area` red.
-//! * `swap_grow` raising the slot count before the medium has the sectors:
-//!   `the_area_is_never_asked_for_a_slot_the_medium_lacks` red (the device asserts every request is inside it).
-//! * `Pool::swap_set_cap` without its parked-slot test: `a_slot_with_a_parked_segment_is_not_cut_off` red
-//!   (`swap_trim`'s own arithmetic keeps `a_parked_segment_in_the_tail_keeps_the_tail` green).
-//! * `swap_trim` without its two `trimming` checks (both removed): `a_discard_still_on_a_tail_slot_keeps_the_tail` red. Either one
-//!   alone keeps it green: the second (after the cut) covers a discard that starts between the first and the cut,
-//!   a race one thread cannot make.
-//! * `swap_trim` without the idle count: `the_tail_is_given_back_only_after_the_idle_passes` red.
-//! * `RunMap::piece` not stopping at the end of a run: `a_request_is_cut_along_the_runs` red.
-//! * Does not discriminate: the halving loop's last step (`add == 1`); the pool refuses a shrink below
-//!   one slot first.
-
 use super::swap::{
     slots_for, swap_grow, swap_in, swap_out_storm, swap_trim, Policy, Run, RunMap, Stop, Swap, SwapDev, SwapError,
     SwapRecord, GROW_SLOTS, SECTOR, SHRINK_POLLS,
@@ -240,7 +213,6 @@ macro_rules! rig_impl {
 rig_impl!(PF);
 rig_impl!(PT);
 
-// ── the map from the file to the medium ──────────────────────────────────────
 
 fn run(lba: u64, sectors: u32) -> Run {
     Run { lba, sectors }
@@ -285,7 +257,6 @@ fn a_map_that_does_not_fit_or_has_an_empty_run_keeps_what_it_had() {
     assert_eq!(m.piece(2, 1), None);
 }
 
-// ── growing ──────────────────────────────────────────────────────────────────
 
 #[test]
 fn a_storm_with_no_free_slot_grows_the_area() {
@@ -384,7 +355,6 @@ fn a_storm_leaves_a_free_slot_for_the_restore_that_needs_one() {
     assert!(rig.slots().free >= 1, "the slot just filled was the last: the area grew after the write");
 }
 
-// ── shrinking ────────────────────────────────────────────────────────────────
 
 /// `GROW_SLOTS + 1` segments swapped out, in slots `0..=GROW_SLOTS`: the area
 /// has grown to two steps. The object of the segment in slot `i` is `100 + i`.

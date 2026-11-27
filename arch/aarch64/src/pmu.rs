@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! PMUv3 counters behind [`azos_arch_api::Pmu`] (Kconfig `A64_PMU`).
-//!
-//! Cycles are `PMCCNTR_EL0`; instructions are event counter 0
-//! (`INST_RETIRED`, 0x08); [`Pmu::event`](azos_arch_api::Pmu::event) uses
-//! counter 1. `PMUSERENR_EL0` may grant CR and ER, never EN: ring 3 can
-//! read, not retarget. No PMUv3 (`ID_AA64DFR0_EL1.PMUVer`) is UNDEFINED on
-//! any PMU access, so nothing runs unless [`select`] kept it. A counter
-//! that does not move after enable is dropped by [`verify`] and reads 0.
-//!
-//! Counters are per PE, count at EL0 and EL1 (`PMCCFILTR_EL0` = 0), every
-//! cycle (`PMCR_EL0.D` clear), and not in WFI. Event counters are 32 bits,
-//! 64 with `PMCR_EL0.LP` (PMUVer ≥ 6).
-//!
-//! Overflow sampling (`PROFILER_PMU`) uses the last event counter
-//! (`N - 1` when `N >= 3`), `CPU_CYCLES` from `sample_init`. `PMINTENSET_EL1`
-//! raises the PMU PPI; `PMOVSCLR_EL0` drops the level line. No PPI (the Pi
-//! 3's local controller) means nothing is armed. The counter is indirect
-//! through `PMSELR_EL0`, written at EL1 with interrupts masked: `ER` lets
-//! ring 3 write `PMSELR_EL0`, and it must not run in between.
+//! No PMUv3 (`ID_AA64DFR0_EL1.PMUVer`) is UNDEFINED on any PMU access. `PMUSERENR_EL0` may grant CR and ER, never EN.
+//! Sampling writes `PMSELR_EL0` at EL1 with interrupts masked: `ER` lets ring 3 write it in between.
 
 use azos_arch_api::isa::{aarch64 as policy, ExtPolicy};
 pub use azos_arch_api::pmu::{advanced, delta, mask, rate_per_us, PmuCaps, Source};
@@ -47,19 +30,17 @@ static EVENT_SEL: [AtomicU64; azos_limits::NR_CPUS] = [const { AtomicU64::new(NO
 /// The PMU's overflow interrupt, a GIC PPI INTID (0: none; [`set_irq`]).
 static IRQ: AtomicU32 = AtomicU32::new(0);
 
-/// The PMU overflow interrupt from the DTB (`pmu` node, a PPI), set by the
-/// boot CPU's interrupt-controller bring-up; every PE enables the same PPI.
+/// DTB `pmu` PPI INTID. Every PE enables the same one.
 pub fn set_irq(intid: u32) {
     IRQ.store(intid, Ordering::Relaxed);
 }
 
-/// The PMU overflow interrupt's INTID, 0 when none is wired.
+/// INTID, 0 when none is wired.
 #[inline(always)]
 pub fn irq() -> u32 {
     IRQ.load(Ordering::Relaxed)
 }
 
-/// The sampling counter, when this boot has one.
 fn sample_counter() -> Option<u8> {
     if pmu_on() { api::a64_sample_counter(event_counters()) } else { None }
 }
@@ -74,9 +55,7 @@ pub fn pmu_on() -> bool {
     }
 }
 
-/// Boot, the boot CPU, before [`start_this_cpu`]: `present` is
-/// `IdRegs::pmuv3()` and `pmuver` the raw `ID_AA64DFR0_EL1.PMUVer`. Returns
-/// what the counter paths use.
+/// Boot CPU, before [`start_this_cpu`]. `present` is `IdRegs::pmuv3()`, `pmuver` the raw `ID_AA64DFR0_EL1.PMUVer`.
 pub fn select(present: bool, pmuver: u8) -> bool {
     PMU_ON.store(policy::PMU.gate(present), Ordering::Relaxed);
     PRESENT.store(present, Ordering::Relaxed);
@@ -84,21 +63,15 @@ pub fn select(present: bool, pmuver: u8) -> bool {
     pmu_on()
 }
 
-/// Event counters usable: instructions need one, [`Pmu::event`] a second.
 fn event_counters() -> u8 {
     EVENT_N.load(Ordering::Relaxed)
 }
 
-/// Start THIS PE's counters, when [`select`] kept the extension: PMCR_EL0
-/// (counters on, cycle counter undivided, 64-bit event counters where
-/// PMUv3p5 has them), the cycle counter, INST_RETIRED on event counter 0 and
-/// the ring-3 read access.
+/// Start this PE's counters when [`select`] kept PMUv3: cycle counter undivided, `INST_RETIRED` on counter 0.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn start_this_cpu() {
     if !pmu_on() {
-        // A PMU this kernel does not use is still one ring 3 could reach:
-        // PMUSERENR_EL0 resets to UNKNOWN (EN would let EL0 write PMCR_EL0),
-        // so it is closed here (both flags are false: no access).
+        // PMUSERENR_EL0 resets to UNKNOWN (EN would let EL0 write PMCR_EL0), so close it when this kernel does not use the PMU.
         if PRESENT.load(Ordering::Relaxed) {
             write_user_access();
         }
@@ -108,9 +81,7 @@ pub fn start_this_cpu() {
     let pmcr = read_pmcr();
     EVENT_N.store(api::a64_pmcr_n(pmcr), Ordering::Relaxed);
     let n = api::a64_pmcr_n(pmcr);
-    // SAFETY: only reached when PMUVer says PMUv3, so PMCR_EL0,
-    // PMCNTENSET_EL0, PMCCFILTR_EL0 and (for the first `N`) the event
-    // counters exist at EL1; none touches memory.
+    // SAFETY: only reached when PMUVer says PMUv3, so PMCR_EL0, PMCNTENSET_EL0, PMCCFILTR_EL0 and (for the first `N`) the event counters exist at EL1; none touches memory.
     unsafe {
         core::arch::asm!(
             "msr PMCR_EL0, {pmcr}",
@@ -136,14 +107,11 @@ pub fn start_this_cpu() {
     write_user_access();
 }
 
-/// `PMUSERENR_EL0` from the live counters and Kconfig `PMU_USER`: read access
-/// only (`api::a64_pmuserenr` never sets EN, which would let a task stop or
-/// retarget the counters wcet and lockdep trust).
+// `api::a64_pmuserenr` never sets EN: that would let a task stop or retarget the counters wcet and lockdep trust.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 fn write_user_access() {
     let v = api::a64_pmuserenr(USER_C.load(Ordering::Relaxed), USER_I.load(Ordering::Relaxed));
-    // SAFETY: PMUv3 is present (`pmu_on`); PMUSERENR_EL0 only gates EL0 access,
-    // and only reads of the counters are opened.
+    // SAFETY: PMUv3 is present (`pmu_on`); PMUSERENR_EL0 only gates EL0 access, and only reads of the counters are opened.
     unsafe { core::arch::asm!("msr PMUSERENR_EL0, {v}", "isb", v = in(reg) v, options(nostack, nomem, preserves_flags)) };
 }
 
@@ -155,7 +123,6 @@ fn read_pmcr() -> u64 {
     v
 }
 
-/// The cycle counter, or 0 when it is not in use.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[inline(always)]
 fn read_cycles() -> u64 {
@@ -168,7 +135,6 @@ fn read_cycles() -> u64 {
     v
 }
 
-/// Event counter 0 (INST_RETIRED), or 0 when it is not in use.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[inline(always)]
 fn read_instructions() -> u64 {
@@ -181,12 +147,10 @@ fn read_instructions() -> u64 {
     v
 }
 
-/// The cycle counter and event counter 0 (0 when `n` says there is none).
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 fn sample(n: u8) -> (u64, u64) {
     let (c, i): (u64, u64);
-    // SAFETY: only reached after `start_this_cpu` enabled the counters;
-    // event counter 0 exists when `n >= 1`.
+    // SAFETY: only reached after `start_this_cpu` enabled the counters; event counter 0 exists when `n >= 1`.
     unsafe {
         core::arch::asm!("mrs {}, PMCCNTR_EL0", out(reg) c, options(nostack, nomem, preserves_flags));
         if n >= 1 {
@@ -198,10 +162,7 @@ fn sample(n: u8) -> (u64, u64) {
     (c, i)
 }
 
-/// Boot CPU, after [`start_this_cpu`]: run a short loop, and keep only the
-/// counters that moved. Sets the ring-3 access for the ones that did, on
-/// this PE (a secondary's [`start_this_cpu`] reads the flags). Returns the
-/// final capabilities, for the boot line.
+/// After [`start_this_cpu`], keep counters that moved and open ring-3 reads for those. A secondary's [`start_this_cpu`] reads the flags.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn verify() -> PmuCaps {
     if !pmu_on() {
@@ -224,19 +185,14 @@ pub fn verify() -> PmuCaps {
     caps()
 }
 
-/// Width of an event counter on this boot.
 fn event_bits() -> u8 {
     api::a64_event_bits(PMUVER.load(Ordering::Relaxed))
 }
 
-/// The event selector of "mispredicted branches" for [`Pmu::event`](azos_arch_api::Pmu::event)
-/// on this ISA: the boot self-test counts it over a short loop
-/// (`boot::seams::pmu_report`).
 pub fn branch_miss_event() -> u64 {
     api::A64_EV_BR_MIS_PRED
 }
 
-/// The capabilities as the boot left them.
 pub fn caps() -> PmuCaps {
     let src = |ok: &AtomicBool| if ok.load(Ordering::Relaxed) { Source::Pmu } else { Source::None };
     PmuCaps {
@@ -252,7 +208,6 @@ pub fn caps() -> PmuCaps {
     }
 }
 
-/// Anywhere that is not bare-metal aarch64: no counter, no instruction.
 #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 pub fn start_this_cpu() {}
 
@@ -277,9 +232,7 @@ impl azos_arch_api::Pmu for crate::api_impl::Aarch64 {
         read_instructions()
     }
 
-    /// Event counter 1, programmed to `sel` (an architected or
-    /// implementation-defined event number, `PMEVTYPER1_EL0.evtCount`) on the
-    /// first ask and after any change; counted from that call.
+    /// Counter 1 as `sel` (`PMEVTYPER1_EL0.evtCount`), programmed on first use and after a change.
     fn event(&self, sel: u64) -> Option<u64> {
         use azos_arch_api::Cpu as _;
         if !pmu_on() || event_counters() < 2 {
@@ -287,8 +240,7 @@ impl azos_arch_api::Pmu for crate::api_impl::Aarch64 {
         }
         let cur = EVENT_SEL.get(self.hart_id())?;
         let v: u64;
-        // SAFETY: PMUv3 with N >= 2 (checked); counter 1 was enabled by
-        // `start_this_cpu` (PMCNTENSET_EL0 bit 1); no memory is touched.
+        // SAFETY: PMUv3 with N >= 2 (checked); counter 1 was enabled by `start_this_cpu` (PMCNTENSET_EL0 bit 1); no memory is touched.
         unsafe {
             if cur.load(Ordering::Relaxed) != sel {
                 core::arch::asm!(
@@ -305,18 +257,14 @@ impl azos_arch_api::Pmu for crate::api_impl::Aarch64 {
         Some(v)
     }
 
-    /// The last event counter, CPU_CYCLES from the period's initial value,
-    /// its overflow interrupt and the counter enabled.
+    /// Last event counter, `CPU_CYCLES` from the period's initial value, overflow interrupt enabled.
     fn sample_arm(&self, period: u64) -> bool {
         let Some(n) = sample_counter() else { return false };
         if irq() == 0 || !api::sample_period_fits(event_bits(), period) {
             return false;
         }
         let bit = 1u64 << n;
-        // SAFETY: PMUv3 with counter `n` (`a64_sample_counter` keeps it below
-        // N); PMSELR_EL0 selects it for the two indirect writes, with
-        // interrupts masked (the trait's contract) so nothing reselects in
-        // between; no memory.
+        // SAFETY: PMUv3 with counter `n` (`a64_sample_counter` keeps it below N); PMSELR_EL0 selects it for the two indirect writes, interrupts masked (the trait's contract) so nothing reselects in between; no memory.
         unsafe {
             core::arch::asm!(
                 "msr PMCNTENCLR_EL0, {bit}",
@@ -338,8 +286,7 @@ impl azos_arch_api::Pmu for crate::api_impl::Aarch64 {
         true
     }
 
-    /// The PMU PPI: the counter's `PMOVSSET_EL0` bit, cleared (the line
-    /// drops), then the counter reloaded, or its interrupt and count stopped.
+    /// On the PMU PPI: clear the counter's `PMOVSSET_EL0` bit (the line drops), then reload or stop it.
     fn sample_ack(&self, rearm: Option<u64>) -> bool {
         let Some(n) = sample_counter() else { return false };
         let bit = 1u64 << n;

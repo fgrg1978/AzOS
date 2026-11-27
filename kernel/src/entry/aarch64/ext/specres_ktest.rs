@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! FEAT_SPECRES on the booted CPU (Kconfig `A64_SPECRES`): time protection's
-//! branch flush is there exactly when the ID register and the policy say so,
-//! and it runs (`CFP`/`DVP`/`CPP RCTX`; QEMU TCG `-cpu max` executes them).
 
 use azos_arch::{Cpu as _, ARCH};
 use azos_arch_api::qos::mech;

@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Demand paging: `mmap` reserves a [`Mapping`]; the first touch faults and the pager supplies the page.
-//!
-//! The slot word decides, never the PTE (a cache of the slot). Empty is a zero page; a marker comes back from the pool. `MAP_SHARED` file pages are the cache frame; `MAP_PRIVATE` copies. [`Supply::Pending`] is unused in-kernel and treated as unresolved.
-//!
-//! The pool entry stays until the restored frame is installed, then drops by generation. `fork` waits out in-flight stores, then shares the blob; [`ForkHold`] blocks store and restore until the clone finishes. The pool lock is a leaf: never under a space lock or `RESVS`, and above the page allocator.
-//!
-//! `mmap` and `brk` charge every reserved page up front. A stored page is discharged; the restore charges it again and cannot be refused. `munmap` of a marker gives nothing back. An empty allocator kills the task. A first touch's tables are [`crate::vmm::TableCharge::Promised`]; a slot-word chunk past the inline slots is the one charge a fault may be refused.
-//!
-//! A superpage reservation promotes when its last page lands. Its lock is never held across the allocator or with a space lock, except the promotion's page-table swap. `munmap` drops the mapping before the sweep, so a commit cannot land after it. No path holds two spaces' locks.
+//! The slot word decides, never the PTE. The pool entry stays until the restored frame is installed, then drops by generation. The pool lock is a leaf: never under a space lock or `RESVS`, and above the page allocator.
+//! `mmap` and `brk` charge every reserved page up front. A restore cannot be refused. A slot-word chunk past the inline slots is the one charge a fault may be refused. The superpage lock is held across the allocator only for the promotion's page-table swap. `munmap` drops the mapping before the sweep. No path holds two spaces' locks.
 
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -24,8 +17,7 @@ use crate::anon_obj::{self, Spare};
 use crate::aspace::{Space, SpaceRef};
 pub use crate::mapping::{Backing, MapError, MapSet, Mapping};
 use crate::slot::{self, PageMarker, Resolve, SlotWords};
-// Core-only, so the object table, the file layer and the host suites link the
-// one source (`#[path]`: it is a sibling of this file, not a crate module).
+// Core-only, so a host suite can `#[path]` this sibling.
 #[path = "page_backing.rs"]
 mod page_backing;
 pub use page_backing::{fill_page, valid_len, write_back_page, PageBacking, PageIoError, PageKey, PAGE_KEY_LEN};
@@ -35,20 +27,12 @@ use crate::swap;
 use crate::memobj::{ObjLook, self, MemObjError, PagedError};
 use crate::{pmm, vmm};
 
-/// Kconfig `MM_DEMAND_PAGING`: anonymous `mmap` reserves instead of commits.
 pub const DEMAND_PAGING: bool = azos_limits::MM_DEMAND_PAGING;
-/// Kconfig `MM_PRECOMMIT_RT`: real-time-class tasks' mappings are committed
-/// at map time.
 pub const PRECOMMIT_RT: bool = azos_limits::MM_PRECOMMIT_RT;
-/// The most bytes one anonymous mapping request (`mmap`) may reserve: 64 MiB,
-/// 16,384 pages. A bound on what one call makes the kernel promise, its slot
-/// chunks and page tables included, before any frame is taken.
+/// 64 MiB. One `mmap` may not promise more, slot chunks and page tables included.
 pub const MAX_MAP_BYTES: usize = 64 * 1024 * 1024;
-/// Mapping records per address space (Kconfig `MM_REGIONS_PER_SPACE`).
 pub const MAPPINGS_PER_SPACE: usize = azos_limits::MM_REGIONS_PER_SPACE as usize;
 
-/// What a pager is asked for: page `page` of object `obj`, which is the page
-/// at `va` of the address space whose pool key is `space` (`SpaceRef::key`).
 #[derive(Clone, Copy, Debug)]
 pub struct PageRequest {
     pub obj: usize,
@@ -56,31 +40,23 @@ pub struct PageRequest {
     pub write: bool,
     pub space: usize,
     pub va: usize,
-    /// The page marker the fault found in the slot, if any: the page is in the
-    /// pool, and this is the kind and generation of its entry.
+    /// Kind and generation of a pool entry, when the slot held a marker.
     pub stored: Option<(PageMarker, u32)>,
 }
 
-/// A pager's answer.
 #[derive(Clone, Copy, Debug)]
 pub enum Supply {
-    /// A frame holding the page's contents, owned by the caller from now on.
+    /// Owned by the caller from here.
     Frame(PhysAddr),
-    /// A restored frame, the generation to drop with [`zpool_release`] after
-    /// install (not before), and the Domain slot to charge.
+    /// Drop `gen` with `zpool_release` after install, not before. `owner` is the Domain to charge.
     Restored(PhysAddr, u32, usize),
-    /// The answer comes later (an IPC pager's server has to be asked). No
-    /// in-kernel pager returns this.
+    /// No in-kernel pager returns this.
     Pending,
-    /// The page the marker named was restored by another thread of the space
-    /// while this one fetched it: there is nothing to install, the fault
-    /// looks at the slot again.
+    /// Another thread restored it. Nothing to install.
     Raced,
 }
 
-/// The pager interface. `supply` runs in the faulting task's trap context with
-/// no lock held (see [`resolve_fault`]); an in-kernel pager answers at once,
-/// a pager that has to wait answers `Pending` instead.
+/// `supply` runs in the fault with no lock held.
 pub trait Pager {
     fn supply(&self, req: &PageRequest) -> KResult<Supply>;
 }
@@ -93,7 +69,6 @@ fn file_err(e: PagedError) -> KernelError {
     }
 }
 
-/// Zero-filled anonymous memory.
 pub struct AnonPager;
 
 impl Pager for AnonPager {
@@ -152,29 +127,19 @@ type KernelPool = zpool::Pool<
     { zpool::SWAP_DEFAULT_QUOTA },
 >;
 
-/// The pool. Task context only (faults, the reclaimer, `munmap`, `fork`, exit):
-/// the plain lock, which keeps preemption off, is enough. A leaf lock; see the
-/// module doc for its place among the others.
+
 static ZPOOL: SpinLock<KernelPool> = SpinLock::new(KernelPool::new(PmmBacking));
-/// The boot key and threshold, made on the first store.
+
 static ZCODEC: SpinLock<Option<zpool::Codec>> = SpinLock::new(None);
-/// Pages in the pool, for the paths that only have work when it holds some
-/// (`munmap`, `fork`, the space's end) to read without the lock: while it is
-/// zero, they cost one load.
+/// Read without the lock. While it is zero those paths cost one load.
 static ZSTORED: AtomicUsize = AtomicUsize::new(0);
-/// Stores in flight, in every space: pages out of their table and not in the
-/// pool yet. `munmap` looks for markers to clear while this or the pool is not
-/// empty.
+/// Pages out of their table and not in the pool yet.
 static RECLAIMING: AtomicU32 = AtomicU32::new(0);
-/// Counts the ends of stores and of bookings of a shared object's mapping. A
-/// fault that finds a page in transit, or a mapping being booked, reads it
-/// before it reads the slot and sleeps only while it is unchanged, so an end
-/// between the two cannot be missed (as `SWAP_STEPS`).
+/// Read before the slot. An end between the two cannot be missed.
 static MARKER_SEQ: AtomicU32 = AtomicU32::new(0);
-/// The faults and forks waiting for a store to end.
+
 static MARKER_WAIT: azos_sync::waitqueue::WaitQueue = azos_sync::waitqueue::WaitQueue::new();
-/// Names a store: its `InTransit` marker carries it, and only that store's end
-/// replaces the marker.
+/// Only that store's end replaces the marker.
 static TICKET: AtomicU32 = AtomicU32::new(1);
 azos_common::ro_hook! {
     /// What a fault that restored a marked page does for the accounting, once it
@@ -182,9 +147,7 @@ azos_common::ro_hook! {
     static RESTORE_HOOK: fn(usize);
 }
 
-/// Hook a fault calls after installing a restored page: charge it again
-/// (`PageBudget::charge_restore`) to the Domain the pool entry was stored for.
-/// A hook because `mm` cannot name the scheduler. Unset, it does nothing.
+/// `mm` cannot name the scheduler. Unset, a restore charges nothing.
 pub fn set_restore_hook(f: fn(usize)) {
     RESTORE_HOOK.set(f);
 }
@@ -195,9 +158,7 @@ azos_common::ro_hook! {
     static RESTORE_WAIT_HOOK: fn(usize);
 }
 
-/// Install the hook a restore of a shared object's page calls after it
-/// installed the page ([`set_restore_hook`] does the charge for the private
-/// pages; the object's own hold does it for these).
+
 pub fn set_restore_wait_hook(f: fn(usize)) {
     RESTORE_WAIT_HOOK.set(f);
 }
@@ -214,15 +175,13 @@ fn restore_hook(owner: usize) {
     }
 }
 
-/// A store ended (or none started), or a booking of a shared object's mapping
-/// did ([`memobj`]'s map, inherit and unmap ends): wake the faults and forks that
-/// waited.
+
 pub(crate) fn store_ended() {
     MARKER_SEQ.fetch_add(1, Ordering::AcqRel);
     MARKER_WAIT.wake_all();
 }
 
-/// Run `f` on the pool, and publish how many pages it holds afterwards.
+
 fn with_pool<R>(f: impl FnOnce(&mut KernelPool) -> R) -> R {
     let mut p = ZPOOL.lock();
     let r = f(&mut p);
@@ -230,8 +189,7 @@ fn with_pool<R>(f: impl FnOnce(&mut KernelPool) -> R) -> R {
     r
 }
 
-/// What the compressed pool holds now (all zero when the pool is compiled out
-/// or empty). One lock, for the introspection tree's `metrics/memory/zpool`.
+
 pub fn zpool_stats() -> zpool::Stats {
     let empty = zpool::Stats { entries: 0, blobs: 0, segments: 0, swapped: 0, live_bytes: 0, resident_bytes: 0 };
     if !zpool::ENABLED || ZSTORED.load(Ordering::Relaxed) == 0 {
@@ -254,19 +212,18 @@ struct SwapState(Option<KernelSwap>);
 unsafe impl Send for SwapState {}
 
 static SWAP: azos_sync::kmutex::Mutex<SwapState> = azos_sync::kmutex::Mutex::new(SwapState(None));
-/// Swap is attached (set once at boot, after `SWAP` holds the state): the
-/// callers ask this and never take the mutex for a swap that is not there.
+/// Callers ask this and never take the mutex when swap is not there.
 static SWAP_ON: AtomicBool = AtomicBool::new(false);
 
-/// Is swap attached (its area is on the block medium)?
+
 pub fn swap_on() -> bool {
     SWAP_ON.load(Ordering::Acquire)
 }
-/// Swap steps that have ended, and the faults that wait for one to.
+
 static SWAP_STEPS: AtomicU32 = AtomicU32::new(0);
 static SWAP_WAIT: azos_sync::waitqueue::WaitQueue = azos_sync::waitqueue::WaitQueue::new();
 
-/// The pool behind its spinlock, as `swap.rs` reaches it.
+
 struct PoolLock;
 
 impl swap::Locked<KernelPool> for PoolLock {
@@ -275,8 +232,7 @@ impl swap::Locked<KernelPool> for PoolLock {
     }
 }
 
-/// The swap state behind its sleeping mutex, as `swap.rs` reaches it: held for
-/// the closure only. A step's end rings the faults that were told `Busy`.
+/// A step's end rings the faults that were told `Busy`.
 struct SwapLock;
 
 impl swap::Locked<KernelSwap> for SwapLock {
@@ -291,11 +247,7 @@ impl swap::Locked<KernelSwap> for SwapLock {
     }
 }
 
-/// Turn swap on: the area is `area_sectors` sectors of `dev`, the boot secret
-/// `key` makes its keys, `policy` says which Domains are pinned and where a
-/// storm's record goes. Call once at boot, before the first task, with the
-/// entropy pool seeded. How many segments the area holds (0: swap stays off,
-/// also with `MM_SWAP_BACKEND` off).
+/// Once at boot, before the first task. 0 leaves swap off.
 pub fn swap_attach(dev: &'static dyn swap::SwapDev, area_sectors: u64, key: &[u8; 32], policy: swap::Policy) -> usize {
     if !zpool::SWAP {
         return 0;
@@ -310,10 +262,7 @@ pub fn swap_attach(dev: &'static dyn swap::SwapDev, area_sectors: u64, key: &[u8
     slots
 }
 
-/// Write full pool segments out until `done`, `max_segments`, or nothing more
-/// can go. One `Rule::SwapOut` record. `Err(Busy)` when a segment is already
-/// leaving, pool untouched: the device wait holds no lock, so this cannot
-/// deadlock on the swap mutex.
+/// `Err(Busy)` leaves the pool untouched. The device wait holds no lock.
 fn swap_out(rt_hart: bool, max_segments: u32, done: &dyn Fn() -> bool) -> Result<swap::SwapRecord, swap::SwapError> {
     if rt_hart {
         return Err(swap::SwapError::RtHart);
@@ -324,8 +273,7 @@ fn swap_out(rt_hart: bool, max_segments: u32, done: &dyn Fn() -> bool) -> Result
     swap::swap_out_storm(&PoolLock, &SwapLock, &PmmBacking, rt_hart, max_segments, done)
 }
 
-/// The pool is full: write one segment to swap. `true` when one went, and its
-/// markers are then `Swapped`. Always `false` with swap off or on a real-time hart.
+/// Always `false` with swap off or on a real-time hart.
 pub fn swap_segment(rt_hart: bool) -> bool {
     if !zpool::SWAP || !swap_out(rt_hart, 1, &|| false).is_ok_and(|r| r.paid()) {
         return false;
@@ -334,15 +282,12 @@ pub fn swap_segment(rt_hart: bool) -> bool {
     true
 }
 
-/// Give an elastic swap file its free tail back after `MM_SWAP_FILE_SHRINK_POLLS`
-/// idle passes. `false` with swap off, on a partition, or while the area is in use.
+/// `false` with swap off, on a partition, or while the area is in use.
 pub fn swap_trim() -> bool {
     zpool::SWAP && SWAP_ON.load(Ordering::Acquire) && swap::swap_trim(&PoolLock, &SwapLock).is_some()
 }
 
-/// Turn `Compressed` markers of pages whose segment is on swap into `Swapped`.
-/// Best effort: a marker left `Compressed` still finds the entry parked. The
-/// pool lock is never held across a page-table write, so a moving entry can be missed.
+/// The pool lock is never held across a page-table write, so a moving entry can be missed.
 fn mark_swapped() {
     let mut buf = [zpool::Stored { obj: 0, page: 0, gen: 0 }; 32];
     let mut at = 0;
@@ -358,9 +303,7 @@ fn mark_swapped() {
     }
 }
 
-/// Change the marker of the page at `va` of the space whose pool key is `key`
-/// from `from` to `to` (same generation), if it is `from`. `false`: the space
-/// or the marker is not there.
+
 fn retag(key: usize, va: usize, from: PageMarker, to: PageMarker, gen: u32) -> bool {
     // SAFETY: a pool entry's container is a space's key (`zkey`).
     let Some((_, sp)) = (unsafe { SpaceRef::of_key(key) }) else { return false };

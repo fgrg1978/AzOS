@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The engine over the AzOS calls.
-//!
-//! * Memory: `SYS_MMAP` anonymous, placed at the break. A guard is an `mmap`
-//!   with `prot = 0` (the kernel reserves the range and maps nothing: a touch
-//!   kills the task). A block with its two guards is three consecutive calls;
-//!   if another thread's `mmap` came between them the three are not adjacent
-//!   and the set is dropped and made again. There is no ring-3 `mprotect`.
-//! * Entropy: the kernel-hosted `entropy` endpoint the program's topology row
-//!   grants (`sys::dev::entropy_read`).
-//! * A fault prints one `[ualloc]` line and takes a trap instruction, so the
-//!   kernel kills the task with a fault status and its fault report.
+//! A guard is `mmap` with `prot = 0`. The three calls of a block must come back adjacent, or the set is dropped.
+//! A fault prints one line and takes a trap instruction, so the kernel kills the task.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
@@ -21,8 +12,7 @@ use azos_libsys as sys;
 use crate::engine::{Config, Fault, Heap, Stats, Sys};
 
 pub struct NativeSys {
-    /// The program's answer to "is memory short now"
-    /// ([`UserAlloc::watch_pressure`]); none: never.
+    /// None: never.
     probe: Option<fn() -> bool>,
 }
 
@@ -123,8 +113,6 @@ const CFG: Config = Config {
 
 type NativeHeap = Heap<NativeSys, { azos_limits::USER_ALLOC_MAX_MAPS }, { azos_limits::USER_ALLOC_QUARANTINE_SLOTS }>;
 
-/// The program's allocator: `#[global_allocator] static A: UserAlloc = UserAlloc::new();`,
-/// or called directly through [`UserAlloc::malloc`] and [`UserAlloc::free`].
 pub struct UserAlloc {
     lock: AtomicBool,
     heap: UnsafeCell<NativeHeap>,
@@ -146,20 +134,18 @@ impl UserAlloc {
         {
             core::hint::spin_loop();
         }
-        // SAFETY: the lock is held. A fault never returns, so it is never
-        // left locked for a thread that survives it.
+        // SAFETY: the lock is held. A fault never returns, so a surviving thread never finds it locked.
         let r = f(unsafe { &mut *self.heap.get() });
         self.lock.store(false, Ordering::Release);
         r
     }
 
-    /// `size` bytes aligned to `align` (not zeroed), or null.
+    /// Null when the heap cannot map a block.
     pub fn malloc(&self, size: usize, align: usize) -> *mut u8 {
         self.with(|h| h.alloc(size, align))
     }
 
-    /// Free a chunk [`malloc`](Self::malloc) returned. Anything else is a
-    /// fault.
+    /// Anything but a chunk from [`malloc`](Self::malloc) is a fault.
     pub fn free(&self, p: *mut u8) {
         self.with(|h| h.free(p, None))
     }
@@ -168,20 +154,13 @@ impl UserAlloc {
         self.with(|h| h.stats())
     }
 
-    /// Trim the quarantine when memory is short: `probe` says whether the
-    /// program is under pressure now (the last level its pressure port,
-    /// `sys::port::bind` with `Source::Pressure`, reported was warning or worse). It runs under
-    /// the allocator's lock, only where the heap is about to map a new block,
-    /// and must not allocate. The program makes the port and issues the calls
-    /// that read it, so its seccomp profile lists them and this library asks the
-    /// system for nothing it was not already granted.
+    /// Runs under the allocator lock, where a new block is about to be mapped, and must not allocate.
     pub fn watch_pressure(&self, probe: fn() -> bool) {
         self.with(|h| h.sys().probe = Some(probe));
     }
 }
 
-// SAFETY: the engine returns blocks of at least `layout.size()` bytes aligned
-// to `layout.align()`, distinct while live.
+// SAFETY: blocks are at least `layout.size()` bytes, aligned to `layout.align()`, and distinct while live.
 unsafe impl GlobalAlloc for UserAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.malloc(layout.size(), layout.align())

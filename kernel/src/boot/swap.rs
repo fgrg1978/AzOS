@@ -1,40 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Swap after compression (Kconfig `MM_SWAP_BACKEND`): the boot step.
-//!
-//! Runs once, before any task exists, on every ISA (`kernel_main` is one),
-//! and draws the boot secret the swap keys come from out of the entropy pool,
-//! then attaches the area to the compressed-page pool (`azos_mm::pager`). The
-//! pool and the loops are `crates/core/mm/src/{zpool,swap}.rs`. Two areas, one
-//! of which the Kconfig choice picks:
-//!
-//! * `MM_SWAP_BACKEND_PARTITION`: [`install_swap`], right after the partition
-//!   table is published (before any filesystem is mounted), takes the swap
-//!   partition for the kernel (`partition::claim_swap`; from then on no
-//!   capability names it). Fixed size.
-//! * `MM_SWAP_BACKEND_FILE`: [`install_swap_file`], right after the mounts,
-//!   makes `MM_SWAP_FILE_PATH` (on FAT32 or azvol) the swap file. The VFS
-//!   pins it (nothing else opens, truncates, renames or removes it), starts
-//!   it empty and resizes it by whole segments: the storm grows it when no
-//!   slot is free, the reclaim task gives the unused tail back
-//!   (`pager::swap_trim`). The filesystem hands over the sector runs under the
-//!   file once per resize and every request below is cut along them, so a
-//!   segment never goes through the filesystem. FAT32 files end below 4 GiB
-//!   and are never sparse (a grow writes the zeros); azvol's copy on write is
-//!   why the blocks are fixed first and written only directly afterwards.
-//!
-//! The device is the block layer's queue: every segment is one request
-//! through `blkdev::{write,read}_quiet` (the layer splits it to the
-//! controller's DMA size and takes its own queue and real-time check). The
-//! quiet variants because the partition belongs to no filesystem, and no
-//! path reads or writes the file's sectors through the filesystem's cache (the
-//! grow flushed its zeros; clean copies may stay cached and go stale, which
-//! nothing can observe while the file is pinned).
-//!
-//! One `Rule::SwapOut` decision per eviction storm, written here (the loop
-//! calls [`record`] when a storm ends): `[segments, live bytes, bytes
-//! written]`, subject 0 (the system), `Admit` when a segment went out and
-//! `Refuse` when the storm wrote none.
+//! Once, before any task. The partition is claimed before any filesystem is mounted, and no capability names it afterwards. The file is pinned, starts empty, and grows by whole segments. Requests are cut along the file's sector runs, so a segment never goes through the filesystem.
+//! FAT32 ends below 4 GiB and is never sparse. azvol's copy on write is why the blocks are fixed first and written only directly afterwards. Quiet block I/O because the partition belongs to no filesystem, and a pinned file's cached copies can go stale unseen. One `Rule::SwapOut` per storm: `Admit` when a segment went out, `Refuse` when none did.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -45,10 +12,8 @@ use azos_sync::SpinLock;
 
 use crate::kprintln;
 
-/// First sector of the swap partition on the medium.
 static AREA_START: AtomicU64 = AtomicU64::new(0);
 
-/// The swap area on the block layer's queue.
 struct BlockQueue;
 
 impl SwapDev for BlockQueue {
@@ -60,8 +25,7 @@ impl SwapDev for BlockQueue {
         azos_drv_block::blkdev::read_quiet(AREA_START.load(Ordering::Relaxed) + sector, (buf.len() / SECTOR) as u32, buf)
     }
 
-    /// Kconfig `BLK_DISCARD`: a device behind the request layer takes it, any
-    /// other (SD/eMMC) has none and the segment is simply overwritten later.
+    /// SD/eMMC has none. The segment is overwritten later.
     fn discard(&self, sector: u64, sectors: u32) -> Result<(), ()> {
         azos_drv_block::blkdev::discard(&[(AREA_START.load(Ordering::Relaxed) + sector, sectors)]).map_err(|_| ())
     }
@@ -69,8 +33,7 @@ impl SwapDev for BlockQueue {
 
 static DEV: BlockQueue = BlockQueue;
 
-/// A Domain on a `mem = "locked"` row is pinned: none of its pages is ever in
-/// a segment that is written out. Called under the pool's lock; takes none.
+/// Under the pool's lock. Takes none.
 fn pinned(owner: usize) -> bool {
     azos_sched::domain::slot_mem_locked(owner) || canary!("reclaim-pin-swap")
 }
@@ -84,8 +47,7 @@ fn tamper(slot: usize) {
     kwarn!("[SWAP] slot {} failed its tag: changed, moved or replayed on the medium; its pages are lost to the tasks that touch them", slot);
 }
 
-/// The boot secret the swap keys come from, or `None` while the entropy pool
-/// is unseeded (no key, so nothing may be written).
+/// `None` while the entropy pool is unseeded: nothing may be written.
 fn boot_key() -> Option<[u8; 32]> {
     let mut key = [0u8; 32];
     // The entropy pool's own lock does not keep preemption off (its crate
@@ -102,9 +64,7 @@ fn boot_key() -> Option<[u8; 32]> {
     }
 }
 
-/// Take the swap partition and turn swap on. A no-op unless the backend is
-/// the partition; without a swap partition, or while the entropy pool is
-/// unseeded, swap stays off for the boot.
+/// A no-op unless the backend is the partition. Unseeded entropy leaves swap off.
 pub(crate) fn install_swap() {
     if !azos_limits::MM_SWAP_BACKEND_PARTITION {
         return;
@@ -120,11 +80,9 @@ pub(crate) fn install_swap() {
     kprintln!("[SWAP] partition LBA {} + {}: {} segment slots, encrypted", start, sectors, slots);
 }
 
-/// Bytes of one pool segment, the unit the file grows by.
 const SEGMENT: usize = azos_mm::zpool::SEGMENT_BYTES;
 
-/// Runs the swap file may be scattered in (Kconfig `MM_SWAP_FILE_RUNS`; none
-/// without the file backend, so the table below is not in the image).
+/// None without the file backend, so the table is not in the image.
 const RUNS: usize = if azos_limits::MM_SWAP_BACKEND_FILE { azos_limits::MM_SWAP_FILE_RUNS } else { 0 };
 
 const _: () = assert!(
@@ -132,17 +90,13 @@ const _: () = assert!(
     "MM_SWAP_FILE_GROW_SEGMENTS is more than MM_SWAP_SEGMENTS: the file starts longer than it can be used"
 );
 
-/// Where the swap file's sectors are on the medium (rebuilt at each resize),
-/// behind a leaf lock held for a lookup only.
+/// Rebuilt at each resize. The lock is held for a lookup only.
 static FILE_RUNS: SpinLock<RunMap<RUNS>> = SpinLock::new(RunMap::new());
 
-/// The swap file as the swap layer's device.
 struct FileArea;
 
 impl FileArea {
-    /// Run `f(medium sector, sectors, sectors already done)` over the pieces
-    /// of the `count` sectors that start at area sector `sector`, each piece
-    /// inside one run of the file. The lock is dropped before `f` waits.
+    /// The lock is dropped before `f` waits. Each piece stays inside one run.
     fn each(sector: u64, count: u32, mut f: impl FnMut(u64, u32, u32) -> Result<(), ()>) -> Result<(), ()> {
         let mut done = 0u32;
         while done < count {
@@ -181,11 +135,7 @@ impl SwapDev for FileArea {
         true
     }
 
-    /// Make the file `sectors` long and have the map follow. A grow whose
-    /// file the filesystem cannot describe in `MM_SWAP_FILE_RUNS` runs (too
-    /// fragmented) is undone: the file goes back to the length the map covers.
-    /// The map is the only thing that names the file's sectors, so it is
-    /// replaced whole, after the file changed.
+    /// A grow the map cannot describe is undone. The map is replaced whole, after the file changed. It is the only name for the file's sectors.
     fn resize(&self, sectors: u64) -> Result<(), ()> {
         let before = FILE_RUNS.lock().sectors();
         let len = sectors * SECTOR as u64;
@@ -217,12 +167,7 @@ impl SwapDev for FileArea {
 
 static FILE_DEV: FileArea = FileArea;
 
-/// Make `MM_SWAP_FILE_PATH` the swap file and turn swap on. A no-op unless
-/// the backend is the file. Call after the filesystems are mounted and before
-/// the first task. Swap stays off for the boot when the entropy pool is
-/// unseeded, the file cannot be made, or the filesystem cannot name its
-/// sectors (tmpfs, a verity-wrapped azvol volume); the file, once made, stays
-/// pinned and empty.
+/// After the mounts, before the first task. Stays off when unseeded, or when the filesystem cannot name the sectors (tmpfs, a verity-wrapped azvol volume). Once made, the file stays pinned and empty.
 pub(crate) fn install_swap_file() {
     if !azos_limits::MM_SWAP_BACKEND_FILE {
         return;

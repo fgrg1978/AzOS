@@ -1,42 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! CPU microcode at boot (Kconfig `X86_UCODE_LOAD`): the half that finds the
-//! image, verifies it, writes the patch and says what happened. The image
-//! format and the choice of the patch are `azos_arch::cpu::ucode` (pure,
-//! host-tested).
-//!
-//! # Order, as Linux has it
-//!
-//! [`boot_cpu`] runs first in `cpu_features`, before the baseline check,
-//! `features::detect` and the mitigation probe: a patch changes what they
-//! read (`MD_CLEAR`, `RFDS_CLEAR`, `GDS_CTRL`, the Zen fixes). Linux loads in
-//! `load_ucode_bsp`, before `early_cpu_init`, and selects the mitigations
-//! much later in `arch_cpu_finalize_init`. Each secondary runs [`this_cpu`]
-//! first in `x86_64_secondary_entry`, before it writes its mitigation MSRs
-//! (`load_ucode_ap`, early in `start_secondary`). `irqchip_probe` and
-//! `timer_probe` read CPUID before the load; microcode changes neither
-//! the APIC nor the TSC leaves.
-//!
-//! # One image, one patch kept
-//!
-//! The image is the first boot module that is an `RSIG` followed by the
-//! payload magic. It is verified like every signed image of the system: the
-//! signer's id against the update key (`SECURE_BOOT_PUBKEY`), the signed
-//! size against the payload's, the signature over the payload's SHA-256.
-//! With no key installed nothing verifies, and nothing is loaded (as the OTA
-//! and the livepatch refuse). The boot CPU reads the module through boot.S's
-//! 0..4 GiB identity map, before the page allocator exists; after it, only
-//! the patch it loaded is kept: its frames are reserved
-//! ([`kept_frames`], `reserve_firmware_table`) and stay in the direct map,
-//! where each secondary reads it. The rest of the module is free RAM (a
-//! Limine module is reserved memory of the loader's, and stays so).
-//!
-//! # The record
-//!
-//! Every outcome is a `Rule::BootChain` record, subject [`STAGE`] (CPU
-//! microcode): `version` the revision after, `floor` the revision before,
-//! `reason` an [`Outcome`] in bits 0..8 and the logical CPU above. The boot
-//! CPU records once; a secondary records what it wrote.
+//! `boot_cpu` runs before the baseline check and the mitigation probe: a patch changes `MD_CLEAR`, `RFDS_CLEAR`, `GDS_CTRL` and the Zen fixes.
+//! The boot CPU reads the module through the 0..4 GiB identity map. Only the loaded patch stays reserved in the direct map. `reason` is an `Outcome` in bits 0..8 and the logical CPU above.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 

@@ -1,19 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the plan `vmm::map_contig_range` follows, the real
-//! `azos_arch_api::contig`: which stretch of a region's frames and addresses
-//! is a run (virtual and physical start aligned to the run, the frames
-//! consecutive).
-//!
-//! What is NOT here: the page-table half (the CAS install of a run, the
-//! break-before-make of a break), which needs a live MMU and runs in the boot
-//! gate on the Raspberry Pi boards (QEMU does not model the TLB conflict
-//! abort). The words themselves are pinned in `tests/host/arch-tests`.
-//!
-//! Canaries (by hand, red then green):
-//! * `is_run` ignoring the physical alignment: `a_run_needs_both_addresses_aligned` goes red.
-//! * `is_run` comparing the first and last frame only: `a_gap_inside_the_run_is_not_a_run` goes red.
-//! * `step_pages` always returning `run_pages`: `the_plan_splits_a_region_into_head_runs_and_tail` goes red.
+//! Which stretch of a region is one contiguous run. The page-table half needs a live MMU and runs on the boards.
 
 use azos_arch_api::contig::{is_run, step_pages};
 

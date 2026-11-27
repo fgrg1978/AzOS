@@ -1,42 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kernel address sanitizer (Kconfig `KASAN`, development builds):
-//! the compiler calls `__asan_load<N>` / `__asan_store<N>` before every
-//! access of the kernel's own code, and a shadow byte per 8 bytes of RAM says
-//! how much of the granule may be touched.
-//!
-//! Shadow of an address `a` inside the RAM map: `shadow_va + (a - ram_va) / 8`.
-//! `0` is a granule fully accessible, `1..=7` the first bytes of it only, the
-//! values with the top bit set are poison ([`REDZONE`], [`FREED`]). The map is
-//! the linear map of RAM; every other address (the image, MMIO, user space)
-//! is not checked. Every hook returns at once until [`init`] has zeroed the
-//! shadow, so the code that runs before it is simply not checked.
-//!
-//! Poisoned by the heap guard (`kheap_guard.rs`): its red zones while a block
-//! is live, the whole block while it sits in quarantine. Stacks, globals and
-//! frames are not poisoned.
-//!
-//! The hook path calls nothing: `core` is built with the sanitizer too, and
-//! LLVM does not inline an instrumented function into one with the sanitizer
-//! off, so an atomic's `load` or `Ord::min` in a hook is an instrumented call
-//! back into the hook, without end. The state is `static mut`, read with
-//! plain derefs, and the arithmetic is written out.
+//! Shadow of `a` in the RAM map is `shadow_va + (a - ram_va) / 8`. `0` is fully accessible, `1..=7` the first bytes only, top bit set is poison ([`REDZONE`] `0xfa`, [`FREED`] `0xfd`). Only the linear RAM map is checked. Hooks return until [`init`] has zeroed the shadow.
+//! The heap guard poisons red zones while a block is live and the whole block in quarantine. Stacks, globals and frames are not poisoned.
+//! A hook calls nothing. `core` is sanitized too, and LLVM will not inline an instrumented function into one with the sanitizer off, so an atomic load or `Ord::min` reenters the hook. State is `static mut`.
 
 #![allow(static_mut_refs)]
 
-/// Shadow value of a heap red zone.
 pub const REDZONE: u8 = 0xfa;
-/// Shadow value of a freed heap block.
 pub const FREED: u8 = 0xfd;
 
 static mut READY: bool = false;
 static mut RAM_VA: usize = 0;
 static mut RAM_LEN: usize = 0;
 static mut SHADOW_VA: usize = 0;
-/// Set while a report is being written: the report's own accesses are not
-/// checked.
+/// The report's own accesses are not checked.
 static mut REPORTING: bool = false;
-/// Open [`expect`] scopes.
 static mut EXPECTING: usize = 0;
 static mut COUNT: usize = 0;
 static mut LAST_ADDR: usize = 0;
@@ -44,16 +22,12 @@ static mut LAST_SIZE: usize = 0;
 static mut LAST_WRITE: bool = false;
 static mut LAST_SHADOW: u8 = 0;
 
-/// Bytes of shadow for `ram_len` bytes of RAM.
 pub const fn shadow_bytes(ram_len: usize) -> usize {
     ram_len / 8
 }
 
-/// Start checking: `[ram_va, ram_va + ram_len)` is the linear map of RAM and
-/// `shadow_va` the kernel address of [`shadow_bytes`] bytes nobody else uses.
-///
 /// # Safety
-/// The shadow range is mapped, writable and exclusively the sanitizer's.
+/// `[ram_va, ram_va + ram_len)` is the linear map. `shadow_va` covers [`shadow_bytes`] bytes, mapped, writable, and only the sanitizer's.
 #[sanitize(address = "off")]
 pub unsafe fn init(ram_va: usize, ram_len: usize, shadow_va: usize) {
     unsafe {
@@ -71,9 +45,7 @@ pub unsafe fn init(ram_va: usize, ram_len: usize, shadow_va: usize) {
     }
 }
 
-/// Reserve the shadow (an eighth of the RAM the PMM manages, out of the free
-/// frames) and start checking; the bytes reserved, or `None`
-/// when no free run is big enough (the kernel then runs unchecked).
+/// `None` when no free run is big enough: the kernel then runs unchecked.
 pub fn boot() -> Option<usize> {
     let (pa, len) = crate::pmm::managed_range();
     let n = shadow_bytes(len);
@@ -83,7 +55,6 @@ pub fn boot() -> Option<usize> {
     Some(n)
 }
 
-/// Mark `[addr, addr + len)` with `val`; both ends 8-aligned.
 #[sanitize(address = "off")]
 pub fn poison(addr: usize, len: usize, val: u8) {
     unsafe {
@@ -99,8 +70,7 @@ pub fn poison(addr: usize, len: usize, val: u8) {
     }
 }
 
-/// Make `[addr, addr + size)` accessible: `addr` 8-aligned, a partial last
-/// granule keeps its trailing bytes inaccessible.
+/// A partial last granule keeps its trailing bytes inaccessible. `addr` is 8-aligned.
 #[sanitize(address = "off")]
 pub fn unpoison(addr: usize, size: usize) {
     unsafe {
@@ -145,8 +115,6 @@ fn report(addr: usize, size: usize, write: bool, shadow: u8) {
         what, if write { "write" } else { "read" }, size, addr, shadow);
 }
 
-/// The hook: refuse an access of `size` bytes at `addr` that touches a granule
-/// whose shadow does not allow it.
 #[sanitize(address = "off")]
 fn check(addr: usize, size: usize, write: bool) {
     unsafe {
@@ -179,23 +147,17 @@ fn check(addr: usize, size: usize, write: bool) {
     }
 }
 
-/// What a scope of [`expect`] saw.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Finding {
-    /// Findings in the scope.
     pub count: usize,
-    /// The last one: the accessed address, the access size, whether it was a
-    /// write, and the shadow byte that refused it.
+    /// Last refusal: address, size, write, shadow byte.
     pub addr: usize,
     pub size: usize,
     pub write: bool,
     pub shadow: u8,
 }
 
-/// Run `f`, counting the sanitizer's findings instead of panicking on them.
-/// The state is touched volatile: the instrumentation calls the hooks after the
-/// optimizer has run, so the optimizer sees no reader of it and would drop the
-/// scope's writes.
+/// Counts findings instead of panicking. Writes are volatile: instrumentation runs after the optimizer, which sees no reader and would drop them.
 pub fn expect<R>(f: impl FnOnce() -> R) -> (R, Finding) {
     use core::ptr::{addr_of, addr_of_mut, read_volatile as rd, write_volatile as wr};
     unsafe {
@@ -259,7 +221,6 @@ pub extern "C" fn __asan_loadN_noabort(addr: usize, size: usize) {
 pub extern "C" fn __asan_storeN_noabort(addr: usize, size: usize) {
     check(addr, size, true)
 }
-/// The compiler calls this before a function that does not return.
 #[no_mangle]
 #[sanitize(address = "off")]
 pub extern "C" fn __asan_handle_no_return() {}

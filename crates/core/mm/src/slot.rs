@@ -1,29 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The slot word: what one page of a memory object is, in one 64-bit word with
-//! the same encoding on every ISA.
-//!
-//! | word                         | state                                    |
-//! |------------------------------|------------------------------------------|
-//! | `0`                          | `Empty`: never touched, a zero page      |
-//! | `pa \| 1`                    | `Frame`: resident in the frame at `pa`   |
-//! | `payload << 32 \| code << 1` | a [`PageMarker`]: in transit, compressed or swapped |
-//!
-//! The slot is the page's state and the page-table entry that maps it is a
-//! cache of it: a fault decides from the slot, never from the entry
-//! ([`resolve`]), and an entry is written only to install a `Frame` slot's
-//! frame or to clear it. The reclaimer's marker protocol (`zpool::take_out`,
-//! `publish`, `put_back`, `clear`) runs over slot words through
-//! [`SlotWords`], so the compressed and swapped states live here, and a
-//! page-table entry of a page that is not resident is always empty. Bits 1..12 of a `Frame` word are free (a dirty or a
-//! pinned bit, a head bit for a multi-page run) and nothing sets them yet.
-//!
-//! Pure arithmetic: the host suites pull this file in with `#[path]`.
+//! One 64-bit word per page. `0` empty, `pa | 1` a resident frame, `payload << 32 | code << 1` a marker.
+//! A fault decides from the slot. The page-table entry is only a cache of it. Bits 1..12 of a frame word are free.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// The slot words a marker protocol (`zpool::take_out` and the others) reads and
-/// writes ([`SlotWords`]).
 pub trait PageWords {
     /// A page the reclaimer may take: resident in a frame.
     fn is_victim_leaf(&self, word: u64) -> bool;
@@ -32,33 +13,24 @@ pub trait PageWords {
     fn marker(&self, word: u64) -> Option<(PageMarker, u32)>;
 }
 
-/// What a marker slot says about a page the reclaimer took out of the address
-/// space. Only the pager reads a payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PageMarker {
-    /// The page is in the compressed pool. The payload is the generation of
-    /// the pool entry that holds it: the entry is found by the page's key and
-    /// has to carry this generation, so a marker never restores the copy of
-    /// an earlier or later store of the same page.
+    /// Payload is the pool entry's generation, so a marker never restores another store of the same page.
     Compressed = 1,
-    /// As `Compressed`, and the entry's segment is on the swap area: a fault
-    /// brings it back before it reads the entry.
+    /// The entry's segment is on swap. A fault brings it back before reading the entry.
     Swapped = 2,
-    /// The reclaimer is storing the page right now: it is out of the table
-    /// and not in the pool yet. A fault that finds this waits for the store
-    /// to end, instead of zero-filling a page whose contents are in flight.
+    /// The store is in flight. A fault waits instead of zero-filling the page.
     InTransit = 3,
 }
 
 impl PageMarker {
-    /// The two-bit code a marker word stores; never 0.
+    /// Never 0.
     #[inline(always)]
     pub const fn code(self) -> u8 {
         self as u8
     }
 
-    /// The kind a stored code names (`None` for 0, which no marker carries).
     #[inline(always)]
     pub const fn from_code(code: u8) -> Option<PageMarker> {
         match code {
@@ -70,7 +42,6 @@ impl PageMarker {
     }
 }
 
-/// The word of a slot that holds nothing.
 pub const EMPTY: u64 = 0;
 
 const FRAME: u64 = 1;
@@ -79,30 +50,25 @@ const CODE_MASK: u64 = 0b11 << CODE_SHIFT;
 const PAYLOAD_SHIFT: u32 = 32;
 const ADDR_MASK: u64 = !0xfff;
 
-/// The state a slot word names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Slot {
     Empty,
-    /// Resident in the frame at this physical address.
     Frame(usize),
-    /// Out of memory, or on its way out ([`PageMarker`]), with the marker's payload.
+    /// Out of the address space, with the marker's payload.
     Marker(PageMarker, u32),
 }
 
-/// The word of a slot whose page is resident in the frame at `pa` (page-aligned).
 #[inline(always)]
 pub const fn frame(pa: usize) -> u64 {
     (pa as u64 & ADDR_MASK) | FRAME
 }
 
-/// The word of a marker slot.
 #[inline(always)]
 pub const fn marker(kind: PageMarker, payload: u32) -> u64 {
     ((payload as u64) << PAYLOAD_SHIFT) | ((kind.code() as u64) << CODE_SHIFT)
 }
 
-/// What a slot word says. A word no encoder made (a stray code) reads as a
-/// marker of no kind: `None`.
+/// A stray code is `None`.
 #[inline(always)]
 pub const fn decode(w: u64) -> Option<Slot> {
     if w == EMPTY {
@@ -117,38 +83,26 @@ pub const fn decode(w: u64) -> Option<Slot> {
     }
 }
 
-/// The frame a `Frame` word names.
 #[inline(always)]
 pub const fn frame_of(w: u64) -> Option<usize> {
     if w & FRAME != 0 { Some((w & ADDR_MASK) as usize) } else { None }
 }
 
-/// What a fault on a page does, decided from its slot word.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Resolve {
-    /// The slot is empty and no leaf maps the page: a zero page.
     Supply,
-    /// The slot names a frame no leaf maps: install it.
     Install(usize),
-    /// Resident and mapped: another thread resolved it, the access retries.
+    /// Another thread resolved it. The access retries.
     Present,
-    /// A store of the page is in flight: wait for it, then retry.
     Wait,
-    /// The page is in the pool (or on swap): restore it.
     Restore(PageMarker, u32),
-    /// A leaf maps the page that the slot does not name (another thread's
-    /// install between the two reads, or a word no install made): never
-    /// replaced, and the frame it names never freed here; look again.
+    /// A leaf the slot does not name is never replaced, and its frame is never freed here.
     Foreign,
 }
 
-/// Decide a fault from the page's slot `word`; `leaf` is the frame its
-/// page-table entry maps, if the entry holds a 4 KiB leaf. `None` for a word
-/// no encoder made.
+/// `leaf` is the 4 KiB frame the entry maps. `None` for a word no encoder made.
 ///
-/// Canary `mm-pte-truth-canary`: the entry is believed over the slot (a leaf is
-/// present, no leaf is a zero page), so a page whose leaf was cleared comes
-/// back as zeros and so does a compressed page.
+/// Canary `mm-pte-truth-canary`: the entry is believed over the slot (a leaf is present, no leaf is a zero page), so a cleared leaf and a compressed page both come back as zeros.
 #[inline]
 pub fn resolve(word: u64, leaf: Option<usize>) -> Option<Resolve> {
     if cfg!(feature = "mm-pte-truth-canary") {
@@ -164,30 +118,18 @@ pub fn resolve(word: u64, leaf: Option<usize>) -> Option<Resolve> {
     })
 }
 
-/// How [`put_back_page`] ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PutBack {
-    /// The leaf and the slot name the frame again.
     Back,
-    /// The slot is not the store's any more (the range was unmapped meanwhile,
-    /// and maybe mapped again): nothing was written.
+    /// The slot is not this store's. Nothing was written.
     NotMine,
-    /// The leaf could not be written (one is already there, which nothing
-    /// writes while the slot is in transit): the slot is emptied rather than
-    /// left in transit for good.
+    /// A leaf was already there. The slot is emptied so it is not left in transit.
     Emptied,
 }
 
-/// End a store that did not happen: put the page whose slot is `slot` back in
-/// the frame at `frame`. The slot must still hold the `InTransit` marker of
-/// `ticket`, checked before anything is written, so a slot that does not gets
-/// no leaf and no translation of the frame exists once the caller frees it.
-/// Then `install` writes the page's leaf, and the slot gets the frame. Under
-/// the space's lock, which every writer of a mapped page's slot holds. Unless
-/// [`PutBack::Back`], the frame is the caller's to free.
+/// The slot must still hold this store's `InTransit` marker before anything is written. Unless [`PutBack::Back`], the caller frees `frame`.
 ///
-/// Canary `keep-leaf-first-canary`: the leaf is written before the slot is
-/// looked at.
+/// Canary `keep-leaf-first-canary`: the leaf is written before the slot is looked at.
 pub fn put_back_page(slot: &AtomicU64, ticket: u32, frame: usize, install: impl FnOnce() -> bool) -> PutBack {
     let mine = marker(PageMarker::InTransit, ticket);
     let mut install = Some(install);
@@ -203,9 +145,6 @@ pub fn put_back_page(slot: &AtomicU64, ticket: u32, frame: usize, install: impl 
     PutBack::Back
 }
 
-/// The marker protocol's view of slot words: a `Frame` slot is the page the
-/// reclaimer takes out (whether its frame is shared or its entry a plain leaf
-/// is the caller's test, on the entry and the frame), a marker is a marker.
 pub struct SlotWords;
 
 impl PageWords for SlotWords {

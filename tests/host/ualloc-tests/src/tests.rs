@@ -27,8 +27,6 @@ fn is(f: Option<Faulted>, kind: Fault) -> bool {
     matches!(f, Some(Faulted(k, _)) if k == kind)
 }
 
-// ── ordinary behaviour ──────────────────────────────────────────────────────
-
 #[test]
 fn every_size_roundtrips_and_chunks_are_disjoint() {
     for cfg in [plain(), hardened()] {
@@ -77,8 +75,6 @@ fn free_of_null_is_a_noop() {
     assert!(fault_of(|| h.free(core::ptr::null_mut(), None)).is_none());
     assert_eq!(h.stats().frees, 0);
 }
-
-// ── double free ─────────────────────────────────────────────────────────────
 
 #[test]
 fn double_free_of_a_quarantined_chunk() {
@@ -134,8 +130,6 @@ fn double_free_of_a_large_allocation() {
     // Unmapped and never mapped again: not a chunk of this heap any more.
     assert!(is(fault_of(|| free(&mut h, p)), Fault::InvalidFree));
 }
-
-// ── overflow, underflow, forged headers ─────────────────────────────────────
 
 #[test]
 fn overflow_into_the_next_chunk_header_is_caught_when_that_chunk_is_freed() {
@@ -206,8 +200,6 @@ fn the_key_is_the_kernels_entropy() {
     assert!(fault_of(|| free(&mut h2, b)).is_none());
 }
 
-// ── invalid frees ───────────────────────────────────────────────────────────
-
 #[test]
 fn pointers_that_are_not_chunks() {
     let mut h = heap(plain(), Some(5));
@@ -236,8 +228,6 @@ fn size_mismatch() {
     let b = h.alloc(9000, 8);
     assert!(is(fault_of(|| h.free(b, Some(1))), Fault::SizeMismatch));
 }
-
-// ── use after free ──────────────────────────────────────────────────────────
 
 /// Frees and reallocates until the chunk `p` has left quarantine (random
 /// order, 16 entries: 1 in 16 per eviction), or `rounds` pass.
@@ -317,8 +307,6 @@ fn free_list_links_and_headers_are_checked() {
     assert!(is(fault_of(|| h.alloc(64, 8)), Fault::FreelistCorrupt));
 }
 
-// ── quarantine ──────────────────────────────────────────────────────────────
-
 #[test]
 fn quarantine_delays_reuse_in_fifo_order_and_is_bounded() {
     // 5 slots of class 80 fit the budget.
@@ -364,8 +352,6 @@ fn a_chunk_bigger_than_the_budget_is_not_quarantined() {
     free(&mut h, p);
     assert_eq!(h.stats().quarantined, 0);
 }
-
-// ── randomization ───────────────────────────────────────────────────────────
 
 fn fresh_order(cfg: Config, seed: Option<u64>) -> Vec<usize> {
     let mut h = heap(cfg, seed);
@@ -436,8 +422,6 @@ fn seed_required_faults_without_entropy() {
     assert!(h.stats().seeded);
 }
 
-// ── large allocations and guard pages ───────────────────────────────────────
-
 #[test]
 fn large_allocations_sit_between_guard_pages() {
     let mut h = heap(plain(), Some(1));
@@ -496,8 +480,6 @@ fn freeing_a_large_allocation_unmaps_exactly_what_was_mapped() {
     assert_eq!((s.large_maps, s.large_unmaps), (1, 1));
 }
 
-// ── limits ──────────────────────────────────────────────────────────────────
-
 #[test]
 fn full_table_and_refused_maps_fail_the_allocation() {
     let mut h: Heap<Model, 2, 4> = Heap::new(Model::new(Some(1)), plain());
@@ -515,8 +497,6 @@ fn full_table_and_refused_maps_fail_the_allocation() {
     h.sys().map_budget = usize::MAX;
     assert!(!h.alloc(8, 8).is_null());
 }
-
-// ── a long random workload against a shadow ─────────────────────────────────
 
 struct Rng(u64);
 impl Rng {
@@ -593,8 +573,6 @@ fn random_workload_quarantine_without_poison_or_guards() {
 fn random_workload_poison_without_quarantine() {
     workload(Config { quarantine_bytes: 0, ..hardened() }, 4);
 }
-
-// ── memory pressure ─────────────────────────────────────────────────────────
 
 /// A hardened heap whose one 64-byte class has used its first block up (256
 /// slots) and has `quarantined` chunks held back; the next allocation of that

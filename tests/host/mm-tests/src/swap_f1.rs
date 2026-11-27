@@ -1,21 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for owner rule F1 in swap (`swap.rs`: no lock is held across the
-//! device wait) and for the system watermark the reclaim task tests
-//! (`budget::used_at_least`). The real `zpool.rs` and `swap.rs`; the kernel half
-//! (`pager.rs`'s locks) needs the boot gate.
-//!
-//! Canaries (by hand; discriminate / do not / did not compile):
-//! * `swap_out_one` holding the swap lock across `dev.write` (the old shape), or
-//!   `swap_in` across `dev.read`: `no_lock_is_held_across_the_device_wait` red (the
-//!   disk asserts both lock depths are zero).
-//! * `swap_in` treating a failed tag as tamper without asking the pool
-//!   (`in_current`): `a_slot_sealed_again_during_a_read_is_not_tamper` red.
-//! * `Pool::swap_pick` answering `Gone` instead of `Busy` while a segment is leaving:
-//!   `a_second_storm_during_a_write_is_told_busy` red (the storm reports `Stop::Io`).
-//! * `used_at_least` comparing with `>` : `the_system_watermark_has_the_arithmetic_of_a_domains` red.
-//! * Does not discriminate: `Locked::step_end` for the pool (a no-op there).
-
 use super::budget::used_at_least;
 use super::swap::{slots_for, swap_in, swap_out_storm, Locked, Policy, Stop, Swap, SwapDev, SwapError, SwapRecord, SECTOR};
 use super::zpool::{Backing, Codec, Packed, Pool};
@@ -25,7 +9,6 @@ use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::rc::Rc;
 
-// ── the system watermark ─────────────────────────────────────────────────────
 
 /// The system watermark: `pct` percent or more of the frames in use.
 #[test]
@@ -37,7 +20,6 @@ fn the_system_watermark_has_the_arithmetic_of_a_domains() {
     assert!(!used_at_least(1000, 100, 1), "more free than frames cannot underflow");
 }
 
-// ── owner rule F1 in swap ────────────────────────────────────────────────────
 
 /// A segment is four frames.
 const SEG: usize = 4 * PAGE_SIZE;

@@ -1,69 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! MemObj: memory named, charged, transferred or shared via a `Cap<Shm>`
-//! (a MOVE or a SHARE through an endpoint).
-//!
-//! | kind | frames | charged | freed with it |
-//! |------|--------|---------|---------------|
-//! | [`MemKind::Anon`] | one frame per page, zeroed at create | yes | yes |
-//! | [`MemKind::Contig`] | physically contiguous run, zeroed | yes | yes |
-//! | [`MemKind::Paged`] | file pages, on demand, droppable | no | yes (clean or flushed) |
-//!
-//! Device registers, a ring page and the vDSO are `crate::mapping::Backing::Phys`.
-//! A private anonymous mapping is unnamed (`crate::anon_obj`). A shared Anon
-//! object is fully resident at create.
-//!
-//! [`MemKind::Paged`] is that file's only page cache (≤ [`MAX_MEMOBJ_PAGES`],
-//! filled through [`PageBacking`] outside every lock, charged to nobody). Dirty
-//! is a kernel write, a `write` of [`memobj_paged_frame_ref`], or any writable
-//! mapping — no PTE dirty bit. I/O clamps to [`memobj_paged_set_size_ref`]; the
-//! object never changes the file's length. Only [`memobj_paged_close_ref`] ends
-//! a dirty object. A clean page is never compressed.
-//!
-//! [`ATTR_VOLATILE`] (Anon only): Held stays; Volatile may be taken by
-//! [`memobj_purge_volatile`] (reclaim stage 0, writes nothing); Purged is final.
-//! The next map or clone answers [`MemObjError::Purged`], and either toggle of
-//! [`memobj_set_volatile_ref`] answers `true`. Never taken: Held, a pin, a kernel
-//! reference, frames a clone shares, or a `mem = "locked"` Domain. Only with
-//! `MM_RECLAIM_COMPRESS`. Touching Volatile may fault.
-//!
-//! [`ATTR_SWAPPABLE`]: the Domain storm compresses and swaps; any mapper's fault
-//! restores. Keyed by [`pool_container`] and page number, so a shared page has
-//! one entry. One mover under the table lock: resident; storing (`transit`,
-//! slot empty, the frame is the reclaimer's); out; restoring (`out` and
-//! `transit`). `transit` waits and is never zero-filled. A page with neither a
-//! frame, `transit` nor `out` is not the pager's: the fault fails.
-//!
-//! Holders are the reverse map: past [`MAX_MEMOBJ_HOLDERS`] is refused, and the
-//! record precedes any leaf ([`memobj_map_commit_ref`]). `swap_ready` is false
-//! while a leaf no record names exists (`pinned`, `building`, an install, or
-//! `MEMOBJ_KERNEL_OWNER`). [`memobj_swap_take`] clears each recorded leaf in the
-//! hold that takes the frame, then shoots down after the hold (memory model
-//! §2.10: no IPI inside it) before the store reads the frame. A store through a
-//! stale entry in that gap hits the frame first.
-//!
-//! `map_space` stays live while the record is set. Exit, exec, MOVE, revoke,
-//! purge and unmap clear it in the hold that removes the leaves, before the
-//! space ends. Walks take `MEMOBJS` only (`cow::Skip::shared_holds`). A record
-//! goes only when no hart can run in its root.
-//!
-//! A leaf in a contiguous run splits the run in place and is shot down after the
-//! hold, except break-before-make (aarch64 without FEAT_BBM level 2): a broadcast
-//! inside the hold, no IPI. `LeafClear::Refused` leaves the frame. Purge, MOVE,
-//! revoke and a page-cache drop still shoot down under the table.
-//!
-//! Also never taken: a real-time thread ([`Host::pins_memory`]) — the mapper,
-//! not the charged Domain. Admission brings every such page back and refuses an
-//! object that already has a page out. One charged to no Domain is left alone.
-//! A pin covers the whole object.
-//!
-//! No direct-map read of a swappable object (as [`ATTR_NO_KERNEL_MAP`]), except
-//! the futex word ([`memobj_with_mapped_word`]). Out has returned its charge;
-//! restore charges again. MOVE of the owner and clone are `Busy` while a page
-//! is out or in transit, so the Domain that stored it restores it.
-//!
-//! Frames charge to [`MemObj::charge_key`] and return with the last reference.
-//! A MOVE of the owning reference charges the receiver first, all or nothing.
+//! Memory named by a `Cap<Shm>`: charged, moved, or shared.
+//! [`MemKind::Paged`] is that file's page cache. [`ATTR_SWAPPABLE`] leaves under the Domain storm and a fault brings it back. A dirty paged object ends only in [`memobj_paged_close_ref`].
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use azos_sync::once_obj::{ArrPtr, OnceObj};

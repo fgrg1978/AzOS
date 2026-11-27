@@ -1,21 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Cost lanes of the EL1/EL2 split (feature `hyp-cost-probe`, a bench and gate
-//! hook, never in a real build). Each lane is timed twice in one boot, once
-//! before the image lock and once after the last lock: the code path is the
-//! same, so what changes between the two numbers is what the monitor puts on it.
-//! In a hosted image nothing is locked, so the two numbers are the same path
-//! twice: the control that shows how much a lane moves by itself.
-//!
-//! The lines are read by `tools/bench/hyp_cost.py`:
-//! `[HYP] cost: <lane>: <ops> ops, <before> ticks before, <after> ticks after`.
-//! A lane that does not apply to the image says so and prints no number.
+//! Each lane is timed twice, before the image lock and after the last lock. The path is the same, so the difference is what the monitor puts on it. A hosted image locks nothing, so the pair is the control.
+//! A lane that does not apply prints no number. Line shape: `[HYP] cost: <lane>: <ops> ops, <before> ticks before, <after> ticks after`.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use azos_records::kprintln;
 
-/// Operations per lane per stage.
 const OPS: u64 = 256;
 const WARMUP: u64 = 8;
 
@@ -25,12 +16,11 @@ static mut SCRATCH: Page = Page([0; 4096]);
 
 const LANES: usize = 5;
 const NAMES: [&str; LANES] = ["hvc-null", "psci-version", "pt-map-unmap", "pt-set", "text-patch"];
-/// Ticks of each lane before the lock; `u64::MAX` when the lane did not run.
+/// `u64::MAX` when the lane did not run.
 static BEFORE: [AtomicU64; LANES] = [const { AtomicU64::new(u64::MAX) }; LANES];
 static TTBR0_BEFORE: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Who answers an `HVC` from this kernel: `split` (the resident monitor,
-/// `CALL_PROBE`), `hosted` (the stub, `HVC_PROBE`) or `none` (no EL2).
+/// `split` is the resident monitor (`CALL_PROBE`), `hosted` the stub (`HVC_PROBE`), `none` no EL2.
 fn hvc_op() -> (&'static str, Option<fn()>) {
     #[cfg(feature = "hyp-monitor")]
     if super::hyp_monitor::null_call() {
@@ -58,8 +48,7 @@ fn timed(mut op: impl FnMut()) -> u64 {
     azos_time::now() - t0
 }
 
-/// One lane's ticks now, `None` when it does not apply to this image or
-/// the call failed. `locked`: the pool is the monitor's.
+/// `locked`: the pool is the monitor's.
 fn lane(i: usize, locked: bool) -> Option<u64> {
     match i {
         0 => hvc_op().1.map(timed),
@@ -91,8 +80,7 @@ fn lane(i: usize, locked: bool) -> Option<u64> {
     }
 }
 
-/// Write and clear a free slot of the kernel root: through the monitor once
-/// the pool is its, with a plain store before.
+/// Through the monitor once the pool is its. A plain store before that.
 fn pt_set_lane(locked: bool) -> Option<u64> {
     use azos_arch::mmu::pte_fmt::{AF, PXN, UXN};
     let root = azos_mm::vmm::kernel_pagetable();
@@ -122,14 +110,12 @@ fn pt_set_lane(locked: bool) -> Option<u64> {
     (!failed.get()).then_some(ticks)
 }
 
-/// `PIN_COST` writes of this PE's `TTBR0_EL1` with the value it holds, each
-/// with a local TLB flush, as an address-space switch does.
+/// Writes of this PE's `TTBR0_EL1` with the value it holds, each with a local TLB flush.
 fn ttbr0_ticks() -> u64 {
     let root = azos_arch::sysregs::read_ttbr0_el1() as usize;
     timed(|| azos_arch::sysregs::install_ttbr0_flush_local(root))
 }
 
-/// Before the image lock.
 pub(crate) fn before_lock() {
     for i in 0..LANES {
         if let Some(t) = lane(i, false) {
@@ -139,7 +125,6 @@ pub(crate) fn before_lock() {
     TTBR0_BEFORE.store(ttbr0_ticks(), Ordering::Relaxed);
 }
 
-/// After the last lock: measure again and print every lane.
 pub(crate) fn after_lock() {
     let mode = mode();
     kprintln!("[HYP] cost: mode {}", mode);
@@ -155,9 +140,7 @@ pub(crate) fn after_lock() {
     kprintln!("[HYP] cost: done");
 }
 
-/// Ticks from the `CPU_ON` of the secondaries to the first one's own
-/// publish of online: the monitor's entry substitution and per-PE init, plus
-/// the kernel's secondary bring-up that is the same in both images.
+/// From `CPU_ON` of the secondaries to the first one's publish of online.
 pub(crate) fn cpu_on_online(ticks: u64) {
     kprintln!("[HYP] cost: cpu-on-online: 1 ops, {} ticks", ticks);
 }

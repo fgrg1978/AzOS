@@ -1,33 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The VMX instructions (bare-metal x86_64 only): `VMXON` per CPU, the
-//! VMCS accessors, `VMLAUNCH` / `VMRESUME` with the guest's registers, and
-//! the [`Machine`] the shared guest entry runs on Intel.
-//!
-//! Everything that decides anything is pure and lives in [`super::vmx`]; this
-//! file is the instructions and the order they must come in, which only
-//! hardware can check (QEMU's TCG has no VMX, so the host tests do not
-//! exercise it).
-//!
-//! # VMX operation
-//!
-//! A CPU enters VMX operation the first time it runs a guest (`CR4.VMXE`, the
-//! firmware lock bits of `IA32_FEATURE_CONTROL` set if firmware left them
-//! open, `VMXON` on a per-CPU region) and stays there: like `EFER.SVME` on the
-//! AMD side, no code outside a guest run depends on the CPU being out of it.
-//! The sequence runs with interrupts off and the thread verified to still be
-//! on the CPU it prepared for; the pages (VMXON region, the MSR bitmap, the
-//! vCPU's VMCS) are allocated with interrupts on, before it.
-//!
-//! # What the entry saves
-//!
-//! The VM exit restores the segments, the control registers, `GS` and `FS`
-//! bases, `TR`, the descriptor-table bases, the SYSENTER MSRs, PAT and EFER
-//! from the host-state fields ([`super::vmx::HostState`], read from this CPU
-//! each entry), the five SYSCALL / `SWAPGS` MSRs from the exit MSR list; it
-//! leaves the `GDTR` / `IDTR` limits at 0xFFFF ([`Cpu::after_exit`] reloads
-//! them), and `CR2` is the guest's (the entry saves and restores it). Debug
-//! registers 0-3 and 6 are not switched, as on SVM ([`super::hw`]).
+//! The instructions and their order. What they decide lives in [`super::vmx`].
+//! The exit leaves `GDTR`/`IDTR` limits at 0xFFFF, and `CR2` is the guest's. Debug registers 0-3 and 6 are not switched.
+//! VMX operation stays on after the first guest. The sequence runs with interrupts off, on the CPU it was prepared for. Pages are allocated beforehand, with interrupts on.
 
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
@@ -46,18 +21,9 @@ const MSR_SYSENTER_EIP: u32 = 0x176;
 const MSR_PAT: u32 = 0x277;
 const CR4_VMXE: u64 = 1 << 13;
 
-// ── the run stub ────────────────────────────────────────────────────────
-
-// `azos_vmx_run(regs: rdi, launched: esi) -> eax`: 0 when the guest ran and
-// exited, 1 when `VMLAUNCH` / `VMRESUME` (or the `VMWRITE` of the host stack
-// pointer) itself failed.
-//
-// Nothing survives the guest, so the host's callee-saved registers and the
-// `regs` pointer go on the stack, and `HOST_RSP` is set to that stack (every
-// exit lands on `azos_vmx_exit` with it). Offsets into `VmxRegs` are the field
-// order, pinned by a host test: rax 0, rbx 8, rcx 16, rdx 24, rsi 32, rdi 40,
-// rbp 48, r8 56 .. r15 112. `test` runs before the loads and `mov` does not
-// touch the flags, so ZF still says "launched" at the branch.
+// eax is 0 when the guest ran, 1 when `VMLAUNCH`, `VMRESUME` or the host-RSP `VMWRITE` failed.
+// Nothing survives the guest, so callee-saved registers and `rdi` go on the stack and `HOST_RSP` points at it.
+// `test` runs before the loads and `mov` does not touch the flags, so ZF still means "already launched".
 global_asm!(
     ".section .text.azos_vmx_run,\"ax\",@progbits",
     ".global azos_vmx_run",
@@ -137,7 +103,6 @@ unsafe extern "C" {
     fn azos_vmx_exit();
 }
 
-// ── the instructions ────────────────────────────────────────────────────
 
 /// `VMXON` with the region at `pa`. `false`: VMfail (CF or ZF set).
 fn vmxon(pa: u64) -> bool {
@@ -204,7 +169,6 @@ fn xsetbv(xcr0: u64) {
     }
 }
 
-// ── the controls, resolved once ─────────────────────────────────────────
 
 struct CtlCell(UnsafeCell<MaybeUninit<Controls>>);
 
@@ -242,7 +206,6 @@ pub fn controls() -> Option<Controls> {
     }
 }
 
-// ── VMX operation, per CPU ──────────────────────────────────────────────
 
 /// Per CPU: the VMXON region's physical address, 0 until the CPU first runs a guest.
 static REGION: [AtomicU64; azos_limits::NR_CPUS] = [const { AtomicU64::new(0) }; azos_limits::NR_CPUS];
@@ -420,7 +383,6 @@ impl Machine for VmxHw<'_> {
     }
 }
 
-// ── the CPU, for `vmx::run` ─────────────────────────────────────────────
 
 /// This CPU in VMX root operation. Built per entry; holds the descriptor
 /// table registers the exit clobbers.

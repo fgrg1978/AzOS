@@ -1,31 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the pure half of the signed kernel livepatch,
-//! `crates/core/mm/src/livepatch_fmt.rs` (`azos_mm::text_poke::patch`): the
-//! blob format and every refusal of `verify`, the pool layout, the
-//! relocations, the redirect encoders of each ISA, the `int3` sequence with
-//! its undo, the entry claims and the words an unwind writes back. What touches the machine (the text
-//! writer, the pool, the grace period, the records) is
-//! `kernel/src/boot/livepatch.rs` and boots in S6.
-//!
-//! The hash and the signature are stand-ins here (the `RSIG` container itself is
-//! the real one, `azos_crypto::sig::Rsig`): SHA-256 and Ed25519 are
-//! covered by the crypto suite, and these rows check what `verify` does with
-//! their answers (which bytes it hashes, which fields it hands the
-//! signature check, in which order it asks).
-//!
-//! Canaries (by hand), each turning the named rows red and no
-//! others: `verify` testing the epoch floor with `<=` instead of `<`
-//! (`an_epoch_at_the_floor_is_admitted`); dropping the compare of the blob's
-//! build-id with the running kernel's (`a_blob_built_for_another_kernel_is_refused`
-//! and `the_checks_run_in_the_documented_order`); `place` ignoring the pool's
-//! fill (`bodies_are_laid_out_aligned_in_the_pool`, `the_pool_only_grows` and
-//! `a_patch_that_does_not_fit_is_refused_and_one_that_just_fits_is_not`);
-//! `relocate` using the first body's address for every function
-//! (`relocation_of_the_second_function_uses_its_own_address`); `x86_steps`
-//! writing the head byte first (`the_int3_sequence_never_shows_a_torn_instruction`);
-//! `x86_bp_sequence` putting back only the first byte of `old` after a refused
-//! head write (`a_refused_head_write_puts_all_five_old_bytes_back`).
+//! Hash and signature are stand-ins. The rows check which bytes `verify` hashes, which fields it hands the signature check, and the order it asks.
+//! Canaries, each turning the named rows red and no others: epoch floor `<=` instead of `<` (`an_epoch_at_the_floor_is_admitted`); dropping the build-id compare (`a_blob_built_for_another_kernel_is_refused`, `the_checks_run_in_the_documented_order`); `place` ignoring fill (`bodies_are_laid_out_aligned_in_the_pool`, `the_pool_only_grows`, `a_patch_that_does_not_fit_is_refused_and_one_that_just_fits_is_not`); `relocate` using the first body for every function (`relocation_of_the_second_function_uses_its_own_address`); `x86_steps` writing the head byte first (`the_int3_sequence_never_shows_a_torn_instruction`); `x86_bp_sequence` putting back only the first byte of `old` (`a_refused_head_write_puts_all_five_old_bytes_back`).
 
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/livepatch_fmt.rs"]
@@ -893,8 +869,6 @@ fn the_int3_sequence_completes_when_every_write_is_taken() {
     assert!(st.seen.iter().all(|&(m, r)| fetch(&m, &old, &new) != Fetch::Torn && r == POOL.0));
 }
 
-/// The must-fix: the head write refused after the tail went in used to put
-/// back only the first byte, leaving the new `rel32` under the old head.
 #[test]
 fn a_refused_head_write_puts_all_five_old_bytes_back() {
     let old = [0x0f, 0x1f, 0x44, 0, 0];

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The typed kernel object caches at boot: the TLB per-space record is
-//! allocated, the TCP table's source is registered, and with
-//! `MM_PRELOAD_CACHES` every boot cache is filled and sealed.
+//! Boot object caches. `MM_PRELOAD_CACHES` fills and seals them.
 
 use azos_mm::cache::{Cache, PRELOAD};
 use azos_net::tcp::ConnArray;
@@ -39,7 +37,6 @@ pub(crate) fn init() {
     }
 }
 
-/// Every boot cache is filled and sealed.
 #[cfg(feature = "ktest")]
 pub(crate) fn all_sealed() -> bool {
     azos_mm::cache::spaces_sealed()

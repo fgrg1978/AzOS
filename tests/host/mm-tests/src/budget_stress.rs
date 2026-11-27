@@ -1,21 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The two budget ledgers of `crates/core/mm/src/budget.rs` (`PageBudget`,
-//! `KmemBudget`) under stress, on the real file pulled with `#[path]`:
-//!
-//!  * `all_or_nothing`: a refusal leaves EVERY number as it was;
-//!  * `saturating`: the limits of the integer types, and a model check of
-//!    long random sequences against plain `u64` arithmetic;
-//!  * `harts`: several threads on one budget, the exact sum at the end;
-//!  * `hysteresis`: the level does not flap at a watermark;
-//!  * `locked_rt`: locked and real-time Domains never enter reclaim, and a
-//!    promised restore is never refused.
-//!
-//! The charge-site table (every charge has its discharge) is in
-//! `tests/host/syscall-tests/src/budget_sites.rs`.
-//! No loom: the workspace does not vendor it, so the races are std threads
-//! released together by a barrier over many short rounds (one long round let
-//! the first thread take most of the headroom, see `budget_tests`).
+//! `PageBudget` and `KmemBudget` under stress. No loom, so the races are std threads released together by a barrier, in short rounds.
 
 use super::budget::{
     growth_pool, pressure_after, set_growth_pool, watermarks_for, Granted, KmemBudget, KmemClass, NoStorm,

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// Trap frame, cause codes, and dispatch.
 /// `trap_entry.S` saves a `TrapFrame`, calls `trap_handler`, then `sret`s.
 
 pub type RegVal = u64;
@@ -30,7 +29,7 @@ pub const INT_GUEST_EXTERNAL_S: usize = 12;
 /// Sscofpmf: a counter's overflow (LCOFI), the profiler's sampling counter.
 pub const INT_LCOF_S: usize = 13;
 
-/// Must match `trap_entry*.S`. 32 regs + 4 CSRs = 288 bytes.
+/// Layout `trap_entry*.S` shares. 32 regs + 4 CSRs.
 #[repr(C)]
 pub struct TrapFrame {
     pub regs: [RegVal; 32], // x0 is never saved; the slot holds the frame tag
@@ -40,7 +39,6 @@ pub struct TrapFrame {
     pub stval: RegVal,
 }
 
-/// What a system call reads from and writes to the frame.
 impl azos_arch_api::SyscallFrame for TrapFrame {
     #[inline]
     fn pc(&self) -> u64 {
@@ -70,8 +68,7 @@ impl azos_arch_api::SyscallFrame for TrapFrame {
         self.regs[10] = v as _;
     }
 
-    /// `sepc` is left at the `ecall`. Nothing is mapped in the top 4 bytes,
-    /// so wrapping past the end cannot hide a real `ecall`.
+    /// `sepc` stays on the `ecall`. Nothing is mapped in the top 4 bytes, so wrap cannot hide one.
     #[inline]
     fn skip_syscall(&mut self) {
         self.sepc = self.sepc.wrapping_add(4);
@@ -80,19 +77,16 @@ impl azos_arch_api::SyscallFrame for TrapFrame {
 
 const _: () = assert!(core::mem::size_of::<TrapFrame>() == 288);
 
-// `trap_entry.S` derives TF_SP as the offset of `regs` plus 2 * 8. That holds
-// only if `regs` starts the struct; the other offsets are injected from here.
+// `trap_entry.S` derives TF_SP as offset of `regs` plus 16, so `regs` must lead.
 const _: () = assert!(core::mem::offset_of!(TrapFrame, regs) == 0);
 
-/// Native U-mode tag in `regs[0]` (x0 is never saved). `trap_entry.S` takes
-/// the lean path only when `scause` equals this, the ecall-from-U cause.
+/// Tag in `regs[0]`. `trap_entry.S` takes the lean path only when `scause` equals this.
 pub const FRAME_TAG_NATIVE: u64 = TRAP_ECALL_FROM_U as u64;
 /// Linux-personality tag: no cause equals it, so every trap does a full save.
 pub const FRAME_TAG_FULL: u64 = 0;
 /// `regs[]` indices the native path leaves zero: t0–t2, a7, t3–t6.
 pub const SYSCALL_CLOBBERED: [usize; 8] = [5, 6, 7, 17, 28, 29, 30, 31];
 
-/// Human-readable name of a trap cause.
 pub fn cause_str(cause: usize) -> &'static str {
     if cause & INTERRUPT_BIT != 0 {
         match cause & !INTERRUPT_BIT {

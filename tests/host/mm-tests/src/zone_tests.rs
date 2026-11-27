@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the type zones of physical frames, `crates/core/mm/src/zone.rs`
-//! and the zoned path of `pmm.rs` (Kconfig `PMM_TYPE_ZONES`; the host always
-//! runs with the zones on). The property: a frame that held a type never
-//! comes back as another.
+//! A frame that held a type never comes back as another.
 //!
-//! Canary `zone-share-canary` (pmm.rs `zone_free`): a freed zoned frame loses
-//! its tag and goes to the buddy lists, so the cross-type rows go red; the
-//! rows that only use one zone stay green, which is what makes the first kind
-//! discriminate.
+//! Canary `zone-share-canary` (pmm.rs `zone_free`): a freed zoned frame loses its tag and goes to the buddy lists, so the cross-type rows go red. Rows that only use one zone stay green.
 
 use super::{addr::PhysAddr, frame::*, pmm, zone::*};
 use azos_arch::mmu::PAGE_SIZE;
@@ -38,7 +32,6 @@ fn init() {
 
 fn take(z: Zone) -> PhysAddr { pmm::alloc_page_zone(z).expect("the arena has free frames") }
 
-/// Every general page the allocator will give, then back; the pages seen.
 fn drain_general() -> Vec<usize> {
     let mut v = Vec::new();
     while let Ok(p) = pmm::alloc_page() { v.push(p.as_usize()); }
@@ -60,8 +53,6 @@ fn a_freed_page_table_frame_is_never_handed_out_as_a_general_page() {
     assert_eq!(all.len(), free0 - 1, "every other free frame was given");
 }
 
-/// The same row on the descriptor: the frame is tagged and held by its zone,
-/// not free, and the zone reports it.
 #[test]
 fn a_freed_zoned_frame_stays_tagged_and_on_its_zone_list() {
     let _g = serial();
@@ -75,7 +66,6 @@ fn a_freed_zoned_frame_stays_tagged_and_on_its_zone_list() {
     assert_eq!(pmm::zone_pages(Zone::PageTable), (1, 1));
 }
 
-/// A zone reuses what it freed, zeroed.
 #[test]
 fn a_zone_takes_its_own_frame_back_zeroed() {
     let _g = serial();
@@ -91,7 +81,6 @@ fn a_zone_takes_its_own_frame_back_zeroed() {
     assert_eq!(pmm::zone_pages(Zone::Ring), (0, 1), "reuse is not growth");
 }
 
-/// A frame never moves between zones either.
 #[test]
 fn a_frame_never_moves_from_one_zone_to_another() {
     let _g = serial();
@@ -105,9 +94,6 @@ fn a_frame_never_moves_from_one_zone_to_another() {
     assert_eq!(take(Zone::Ring), ring);
 }
 
-/// With the buddy lists dry a general allocation refuses while a zone still
-/// serves its own frame: the sequestering is what keeps it from the general
-/// pool, and also what keeps it available to its type.
 #[test]
 fn a_zone_serves_its_free_frame_while_the_general_pool_is_dry() {
     let _g = serial();
@@ -121,7 +107,6 @@ fn a_zone_serves_its_free_frame_while_the_general_pool_is_dry() {
     for p in all { pmm::free_page(PhysAddr::new(p)).unwrap(); }
 }
 
-/// Exhaustion is a refusal, never a panic, and gives back cleanly.
 #[test]
 fn zone_exhaustion_is_a_refusal_and_frees_make_room() {
     let _g = serial();
@@ -139,7 +124,6 @@ fn zone_exhaustion_is_a_refusal_and_frees_make_room() {
     assert!(pmm::alloc_page_zone(Zone::PageTable).is_ok(), "the zone can");
 }
 
-/// A zoned frame on its list is free: freeing it again is a double free.
 #[test]
 fn a_zoned_frame_cannot_be_freed_twice() {
     let _g = serial();
@@ -150,7 +134,6 @@ fn a_zoned_frame_cannot_be_freed_twice() {
     assert_eq!(pmm::zone_pages(Zone::PageTable), (1, 1));
 }
 
-/// A second `init` forgets the zones with the descriptors.
 #[test]
 fn init_forgets_the_zones() {
     let _g = serial();
@@ -162,16 +145,12 @@ fn init_forgets_the_zones() {
     assert_eq!(pmm::frame_zone(a.as_usize()), None);
 }
 
-// ---- the list under the bound (zone.rs, over a fixture table) ----
-
 fn table(n: usize) -> FrameTable {
     let descs: &'static mut [FrameDesc] =
         Vec::from_iter((0..n).map(|_| FrameDesc::new(F_ALLOCATED))).leak();
     unsafe { FrameTable::new(descs.as_ptr(), Pfn(0), n) }
 }
 
-/// `PMM_ZONE_MAX_PAGES`: a zone at its bound refuses a new frame but not
-/// the reuse of one it holds; a failed allocation gives its place back.
 #[test]
 fn a_bounded_zone_refuses_growth_and_still_reuses() {
     let t = table(8);
@@ -191,7 +170,6 @@ fn a_bounded_zone_refuses_growth_and_still_reuses() {
     assert!(l.grow(0) && l.grow(0) && l.grow(0), "0 is no bound");
 }
 
-/// The tag round trip, and the values no zone has.
 #[test]
 fn zone_tags_round_trip_and_zero_is_no_zone() {
     for z in Zone::ALL { assert_eq!(Zone::of_tag(z.tag()), Some(z)); assert_eq!(Zone::ALL[z.index()], z); }

@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's side of the resident monitor (VIRT_SPLIT / Kconfig
-//! HYP_MONITOR): the monitor blob `.incbin`'d into the `.hyp` section, and the
-//! boot probe that proves it is up. The EL2 code itself is a separate image
-//! (`crates/core/hyp-mon`); the kernel only starts it (the trampoline branch
-//! in `arch/aarch64/src/mmu/boot.rs`) and talks to it over the ABI.
-//!
+//! Resident monitor blob in `.hyp`. The kernel starts it and talks over the ABI.
 //! The blob variant is chosen by feature so a gate canary that removes one
-//! monitor mechanism links a differently-built monitor and turns one row red.
+//! mechanism links a different monitor.
 
 use azos_records::kprintln;
 use azos_hyp_api::{
@@ -15,11 +10,7 @@ use azos_hyp_api::{
     CALL_KEY_ROOT_SET, CALL_LOCK_KERNEL_IMAGE, CALL_LOCK_RO_DATA, CALL_PIN, CALL_PROBE, CALL_PT_LOCK_POOL, CALL_PT_SET, CALL_TEXT_PATCH, INVARIANT_NAMES, KEY_LEN, KEY_ROOTS, LOCK_RAM_MAX, OK, PIN_FGT, PT_POOL_PAGES_MAX, RACED, TEXT_SITES_MAX,
 };
 
-// The blob, placed in `.hyp` (a non-exec `alloc` section the linker keeps out
-// of the kernel's text/rodata ranges). `_hyp_blob_start` is the monitor's
-// entry; the trampoline branches to it. One `.incbin` per build variant. The
-// unused `include_bytes!` puts the blob in rustc's dep-info, which an `.incbin`
-// does not, so cargo relinks the kernel when the monitor changes.
+// `.hyp` is non-exec and outside the kernel text. `include_bytes!` is only so cargo relinks when the blob changes. `.incbin` does not.
 macro_rules! hyp_blob {
     ($file:literal) => {
         const _: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), $file));

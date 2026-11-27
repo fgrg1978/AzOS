@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! aarch64 [`SpinWait`]: LSE `CAS*` / `SWP*` (Kconfig `A64_LSE`), and
-//! `SEVL`/`WFE`/`LDAXR` for the wait (`WFET` under `A64_WFXT`).
-//!
-//! The probe is `ID_AA64ISAR0_EL1.Atomic` (no execution probe). Each probe
-//! CAS is linked as a `b` to an LDAXR/STXR loop and rewritten once, on the
-//! boot CPU before any secondary runs, to the `cas*` encoded with the
-//! site's own registers. Both are one 32-bit instruction. A wrong claim
-//! (the `spin-ext-claim` canary on a Cortex-A53) is Undefined at the first
-//! lock after the patch.
+//! Probe is `ID_AA64ISAR0_EL1.Atomic`. Each site is linked as `b` to an LL/SC loop and patched once, on the boot CPU.
+//! A wrong claim (the `spin-ext-claim` canary on a Cortex-A53) is Undefined at the first lock after the patch.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use azos_arch_api::isa::{aarch64 as policy, ExtPolicy};
@@ -17,10 +10,7 @@ use azos_arch_api::spin::SITE_KEY_CAS;
 use azos_arch_api::spin::SITE_KIND_A64_ALT;
 use azos_arch_api::{CasOrder, SpinWait};
 
-/// The probe's verdict: the boot patcher's input (no lock path reads it).
 static LSE_ON: AtomicBool = AtomicBool::new(false);
-
-/// LSE CAS in use on this boot once the boot patch has run.
 pub fn lse_on() -> bool {
     match policy::LSE {
         ExtPolicy::Never => false,
@@ -29,25 +19,19 @@ pub fn lse_on() -> bool {
     }
 }
 
-/// Boot, the boot CPU, before the secondaries: `lse` is the ID register's
-/// answer (or a canary's forced claim). Returns what the boot patch makes
-/// the lock paths use.
+/// Boot CPU, before the secondaries. `lse` is the ID register, or a canary's forced claim.
 pub fn select(lse: bool) -> bool {
     let on = policy::LSE.gate(lse);
     LSE_ON.store(on, Ordering::Relaxed);
     lse_on()
 }
 
-/// `require`: `cas{,a,l,al}` inline (32-bit `w` or 64-bit `x` registers);
-/// the first register holds the compare value in and the old value out.
-/// The asm is `cfg(target_arch = "aarch64")` (the crate's rule, lib.rs):
-/// on the workspace's other targets every method is the trait's fallback.
+/// Compare value in, old value out, in the same register.
 #[cfg(target_arch = "aarch64")]
 macro_rules! cas {
     ($insn:expr, $r:literal, $ty:ty, $a:expr, $cur:expr, $new:expr) => {{
         let mut old: $ty = $cur;
-        // SAFETY: `$a` is a valid, aligned atomic word (a reference); LSE
-        // is `require` (+lse codegen; a core without it is refused).
+        // SAFETY: `$a` is a valid, aligned atomic word. LSE is `require`.
         unsafe {
             core::arch::asm!(
                 ".arch_extension lse",
@@ -62,16 +46,12 @@ macro_rules! cas {
     }};
 }
 
-/// `probe`: one boot-once CAS site. Linked `b` to the LL/SC loop after the
-/// function; the table entry carries the `cas*` the assembler encoded with
-/// this site's registers and 0 (the linked word is a branch).
+/// Linked `b` to the LL/SC loop. The table entry is the `cas*` for this site's registers.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 macro_rules! cas_site {
     ($ld:expr, $st:expr, $insn:expr, $r:literal, $ty:ty, $a:expr, $cur:expr, $new:expr) => {{
         let mut old: $ty = $cur;
-        // SAFETY: `$a` is a valid, aligned atomic word (a reference). The
-        // linked form is the LL/SC loop, correct on every core; the boot
-        // writes the `cas*` only when ID_AA64ISAR0_EL1 reports LSE.
+        // SAFETY: `$a` is a valid, aligned atomic word. The linked form is LL/SC on every core.
         unsafe {
             core::arch::asm!(
                 "2: b 4f",
@@ -110,8 +90,7 @@ macro_rules! cas_site {
     }};
 }
 
-/// `require`: `swp{,a,l,al}` inline (`SWP Rs, Rt, [Xn]`: stores `new`,
-/// loads the old value).
+/// `SWP` stores `new` and returns the old value.
 #[cfg(target_arch = "aarch64")]
 macro_rules! swp {
     ($insn:expr, $r:literal, $ty:ty, $a:expr, $new:expr) => {{
@@ -131,16 +110,12 @@ macro_rules! swp {
     }};
 }
 
-/// `probe`: one boot-once SWP site, linked `b` to an LL/SC exchange loop
-/// after the function; the table entry carries the `swp*` the assembler
-/// encoded with this site's registers.
+/// Linked `b` to an LL/SC exchange. The table entry is the `swp*` for this site.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 macro_rules! swp_site {
     ($ld:expr, $st:expr, $insn:expr, $r:literal, $ty:ty, $a:expr, $new:expr) => {{
         let old: $ty;
-        // SAFETY: `$a` is a valid, aligned atomic word. The linked form is
-        // the LL/SC loop, correct on every core; the boot writes the `swp*`
-        // only when ID_AA64ISAR0_EL1 reports LSE.
+        // SAFETY: `$a` is a valid, aligned atomic word. The linked form is LL/SC on every core.
         unsafe {
             core::arch::asm!(
                 "2: b 4f",
@@ -173,8 +148,7 @@ macro_rules! swp_site {
     }};
 }
 
-/// One exchange by policy and order: `Some(old)` from the LSE paths,
-/// `None` for the compiler's LL/SC.
+/// `None` means the compiler's LL/SC.
 #[cfg(target_arch = "aarch64")]
 macro_rules! swp_by_policy {
     ($r:literal, $ty:ty, $a:expr, $new:expr, $order:expr) => {{
@@ -197,8 +171,7 @@ macro_rules! swp_by_policy {
     }};
 }
 
-/// One CAS by policy and order: `Some(old)` from the LSE paths, `None` for
-/// the compiler's LL/SC.
+/// `None` means the compiler's LL/SC.
 #[cfg(target_arch = "aarch64")]
 macro_rules! cas_by_policy {
     ($r:literal, $ty:ty, $a:expr, $cur:expr, $new:expr, $order:expr) => {{
@@ -258,17 +231,11 @@ impl SpinWait for crate::api_impl::Aarch64 {
         a.swap(new, order.success())
     }
 
-    /// The swap (an LSE probe site, `SWPA` inline under `require`, an
-    /// LDAXR/STXR loop under `n`) and `cbnz` to a `bl
-    /// azos_spin_tas_tramp32` placed after the function. The trampoline
-    /// saves every caller-saved register, so the site clobbers only x30,
-    /// the swap's result and the store-exclusive status.
+    /// The trampoline saves every caller-saved register, so this clobbers only x30.
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
     #[inline(always)]
     fn tas_acquire32(&self, a: &AtomicU32) {
-        // SAFETY (all three): `a` is a valid, aligned atomic word (in x9).
-        // The slow path's trampoline preserves every register but x30 and
-        // keeps sp 16-aligned; it uses the stack (no `nostack`).
+        // SAFETY: `a` is a valid, aligned atomic word in x9. The trampoline keeps sp 16-aligned and uses the stack.
         match policy::LSE {
             ExtPolicy::Require => unsafe {
                 core::arch::asm!(
@@ -286,11 +253,7 @@ impl SpinWait for crate::api_impl::Aarch64 {
                     out("x30") _,
                 );
             },
-            // The swap is a boot-once site: linked `bl` to the one shared
-            // LL/SC exchange (`azos_spin_swpa_llsc32`: x9 in, w10 out,
-            // x16/x17 scratch), rewritten to `swpa ..., w10, [x9]` when
-            // ID_AA64ISAR0_EL1 reports LSE. One word per site: no per-site
-            // fallback loop in the text.
+            // Linked `bl` to `azos_spin_swpa_llsc32` (x9 in, w10 out). Rewritten to `swpa` when the ID register reports LSE.
             ExtPolicy::Probe => unsafe {
                 core::arch::asm!(
                     "2: bl azos_spin_swpa_llsc32",
@@ -340,18 +303,11 @@ impl SpinWait for crate::api_impl::Aarch64 {
         }
     }
 
-    /// The queued lock's fast path: `fetch_or(1)` (Acquire), w10 the old
-    /// word. LSE `LDSETA` inline under `require`; an LSE probe site under
-    /// `probe`, linked `bl` to the one shared LL/SC form
-    /// (`azos_spin_ldseta_llsc32`) and rewritten to `ldseta` at boot; an
-    /// inline LDAXR/ORR/STXR loop under `n`. Then `cbnz` to the same `bl
-    /// azos_spin_tas_tramp32` as `tas_acquire32`, which hands x9 and w10 to
-    /// the slow half.
+    /// `fetch_or(1)` into w10, then the same trampoline as `tas_acquire32`.
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
     #[inline(always)]
     fn qlock_acquire32(&self, a: &AtomicU32) {
-        // SAFETY (all three): as `tas_acquire32`; the trampoline reads x9
-        // and x10.
+        // SAFETY: as `tas_acquire32`. The trampoline reads x9 and x10.
         match policy::LSE {
             ExtPolicy::Require => unsafe {
                 core::arch::asm!(
@@ -423,8 +379,7 @@ impl SpinWait for crate::api_impl::Aarch64 {
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn unlock_low_byte32(&self, a: &AtomicU32) {
-        // SAFETY: `a` is a valid, aligned word; byte 0 is its low byte
-        // (little-endian). Not `nomem`: a compiler barrier as well.
+        // SAFETY: `a` is a valid, aligned word. Byte 0 is its low byte. Not `nomem`: a compiler barrier too.
         unsafe {
             core::arch::asm!(
                 "stlrb wzr, [{p}]",
@@ -438,19 +393,12 @@ impl SpinWait for crate::api_impl::Aarch64 {
         key == SITE_KEY_CAS && matches!(policy::LSE, ExtPolicy::Probe) && LSE_ON.load(Ordering::Relaxed)
     }
 
-    /// `SEVL; WFE` empties the event register, `LDAXR` arms the exclusive
-    /// monitor on the word, and the second `WFE` sleeps until a wake-up
-    /// event: another observer's store clearing the monitor, a SEV, the
-    /// generic timer's event stream if enabled, or an interrupt PSTATE does
-    /// not mask (under `lock_irqsave` only the store wakes it, which is the
-    /// release this waits for). Linux arm64's `__cmpwait`.
+    /// `SEVL; WFE` then `LDAXR` arms the monitor. The second `WFE` sleeps until a store clears it.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn wait_hint32(&self, a: &AtomicU32, expected: u32) {
         if crate::ext::wfxt::wfxt_on() {
-            // FEAT_WFxT: the second wait is `WFET` (`msr S0_3_C1_C0_0, Xt`,
-            // so no assembler feature is needed), ending at the deadline
-            // too. SAFETY: as below; WFET exists (`wfxt_on`).
+            // `msr S0_3_C1_C0_0` is `WFET`, so no assembler feature is needed. SAFETY: as below. WFET exists (`wfxt_on`).
             let dl = crate::ext::wfxt::deadline(crate::sysregs::read_cntvct_el0(), policy::WFET_TICKS);
             unsafe {
                 core::arch::asm!(
@@ -470,8 +418,7 @@ impl SpinWait for crate::api_impl::Aarch64 {
             }
             return;
         }
-        // SAFETY: `a` is a valid, aligned word; the monitor left armed is
-        // harmless (the next exclusive or exception clears it).
+        // SAFETY: `a` is a valid, aligned word. A monitor left armed is cleared by the next exclusive or exception.
         unsafe {
             core::arch::asm!(
                 "sevl",
@@ -532,19 +479,14 @@ impl SpinWait for crate::api_impl::Aarch64 {
     }
 }
 
-/// [`SpinWait::tas_acquire32`]'s contended half for this ISA, called by the
-/// trampoline below with the word in x0 and, for
-/// [`SpinWait::qlock_acquire32`] (Kconfig `SPINLOCK_IMPL` = mcs), the old
-/// word in w1.
+/// Contended half. The word is in x0 and, for the queued lock, the old word in w1.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[no_mangle]
 extern "C" fn azos_spin_tas_slow32(a: &AtomicU32, old: u32) {
     azos_arch_api::spin::lock_slow32(&crate::api_impl::AARCH64, a, old)
 }
 
-// `azos_spin_swpa_llsc32`: the linked form of every `tas_acquire32` probe
-// site, `swpa 1, w10, [x9]` on any core: an LDAXR/STXR loop. Clobbers only
-// w10 (the old value), x16, x17.
+// Linked form of every `tas_acquire32` probe site. Clobbers w10, x16, x17.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 core::arch::global_asm!(
     ".pushsection .text.azos_spin_swpa_llsc32, \"ax\"",
@@ -559,9 +501,7 @@ core::arch::global_asm!(
     ".popsection",
 );
 
-// `azos_spin_ldseta_llsc32`: the linked form of every `qlock_acquire32`
-// probe site, `ldseta 1, w10, [x9]` on any core: an LDAXR/ORR/STXR loop.
-// Clobbers only w10 (the old value), x16, x17.
+// Linked form of every `qlock_acquire32` probe site. Clobbers w10, x16, x17.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 core::arch::global_asm!(
     ".pushsection .text.azos_spin_ldseta_llsc32, \"ax\"",
@@ -576,11 +516,7 @@ core::arch::global_asm!(
     ".popsection",
 );
 
-// `azos_spin_tas_tramp32`: entered by `bl` with the word in x9; saves x0-x18
-// and x30 (every caller-saved integer register; the kernel is soft-float),
-// calls `azos_spin_tas_slow32(x9, w10)` (w10: the queued lock's old
-// word), restores them and returns. 160 bytes of
-// stack, 16-aligned.
+// Soft-float, so saving x0-x18 and x30 is every caller-saved integer. 160 bytes, 16-aligned.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 core::arch::global_asm!(
     ".pushsection .text.azos_spin_tas_tramp32, \"ax\"",

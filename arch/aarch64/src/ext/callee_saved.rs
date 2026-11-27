@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The words `context_switch.S` keeps per task between `sp` and `pc`.
-//! Pure data, so the host suite can pin its layout.
+//! Words `context_switch.S` keeps between `sp` and `pc`.
 
-/// `x19..x28` and `x29` (the frame pointer), AAPCS64's callee-saved
-/// integer set.
 #[repr(C)]
 #[derive(Default)]
 pub struct CalleeSaved {
@@ -19,20 +16,17 @@ pub struct CalleeSaved {
     pub x27: u64,
     pub x28: u64,
     pub x29: u64,
-    /// `d8..d15`, the old context's dead FP words (canary only).
+    /// Dead FP words, canary only.
     #[cfg(feature = "switch-fp-words-canary")]
     pub d8_d15: [u64; 8],
 }
 
-/// Bytes of the switch context's callee-saved words: eleven integer
-/// registers and nothing else.
 pub const CALLEE_SAVED_BYTES: usize = 11 * 8;
 
 #[cfg(not(feature = "switch-fp-words-canary"))]
 const _: () = assert!(core::mem::size_of::<CalleeSaved>() == CALLEE_SAVED_BYTES);
 
-// `context_switch.S` moves x19..x28 with `stp`/`ldp`, one instruction per
-// register pair at `[base, base + 8]`.
+// `context_switch.S` pairs these with `stp`/`ldp` at `[base, base + 8]`.
 const _: () = {
     macro_rules! assert_adjacent {
         ($a:ident, $b:ident) => {

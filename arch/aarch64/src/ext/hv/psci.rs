@@ -1,71 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! PSCI and SMCCC as a guest sees them: emulated, never re-issued.
-//!
-//! Two PSCI paths exist on aarch64 and they must not be mixed up:
-//!
-//! * [`super::stub`] (the **host's**): the kernel itself, running at EL1 over
-//!   the resident EL2 stub, calls PSCI with `HVC` and the stub forwards the
-//!   call as `SMC #0` to the firmware. That is how the host powers its own
-//!   CPUs on and off. It stays as it is.
-//! * this module (the **guest's**): a guest's `HVC` or `SMC` is a trap taken
-//!   while its vCPU ran ([`super::decode_esr`] says `Hypercall`), and it is
-//!   answered here from the state of the VM's vCPUs. It never reaches the
-//!   firmware: forwarding it would power physical CPUs on behalf of a guest
-//!   that only owns virtual ones, and `SYSTEM_OFF` would power the machine
-//!   off.
-//!
-//! [`call`] takes the function id and `x1`-`x3` of the trap, the vCPU that
-//! made it and the VM's [`CpuSet`] (shared by the VM's vCPU threads: the VM
-//! holds it under one lock), and answers with the value for the guest's `x0`
-//! and an [`Effect`] for the vCPU loop to carry out:
-//!
-//! | effect | the loop |
-//! |--------|----------|
-//! | [`Effect::Start`] | creates the target's `GuestCtx` (`entry_pc` = `entry`, `entry_arg` = `context`: the guest sees it in `x0`), starts its thread, and calls [`CpuSet::entered`] on its first entry; a start that fails calls [`CpuSet::ended`] and replaces `x0` with [`ret::INTERNAL_FAILURE`] |
-//! | [`Effect::Standby`] | parks like a `wfi` exit, then returns to the guest |
-//! | [`Effect::CpuOff`] | ends the caller's thread (`Stopped`); the call does not return |
-//! | [`Effect::SystemOff`], [`Effect::SystemReset`] | ends the guest through the monitor (`fault::SHUTDOWN`'s path: vmmd tears the VM down, or builds it again for a reset) |
-//!
-//! For an `SMC` trapped to EL2 `ELR_EL2` still points at the `SMC`: the
-//! entry steps the guest past it (4 bytes) before it resumes; for an `HVC` the
-//! preferred return address is already the next instruction.
-//!
-//! # Contract with the entry code and the guest's device tree
-//!
-//! A vCPU's MPIDR is [`mpidr_of`]`(index)`: `VMPIDR_EL2` is programmed with it
-//! before the first entry, the guest's device tree names the CPUs by it
-//! (`reg = <index>`), and `CPU_ON` / `AFFINITY_INFO` take it back with
-//! [`index_of`]. The device tree's PSCI node says `method = "hvc"` (or
-//! `"smc"`: both reach [`call`]) and `compatible = "arm,psci-1.0"`.
-//!
-//! # What is answered
-//!
-//! PSCI 1.1 over SMCCC 1.1, a flat set of single-thread CPUs (affinity level
-//! 0 only, no clusters). `PSCI_VERSION`, `CPU_SUSPEND` (the standby state
-//! only: it behaves as `wfi`; a power-down state is refused), `CPU_OFF`,
-//! `CPU_ON`, `AFFINITY_INFO`, `MIGRATE_INFO_TYPE` (2: no Trusted OS to
-//! migrate), `SYSTEM_OFF`, `SYSTEM_RESET`, `PSCI_FEATURES`, `SMCCC_VERSION`
-//! and `SMCCC_ARCH_FEATURES`. Everything else is `NOT_SUPPORTED`, and
-//! `PSCI_FEATURES` / `SMCCC_ARCH_FEATURES` say so for it, so a guest probes
-//! instead of guessing (no vulnerability workaround is offered: the host's
-//! own mitigations are not the guest's to configure).
+//! Guest PSCI is emulated here and never forwarded: forwarding would power physical CPUs, and `SYSTEM_OFF` would power the machine off.
+//! For an `SMC` trapped to EL2, `ELR_EL2` still points at the instruction. An `HVC`'s preferred return is already the next one. Affinity level 0 only.
 
-/// Most vCPUs one VM can have here: the MPIDR carries the index in `Aff0`,
-/// and the GICv3 range-selector form of an SGI target list covers 16 CPUs of
-/// an `Aff0` group.
+/// The MPIDR carries the index in `Aff0`, and a GICv3 SGI target list covers 16 CPUs of an `Aff0` group.
 pub const MAX_VCPUS: usize = 16;
 
 /// `SMCCC_VERSION` (SMC32 fast call, owner 0, function 0).
 pub const SMCCC_VERSION: u32 = 0x8000_0000;
 /// `SMCCC_ARCH_FEATURES` (owner 0, function 1).
 pub const SMCCC_ARCH_FEATURES: u32 = 0x8000_0001;
-/// The SMCCC version answered: 1.1.
 pub const SMCCC_VERSION_1_1: u64 = 0x0001_0001;
-/// The PSCI version answered: 1.1.
 pub const PSCI_VERSION_1_1: u64 = 0x0001_0001;
 
-/// PSCI function numbers (the low bits of a fid of owner 4).
 pub mod func {
     pub const VERSION: u32 = 0;
     pub const CPU_SUSPEND: u32 = 1;
@@ -90,7 +37,6 @@ pub mod ret {
     pub const INVALID_ADDRESS: i32 = -9;
 }
 
-/// What `AFFINITY_INFO` returns for a CPU that is on / off / being turned on.
 pub mod affinity {
     pub const ON: u64 = 0;
     pub const OFF: u64 = 1;
@@ -122,7 +68,6 @@ pub const fn index_of(mpidr: u64, count: usize) -> Option<usize> {
     Some(aff as usize)
 }
 
-/// Where one vCPU is in its power life.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CpuState {
     /// No thread runs it: never started, `CPU_OFF`, ended, or the VM shut down.
@@ -141,8 +86,7 @@ pub struct CpuSet {
 }
 
 impl CpuSet {
-    /// `n` vCPUs (clamped to 1..=[`MAX_VCPUS`]), all off: the boot vCPU is
-    /// marked with [`CpuSet::boot`] when the monitor starts it.
+    /// Clamped to 1..=`MAX_VCPUS`, all off. The monitor marks the boot vCPU with `boot`.
     pub const fn new(n: usize) -> CpuSet {
         let n = if n < 1 { 1 } else if n > MAX_VCPUS { MAX_VCPUS } else { n };
         CpuSet { n: n as u8, st: [CpuState::Off; MAX_VCPUS] }
@@ -156,23 +100,21 @@ impl CpuSet {
         if index < self.n as usize { Some(self.st[index]) } else { None }
     }
 
-    /// The monitor started vCPU `index` itself (the boot CPU), not through
-    /// `CPU_ON`.
+    /// The monitor started this vCPU itself, not through `CPU_ON`.
     pub fn boot(&mut self, index: usize) {
         if index < self.count() {
             self.st[index] = CpuState::On;
         }
     }
 
-    /// The thread of vCPU `index` made its first entry after a `CPU_ON`.
+    /// First entry after a `CPU_ON`.
     pub fn entered(&mut self, index: usize) {
         if index < self.count() && self.st[index] == CpuState::OnPending {
             self.st[index] = CpuState::On;
         }
     }
 
-    /// The thread of vCPU `index` ended, whatever the cause (a stop, a
-    /// fault, a start that failed).
+    /// A stop, a fault, or a start that failed.
     pub fn ended(&mut self, index: usize) {
         if index < self.count() {
             self.st[index] = CpuState::Off;
@@ -188,19 +130,13 @@ impl CpuSet {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     None,
-    /// Start vCPU `index` at `entry` with `context` in `x0` (`CPU_ON`).
     Start { index: u8, entry: u64, context: u64 },
-    /// Wait for an interrupt like a `wfi`, then return (`CPU_SUSPEND`, standby).
     Standby,
-    /// End the calling vCPU (`CPU_OFF`).
     CpuOff,
-    /// End the guest (`SYSTEM_OFF`).
     SystemOff,
-    /// End the guest to build it again (`SYSTEM_RESET`).
     SystemReset,
 }
 
-/// The answer to one call.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Reply {
     pub x0: u64,
@@ -219,7 +155,6 @@ const fn code(c: i32, wide: bool) -> u64 {
     if wide { c as i64 as u64 } else { c as u32 as u64 }
 }
 
-/// What a function id names.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Fid {
     /// Owner 0 (Arm architecture), function number.
@@ -245,9 +180,7 @@ const fn parse(fid: u32) -> Fid {
     }
 }
 
-/// Does this ISA's guest PSCI answer `fid` (what `PSCI_FEATURES` and
-/// `SMCCC_ARCH_FEATURES` report)? The SMC64 forms exist for the functions
-/// that carry an address or a register-wide argument.
+/// SMC64 exists only for functions that carry an address or a register-wide argument.
 const fn psci_implemented(num: u32, wide: bool) -> bool {
     match num {
         func::CPU_SUSPEND | func::CPU_ON | func::AFFINITY_INFO => true,
@@ -261,8 +194,7 @@ const fn psci_implemented(num: u32, wide: bool) -> bool {
     }
 }
 
-/// Answer the `HVC`/`SMC` of vCPU `caller` with function id `fid` and
-/// arguments `x[0..3] = x1..x3`.
+/// Answer vCPU `caller`'s `HVC`/`SMC`. `x[0..3]` are `x1..x3`.
 pub fn call(set: &mut CpuSet, caller: usize, fid: u32, x: [u64; 3]) -> Reply {
     match parse(fid) {
         Fid::Arch(n) => Reply::value(arch(n, x[0] as u32)),
@@ -286,8 +218,7 @@ fn psci(set: &mut CpuSet, caller: usize, num: u32, wide: bool, x: [u64; 3]) -> R
     if !psci_implemented(num, wide) {
         return Reply::value(code(ret::NOT_SUPPORTED, wide));
     }
-    // Canary: the call goes to the firmware as the host's own SMC would; the
-    // monitor sees no effect, so no vCPU starts and no guest ends.
+    // Canary: the call goes to the firmware as the host's own SMC would. The monitor sees no effect, so no vCPU starts and no guest ends.
     if cfg!(feature = "canary-psci-forwarded") && matches!(num, func::CPU_ON | func::SYSTEM_OFF) {
         return Reply::value(code(ret::SUCCESS, wide));
     }
@@ -298,8 +229,7 @@ fn psci(set: &mut CpuSet, caller: usize, num: u32, wide: bool, x: [u64; 3]) -> R
         func::MIGRATE_INFO_TYPE => Reply::value(MIGRATE_NOT_REQUIRED),
         func::FEATURES => Reply::value(features(arg(0) as u32)),
         func::CPU_SUSPEND => {
-            // Standby behaves as `wfi`; a power-down state would lose the
-            // vCPU's context and resume it at an entry point, which this does not offer.
+            // Standby behaves as `wfi`. A power-down state would lose the vCPU's context, which this does not offer.
             if arg(0) & POWER_STATE_TYPE_DOWN != 0 {
                 Reply::value(code(ret::INVALID_PARAMETERS, wide))
             } else {
@@ -359,10 +289,7 @@ fn cpu_on(set: &mut CpuSet, wide: bool, target: u64, entry: u64, context: u64) -
     }
 }
 
-/// `PSCI_FEATURES(fid)`: 0 for a function answered here (a feature-flags
-/// word of zero: `CPU_SUSPEND` uses the original `power_state` format and no
-/// OS-initiated mode), `SMCCC_VERSION` included since a guest finds SMCCC
-/// through it; `NOT_SUPPORTED` for the rest.
+/// 0 for a function answered here (`CPU_SUSPEND` uses the original `power_state` format, no OS-initiated mode). `NOT_SUPPORTED` for the rest.
 fn features(fid: u32) -> u64 {
     let ok = match parse(fid) {
         Fid::Psci { num, wide } => psci_implemented(num, wide),

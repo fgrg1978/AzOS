@@ -1,21 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the allocator hardening (Kconfig `SLAB_HARDENED`,
-//! `ALLOC_RANDOM`): the real `slab.rs` and `buddy.rs`, pulled with `#[path]`.
-//!
-//! * Slab: a free object's link is not stored in the clear; a corrupted link,
-//!   a corrupted list head, a double free, a wild free and a broken slab-list
-//!   unlink each panic (release profile: nothing here is a `debug_assert`); a
-//!   plain slab (`HARDENED` off) does not, which is what makes these rows
-//!   discriminate. A random carve order differs per seed, repeats for the same
-//!   seed, and is a permutation of the slab's objects.
-//! * Buddy: a damaged free list panics on unlink; with a seed the list order
-//!   differs per seed and no block is lost or handed out twice. The buddy's
-//!   switches are the build's (`azos_limits`, the worktree `.config`), so its
-//!   rows return early when the build turned them off.
-//!
-//! No row calls `buddy::stir`: it moves a process-wide seed that every other
-//! row's `Buddy` would pick up.
+//! Hardened slab and buddy, the real code. A plain slab does not panic, which is what makes the rows discriminate.
+//! No row calls `buddy::stir`: it moves a process-wide seed every other row's `Buddy` would pick up.
 
 use super::buddy::{Buddy, MAX_ORDER};
 use super::frame::*;
@@ -308,8 +294,6 @@ fn allocation_stays_correct_hardened_and_randomized() {
     stress::<Rand>(0);
     stress::<RandDebug>(3);
 }
-
-// ── buddy ───────────────────────────────────────────────────────────────
 
 struct Bx { _d: Vec<FrameDesc>, t: FrameTable }
 

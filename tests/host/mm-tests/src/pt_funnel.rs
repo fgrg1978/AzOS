@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The page-table funnel (crates/core/mm/src/pt.rs) and the kernel-half pool
-//! behind it (ptpool.rs, feature `pt-pool`) and the write window that guards it
-//! (ptprot.rs, feature `pt-protection`).
-//!
-//! WHY. Every stage-1 word the kernel writes goes through one of three
-//! functions, so the monitor that makes the kernel half's tables read-only can
-//! take over from them alone. A word of the pool that is stored directly after
-//! the lock faults at stage 2 (the kernel stops); a word outside it that is sent
-//! to the monitor is refused (it is not the monitor's); a refused race loop that
-//! gives up loses a table entry. The plain functions are the stores they replace.
+//! A pool word stored directly after the lock faults at stage 2. A word outside the pool sent to the monitor is refused.
 
 use super::pt::{pt_cas, pt_set, pt_store};
 use core::sync::atomic::{AtomicU64, Ordering};

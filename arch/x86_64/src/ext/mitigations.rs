@@ -1,60 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! x86 speculative-execution mitigations, chosen by probe (Kconfig
-//! `X86_MIT_*`, config/axes/Kconfig.security): the decision is a pure function
-//! of what the CPU reports, so a wrong bit or a wrong table row is a host
-//! test failure (`tests/host/arch-tests`, which includes this file after
-//! `cpu/features.rs` under the crate's module names: it names no crate but
-//! `core` and `azos_arch_api`). Only the hardware half at the end executes
-//! `rdmsr`/`wrmsr`.
-//!
-//! **Probe, not vendor name.** A verdict is read from the architectural
-//! capability bits first: `IA32_ARCH_CAPABILITIES` (RDCL_NO, IBRS_ALL,
-//! MDS_NO, TAA_NO, GDS_NO, RFDS_NO, BHI_NO, RSBA, the *_CLEAR and *_CTRL
-//! bits), the CPUID words of Intel's leaf 7 and AMD's 0x80000008 /
-//! 0x80000021 (SPEC_CTRL, MD_CLEAR, BHI_CTRL, AutoIBRS, BTC_NO, SBPB,
-//! SRSO_NO). The family/model table is the last resort, consulted only for
-//! a bug the architecture publishes no bit for: which parts are affected
-//! at all (GDS, RFDS, Retbleed on Intel), AMD's Zen generations, Zenbleed's
-//! model ranges. The rows are the ones Linux's `cpu_vuln_blacklist` and
-//! `cpu_vuln_whitelist` carry (arch/x86/kernel/cpu/common.c).
-//!
-//! **What is mitigated here, and what is only reported.** A choice is
-//! `n` (look at nothing, do nothing: [`Verdict::Off`]), `probe` (mitigate
-//! when the CPU is affected and the tree has the mechanism, else say
-//! [`Verdict::Vulnerable`] and why), or `require` (the boot refuses a CPU
-//! left `Vulnerable`: [`Report::refusal`]). The mechanisms in the tree:
-//!
-//! * Spectre v2: eIBRS (`IA32_SPEC_CTRL.IBRS` once per CPU), AutoIBRS
-//!   (`EFER.AIBRS`), else retpoline: the kernel is built with the external
-//!   indirect-branch thunk (`-Zretpoline-external-thunk`) exactly when the
-//!   choice is `probe`; the thunk ([`super::retpoline`]) is the retpoline
-//!   sequence, and the boot patches it once to a plain `jmp` ([`ThunkMode`],
-//!   [`thunk_patch`]) when the hardware protects indirect branches. Under
-//!   `require` the kernel is built without thunks and the CPU must have
-//!   eIBRS/AutoIBRS.
-//! * BHI: `BHI_DIS_S` (`IA32_SPEC_CTRL` bit 10); retpoline covers a CPU with
-//!   no eIBRS. The software clearing loop is not in the tree.
-//! * MDS / TAA / RFDS: `verw` on the way back to ring 3 (`trap_entry.S`),
-//!   when the CPU's microcode makes it clear the buffers.
-//! * GDS: the microcode mitigation, kept enabled (`IA32_MCU_OPT_CTRL`).
-//! * Zenbleed: the `DE_CFG` chicken bit, unless the microcode is fixed.
-//! * L1TF: PTE inversion by construction. A not-present PTE this kernel
-//!   writes holds no frame address (`mmu::empty`, or `PTE_BBM_PARK`: bit 62,
-//!   address field 0), and frame 0, which such an entry names, is never
-//!   allocated.
-//! * Not in the tree, so `Vulnerable` on an affected CPU: KPTI (Meltdown),
-//!   the return thunk / IBRS-on-entry (Retbleed), safe-RET / IBPB-on-entry
-//!   (SRSO), the BHB clearing loop.
+//! Mitigations from architectural bits first. The family/model table is only for a bug with no published bit.
+//! In the tree: eIBRS or AutoIBRS else retpoline, `BHI_DIS_S` (bit 10), `verw` for MDS/TAA/RFDS, GDS left enabled, the Zenbleed `DE_CFG` bit.
+//! L1TF is PTE inversion: a not-present PTE holds no frame address, and frame 0 is never allocated. KPTI, the return thunk, safe-RET and the BHB loop are not in the tree.
 
 use azos_arch_api::isa::ExtPolicy;
 
 use crate::cpu::features::{decode_ident, CpuIdent, CpuidLeaves, Vendor};
 
-// ── MSRs and register bits ──────────────────────────────────────────────────
-
-/// IA32_SPEC_CTRL (Intel SDM Vol. 4; AMD APM 3 §3.2.9). Exists behind
-/// CPUID.(7,0):EDX[26] (Intel) or CPUID.80000008H:EBX[14] (AMD).
+/// Exists behind CPUID.(7,0):EDX[26] (Intel) or CPUID.80000008H:EBX[14] (AMD). Intel SDM Vol. 4; AMD APM 3 §3.2.9.
 pub const MSR_IA32_SPEC_CTRL: u32 = 0x48;
 pub const SPEC_CTRL_IBRS: u64 = 1 << 0;
 /// Intel's BHI_DIS_S, behind CPUID.(7,2):EDX[4].
@@ -121,7 +75,6 @@ const fn has(word: u32, b: u32) -> bool {
     word & (1 << b) != 0
 }
 
-// ── The probe ───────────────────────────────────────────────────────────────
 
 /// Everything the decision reads, as plain values: one snapshot per boot CPU.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -225,7 +178,6 @@ pub const fn needs_ucode_rev(ident: &CpuIdent) -> bool {
     matches!(ident.vendor, Vendor::Amd) && zen2_zenbleed_range(ident)
 }
 
-// ── Model tables (display family 6 for Intel; Linux's rows) ─────────────────
 
 /// Bonnell / Saltwell Atoms: in order, no speculation to attack.
 const INTEL_NO_SPECULATION: &[u16] = &[0x1C, 0x26, 0x27, 0x35, 0x36];
@@ -262,7 +214,6 @@ const ZENBLEED_FIXED_UCODE: &[(u16, u32)] = &[
     (0xA0, 0x08A0_0008),
 ];
 
-// ── Policies, verdicts ──────────────────────────────────────────────────────
 
 /// The ten `X86_MIT_*` choices.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -477,7 +428,6 @@ impl Report {
     }
 }
 
-// ── The decision ────────────────────────────────────────────────────────────
 
 /// Take the decision for `pr` under `pol`.
 pub fn decide(pr: &Probe, pol: &Policies) -> (Report, Plan) {
@@ -730,15 +680,7 @@ fn zenbleed(pr: &Probe) -> Verdict {
     }
 }
 
-// ── The hardware half (x86_64 only) ────────────────────────────────────────
-//
-// [`select`] reads CPUID and the MSRs behind its bits and decides on the boot
-// CPU; [`apply_this_cpu`] writes the per-CPU controls, on the boot CPU and on
-// every secondary (`x86_64_secondary_entry`), the way `splitlock` does.
-//
-// Every MSR here is read or written only behind the bit that says it
-// exists ([`needs_arch_caps`], [`needs_mcu_opt_ctrl`], the plan's own
-// fields), so an emulator or a CPU without one never sees a #GP.
+// Every MSR here is read or written only behind the bit that says it exists, so a CPU without one never sees a #GP.
 
 #[cfg(target_arch = "x86_64")]
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -970,7 +912,6 @@ mod tests {
         assert_eq!(DE_CFG_ZEN2_FP_BACKUP_FIX, 1 << 9);
     }
 
-    // ── the CPU-model matrix (the host half of the q35 gate rows) ───────────
 
     #[test]
     fn nehalem_haswell_skylake_take_retpoline_and_are_meltdown_vulnerable() {

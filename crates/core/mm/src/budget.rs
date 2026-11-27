@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-Domain frame budget and kernel-memory ledger.
-//!
-//! A charge is all-or-nothing and saturating: `overflow-checks` with `panic = "abort"` would reset the board on a wrapping add, and a partial charge would count memory the caller did not get. `limit == 0` is unlimited.
-//!
-//! The charge counts resident frames. A compressed page is discharged and [`PageBudget::charge_restore`] charges it again, never refused: a fault cannot report a quota failure. No frame limit means no watermarks and no reclaim.
-//!
-//! [`Pressure`] is `Warning` at the high watermark and `Critical` at the limit, reported once before a storm. The way down has hysteresis ([`pressure_after`]). [`KmemBudget`] is the same rules, in bytes.
+//! A charge is all-or-nothing and saturating: a wrapping add aborts the board, and a partial charge would count memory the caller did not get. `limit == 0` is unlimited.
+//! Resident frames only. A compressed page is discharged and [`PageBudget::charge_restore`] charges it again, never refused. [`Pressure`] is reported once, and the way down has hysteresis. [`KmemBudget`] is the same rules, in bytes.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -17,8 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 pub enum Pressure {
     /// Below the high watermark (or no marks: no limit, reclaim off).
     Normal = 0,
-    /// At or above the high watermark: reclaim is due. A program still has
-    /// room to give memory back before the limit refuses it.
+    /// At or above the high watermark: reclaim is due, with room to give memory back before the limit refuses it.
     Warning = 1,
     /// At the limit: the next charge is refused.
     Critical = 2,

@@ -10,16 +10,11 @@ fn walk_charged(pt_phys: usize, vaddr: usize, alloc: bool, promised: bool) -> KR
     walk_level(pt_phys, vaddr, alloc, promised).map(|(p, _)| p)
 }
 
-/// [`walk`] that also says the level of the entry it answers: 0 for a 4 KiB
-/// leaf's slot, above for a block leaf (a promoted block, a locked row), which
-/// the walk does not descend. `promised` (with `alloc`): the first touch of a
-/// page a reservation promised, so a table it must build is taken from the
-/// Domain whatever its limit says ([`TableCharge::Promised`]).
+/// 0 for a 4 KiB leaf. Above that, a block leaf the walk does not descend.
+/// `promised` with `alloc`: a table for a reserved page comes from the Domain whatever its limit says ([`TableCharge::Promised`]).
 pub(crate) fn walk_level(pt_phys: usize, vaddr: usize, alloc: bool, promised: bool) -> KResult<(*mut u64, usize)> {
     let mut pt = pt_phys;
-    // An allocating walk on a user root shadows the kernel root and refuses a
-    // shared table: a push may link it into a word the caller's pre-check saw
-    // empty, and a leaf written below it would map in every address space.
+    // An allocating walk on a user root shadows the kernel root and refuses a shared table: a leaf under a pushed link would map in every address space.
     let mut kt = if alloc { writer_shadow_root(pt_phys) } else { 0 };
 
     for level in (1..=root_level()).rev() {
@@ -36,8 +31,7 @@ pub(crate) fn walk_level(pt_phys: usize, vaddr: usize, alloc: bool, promised: bo
             }
             let child = ARCH.pte_phys(pte);
             if kt != 0 {
-                // Pairs with the push's release CAS: a link read here makes
-                // the kernel word it was copied from visible below.
+                // Pairs with the push's release CAS: a link read here makes the kernel word it was copied from visible below.
                 core::sync::atomic::fence(Ordering::Acquire);
                 kt = kernel_shadow_step(kt, vpn, level, child)?;
             }
@@ -63,14 +57,11 @@ pub(crate) fn walk_level(pt_phys: usize, vaddr: usize, alloc: bool, promised: bo
                     if ARCH.pte_is_leaf(cur, level) {
                         return Ok((pte_ptr, level));
                     }
-                    // The word that beat ours may be the push's link to the
-                    // kernel's table: the step below refuses it.
+                    // The word that beat ours may be the push's link to the kernel's table: the step below refuses it.
                     ARCH.pte_phys(cur)
                 }
             };
-            // Our own new table is never the kernel's, but the kernel may
-            // still have one a level down: the merge fills OUR table's words
-            // with links to it, so the shadow keeps going.
+            // Our own new table is never the kernel's, but a level down the merge may link ours to the kernel's, so the shadow keeps going.
             if kt != 0 {
                 kt = kernel_shadow_step(kt, vpn, level, child)?;
             }
@@ -82,16 +73,13 @@ pub(crate) fn walk_level(pt_phys: usize, vaddr: usize, alloc: bool, promised: bo
     Ok(((crate::addr::phys_to_virt(pt + vpn0 * 8)) as *mut u64, 0))
 }
 
-/// First valid index at or after `from`, below `n`; `n` if none. ORs several
-/// entries per step: validity is one bit, so the OR is valid iff one of them is.
+/// First valid index at or after `from`, below `n`; `n` if none. Validity is one bit, so an OR of entries is valid iff one of them is.
 #[inline]
 pub(crate) fn next_valid(table: usize, from: usize, n: usize) -> usize {
     next_entry::<false>(table, from, n)
 }
 
-/// [`next_valid`] for any entry that is not zero. An index with nothing at or
-/// after it means the table is blank from there, which is the whole-table test
-/// a fork's pruning needs.
+/// First non-zero index at or after `from`. `n` means the table is blank from there, the whole-table test a fork's pruning needs.
 #[inline]
 pub(crate) fn next_present(table: usize, from: usize, n: usize) -> usize {
     next_entry::<true>(table, from, n)
@@ -109,7 +97,6 @@ fn next_entry<const ANY: bool>(table: usize, from: usize, n: usize) -> usize {
         if i < n && hit(core::ptr::read_volatile(t.add(i))) {
             return i;
         }
-        // Eight at a time, then four, then one.
         while i + 8 <= n {
             let any = core::ptr::read_volatile(t.add(i))
                 | core::ptr::read_volatile(t.add(i + 1))
@@ -144,10 +131,7 @@ fn next_entry<const ANY: bool>(table: usize, from: usize, n: usize) -> usize {
     n
 }
 
-/// Call `f(va, frame)` for each valid 4 KiB leaf in `[s, e)` of the table at
-/// `root`: one walk per leaf table, then its entries read in place. For a
-/// fork's child, whose private file pages are exactly the leaves its
-/// copy-on-write walk gave it (`pager::fork_clone`).
+/// One walk per leaf table. A fork child's private file pages are exactly the leaves its copy-on-write walk gave it.
 pub fn for_each_leaf_in(root: usize, s: usize, e: usize, mut f: impl FnMut(usize, usize)) {
     let span = PAGE_SIZE * entries_per_table();
     let mut va = s & !(PAGE_SIZE - 1);
@@ -155,8 +139,7 @@ pub fn for_each_leaf_in(root: usize, s: usize, e: usize, mut f: impl FnMut(usize
         let table_end = (va | (span - 1)).saturating_add(1).min(e);
         if let Ok(p) = walk(root, va, false) {
             for k in 0..(table_end - va).div_ceil(PAGE_SIZE) {
-                // SAFETY: entries `vpn0(va) + k` of one leaf table, all below
-                // `table_end`, the table's own end.
+                // SAFETY: entries `vpn0(va) + k` of one leaf table, all below `table_end`, the table's own end.
                 let w = unsafe { core::ptr::read_volatile(p.add(k)) };
                 if ARCH.pte_is_valid(w) && ARCH.pte_is_leaf(w, 0) {
                     f(va + k * PAGE_SIZE, ARCH.pte_phys(w));
@@ -168,17 +151,12 @@ pub fn for_each_leaf_in(root: usize, s: usize, e: usize, mut f: impl FnMut(usize
     }
 }
 
-/// Map `vaddr` to `paddr` with `flags`.
 pub fn map(pt_phys: usize, vaddr: usize, paddr: usize, flags: PagePerms) -> KResult<()> {
     map_with(pt_phys, vaddr, paddr, || ARCH.pte_make_leaf(paddr, flags, 0))
 }
 
-/// Map `vaddr` in the kernel's table to the frame `paddr` as a kernel
-/// guarded-control-stack page (`Mmu::pte_make_gcs_leaf`: EL1 reads it, a plain
-/// store faults, and only the GCS instructions may write it once GCS is
-/// enabled, which it is not yet). `InvalidArg` where the
-/// ISA or this boot has no such page (aarch64 without `A64_S1PIE`, FEAT_S1PIE
-/// or FEAT_GCS).
+/// A kernel guarded-control-stack page: EL1 reads it, a plain store faults, and only the GCS instructions may write it once GCS is enabled (it is not yet).
+/// `InvalidArg` where the ISA or this boot has no such page (aarch64 without `A64_S1PIE`, FEAT_S1PIE or FEAT_GCS).
 pub fn map_gcs(vaddr: usize, paddr: usize) -> KResult<()> {
     map_with(kernel_pagetable(), vaddr, paddr, || ARCH.pte_make_gcs_leaf(paddr))
 }
@@ -200,21 +178,15 @@ fn map_with(pt_phys: usize, vaddr: usize, paddr: usize, leaf: impl FnOnce() -> R
     }
 
     let pte = leaf().map_err(mmu_error_to_kernel_error)? | kernel_global_bit(pt_phys, vaddr);
-    // By CAS from the word read above, as `map_mega` and the merge do:
-    // in a level-0 table the root shares with the kernel-half merge, the
-    // push (`fill_empty`) or another thread may have installed a leaf here
-    // since that read; a plain store would overwrite it.
-    // SAFETY: `walk` returned an aligned entry of a live table page, and
-    // `AtomicU64` has the layout of the `u64` word.
+    // In a level-0 table the root shares with the kernel-half merge, the push or another thread may have installed a leaf since the read. A plain store would overwrite it.
+    // SAFETY: `walk` returned an aligned entry of a live table page, and `AtomicU64` has the layout of the `u64` word.
     let slot = unsafe { &*(pte_ptr as *const core::sync::atomic::AtomicU64) };
     crate::pte_install::install(slot, old, pte).map_err(|_| KernelError::AlreadyMapped)
 }
 
-/// A level-1 leaf ("megapage"): 2 MiB at a 4 KiB base page, 32 MiB at an
-/// aarch64 16 KiB granule, 512 MiB at 64 KiB.
+/// A level-1 leaf ("megapage"): 2 MiB at a 4 KiB base page, 32 MiB at an aarch64 16 KiB granule, 512 MiB at 64 KiB.
 pub const MEGA_SIZE: usize = 1 << L1_SHIFT;
-/// A level-2 leaf. `init` does not create these, but `for_each_leaf_outside_image`
-/// handles them so a future change that does cannot silently skip a gigabyte.
+/// A level-2 leaf. `init` does not create these, but `for_each_leaf_outside_image` handles them so a later one cannot silently skip a gigabyte.
 pub const GIGA_SIZE: usize = 1 << L2_SHIFT;
 const _: () = assert!(PAGE_SHIFT != 12 || (MEGA_SIZE == 2 * 1024 * 1024 && GIGA_SIZE == 512 * MEGA_SIZE));
 
@@ -236,9 +208,7 @@ pub fn map_mega(pt_phys: usize, vaddr: usize, paddr: usize, flags: PagePerms) ->
     } else {
         let new_pt = alloc_table(pt_phys, false, 1)?;
         let new_pte = ARCH.pte_make_table(new_pt.as_usize());
-        // By CAS, as in `walk`: the kernel-half merge or another
-        // thread of this process may install this word meanwhile; the loser
-        // frees its table and follows the winner's.
+        // The kernel-half merge or another thread may install this word meanwhile. The loser frees its table and follows the winner's.
         match crate::pte_install::install(pt_word(l2t, vpn2), l2_pte, new_pte) {
             Ok(()) => new_pt.as_usize(),
             Err(cur) => {
@@ -251,9 +221,7 @@ pub fn map_mega(pt_phys: usize, vaddr: usize, paddr: usize, flags: PagePerms) ->
             }
         }
     };
-    // The level-1 table this leaf goes into must be the root's own, not
-    // the kernel's (a kernel-only slot the push linked after the caller's
-    // check): a USER leaf there would map in every address space.
+    // The level-1 table must be the root's own. A USER leaf in a kernel table the push linked would map in every address space.
     if kt != 0 {
         kernel_shadow_step(kt, vpn2, 2, l1_pt)?;
     }
@@ -267,15 +235,12 @@ pub fn map_mega(pt_phys: usize, vaddr: usize, paddr: usize, flags: PagePerms) ->
 
     let pte = ARCH.pte_make_leaf(paddr, flags, 1).map_err(mmu_error_to_kernel_error)?
         | kernel_global_bit(pt_phys, vaddr);
-    // By CAS: a kernel-half merge into this block may have installed
-    // its L0 table since the check above; never overwrite it.
+    // A kernel-half merge into this block may have installed its L0 table since the check above.
     crate::pte_install::install(l1, old, pte).map_err(|_| KernelError::AlreadyMapped)
 }
 
-/// Widen a user leaf with `add`. Only WRITE and EXEC are added.
-/// `InvalidArg` for a superpage, a non-user leaf, or WRITE on a page that
-/// already has EXEC (W^X). A superpage is a kernel merge or a locked row's
-/// region, so this is not `write_would_enter_kernel_table`.
+/// Only WRITE and EXEC are added. `InvalidArg` for a superpage, a non-user leaf, or WRITE on a page that already has EXEC (W^X).
+/// A superpage is a kernel merge or a locked row's region, so this is not `write_would_enter_kernel_table`.
 pub fn add_user_leaf_perms(pt_phys: usize, vaddr: usize, add: PagePerms) -> KResult<()> {
     let mut pt = pt_phys;
     for level in (0..root_level() + 1).rev() {
@@ -307,8 +272,7 @@ pub fn add_user_leaf_perms(pt_phys: usize, vaddr: usize, add: PagePerms) -> KRes
     Err(KernelError::InvalidArg)
 }
 
-/// Remove the 4 KiB translation for `vaddr` and shoot it down. A megapage
-/// that holds it is split first. The frame may be freed once this returns.
+/// A megapage that holds the page is split first. The frame may be freed once this returns.
 pub fn unmap(pt_phys: usize, vaddr: usize) {
     unmap_inner(pt_phys, vaddr, true);
 }
@@ -318,10 +282,7 @@ pub fn unmap_kernel(pt_phys: usize, vaddr: usize) {
     unmap_inner(pt_phys, vaddr, false);
 }
 
-/// Shoot `[va, va + len)` down, then wait out kernel user-copies still walking
-/// the old leaf ([`crate::uaccess::wait_readers`]). Those copies use the
-/// kernel's map, which the shootdown does not reach. A kernel-half shootdown
-/// does not come through here.
+/// Then wait out kernel user-copies still walking the old leaf. Those copies use the kernel's map, which the shootdown does not reach.
 pub(crate) fn user_shootdown(root: usize, va: usize, len: usize) -> usize {
     let r = ARCH.tlb_shootdown(root, va, len);
     crate::uaccess::wait_readers();
@@ -329,8 +290,7 @@ pub(crate) fn user_shootdown(root: usize, va: usize, len: usize) -> usize {
 }
 
 fn unmap_inner(pt_phys: usize, vaddr: usize, shoot: bool) {
-    // A no-op, not an error: clearing a slot in a kernel-owned table is a
-    // store into the kernel's page whether the slot was full or empty.
+    // A no-op, not an error: clearing a slot in a kernel-owned table stores into the kernel's page.
     if write_would_enter_kernel_table(pt_phys, vaddr) {
         return;
     }
@@ -349,8 +309,7 @@ fn unmap_inner(pt_phys: usize, vaddr: usize, shoot: bool) {
     if !ARCH.pte_is_valid(l1_pte) {
         return;
     }
-    // On a user root, never a copy of the kernel's translation: the kernel
-    // resolves that device through this table while the task is current.
+    // On a user root, never a copy of the kernel's translation: the kernel resolves that device through this table while the task is current.
     let user_root = writer_shadow_root(pt_phys) != 0;
     if user_root && ARCH.pte_is_leaf(l1_pte, 1) && !user_may_modify(l1_pte, vaddr, 1) {
         return;
@@ -406,15 +365,11 @@ fn unmap_inner(pt_phys: usize, vaddr: usize, shoot: bool) {
     }
 }
 
-/// The trait level of the leaf that maps `vaddr` under `pt_phys` (0 for a
-/// page, 1 for a 2 MiB leaf at 4 KiB, 2 for a 1 GiB one), or `None` when
-/// nothing maps it. A plain walk, for the exec-time evidence that a locked
-/// region really is mapped with level-1 leaves (Kconfig `LOCKED_HUGE_LEAVES`).
+/// 0 for a page, 1 for a 2 MiB leaf at 4 KiB, 2 for a 1 GiB one. `None` when nothing maps it.
 pub fn leaf_level(pt_phys: usize, vaddr: usize) -> Option<usize> {
     leaf(pt_phys, vaddr).map(|(level, _)| level)
 }
 
-/// The leaf that maps `vaddr` under `pt_phys`: its trait level and its word.
 pub fn leaf(pt_phys: usize, vaddr: usize) -> Option<(usize, u64)> {
     let mut pt = pt_phys;
     for level in (0..root_level() + 1).rev() {
@@ -428,10 +383,7 @@ pub fn leaf(pt_phys: usize, vaddr: usize) -> Option<(usize, u64)> {
     None
 }
 
-/// Map `[vaddr, vaddr + len)` with level-1 leaves: a locked row's region
-/// (Kconfig `LOCKED_HUGE_LEAVES`). The only path that puts a level-1 leaf in
-/// a user table. Refuses, before any write, an unaligned or empty range, a
-/// table borrowed from the kernel, and any slot already mapped.
+/// The only path that puts a level-1 leaf in a user table. Refuses, before any write, an unaligned range, a kernel-borrowed table, and any slot already mapped.
 pub fn map_user_mega_range(pt_phys: usize, vaddr: usize, paddr: usize, len: usize, flags: PagePerms) -> KResult<()> {
     if len == 0 || len & (MEGA_SIZE - 1) != 0 || vaddr & (MEGA_SIZE - 1) != 0 || paddr & (MEGA_SIZE - 1) != 0 {
         return Err(KernelError::NotAligned);
@@ -439,9 +391,7 @@ pub fn map_user_mega_range(pt_phys: usize, vaddr: usize, paddr: usize, len: usiz
     if !flags.user || flags.exec {
         return Err(KernelError::InvalidArg);
     }
-    // Every slot's level-1 entry must be EMPTY — not merely "nothing at the
-    // slot's first byte": a table there with one page anywhere in its 2 MiB
-    // would make `map_mega` refuse halfway, after earlier slots were written.
+    // Every level-1 entry must be empty. A table with one page anywhere in its 2 MiB would make `map_mega` refuse halfway.
     let mut off = 0;
     while off < len {
         if write_would_enter_kernel_table(pt_phys, vaddr + off) || !l1_slot_is_empty(pt_phys, vaddr + off) {
@@ -452,9 +402,7 @@ pub fn map_user_mega_range(pt_phys: usize, vaddr: usize, paddr: usize, len: usiz
     off = 0;
     while off < len {
         if let Err(e) = map_mega(pt_phys, vaddr + off, paddr + off, flags) {
-            // An allocation failure, or a slot another writer filled since
-            // the check (a lost CAS): take back the leaves this call
-            // wrote.
+            // An allocation failure, or a lost CAS: take back the leaves this call wrote.
             let mut undo = 0;
             while undo < off {
                 if let Ok(p) = walk(pt_phys, vaddr + undo, false) {
@@ -469,9 +417,7 @@ pub fn map_user_mega_range(pt_phys: usize, vaddr: usize, paddr: usize, len: usiz
     Ok(())
 }
 
-/// Is the level-1 entry that would map `vaddr`'s 2 MiB slot empty (no leaf,
-/// no table)? `true` also when the root has no table for it yet. `pub` for
-/// the ktest `user_mega_refused_in_a_shared_kernel_table`.
+/// `true` when the 2 MiB slot has no leaf and no table, including when the root has no table for it yet.
 pub fn l1_slot_is_empty(pt_phys: usize, vaddr: usize) -> bool {
     let l2t = l2_table(pt_phys, vaddr);
     if no_l2(l2t) { return true; }
@@ -484,16 +430,11 @@ pub fn l1_slot_is_empty(pt_phys: usize, vaddr: usize) -> bool {
     !ARCH.pte_is_valid(l1)
 }
 
-// A contiguous run is `contig_run_pages()` level-0 leaves the hardware may
-// cache as one TLB entry. Disagreeing members are CONSTRAINED UNPREDICTABLE
-// on aarch64, and a cleared member stays reachable through the run's entry,
-// so every per-page change calls [`break_contig_run`] first. x86_64 has no
-// counterpart below 2 MiB (`contig_run_pages` is 0).
+// A contiguous run is `contig_run_pages()` level-0 leaves the hardware may cache as one TLB entry. Disagreeing members are CONSTRAINED UNPREDICTABLE on aarch64, and a cleared member stays reachable through the run's entry.
+// Every per-page change calls [`break_contig_run`] first. x86_64 has no counterpart below 2 MiB (`contig_run_pages` is 0).
 
-/// Map `phys[i]` at `vaddr + i * PAGE_SIZE`, as a contiguous run wherever the
-/// addresses and frames qualify, otherwise as plain leaves. A failure leaves
-/// the pages done mapped. A run is written whole or not at all: a slot taken
-/// meanwhile rolls back the ones this call wrote.
+/// A contiguous run where the addresses and frames qualify, otherwise plain leaves. A failure leaves the pages done mapped.
+/// A run is written whole or not at all: a slot taken meanwhile rolls back the ones this call wrote.
 pub fn map_contig_range(pt_phys: usize, vaddr: usize, phys: &[usize], flags: PagePerms) -> KResult<()> {
     let run = ARCH.contig_run_pages();
     let mut i = 0;
@@ -513,20 +454,14 @@ pub fn map_contig_range(pt_phys: usize, vaddr: usize, phys: &[usize], flags: Pag
     Ok(())
 }
 
-/// The permissions the leaves of a physical range get (`pager::reserve_phys`):
-/// user, never executable, accessed and dirty preset (a range takes no fault),
-/// cached as `mem`.
-///
-/// Canary `phys-memtype-canary`: every range is mapped write-back, so device
-/// registers are cached and merged.
+/// User, never executable, accessed and dirty preset (a range takes no fault), cached as `mem`.
+/// Canary `phys-memtype-canary`: every range is mapped write-back, so device registers are cached and merged.
 pub fn phys_leaf_perms(write: bool, mem: azos_arch_api::MemType) -> PagePerms {
     let mem = if cfg!(feature = "phys-memtype-canary") { azos_arch_api::MemType::WB } else { mem };
     PagePerms { read: true, write, exec: false, user: true, mem, accessed: true, dirty: true }
 }
 
-/// Map `pages` consecutive pages of a USER table from `vaddr` onto the physical
-/// range at `pa`, with [`phys_leaf_perms`]. A failure leaves the pages done
-/// mapped: the range's record releases them (`pager::release_range`).
+/// A failure leaves the pages done mapped: the range's record releases them.
 pub fn map_phys(pt_phys: usize, vaddr: usize, pa: usize, pages: usize, write: bool, mem: azos_arch_api::MemType) -> KResult<()> {
     let flags = phys_leaf_perms(write, mem);
     for i in 0..pages {
@@ -535,7 +470,6 @@ pub fn map_phys(pt_phys: usize, vaddr: usize, pa: usize, pages: usize, write: bo
     Ok(())
 }
 
-/// One run: `pages` slots from `va` (aligned to the run) onto `run_pa`.
 fn map_contig_run(pt_phys: usize, va: usize, run_pa: usize, pages: usize, flags: PagePerms) -> KResult<()> {
     if write_would_enter_kernel_table(pt_phys, va) {
         return Err(KernelError::AlreadyMapped);
@@ -545,13 +479,9 @@ fn map_contig_run(pt_phys: usize, va: usize, run_pa: usize, pages: usize, flags:
     let first = walk(pt_phys, va, true)?;
     debug_assert!(pages <= entries_per_table() && ARCH.vpn(va, 0) % pages == 0);
     let g = kernel_global_bit(pt_phys, va);
-    // SAFETY: `first` is the aligned level-0 entry for `va`, and the run's
-    // `pages` entries follow it in the same table (`va` is aligned to the
-    // run, which divides a table); `AtomicU64` has the layout of the word.
+    // SAFETY: `first` is the aligned level-0 entry for `va`, and the run's `pages` entries follow it in the same table. `AtomicU64` has the layout of the word.
     let slot = |k: usize| unsafe { &*(first.add(k) as *const core::sync::atomic::AtomicU64) };
-    // A leaf there (`walk` also answers a megapage's entry) or any valid slot
-    // refuses the run before the first store; an invalid one is replaced, as
-    // `map` replaces it.
+    // A leaf there (`walk` also answers a megapage's entry) or any valid slot refuses the run before the first store.
     for k in 0..pages {
         if ARCH.pte_is_valid(slot(k).load(Ordering::Acquire)) {
             return Err(KernelError::AlreadyMapped);
@@ -570,13 +500,8 @@ fn map_contig_run(pt_phys: usize, va: usize, run_pa: usize, pages: usize, flags:
     Ok(())
 }
 
-/// Split the contiguous run containing `slot` into plain leaves, or no-op.
-/// Without break-before-make each member is compare-and-swapped and the range
-/// shot down after. With it, members are parked, the range is broadcast-shot
-/// down with interrupts off, then the plain words are stored; a walker waits
-/// in [`l0_read`] and a fault on a parked word waits in
-/// [`wait_out_parked_fault`]. `defer` (no BBM only) skips the shootdown and
-/// returns `(first va, pages)` for the caller to flush before reusing a frame.
+/// Without break-before-make each member is compare-and-swapped and the range shot down after. With it, members are parked, shot down with interrupts off, then stored plain. A walker waits in [`l0_read`].
+/// `defer` (no BBM only) skips the shootdown and returns `(first va, pages)` to flush before reusing a frame.
 /// Canary `contig-split-shoots-at-once-canary`: `defer` is not read.
 pub(super) fn break_contig_run(pt_phys: usize, vaddr: usize, slot: *mut u64, defer: bool) -> Option<(usize, usize)> {
     // SAFETY: `slot` is an aligned level-0 entry of a live table page.
@@ -590,8 +515,7 @@ pub(super) fn break_contig_run(pt_phys: usize, vaddr: usize, slot: *mut u64, def
     }
     let idx = (vaddr >> PAGE_SHIFT) & (run - 1);
     let base_va = vaddr & !(run * PAGE_SIZE - 1);
-    // SAFETY: the run's slots are consecutive in one table and `idx` is this
-    // slot's place in it.
+    // SAFETY: the run's slots are consecutive in one table and `idx` is this slot's place in it.
     let first = unsafe { slot.sub(idx) };
     let member = |k: usize| unsafe { &*(first.add(k) as *const core::sync::atomic::AtomicU64) };
     if !ARCH.block_change_needs_bbm() {
@@ -634,10 +558,7 @@ pub(super) fn break_contig_run(pt_phys: usize, vaddr: usize, slot: *mut u64, def
     None
 }
 
-/// Load a level-0 slot, waiting out a [`break_contig_run`] window as
-/// [`l1_load`] does for a block change: while the word is
-/// [`azos_arch_api::PTE_BBM_PARK`] the page is about to be mapped again, not
-/// unmapped. Costs one compare on the translate path.
+/// While the word is [`azos_arch_api::PTE_BBM_PARK`] the page is about to be mapped again, not unmapped.
 #[inline(always)]
 fn l0_read(slot: *const u64) -> u64 {
     // SAFETY: `slot` is an aligned entry of a live table page.
@@ -650,10 +571,7 @@ fn l0_read(slot: *const u64) -> u64 {
     w
 }
 
-/// Fault on a level-0 [`azos_arch_api::PTE_BBM_PARK`] word: [`break_contig_run`]
-/// on another CPU has the run broken-before-made, so the page is about to
-/// return as a plain leaf, not unmapped. Wait ([`l0_read`]) and return `true`
-/// (the access retries). `false` otherwise. Never where break-before-make is off.
+/// Another CPU has the run broken-before-made, so the page is about to return as a plain leaf. Wait and return `true` so the access retries. `false` where break-before-make is off.
 pub(super) fn wait_out_parked_fault(pt: usize, fault_addr: usize) -> bool {
     if !ARCH.block_change_needs_bbm() {
         return false;
@@ -669,17 +587,13 @@ pub(super) fn wait_out_parked_fault(pt: usize, fault_addr: usize) -> bool {
     true
 }
 
-/// Page-table frames under `root`: the root plus every table reachable
-/// from it (leaves are not counted, whatever their level). For the boot-time
-/// granule report; on riscv64 a user table's count includes the kernel
-/// tables its merged entries point at.
+/// The root plus every table under it. Leaves are not counted. On riscv64 a user table's count includes the kernel tables its merged entries point at.
 pub fn table_frames(root: usize) -> usize {
     if root == 0 { return 0; }
     table_frames_at(root, root_level())
 }
 
-/// `pt` (a table at `level`) plus every table below it; a level-1 table's
-/// level-0 children are counted, not read.
+/// A level-1 table's level-0 children are counted, not read.
 fn table_frames_at(pt: usize, level: usize) -> usize {
     let mut n = 1usize;
     let slots = if level == root_level() { root_entries() } else { entries_per_table() };
@@ -693,7 +607,6 @@ fn table_frames_at(pt: usize, level: usize) -> usize {
     n
 }
 
-/// Physical address of `vaddr`, or `None`. Follows level-1 and level-2 leaves.
 pub fn translate(pt_phys: usize, vaddr: usize) -> Option<usize> {
     let mut pt = l2_table(pt_phys, vaddr);
     if no_l2(pt) { return None; }
@@ -720,10 +633,7 @@ pub fn translate(pt_phys: usize, vaddr: usize) -> Option<usize> {
     Some(ARCH.pte_phys(l0_pte) + (vaddr & (ARCH.pte_leaf0_span(l0_pte) - 1)))
 }
 
-/// Physical address of a user `vaddr` for a kernel copy, or `None`.
-/// Needs USER+READ (and WRITE when `write`). Merged kernel and MMIO leaves
-/// are valid but not USER; a numeric ceiling misses MMIO below it. A COW
-/// leaf is broken and re-walked. Never panics.
+/// Needs USER+READ, and WRITE when `write`. A merged kernel or MMIO leaf is valid but not USER. A COW leaf is broken and re-walked.
 pub fn translate_user(pt_phys: usize, vaddr: usize, write: bool) -> Option<usize> {
     azos_sync::lockdep::might_sleep("user page fault-in");
     match user_leaf(pt_phys, vaddr) {
@@ -733,9 +643,8 @@ pub fn translate_user(pt_phys: usize, vaddr: usize, write: bool) -> Option<usize
     }
 }
 
-/// [`translate_user`]'s miss: commit a reserved page the way a ring-3 fault
-/// would, then translate again. `AlreadyMapped` (a sibling installed it) is
-/// retried. Canary `uaccess-mapped-refused-canary`: that answer is a refusal.
+/// Commit a reserved page the way a ring-3 fault would, then translate again. `AlreadyMapped` is retried.
+/// Canary `uaccess-mapped-refused-canary`: that answer is a refusal.
 #[cold]
 #[inline(never)]
 fn translate_user_reserved(pt_phys: usize, vaddr: usize, write: bool) -> Option<usize> {
@@ -755,21 +664,17 @@ fn translate_user_reserved(pt_phys: usize, vaddr: usize, write: bool) -> Option<
     user_leaf_ok(pt_phys, vaddr, pte, mask, write)
 }
 
-/// Host suites: run once between a kernel copy's miss and its fault (a
-/// sibling's install in that window).
+/// Host suites: run once between a kernel copy's miss and its fault.
 #[cfg(not(target_os = "none"))]
 static MISS_HOOK: azos_sync::SpinLock<Option<fn()>> = azos_sync::SpinLock::new(None);
 
-/// Host suites: arm [`MISS_HOOK`].
 #[cfg(not(target_os = "none"))]
 pub fn shim_set_miss_hook(hook: Option<fn()>) {
     *MISS_HOOK.lock() = hook;
 }
 
-/// Physical address of `vaddr` when the user page is already writable.
-/// Never breaks COW, commits, allocates, or shoots a TLB down (a futex word
-/// under a spinlock). `None`: drop the lock, [`translate_user`] with
-/// `write`, and retry.
+/// Already writable. Never breaks COW, commits, allocates, or shoots a TLB down (a futex word under a spinlock).
+/// `None`: drop the lock, [`translate_user`] with `write`, and retry.
 pub fn translate_user_writable_nofault(pt_phys: usize, vaddr: usize) -> Option<usize> {
     let (pte, mask) = user_leaf(pt_phys, vaddr)?;
     let f = ARCH.pte_perms(pte);
@@ -777,9 +682,7 @@ pub fn translate_user_writable_nofault(pt_phys: usize, vaddr: usize) -> Option<u
     (f.user && f.read && f.write && kernel_reaches(f.mem, pa)).then_some(pa)
 }
 
-/// Physical address of a user page that is already readable. Never commits,
-/// breaks COW, allocates, or takes a lock (the sampler reads a user stack
-/// from the timer interrupt).
+/// Already readable. Never commits, breaks COW, allocates, or takes a lock (the sampler reads a user stack from the timer interrupt).
 pub fn translate_user_readable_nofault(pt_phys: usize, vaddr: usize) -> Option<usize> {
     let (pte, mask) = user_leaf(pt_phys, vaddr)?;
     let f = ARCH.pte_perms(pte);
@@ -787,11 +690,7 @@ pub fn translate_user_readable_nofault(pt_phys: usize, vaddr: usize) -> Option<u
     (f.user && f.read && kernel_reaches(f.mem, pa)).then_some(pa)
 }
 
-/// Can the kernel reach this frame through `phys_to_virt`? Not a user device
-/// window: the linear map holds RAM, and a copy loop would turn one `read`
-/// into a burst of side-effecting register accesses. Both tests, because
-/// neither covers every ISA: the memory type (riscv64 only with Svpbmt) and
-/// the PMM range (a device in the x86 32-bit hole can sit inside it).
+/// The linear map holds RAM. A copy through a device window would turn one `read` into a burst of register accesses. Both the memory type (riscv64 only with Svpbmt) and the PMM range (a device in the x86 32-bit hole can sit inside it).
 /// Canary `uaccess-mmio-canary`: always `true`.
 #[inline(always)]
 fn kernel_reaches(mem: MemType, pa: usize) -> bool {
@@ -801,9 +700,7 @@ fn kernel_reaches(mem: MemType, pa: usize) -> bool {
     !matches!(mem, MemType::Device) && pmm::frame_index(pa & !(PAGE_SIZE - 1)).is_some()
 }
 
-/// Would a write to `vaddr` succeed, without breaking copy-on-write?
-/// [`translate_user`] allocates on a COW leaf; this only answers. A COW leaf
-/// reports writable. `false` for a non-user leaf and for read-only that is not COW.
+/// Answers without breaking copy-on-write. A COW leaf reports writable. `false` for a non-user leaf and for read-only that is not COW.
 pub fn user_write_would_be_permitted(pt_phys: usize, vaddr: usize) -> bool {
     match user_leaf(pt_phys, vaddr) {
         Some((pte, mask)) => {
@@ -812,14 +709,12 @@ pub fn user_write_would_be_permitted(pt_phys: usize, vaddr: usize) -> bool {
             f.user && f.read && (f.write || ARCH.pte_is_cow(pte))
                 && kernel_reaches(f.mem, ARCH.pte_phys(pte) + (vaddr & mask))
         }
-        // A reserved page is writable if its mapping says so; the
-        // copy that follows commits it.
+        // A reserved page is writable if its mapping says so. The copy that follows commits it.
         None => reserved_write_permitted(pt_phys, vaddr),
     }
 }
 
-/// Does a valid user leaf at `vaddr` carry execute? A page not mapped answers
-/// `false`. [`freeze_user_range`]'s readback: nothing of a frozen range may.
+/// `false` when the page is not mapped. [`freeze_user_range`]'s readback: nothing of a frozen range may execute.
 pub fn user_exec_is_set(pt_phys: usize, vaddr: usize) -> bool {
     user_leaf(pt_phys, vaddr).is_some_and(|(pte, _)| ARCH.pte_perms(pte).exec)
 }
@@ -833,8 +728,7 @@ fn reserved_write_permitted(pt_phys: usize, vaddr: usize) -> bool {
     crate::aspace::current_with_root(pt_phys).and_then(|r| crate::pager::reserved_writable(r, vaddr)) == Some(true)
 }
 
-/// The leaf `vaddr` resolves to, and its in-page mask. One walk for
-/// [`translate_user`] and [`user_write_would_be_permitted`].
+/// The leaf and its in-page mask. One walk for [`translate_user`] and [`user_write_would_be_permitted`].
 pub(super) fn user_leaf(pt_phys: usize, vaddr: usize) -> Option<(u64, usize)> {
     let mut pt = l2_table(pt_phys, vaddr);
     if no_l2(pt) { return None; }
@@ -857,7 +751,6 @@ pub(super) fn user_leaf(pt_phys: usize, vaddr: usize) -> Option<(u64, usize)> {
     Some((l0_pte, ARCH.pte_leaf0_span(l0_pte) - 1))
 }
 
-/// Permission gate for one leaf PTE reached by [`translate_user`].
 /// `offset_mask` selects the in-page offset for the leaf's page size.
 #[inline]
 fn user_leaf_ok(
@@ -868,8 +761,7 @@ fn user_leaf_ok(
     write: bool,
 ) -> Option<usize> {
     let f = ARCH.pte_perms(pte);
-    // Reject kernel/MMIO (no USER bit) and unreadable pages outright, and a
-    // user device window ([`kernel_reaches`]).
+    // No USER bit, unreadable, or a user device window.
     if !f.user || !f.read || !kernel_reaches(f.mem, ARCH.pte_phys(pte) + (vaddr & offset_mask)) {
         return None;
     }

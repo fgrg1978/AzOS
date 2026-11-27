@@ -1,39 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The frames of a verified image, kept for its next spawn (
-//! SPAWNCACHE).
-//!
-//! [`capture`] runs once, on the address space the loader has just built for
-//! an image whose bytes were hashed and matched to a profile, before the task
-//! that will own it runs a single instruction. It records every user page of
-//! the image's range:
-//!
-//! * an **executable** page (never writable: W^X) is kept as it is: the
-//!   record holds a reference on the frame (`cow_table`), so the frame
-//!   outlives the task that loaded it;
-//! * any other page (data, read-only data, the zero tail) is copied into a
-//!   kernel-owned template frame.
-//!
-//! [`map_into`] builds the same pages in a new address space: the executable
-//! frames are mapped again, read-execute, with one more reference each; every
-//! other page gets a fresh frame filled from its template. A later spawn
-//! therefore shares the text of the first and owns its data, and nothing it
-//! maps is ever both shared and writable:
-//!
-//! * a shared frame is mapped with the permissions the loader gave it, which
-//!   include EXEC and exclude WRITE;
-//! * nothing adds WRITE to an executable leaf (`add_user_leaf_perms`,
-//!   `protect_user_range`, `set_user_range_write` and `mprotect` all refuse
-//!   it), and `handle_cow_fault` refuses an executable entry, so no task can
-//!   turn its mapping of a shared frame into a writable one;
-//! * every page is present when `map_into` returns: nothing is left to fault
-//!   in, so a `mem = "locked"` row stays fully committed.
-//!
-//! [`release`] drops the records' references: a frame a running task still
-//! maps survives until that task's teardown (`destroy_user_pagetable` and
-//! every unmap path release leaves through `page_decref`), and was verified.
-//!
-//! The records live in one kernel frame: [`MAX_PAGES`] pages per image.
+//! Executable pages are shared as mapped. Every other page is a private template, so nothing mapped is both shared and writable.
+//! Records fill one kernel frame. [`map_into`] leaves every page present.
 
 use azos_arch::ARCH;
 use azos_arch_api::{MemType, Mmu, PagePerms, PAGE_SIZE};
@@ -75,11 +43,7 @@ fn decode(f: u64) -> PagePerms {
     }
 }
 
-/// What a load of the image produced that its frames cannot tell again:
-/// the entry point, the initial break, the bytes of user stack it mapped
-/// (the image's own request, read from its program headers) and the five values of a Linux
-/// auxiliary vector (`azos_linux_abi::ImageAux`: phdr, phent, phnum, entry,
-/// pagesz), kept beside the frames by the cache.
+/// Entry, break, stack bytes, and the five auxiliary-vector values the frames do not hold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeptImage {
     pub entry: u64,
@@ -88,7 +52,6 @@ pub struct KeptImage {
     pub aux: [u64; 5],
 }
 
-/// A kept image: its record frame and how many pages it records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImagePages {
     meta: usize,
@@ -98,26 +61,19 @@ pub struct ImagePages {
 }
 
 impl ImagePages {
-    /// Pages the image maps (what a task that maps it is charged).
     pub fn pages(&self) -> u32 { self.n as u32 }
-    /// Of those, frames shared with every task that maps the image.
     pub fn shared(&self) -> u32 { self.shared as u32 }
-    /// Frames these records keep allocated: the record frame, the templates
-    /// and the shared frames (each of which a running task may also hold).
+    /// Record frame, templates, and shared frames.
     pub fn frames_held(&self) -> u32 { 1 + self.n as u32 }
-    /// Pages of the range that were a sealed run's (the system image's
-    /// window), left out: the spawn maps the window again itself.
+    /// Sealed-run pages left out. The spawn maps that window itself.
     pub fn sealed(&self) -> u32 { self.sealed as u32 }
 
     fn records(&self) -> &[[u64; 2]] {
-        // SAFETY: `meta` is a frame `capture` allocated and filled with `n`
-        // records, reached through the kernel's mapping of RAM, and freed only
-        // by `release`, which consumes the value.
+        // SAFETY: `meta` is a frame `capture` filled with `n` records, mapped through the kernel's RAM map, freed only by `release`.
         unsafe { core::slice::from_raw_parts(phys_to_virt(self.meta) as *const [u64; 2], self.n as usize) }
     }
 }
 
-/// The level-0 user leaf at `va`, if one is mapped.
 fn user_leaf(user_pt: usize, va: usize) -> Option<u64> {
     let ptr = vmm::walk(user_pt, va, false).ok()?;
     // SAFETY: `walk` returned an aligned entry of a live table page.
@@ -126,11 +82,7 @@ fn user_leaf(user_pt: usize, va: usize) -> Option<u64> {
     Some(pte)
 }
 
-/// Keep the pages `[lo, hi)` of `user_pt`, an address space the loader has
-/// just built and no task has run in. `None`, with nothing kept, when a page
-/// is not an ordinary user frame, the image has more than [`MAX_PAGES`]
-/// pages, the records would hold more than `max_frames` frames, or memory
-/// runs out.
+/// `None` keeps nothing: a page was not an ordinary user frame, or the image, the frame cap, or memory ran out.
 pub fn capture(user_pt: usize, lo: usize, hi: usize, max_frames: u32) -> Option<ImagePages> {
     if lo & (PAGE_SIZE - 1) != 0 || hi <= lo { return None; }
     let pages = (hi - lo) / PAGE_SIZE;
@@ -159,8 +111,7 @@ pub fn capture(user_pt: usize, lo: usize, hi: usize, max_frames: u32) -> Option<
             kept.shared += 1;
             [va as u64 | encode(perms) | SHARED, phys as u64]
         } else {
-            // SAFETY: every byte is written by the copy right below, before
-            // the frame is recorded.
+            // SAFETY: the copy below writes every byte before the frame is recorded.
             let Ok(t) = (unsafe { pmm::alloc_page_uninit() }) else { release(kept); return None };
             let t = t.as_usize();
             // SAFETY: both are whole frames reached through the kernel's map.
@@ -180,10 +131,7 @@ pub fn capture(user_pt: usize, lo: usize, hi: usize, max_frames: u32) -> Option<
     Some(kept)
 }
 
-/// Map the kept image into `user_pt` (a fresh address space with nothing in
-/// the image's range). `Some(pages)` when every page is mapped. On `None`
-/// what was mapped stays in `user_pt` and the caller's teardown of it
-/// (`destroy_user_pagetable`) releases it.
+/// On `None`, pages already mapped stay in `user_pt` for the caller to tear down.
 pub fn map_into(p: &ImagePages, user_pt: usize) -> Option<u32> {
     for &[w, phys] in p.records() {
         let va = (w & !(PAGE_SIZE as u64 - 1)) as usize;
@@ -197,7 +145,7 @@ pub fn map_into(p: &ImagePages, user_pt: usize) -> Option<u32> {
                 return None;
             }
         } else {
-            // SAFETY: overwritten whole by the copy below before it is mapped.
+            // SAFETY: the copy below overwrites the whole frame before it is mapped.
             let page = unsafe { pmm::alloc_page_uninit() }.ok()?;
             // SAFETY: two whole frames reached through the kernel's map.
             unsafe {
@@ -214,8 +162,7 @@ pub fn map_into(p: &ImagePages, user_pt: usize) -> Option<u32> {
     Some(p.n as u32)
 }
 
-/// Drop the records: each shared frame loses this reference (freed when no
-/// task maps it any more), each template and the record frame are freed.
+/// A shared frame is freed only when this was the last reference.
 pub fn release(p: ImagePages) {
     for &[w, phys] in p.records() {
         let phys = phys as usize;

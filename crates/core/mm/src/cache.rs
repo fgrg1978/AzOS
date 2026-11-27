@@ -1,25 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Typed kernel object caches: `Cache<T>` hands out objects of one type from
-//! blocks of the page allocator, so an object freed as `T` is only ever
-//! reissued as `T`. Memory is not zeroed or typed beyond that: a caller
-//! initialises what it takes (`alloc_zeroed` for the all-zero fresh state).
-//!
-//! A block is a run of pages whose base is aligned to the next power of two
-//! of its size, with a header at the base: `ptr & !(BLOCK - 1)` finds it on
-//! free, and the header's tag (the owning cache's address) refuses an object
-//! that belongs to another cache. One object per block for the large tables,
-//! many for small types. Blocks count against the heap ceiling
-//! (`KERNEL_HEAP_SIZE`), like slab pages.
-//!
-//! * **Retained** caches (the security tables) never return a block to the
-//!   page allocator.
-//! * Other caches return a block once every object in it is free.
-//! * **Preload** (`MM_PRELOAD_CACHES`): `preload(n)` fills the cache to `n`
-//!   objects and seals it, so it never grows afterwards.
-//!
-//! The lock is a leaf taken with interrupts masked and never held across a
-//! call into the page allocator.
+//! `Cache<T>` reissues an object only as `T`. A block's base is the next power of two of its size. `ptr & !(BLOCK - 1)` finds the header, whose tag is the owning cache. Blocks count against `KERNEL_HEAP_SIZE`.
+//! A retained cache never returns a block. Any other cache returns one once every object in it is free. `preload(n)` fills to `n` and seals, so the cache never grows. The lock is a leaf, interrupts masked, and is never held across the page allocator.
 
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
@@ -31,9 +13,7 @@ use azos_sync::SpinLock;
 use crate::addr::{phys_to_virt, virt_to_phys, PhysAddr};
 use crate::{kheap, pmm};
 
-/// Whether the boot caches are filled and sealed at boot: Kconfig
-/// `MM_PRELOAD_CACHES`, or a `ktest` kernel (so the dev presets exercise it).
-/// Canary `kmem-preload-canary`: never.
+/// Kconfig `MM_PRELOAD_CACHES`, or a `ktest` kernel. Canary `kmem-preload-canary`: never.
 pub const PRELOAD: bool =
     (azos_limits::MM_PRELOAD_CACHES || cfg!(feature = "ktest")) && !cfg!(feature = "kmem-preload-canary");
 
@@ -75,13 +55,11 @@ impl<T> Cache<T> {
     const BLOCK: usize = (Self::PAGES * PAGE_SIZE).next_power_of_two();
     const PER: usize = (Self::PAGES * PAGE_SIZE - Self::HDR) / Self::STRIDE;
 
-    /// A cache whose empty blocks go back to the page allocator.
     pub const fn new() -> Self {
         Self { st: SpinLock::new(State { free: null_mut(), sealed: false }), blocks: AtomicUsize::new(0), retain: false, _t: PhantomData }
     }
 
-    /// A cache whose blocks are never given back: a stale pointer to a `T`
-    /// can only ever meet another `T`.
+    /// A stale `T` can only ever meet another `T`.
     pub const fn retained() -> Self {
         Self { st: SpinLock::new(State { free: null_mut(), sealed: false }), blocks: AtomicUsize::new(0), retain: true, _t: PhantomData }
     }
@@ -92,7 +70,6 @@ impl<T> Cache<T> {
     #[inline]
     fn block_of(p: usize) -> *mut Block { (p & !(Self::BLOCK - 1)) as *mut Block }
 
-    /// Take one more block from the page allocator and file its objects.
     fn grow(&self) -> bool {
         if !kheap::take(Self::PAGES) { return false; }
         let base = match pmm::alloc_contiguous_aligned(Self::PAGES, Self::BLOCK) {
@@ -114,8 +91,7 @@ impl<T> Cache<T> {
         true
     }
 
-    /// One object, its bytes unspecified; null when the cache is sealed and
-    /// empty, or the ceiling or the page allocator refuses.
+    /// Null when sealed and empty, or the ceiling or the page allocator refuses. Bytes are unspecified.
     pub fn alloc(&self) -> *mut T {
         loop {
             {
@@ -136,7 +112,6 @@ impl<T> Cache<T> {
         }
     }
 
-    /// [`Self::alloc`] with every byte zero.
     pub fn alloc_zeroed(&self) -> *mut T {
         let p = self.alloc();
         // SAFETY: `p` is a whole object of this cache.
@@ -144,10 +119,7 @@ impl<T> Cache<T> {
         p
     }
 
-    /// Give an object back. False, with nothing changed, when it is not one
-    /// of this cache's (the block's tag is another cache's) or is not in use.
-    /// Canary `kmem-cache-cross-type-canary`: the tag is not compared, so
-    /// another type's object is filed here and reissued.
+    /// False, nothing changed, when the tag is another cache's or the object is not in use. Canary `kmem-cache-cross-type-canary`: the tag is not compared, so another type is filed here and reissued.
     ///
     /// # Safety
     /// `p` came from some cache's `alloc` and nothing uses it any more.
@@ -182,7 +154,7 @@ impl<T> Cache<T> {
         true
     }
 
-    /// Give an object back; a foreign pointer is a kernel bug.
+    /// A foreign pointer is a kernel bug.
     ///
     /// # Safety
     /// As [`Self::try_free`].
@@ -191,8 +163,7 @@ impl<T> Cache<T> {
         if !unsafe { self.try_free(p) } { panic!("kmem cache: object freed to a cache it is not from"); }
     }
 
-    /// Fill the cache to at least `n` objects and seal it: it takes no more
-    /// pages afterwards. False when the pages were not there.
+    /// False when the pages were not there. Sealed afterwards: no more pages.
     pub fn preload(&self, n: usize) -> bool {
         while self.blocks.load(Ordering::Relaxed) * Self::PER < n {
             if !self.grow() { return false; }
@@ -201,8 +172,6 @@ impl<T> Cache<T> {
         true
     }
 
-    /// Does `addr` lie in a block of this cache?
-    ///
     /// # Safety
     /// `addr` is an object of some cache.
     pub unsafe fn owns(&self, addr: usize) -> bool {
@@ -212,15 +181,13 @@ impl<T> Cache<T> {
 
     pub fn is_sealed(&self) -> bool { self.st.lock_irqsave().sealed }
 
-    /// Pages this cache holds.
     pub fn held_pages(&self) -> usize { self.blocks.load(Ordering::Relaxed) * Self::PAGES }
 }
 
 type Spaces = SpaceTable<SPACE_SLOTS>;
 static SPACE_CACHE: Cache<Spaces> = Cache::new();
 
-/// Allocate the TLB per-space record and give it to `tlb_gen::SPACES`. Boot,
-/// after `kheap::init` and before the first user switch.
+/// After `kheap::init`, before the first user switch.
 pub fn init_spaces() {
     let p = SPACE_CACHE.alloc();
     assert!(!p.is_null(), "tlb space table: no memory");
@@ -233,5 +200,4 @@ pub fn init_spaces() {
     if PRELOAD { SPACE_CACHE.preload(1); }
 }
 
-/// Whether the TLB record's cache is filled and sealed.
 pub fn spaces_sealed() -> bool { SPACE_CACHE.is_sealed() }

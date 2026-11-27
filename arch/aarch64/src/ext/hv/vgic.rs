@@ -1,57 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The virtual GICv3 CPU interface: the list-register (LR) model.
-//!
-//! A guest's interrupts reach it through the `ICH_LR<n>_EL2` registers: EL2
-//! writes a virtual interrupt into a free LR, the CPU interface signals it to
-//! the guest, and the guest's acknowledge and end-of-interrupt move the LR
-//! through Pending, Active and back to Invalid without a trap. A CPU has 4 to
-//! 16 LRs (`ICH_VTR_EL2.ListRegs + 1`), so more virtual interrupts than LRs
-//! wait in a software queue, highest priority first, and move into LRs as
-//! they free up. [`VgicCpu`] is that state for one virtual CPU, pure: the
-//! run loop writes [`VgicCpu::lrs`] into `ICH_LR<n>_EL2` (and
-//! [`VgicCpu::hcr`] into `ICH_HCR_EL2`) before entering the guest and hands
-//! the registers read back on exit to [`VgicCpu::absorb`]. The `msr`/`mrs`
-//! pairs arrive with that run loop, the model's only user.
-//!
-//! Merging follows the GIC: an interrupt raised again while it is Pending
-//! stays one pending interrupt, and while it is Active becomes Pending and
-//! Active (edge behaviour). A *level* line (the virtual timer) is the
-//! caller's to follow: [`VgicCpu::raise_level`] raises it only if it is not
-//! already listed, so an interrupt the guest is handling is not delivered
-//! twice, and [`VgicCpu::retract_pending`] takes back one that was listed
-//! and has not been taken when the line fell.
+//! Virtual GICv3 list registers. Edge re-raise while Active becomes Pending+Active.
+//! A level line is the caller's: [`VgicCpu::raise_level`] skips one already listed, [`VgicCpu::retract_pending`] drops one not yet taken.
 
-/// Most LRs a GICv3 CPU interface has.
 pub const MAX_LRS: usize = 16;
-/// Virtual interrupts that may wait for a free LR, per virtual CPU.
 pub const QUEUE_CAP: usize = 32;
-/// Highest physical INTID an LR can link (`pINTID`, bits `[41:32]`).
+/// Highest physical INTID an LR links here: SPIs and PPIs, so 10 of `pINTID`'s bits `[44:32]`.
 pub const MAX_HW_PINTID: u16 = 1023;
 
 const LR_VINTID_MASK: u64 = 0xFFFF_FFFF;
 const LR_PINTID_SHIFT: u32 = 32;
 const LR_PINTID_MASK: u64 = 0x3FF;
-/// `EOI` (bit 41): maintenance interrupt on the guest's EOI; software
-/// interrupts only (`HW = 0`).
+/// Bit 41: maintenance on guest EOI. Only with `HW = 0`.
 const LR_EOI: u64 = 1 << 41;
 const LR_PRIO_SHIFT: u32 = 48;
 const LR_GROUP1: u64 = 1 << 60;
 const LR_HW: u64 = 1 << 61;
 const LR_STATE_SHIFT: u32 = 62;
 
-/// `ICH_HCR_EL2.En`: the virtual CPU interface is on.
+/// `ICH_HCR_EL2.En`.
 pub const ICH_HCR_EN: u64 = 1 << 0;
-/// `ICH_HCR_EL2.UIE`: maintenance interrupt when at most one LR is still in
-/// use, so a queue that overflowed the LRs gets refilled.
+/// `ICH_HCR_EL2.UIE`: refill the queue when at most one LR is still in use.
 pub const ICH_HCR_UIE: u64 = 1 << 1;
 
-/// `ICH_VTR_EL2.ListRegs + 1`: the number of LRs.
+/// `ICH_VTR_EL2.ListRegs + 1`.
 pub const fn nr_lrs_from_vtr(vtr: u64) -> usize {
     ((vtr & 0x1F) + 1) as usize
 }
 
-/// State of one list register.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LrState {
     Invalid = 0,
@@ -60,9 +36,7 @@ pub enum LrState {
     PendingActive = 3,
 }
 
-/// An LR value. `hw`: the physical INTID this virtual interrupt is linked to
-/// (the guest's EOI then deactivates it too); `eoi_maint`: ask for a
-/// maintenance interrupt when the guest EOIs it (only without `hw`).
+/// `hw` links a physical INTID (guest EOI deactivates it). `eoi_maint` only applies without `hw`.
 pub const fn lr_value(
     state: LrState,
     vintid: u32,
@@ -107,7 +81,6 @@ pub const fn lr_group1(lr: u64) -> bool {
     lr & LR_GROUP1 != 0
 }
 
-/// The linked physical INTID, if `HW` is set.
 pub const fn lr_hw(lr: u64) -> Option<u16> {
     if lr & LR_HW != 0 { Some(((lr >> LR_PINTID_SHIFT) & LR_PINTID_MASK) as u16) } else { None }
 }
@@ -116,24 +89,17 @@ pub const fn lr_eoi_maint(lr: u64) -> bool {
     lr & LR_HW == 0 && lr & LR_EOI != 0
 }
 
-/// Why [`VgicCpu::inject`] refused.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum VgicError {
-    /// Every LR is in use and so is the queue.
     QueueFull,
-    /// A linked physical INTID above [`MAX_HW_PINTID`].
     BadPhysicalIntid,
 }
 
-/// What [`VgicCpu::inject`] did with the interrupt.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Injected {
-    /// Written into this LR.
     Listed(usize),
-    /// Every LR was busy: waiting in the queue (the CPU interface is asked
-    /// for a maintenance interrupt, see [`VgicCpu::hcr`]).
     Queued,
-    /// Already pending (or queued), or re-pended while active.
+    /// Already pending, or re-pended while active.
     Merged,
 }
 
@@ -147,7 +113,6 @@ struct Waiting {
 
 const NOBODY: Waiting = Waiting { vintid: 0, prio: 0, group1: false, hw: None };
 
-/// The list registers and the overflow queue of one virtual CPU.
 pub struct VgicCpu {
     nr_lr: usize,
     lr: [u64; MAX_LRS],
@@ -156,24 +121,21 @@ pub struct VgicCpu {
 }
 
 impl VgicCpu {
-    /// A CPU interface with `nr_lr` LRs (from [`nr_lrs_from_vtr`]), clamped to
-    /// 1..=[`MAX_LRS`].
+    /// Clamped to 1..=[`MAX_LRS`].
     pub const fn new(nr_lr: usize) -> VgicCpu {
         let n = if nr_lr < 1 { 1 } else if nr_lr > MAX_LRS { MAX_LRS } else { nr_lr };
         VgicCpu { nr_lr: n, lr: [0; MAX_LRS], queue: [NOBODY; QUEUE_CAP], queued: 0 }
     }
 
-    /// The LRs to write into `ICH_LR<n>_EL2` before entering the guest.
     pub fn lrs(&self) -> &[u64] {
         &self.lr[..self.nr_lr]
     }
 
-    /// Interrupts waiting for an LR.
     pub fn queued(&self) -> usize {
         self.queued
     }
 
-    /// Bit `i` set: LR `i` is free (what `ICH_ELRSR_EL2` would read).
+    /// Bit `i` set: LR `i` is free (`ICH_ELRSR_EL2`).
     pub fn elrsr(&self) -> u32 {
         let mut m = 0;
         let mut i = 0;
@@ -186,8 +148,6 @@ impl VgicCpu {
         m
     }
 
-    /// `ICH_HCR_EL2` for the next entry: the interface on, and an underflow
-    /// maintenance interrupt while the queue is non-empty.
     pub fn hcr(&self) -> u64 {
         if self.queued > 0 { ICH_HCR_EN | ICH_HCR_UIE } else { ICH_HCR_EN }
     }
@@ -196,7 +156,7 @@ impl VgicCpu {
         (0..self.nr_lr).find(|&i| lr_state(self.lr[i]) != LrState::Invalid && lr_vintid(self.lr[i]) == vintid)
     }
 
-    /// Raise virtual interrupt `vintid` (lower `prio` is more urgent).
+    /// Lower `prio` is more urgent.
     pub fn inject(&mut self, vintid: u32, prio: u8, group1: bool, hw: Option<u16>) -> Result<Injected, VgicError> {
         if matches!(hw, Some(p) if p > MAX_HW_PINTID) {
             return Err(VgicError::BadPhysicalIntid);
@@ -218,7 +178,7 @@ impl VgicCpu {
         if self.queued == QUEUE_CAP {
             return Err(VgicError::QueueFull);
         }
-        // After every entry of equal or better priority: FIFO within a priority.
+        // Lower number is more urgent; equal priority stays FIFO.
         let at = self.queue[..self.queued].iter().position(|q| q.prio > prio).unwrap_or(self.queued);
         let mut j = self.queued;
         while j > at {
@@ -230,15 +190,11 @@ impl VgicCpu {
         Ok(Injected::Queued)
     }
 
-    /// Is `vintid` listed in an LR (in any state) or waiting in the queue?
     pub fn holds(&self, vintid: u32) -> bool {
         self.find(vintid).is_some() || self.queue[..self.queued].iter().any(|w| w.vintid == vintid)
     }
 
-    /// Raise a level-triggered interrupt: [`inject`](Self::inject) unless it
-    /// is already listed or queued, in which case nothing changes (a level
-    /// that is still high after the guest's EOI is raised again by the next
-    /// call, which is what the line does in hardware).
+    /// A level still high after EOI is raised again by the next call.
     pub fn raise_level(&mut self, vintid: u32, prio: u8, group1: bool) -> Result<Injected, VgicError> {
         if self.holds(vintid) {
             return Ok(Injected::Merged);
@@ -246,10 +202,7 @@ impl VgicCpu {
         self.inject(vintid, prio, group1, None)
     }
 
-    /// The level line of `vintid` fell: an interrupt still waiting in the
-    /// queue or Pending in an LR (the guest has not acknowledged it) is
-    /// taken back, one Pending and Active returns to Active. An Active one
-    /// is the guest's to finish. True if something was taken back.
+    /// Pending is dropped. Pending+Active returns to Active. Active is the guest's to finish.
     pub fn retract_pending(&mut self, vintid: u32) -> bool {
         if let Some(at) = self.queue[..self.queued].iter().position(|w| w.vintid == vintid) {
             self.queue.copy_within(at + 1..self.queued, at);
@@ -271,15 +224,12 @@ impl VgicCpu {
         lr_value(LrState::Pending, w.vintid, w.prio, w.group1, w.hw, false)
     }
 
-    /// After the guest ran: take the LRs read back from the hardware, then
-    /// move queued interrupts into the LRs the guest freed.
     pub fn absorb(&mut self, hw_lrs: &[u64]) {
         let n = hw_lrs.len().min(self.nr_lr);
         self.lr[..n].copy_from_slice(&hw_lrs[..n]);
         self.refill();
     }
 
-    /// Move queued interrupts, best first, into the free LRs.
     fn refill(&mut self) {
         let mut i = 0;
         while i < self.nr_lr && self.queued > 0 {

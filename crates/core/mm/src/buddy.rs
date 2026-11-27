@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Buddy allocator over the frame descriptors, plus per-hart order-0 caches.
-//! Touches only a [`FrameTable`] and its lists; `pmm` owns the lock.
-//!
-//! A free block of order `k` is `2^k` frames at a frame number divisible by
-//! `2^k` (absolute from physical address 0). Only the head is linked and
-//! carries `order`; every frame has `F_FREE`, so one frame's state needs no
-//! search. Its buddy is `pfn ^ (1 << order)`; a buddy outside the table never
-//! merges. Orders are `0..=MAX_ORDER`; RAM is seeded in blocks no larger.
+//! A free block of order `k` is `2^k` frames at a pfn divisible by `2^k`. Only the head is linked. Its buddy is `pfn ^ (1 << order)`, and a buddy outside the table never merges.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::frame::{
@@ -23,14 +16,10 @@ pub const fn order_for(frames: usize) -> usize {
     if frames <= 1 { 0 } else { (usize::BITS - (frames - 1).leading_zeros()) as usize }
 }
 
-/// Words stirred in by [`stir`]; 0: none yet, every list keeps its plain
-/// LIFO order (Kconfig `ALLOC_RANDOM`).
+/// 0: none yet, every list keeps its plain LIFO order (Kconfig `ALLOC_RANDOM`).
 static SEED: AtomicU64 = AtomicU64::new(0);
 
-/// Fold one word into the placement seed (`ALLOC_RANDOM`). Lock-free: a
-/// caller with no page-allocator lock can feed it, and the list picks the
-/// seed up on its next `alloc` or `release`. Rotation walks the lists, so it
-/// runs from [`Buddy::reseed`], not here. `0` is the "none yet" mark.
+/// Lock-free, so a caller with no page-allocator lock can feed it. Rotation walks the lists, so it runs from [`Buddy::reseed`]. `0` is the "none yet" mark.
 pub fn stir(word: u64) {
     if azos_limits::ALLOC_RANDOM && word != 0 {
         SEED.fetch_add(word | 1, Ordering::Relaxed);
@@ -56,8 +45,7 @@ pub struct Buddy {
     tail: [u32; MAX_ORDER + 1],
     blocks: [usize; MAX_ORDER + 1],
     free: usize,
-    /// `ALLOC_RANDOM`: placement bits' state, the seed it was last folded
-    /// from, and whether the lists were rotated.
+    /// `ALLOC_RANDOM`: placement state, the seed last folded, and whether the lists were rotated.
     rng: u64,
     seen: u64,
     rotated: bool,
@@ -80,11 +68,7 @@ impl Buddy {
         }
     }
 
-    /// Take `seed` (Kconfig `ALLOC_RANDOM`): fold it into the placement
-    /// state, and the first time rotate every list by a random number of
-    /// blocks (at most [`ROTATE_MAX`]) so the start of each is not the
-    /// order the boot seeded it in. Up to `ROTATE_MAX` steps per order, so
-    /// it is called once at boot, never from an allocation.
+    /// First call rotates every list by at most [`ROTATE_MAX`] blocks, so the start is not the order boot seeded. Once at boot, never from an allocation.
     pub fn reseed(&mut self, t: &FrameTable, seed: u64) {
         if !azos_limits::ALLOC_RANDOM { return; }
         let mut x = self.fold(seed);
@@ -106,13 +90,11 @@ impl Buddy {
         x
     }
 
-    /// What an allocation or a release does with a seed it has not seen:
-    /// fold it into the placement bits, O(1).
+    /// A seed not seen yet is folded into the placement bits, O(1).
     #[inline(always)]
     pub fn observe(&mut self, t: &FrameTable, seed: u64) {
         if !azos_limits::ALLOC_RANDOM || seed == self.seen { return; }
-        // Canary `buddy-rotate-hot-canary`: the rotation stays on this path,
-        // so an allocation can walk thousands of blocks under the lock.
+        // Canary `buddy-rotate-hot-canary`: the rotation stays on this path, so an allocation can walk thousands of blocks under the lock.
         if cfg!(feature = "buddy-rotate-hot-canary") {
             self.rotated = false;
             self.reseed(t, seed);
@@ -132,8 +114,7 @@ impl Buddy {
     /// The last seed folded in (0: none yet).
     pub fn seen(&self) -> u64 { self.seen }
 
-    /// The next placement bit: true puts a pushed block at the tail. Always
-    /// false until the first seed, so early boot keeps the plain order.
+    /// True puts a pushed block at the tail. False until the first seed, so early boot keeps the plain order.
     #[inline(always)]
     fn at_tail(&mut self) -> bool {
         if !azos_limits::ALLOC_RANDOM || self.seen == 0 { return false; }
@@ -165,8 +146,7 @@ impl Buddy {
         self.tail[order] = new_tail;
     }
 
-    /// A free list found damaged (Kconfig `SLAB_HARDENED`): the panic names
-    /// the descriptor and the list so the crash log records the damage.
+    /// The panic names the descriptor and the list (Kconfig `SLAB_HARDENED`).
     #[cold]
     #[inline(never)]
     fn corrupt(what: &str, idx: usize, order: usize) -> ! {
@@ -212,8 +192,7 @@ impl Buddy {
         let n = d.next.load(Ordering::Relaxed);
         let p = d.prev.load(Ordering::Relaxed);
         if azos_limits::SLAB_HARDENED {
-            // Safe unlink: the neighbours (or the list ends) must point back
-            // at this block, and the descriptor must name this list's order.
+            // Safe unlink: the neighbours must point back, and the descriptor must name this list's order.
             let (lim, ord) = (t.len(), d.order.load(Ordering::Relaxed));
             if ord != order as u32 { Self::corrupt("descriptor names another order", idx, order); }
             if (p != NIL && p as usize >= lim) || (n != NIL && n as usize >= lim) {
@@ -242,9 +221,7 @@ impl Buddy {
         self.free -= 1 << order;
     }
 
-    /// Put the block `[pfn, pfn + 2^order)` into the lists, merging with its
-    /// buddy for as long as the buddy is a whole free block of the same order.
-    /// Every frame of the block must already carry exactly `F_FREE`.
+    /// Every frame must already carry exactly `F_FREE`. Merges while the buddy is a whole free block of the same order.
     pub fn release(&mut self, t: &FrameTable, pfn: Pfn, order: usize) {
         debug_assert!(pfn.0 & ((1 << order) - 1) == 0);
         self.sync_seed(t);
@@ -265,9 +242,7 @@ impl Buddy {
         self.push(t, t.index(Pfn(p)).expect("block inside the table"), o);
     }
 
-    /// [`release`](Self::release) for every frame of `[lo, hi)`, as the
-    /// fewest aligned blocks (largest first at each position). The frames
-    /// must already carry `F_FREE`.
+    /// Fewest aligned blocks, largest first. The frames must already carry `F_FREE`.
     pub fn release_range(&mut self, t: &FrameTable, lo: Pfn, hi: Pfn) {
         let mut p = lo.0;
         while p < hi.0 {
@@ -280,9 +255,7 @@ impl Buddy {
         }
     }
 
-    /// Take a block of `2^order` frames, or `None` when no block that size
-    /// can be made. The frames come back `F_ALLOCATED`, unshared and owned by
-    /// the kernel; their contents are whatever they were.
+    /// `None` when no block that size can be made. Frames come back `F_ALLOCATED`, unshared, contents unchanged.
     pub fn alloc(&mut self, t: &FrameTable, order: usize) -> Option<Pfn> {
         if order > MAX_ORDER { return None; }
         self.sync_seed(t);
@@ -298,8 +271,7 @@ impl Buddy {
         while o > order {
             o -= 1;
             let up = t.index(Pfn(pfn + (1 << o))).expect("upper half inside the table");
-            // Canary `buddy-split-canary`: the upper half is dropped, not
-            // given back, so every split loses frames.
+            // Canary `buddy-split-canary`: the upper half is dropped, not given back, so every split loses frames.
             if !cfg!(feature = "buddy-split-canary") {
                 self.push(t, up, o);
             }
@@ -312,9 +284,7 @@ impl Buddy {
         Some(Pfn(pfn))
     }
 
-    /// Take exactly `frames` contiguous frames, starting at a multiple of
-    /// `2^min_order` frames: a block of the order that holds them is taken
-    /// and the frames past `frames` go straight back.
+    /// Starts at a multiple of `2^min_order` frames. Frames past `frames` go straight back.
     pub fn alloc_run(&mut self, t: &FrameTable, frames: usize, min_order: usize) -> Option<Pfn> {
         let order = order_for(frames).max(min_order);
         let pfn = self.alloc(t, order)?;
@@ -329,10 +299,7 @@ impl Buddy {
         Some(pfn)
     }
 
-    /// Take `[lo, hi)` out of the lists and mark what was free in it
-    /// `F_RESERVED`. Frames in use, cached or already reserved are left as
-    /// they are. A block that straddles an edge is split and its outside part
-    /// goes back.
+    /// Free frames in `[lo, hi)` become `F_RESERVED`. A block that straddles an edge is split and the outside part goes back.
     pub fn carve(&mut self, t: &FrameTable, lo: Pfn, hi: Pfn) {
         let mut p = lo.0.max(t.first().0);
         let hi = hi.0.min(t.end().0);
@@ -374,9 +341,7 @@ impl Buddy {
     }
 }
 
-/// One hart's cache of free order-0 frames, a stack linked through the
-/// descriptors. Only its own hart, interrupts off, touches `head` and the
-/// links; `count` is read (relaxed) by anyone who wants the free total.
+/// Only this hart, interrupts off, touches `head` and the links. `count` is read relaxed by anyone.
 #[repr(align(64))]
 pub struct Pcp {
     head: AtomicU32,
@@ -420,8 +385,7 @@ impl Pcp {
         self.count.store(self.count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
 
-    /// Put a chain of frames (from [`Buddy::take_chain`], `F_CACHED`) on top of
-    /// the cache, in one step.
+    /// One step, frames already `F_CACHED`.
     #[inline(always)]
     pub fn splice(&self, t: &FrameTable, c: Chain) {
         if c.n == 0 { return; }
@@ -430,10 +394,7 @@ impl Pcp {
         self.count.store(self.count.load(Ordering::Relaxed) + c.n, Ordering::Relaxed);
     }
 
-    /// Cut the newest `n` frames (fewer if it holds fewer) off the cache as a
-    /// chain, still `F_CACHED`. Walks the `n` frames and touches no lock: the
-    /// caller releases the chain to the lists after it has unmasked
-    /// interrupts ([`Buddy::release_chain`]).
+    /// Still `F_CACHED`. Touches no lock: the caller releases the chain after unmasking interrupts.
     #[inline(always)]
     pub fn detach(&self, t: &FrameTable, n: usize) -> Chain {
         let head = self.head.load(Ordering::Relaxed);
@@ -451,11 +412,7 @@ impl Pcp {
     }
 }
 
-/// Order-0 frames linked through `next` (all `F_CACHED`), on their way
-/// between the lists and a cache. Built and consumed in two steps so that the
-/// walk over the lists happens under the lock with interrupts as the caller
-/// had them, and the splice onto (or cut from) a cache happens masked, with
-/// no lock: neither window holds the other's cost.
+/// All `F_CACHED`. The list walk holds the lock with the caller's interrupts. The splice onto a cache is masked and lock-free.
 pub struct Chain {
     head: u32,
     tail: u32,
@@ -480,8 +437,7 @@ impl Chain {
 }
 
 impl Buddy {
-    /// Take up to `n` order-0 frames off the lists as a chain (`F_CACHED`);
-    /// fewer when the lists run dry.
+    /// Fewer when the lists run dry. Frames come back `F_CACHED`.
     pub fn take_chain(&mut self, t: &FrameTable, n: usize) -> Chain {
         let mut c = Chain::EMPTY;
         // Canary `pcp-refill-canary`: a batch is one frame short.
@@ -501,8 +457,7 @@ impl Buddy {
             let next = d.next.load(Ordering::Relaxed);
             d.next.store(NIL, Ordering::Relaxed);
             d.flags.store(F_FREE, Ordering::Relaxed);
-            // Canary `pcp-drain-canary`: the frames are taken as given back
-            // and never reach the lists.
+            // Canary `pcp-drain-canary`: the frames are taken as given back and never reach the lists.
             if !cfg!(feature = "pcp-drain-canary") {
                 self.release(t, t.pfn(cur as usize), 0);
             }

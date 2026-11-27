@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The x86 power-off and reset (`firmware/power.rs`) and the `\_S5` scan
-//! (`firmware/acpi.rs` `find_s5`) on a recording machine: which registers
-//! are written, with what, in what order. The DSDT bytes are the AML the
-//! firmware of each kind emits (QEMU's `build_dsdt` for pc/q35 and microvm,
-//! the `Name (_S5, Package (0x04) { 0x05, Zero, ... })` of AMD/Intel boards).
+//! Which registers power-off and reset write, and in what order. `find_s5` reads the AML those firmwares emit.
 
 use super::acpi::{self, Fadt, Gas, FADT_HW_REDUCED, FADT_RESET_REG_SUP};
 use super::acpi_tests::sdt;
 use super::power::{self, PowerIo, Refused};
-
-// ── \_S5 ────────────────────────────────────────────────────────────────────
 
 fn s5(body: &[u8]) -> Option<(u8, u8)> {
     acpi::find_s5(&sdt(b"DSDT", body))
@@ -23,7 +17,6 @@ fn name_s5(elems: &[u8], n: u8) -> Vec<u8> {
     b
 }
 
-/// **Discriminates** each encoding the firmware in the field uses.
 #[test]
 fn s5_reads_the_plain_name_package() {
     // QEMU pc/q35: Package (0x04) { Zero, Zero, Zero, Zero }.
@@ -48,8 +41,6 @@ fn s5_reads_the_plain_name_package() {
     assert_eq!(s5(&b), Some((5, 0)));
 }
 
-/// **Discriminates** the refusals: every shape that needs an interpreter is
-/// `None`, never a value.
 #[test]
 fn s5_refuses_what_needs_aml() {
     // Method (_S5, 0) { Return (Package ...) }: MethodOp, not NameOp.
@@ -76,8 +67,6 @@ fn s5_refuses_what_needs_aml() {
     b.extend(name_s5(&[0x0A, 5, 0], 2));
     assert_eq!(s5(&b), Some((5, 0)));
 }
-
-// ── a recording machine ─────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
@@ -131,8 +120,6 @@ impl PowerIo for Machine {
     }
 }
 
-/// A q35-like FADT: PM1a at 0x604, SMI_CMD 0xB2 / ACPI_ENABLE 2, RESET_REG
-/// I/O 0xCF9 = 6, an 8042.
 fn q35() -> Fadt {
     Fadt {
         revision: 3,
@@ -148,8 +135,6 @@ fn q35() -> Fadt {
     }
 }
 
-/// A microvm-like FADT: hardware-reduced, sleep control and RESET_REG in the
-/// GED's memory window.
 fn microvm() -> Fadt {
     Fadt {
         revision: 5,
@@ -162,10 +147,6 @@ fn microvm() -> Fadt {
     }
 }
 
-// ── power-off ───────────────────────────────────────────────────────────────
-
-/// **Discriminates** the PM1 sequence: SLP_TYP alone, then with SLP_EN; the
-/// other bits of the register kept; PM1b written after PM1a in each phase.
 #[test]
 fn s5_on_a_pc_writes_slp_typ_then_slp_en() {
     let mut m = Machine { pm1: 1 | 0x1C00 | 0x0100, ..Machine::default() };
@@ -176,9 +157,6 @@ fn s5_on_a_pc_writes_slp_typ_then_slp_en() {
     assert_eq!(m.ops, [Op::Outw(0x604, a), Op::Outw(0x684, b), Op::Outw(0x604, a | 1 << 13), Op::Outw(0x684, b | 1 << 13)]);
 }
 
-/// **Discriminates** the hand-over to ACPI mode: SCI_EN clear means
-/// ACPI_ENABLE to SMI_CMD before the S5 write, and a machine that never
-/// turns SCI_EN on is waited for a bounded time, not forever.
 #[test]
 fn s5_in_legacy_mode_enables_acpi_first() {
     let mut m = Machine { smi: 0xB2, enables: true, ..Machine::default() };
@@ -196,8 +174,6 @@ fn s5_in_legacy_mode_enables_acpi_first() {
     assert_eq!(m.ops.last(), Some(&Op::Outw(0x604, 1 << 13)));
 }
 
-/// **Discriminates** the hardware-reduced path (microvm): the sleep control
-/// register, SLP_TYP in bits 4:2, SLP_EN bit 5; never the PM1 port.
 #[test]
 fn s5_on_a_hardware_reduced_platform_writes_sleep_control() {
     let mut m = Machine::default();
@@ -205,8 +181,6 @@ fn s5_on_a_hardware_reduced_platform_writes_sleep_control() {
     assert_eq!(m.ops, [Op::Write8(0xFEA0_0000, 5 << 2 | 1 << 5)]);
 }
 
-/// **Discriminates** the refusals: no FADT, no `\_S5`, no register, a space
-/// not driven; each writes nothing.
 #[test]
 fn s5_refuses_without_a_sleep_type_or_a_register() {
     let refused = |f: Option<Fadt>| {
@@ -222,10 +196,6 @@ fn s5_refuses_without_a_sleep_type_or_a_register() {
     assert_eq!(refused(Some(Fadt { sleep_ctl: Gas { space: 3, addr: 0x10 }, ..microvm() })), Refused::Space(3));
 }
 
-// ── reset ───────────────────────────────────────────────────────────────────
-
-/// **Discriminates** the ladder's order: RESET_REG, then 0xCF9 (SYS_RST, then
-/// the full reset, the other bits kept), then the 8042's pulse.
 #[test]
 fn reset_tries_reset_reg_then_cf9_then_the_8042() {
     let mut m = Machine::default();
@@ -234,9 +204,6 @@ fn reset_tries_reset_reg_then_cf9_then_the_8042() {
     assert_eq!(m.ops, [Op::Outb(0x123, 6), Op::Outb(0xCF9, 0xF1 | 2), Op::Outb(0xCF9, 0xF1 | 0x0E), Op::Outb(0x64, 0xFE)]);
 }
 
-/// **Discriminates** what the FADT gates: RESET_REG only with RESET_REG_SUP,
-/// the 8042 only where IAPC_BOOT_ARCH (or no FADT: a PC AT) says there is
-/// one, RESET_REG in memory (microvm's GED) and in PCI configuration space.
 #[test]
 fn reset_follows_what_the_fadt_says() {
     let ops = |f: Option<Fadt>| {
@@ -255,7 +222,6 @@ fn reset_follows_what_the_fadt_says() {
     assert_eq!(ops(Some(Fadt { reset: Gas { space: 0x7F, addr: 1 }, ..q35() }))[..2], cf9);
 }
 
-/// The 8042 is given a bounded time to take the command.
 #[test]
 fn reset_waits_for_the_8042_input_buffer() {
     let mut m = Machine { kbc_busy: 3, ..Machine::default() };
@@ -267,7 +233,6 @@ fn reset_waits_for_the_8042_input_buffer() {
     assert_eq!(m.ops.last(), Some(&Op::Outb(0x64, 0xFE)), "a stuck controller is still asked");
 }
 
-/// The registers the kernel maps for these sequences.
 #[test]
 fn the_memory_registers_are_the_ones_mapped() {
     let mut v = Vec::new();
@@ -279,7 +244,6 @@ fn the_memory_registers_are_the_ones_mapped() {
     assert!(v.is_empty());
 }
 
-/// The parser reads the fields these sequences use at their ACPI offsets.
 #[test]
 fn the_fadt_names_the_power_registers() {
     let mut t = sdt(b"FACP", &vec![0; 276 - 36]);
@@ -314,10 +278,6 @@ fn the_fadt_names_the_power_registers() {
     assert_eq!((f.dsdt, f.reset, f.sleep_ctl), (0x1000, Gas::default(), Gas::default()));
 }
 
-/// **Discriminates** the ports the boot reserves: PM1a/PM1b control (two
-/// bytes each), the SMI command port, an I/O RESET_REG, 0xCF9 and the 8042
-/// on a PC; on a hardware-reduced machine with a memory RESET_REG and no
-/// 8042, only 0xCF9.
 #[test]
 fn the_power_ports_are_the_ones_reserved() {
     let mut got = Vec::new();

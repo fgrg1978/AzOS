@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! [`ArchPlatform`] for x86_64. Off x86_64 (the facade's host-side fake ISA)
-//! each body that touches the CPU is the `todo!()` naming its mechanism
-//! (`on_x86!`).
+//! Off x86_64 each body that touches the CPU is the `todo!()` naming its mechanism (`on_x86!`).
 
 use crate::{cpu, mmu, seed, tlb, InterruptState, Interrupts, UserAccess, X86_64};
 #[cfg(target_arch = "x86_64")]
@@ -68,7 +66,6 @@ impl ArchPlatform for X86_64 {
     fn irq_token_enabled(&self, token: u64) -> bool {
         token & cpu::RFLAGS_IF != 0
     }
-    /// `disable_all` itself: `pushfq; cli` is already the short form.
     #[inline(always)]
     fn irq_mask(&self) -> usize {
         self.disable_all().0 as usize
@@ -121,11 +118,11 @@ impl ArchPlatform for X86_64 {
     fn vdso_syscall_entry(&self) -> azos_arch_api::VdsoSyscallEntry {
         azos_arch_api::VdsoSyscallEntry { code: [0x0F, 0x05, 0x41, 0xFF, 0xE4, 0xCC, 0xCC, 0xCC], fill: 0xCC, trap_pc: 2 }
     }
-    /// `invlpg` locally, then an IPI shootdown to every CPU (globals too).
+
     fn flush_tlb_page_all(&self, _va: usize) {
         on_x86!({ tlb::shootdown_kernel(_va, PAGE_SIZE); }, "x86_64: flush_tlb_page_all: invlpg + IPI shootdown")
     }
-    /// `rep stosb` (ERMS/FSRM).
+
     unsafe fn zero_memory(&self, _va: usize, _len: usize) {
         // SAFETY: the caller owns `[_va, _va + _len)`, mapped writable. DF is
         // clear in the kernel (the ABI; every entry path clears it).
@@ -139,11 +136,11 @@ impl ArchPlatform for X86_64 {
     fn cpu_seed(&self, out: &mut [u8]) -> azos_arch_api::entropy::CpuSeed {
         seed::fill(out)
     }
-    /// The CR3 value: PML4 PA | PCID.
+
     fn user_root_word(&self, root_phys: usize, asid: u16) -> usize {
         mmu::make_cr3(root_phys, asid, mmu::pcid_on()) as usize
     }
-    /// The PCID, CR3 bits 11:0.
+
     fn user_root_asid(&self, word: usize) -> u16 {
         (word as u64 & mmu::CR3_PCID_MASK) as u16
     }
@@ -151,7 +148,7 @@ impl ArchPlatform for X86_64 {
         let w = word as u64 & !(mmu::CR3_PCID_MASK | mmu::CR3_NOFLUSH);
         (w | (asid as u64 & mmu::CR3_PCID_MASK)) as usize
     }
-    /// The PML4 frame number (CR3 bits 51:12), what `tlb::shootdown` keys on.
+
     fn tlb_space_key(&self, word: usize) -> usize {
         mmu::cr3_root(word as u64) >> 12
     }
@@ -159,12 +156,12 @@ impl ArchPlatform for X86_64 {
     fn flush_tlb_all_contexts_local(&self) {
         on_x86!(mmu::cpu::flush_all(), "x86_64: flush_tlb_all_contexts_local")
     }
-    /// `AZOS_HART_CR3[cpu]` (`tlb::publish`), what `tlb::shootdown` scans.
+
     fn publish_user_root(&self, _word: usize) {
         // percpu-hint: the arch contract: the switch and exec paths, interrupts off
         on_x86!(tlb::publish(self.hart_id(), _word & !(mmu::CR3_NOFLUSH as usize)), "x86_64: publish_user_root")
     }
-    /// Publish, then `mov cr3`.
+
     fn install_user_root_local(&self, _word: usize) {
         on_x86!({
             // percpu-hint: the arch contract: the switch and exec paths, interrupts off
@@ -185,7 +182,7 @@ impl ArchPlatform for X86_64 {
         }
     }
 
-    /// RSP is banked outside the GPR file; `rsi` is the second argument.
+
     #[inline(always)]
     fn fork_regs_spawn_start(&self, r: &mut crate::fork_regs::TaskForkRegs, user_sp: u64, arg1: u64) {
         r.rsp = user_sp;
@@ -246,7 +243,7 @@ impl ArchPlatform for X86_64 {
     fn user_tp_to_load(&self, have: u64, want: u64) -> Option<u64> {
         cpu::fs_base_to_load(have, want)
     }
-    /// Two selector reads; the null load is out of line.
+
     #[inline(always)]
     fn user_tp_forget_selectors(&self) {
         on_x86!(if cpu::user_selectors() != 0 {
@@ -255,7 +252,7 @@ impl ArchPlatform for X86_64 {
     }
 
     type UserAccess = UserAccess;
-    /// `stac` (SMAP), `clac` when the value drops.
+
     #[inline]
     fn user_access(&self) -> UserAccess {
         #[cfg(target_arch = "x86_64")]
@@ -266,8 +263,7 @@ impl ArchPlatform for X86_64 {
     }
 }
 
-/// `rbx`, `rbp` (the frame pointer) and `r12..r15`, the SysV callee-saved
-/// integer set, in the order `context_switch.S` saves it.
+/// `rbx`, `rbp`, `r12..r15`, in the order `context_switch.S` saves them.
 #[repr(C)]
 #[derive(Default)]
 pub struct CalleeSaved {

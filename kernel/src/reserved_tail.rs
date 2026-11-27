@@ -1,106 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The reserved tail of the boot medium: the last [`TAIL_SECTORS`] sectors,
-//! past the end of the filesystem, holding the board's secrets and records
-//! one sector each (the companion-link key, the entropy seed, the device record,
-//! the topology counter floor).
-//!
-//! U06-9/#30: the link key and the entropy seed used to be FAT32 files, and
-//! anything on the FAT volume is reachable by whatever can write a file there.
-//! The tail sits past the end of the filesystem, so no file write can reach
-//! it; a card reader can.
-//!
-//! **The tail is touched only when it is ours.** An image built without the
-//! headroom, or a card whose partition runs to the last sector, has
-//! filesystem data where the tail would be: anyone who can write a file
-//! there would choose the "key", and a rewrite of the seed would corrupt the
-//! volume. [`read`] and [`write`] therefore refuse unless
-//! `azos_crypto::entropy::seed_tail_check` finds no partition, no GPT backup and no FAT32
-//! volume reaching the tail ([`verdict`]). A missing key or seed is safe; a
-//! sector of filesystem data taken for one is not.
-//!
-//! **On a GPT medium the records live in the AzOS records partition**
-//! (`azos_drv_block::partition::GPT_RECORDS_GUID`), not in the tail: a GPT
-//! laid out to its end keeps its backup table there. Sector
-//! `offset` of the records is then sector `offset` of that partition, which
-//! must hold [`TAIL_SECTORS`]; the partition table hides it from every
-//! capability and filesystem scan. It is used only once
-//! `partition::verify_backup` finds the backup GPT equal to the primary one,
-//! else [`verdict`] is `RecordsRefused`. A GPT medium without one keeps the
-//! tail rules (`GptBackupReaches` when the backup lies in it). Either way the
-//! I/O is [`read`] and [`write`], so a caller's flush after a write covers
-//! both places.
-//!
-//! Each sector carries its own magic, version and integrity tag, decoded by
-//! its owner; this module only does the raw sector I/O.
+//! The last [`TAIL_SECTORS`] sectors, past the filesystem. [`read`] and [`write`] refuse unless no partition, GPT backup, or FAT32 volume reaches the tail: filesystem data taken for a key is not safe, a missing key is.
+//! On a GPT medium the records live in the records partition (`GPT_RECORDS_GUID`), and only after the backup GPT matches the primary. A GPT without one keeps the tail rules.
 
 use azos_crypto::entropy::{seed_tail_check, SeedTail};
 use azos_records::kprintln;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Sectors reserved at the tail of the medium: 8 (4 KiB), one per record
-/// with room to spare.
+/// 8 sectors (4 KiB).
 pub const TAIL_SECTORS: u32 = 8;
 
-/// Sector assignment (offsets into the tail). One name per consumer so a
-/// second one added later cannot silently collide with an existing sector by
-/// picking the same literal; Kconfig `TOPOLOGY_FLOOR_SECTOR` names the
-/// topology floor's.
-///
-/// The companion-link key, which is also the board's device seed (DICE, the
-/// keystore, the volume keys): `azos_crypto::secure_channel`'s link-key
-/// record, written from the host by `tools/sign/link_key_provision.py`, never by
-/// the kernel.
+/// Named offsets, so a later consumer cannot reuse the literal. Companion-link key.
 pub const LINK_KEY: u32 = 0;
-/// U09-8 — the persisted entropy seed:
-/// refuse to derive session keys on an unseeded pool, but persist a seed
-/// across boots so a board with no TRNG can be seeded from its second boot on.
-/// Format: `azos_crypto::entropy::{seed_file_encode, seed_file_decode}`, one
-/// sector, `SEED_FILE_BYTES` (73) meaningful:
-///   offset 0    4   magic "SEED"
-///   offset 4    1   version (1)
-///   offset 5   64   seed bytes
-///   offset 69   4   integrity tag (first 4 bytes of SHA-256(magic‖version‖seed))
-/// A missing sector, bad magic/version, or tag mismatch is treated as "no
-/// seed" (mix nothing) — never as zero bytes, which would credit a known,
-/// attacker-guessable value as if it were entropy. At every boot
-/// (`install_entropy_seed` in `kernel/src/boot/entropy.rs`) the seed is mixed into the pool —
-/// credited only when no other source has seeded it — and a FRESH record drawn
-/// from the pool replaces it before anything else can draw, so a recorded old
-/// seed does not stay valid and a seed is never used twice. It is replaced
-/// again at an orderly power-off or reboot, best-effort: a robot's power can
-/// also just go away. A first seed for a board with no entropy device is
-/// written from the host with `tools/sign/seed_provision.py`.
 pub const ENTROPY_SEED: u32 = 1;
-/// The device record: this device's id, which
-/// a `CONFIG.SIG` v2 must name, and the lowest `CONFIG.SIG` counter still
-/// accepted. Format: `azos_topology::device_record::DeviceRecord` (37
-/// bytes meaningful). Written from the host by `tools/sign/device_provision.py`
-/// (floor 0) and by the kernel when it accepts a higher counter
-/// (`boot::config_auth`). A USB host cannot address it; a card reader can
-/// (only a hardware counter closes that).
 pub const DEVICE: u32 = 2;
-/// The last `PKG_INDEX_MARK_SECTORS` sectors (the "KPIX" marks and floors of the
-/// repository indexes, `boot/pkg_boot.rs`), and `TOPOLOGY_FLOOR_SECTOR` (3 to 7)
-/// between: the build refuses a configuration where they meet.
 
-/// Where this boot's records start, once [`verdict`] found them usable:
-/// the first tail sector or the first sector of the records partition (0
-/// before, never a valid answer: sector 0 is the MBR). Nothing repartitions
-/// the medium while the kernel runs, so the answer stands for the boot. A
-/// tail refusal is not kept: it is asked again, in case the first ask came
-/// before the block device or its partition table was up.
+/// First tail sector, or the first sector of the records partition. 0 before [`verdict`]: sector 0 is the MBR. A tail refusal is asked again.
 static BASE: AtomicU64 = AtomicU64::new(0);
 
-/// The published records partition was refused once ([`records_verdict`])
-/// for what its table says: that table is published for the boot, so the
-/// answer stands too, and is not re-read or re-warned on every record access.
+/// Refused once for what the published table says. Not re-read on every access.
 static REFUSED: AtomicBool = AtomicBool::new(false);
 
-/// Whether this boot's medium has a records store the kernel may use:
-/// `Clear` when the GPT records partition is present and its backup table
-/// checks out, or (no records partition) when no partition, no GPT backup
-/// table and no FAT32 volume reaches the tail.
+/// `Clear` when the records partition's backup GPT matches, or when nothing reaches the tail.
 pub fn verdict() -> SeedTail {
     if BASE.load(Ordering::Acquire) != 0 {
         return SeedTail::Clear;
@@ -116,8 +37,7 @@ pub fn verdict() -> SeedTail {
     if azos_drv_block::blkdev::read(0, 1, &mut s0).is_err() {
         return SeedTail::UnknownLayout;
     }
-    // The primary GPT header; read on every medium (one sector), looked at
-    // only when sector 0 is a protective MBR. Unreadable: empty.
+    // Primary GPT header. Looked at only when sector 0 is a protective MBR. Unreadable: empty.
     let mut s1 = [0u8; 512];
     let s1: &[u8] = if azos_drv_block::blkdev::read(1, 1, &mut s1).is_ok() { &s1 } else { &[] };
     let mut parts = [(0u64, 0u64); 16];
@@ -135,9 +55,7 @@ pub fn verdict() -> SeedTail {
     v
 }
 
-/// The verdict on the published records partition `index`
-/// (`start + sectors`) of a medium of `cap` sectors: big enough for the
-/// records, and the backup GPT equal to the primary one.
+/// Big enough for the records, and the backup GPT equal to the primary.
 fn records_verdict(cap: u64, index: u32, start: u64, sectors: u64) -> SeedTail {
     use azos_drv_block::partition::{verify_backup, SECTOR};
     if REFUSED.load(Ordering::Acquire) {
@@ -163,8 +81,7 @@ fn records_verdict(cap: u64, index: u32, start: u64, sectors: u64) -> SeedTail {
     SeedTail::Clear
 }
 
-/// The LBA of records sector `offset`, when the records store is usable and
-/// `len` bytes fit one sector.
+/// LBA of records sector `offset` when the store is usable and `len` fits one sector.
 fn lba(offset: u32, len: usize) -> Result<u64, ()> {
     if len > 512 || offset >= TAIL_SECTORS || verdict() != SeedTail::Clear {
         return Err(());
@@ -172,9 +89,7 @@ fn lba(offset: u32, len: usize) -> Result<u64, ()> {
     Ok(BASE.load(Ordering::Acquire) + u64::from(offset))
 }
 
-/// Read `out` (≤ 512 bytes, the start of one sector) from tail sector
-/// `offset`. `Err` when the tail is not ours ([`verdict`]), `offset` is past
-/// it, or the read fails.
+/// `out` is at most 512 bytes. `Err` when the tail is not ours, `offset` is past it, or the read fails.
 pub fn read(offset: u32, out: &mut [u8]) -> Result<(), ()> {
     let lba = lba(offset, out.len())?;
     let mut sector = [0u8; 512];
@@ -184,10 +99,7 @@ pub fn read(offset: u32, out: &mut [u8]) -> Result<(), ()> {
     Ok(())
 }
 
-/// Write `data` (≤ 512 bytes) to tail sector `offset`, under the same refusals
-/// as [`read`]. The rest of the sector is zero-filled, not left as whatever
-/// the medium held, so a shorter write cannot leave a stale trailing fragment
-/// of a longer previous value on disk.
+/// Same refusals as [`read`]. The rest of the sector is zeroed so a shorter write cannot leave a stale fragment.
 pub fn write(offset: u32, data: &[u8]) -> Result<(), ()> {
     let lba = lba(offset, data.len())?;
     let mut sector = [0u8; 512];

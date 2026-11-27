@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A Domain's level of memory pressure (`Rule::MemPressure`,
-//! `budget::Pressure`): the shipping arithmetic of `PageBudget::pressure_change`,
-//! which the reclaim task asks before it opens a storm and tells the Domain's
-//! Port about. The delivery to the Port is kernel glue (`reclaim.rs`) and is
-//! booted in the testing week; what is decided here is WHEN a level changes.
+//! When `PageBudget::pressure_change` changes a Domain's level.
 
 use super::budget::{pressure_after, PageBudget, Pressure, Pressure::*};
 

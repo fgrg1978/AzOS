@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A timeout written in `TIMER_FREQ` ticks lasts its time by the raw counter and
-//! its rate, whatever `CNTFRQ_EL0` is (ktest `clock_timeout_holds_against_counter`;
-//! gate rows `aarch64 clock: ...` at 24 MHz under HVF, 19.2 MHz under TCG).
+//! A timeout in `TIMER_FREQ` ticks lasts that long by the raw counter, whatever `CNTFRQ_EL0` is.
 
 use azos_arch::{Cpu as _, ARCH};
 use azos_time::{counter_freq, TIMER_FREQ};

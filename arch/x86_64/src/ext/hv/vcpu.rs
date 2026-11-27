@@ -1,64 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `Hypervisor::enter` on SVM: one vCPU of an AzOS guest, from the call the
-//! monitor's loop makes to the exit that loop has to serve.
-//!
-//! [`enter`] is the whole entry: it builds the vCPU on its first call, then
-//! loops *VMRUN, decode, serve* ([`super::serve`]) and returns to the caller
-//! only for what needs the monitor: a device access ([`Exit::Mmio`]), a vCPU
-//! with nothing to run ([`Exit::Wait`]), a physical interrupt to take
-//! ([`Exit::HostInterrupt`]) and the exits nothing here serves. CPUID, MSRs,
-//! `XSETBV`, the virtual APICs' registers and the empty I/O bus are answered
-//! without leaving this function, which is what keeps the monitor's loop
-//! (`azos_hv::run`) out of the guest's hot path: it sees an exit only when it
-//! has something to do.
-//!
-//! # What the kernel provides
-//!
-//! The crate sits below the monitor and the page allocator, so what it needs
-//! from them is [`VmHost`], registered once at boot ([`register_host`], from
-//! `kernel/src/entry/x86_64/ext/hv.rs`): zeroed pages, the VM's vCPU count
-//! and the vCPU's local APIC (the virtual LAPICs and the IOAPIC of a VM are
-//! `azos_hv`'s, shared by its vCPUs under the host's lock). What it needs
-//! from the CPU is [`Machine`]: `hw::Hw` on the target, a script in the host
-//! tests (`tests/host/hv-tests/src/x86_enter.rs`), which run this very
-//! function.
-//!
-//! # State
-//!
-//! `GuestCtx::frame` is 48 words and a vCPU is a VMCB, a host-save page, a
-//! register file, the serve state and an XSAVE area. The state is therefore
-//! one run of pages ([`VcpuMem`] and the FP area behind it) the entry
-//! allocates from the host on a vCPU's first entry and keeps in a slot table
-//! keyed by the stage-2 root and the vCPU ([`slots`]); `frame[0]` is its
-//! physical address. `stage2_destroy` is the only teardown the `Hypervisor`
-//! trait has, and it releases the slots of the root it destroys. A vCPU that
-//! stops and starts again finds its slot and starts over in it.
-//!
-//! # Time, the TLB and the FP state
-//!
-//! * The guest's TSC is the host's (`TSC_OFFSET` 0, less the time the VM was
-//!   held: `GuestCtx::time_skip`, all of it at a vCPU's first entry, so an AP
-//!   started by SIPI reads the TSC the running vCPUs read). `CPUID` leaf
-//!   `0x4000_0010` carries the rate and the vLAPIC timer's clock ([`VmInfo`]).
-//! * The nested TLB is invalidated, through the VMCB's `TLB_CTL`, when (a) the
-//!   VM's table epoch moved since this vCPU last ran ([`flush`], called by
-//!   `stage2_flush`), (b) another vCPU's guest ran on this CPU since (ASID is
-//!   per VM, but the guest's own translations are per vCPU), or (c) the VMCB
-//!   asked for it (a start or an INIT).
-//! * The guest's x87/SSE/AVX state lives in the vCPU's XSAVE area between
-//!   entries, loaded under the host's `XCR0` right before the guest's `XCR0` is
-//!   loaded for `VMRUN` and saved right after the host's is back, with
-//!   interrupts off. The host's registers need no save: the kernel is
-//!   soft-float and a kernel thread holds none (`fp.rs`).
-//!
-//! # Port I/O
-//!
-//! The permission map intercepts every port. A port nobody serves is an empty
-//! bus: `IN` reads all ones and `OUT` is dropped, so a guest that probes the
-//! legacy PC (the 8259s, a COM port, the PS/2 controller, PCI configuration
-//! space) finds nothing and carries on instead of ending the VM. String
-//! instructions are not emulated and end the vCPU, visibly.
+//! SVM entry stays in VMRUN until an exit the monitor must see (`Mmio`, `Wait`, `HostInterrupt`, or one nothing here serves).
+//! `TSC_OFFSET` is 0 less `time_skip`, all of it on the first entry. `TLB_CTL` flushes when the epoch moved, another vCPU ran here, or the VMCB asked. Guest XSAVE is swapped around `VMRUN` under the host `XCR0`. An unserved port reads all ones and drops `OUT`.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -183,7 +126,6 @@ pub enum Ran {
     NoSvm,
 }
 
-// ── the state of a vCPU ─────────────────────────────────────────────────
 
 /// What the entry keeps per vCPU besides the VMCB.
 #[repr(C)]
@@ -237,7 +179,6 @@ impl VcpuMem {
     }
 }
 
-// ── the slot table ──────────────────────────────────────────────────────
 
 /// A spin lock for the slot table: short, never held across an allocation.
 struct Locked<T> {
@@ -363,7 +304,6 @@ fn perms(host: &dyn VmHost, m: &dyn Machine) -> Option<(u64, u64)> {
     (pa != 0).then_some((pa, pa + IOPM_BYTES as u64))
 }
 
-// ── the nested TLB ──────────────────────────────────────────────────────
 
 static EPOCH: [AtomicU32; VMS] = [const { AtomicU32::new(0) }; VMS];
 /// Per CPU: the VM (`vmid`) whose guest is running on it, 0 for none.
@@ -445,7 +385,6 @@ impl Claim {
     }
 }
 
-// ── guest memory ────────────────────────────────────────────────────────
 
 /// The table words of the nested tables, read through the machine.
 struct Tables<'a>(&'a dyn Machine);
@@ -487,7 +426,6 @@ impl GuestMem for Ram<'_> {
     }
 }
 
-// ── the entry ───────────────────────────────────────────────────────────
 
 /// The `CPUID.1:EAX` the guest's INIT-started processors find in `EDX`.
 fn signature(m: &dyn Machine) -> u32 {

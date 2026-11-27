@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for `crates/core/mm/src/slab.rs` (SLAB), the real file
-//! pulled with `#[path]`.
-//!
-//! The backing here is the host allocator with a byte budget (to make the
-//! heap refuse on demand), call counters (the O(1) rows read them), and a
-//! per-thread "CPU" that a test sets: one thread per CPU is the kernel's
-//! "interrupts off on this CPU" exclusivity, and a single thread switching
-//! its CPU at random is a task migrating between operations.
+//! The real slab, over a host heap with a byte budget. One thread per CPU stands in for interrupts off on that CPU.
 //!
 //! Canaries (features of this crate, forwarded into the pulled file):
 //!   `slab-freelist-canary`: a slab hands out a freed object without

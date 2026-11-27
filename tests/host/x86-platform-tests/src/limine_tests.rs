@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Limine response parsing on synthetic loader memory: the pointer chasing
-//! (response -> array of pointers -> entry), the base-revision handshake,
-//! the E820 reduction, the framebuffer / RSDP / SMP answers and where the
-//! page allocator's frame descriptors go around an image the loader placed. Each refusal test corrupts one thing and checks the
-//! error names it. (The image is not moved: where the loader put it is
-//! recorded as a slide, tested with the paging code in `arch-tests`.)
+//! Each refusal corrupts one field. The image is not moved. A slide is recorded.
 
 use super::bootinfo::{self, MemEntry};
 use super::limine::{self as lm, Error, MmapEntry, Responses, VirtMem};
@@ -373,7 +368,6 @@ fn the_module_response_lists_the_files_and_a_bad_one_drops_only_itself() {
     assert!(s.modules().is_empty() && s.module_error.is_none());
 }
 
-// ── the PMM floor around an image the loader placed ─────────────────────────
 
 /// The memory map of a q35 under OVMF with 256 MiB: low RAM, a 7 MiB window
 /// at 1 MiB that firmware reservations end, then the big span.

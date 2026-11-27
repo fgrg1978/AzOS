@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The micro-benchmark (host only; `cargo test --release bench -- --ignored
-//! --nocapture`): alloc+free pairs per size, 64 live chunks cycled, against
-//! the host's own allocator. `general` is the SECURITY general posture of
-//! the Kconfig (no quarantine, no poison, deterministic placement; the
-//! checksum, the table lookups and the guards stay); `hardened` has the
-//! quarantine, poison and random placement on. The engine runs over the model, whose `map` is
-//! the host's `alloc_zeroed`, so the numbers are the engine's own cost plus
-//! one host `mmap`-ish call per block, not AzOS system-call latency.
+//! `general` keeps the checksum, the table lookups and the guards, with no quarantine. `hardened` adds quarantine, poison and random placement. The numbers include one host map per block.
 
 use crate::model::*;
 use azos_ualloc::engine::{Config, Heap};

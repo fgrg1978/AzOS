@@ -1,33 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The one write path into kernel text (static keys, `KTRACE_STATIC_KEYS`):
-//! one aligned 32-bit instruction, through a temporary RW, never-X alias.
-//!
-//! The text mapping stays RX. Before a write the text PTE must be execute and
-//! not write, so the alias is the only writable view; it is unmapped when
-//! idle. Every CPU's TLB for the alias VA is shot down once a batch is done.
-//!
-//! Both the old and the new instruction are complete and correct (the branch
-//! target re-tests the runtime mask), so a CPU that runs the site mid-write
-//! only needs to see one word or the other.
-//!
-//! * aarch64: NOP and B may be modified while another PE executes them
-//!   (ARM ARM B2.2.5). After the write: clean to the point of unification,
-//!   then `IC IALLUIS` + `DSB ISH` + `ISB`.
-//! * riscv64: no such list. An aligned 32-bit store is seen as the old word
-//!   or the new one, never a tear; sites are 4-byte, 4-aligned, and
-//!   unrelaxed. After: `fence rw,rw`, `fence.i`, and the SBI remote `fence.i`.
-//!
-//! The lock is taken interrupts-masked, but waited for with the waiter's own
-//! interrupt state ([`lock_text`]). On x86_64 the holder waits, interrupts
-//! masked, for every CPU's serialising IPI; a CPU spinning masked would never
-//! take it.
-//!
-//! Livepatch uses the same alias: [`write_bytes`] for a body nothing runs
-//! yet, and [`write_bp5`] on x86_64. The five entry bytes become `int3`, then
-//! the other four, then the first byte, each followed by `icache_sync_all`.
-//! A fetch in between takes `#BP`; [`bp_resume`] continues as if the new
-//! instruction were already there.
+//! One aligned 32-bit store through a temporary RW, never-X alias. Text stays RX. aarch64 may patch NOP and B under another PE (ARM ARM B2.2.5), then clean to PoU and `IC IALLUIS` + `DSB ISH` + `ISB`. riscv64 sees the old word or the new, then `fence rw,rw`, `fence.i`, and the SBI remote `fence.i`.
+//! On x86_64 the holder waits, interrupts masked, for every CPU's serialising IPI, so a waiter must not spin masked. `write_bp5` plants `int3` first. A fetch in between takes `#BP` and `bp_resume` continues as the new instruction.
 
 use crate::vmm;
 use azos_arch::{ArchPlatform, ARCH};

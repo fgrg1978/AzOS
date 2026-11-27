@@ -1,43 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the file mappings of `crates/core/mm/src/mapping.rs` (front
-//! mmap-file, storage L11 part B): the records a file `mmap` leaves in an
-//! address space, as plain data. The fault path that resolves them
-//! (`pager.rs`) and the page cache they name (`memobj.rs`) are exercised
-//! end to end in `tests/host/syscall-tests/src/mmap_file.rs`; what is here is
-//! the arithmetic the rest trusts.
-//!
-//! * A file region is one piece of one mapping and never folds into a
-//!   neighbour (the page cache counts regions), even when the neighbour is the
-//!   next pages of the same object with the same permission, where two
-//!   anonymous regions would fold.
-//! * `whole_cut_ok` lets a range take file regions and mappings of a shared
-//!   object whole and nothing else: a cut through one (start inside, end
-//!   inside, or both ends inside) is refused, anonymous regions in the same
-//!   range do not matter, and a range clear of one is fine.
-//! * A shared file region or a mapping of a shared object is not charged:
-//!   `charged_pages` leaves its pages out (the frames are system memory) and counts a private file region's
-//!   (task-owned copies) like an anonymous one's.
-//! * `page_index` of a file region is the object page: `off` plus the distance
-//!   from the start, kept by a clip.
-//!
-//! Canaries (by hand; discriminates / does not / did not compile):
-//! * `joins` folding file regions: `file_regions_never_fold` red.
-//! * `whole_cut_ok` always true: `a_cut_takes_file_regions_whole_or_not_at_all` red.
-//! * `charged` always true: `a_shared_file_region_is_not_charged` red.
-//! * `charged_pages` counting every region: the same row red.
-//! * `has_whole` answering for regions outside the range: `has_whole_looks_only_at_the_range` red.
-//! * `joins` folding the neighbouring mappings of one shared object:
-//!   `a_shared_object_mapping_never_folds_or_joins_an_anonymous_one` red.
-//! * `is_whole` leaving out a shared object's mapping: the cut row and
-//!   `has_whole_looks_only_at_the_range` red. `charged` counting it: the charge
-//!   row and the fold row red.
-//! * Does not discriminate: `clip` dropping `shared`/`obj` (`remove_range`'s
-//!   remainders are only reached by a cut the pager refuses first; the row
-//!   `a_clip_keeps_the_object_page` pins `off`, which a clip computes).
-//!
-//! Wired into the suite by `mod mmap_file;` in `src/lib.rs`.
-
 #![cfg(test)]
 
 use super::mapping::{Backing, MapError, MapSet, Mapping};
@@ -160,7 +122,6 @@ fn a_clip_keeps_the_object_page() {
     assert_eq!((r.start, r.off, r.backing), (13 * P, 8, Backing::File { obj: 7, shared: true }));
 }
 
-// ── Physical ranges (`Backing::Phys`) ────────────────────────────────────────
 
 fn phys(a: usize, b: usize, pa: usize, inherit: bool) -> Mapping {
     Mapping::phys(a * P, b * P, true, pa, azos_arch_api::MemType::Device, inherit)

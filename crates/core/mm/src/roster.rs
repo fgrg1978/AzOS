@@ -1,23 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The merged-root roster walk, one lock hold per visited entry (FX7, FX8).
-//!
-//! `vmm::with_merged_roots` and `vmm::propagate_kernel_entries` visit every
-//! root of the merged-root roster under `PT_META`. Held for the whole roster,
-//! the hold grows with the task count: a ktest checking every root held it 140 us
-//! (`LOCK_MAX_HOLD_US` 100) under -icount. [`resume_walk`] takes the lock
-//! once per visited entry instead: scan from the index after the last one
-//! visited, run `visit` on the first live entry, drop the lock, repeat. One
-//! hold is one scan plus one `visit`, whatever the roster's length.
-//!
-//! Depends on `core` only: `tests/host/mm-tests` pulls this file with
-//! `#[path]` and drives it with a host mutex.
+//! One `PT_META` hold per visited entry: scan from the index after the last one, `visit`, drop the lock, repeat.
 
-/// Visit every index `i < len` for which `live(&guard, i)` holds, each under
-/// its own `hold()`. An entry that becomes live or dead between two holds may
-/// or may not be visited; every entry that is visited is live, under the
-/// guard, for its whole `visit`. Stops at the first `Err` (the guard is
-/// dropped with it); `Ok(entries visited)`.
+/// An entry that changes between holds may be skipped. One that is visited stays live for the whole `visit`. `Err` drops the guard.
 pub fn resume_walk<G, E>(
     len: usize,
     mut hold: impl FnMut() -> G,

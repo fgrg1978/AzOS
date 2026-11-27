@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kconfig `A64_PAN=probe`: the boot-once rewrite of every `UserAccess`
-//! window site (`azos_arch::sysregs::UserAccess`, `azos_trace::jump::
-//! KIND_A64_PAN_*`). A site is linked as a `b` to a slow path that tests the
-//! boot probe's answer; here, on the boot CPU before any secondary starts,
-//! each becomes the `msr PAN, #0/#1` itself (the CPU has FEAT_PAN) or a
-//! `nop` (an Armv8.0 core), through the one text-write path
-//! (`azos_mm::text_poke`, W^X kept). After this a window costs exactly what
-//! it costs under `require` or `n`. Never again after boot: MSR is not one
-//! of the instructions the ARM ARM lets change under a running PE.
-//!
-//! Under `require`/`n` no site is linked and this does nothing. A kernel that
-//! cannot patch (no alias slot, a refused write) keeps the branches and
-//! stays correct; the census line says so.
+//! `A64_PAN=probe`: once, on the boot CPU, each site becomes `msr PAN, #imm` or a `nop`.
+//! The ARM ARM does not allow that MSR to change under a running PE. A refused write keeps the branches.
 
 use azos_trace::jump::{self, KeySite};
 

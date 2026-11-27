@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// Page tables, identity maps, COW, and table refcounts.
-///
-/// Every PTE word is a raw `u64` through [`azos_arch_api::Mmu`]. Trait level
-/// 0 is the 4 KiB leaf; the root is level `ARCH.levels() - 1` (2 on Sv39 and
-/// aarch64, 3 for PML4, 4 under LA57).
+/// Trait level 0 is the 4 KiB leaf. The root is `ARCH.levels() - 1` (2 on Sv39 and aarch64, 3 for PML4, 4 under LA57).
 
 use azos_arch::ARCH;
 use azos_arch::ArchPlatform;
@@ -18,12 +14,10 @@ use crate::pmm;
 use crate::wx;
 use crate::zone::Zone;
 
-/// Entries per table (512 at a 4 KiB granule).
 #[inline]
 fn entries_per_table() -> usize { ARCH.entries_per_table() }
 
-/// Root slots the walk can select. Not [`entries_per_table`] on an aarch64
-/// 16/64 KiB granule (8/64).
+/// Not [`entries_per_table`] on an aarch64 16/64 KiB granule (8/64).
 #[inline]
 fn root_entries() -> usize { ARCH.root_entries() }
 
@@ -31,9 +25,7 @@ fn root_entries() -> usize { ARCH.root_entries() }
 #[inline(always)]
 pub(crate) fn root_level() -> usize { ARCH.levels() - 1 }
 
-/// Level-2 table mapping `vaddr` under `root`, or 0 if an upper entry is empty.
-/// `root` itself on a three-level MMU. Above level 2, PS is reserved, so those
-/// entries are tables.
+/// 0 if an upper entry is empty. `root` itself on a three-level MMU. Above level 2, PS is reserved, so those entries are tables.
 #[inline(always)]
 pub(crate) fn l2_table(root: usize, vaddr: usize) -> usize {
     if root_level() <= 2 || root == 0 {
@@ -42,7 +34,7 @@ pub(crate) fn l2_table(root: usize, vaddr: usize) -> usize {
     l2_table_upper(root, vaddr)
 }
 
-/// [`l2_table`] found no level-2 table. Always false on a three-level MMU.
+/// Always false on a three-level MMU.
 #[inline(always)]
 fn no_l2(l2t: usize) -> bool {
     root_level() > 2 && l2t == 0
@@ -63,9 +55,7 @@ fn l2_table_upper(root: usize, vaddr: usize) -> usize {
     pt
 }
 
-/// [`l2_table`] allocating any missing upper table, charged to `root`'s owner.
-/// Also the kernel's level-2 table on that path (0 if none, or for the kernel's
-/// own root). Refuses to descend into an upper table the kernel shares.
+/// Also returns the kernel's level-2 table on that path (0 if none). Refuses an upper table the kernel shares.
 #[inline(always)]
 fn l2_table_alloc(root: usize, vaddr: usize) -> KResult<(usize, usize)> {
     if root_level() <= 2 {
@@ -94,8 +84,7 @@ fn l2_table_alloc_upper(root: usize, vaddr: usize) -> KResult<(usize, usize)> {
         } else {
             let new_pt = alloc_table(root, false, level - 1)?;
             let new_pte = ARCH.pte_make_table(new_pt.as_usize());
-            // SAFETY: `pte_ptr` is an aligned entry of a live table page. Threads
-            // of one process share the root, so the install is a CAS.
+            // SAFETY: `pte_ptr` is an aligned entry of a live table page. Threads share the root, so the install is a CAS.
             let slot = unsafe { &*(pte_ptr as *const core::sync::atomic::AtomicU64) };
             match crate::pt::pt_cas(slot, pte, new_pte) {
                 Ok(_) => pt = new_pt.as_usize(),
@@ -117,15 +106,13 @@ fn l2_table_alloc_upper(root: usize, vaddr: usize) -> KResult<(usize, usize)> {
     Ok((pt, kt))
 }
 
-/// Slots of a level-2 table: the root's count on a three-level MMU, else a
-/// full table.
+/// The root's count on a three-level MMU, else a full table.
 #[inline(always)]
 pub(crate) fn l2_slots() -> usize {
     if root_level() <= 2 { root_entries() } else { entries_per_table() }
 }
 
-/// VA bits an index at `level` selects. The top level's upper half is
-/// sign-extended (x86_64 canonical form).
+/// The top level's upper half is sign-extended (x86_64 canonical form).
 #[inline]
 fn upper_va(level: usize, idx: usize) -> usize {
     let shift = PAGE_SHIFT + level * IDX_BITS;
@@ -137,10 +124,7 @@ fn upper_va(level: usize, idx: usize) -> usize {
     }
 }
 
-/// Call `f(user_l2, kernel_l2, va_base)` for every level-2 table `user_pt`
-/// owns. On a three-level MMU that is one call. On x86_64 every PML4/PML5
-/// entry is followed except the kernel entry [`copy_kernel_entries_to_user`]
-/// copied in: that table is borrowed, and nothing of the task's is below it.
+/// One call on a three-level MMU. On x86_64 the kernel entry copied in is borrowed, and nothing of the task's is below it.
 #[inline(always)]
 pub(crate) fn for_each_user_l2(user_pt: usize, kpt: usize,
                                mut f: impl FnMut(usize, usize, usize) -> KResult<()>) -> KResult<()> {
@@ -177,8 +161,7 @@ fn user_l2_upper(u: usize, k: usize, level: usize, base: usize,
     Ok(())
 }
 
-/// Free upper tables `user_pt` owns (x86_64 PDPTs, and PML4s under LA57),
-/// not ones borrowed from the kernel. Nothing on a three-level MMU.
+/// x86_64 PDPTs, and PML4s under LA57. Not tables borrowed from the kernel. Nothing on a three-level MMU.
 #[inline(always)]
 fn free_user_upper_tables(user_pt: usize, kpt: usize) {
     if root_level() > 2 {
@@ -202,17 +185,15 @@ fn free_upper(u: usize, k: usize, level: usize) {
         if level > 3 {
             free_upper(uc, kc, level - 1);
         }
-        // `uc` is the task's table one level down. At level 3 its children
-        // were already freed with the level-2 teardown.
+        // At level 3 its children were already freed with the level-2 teardown.
         let _ = pmm::free_page(PhysAddr::new(uc));
     }
 }
 
-/// Index bits per level (9 at 4 KiB: one page of 8-byte entries).
+/// 9 at a 4 KiB page: one page of 8-byte entries.
 const IDX_BITS: usize = PAGE_SHIFT - 3;
-/// Entries in one table.
 const PTES: usize = PAGE_SIZE / 8;
-/// VA bit where the level-1 index starts (21 at 4 KiB). Level 2 is twice that.
+/// 21 at a 4 KiB page. Level 2 is twice that.
 const L1_SHIFT: usize = PAGE_SHIFT + IDX_BITS;
 const L2_SHIFT: usize = PAGE_SHIFT + 2 * IDX_BITS;
 
@@ -224,33 +205,24 @@ fn mmu_error_to_kernel_error(e: MmuError) -> KernelError {
     }
 }
 
-/// Lowest user VA a fault may materialize. Below it, the fault kills the task
-/// instead of mapping a zero page over a null pointer.
-///
-/// `0x10000` is the lowest VA a legitimate image uses (lld's riscv64 default;
-/// native images start at `0x200000`). Widening past an image base makes that
-/// binary fault on its own entry point.
+/// Below this a fault kills the task instead of mapping a zero page. `0x10000` is lld's riscv64 default. Native images start at `0x200000`.
 pub const USER_GUARD_LIMIT: usize = 0x1_0000;
 
-/// `vaddr` is strictly below [`USER_GUARD_LIMIT`].
 #[inline]
 pub fn in_null_guard(vaddr: usize) -> bool {
     vaddr < USER_GUARD_LIMIT
 }
 
-/// COW and demand faults fixed without a log line. An unresolved-fault
-/// post-mortem prints them, so a crash still shows how many were fixed first.
+/// Fixed without a log line. An unresolved-fault post-mortem prints the counts.
 static COW_FAULTS_RESOLVED:    core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static DEMAND_FAULTS_RESOLVED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Count one COW fault fixed without a log line.
 #[inline]
 pub fn note_cow_resolved() {
     COW_FAULTS_RESOLVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     fault_hook();
 }
 
-/// Count one demand fault fixed without a log line.
 #[inline]
 pub fn note_demand_resolved() {
     DEMAND_FAULTS_RESOLVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -263,11 +235,9 @@ pub fn note_demand_resolved() {
 /// What a [`TABLE_HOOK`] call asks about one page-table frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TableCharge {
-    /// A table is about to be allocated: `false` refuses it.
+    /// `false` refuses the table.
     Take,
-    /// Like `Take`, for a table a reserved page's first touch needs. The
-    /// reservation already promised the page, so the hook must take the frame
-    /// and answer `true`.
+    /// A reserved page's first touch already promised the frame, so the hook must take it and answer `true`.
     Promised,
     /// The table was not allocated after all, or has been freed.
     Return,
@@ -357,17 +327,13 @@ pub fn faults_resolved() -> (u64, u64) {
     )
 }
 
-/// Slots in [`PT_META`]: one per live task plus COW forks, so this is
-/// `MAX_TASKS` and not a lower ceiling. `meta_find` scans the whole array
-/// (16 bytes a slot; 256 KiB at 16384 tasks) on every fork, exit, and
-/// `pt_getref`.
+/// One slot per live task plus COW forks, so this is `MAX_TASKS`. `meta_find` scans the whole array.
 const MAX_PT_TRACKED: usize = azos_limits::MAX_TASKS;
 
 struct PtMetadata {
     pt: usize,
     refcount: i32,
-    /// Kernel half is installed and teardown has not started, so the roster
-    /// may walk this root. Fits in the struct's padding (still 16 bytes).
+    /// Kernel half is installed and teardown has not started. Fits in the padding, so the slot stays 16 bytes.
     merged: bool,
 }
 
@@ -480,11 +446,7 @@ fn create_kernel_pagetable(ram: usize) -> KResult<usize> {
     create_pagetable()
 }
 
-/// Physical address of the kernel's table for this slot, or 0.
-///
-/// `vpn1 = None` is the kernel's L1 under `vpn2`; `Some(v)` is its L0 under
-/// that L1. Same comparisons `destroy_user_pagetable` uses for what it must
-/// not free.
+/// `vpn1 = None` is the kernel's L1 under `vpn2`. `Some(v)` is its L0 under that L1. 0 if there is none.
 fn kernel_table_at(vaddr: usize, vpn1: Option<usize>) -> usize {
     let kpt = l2_table(*KERNEL_PT.lock(), vaddr);
     if kpt == 0 { return 0; }
@@ -501,21 +463,14 @@ fn kernel_table_at(vaddr: usize, vpn1: Option<usize>) -> usize {
     }
 }
 
-/// Would writing `vaddr` in `pt_phys` land in a table the kernel owns?
-///
-/// `copy_kernel_entries_to_user` stores the kernel's non-leaf PTE, a pointer,
-/// so the user's L1 and L0 for that region are the kernel's tables. An empty
-/// slot there is still the kernel's to fill. This is not "is the address
-/// mapped": a hole in a shared table is still a shared table. False for the
-/// kernel's own root.
+/// A hole in a shared table is still the kernel's table. False for the kernel's own root.
 pub fn write_would_enter_kernel_table(pt_phys: usize, vaddr: usize) -> bool {
     let kpt = *KERNEL_PT.lock();
     if kpt == 0 || pt_phys == kpt { return false; }
 
     let ul2 = l2_table(pt_phys, vaddr);
     if no_l2(ul2) { return false; }               // nothing there yet; walk will allocate ours
-    // x86_64: a PML4 (PML5) entry copied from the kernel makes the whole
-    // level-2 table the kernel's.
+    // A PML4 or PML5 entry copied from the kernel makes the whole level-2 table the kernel's.
     if root_level() > 2 && ul2 == l2_table(kpt, vaddr) { return true; }
     let vpn2 = ARCH.vpn(vaddr, 2);
     let l2: u64 = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(ul2 + vpn2 * 8)) as *const u64) };
@@ -533,10 +488,7 @@ pub fn write_would_enter_kernel_table(pt_phys: usize, vaddr: usize) -> bool {
     ARCH.pte_phys(l1) == kernel_table_at(vaddr, Some(vpn1))
 }
 
-/// Is `[start, end)` empty in user table `pt_phys`, and reachable without
-/// entering a table the kernel shares? A reservation must match what eager
-/// `mmap` rejected as `AlreadyMapped`, or a region lands on someone else's
-/// page and only fails at first touch. A missing table vacates its whole span.
+/// A reservation must match what eager `mmap` rejected, or the region fails only at first touch. A missing table vacates its span.
 pub fn user_range_vacant(pt_phys: usize, start: usize, end: usize) -> bool {
     const SPAN: usize = PAGE_SIZE << (azos_arch_api::PAGE_SHIFT - 3);
     let empty = ARCH.pte_empty();
@@ -550,12 +502,10 @@ pub fn user_range_vacant(pt_phys: usize, start: usize, end: usize) -> bool {
             return false;
         }
         if let Ok(p) = walk(pt_phys, va, false) {
-            // `p` is `va`'s leaf-table entry, or a higher leaf (valid, so the
-            // first read already refuses).
+            // A higher leaf is already valid, so the first read refuses it.
             let n = (stop - va) >> azos_arch_api::PAGE_SHIFT;
             for i in 0..n {
-                // SAFETY: entries `vpn0(va)..vpn0(va) + n` lie in one leaf-table
-                // page (`stop` never crosses its span).
+                // SAFETY: entries `vpn0(va)..vpn0(va) + n` lie in one leaf-table page. `stop` never crosses its span.
                 if unsafe { core::ptr::read_volatile(p.add(i)) } != empty {
                     return false;
                 }
@@ -566,19 +516,14 @@ pub fn user_range_vacant(pt_phys: usize, start: usize, end: usize) -> bool {
     true
 }
 
-/// Word `i` of the page-table frame at physical `table`. Concurrent installs
-/// go through [`crate::pte_install`].
+/// Concurrent installs go through [`crate::pte_install`].
 #[inline(always)]
 fn pt_word<'a>(table: usize, i: usize) -> &'a core::sync::atomic::AtomicU64 {
-    // SAFETY: `table` is a live, mapped page-table frame and `i` indexes it.
-    // `AtomicU64` has the layout of the `u64` word.
+    // SAFETY: `table` is a live, mapped page-table frame and `i` indexes it. `AtomicU64` has the layout of the `u64` word.
     unsafe { &*((crate::addr::phys_to_virt(table + i * 8)) as *const core::sync::atomic::AtomicU64) }
 }
 
-/// Load a level-1 slot, spinning while it is [`azos_arch_api::PTE_BBM_PARK`].
-/// [`promote_user_block`] is between break and make on another CPU; reading
-/// the park as empty would build a table over the run. A plain load when
-/// promotion is compiled out.
+/// Reading [`azos_arch_api::PTE_BBM_PARK`] as empty would build a table over a promotion in flight. A plain load when promotion is compiled out.
 #[inline(always)]
 fn l1_load(slot: &core::sync::atomic::AtomicU64) -> u64 {
     let mut w = slot.load(Ordering::Acquire);
@@ -594,8 +539,7 @@ fn l1_load(slot: &core::sync::atomic::AtomicU64) -> u64 {
 /// [`l1_load`] for a slot reached by raw pointer.
 #[inline(always)]
 fn l1_read(slot: *const u64) -> u64 {
-    // SAFETY: `slot` is an aligned entry of a live table page. `AtomicU64`
-    // has the layout of the `u64` word.
+    // SAFETY: `slot` is an aligned entry of a live table page. `AtomicU64` has the layout of the `u64` word.
     l1_load(unsafe { &*(slot as *const core::sync::atomic::AtomicU64) })
 }
 
@@ -610,16 +554,14 @@ fn table_words<'a>(table: usize) -> &'a [core::sync::atomic::AtomicU64] {
     }
 }
 
-/// Where a writer walking `root` starts its kernel shadow: the kernel root,
-/// or 0 for the kernel's own table and before `init` set one.
+/// 0 for the kernel's own table, and before `init` set one.
 #[inline(always)]
 fn writer_shadow_root(root: usize) -> usize {
     let k = KERNEL_ROOT.load(Ordering::Relaxed);
     if k == root { 0 } else { k }
 }
 
-/// May a user unmap clear leaf `w`? Not when it is the kernel's own
-/// translation. See [`crate::pte_install::user_may_modify`].
+/// Not when the leaf is the kernel's own translation.
 #[inline]
 fn user_may_modify(w: u64, va: usize, level: usize) -> bool {
     crate::pte_install::user_may_modify(
@@ -635,8 +577,7 @@ fn user_may_modify(w: u64, va: usize, level: usize) -> bool {
     )
 }
 
-/// One shadow step: refuse `child` when it is the table `kt` links at `vpn`,
-/// else the kernel's next table (0 if none).
+/// Refuse `child` when it is the table `kt` links at `vpn`. Otherwise the kernel's next table, or 0.
 #[inline]
 fn kernel_shadow_step(kt: usize, vpn: usize, level: usize, child: usize) -> KResult<usize> {
     crate::pte_install::shadow_step(

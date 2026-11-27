@@ -1,40 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Which object backs each reserved range of an address space, from which
-//! page, with which permission. Sorted and non-overlapping.
-//!
-//! A mapping is readable, and writable or not. It is never executable
-//! (`PROT_EXEC` is refused before a mapping exists). `PROT_NONE` is not a
-//! mapping.
-//!
-//! Anonymous neighbours fold when they are consecutive pages of one object
-//! with one permission (`off` is the page number of `start`). File,
-//! shared-object, and physical mappings never fold, and a cut takes them
-//! whole ([`MapSet::whole_cut_ok`]): the page cache counts mappings, so a
-//! split would be counted once. The space does not own those frames. A
-//! physical range's `off` is its first frame number; a fork inherits it
-//! only when `inherit` is set.
+//! Sorted, non-overlapping. Never executable. `PROT_NONE` is not a mapping.
+//! Anonymous neighbours fold. File, shared-object and physical mappings do not: the page cache counts mappings, so a split would be counted once. A physical range is inherited only when `inherit` is set.
 
 use azos_arch_api::{MemType, PAGE_SHIFT};
 
-/// What backs a mapping's pages.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backing {
-    /// The address space's own anonymous object, by address
-    /// (`crate::anon_obj::AnonObj`): zero-filled on first touch.
+    /// Zero-filled on first touch.
     Anon { obj: usize },
-    /// A file window: packed page-cache reference, and `MAP_SHARED`. Shared
-    /// pages are the cache's frames; a private mapping holds its own copies.
+    /// Shared pages are the cache's frames. A private mapping holds its own copies.
     File { obj: u32, shared: bool },
-    /// A named shared object (`SYS_MO_MAP`): its packed reference. The pages
-    /// are the object's own frames, mapped when the mapping was made.
+    /// The object's own frames, mapped when the mapping was made.
     Obj { obj: u32 },
-    /// A physical range ([module doc](self)): `off` is the frame number of
-    /// `start`. `inherit`: a fork gives the child the same range, shared.
+    /// `off` is the frame number of `start`. `inherit`: a fork gives the child the same range, shared.
     Phys { mem: MemType, inherit: bool },
 }
 
-/// One reserved range. `start`/`end` are page-aligned; `end` is exclusive.
+/// `start` and `end` are page-aligned. `end` is exclusive.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Mapping {
     pub start: usize,
@@ -47,18 +30,15 @@ pub struct Mapping {
 }
 
 impl Mapping {
-    /// Pages `off..` of the anonymous object `obj`.
     pub const fn anon(start: usize, end: usize, write: bool, obj: usize, off: usize) -> Self {
         Mapping { start, end, write, backing: Backing::Anon { obj }, off }
     }
 
-    /// A piece of a file mapping: pages `off..` of the page-cache object `obj`.
     pub const fn file(start: usize, end: usize, write: bool, shared: bool, obj: u32, off: usize) -> Self {
         Mapping { start, end, write, backing: Backing::File { obj, shared }, off }
     }
 
-    /// Pages `off..` of a named shared object. Write permission lives on the
-    /// object's holder (`MemHolder::map_write`), not here.
+    /// Write permission lives on the object's holder (`MemHolder::map_write`), not here.
     pub const fn obj(start: usize, end: usize, obj: u32, off: usize) -> Self {
         Mapping { start, end, write: false, backing: Backing::Obj { obj }, off }
     }
@@ -68,7 +48,6 @@ impl Mapping {
         Mapping { start, end, write, backing: Backing::Phys { mem, inherit }, off: pa >> PAGE_SHIFT }
     }
 
-    /// The anonymous object, if the mapping is one.
     #[inline(always)]
     pub const fn anon_obj(&self) -> Option<usize> {
         match self.backing {
@@ -83,9 +62,7 @@ impl Mapping {
         matches!(self.backing, Backing::File { shared: true, .. } | Backing::Obj { .. } | Backing::Phys { .. })
     }
 
-    /// Does a fork give the child this mapping? Own memory is cloned; of other
-    /// owners' frames, only a physical range that says so.
-    ///
+    /// Own memory is cloned. Of other owners' frames, only a physical range that says so.
     /// Canary `phys-inherit-ignored-canary`: a range does the opposite of what it says.
     #[inline(always)]
     pub const fn inherited(&self) -> bool {
@@ -96,20 +73,17 @@ impl Mapping {
             }
     }
 
-    /// Reserve-time charge. Shared mappings are not the task's memory, so they
-    /// are neither charged nor discharged.
+    /// Shared mappings are not the task's memory, so they are neither charged nor discharged.
     pub const fn charged(&self) -> bool {
         !self.maps_shared_frames()
     }
 
     const EMPTY: Mapping = Mapping::anon(0, 0, false, 0, 0);
 
-    /// Pages in the mapping.
     pub fn pages(&self) -> usize {
         (self.end - self.start) >> PAGE_SHIFT
     }
 
-    /// The object's page for `va` (inside the mapping).
     #[inline(always)]
     pub fn page_index(&self, va: usize) -> usize {
         self.off + ((va - self.start) >> PAGE_SHIFT)
@@ -123,7 +97,6 @@ impl Mapping {
             && self.off + self.pages() == next.off
     }
 
-    /// The part of the mapping in `[s, e)`, if any.
     fn clip(&self, s: usize, e: usize) -> Option<Mapping> {
         let a = self.start.max(s);
         let b = self.end.min(e);
@@ -133,14 +106,13 @@ impl Mapping {
         Some(Mapping { start: a, end: b, off: self.page_index(a), ..*self })
     }
 
-    /// Does the mapping go whole or not at all (a file piece, a shared
-    /// object's mapping or a physical range)?
+    /// A file piece, a shared object's mapping, or a physical range.
     fn is_whole(&self) -> bool {
         !matches!(self.backing, Backing::Anon { .. })
     }
 }
 
-/// Why a set refused a change. A refused change leaves the set untouched.
+/// A refused change leaves the set untouched.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MapError {
     /// No record for the mapping (or for the split it needs).
@@ -151,8 +123,7 @@ pub enum MapError {
     Invalid,
 }
 
-/// The mappings of one address space, sorted by `start`, never overlapping,
-/// adjacent mappings that join always folded into one. At most `N` records.
+/// Sorted by `start`, never overlapping, adjacent joins folded. At most `N` records.
 pub struct MapSet<const N: usize> {
     n: usize,
     r: [Mapping; N],
@@ -188,11 +159,7 @@ impl<const N: usize> MapSet<N> {
         self.n = 0;
     }
 
-    /// The mapping holding `va`, if any. This is the fault path's lookup: the
-    /// first mapping ending above `va` is the only candidate in a sorted set.
-    /// Found by a scan up to [`SCAN_MAX`] records and a binary search past
-    /// them: on riscv64 a scan costs 5 instructions a record and a search 11
-    /// a halving over 26, so the scan is the cheaper one up to about 30.
+    /// The first mapping ending above `va` is the only candidate. A scan to [`SCAN_MAX`] costs less than a binary search on riscv64 (5 instructions a record, 11 a halving).
     #[inline]
     pub fn find(&self, va: usize) -> Option<&Mapping> {
         let rs = &self.r[..self.n];
@@ -204,54 +171,44 @@ impl<const N: usize> MapSet<N> {
         m.filter(|m| va >= m.start)
     }
 
-    /// The mapping that ends at `va`, if any (the one a new mapping at `va`
-    /// would continue).
+    /// The mapping a new one at `va` would continue.
     pub fn ending_at(&self, va: usize) -> Option<&Mapping> {
         let rs = &self.r[..self.n];
         let i = rs.partition_point(|m| m.end < va);
         rs.get(i).filter(|m| m.end == va)
     }
 
-    /// How many mappings name the anonymous object `obj`?
     pub fn naming(&self, obj: usize) -> usize {
         self.r[..self.n].iter().filter(|m| m.anon_obj() == Some(obj)).count()
     }
 
-    /// Pages of `[s, e)` that some mapping covers.
     pub fn covered_pages(&self, s: usize, e: usize) -> usize {
         let mut n = 0;
         self.for_each_overlap(s, e, |a, b, _| n += (b - a) >> PAGE_SHIFT);
         n
     }
 
-    /// Total reserved pages.
     pub fn reserved_pages(&self) -> usize {
         self.r[..self.n].iter().map(Mapping::pages).sum()
     }
 
-    /// Reserved pages the task paid for ([`Mapping::charged`]).
     pub fn charged_pages(&self) -> usize {
         self.r[..self.n].iter().filter(|r| r.charged()).map(Mapping::pages).sum()
     }
 
-    /// Does `[s, e)` touch a mapping of a shared object?
     pub fn has_obj(&self, s: usize, e: usize) -> bool {
         self.r[..self.n].iter().any(|r| matches!(r.backing, Backing::Obj { .. }) && r.start < e && s < r.end)
     }
 
-    /// Does `[s, e)` touch a physical range?
     pub fn has_phys(&self, s: usize, e: usize) -> bool {
         self.r[..self.n].iter().any(|r| matches!(r.backing, Backing::Phys { .. }) && r.start < e && s < r.end)
     }
 
-    /// Does `[s, e)` touch a file piece or a shared object's mapping?
     pub fn has_whole(&self, s: usize, e: usize) -> bool {
         self.r[..self.n].iter().any(|r| r.is_whole() && r.start < e && s < r.end)
     }
 
-    /// May `[s, e)` be cut out of the set without splitting or trimming a file
-    /// or shared-object mapping? Those are taken whole or not at all (module
-    /// doc).
+    /// File and shared-object mappings are taken whole or not at all.
     pub fn whole_cut_ok(&self, s: usize, e: usize) -> bool {
         self.r[..self.n]
             .iter()
@@ -259,7 +216,6 @@ impl<const N: usize> MapSet<N> {
             .all(|r| s <= r.start && r.end <= e)
     }
 
-    /// Call `f(a, b, mapping)` for each `[a, b)` = `[s, e)` ∩ mapping.
     pub fn for_each_overlap(&self, s: usize, e: usize, mut f: impl FnMut(usize, usize, &Mapping)) {
         for r in &self.r[..self.n] {
             if let Some(c) = r.clip(s, e) {
@@ -268,7 +224,6 @@ impl<const N: usize> MapSet<N> {
         }
     }
 
-    /// Add `m`, folding it into a neighbour when they join.
     pub fn insert(&mut self, m: Mapping) -> Result<(), MapError> {
         if !range_ok(m.start, m.end) {
             return Err(MapError::Invalid);
@@ -307,15 +262,11 @@ impl<const N: usize> MapSet<N> {
         self.n -= 1;
     }
 
-    /// Does one mapping strictly contain `addr` (so cutting there splits it)?
     fn splits_at(&self, addr: usize) -> bool {
         self.r[..self.n].iter().any(|r| r.start < addr && addr < r.end)
     }
 
-    /// Drop `[s, e)` from every mapping; returns the pages dropped. A mapping
-    /// straddling the whole range is cut in two, which needs a free record:
-    /// `Full` (and nothing changed) when there is none — `munmap` answers
-    /// that the way Linux does past its map count, with `ENOMEM`.
+    /// `Full`, and nothing changed, when a straddling cut needs a record the set does not have.
     pub fn remove_range(&mut self, s: usize, e: usize) -> Result<usize, MapError> {
         if !range_ok(s, e) {
             return Err(MapError::Invalid);
@@ -349,21 +300,16 @@ impl<const N: usize> MapSet<N> {
         Ok(dropped)
     }
 
-    /// Records that overlap `[s, e)`.
     pub fn overlapping(&self, s: usize, e: usize) -> usize {
         self.r[..self.n].iter().filter(|r| r.start < e && s < r.end).count()
     }
 
-    /// The last record, taken out of the set.
     pub fn pop_last(&mut self) -> Option<Mapping> {
         self.n = self.n.checked_sub(1)?;
         Some(self.r[self.n])
     }
 
-    /// Give every mapped page in `[s, e)` write permission `write` (pages
-    /// outside every mapping are not touched). Cuts at `s` and `e` take up to
-    /// two records, checked before anything changes; neighbours that join
-    /// afterwards are folded back together.
+    /// Cuts at `s` and `e` take up to two records, checked before anything changes.
     pub fn protect_range(&mut self, s: usize, e: usize, write: bool) -> Result<(), MapError> {
         if !range_ok(s, e) {
             return Err(MapError::Invalid);
@@ -381,7 +327,6 @@ impl<const N: usize> MapSet<N> {
         Ok(())
     }
 
-    /// Cut the mapping that strictly contains `addr` in two there.
     fn split_at(&mut self, addr: usize) {
         let Some(i) = self.r[..self.n].iter().position(|r| r.start < addr && addr < r.end) else { return };
         let r = self.r[i];

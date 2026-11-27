@@ -1,24 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Zicboz zero-fill self-check and bench the riscv64 `post_heap` hook
-//! runs on QEMU (a boot self-test: Kconfig BOOT_SELFTESTS).
+//! Zicboz zero-fill self-check on QEMU (`BOOT_SELFTESTS`).
 
 #[cfg(all(feature = "qemu", feature = "boot-selftests"))]
 use azos_records::kprintln;
 
-/// Canary (QEMU, Kconfig BOOT_SELFTESTS): poison a page, free it, force a
-/// first-fit reallocation of the same physical page, and confirm it comes
-/// back all zero, under whichever zero-fill `zicboz_select` chose. A stride
-/// or block-size bug in `cbo.zero`'s loop would leave `0xAA` behind.
-///
-/// Placed after `kheap::init`, not right after `pmm::init`: `vmm::init`'s
-/// page tables are taken right after `kernel_end`, and an alloc/free cycle
-/// before them would change which frames they get.
-///
-/// Then the bench: under `-icount shift=0,sleep=off`,
-/// `rdcycle` is a deterministic proxy for retired instructions; a batch of
-/// pages is freed and re-allocated through the chosen zero-fill, and the
-/// cycle delta printed, to compare against `-cpu rv64,zicboz=off`.
+/// Canary (QEMU, `BOOT_SELFTESTS`): a poisoned page must come back all zero after free and first-fit realloc.
+/// After `kheap::init`, not `pmm::init`: an earlier alloc would change the frames `vmm::init` takes.
 #[inline(always)]
 pub(crate) fn selfcheck() {
     #[cfg(all(feature = "qemu", feature = "boot-selftests"))]
@@ -38,9 +26,7 @@ pub(crate) fn selfcheck() {
             let _ = azos_mm::pmm::free_page(again);
             Some(same_page && all_zero)
         })().unwrap_or(false);
-        // The bad path says `FAILED:` on purpose: `QEMU_FAIL_RE` in
-        // tools/gate/ci_check.sh matches it, so a broken zero-fill turns EVERY
-        // QEMU scenario red, not just a dedicated row.
+        // `FAILED:` is what `QEMU_FAIL_RE` matches, so a broken zero-fill fails every QEMU scenario.
         if ok {
             kprintln!("[MM] Zicboz zero-fill self-check: PASS");
         } else {

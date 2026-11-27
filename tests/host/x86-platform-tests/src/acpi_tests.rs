@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The ACPI tables the PC port reads beyond the MADT: the FADT's PM timer
-//! fields, the DMAR (Intel VT-d) and IVRS (AMD-Vi) IOMMU descriptions, and
-//! the PM timer's counter arithmetic. Tables are built byte by byte to the
-//! ACPI 6.x / VT-d / AMD IOMMU specification layouts, with real checksums;
-//! a test that corrupts one checks it is refused.
+//! FADT PM timer, DMAR and IVRS, built byte by byte with real checksums. A corrupted table is refused.
 
 use super::acpi::{self, Dmar, Ivrs, PhysMem};
 use super::encode;
@@ -31,8 +27,6 @@ pub(crate) fn sdt(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
     fix_checksum(&mut t);
     t
 }
-
-// ── FADT ────────────────────────────────────────────────────────────────────
 
 /// A FADT of `len` bytes with the PM timer fields set. Absolute offsets from
 /// the table start: PM_TMR_BLK 76, PM_TMR_LEN 91, Flags 112, X_PM_TMR_BLK 208.
@@ -73,8 +67,6 @@ fn the_fadt_names_the_pm_timer_port_and_width() {
     // Too short to hold the flags: not a FADT.
     assert!(acpi::parse_fadt(&sdt(b"FACP", &[0; 60])).is_none());
 }
-
-// ── DMAR ────────────────────────────────────────────────────────────────────
 
 fn drhd(flags: u8, size: u8, segment: u16, base: u64) -> Vec<u8> {
     let mut e = vec![0, 0, 16, 0, flags, size];
@@ -149,8 +141,6 @@ fn a_bad_dmar_structure_is_counted_and_never_trusted() {
     acpi::parse_dmar(&dmar_table(38, 0, &many), &mut d);
     assert_eq!((d.n_units, d.skipped), (acpi::MAX_IOMMUS, 2));
 }
-
-// ── IVRS ────────────────────────────────────────────────────────────────────
 
 fn ivhd(kind: u8, device_id: u16, base: u64, segment: u16, efr: u64) -> Vec<u8> {
     let len: u16 = if kind == 0x10 { 24 } else { 40 };
@@ -249,8 +239,6 @@ fn a_region_the_page_rounding_overflows_is_refused() {
     assert_eq!((v.ivmd().len(), v.malformed), (1, 1), "only the sane region is kept");
 }
 
-// ── the walk, end to end ────────────────────────────────────────────────────
-
 struct Mem(Vec<(u64, Vec<u8>)>);
 impl PhysMem for Mem {
     fn read(&self, pa: u64, len: usize) -> Option<&[u8]> {
@@ -321,8 +309,6 @@ fn the_walk_reads_the_fadt_and_the_iommu_tables_and_names_the_dma_regions() {
     assert_eq!(a.bad_tables, 1);
 }
 
-// ── the PM timer's arithmetic ───────────────────────────────────────────────
-
 #[test]
 fn the_pm_timer_counts_across_a_wrap_in_its_own_width() {
     assert_eq!(encode::PMTMR_HZ, 3_579_545);
@@ -351,8 +337,6 @@ fn the_pm_timer_window_and_the_rate_it_gives() {
     assert!((2_999_000_000..=3_001_000_000).contains(&hz), "{hz}");
     assert_eq!(encode::rate_from_window(60_000_000, 0, encode::PMTMR_HZ), None, "a counter that did not move");
 }
-
-// ── x2APIC or xAPIC ─────────────────────────────────────────────────────────
 
 #[test]
 fn the_lapic_mode_follows_policy_cpu_ids_and_the_dmar_opt_out() {

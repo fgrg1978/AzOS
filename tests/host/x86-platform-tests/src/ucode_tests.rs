@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The microcode loader's choice (`arch/x86_64/src/cpu/ucode.rs`)
-//! on synthetic containers built byte by byte to Intel's and AMD's layouts:
-//! the checksums, the signature and platform-flag match, the extended
-//! signature table, AMD's equivalence table, the image's sections. Canary:
+//! Checksums, signature and platform-flag match, the extended signature table, AMD's equivalence table, the image's sections.
+//! Canary:
 //! `--features x86-ucode-canary` (the Intel checksum is not computed), under
 //! which `a_corrupted_update_is_refused` fails.
 
 use super::cpu::features::Vendor;
 use super::ucode::{self, intel, Choice, CpuSig, Error, Patch};
-
-// ── builders ────────────────────────────────────────────────────────────────
 
 fn put(b: &mut [u8], off: usize, v: u32) {
     b[off..off + 4].copy_from_slice(&v.to_le_bytes());
@@ -121,8 +117,6 @@ fn rev_of(c: Choice) -> Option<u32> {
         _ => None,
     }
 }
-
-// ── Intel ───────────────────────────────────────────────────────────────────
 
 #[test]
 fn an_intel_update_is_chosen_by_signature_and_platform_flag() {
@@ -259,8 +253,6 @@ fn the_newest_update_wins_and_nothing_is_downgraded() {
     assert_eq!(ucode::select(&p, &intel_cpu(SKL, 0x02, 0xf8)).unwrap(), Choice::Current { newest: 0xf0 });
 }
 
-// ── AMD ─────────────────────────────────────────────────────────────────────
-
 #[test]
 fn an_amd_patch_is_chosen_by_equivalence_id() {
     let c = amd_container(&[(0x0080_0f12, 0x8012), (ROME, ROME_ID)],
@@ -322,8 +314,6 @@ fn a_malformed_amd_container_is_refused() {
     assert_eq!(sel(&c), Err(Error::AmdPatch));
 }
 
-// ── the image ───────────────────────────────────────────────────────────────
-
 #[test]
 fn each_vendor_reads_its_own_section() {
     let i = intel_update(SKL, 0x02, 0xf0, 1024 - 48, &[]);
@@ -373,8 +363,6 @@ fn a_malformed_image_is_refused_before_any_section_is_read() {
     let unknown = CpuSig { vendor: Vendor::Unknown, sig: 0, pf: 0, rev: 0 };
     assert_eq!(ucode::select(&good, &unknown).unwrap(), Choice::None);
 }
-
-// ── the published files, when the downloads are on this host ────────────────
 
 /// `$AZOS_DL` (default `~/azos-dl`), where mk/firmware.mk reads the vendors'
 /// files from; the test says so and passes when they are not there.

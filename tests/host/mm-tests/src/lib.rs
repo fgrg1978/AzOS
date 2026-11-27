@@ -1,31 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the physical page allocator, `crates/core/mm/src/pmm.rs`.
-//!
-//! **WHY.** `crates/core/mm` is 2209 lines with no test of any kind, and the
-//! allocator is where a mistake is not an error but silent corruption: hand
-//! the same physical page out twice and two subsystems write over each other,
-//! with the symptom appearing arbitrarily far from the cause.
-//!
-//! The real module is pulled in with `#[path]`, and the `azos_arch` shim
-//! re-exports the **real** Sv39 `mmu` module rather than stubbing it — so the
-//! allocator computes against the kernel's own `PAGE_SIZE`, not a copy that
-//! can drift.
+//! The real allocator, against the kernel's own `PAGE_SIZE`.
 
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/addr.rs"]
 mod addr;
 
-// The frame descriptors and the buddy allocator `pmm.rs` is built on; their
-// rows are in `buddy_tests` below.
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/frame.rs"]
 mod frame;
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/buddy.rs"]
 mod buddy;
-// The type zones of physical frames; `pmm.rs` allocates and frees through
-// them, and their rows are in `zone_tests`.
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/zone.rs"]
 mod zone;
@@ -34,62 +20,38 @@ mod zone;
 #[path = "../../../../crates/core/mm/src/pmm.rs"]
 mod pmm;
 
-// `wx.rs` was carved out of `vmm.rs` precisely so it could be pulled in here:
-// it touches no page table and dereferences nothing, so the whole W^X boundary
-// rule is reachable on the host. `vmm.rs` itself is not — it needs `csr`,
-// raw physical pointers and a live MMU.
+// No page table and no dereference, so the host can run the real rule.
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/wx.rs"]
 mod wx;
 
-// The COW refcount table, carved out of `cow.rs` so the host can link the real
-// code (see its header). Its own tests are `cow_table_tests` below.
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/cow_table.rs"]
 mod cow_table;
 
-// Per-task frame budget arithmetic, carved out of
-// `crates/core/sched/src/scheduler.rs`'s `mm_charge`/`mm_discharge`/
-// `mm_reset_charge` so the host can link the real code. See its header for
-// why the original functions cannot be pulled directly, and for what is (and
-// is not yet) wired to production. Depends on `core` alone, so no shim is needed.
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/budget.rs"]
 mod budget;
 
-// KMEM-CHARGE: host rows for the kernel-memory ledger (`KmemBudget`) in the
-// same real `budget.rs` file.
 #[cfg(test)]
 mod kmem_charge;
 
-// LIVEPATCH: host rows for the pure half of the signed kernel livepatch
-// (`crates/core/mm/src/livepatch_fmt.rs`, pulled in by the rows file itself).
 #[cfg(test)]
 mod livepatch;
 
-// The mapping records of an address space. Pure (only
-// `azos_arch_api::PAGE_SHIFT`), so the real file is tested as is; the fault
-// path and table that use it are tested in syscall-tests.
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/mapping.rs"]
 mod mapping;
-// The slot word of an object's page, its markers and the fault's decision over
-// it (pure: the marker protocol of `zpool.rs`). Its rows
-// are in `marker_pte.rs`.
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/slot.rs"]
 mod slot;
 
-// Superpage reservations (MM_THP_RESV): the bookkeeping of the reserved
-// aligned runs. Its rows are in `thp_resv.rs`.
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/resv.rs"]
 mod resv;
 #[cfg(test)]
 mod thp_resv;
 
-// The per-CPU magazine layer of the kernel heap. Depends on
-// `core` only; its rows are in `slab_tests.rs`.
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/slab.rs"]
 mod slab;
@@ -98,8 +60,6 @@ mod slab_tests;
 #[cfg(test)]
 mod slab_harden;
 
-// N12h: the CAS installs the user mapper and the kernel-half merge race for.
-// Depends on `core` only.
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/pt.rs"]
 mod pt;
@@ -117,12 +77,8 @@ mod pte_install;
 #[cfg(test)]
 mod pt_funnel;
 
-/// N12h: a merge-slot level-1 word two writers race for (the task's mapper
-/// and the kernel-half push) is installed by CAS; the loser adopts the
-/// winner's word, and the merge copies kernel leaves into a user table.
-/// Canary: replace `install`'s compare-exchange with a load-then-store
-/// (`slot.store(new)` after checking `seen`) and
-/// `a_lost_install_keeps_the_winners_word` and the threaded race go red.
+/// The loser of the CAS adopts the winner's word.
+/// Canary: replace `install`'s compare-exchange with a load-then-store (`slot.store(new)` after checking `seen`) and `a_lost_install_keeps_the_winners_word` and the threaded race go red.
 #[cfg(test)]
 mod pte_install_tests {
     use super::pte_install::{fill_empty, install};
@@ -139,13 +95,10 @@ mod pte_install_tests {
     #[test]
     fn a_lost_install_keeps_the_winners_word() {
         let slot = AtomicU64::new(EMPTY);
-        // Both writers read the slot empty...
         let seen_user = slot.load(Ordering::Relaxed);
         let seen_kernel = slot.load(Ordering::Relaxed);
-        // ...the user's table goes in first...
         let user_table = 0x1000 | V;
         assert_eq!(install(&slot, seen_user, user_table), Ok(()));
-        // ...and the kernel's install must not overwrite it: it is told the winner.
         let kernel_table = 0x2000 | V;
         assert_eq!(install(&slot, seen_kernel, kernel_table), Err(user_table));
         assert_eq!(slot.load(Ordering::Relaxed), user_table);
@@ -167,7 +120,6 @@ mod pte_install_tests {
             }).collect();
             let adopted: Vec<u64> = hs.into_iter().map(|h| h.join().unwrap()).collect();
             let fin = slot.load(Ordering::Relaxed);
-            // Both writers end on the word in the slot: nobody's table was dropped.
             assert_eq!(adopted, vec![fin, fin], "round {round}");
             assert!(words.contains(&fin));
         }
@@ -196,18 +148,12 @@ mod pte_install_tests {
     }
 }
 
-// FX7/FX8: the merged-root roster walk `vmm::with_merged_roots` and
-// `vmm::propagate_kernel_entries` share. Depends on `core` only.
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/roster.rs"]
 mod roster;
 
-/// FX8: `resume_walk` takes the lock once per visited entry, never across
-/// two, and resumes after the last index it visited, so an entry that dies
-/// ahead of the scan is skipped and one born behind it is not revisited.
-/// Canary: make `resume_walk` take `hold()` once before its loop and scan
-/// under that one guard (the shape `propagate_kernel_entries` had: the whole
-/// roster in one `PT_META` hold) and `one_hold_per_visited_entry` goes red.
+/// `resume_walk` takes the lock once per visited entry and resumes after the last index it visited.
+/// Canary: make `resume_walk` take `hold()` once before its loop and `one_hold_per_visited_entry` goes red.
 #[cfg(test)]
 mod roster_tests {
     use super::roster::resume_walk;
@@ -326,18 +272,8 @@ mod roster_tests {
     }
 }
 
-/// N12i: a writer walking a user root in step with the kernel root refuses
-/// to descend into a table the kernel shares (`shadow_step`, called by
-/// `vmm::walk(.., alloc = true)`, `l2_table_alloc_upper` and `map_mega`), and
-/// a user unmap path leaves non-USER leaves alone (`user_may_modify`, called
-/// by `unmap_inner` and `take_user_leaf`). The model below is `walk`'s
-/// allocating descent over a three-level table, with the kernel-half push
-/// injected at the two instants it can land: before the writer reads the
-/// word, and between that read and its CAS.
-/// Canary: make `shadow_step` return `Ok(0)` unconditionally and the two
-/// push tests go red (a USER leaf lands in the kernel's table); make
-/// `user_may_modify` return `true` and `a_kernel_leaf_is_not_the_users_to_modify`
-/// goes red.
+/// A user walk refuses a table the kernel shares. The push can land before the read, or between the read and the CAS.
+/// Canary: make `shadow_step` return `Ok(0)` unconditionally and the two push tests go red. Make `user_may_modify` return `true` and `a_kernel_leaf_is_not_the_users_to_modify` goes red.
 #[cfg(test)]
 mod kernel_shadow_tests {
     use super::pte_install::{install, shadow_step, user_may_modify};
@@ -465,13 +401,10 @@ mod kernel_shadow_tests {
     }
 }
 
-/// Every test that touches the `pmm` singleton or the frame window it
-/// publishes takes this.
+/// Every test that touches the `pmm` singleton, or the frame window it publishes, takes this.
 #[cfg(test)]
 static PMM_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-// The allocator over its singleton (`pmm_tests.rs`) and the engine under it
-// (`buddy_tests.rs`).
 #[cfg(test)]
 mod pmm_tests;
 #[cfg(test)]
@@ -481,25 +414,13 @@ mod zone_tests;
 #[cfg(test)]
 mod ro_hooks;
 
-/// The W^X boundary rule (`crates/core/mm/src/wx.rs`).
-///
-/// **WHY.** `enforce_wx` computed these boundaries inline and returned `()`.
-/// Nothing read a PTE back, so "W^X enforced" in the boot log was a `kprintln`
-/// placed after the call, not a result — every way the enforcement could fail
-/// (a megapage the split skipped on OOM, a page `remap_range` passed over
-/// because it was not a valid 4 KiB leaf) printed the same green line. The
-/// arithmetic now lives here so the verifier reads the SAME ranges instead of
-/// re-deriving them, and these tests hold the rule that both of them obey.
+/// The verifier reads the same ranges the enforcer writes.
 #[cfg(test)]
 mod wx_rule {
     use super::wx::{self, PageVerdict, WxReport};
     use azos_arch_api::{PagePerms, PAGE_SIZE};
 
-    /// A kernel image laid out like the real linker script: sections in
-    /// order, each starting where the last ended, none page-aligned by
-    /// accident. Offsets chosen so `.text`/`.rodata` share a page and
-    /// `.rodata`/`.data` share a different one — the only interesting part
-    /// of the rule.
+    /// `.text`/`.rodata` share a page, and `.rodata`/`.data` share a different one.
     const BASE: usize = 0x8020_0000;
     const TEXT_START: usize = BASE;
     const TEXT_END: usize = BASE + 0x3_0800;      // mid-page
@@ -512,9 +433,7 @@ mod wx_rule {
         wx::plan(TEXT_START, TEXT_END, RO_START, RO_END, DATA_START, KERNEL_END)
     }
 
-    /// The tie-break the original comment promised: a page holding the end of
-    /// `.text` and the start of `.rodata` keeps X, because dropping it would
-    /// fault the code in that page's first half.
+    /// A page holding the end of `.text` and the start of `.rodata` keeps X. Dropping it would fault the code in that page's first half.
     #[test]
     fn a_page_shared_by_text_and_rodata_stays_executable() {
         let [text, rodata, _] = plan();
@@ -531,7 +450,6 @@ mod wx_rule {
         assert!(text.flags.exec);
     }
 
-    /// And the same tie-break one section down.
     #[test]
     fn a_page_shared_by_rodata_and_data_stays_read_only() {
         let [_, rodata, data] = plan();
@@ -544,8 +462,7 @@ mod wx_rule {
         assert!(!rodata.flags.write);
     }
 
-    /// No range the planner emits may be writable and executable — the whole
-    /// point, held against the plan itself rather than against a page table.
+    /// No range the planner emits may be writable and executable.
     #[test]
     fn no_planned_range_is_both_writable_and_executable() {
         for r in plan() {
@@ -556,22 +473,17 @@ mod wx_rule {
         }
     }
 
-    /// Each section gets the permission its name implies, and nothing more.
     #[test]
     fn each_section_gets_exactly_the_permission_it_needs() {
         let [text, rodata, data] = plan();
         assert!(text.flags.exec && !text.flags.write);
         assert!(!rodata.flags.exec && !rodata.flags.write);
         assert!(data.flags.write && !data.flags.exec);
-        // `.rodata`'s flags used to be spelled out as a literal
-        // `VALID | READ | ACCESSED`. Same permissions, and this pins that the
-        // rename to a named constant did not change them.
+
         assert_eq!(rodata.flags, PagePerms::KERNEL_RO);
     }
 
-    /// The ranges must tile the image without overlapping, or a later
-    /// `remap_range` silently undoes an earlier one somewhere other than the
-    /// two boundary pages where that is intended.
+    /// Ranges must tile the image. An overlap lets a later `remap_range` undo an earlier one.
     #[test]
     fn the_three_ranges_tile_the_image_without_gaps() {
         let [text, rodata, data] = plan();
@@ -581,16 +493,10 @@ mod wx_rule {
         assert_eq!(data.end, KERNEL_END, "the plan must reach the end of the image");
     }
 
-    /// A section that is entirely inside its predecessor's last page produces
-    /// an EMPTY range, not a backwards one. `enforce_wx` skips empty ranges;
-    /// a range with `end < start` would make its loop run to overflow.
+    /// A section inside its predecessor's last page is an empty range. `end < start` would make the loop overflow.
     #[test]
     fn a_section_swallowed_by_the_previous_page_is_empty_not_backwards() {
-        // `.text` must end MID-page for this to bite: its range then rounds
-        // up over the whole page, and a 16-byte `.rodata` living in that same
-        // page has nothing left to claim. (A first version of this test had
-        // `.text` ending exactly on a page boundary, where `.rodata` does get
-        // its own page — it failed, correctly, and said so.)
+        // `.text` must end mid-page: its range then rounds up over the whole page, and a 16-byte `.rodata` in that page has nothing left.
         let t_end = BASE + 0x800;
         let p = wx::plan(BASE, t_end, t_end, t_end + 16, t_end + 16, BASE + 0x2000);
         let rodata = p[1];
@@ -601,14 +507,12 @@ mod wx_rule {
             "a range must never run backwards: enforce_wx would loop past it \
              and verify_wx would walk to overflow — {rodata:?}",
         );
-        // And the section after it still lands where it should.
         assert_eq!(p[2].start, BASE + 0x1000, ".data must start on the next whole page");
         assert_eq!(p[2].end, BASE + 0x2000);
     }
 
     // REQ-013
-    /// `is_write_exec` is the security predicate; an invalid PTE is not a
-    /// violation no matter which permission bits are left in it.
+    /// An invalid PTE is not a violation, whatever permission bits are left in it.
     #[test]
     fn only_a_valid_mapping_can_violate_wx() {
         assert!(wx::is_write_exec(PagePerms::KERNEL_RWX));
@@ -618,10 +522,7 @@ mod wx_rule {
     }
 
     // REQ-013
-    /// A W+X page is reported as a violation even when it is what the plan
-    /// asked for — the predicate is about the hardware, not about intent.
-    /// Nothing should ever plan W+X (pinned above), so this is the belt to
-    /// that test's braces.
+    /// A W+X page is a violation even when the plan asked for it. The predicate is about the hardware.
     #[test]
     fn write_exec_outranks_a_flag_match() {
         assert_eq!(
@@ -631,8 +532,7 @@ mod wx_rule {
         );
     }
 
-    /// Flags that differ from the plan but are not W+X are a separate,
-    /// weaker finding: the enforcer and the page table disagree.
+    /// Flags that differ from the plan but are not W+X are a separate finding.
     #[test]
     fn a_mismatch_that_is_not_write_exec_is_reported_apart() {
         assert_eq!(wx::judge(PagePerms::KERNEL_RX, PagePerms::KERNEL_RX), PageVerdict::Ok);
@@ -643,9 +543,7 @@ mod wx_rule {
         );
     }
 
-    /// `is_clean` and `has_wx_violation` are different questions and the
-    /// report must not conflate them: an unmapped page inside the image is a
-    /// surprise worth failing on, but it is not a security violation.
+    /// An unmapped page inside the image fails the report. It is not a W+X violation.
     #[test]
     fn a_clean_report_and_a_safe_report_are_not_the_same_question() {
         let mut r = WxReport::default();
@@ -665,9 +563,7 @@ mod wx_rule {
         assert!(!wx_bad.is_clean() && wx_bad.has_wx_violation());
     }
 
-    /// An unsplit megapage IS a security violation: `remap_range` would write
-    /// 4 KiB flags into a 2 MiB leaf and retag the whole span with whichever
-    /// section wrote last.
+    /// An unsplit megapage is a violation: `remap_range` would write 4 KiB flags into a 2 MiB leaf.
     #[test]
     fn an_unsplit_megapage_counts_as_a_violation_not_a_surprise() {
         let mut r = WxReport::default();
@@ -678,8 +574,7 @@ mod wx_rule {
         );
     }
 
-    /// The first bad address is kept so the boot line names a page a person
-    /// can go look at, and later failures do not overwrite it.
+    /// The first bad address is kept. A later failure does not overwrite it.
     #[test]
     fn the_report_remembers_the_first_bad_page_not_the_last() {
         let mut r = WxReport::default();
@@ -693,19 +588,8 @@ mod wx_rule {
     }
 }
 
-/// EXEC outside the kernel image (`crates/core/mm/src/wx.rs`, RAM half).
-///
-/// **WHY.** `vmm::init` maps every page of RAM `KERNEL_RWX` — it has to, since
-/// it runs before `enable_paging()` and the kernel is executing out of that
-/// memory. `enforce_wx` then tightened only the image, so on a 128 MiB board
-/// ~121 MiB stayed writable AND executable in the kernel's own page table:
-/// the heap, every frame `pmm` hands out, every task stack. Measured, not
-/// estimated: disabling the sweep reports 60 megapages + 311 pages still
-/// executable, first at 0x80000000.
-///
-/// The sweep itself needs a live page table, so what is testable here is the
-/// decision it applies to each leaf — which is the part that must not widen a
-/// mapping or drop a bit it was not asked to drop.
+/// `vmm::init` maps RAM `KERNEL_RWX` because it runs before paging. The sweep then takes EXEC off every leaf outside the image.
+/// Disabling it on a 128 MiB board left 60 megapages + 311 pages executable, first at 0x80000000.
 #[cfg(test)]
 mod nx_outside_image {
     use super::wx::{self, RamExecReport};
@@ -713,10 +597,7 @@ mod nx_outside_image {
 
     const MEGA: usize = 2 * 1024 * 1024;
 
-    /// EXEC is the only permission that comes off. A sweep that also cleared,
-    /// say, `dirty` would make every stripped page fault on its next write on
-    /// a core with software-managed A/D — which is the configuration this
-    /// kernel targets (`KERNEL_RW` pre-sets A+D for exactly that reason).
+    /// EXEC is the only permission that comes off. Clearing `dirty` would fault the next write on a core with software-managed A/D.
     #[test]
     fn stripping_exec_changes_exec_and_nothing_else() {
         let before = PagePerms::KERNEL_RWX;
@@ -731,19 +612,14 @@ mod nx_outside_image {
         assert_eq!(before.dirty, after.dirty, "the sweep must not touch dirty");
     }
 
-    /// A mapping with nothing to strip returns `None`, so the caller counts
-    /// mappings it CHANGED rather than addresses it visited. The difference
-    /// matters: the second number reads as a measurement and is not one.
+    /// `None` when nothing changes, so the caller counts mappings it changed.
     #[test]
     fn a_non_executable_mapping_is_left_alone() {
         assert_eq!(wx::without_exec(PagePerms::KERNEL_RW), None);
         assert_eq!(wx::without_exec(PagePerms::KERNEL_RO), None);
     }
 
-    /// Executable is executable whether or not it is also writable. The image
-    /// half of W^X asks "W AND X"; out here every page is data, so the
-    /// question is just "X at all" — a KERNEL_RX page in the heap would be
-    /// W^X-clean and still has no business existing.
+    /// Outside the image every page is data, so the question is whether it is executable at all.
     #[test]
     fn read_execute_counts_as_executable_out_here() {
         assert!(wx::is_exec(PagePerms::KERNEL_RX));
@@ -751,9 +627,7 @@ mod nx_outside_image {
         assert_eq!(wx::without_exec(PagePerms::KERNEL_RX), Some(PagePerms::KERNEL_RO));
     }
 
-    /// Megapages and pages are counted apart, and the byte total is what gets
-    /// printed. Summing the two entry counts would produce a number with no
-    /// meaning — one L1 leaf covers 512 times the address space of one L0.
+    /// One level-1 leaf covers 512 times one level-0 leaf, so the byte total is what gets printed.
     #[test]
     fn the_report_totals_bytes_not_entries() {
         let mut r = RamExecReport::default();
@@ -767,8 +641,7 @@ mod nx_outside_image {
         assert!(!r.is_empty());
     }
 
-    /// The first executable address is kept so the failure line names a page
-    /// somebody can go look at, and a later find does not overwrite it.
+    /// The first executable address is kept. A later find does not overwrite it.
     #[test]
     fn the_report_remembers_the_first_address_across_both_units() {
         let mut r = RamExecReport::default();
@@ -784,8 +657,7 @@ mod nx_outside_image {
         assert_eq!(p.first, 0x8140_0000, "first SEEN, not lowest");
     }
 
-    /// An empty report is the success condition the boot line keys on, so it
-    /// must not be confusable with "nothing was walked".
+    /// An empty report is the success the boot line keys on.
     #[test]
     fn an_empty_report_means_nothing_executable_was_found() {
         let r = RamExecReport::default();
@@ -794,19 +666,7 @@ mod nx_outside_image {
     }
 }
 
-/// The COW refcount table (`cow_table.rs`), the real code.
-///
-/// **WHY A MODEL.** The table is now an array indexed by frame number. The
-/// strongest test is still the boring one: run the same operations through the
-/// real table and through an obviously correct `Vec`, and require identical
-/// results at every step. Two frames sharing a counter, an off-by-one in the
-/// index, or a wrong initial count each break the equality within a few
-/// thousand steps.
-///
-/// **WHAT IT REPLACED.** A 512-entry table scanned from index 0. It cost a fork
-/// of an M-page process M²/2 comparisons and refused any fork past 512 shared
-/// pages, so `a_process_past_the_old_512_page_ceiling_can_fork` is the test that
-/// could not have passed before.
+/// The real table and a `Vec` must agree at every step.
 #[cfg(test)]
 mod cow_table_tests {
     use super::cow_table::{page_addref, page_decref, page_getref};
@@ -814,14 +674,12 @@ mod cow_table_tests {
     use azos_arch::mmu::PAGE_SIZE;
     use azos_common::error::KernelError;
 
-    /// Managed frames in the test window. Well past the old 512-entry cap.
+    /// Managed frames in the test window.
     const FRAMES: usize = 4096;
-    /// Frames the descriptor array takes at the start of the arena:
     /// `FRAMES + ARRAY` descriptors of 32 bytes, rounded up to whole frames.
     const ARRAY: usize = 33;
 
-    /// Where the window starts. A real, leaked, page-aligned arena: `init`
-    /// writes the frame descriptors into the RAM it manages.
+    /// `init` writes the frame descriptors into the RAM it manages.
     fn base() -> usize {
         use std::sync::OnceLock;
         static BASE: OnceLock<usize> = OnceLock::new();
@@ -831,8 +689,7 @@ mod cow_table_tests {
         })
     }
 
-    /// The window the table indexes by. Holds the crate-wide pmm lock for the
-    /// whole test.
+    /// Holds the crate-wide pmm lock for the whole test.
     fn window() -> std::sync::MutexGuard<'static, ()> {
         let g = super::PMM_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // The descriptors take the first frames of the arena; the frames the
@@ -852,7 +709,6 @@ mod cow_table_tests {
         }
     }
 
-    /// The semantics as originally written, as a `Vec`.
     #[derive(Default)]
     struct Model(Vec<(usize, u32)>);
     impl Model {
@@ -898,8 +754,7 @@ mod cow_table_tests {
         drain(PAGES);
     }
 
-    /// A fork, a second fork, then both children exiting, in address order, the
-    /// shape every real caller has. Nothing may be lost or miscounted.
+    /// A fork, a second fork, then both children exiting. Nothing may be lost or miscounted.
     #[test]
     fn a_fork_shaped_walk_counts_every_page() {
         let _g = window();
@@ -921,10 +776,6 @@ mod cow_table_tests {
         for i in 0..N { assert_eq!(page_getref(frame(i)), 0, "page {i} left a count behind"); }
     }
 
-    /// **The test the old table could not pass.** It refused the 513th distinct
-    /// shared page with `CapacityFull`, so `fork` of any process past ~2 MiB
-    /// failed. Here a process of `FRAMES - 1` shared pages forks and every page
-    /// is counted.
     #[test]
     fn a_process_past_the_old_512_page_ceiling_can_fork() {
         let _g = window();
@@ -940,8 +791,7 @@ mod cow_table_tests {
         for i in 0..n { assert_eq!(page_getref(frame(i)), 0, "page {i}"); }
     }
 
-    /// Two different frames must never share a counter, and the first and last
-    /// frames of the window are both real.
+    /// Two frames never share a counter. The first and last frames of the window are both real.
     #[test]
     fn distinct_frames_have_distinct_counters_at_the_window_edges() {
         let _g = window();
@@ -958,8 +808,7 @@ mod cow_table_tests {
         drain(FRAMES);
     }
 
-    /// Anything that is not a managed, page-aligned frame is refused, and asking
-    /// after one answers "untracked, caller owns it" without touching a counter.
+    /// Anything that is not a managed, page-aligned frame is refused, and a later ask does not touch a counter.
     #[test]
     fn a_frame_outside_the_window_or_unaligned_is_refused() {
         let _g = window();
@@ -973,8 +822,7 @@ mod cow_table_tests {
         for i in [0, 1, FRAMES - 1] { assert_eq!(page_getref(frame(i)), 0, "frame {i}"); }
     }
 
-    /// The count is one atomic word with no lock: updates from several threads
-    /// to one frame must all land.
+    /// Updates from several threads to one frame must all land.
     #[test]
     fn concurrent_addrefs_and_decrefs_lose_no_update() {
         let _g = window();
@@ -996,8 +844,7 @@ mod cow_table_tests {
         assert_eq!(page_getref(p), 0);
     }
 
-    /// The reuse path of a COW fault clears the count only for the sole
-    /// holder; a fork that counted the frame meanwhile makes it refuse.
+    /// The reuse path clears the count only for the sole holder. A fork that counted the frame meanwhile makes it refuse.
     #[test]
     fn forget_if_sole_clears_only_a_sole_holders_count() {
         use super::cow_table::{page_forget_if_sole, page_is_shared, page_is_sole};
@@ -1019,8 +866,7 @@ mod cow_table_tests {
         drain(2);
     }
 
-    /// A count that reaches `u32::MAX` stays there rather than wrapping to 0
-    /// (which would read as "untracked" and free a shared frame).
+    /// A count at `u32::MAX` stays there. Wrapping to 0 would read as untracked and free a shared frame.
     #[test]
     fn a_count_saturates_and_never_wraps_to_untracked() {
         let _g = window();
@@ -1035,22 +881,7 @@ mod cow_table_tests {
     }
 }
 
-/// The per-task frame budget (`budget.rs`, carved out of `scheduler.rs`'s
-/// `mm_charge`/`mm_discharge`/`mm_reset_charge`).
-///
-/// **WHY THIS TEST EXISTS.** The per-task frame budget shipped with the positive half proven in `tests/host/syscall-tests`
-/// (`mmap_guards.rs`) and the refusal proven at the QEMU gate
-/// (`mem-quota-canary`, `tools/gate/ci_check.sh`) — but neither exercises the REAL
-/// `mm_charge`/`mm_discharge` in `scheduler.rs`. `syscall-tests`' own shim says
-/// so explicitly: it is "State, not behaviour... SEMANTICS are copied
-/// deliberately", proving the WIRING in `handlers.rs`, not this decision. The
-/// diagnosis that a per-test arena was missing does not apply here: `mm_charge`
-/// takes no allocator lock and touches no PMM arena at all, it is three
-/// integers behind a task-table index. What was actually missing was a SEAM —
-/// the arithmetic was inlined on `TASKS[idx]` inside a file that cannot be
-/// `#[path]`-pulled. `budget.rs` is that seam, tested here as the real code
-/// `tests/host/mm-tests` links (see its own header for what still has to happen in
-/// `scheduler.rs` to make this the code that ships).
+/// `mm_charge` is three integers behind a task-table index. The QEMU `mem-quota-canary` does not exercise this arithmetic.
 #[cfg(test)]
 mod budget_tests {
     use super::budget::{growth_pool, set_growth_pool, Granted, PageBudget, RequestRefused};
@@ -1063,15 +894,8 @@ mod budget_tests {
         g
     }
 
-    /// **One Domain's growth never takes an admitted base's frames.** 80 free
-    /// pages, bases of 30 (A, which may grow to 80) and 40 (B, a real-time row
-    /// that never grows and whose precommitted maps need all of its base):
-    /// admission leaves 10, the growth pool. A grows by at most those 10, so B
-    /// still gets its 40 and the two never hold more than the 80 there are.
-    /// A's later growth is refused for want of pool, with nothing charged, and
-    /// A's exec (a new declaration) gives its growth back.
-    /// **Canary** `budget-pool-ignored-canary`: A grows by 20 and the two hold
-    /// 90 of 80 pages.
+    /// 80 free pages. A may grow into the 10 left after bases of 30 and 40. A's later growth is refused with nothing charged.
+    /// **Canary** `budget-pool-ignored-canary`: A grows by 20 and the two hold 90 of 80 pages.
     #[test]
     fn a_domains_growth_never_takes_another_domains_base() {
         let _g = pool(10);
@@ -1091,9 +915,7 @@ mod budget_tests {
         assert_eq!(growth_pool(), 10, "a new declaration gives the growth back");
     }
 
-    /// **An exec that keeps its budget and a fork child start from the base.**
-    /// A grown Domain's base is the limit it was declared with, not the grown
-    /// one, so the growth stays its own and is never handed on as base.
+    /// A grown Domain's base is the limit it was declared with. The growth is never handed on as base.
     /// **Canary** `budget-keep-grown-canary`: the grown limit is the base.
     #[test]
     fn the_base_is_the_declared_limit_not_the_grown_one() {
@@ -1105,14 +927,8 @@ mod budget_tests {
         assert_eq!((a.limit(), a.base(), a.ceiling()), (24, 16, 64));
     }
 
-    /// **A budget grows by request, up to its ceiling** (mem-budget-grow). A
-    /// request past the limit is granted when the Domain may grow and the
-    /// ceiling holds it: the limit grows by exactly what the request needs, and
-    /// the growth is counted. Every other charge stays within the limit as it
-    /// is. A request past the ceiling, or from a Domain that does not grow, is
-    /// refused with nothing charged.
-    /// **Canary** (by hand): grow the limit to the ceiling instead of by the
-    /// request: red at the limit it grew to.
+    /// A request past the limit grows the limit by exactly what it needs, when the ceiling holds it. Past the ceiling, nothing is charged.
+    /// **Canary** (by hand): grow the limit to the ceiling instead of by the request: red at the limit it grew to.
     #[test]
     fn a_request_grows_the_limit_by_itself_up_to_the_ceiling() {
         let _g = pool(1 << 20);
@@ -1131,10 +947,7 @@ mod budget_tests {
         assert_eq!(b.charge_request(12, true), Ok(Granted::Within), "the grown limit stays");
     }
 
-    /// **A Domain that does not grow is refused at its limit**: one that may not
-    /// (real time, locked) whatever its ceiling, and one with no ceiling above
-    /// its limit, the way every Domain was before. A new declaration of the
-    /// limit drops the ceiling and the growth.
+    /// A Domain that may not grow is refused at its limit, whatever its ceiling. A new declaration drops the ceiling and the growth.
     #[test]
     fn a_domain_that_does_not_grow_is_refused_at_its_limit() {
         let _g = pool(1 << 20);
@@ -1152,9 +965,7 @@ mod budget_tests {
         assert_eq!(b.charge_request(9, true), Err(RequestRefused::Limit), "a ceiling under the limit is none");
     }
 
-    /// `pages == 0` must succeed and touch nothing — not even the peak. A
-    /// caller (`sys_mmap` with a zero-length request) must not see a spurious
-    /// high-water mark from a no-op call.
+    /// A zero-length charge leaves `used` and `peak` alone.
     #[test]
     fn charging_zero_pages_is_a_free_no_op() {
         let b = PageBudget::new();
@@ -1164,9 +975,7 @@ mod budget_tests {
         assert_eq!(b.peak(), 0);
     }
 
-    /// `limit == 0` is "no limit" — the state every task without a `mem_pages`
-    /// row in its topology gets. A charge that would refuse under any nonzero
-    /// limit must still succeed here.
+    /// A limit of 0 means unlimited, the state of a task with no `mem_pages` row.
     #[test]
     fn a_zero_limit_means_unlimited() {
         let b = PageBudget::new();
@@ -1174,9 +983,6 @@ mod budget_tests {
         assert_eq!(b.used(), 1_000_000);
     }
 
-    /// The positive half, reproduced at the host: a task that stays within its
-    /// budget is charged exactly what it asked for, and the peak tracks the
-    /// running total, not the last charge.
     #[test]
     fn charging_within_the_limit_succeeds_and_tracks_the_peak() {
         let b = PageBudget::new();
@@ -1189,15 +995,8 @@ mod budget_tests {
         assert_eq!(b.peak(), 16);
     }
 
-    /// **The runaway-`brk` proof, at the host.** A task that keeps charging
-    /// one page at a time (abitest's `report_map_growth`) is granted pages up to
-    /// EXACTLY the budget and refused — with NOTHING charged — the moment it
-    /// would go over. This is the host-level twin of the QEMU
-    /// `mem-quota-canary` row (`tools/gate/ci_check.sh`, budget dropped to 16,
-    /// `abitest` asks for 256 and is granted 16): same ceiling, same
-    /// one-page-at-a-time shape, no QEMU boot needed to see it fail. A quota
-    /// wired to refuse everything fails the first assertion; one wired to
-    /// refuse nothing never reaches the last one.
+    /// One page at a time stops at the budget. The next page charges nothing.
+    /// `mem-quota-canary` row (`tools/gate/ci_check.sh`, budget dropped to 16, `abitest` asks for 256 and is granted 16).
     #[test]
     fn a_runaway_charge_one_page_at_a_time_is_refused_exactly_at_the_ceiling() {
         let b = PageBudget::new();
@@ -1208,15 +1007,11 @@ mod budget_tests {
         assert_eq!(b.used(), 16, "the budget must bind exactly, not early");
         assert!(!b.charge(1), "the 17th page must be refused");
         assert_eq!(b.used(), 16, "a refused charge must charge NOTHING");
-        // And the refusal is not a one-shot fluke: the task stays refused, it
-        // does not silently get let through on a later attempt.
         assert!(!b.charge(1));
         assert_eq!(b.used(), 16);
     }
 
-    /// `sys_mmap`'s shape: the whole request charged at once, because a
-    /// caller that asked for 64 pages cannot use 40. A request that would
-    /// exceed the budget must be refused WHOLESALE, not partially charged.
+    /// The whole request is charged at once. A caller that asked for 64 pages cannot use 40.
     #[test]
     fn a_whole_request_over_budget_is_refused_wholesale_not_partially_charged() {
         let b = PageBudget::new();
@@ -1226,25 +1021,18 @@ mod budget_tests {
         assert_eq!(b.used(), 10, "the refused 10-page request must not land any of its pages");
     }
 
-    /// Over-discharge must floor at 0, not wrap to `u32::MAX` and disable the
-    /// budget silently — the dangerous direction, since it refuses a task
-    /// memory it is entitled to.
+    /// Discharge floors at 0. A wrap to `u32::MAX` would refuse memory the task still has.
     #[test]
     fn discharging_more_than_used_floors_at_zero_instead_of_wrapping() {
         let b = PageBudget::new();
         b.charge(3);
         b.discharge(10);
         assert_eq!(b.used(), 0);
-        // And the budget is still usable afterward — a wrap would have left
-        // `used` near `u32::MAX`, refusing everything from here on.
         b.set_limit(4);
         assert!(b.charge(4));
     }
 
-    /// `reset` (called on `exec_user` and on exit) must clear BOTH `used` and
-    /// `peak` — the address space either one described is gone. Clearing only
-    /// `used` would leave a stale peak attributed to whatever runs in that
-    /// task slot next.
+    /// `reset` (on `exec_user` and on exit) clears `used` and `peak`, so the next task in the slot inherits neither.
     #[test]
     fn reset_clears_both_used_and_the_peak() {
         let b = PageBudget::new();
@@ -1256,19 +1044,9 @@ mod budget_tests {
         assert_eq!(b.peak(), 0, "a stale peak would misattribute the next task's cost");
     }
 
-    /// **This workspace's overflow rule, held on the real code.** `panic =
-    /// "abort"` + `overflow-checks = true` means a plain `+` here is a board
-    /// reset, not a caught error (see `Liveness::alive`,
-    /// `crates/core/actuation/src/liveness.rs`, for the established precedent).
-    /// `charge` must saturate instead.
-    ///
-    /// Canary verified by hand (not left in the tree): replacing
-    /// `self.used.saturating_add(pages)` in `budget.rs` with a plain `+`
-    /// makes this test abort the whole `cargo test --release` process with
-    /// "attempt to add with overflow" instead of failing this assertion —
-    /// exactly the undiagnosed-abort class `mm-tests`' own `pmm::init` canary
-    /// (see `init_refuses_a_mem_start_past_kernel_end_instead_of_underflowing`)
-    /// exists to close off.
+    /// `panic = "abort"` with `overflow-checks = true` makes a plain `+` a board reset, so `charge` saturates.
+    /// Canary verified by hand (not left in the tree): replacing `self.used.saturating_add(pages)` in `budget.rs` with a plain `+` aborts with "attempt to add with overflow".
+    /// `pmm::init` canary: `init_refuses_a_mem_start_past_kernel_end_instead_of_underflowing`.
     #[test]
     fn charging_near_u32_max_saturates_instead_of_overflowing() {
         let b = PageBudget::new();
@@ -1289,24 +1067,13 @@ mod budget_tests {
         assert_eq!(b.used(), 0);
     }
 
-    /// **Charges from several harts at once never pass the limit and never lose
-    /// an update.** Eight threads charge one page at a time against a limit of
-    /// 1000 while two more discharge-and-recharge: the grants are exactly the
-    /// limit, `used` equals grants minus gives, and the peak never exceeded the
-    /// limit. A check-then-store charge fails the first two on a multi-core
-    /// host; the compare-and-swap does not.
-    ///
-    /// **Canary** `budget-racy-charge-canary` (feature of the pulled file): the
-    /// test and the store are separate steps, and the totals disagree.
+    /// **Canary** `budget-racy-charge-canary` (feature of the pulled file): the test and the store are separate steps, and the totals disagree.
     #[test]
     fn concurrent_charges_never_pass_the_limit_or_lose_an_update() {
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::sync::Arc;
         const LIMIT: u32 = 1000;
-        // Many short rounds, the threads released together by a barrier: one
-        // long round let the first thread take most of the limit before the
-        // others were running, and the racy canary then went unseen on a loaded
-        // host. A round is over when the limit is spent (2000 tries per thread).
+        // Short rounds behind a barrier (2000 tries). One long round hid the racy canary on a loaded host.
         for _ in 0..60 {
             let b = Arc::new(PageBudget::new());
             b.set_limit(LIMIT);
@@ -1332,7 +1099,6 @@ mod budget_tests {
             assert!(b.peak() <= LIMIT, "the peak passed the limit");
         }
 
-        // Charges and discharges interleaved: nothing is lost either way.
         let b = Arc::new(PageBudget::new());
         let mut ts = Vec::new();
         for _ in 0..4 {
@@ -1351,24 +1117,12 @@ mod budget_tests {
     }
 }
 
-/// The COW-break counter (`cow_table.rs`): visibility for the frames a COW
-/// break adds to a task's footprint, WITHOUT charging them against the quota.
-///
-/// **WHY UNCHARGED.** See `crates/core/mm/src/cow_table.rs`'s note on
-/// `note_cow_break`:
-/// `handle_cow_fault` has four failure paths, three are the calling program's
-/// own bug, and the store-page-fault arm kills the task on any of them because
-/// there is no signal/upcall ABI to hand a refusal back. Charging (with
-/// refusal) would add an indistinguishable fifth kill for a task that broke a
-/// page it was entitled to. This counter is the alternative: it moves once,
-/// never backward except by an explicit reset, and never refuses anything.
+/// COW breaks are counted and not charged. A refusal would kill the task: the store fault has no way to hand it back.
 #[cfg(test)]
 mod cow_break_tests {
     use super::cow_table::{cow_break_frames, note_cow_break, shim_set_cow_breaks};
 
-    /// Every test in this module touches the same global counter, so they
-    /// must not interleave — same rule as `PMM_SERIAL`, a separate lock
-    /// because this counter shares no state with the PMM arena or `REFS`.
+    /// One global counter, so these tests take a lock of their own.
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         static COW_BREAK_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         COW_BREAK_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
@@ -1384,16 +1138,7 @@ mod cow_break_tests {
         assert_eq!(cow_break_frames(), 3);
     }
 
-    /// **The saturation canary.** A plain `AtomicU32::fetch_add` wraps on
-    /// overflow — atomics are not covered by `overflow-checks`, unlike every
-    /// plain arithmetic op in this workspace's release profile — so a naive
-    /// implementation of this counter would silently read `0` ("no COW
-    /// breaks") right when it should read "over four billion", the opposite
-    /// of what a diagnostic counter must do under pressure.
-    ///
-    /// This test was RED against exactly that naive implementation before
-    /// `note_cow_break` was written to load-saturate-store instead of
-    /// `fetch_add`ing (see the RED transcript in the task report).
+    /// **The saturation canary.** `AtomicU32::fetch_add` wraps (atomics skip `overflow-checks`) and would read 0.
     #[test]
     fn a_saturated_count_never_wraps_to_zero() {
         let _g = serial();
@@ -1405,14 +1150,7 @@ mod cow_break_tests {
     }
 }
 
-/// `mapping.rs`, the bookkeeping the fault path trusts to say whether an
-/// address is mapped, by which object's page and with what permission.
-/// Mutation canaries (run by hand, see the front report): `joins` always
-/// false turns the fold rows red, `joins` not comparing the object or the
-/// offset turns `only_the_next_pages_of_one_object_fold` red; dropping the
-/// straddle check in `remove_range` turns `a_cut_needs_a_slot` red (index out
-/// of bounds); `find` answering the first mapping whatever `va` turns the
-/// lookup rows red.
+/// Whether an address is mapped, by which object's page, and with what permission.
 #[cfg(test)]
 mod mapping_tests {
     use super::mapping::{Backing, MapError, MapSet, Mapping};
@@ -1442,7 +1180,6 @@ mod mapping_tests {
         assert_eq!(s.reserved_pages(), 11);
     }
 
-    /// Every record of a full set of `N`, and every hole between them.
     fn finds_every_record<const N: usize>() {
         let mut s = MapSet::<N>::new();
         for i in 0..N {
@@ -1473,11 +1210,9 @@ mod mapping_tests {
         s.insert(anon(11, 12, true)).unwrap();
         s.insert(anon(9, 10, true)).unwrap();
         assert_eq!(spans(&s), vec![(9, 12, true)]);
-        // Filling the gap between two records folds all three into one.
         s.insert(anon(14, 15, true)).unwrap();
         s.insert(anon(12, 14, true)).unwrap();
         assert_eq!(spans(&s), vec![(9, 15, true)]);
-        // Different permission: its own record.
         s.insert(anon(15, 16, false)).unwrap();
         assert_eq!(s.len(), 2);
         assert_eq!(s.insert(anon(20, 21, true)), Err(MapError::Full));
@@ -1488,7 +1223,6 @@ mod mapping_tests {
     fn only_the_next_pages_of_one_object_fold() {
         let mut s = MapSet::<4>::new();
         s.insert(Mapping::anon(10 * P, 12 * P, true, OBJ, 0)).unwrap();
-        // Another object, or the same one not continuing: separate records.
         s.insert(Mapping::anon(12 * P, 13 * P, true, OBJ + 1, 2)).unwrap();
         s.insert(Mapping::anon(13 * P, 14 * P, true, OBJ, 5)).unwrap();
         assert_eq!(s.len(), 3);
@@ -1540,7 +1274,6 @@ mod mapping_tests {
         s.insert(anon(30, 40, true)).unwrap();
         assert_eq!(s.remove_range(12 * P, 14 * P), Err(MapError::Full));
         assert_eq!(spans(&s), vec![(10, 20, true), (30, 40, true)], "nothing changed");
-        // Trimming an end needs no slot.
         assert_eq!(s.remove_range(10 * P, 12 * P), Ok(2));
         assert_eq!(s.remove_range(38 * P, 50 * P), Ok(2));
     }
@@ -1554,7 +1287,6 @@ mod mapping_tests {
         assert_eq!(s.find(13 * P).map(|r| r.write), Some(false));
         s.protect_range(0, 100 * P, true).unwrap();
         assert_eq!(spans(&s), vec![(10, 20, true)], "same permission again: one record");
-        // Only mapped pages change; a hole stays a hole.
         s.protect_range(5 * P, 11 * P, false).unwrap();
         assert_eq!(spans(&s), vec![(10, 11, false), (11, 20, true)]);
         assert_eq!(s.reserved_pages(), 10);
@@ -1581,11 +1313,9 @@ mod mapping_tests {
     }
 }
 
-// Kconfig `MM_RECLAIM_COMPRESS`: the compressed-page pool and its host rows.
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/zpool.rs"]
 mod zpool;
-// Page generations for the reclaimer (`aging.rs`) and the storm over them.
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/aging.rs"]
 mod aging;
@@ -1595,8 +1325,6 @@ mod aging_rows;
 #[cfg(test)]
 #[path = "zpool.rs"]
 mod zpool_rows;
-// Kconfig `MM_SWAP_BACKEND`: swap after compression (swap.rs over zpool.rs) and
-// the swap partition type (the block crate's partition.rs, over the class crate's decoder).
 #[allow(dead_code)]
 #[path = "../../../../crates/core/mm/src/swap.rs"]
 mod swap;
@@ -1606,30 +1334,21 @@ mod partition;
 #[cfg(test)]
 #[path = "swap.rs"]
 mod swap_rows;
-// Reclaim into the pool: watermarks, storms (budget.rs + zpool.rs).
 #[cfg(test)]
 mod compress_reclaim;
-// A Domain's level of memory pressure (`Rule::MemPressure`): budget.rs rows.
 #[cfg(test)]
 mod pressure;
-// The budget ledgers under stress: all-or-nothing, saturation, harts, hysteresis, locked/RT.
 #[cfg(test)]
 mod budget_stress;
-// Owner rule F1 in swap (no lock across the device wait) and the system watermark.
 #[cfg(test)]
 mod swap_f1;
-// The swap file (Kconfig `MM_SWAP_BACKEND_FILE`): an area that grows and shrinks, and the run map.
 #[cfg(test)]
 mod swap_file;
-// The page cache's backing seam (storage L11): `page_backing.rs` rows.
 #[cfg(test)]
 mod page_cache;
-// File regions in an address space (storage L11 part B): `mmap_file.rs` rows.
 #[cfg(test)]
 mod mmap_file;
-// Contiguous runs of mapped frames (pgsz): `pgsz.rs` rows.
 #[cfg(test)]
 mod pgsz;
-// The page-marker protocol, generation-checked lookup, reclaim pass (`marker_pte.rs`).
 #[cfg(test)]
 mod marker_pte;

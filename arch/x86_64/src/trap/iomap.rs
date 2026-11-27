@@ -1,29 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Ring-3 port I/O on x86_64: each CPU's TSS I/O permission bitmap, loaded
-//! with the running thread's open ports (`azos_arch_api::ioport`).
-//!
-//! The CPU checks an `in`/`out` from ring 3 (IOPL is 0) against the bitmap
-//! at `TSS + iomap_base`: one bit per port, a clear bit opens it, and a bit
-//! past the TSS limit refuses it (SDM Vol. 1 19.5.2). So a CPU shows ring 3
-//! one of two things:
-//!
-//! - **no port**: `iomap_base` past the limit ([`super::gdt::IO_BITMAP_OFF`]). Every
-//!   port faults, whatever the bitmap holds. One 16-bit store turns it on.
-//! - **one thread's ports**: `iomap_base` at the bitmap, whose clear bits are
-//!   exactly that thread's ranges; every other bit is set.
-//!
-//! A switch is cheap where it can be (Linux does the same, `switch_to_bitmap`
-//! and `tss_update_io_bitmap`): to a thread with no port, from a CPU showing
-//! none, it is two loads and a test; to one, it turns the bitmap off. The
-//! bitmap itself is rewritten only when the CPU's TSS holds another set than
-//! the incoming thread's (each set has a key that is never reused,
-//! `PortGrant::key`), and then only over the bytes the old set touched and
-//! the new one needs: a thread that goes off and back on one CPU is one
-//! 16-bit store each way.
-//!
-//! The decision and the bitmap writes are pure ([`step`], [`fill`]) so the
-//! host tests check them (`tests/host/arch-stub-tests`).
+//! Ring 3 `in`/`out` (IOPL 0) is checked against the bitmap at `TSS + iomap_base`: one bit per port, a clear bit opens it, a bit past the TSS limit refuses it (SDM Vol. 1 19.5.2).
+//! `iomap_base` past the limit faults every port. The bitmap is rewritten only when the resident key differs, and only over the bytes the old set touched.
 
 use azos_arch_api::ioport::PortGrant;
 #[cfg(target_arch = "x86_64")]
@@ -33,21 +11,18 @@ use azos_arch_api::IoPorts;
 #[cfg(target_arch = "x86_64")]
 use super::gdt;
 
-/// What a switch does to a CPU's TSS.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
-    /// Nothing: it already shows what the incoming thread needs.
     Keep,
     /// `iomap_base` past the limit: the incoming thread has no port.
     Off,
     /// `iomap_base` at the bitmap, which already holds the thread's set.
     On,
-    /// Rewrite the bitmap with the thread's set ([`fill`]), then [`Step::On`].
+    /// Rewrite the bitmap ([`fill`]), then [`Step::On`].
     Load,
 }
 
-/// The step for a CPU whose bitmap holds the set `resident` (0: none),
-/// shown to ring 3 when `on`, switching to a thread whose set is `next`.
+/// `resident` 0 means none. `on` is whether ring 3 currently sees the bitmap.
 pub const fn step(resident: u64, on: bool, next: u64) -> Step {
     match (next == 0, on) {
         (true, false) => Step::Keep,
@@ -58,11 +33,7 @@ pub const fn step(resident: u64, on: bool, next: u64) -> Step {
     }
 }
 
-/// Write `ranges` (inclusive `(first, last)`) into `bitmap`: bytes
-/// `0..dirty` may hold the clear bits of the set before, so they are set
-/// again first, then each range's bits are cleared. Returns the bytes the new
-/// set touched (its `dirty`). A port past the bitmap is not written: it stays
-/// past the TSS limit and refused.
+/// Inclusive `(first, last)`. Bytes `0..dirty` are set again first. A port past the bitmap stays past the TSS limit. Returns the new `dirty`.
 pub fn fill(bitmap: &mut [u8], dirty: usize, ranges: &[(u16, u16)]) -> usize {
     let dirty = dirty.min(bitmap.len());
     bitmap[..dirty].fill(0xFF);
@@ -77,8 +48,6 @@ pub fn fill(bitmap: &mut [u8], dirty: usize, ranges: &[(u16, u16)]) -> usize {
     touched
 }
 
-/// What one CPU's TSS holds: the key of the set in its bitmap, the bytes
-/// that set touched, and whether `iomap_base` shows the bitmap.
 #[cfg(target_arch = "x86_64")]
 struct Resident {
     key: core::sync::atomic::AtomicU64,
@@ -96,17 +65,14 @@ static RESIDENT: [Resident; azos_limits::NR_CPUS] = [const {
     }
 }; azos_limits::NR_CPUS];
 
-/// Point CPU `cpu`'s `iomap_base` at `base`.
 #[cfg(target_arch = "x86_64")]
 fn set_base(cpu: usize, base: u16) {
     let area = crate::cpu::percpu_area(cpu);
-    // SAFETY: `cpu` is the calling CPU (the trait's contract), whose area is
-    // live from boot; the field is inside a packed struct, hence unaligned.
+    // SAFETY: `cpu` is the calling CPU (the trait's contract), whose area is live from boot. The field is inside a packed struct, hence unaligned.
     unsafe { core::ptr::addr_of_mut!((*area).tss.iomap_base).write_unaligned(base) };
 }
 
-/// Every step but the port-less fast one; out of line so the switch path
-/// that never sees a port does not carry it.
+/// Out of line so the switch path that never sees a port does not carry it.
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 fn apply(cpu: usize, r: &Resident, grant: &PortGrant, next: u64, on: bool) {
@@ -123,8 +89,7 @@ fn apply(cpu: usize, r: &Resident, grant: &PortGrant, next: u64, on: bool) {
             let mut set = [(0u16, 0u16); RANGES];
             let n = grant.ranges(&mut set);
             let area = crate::cpu::percpu_area(cpu);
-            // SAFETY: as `set_base`; `io_bitmap` is bytes (alignment 1), and
-            // the slice leaves out its closing all-ones byte.
+            // SAFETY: as `set_base`; `io_bitmap` is bytes (alignment 1), and the slice leaves out its closing all-ones byte.
             let bitmap = unsafe {
                 core::slice::from_raw_parts_mut(
                     core::ptr::addr_of_mut!((*area).tss.io_bitmap) as *mut u8,
@@ -151,8 +116,7 @@ impl IoPorts for crate::X86_64 {
             let Some(r) = RESIDENT.get(cpu) else { return };
             let next = grant.key();
             let on = r.on.load(Relaxed);
-            // Neither the CPU nor the thread has a port: the switch every
-            // port-less task pays.
+            // Neither the CPU nor the thread has a port: the switch every port-less task pays.
             if next == 0 && !on {
                 return;
             }

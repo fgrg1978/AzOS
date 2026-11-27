@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! [`SpinWait`]: Zacas `amocas` (RV_ZACAS), Zawrs `wrs.nto` (RV_ZAWRS),
-//! Zihintpause `pause` (RV_ZIHINTPAUSE).
-//!
-//! `n` is the fallback, `require` is inline. `probe` executes the claim
-//! once under a private `stvec`, then the boot patcher rewrites each
-//! 4-byte `.azos_keys` site (`norvc`, so no padding on the path) from the
-//! linked safe form to the extension instruction. CAS links a `j` to an
-//! LR/SC loop in `.subsection 1`; the wait hint and `pause` link a nop.
-//! Unpatched, every site is correct on RV64A (LR/SC and AMOCAS may share
-//! a word). `.option arch` stays inside each asm block.
+//! `n` links the RV64A form. `require` is inline. `probe` rewrites each 4-byte `.azos_keys` site (`norvc`) after one claim under a private `stvec`.
+//! CAS links a `j` to an LR/SC loop in `.subsection 1`. The wait hint and `pause` link a nop. Unpatched, every site is correct on RV64A.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use azos_arch_api::isa::{riscv64 as policy, ExtPolicy};
@@ -21,7 +13,6 @@ static ZACAS_OK: AtomicBool = AtomicBool::new(false);
 static ZAWRS_OK: AtomicBool = AtomicBool::new(false);
 static PAUSE_OK: AtomicBool = AtomicBool::new(false);
 
-/// `amocas` in use once the boot patch has run.
 pub fn zacas_on() -> bool {
     match policy::ZACAS {
         ExtPolicy::Never => false,
@@ -30,7 +21,6 @@ pub fn zacas_on() -> bool {
     }
 }
 
-/// `wrs.nto` in use once the boot patch has run.
 pub fn zawrs_on() -> bool {
     match policy::ZAWRS {
         ExtPolicy::Never => false,
@@ -39,7 +29,6 @@ pub fn zawrs_on() -> bool {
     }
 }
 
-/// `pause` in use once the boot patch has run.
 pub fn pause_on() -> bool {
     match policy::ZIHINTPAUSE {
         ExtPolicy::Never => false,
@@ -48,7 +37,6 @@ pub fn pause_on() -> bool {
     }
 }
 
-/// (zacas, zawrs, zihintpause) as [`select`] left them.
 pub fn verdict() -> (bool, bool, bool) {
     (ZACAS_OK.load(Ordering::Relaxed), ZAWRS_OK.load(Ordering::Relaxed), PAUSE_OK.load(Ordering::Relaxed))
 }
@@ -63,9 +51,7 @@ pub struct Verdict {
     pub zawrs_refuted: bool,
 }
 
-/// Boot, cpu@0, before secondaries. `dt_*` are already policy-masked
-/// (or forced by a canary). Zacas and Zawrs must execute; `pause` is a
-/// HINT, so the claim is the verdict.
+/// Boot, cpu@0, before secondaries. `dt_*` are policy-masked (or forced by a canary). `pause` is a HINT, so the claim is the verdict.
 pub fn select(dt_zacas: bool, dt_zawrs: bool, dt_pause: bool) -> Verdict {
     let zacas = dt_zacas && probe::zacas_works();
     let zawrs = dt_zawrs && probe::zawrs_works();
@@ -96,13 +82,11 @@ macro_rules! amocas {
     }};
 }
 
-/// `probe`: linked `jal zero` to the LR/SC loop; the table holds the
-/// `amocas` for this site's registers. `rd` in is sign-extended for `.w`.
+/// `probe`: linked `jal zero` to the LR/SC loop. The table holds the `amocas` for this site's registers. `rd` in is sign-extended for `.w`.
 macro_rules! cas_site {
     ($lr:expr, $sc:expr, $amocas:expr, $a:expr, $rd:expr, $new:expr) => {{
         let mut rd: u64 = $rd;
-        // SAFETY: `$a` is a valid, aligned atomic word. Linked form is LR/SC;
-        // the boot writes `amocas` only after the probe ran it.
+        // SAFETY: `$a` is a valid, aligned atomic word. Linked form is LR/SC; the boot writes `amocas` only after the probe ran it.
         unsafe {
             core::arch::asm!(
                 ".option push",
@@ -166,13 +150,11 @@ macro_rules! cas_by_policy {
     };
 }
 
-/// `lr`, then `wrs.nto` while the word is still `expected`. A store or a
-/// pending interrupt ends the stall. `probe` links a nop in place of `wrs.nto`.
+/// `lr`, then `wrs.nto` while the word is still `expected`. A store or a pending interrupt ends the stall. `probe` links a nop.
 macro_rules! lr_wrs {
     ($lr:literal, $a:expr, $expected:expr) => {{
         match policy::ZAWRS {
-            // SAFETY: `$a` is a valid, aligned word; Zawrs is `require`.
-            // A leftover reservation is harmless.
+            // SAFETY: `$a` is a valid, aligned word; Zawrs is `require`. A leftover reservation is harmless.
             ExtPolicy::Require => unsafe {
                 core::arch::asm!(
                     concat!($lr, " {t}, ({addr})"),
@@ -298,12 +280,10 @@ impl SpinWait for crate::api_impl::Riscv64 {
         }
     }
 
-    /// `amoswap.w.aq` (base A). Contended: `call t0` to a trampoline that
-    /// saves every caller-saved register, so the site clobbers only `t0`.
+    /// `amoswap.w.aq` (base A). Contended: `call t0` into a trampoline that saves every caller-saved register, so the site clobbers only `t0`.
     #[inline(always)]
     fn tas_acquire32(&self, a: &AtomicU32) {
-        // SAFETY: `a` is a valid, aligned atomic word in t1. The trampoline
-        // preserves every register but t0 and keeps sp 16-aligned; it uses the stack.
+        // SAFETY: `a` is a valid, aligned atomic word in t1. The trampoline preserves every register but t0 and keeps sp 16-aligned. It uses the stack.
         unsafe {
             core::arch::asm!(
                 "amoswap.w.aq {t}, {one}, (t1)",
@@ -345,8 +325,7 @@ impl SpinWait for crate::api_impl::Riscv64 {
     /// Release store of the low byte. No sub-word AMO (no Zabha).
     #[inline(always)]
     fn unlock_low_byte32(&self, a: &AtomicU32) {
-        // SAFETY: `a` is a valid, aligned little-endian word. Not `nomem`:
-        // the fence is also a compiler barrier.
+        // SAFETY: `a` is a valid, aligned little-endian word. Not `nomem`: the fence is also a compiler barrier.
         unsafe {
             core::arch::asm!(
                 "fence rw, w",
@@ -374,9 +353,7 @@ extern "C" fn azos_spin_tas_slow32(a: &AtomicU32, old: u32) {
     azos_arch_api::spin::lock_slow32(&crate::api_impl::RISCV64, a, old)
 }
 
-// Entered by `call t0` with the word in t1. Saves every caller-saved
-// integer register (soft-float), calls `azos_spin_tas_slow32(t1, t2)`,
-// returns through t0. 128 bytes, 16-aligned.
+// Entered by `call t0` with the word in t1. Saves every caller-saved integer (soft-float), calls `azos_spin_tas_slow32(t1, t2)`, returns through t0. 128 bytes, 16-aligned.
 core::arch::global_asm!(
     ".pushsection .text.azos_spin_tas_tramp32, \"ax\"",
     ".globl azos_spin_tas_tramp32",
@@ -425,8 +402,7 @@ core::arch::global_asm!(
 
 /// Private `stvec`, interrupts off: a trap is a 0 result.
 mod probe {
-    // `amocas.w` then `amocas.d` (compare 5, swap 9): 1 if both ran.
-    // `wrs.nto` with no reservation: 1 if it did not trap (absent, or TW set).
+    // `amocas.w` then `amocas.d` (compare 5, swap 9): 1 if both ran. `wrs.nto` with no reservation: 1 if it did not trap (absent, or TW set).
     core::arch::global_asm!(
         ".pushsection .text.azos_spin_probe, \"ax\"",
         ".globl azos_zacas_probe",

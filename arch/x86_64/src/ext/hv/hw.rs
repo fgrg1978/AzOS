@@ -1,24 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The hypervisor instructions (bare-metal x86_64 only): `EFER.SVME` and
-//! `VM_HSAVE_PA`, and the `VMRUN` stub.
-//!
-//! Every function acts on the CPU it runs on. `svm_enable_this_cpu` /
-//! `svm_disable_this_cpu` are the per-CPU switch: the guest entry
-//! ([`Hw`], the CPU `Hypervisor::enter` runs on) turns SVM on the first time a
-//! CPU runs a guest and leaves it on, with interrupts off from the check to
-//! the `VMRUN` and the thread verified to still be on the CPU it prepared for.
-//! The ktest that drives `VMRUN` by hand (`kernel/src/entry/x86_64/ext/hv.rs`)
-//! turns it off again when it is done.
-//!
-//! The host's FP/SIMD state is not saved: a guest's `VMRUN` does not switch
-//! it, but the kernel is soft-float and a kernel thread (the vCPU's) holds no
-//! live FP state (`fp.rs`: ring 3's state is saved at the switch to it and
-//! restored on the way back to ring 3). The *guest's* state is: loaded from the
-//! vCPU's XSAVE area under the host's `XCR0` right before the guest's `XCR0`
-//! goes in, and saved right after the host's comes back ([`Hw`]'s `vmrun`).
-//! Debug registers and the APIC are not touched; those are the monitor's, one
-//! level up.
+//! `VMRUN` does not switch host FP. The kernel is soft-float, so only the guest XSAVE area moves.
 
 use core::arch::{asm, global_asm};
 
@@ -26,40 +8,23 @@ use super::probe::{EFER_SVME, MSR_VM_HSAVE_PA};
 use super::svm::GuestRegs;
 use crate::cpu::{rdmsr, wrmsr, IA32_EFER};
 
-// ── SVM ─────────────────────────────────────────────────────────────────
-
-/// Is `EFER.SVME` set on this CPU?
 pub fn svm_enabled_this_cpu() -> bool {
     rdmsr(IA32_EFER) & EFER_SVME != 0
 }
 
-/// Enable SVM on this CPU: `EFER.SVME`, and `hsave_pa` (a zeroed,
-/// page-aligned physical page) as the area `VMRUN` saves the host state in.
-/// The probe has said SVM is usable (firmware did not set `VM_CR.SVMDIS`):
-/// with it set this write would #GP.
+/// `VM_CR.SVMDIS` makes this write `#GP`.
 pub fn svm_enable_this_cpu(hsave_pa: u64) {
     wrmsr(IA32_EFER, rdmsr(IA32_EFER) | EFER_SVME);
     wrmsr(MSR_VM_HSAVE_PA, hsave_pa);
 }
 
-/// Disable SVM on this CPU (no guest may be running).
 pub fn svm_disable_this_cpu() {
     wrmsr(MSR_VM_HSAVE_PA, 0);
     wrmsr(IA32_EFER, rdmsr(IA32_EFER) & !EFER_SVME);
 }
 
-// `azos_svm_run(guest_vmcb_pa: rdi, host_save_pa: rsi, regs: rdx)`.
-//
-// The host's FS/GS/TR/LDTR/KernelGSBase and the syscall MSRs are not in the
-// state `VMRUN` saves: they go out with `VMSAVE` to the host save page and
-// come back with `VMLOAD` after the exit, with the guest's own `VMLOAD`ed
-// before entry and `VMSAVE`d after. The caller holds GIF clear (`clgi`) for
-// the whole sequence, so no interrupt or NMI runs on the guest's GS base.
-// After the exit the host's RSP is back (VMRUN restores it), which is why the
-// three arguments live on the stack: no register survives the guest.
-//
-// Offsets into GuestRegs are the field order (`svm::GuestRegs`, pinned by a
-// host test): rbx 0, rcx 8, rdx 16, rsi 24, rdi 32, rbp 40, r8 48 .. r15 104.
+// FS/GS/TR/LDTR/KernelGSBase and the syscall MSRs are not in what `VMRUN` saves.
+// GIF stays clear so no interrupt runs on the guest GS. Args sit on the stack: nothing survives the guest.
 global_asm!(
     ".section .text.azos_svm_run,\"ax\",@progbits",
     ".global azos_svm_run",
@@ -141,16 +106,13 @@ unsafe extern "C" {
 /// table it names alive); the caller does not migrate to another CPU, and
 /// saves and restores the host's FP/SIMD state around the call.
 pub unsafe fn svm_run(guest_vmcb_pa: u64, host_save_pa: u64, regs: &mut GuestRegs) {
-    // SAFETY: GIF is held clear across the stub so no interrupt handler runs on
-    // the guest's GS base; the rest is the caller's contract.
+    // SAFETY: GIF stays clear across the stub so no handler runs on the guest GS.
     unsafe {
         asm!("clgi", options(nostack));
         azos_svm_run(guest_vmcb_pa, host_save_pa, regs);
         asm!("stgi", options(nostack));
     }
 }
-
-// ── the machine the entry runs on ───────────────────────────────────────
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -160,20 +122,14 @@ use super::vcpu::{Claim, Machine, Ran, VcpuMem, VmHost};
 use crate::cpu::{self, RFLAGS_IF};
 use crate::mmu::{DIRECT_MAP_BASE, DIRECT_MAP_BYTES};
 
-/// Per CPU: the page `VM_HSAVE_PA` names, 0 until the CPU first runs a guest.
 static HSAVE: [AtomicU64; azos_limits::NR_CPUS] = [const { AtomicU64::new(0) }; azos_limits::NR_CPUS];
 
-/// `CPUID.8000000A`, decoded once.
 static CAPS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// The CPU `Hypervisor::enter` runs on; the host gives it the page its
-/// `VM_HSAVE_PA` names the first time a CPU runs a guest.
 pub struct Hw<'a>(pub &'a dyn VmHost);
 
 fn xsetbv(xcr0: u64) {
-    // SAFETY: CPL 0 with CR4.OSXSAVE set (`fp::init_cpu`); `xcr0` is the
-    // host's own mask or a guest value `cpuid::xcr0_valid` accepted, which the
-    // host's CPUID clamp limits to the host's mask.
+    // SAFETY: CPL 0 with CR4.OSXSAVE set. `xcr0` is the host mask or a value `cpuid::xcr0_valid` accepted.
     unsafe {
         asm!("xsetbv", in("ecx") 0u32, in("eax") xcr0 as u32, in("edx") (xcr0 >> 32) as u32,
             options(nomem, nostack, preserves_flags));
@@ -181,9 +137,7 @@ fn xsetbv(xcr0: u64) {
 }
 
 impl Hw<'_> {
-    /// Interrupts off on a CPU where SVM is on. The CPU's host-save page is
-    /// allocated with interrupts on (and the check repeated: the thread may
-    /// have moved), so the allocator never runs with them off.
+    /// The host-save page is allocated with interrupts on. The allocator never runs with them off.
     fn irqs_off_with_svm(&self) -> Option<u64> {
         for _ in 0..4 {
             let flags = cpu::rflags();
@@ -220,15 +174,12 @@ impl Machine for Hw<'_> {
     }
 
     fn ticks_to_tsc(&self, ticks: u64) -> u64 {
-        // A span: the absolute conversion of the clock's base plus `ticks`,
-        // less that of the base.
+        // A span, not an absolute conversion: subtract the base's TSC.
         let (base_tsc, base_ticks, _) = crate::timer::counter_scale();
         crate::timer::ticks_to_tsc(base_ticks.saturating_add(ticks)).wrapping_sub(base_tsc)
     }
 
-    /// The host's words, with the XSAVE components the guest may enable cut to
-    /// the ones the kernel's own `XCR0` holds: the guest's FP area is the size
-    /// of the host's.
+    /// Leaf `0xD` subleaf 0 is cut to the kernel `XCR0`. The guest FP area is the host's size.
     fn host_cpuid(&self, leaf: u32, sub: u32) -> Leaf {
         let (eax, ebx, ecx, edx) = crate::firmware::platform::cpuid(leaf, sub);
         if leaf == 0xD && sub == 0 {
@@ -257,8 +208,7 @@ impl Machine for Hw<'_> {
         if end > DIRECT_MAP_BYTES {
             return false;
         }
-        // SAFETY: inside the direct map, which maps RAM; the caller names a
-        // frame of a guest or of its nested tables.
+        // SAFETY: inside the direct map, which maps RAM. The caller names a guest frame.
         unsafe { core::ptr::copy_nonoverlapping((pa + DIRECT_MAP_BASE) as *const u8, buf.as_mut_ptr(), buf.len()) };
         true
     }
@@ -267,9 +217,6 @@ impl Machine for Hw<'_> {
         (pa + DIRECT_MAP_BASE) as *mut u8
     }
 
-    /// `cli`; guest FP state in; the guest's `XCR0`; `VMRUN`; the host's `XCR0`;
-    /// guest FP state out; the interrupt flag back (a host interrupt that
-    /// ended the entry is taken here).
     fn vmrun(&mut self, v: &mut VcpuMem, fp: *mut u8, guest_xcr0: u64, cpu: usize, claim: &Claim) -> Ran {
         let Some(flags) = self.irqs_off_with_svm() else { return Ran::NoSvm };
         // percpu-hint: compared after `cli` (irqs_off_with_svm): a move is Ran::Moved

@@ -1,30 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! x86_64 [`SpinWait`]: `PAUSE` for `cpu_relax` and `LOCK CMPXCHG` for the
-//! CAS (both the trait's provided bodies: `core::hint::spin_loop` and
-//! `compare_exchange` compile to exactly these on x86_64, a baseline with
-//! no extension to choose), and WAITPKG `UMONITOR`/`UMWAIT` for the wait
-//! hint (Kconfig X86_WAITPKG; fallback: one `PAUSE`).
-//!
-//! UMWAIT in ring 0: the instruction executes at any CPL (CR4.TSD only
-//! restricts CPL > 0) and IA32_UMWAIT_CONTROL, when the firmware or a
-//! hypervisor sets it, only caps the wait further. Each step carries its
-//! own TSC deadline (Kconfig X86_UMWAIT_TSC_TICKS), so a step is bounded
-//! even when nobody stores to the line. Probe: CPUID.(7,0):ECX[5]; a wrong
-//! claim (the `spin-ext-claim` canary under QEMU TCG, which has no
-//! WAITPKG) is a #UD at the first contended wait after [`select`].
-//!
-//! On a host build of this crate (the `stub` facade on another ISA) the
-//! WAITPKG path is compiled out and every method is the trait's default.
+//! `IA32_UMWAIT_CONTROL` only shortens a wait. Each step carries its own TSC deadline, so it ends even if nobody stores.
+//! A wrong WAITPKG claim (the `spin-ext-claim` canary) is a #UD at the first contended wait.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use azos_arch_api::isa::{x86_64 as policy, ExtPolicy};
 use azos_arch_api::SpinWait;
 
-/// The probe's verdict (`probe` only; `n`/`require` never read it).
+/// Probe verdict. `Never` and `Require` ignore it.
 static WAITPKG_ON: AtomicBool = AtomicBool::new(false);
 
-/// UMONITOR/UMWAIT in use on this boot: a constant under `n`/`require`.
+/// Constant under `Never` and `Require`.
 #[inline(always)]
 pub fn waitpkg_on() -> bool {
     match policy::WAITPKG {
@@ -34,8 +20,7 @@ pub fn waitpkg_on() -> bool {
     }
 }
 
-/// Boot, the BSP, before the APs: `waitpkg` is CPUID's answer (or a
-/// canary's forced claim). Returns what the wait paths use.
+/// `waitpkg` is CPUID, or a canary's forced claim. Call on the BSP before the APs.
 pub fn select(waitpkg: bool) -> bool {
     WAITPKG_ON.store(policy::WAITPKG.gate(waitpkg), Ordering::Relaxed);
     waitpkg_on()
@@ -48,14 +33,11 @@ const UMWAIT_STATE: u32 = if azos_limits::X86_UMWAIT_C02 { 0 } else { 1 };
 #[cfg(target_arch = "x86_64")]
 const UMWAIT_TICKS: u64 = azos_limits::X86_UMWAIT_TSC_TICKS as u64;
 
-/// Arm the monitor on the word, re-read it (a store between the caller's
-/// read and UMONITOR would otherwise be missed), and sleep until a store to
-/// the line, an interrupt, or the deadline.
+/// Re-read after `UMONITOR`. A store in that gap would otherwise be missed.
 #[cfg(target_arch = "x86_64")]
 macro_rules! umwait_step {
     ($load:literal, $a:expr, $expected:expr) => {{
-        // SAFETY: `$a` is a valid, aligned word; only reached when WAITPKG
-        // is in use (`waitpkg_on`). RAX/RDX and the flags are clobbered.
+        // SAFETY: `$a` is a valid, aligned word; only reached when WAITPKG is in use (`waitpkg_on`). RAX/RDX and the flags are clobbered.
         unsafe {
             core::arch::asm!(
                 "umonitor {addr}",
@@ -83,17 +65,11 @@ macro_rules! umwait_step {
 }
 
 impl SpinWait for crate::X86_64 {
-    /// `XCHG` (locked by definition) and `jnz` to a `call
-    /// azos_spin_tas_tramp32` placed after the function. The trampoline
-    /// saves every caller-saved register, so the site clobbers only the
-    /// swap's register and the flags.
+    /// The trampoline saves every caller-saved register, so the site clobbers only the swap and the flags.
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     #[inline(always)]
     fn tas_acquire32(&self, a: &AtomicU32) {
-        // SAFETY: `a` is a valid, aligned atomic word. The trampoline
-        // preserves every register and pops its argument; `push`/`call` use
-        // the stack, which the asm is allowed to (no `nostack`; the kernel
-        // has no red zone).
+        // SAFETY: `a` is a valid, aligned atomic word. The trampoline preserves every register and pops its argument. `push`/`call` use the stack (no `nostack`; the kernel has no red zone).
         unsafe {
             core::arch::asm!(
                 "mov {t:e}, 1",
@@ -112,12 +88,7 @@ impl SpinWait for crate::X86_64 {
         }
     }
 
-    /// The queued lock's fast path as a CAS 0 -> 1 (`LOCK CMPXCHG`, eax
-    /// the observed word): x86_64 has no fetch-or that returns the old
-    /// value. On failure nothing was written, so the cold path sets bit 0
-    /// in eax before the same `call azos_spin_tas_tramp32` as
-    /// `tas_acquire32` (the slow half then never gives back a lock it did
-    /// not take).
+    /// No fetch-or returns the old value, so this is `LOCK CMPXCHG`. On failure nothing was written, and the cold path sets bit 0 before the trampoline.
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     #[inline(always)]
     fn qlock_acquire32(&self, a: &AtomicU32) {
@@ -140,8 +111,7 @@ impl SpinWait for crate::X86_64 {
         }
     }
 
-    /// `MOV byte`: a release store on x86_64 (TSO); the asm is a compiler
-    /// barrier.
+    /// A plain store is a release on x86_64 (TSO). The asm is the compiler barrier.
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     #[inline(always)]
     fn unlock_low_byte32(&self, a: &AtomicU32) {
@@ -155,9 +125,7 @@ impl SpinWait for crate::X86_64 {
         }
     }
 
-    /// A lock waiter answers the IPI TLB shootdown itself (`tlb`): the
-    /// waiter may have interrupts masked, and the shootdown's sender may be
-    /// the holder it waits for.
+    /// The waiter may have interrupts masked, and the shootdown sender may be the holder it waits for.
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     #[inline(always)]
     fn wait_service(&self) {
@@ -187,23 +155,14 @@ impl SpinWait for crate::X86_64 {
     }
 }
 
-/// [`SpinWait::tas_acquire32`]'s contended half for this ISA, called by the
-/// trampoline below with the word in rdi and, for
-/// [`SpinWait::qlock_acquire32`] (Kconfig `SPINLOCK_IMPL` = mcs), the
-/// observed word with bit 0 set in esi.
+/// `rdi` is the word. For the queued lock, `esi` is the observed word with bit 0 set.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[no_mangle]
 extern "C" fn azos_spin_tas_slow32(a: &AtomicU32, old: u32) {
     azos_arch_api::spin::lock_slow32(&crate::X86_64_ARCH, a, old)
 }
 
-// `azos_spin_tas_tramp32`: entered by `push <word>; call`; saves rax, rcx,
-// rdx, rsi, rdi, r8-r11 (every caller-saved integer register; kernel code
-// uses no SSE), calls `azos_spin_tas_slow32(word, eax)` (eax: the queued
-// lock's observed word), restores them and
-// returns popping the word (`ret 8`). The site's rsp is 16-aligned: the
-// push, the return address and nine saves leave it 16-aligned again, minus
-// the 8 the `sub` adds.
+// `push`/`call` entry. Kernel code uses no SSE, so only the integer caller-saved registers are saved. `ret 8` pops the word. The `sub rsp, 8` keeps the `call` 16-aligned.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 core::arch::global_asm!(
     ".pushsection .text.azos_spin_tas_tramp32, \"ax\"",

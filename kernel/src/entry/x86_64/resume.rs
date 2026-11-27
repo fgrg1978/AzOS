@@ -1,31 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! x86_64's saved-context path (Kconfig `CPU_HOTPLUG`): a CPU taken offline
-//! keeps its context in its [`SaveArea`], halts, and comes back through
-//! `_secondary_start` when `Boot::hart_start` starts it again.
-//!
-//! * `azos_cpu_save_run(area, finisher, arg)`: store `rbx`, `rbp`, `r12..r15`,
-//!   `rsp` (which points at the return address) and CR3 in `area`, call
-//!   `finisher(arg)` (the halt: it does not return) and return its value.
-//! * `x86_64_secondary_entry` (entry/x86_64/smp.rs) loads the CPU's own tables
-//!   as for any AP, then asks `azos_arch::smp::resume_area` for a slot: a slot
-//!   goes to `azos_cpu_resume_restore`, no slot to `secondary_main` as ever.
-//! * `azos_cpu_resume_restore(area)`: publish the saved CR3 for the TLB
-//!   shootdown (before the write), install it, reload the registers and the
-//!   stack and return `RESUMED` from `azos_cpu_save_run`.
-//!
-//! There is no deep-idle counterpart (Kconfig `CPU_IDLE_POWERDOWN` is not an
-//! x86_64 option): HLT, MWAIT and C6 keep the architectural state in hardware.
+//! A CPU taken offline keeps its context, halts, and returns through `_secondary_start`. HLT, MWAIT and C6 keep architectural state, so there is no deep-idle save.
 
 use azos_arch::smp::SaveArea;
 use core::mem::offset_of;
 
-/// The path is built: a build without `CPU_HOTPLUG` never asks for a slot and
-/// links no slot table.
+/// A build without `CPU_HOTPLUG` never asks for a slot and links no slot table.
 pub(super) const WANTED: bool = azos_limits::CPU_HOTPLUG;
 
-/// One slot per possible CPU. Referenced only from [`install`], so not linked
-/// when [`WANTED`] is false.
+/// One slot per possible CPU. Referenced only from [`install`], so not linked when [`WANTED`] is false.
 static mut CPU_SAVE: [SaveArea; crate::MAX_HARTS] = [const { SaveArea::EMPTY }; crate::MAX_HARTS];
 
 core::arch::global_asm!(
@@ -89,24 +72,19 @@ azos_cpu_resume_restore:                 // %rdi = area; the AP's own tables are
 const _: () = assert!(azos_arch::smp::RESUMED == isize::MAX);
 
 unsafe extern "C" {
-    /// Restore `area` and return `RESUMED` from the `azos_cpu_save_run` that
-    /// saved it: it does not return here.
+    /// Restore `area` and return `RESUMED` from the `azos_cpu_save_run` that saved it: it does not return here.
     pub(super) fn azos_cpu_resume_restore(area: *mut SaveArea) -> !;
 }
 
-/// A CPU is back: its interrupt controller state and its timer, as at secondary
-/// start (`crate::boot::smp::secondary_hw_init`).
 fn resume_hook(cpu: usize) {
     crate::boot::smp::secondary_hw_init(cpu);
 }
 
-/// Give the arch crate the hook and the slots. Boot CPU, before a CPU can be
-/// taken offline.
+/// Boot CPU, before a CPU can be taken offline.
 pub(crate) fn install() {
     if !WANTED {
         return;
     }
-    // SAFETY: the table is ours for the life of the kernel and only the arch
-    // crate and the asm above touch it.
+    // SAFETY: the table is ours for the life of the kernel and only the arch crate and the asm above touch it.
     unsafe { azos_arch::smp::set_resume(resume_hook, &raw mut CPU_SAVE as *mut SaveArea, crate::MAX_HARTS) };
 }

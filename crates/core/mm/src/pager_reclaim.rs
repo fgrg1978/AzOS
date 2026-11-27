@@ -2,16 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::*;
 
-/// A 4 KiB user leaf the reclaimer may take: not COW, not a contiguous-run
-/// member (one member cannot change alone), not executable (module text would
-/// come back writable).
+/// Not COW, not a contiguous-run member, not executable. Module text would come back writable.
 #[inline]
 fn victim_leaf(w: u64) -> bool {
     let p = ARCH.pte_perms(w);
     ARCH.pte_is_valid(w) && ARCH.pte_is_leaf(w, 0) && p.user && !p.exec && !ARCH.pte_is_cow(w) && !ARCH.pte_is_contig(w)
 }
 
-/// A page the reclaimer may take: where it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Victim {
     /// A page of a private anonymous mapping.
@@ -20,17 +17,14 @@ pub enum Victim {
         space: usize,
         va: usize,
     },
-    /// A page of a shared object that opted in (`ATTR_SWAPPABLE`): the object's
-    /// packed reference and the page's number in it.
+    /// A page of a shared object that opted in (`ATTR_SWAPPABLE`): the object's packed reference and the page's number in it.
     Obj { ident: u32, idx: usize },
 }
 
-/// The kernel's page-age table (Kconfig `MM_AGING_CHUNKS`): `age_slots` feeds
-/// it, [`AnonReclaim`] reads the order of its victims from it.
+/// `age_slots` feeds it. [`AnonReclaim`] reads victim order from it.
 pub type Ages = aging::AgeTable<{ aging::CHUNKS }>;
 
-/// A store in flight: the page is out of the table, its object's slot holds
-/// the `InTransit` marker `ticket` names.
+/// The page is out of the table. The slot holds the `InTransit` marker `ticket` names.
 #[derive(Clone, Copy)]
 struct Flight {
     space: SpaceRef,
@@ -48,16 +42,11 @@ enum FlightState {
     Out,
     /// The pool holds it and the slot says so.
     Published,
-    /// The range was unmapped meanwhile: the slot is not ours any more, the
-    /// pool's copy is dropped, the frame is what is left.
+    /// The range was unmapped meanwhile: the slot is not ours any more, the pool's copy is dropped, the frame is what is left.
     Gone,
 }
 
-/// One Domain's reclaim source: private anonymous pages and opted-in shared
-/// objects, oldest first. `unmap` leaves `InTransit` and shoots the translation
-/// down; `store` publishes `Compressed`; `keep` puts the page back, or frees
-/// the frame if the range ended. Never a file page, a COW share, a superpage,
-/// a space a fork is walking, or a pinned object.
+/// Oldest first. Never a file page, a COW share, a superpage, a space a fork is walking, or a pinned object.
 pub struct DomainReclaim<'a> {
     spaces: &'a [Option<SpaceRef>],
     /// The Domain's key, which the shared objects charged to it name.
@@ -67,8 +56,7 @@ pub struct DomainReclaim<'a> {
     cursor: aging::Cursor,
     flight: Option<Flight>,
     held: Option<ObjFlight>,
-    /// The last objects a pinned mapper kept this storm from, so each is
-    /// recorded once ([`Rule::ReclaimSkip`]).
+    /// The last objects a pinned mapper kept this storm from, so each is recorded once ([`Rule::ReclaimSkip`]).
     skipped: [u32; SKIPPED_MEMORY],
     skipped_at: usize,
 }
@@ -86,10 +74,7 @@ struct ObjFlight {
 }
 
 impl<'a> DomainReclaim<'a> {
-    /// A source over `spaces` (the Domain's threads' address spaces, each
-    /// once; a `None` is skipped) and the shared objects charged to Domain
-    /// `key`, whose pool entries are charged to Domain slot `owner`; `ages` is
-    /// the table [`age_slots`] and [`age_objects`] fed.
+    /// `spaces` are the Domain's address spaces (`None` skipped). Shared objects charged to `key` use pool slot `owner`. `ages` is what [`age_slots`] and [`age_objects`] fed.
     pub fn new(spaces: &'a [Option<SpaceRef>], key: u32, owner: usize, ages: &'a mut Ages) -> Self {
         DomainReclaim {
             spaces,
@@ -118,30 +103,23 @@ impl<'a> DomainReclaim<'a> {
         store_ended();
     }
 
-    /// The slot of the flight's page, under the space's lock (`sp`, which the
-    /// caller holds): `None` when no anonymous mapping holds the page any more
-    /// (the range was unmapped meanwhile).
+    /// Under the space's lock. `None` when no anonymous mapping holds the page any more.
     fn slot_of<'t>(sp: &'t Space, f: &Flight) -> Option<&'t AtomicU64> {
         anon_slot(sp, f.va)
     }
 
-    /// The flight's page's leaf entry, under the space's lock: `None` when the
-    /// space has no records or no table there.
+    /// Under the space's lock. `None` when the space has no records or no table there.
     fn leaf_of<'t>(sp: &'t Space, f: &Flight) -> Option<&'t AtomicU64> {
         if !sp.recorded {
             return None;
         }
         let p = vmm::walk(f.space.root(), f.va, false).ok()?;
-        // SAFETY: an aligned entry of a live table page: the space has
-        // records, and `forget` (which precedes the teardown of its tables)
-        // takes the lock the caller holds.
+        // SAFETY: an aligned entry of a live table page: the space has records, and `forget` (which precedes the teardown of its tables) takes the lock the caller holds.
         Some(unsafe { &*(p as *const AtomicU64) })
     }
 }
 
-/// The slot of the anonymous page at `va` of the space whose records are `sp`
-/// (its lock held): `None` outside every anonymous mapping, or while the page
-/// has no slot storage (an `Empty` slot).
+/// `None` outside every anonymous mapping, or while the page has no slot storage. The space's lock is held.
 pub(super) fn anon_slot(sp: &Space, va: usize) -> Option<&AtomicU64> {
     if !sp.recorded {
         return None;
@@ -209,11 +187,7 @@ impl DomainReclaim<'_> {
         true
     }
 
-    /// The storm left object `ident` alone for its pinned `mapper`: one record
-    /// per object (the storm offers its pages one by one).
-    ///
-    /// Canaries `swap-skip-unrecorded-canary`: no record; `swap-skip-every-page-canary`:
-    /// one per page offered.
+    /// One record per object. Canaries `swap-skip-unrecorded-canary`: no record; `swap-skip-every-page-canary`: one per page offered.
     fn note_skip(&mut self, ident: u32, mapper: u32, pages: usize) {
         let seen = self.skipped.contains(&ident) && !cfg!(feature = "swap-skip-every-page-canary");
         if seen || cfg!(feature = "swap-skip-unrecorded-canary") {
@@ -247,8 +221,7 @@ impl DomainReclaim<'_> {
             store_ended();
             return Ok(bytes as u32);
         }
-        // The object ended while the page was being stored: nobody can ask for
-        // this copy.
+        // The object ended while the page was being stored: nobody can ask for this copy.
         if !cfg!(feature = "swap-gone-entry-kept-canary") {
             with_pool(|p| p.remove_if(container, f.idx as u64, gen));
         }
@@ -265,8 +238,7 @@ impl DomainReclaim<'_> {
 
     fn keep_obj(&mut self) {
         let Some(f) = self.held.take() else { return };
-        // The frame is the object's again unless the object ended meanwhile;
-        // no leaf is written, the next access faults and installs it.
+        // The frame is the object's again unless the object ended meanwhile; no leaf is written, the next access faults and installs it.
         let back = f.state == FlightState::Out && memobj::memobj_swap_put_back(f.ident, f.idx, f.frame.as_usize());
         if !back {
             let _ = pmm::free_page(f.frame);
@@ -277,8 +249,7 @@ impl DomainReclaim<'_> {
     fn unmap_anon(&mut self, root: usize, va: usize) -> bool {
         debug_assert!(self.flight.is_none());
         let Some(space) = self.space_of(root) else { return false };
-        // A page that leaves must not rejoin its reservation's run. Outside the
-        // space's lock: the reservations' lock is never taken under it.
+        // A page that leaves must not rejoin its reservation's run. Outside the space's lock: the reservations' lock is never taken under it.
         break_range(root, va, va + PAGE_SIZE);
         let ticket = TICKET.fetch_add(1, Ordering::Relaxed);
         RECLAIMING.fetch_add(1, Ordering::AcqRel);
@@ -298,9 +269,7 @@ impl DomainReclaim<'_> {
         let (bytes, gen) = match zpool_store(self.owner, f.space.key(), f.va, f.frame) {
             Ok(stored) => stored,
             Err(e) => {
-                // The coder gave up on the bytes: not offered again until the
-                // page is touched (a storm would unmap and shoot it down for
-                // the same answer).
+                // The coder gave up on the bytes: not offered again until the page is touched (a storm would unmap and shoot it down for the same answer).
                 if e == zpool::Error::Incompressible {
                     self.ages.mark_incompressible(f.space.root(), f.va / PAGE_SIZE);
                 }
@@ -308,8 +277,7 @@ impl DomainReclaim<'_> {
             }
         };
         let published = f.space.lock().is_some_and(|mut sp| match Self::slot_of(&sp, f) {
-            // `release_range` drops the mapping before the pool's pages, so a
-            // publish that finds the mapping is followed by the slot's clear.
+            // `release_range` drops the mapping before the pool's pages, so a publish that finds the mapping is followed by the slot's clear.
             Some(slot) if zpool::publish(&SlotWords, slot, f.ticket, PageMarker::Compressed, gen) => {
                 sp.committed = sp.committed.saturating_sub(1);
                 true
@@ -320,14 +288,11 @@ impl DomainReclaim<'_> {
             f.state = FlightState::Published;
             return Ok(bytes as u32);
         }
-        // The range was unmapped (or the space ended) while the page was
-        // being stored: nobody can ask for this copy.
+        // The range was unmapped (or the space ended) while the page was being stored: nobody can ask for this copy.
         let (obj, pg) = zkey(f.space.key(), f.va);
         with_pool(|p| p.remove_if(obj, pg, gen));
         f.state = FlightState::Gone;
-        // Not stored, not a refusal of the pool: the storm goes on, and
-        // `keep` frees the frame. (`Incompressible` is the one answer that
-        // does not end a storm.)
+        // Not stored, not a refusal of the pool: the storm goes on, and `keep` frees the frame. (`Incompressible` is the one answer that does not end a storm.)
         Err(zpool::Error::Incompressible)
     }
 
@@ -341,8 +306,7 @@ impl DomainReclaim<'_> {
 
     fn keep_anon(&mut self) {
         let Some(f) = self.flight.take() else { return };
-        // Slot then leaf, both under the lock: a fault that sees `InTransit` waits,
-        // and a slot that is no longer this store's gets no leaf.
+        // Slot then leaf, both under the lock: a fault that sees `InTransit` waits, and a slot that is no longer this store's gets no leaf.
         let back = f.state == FlightState::Out
             && f.space.lock().is_some_and(|mut sp| {
                 let Some(slot) = Self::slot_of(&sp, &f) else { return false };
@@ -361,16 +325,13 @@ impl DomainReclaim<'_> {
         if back {
             ARCH.flush_tlb_page(f.va);
         } else {
-            // The page is gone (unmapped meanwhile): the frame was never
-            // anyone else's.
+            // The page is gone (unmapped meanwhile): the frame was never anyone else's.
             let _ = pmm::free_page(f.frame);
         }
         Self::finish(f);
     }
 
-    /// Under the space's lock (`sp`): check the page again, turn its slot into
-    /// the `InTransit` marker and clear its leaf. The frame and the leaf word
-    /// it held.
+    /// Under the space's lock: check the page again, turn its slot into the `InTransit` marker and clear its leaf. The frame and the leaf word it held.
     fn take_out_locked(sp: &mut Space, root: usize, va: usize, ticket: u32) -> Option<(PhysAddr, u64)> {
         if !sp.recorded {
             return None;
@@ -379,8 +340,7 @@ impl DomainReclaim<'_> {
         if sp.forking != 0 || vmm::write_would_enter_kernel_table(root, va) {
             return None;
         }
-        // A leaf of 4 KiB: a promoted block's level-1 word is no page of ours
-        // (promotion runs under this lock, so the answer holds).
+        // A leaf of 4 KiB: a promoted block's level-1 word is no page of ours (promotion runs under this lock, so the answer holds).
         if vmm::leaf_level(root, va) != Some(0) {
             return None;
         }
@@ -399,8 +359,7 @@ impl DomainReclaim<'_> {
             return None;
         }
         zpool::take_out(&SlotWords, slot, ticket).ok()?;
-        // The leaf may have changed since the read (the hardware's Accessed or
-        // Dirty bit): the page stays.
+        // The leaf may have changed since the read (the hardware's Accessed or Dirty bit): the page stays.
         if crate::pt::pt_cas(leaf, w, ARCH.pte_empty()).is_err() {
             slot.store(slot::frame(frame), Ordering::Release);
             return None;
@@ -410,12 +369,7 @@ impl DomainReclaim<'_> {
     }
 }
 
-/// Feed `ages` the resident anonymous pages of `r` and the ones used since the
-/// last pass. Residency comes from the slot, not the leaf; a window inside a
-/// promoted block is not offered. The Accessed bit is harvested under the
-/// space lock: it writes the tables, and a table freed under it would be a
-/// stray store into a reissued frame. Aging is a hint. `false`: a chunk did
-/// not fit (`MM_AGING_CHUNKS`).
+/// Residency comes from the slot, not the leaf. The Accessed bit is cleared under the space lock, so a freed table is not written after reissue. `false`: a chunk did not fit.
 pub fn age_slots(r: SpaceRef, owner: usize, ages: &mut Ages) -> bool {
     if aging::CHUNKS == 0 {
         return true;
@@ -434,11 +388,7 @@ pub fn age_slots(r: SpaceRef, owner: usize, ages: &mut Ages) -> bool {
     }
 }
 
-/// One aging pass over the shared objects charged to the Domain `key`, for its
-/// slot `owner`, as [`age_slots`] does for its private mappings: the objects'
-/// slots say what is resident, and every recorded mapping of an object is
-/// asked for the Accessed bits of its pages (the object's holders are its
-/// reverse map). `false`: a chunk did not fit in the table.
+/// The object's holders are its reverse map. `false`: a chunk did not fit.
 pub fn age_objects(key: u32, owner: usize, ages: &mut Ages) -> bool {
     if aging::CHUNKS == 0 {
         return true;
@@ -453,9 +403,7 @@ pub fn age_objects(key: u32, owner: usize, ages: &mut Ages) -> bool {
     fit
 }
 
-/// The resident pages of the window of `span` bytes at `base`, in the bits of
-/// `scope`, and the ones the harvest found used: both read with the space's
-/// lock held. `None`: the space ended.
+/// Both bit sets are read with the space's lock held. `None`: the space ended.
 fn look_window(r: SpaceRef, base: usize, first: usize, last: usize, obj: usize) -> Option<(u64, u64)> {
     let sp = r.lock().filter(|sp| sp.recorded)?;
     let (m, o) = sp.anon_at(base + first * PAGE_SIZE).filter(|(m, _)| m.anon_obj() == Some(obj))?;
@@ -466,8 +414,7 @@ fn look_window(r: SpaceRef, base: usize, first: usize, last: usize, obj: usize) 
             continue;
         }
         let frame = slot::frame_of(o.look(m.page_index(va)).0);
-        // Canary `age-slots-ignored-canary`: every page of the window counts as
-        // resident, whatever its slot says.
+        // Canary `age-slots-ignored-canary`: every page of the window counts as resident, whatever its slot says.
         if frame.is_some_and(|f| pmm::desc_of(f).is_some() && !crate::cow_table::page_is_shared(f))
             || cfg!(feature = "age-slots-ignored-canary")
         {
@@ -477,8 +424,7 @@ fn look_window(r: SpaceRef, base: usize, first: usize, last: usize, obj: usize) 
     if resident == 0 || vmm::leaf_level(r.root(), base + resident.trailing_zeros() as usize * PAGE_SIZE) != Some(0) {
         return Some((0, 0));
     }
-    // Only the span that holds them: the Accessed bit of a page another
-    // mapping owns is not ours to clear.
+    // Only the span that holds them: the Accessed bit of a page another mapping owns is not ours to clear.
     let (lo, hi) = (resident.trailing_zeros() as usize, 64 - resident.leading_zeros() as usize);
     Some((resident, ARCH.harvest_accessed(r.root(), base + lo * PAGE_SIZE, hi - lo) << lo))
 }
@@ -507,16 +453,13 @@ fn age_mappings(r: SpaceRef, owner: usize, ages: &mut Ages, maps: &[Mapping], sp
     fit
 }
 
-/// Bits `[first, last)` of a `u64`.
+
 fn bits(first: usize, last: usize) -> u64 {
     let upto = if last >= 64 { u64::MAX } else { (1u64 << last) - 1 };
     upto & !((1u64 << first) - 1)
 }
 
-/// Reservation slots: one per task slot up to 64 (a reservation is a block of
-/// an address space with a fault in flight in it; the pool runs out long
-/// before the task table does, and a fault that finds it full takes a plain
-/// page). None when reservations are off.
+/// One per task slot, up to 64. A full table means the fault takes a plain page. None when reservations are off.
 const RESV_SLOTS: usize = if !resv::ENABLED {
     0
 } else if (azos_limits::MAX_TASKS as usize) < 8 {
@@ -527,17 +470,13 @@ const RESV_SLOTS: usize = if !resv::ENABLED {
     azos_limits::MAX_TASKS as usize
 };
 
-/// The reservations. Taken for lookups and bit flips only, IRQ-safe, never
-/// held across the page allocator, a zero, or a space's lock.
+/// Lookups and bit flips only. Never held across the page allocator, a zero, or a space's lock.
 static RESVS: SpinLock<ResvTable<RESV_SLOTS>> = SpinLock::new(ResvTable::new());
 
-/// Free blocks the allocator must still have for a new reservation: a
-/// reservation is a bet that its whole block gets used, not worth placing
-/// while memory is tight.
+/// A reservation bets its whole block gets used, so it is not placed while memory is tight.
 const RESV_MIN_FREE_BLOCKS: usize = 4;
 
-/// Give the frames of a broken reservation that no thread holds back to the
-/// allocator.
+/// Give the frames of a broken reservation that no thread holds back to the allocator.
 fn release_unused(r: resv::Resv) {
     for pa in r.unused() {
         let _ = pmm::free_page(PhysAddr::new(pa));
@@ -558,9 +497,7 @@ pub(super) fn break_range(root: usize, s: usize, e: usize) {
     }
 }
 
-/// Before a fork copies `r`: wait out in-flight stores, hold the reclaimer
-/// off, break reservations and split promoted blocks. `false`: a block could
-/// not be split. Call [`fork_end`] either way. The wait sleeps outside this module's locks.
+/// `false`: a block could not be split. Call [`fork_end`] either way. The wait sleeps outside this module's locks.
 pub fn fork_begin(r: SpaceRef) -> bool {
     if !reclaim_hold(r) {
         return true;
@@ -568,28 +505,23 @@ pub fn fork_begin(r: SpaceRef) -> bool {
     if !resv::ENABLED {
         return true;
     }
-    // A promotion that passed its checks before the flag went up finished
-    // under the space's lock, which the block above took after it.
+    // A promotion that passed its checks before the flag went up finished under the space's lock, which the block above took after it.
     break_root(r.root());
     vmm::demote_all_user_megas(r.root())
 }
 
-/// The fork of `r` is over: its pages are copy-on-write, so nothing of it is
-/// promoted until it is filled again, and the reclaimer may take pages of it.
+/// The child's pages are copy-on-write, so nothing is promoted until they are filled again.
 pub fn fork_end(r: SpaceRef) {
     reclaim_release(r);
 }
 
-/// Holds the reclaimer and restores off the parent from the walk until the
-/// child's mappings are cloned, so a page out of memory stays out.
+/// A page taken out stays out until the child's mappings are cloned.
 pub struct ForkHold(Option<SpaceRef>);
 
 impl ForkHold {
-    /// A hold on `r`, whose [`fork_begin`] succeeded (none: a root without
-    /// records).
+    /// A hold on `r`, whose [`fork_begin`] succeeded (none: a root without records).
     pub(crate) fn new(r: Option<SpaceRef>) -> Self {
-        // Canary `fork-hold-canary`: the hold ends with the walk, so a
-        // sibling's restore or store runs while the markers are copied.
+        // Canary `fork-hold-canary`: the hold ends with the walk, so a sibling's restore or store runs while the markers are copied.
         if cfg!(feature = "fork-hold-canary") {
             if let Some(r) = r {
                 fork_end(r);
@@ -608,10 +540,7 @@ impl Drop for ForkHold {
     }
 }
 
-/// Wait for the stores in flight in `r` to end and keep the reclaimer from
-/// starting more until [`reclaim_release`]. Counted, so holds nest and overlap.
-/// `false`: the space has no records (no mappings), so nothing is held.
-/// Sleeps while a store is in flight: call it outside every lock of this module.
+/// Counted, so holds nest. `false`: no records. Sleeps while a store is in flight, so call it outside this module's locks.
 fn reclaim_hold(r: SpaceRef) -> bool {
     loop {
         let seen = MARKER_SEQ.load(Ordering::Acquire);
@@ -634,8 +563,7 @@ fn reclaim_release(r: SpaceRef) {
     store_ended();
 }
 
-/// The reclaimer takes no page out of a space for as long as this lives, and
-/// none is in flight when it is made ([`reclaim_pause`]).
+/// Nothing is in flight when this is made, and nothing new leaves while it lives.
 pub struct ReclaimPause(SpaceRef);
 
 impl Drop for ReclaimPause {
@@ -644,9 +572,7 @@ impl Drop for ReclaimPause {
     }
 }
 
-/// Hold the reclaimer off `r` while its leaves are rewritten (`mprotect`): a
-/// leaf swapped for `InTransit` between the read and the store would be
-/// overwritten on a frame the store then frees.
+/// A leaf swapped for `InTransit` between the read and the store would be overwritten on a frame the store then frees.
 pub fn reclaim_pause(r: SpaceRef) -> Option<ReclaimPause> {
     reclaim_hold(r).then_some(ReclaimPause(r))
 }
@@ -665,8 +591,7 @@ pub(super) fn break_root(root: usize) {
     }
 }
 
-/// Break the richest reservation of any space, for an allocator that ran dry.
-/// `false` when there is none.
+/// `false` when there is none. An allocator that ran dry.
 pub(super) fn reclaim_reservation() -> bool {
     let r = RESVS.lock_irqsave().take_richest();
     match r {
@@ -698,8 +623,7 @@ impl Source {
             }
             Source::Held(_) => {}
             Source::Run { run, idx, frame } => {
-                // The reservation takes it back; if it is gone, the frame is
-                // this thread's to free.
+                // The reservation takes it back; if it is gone, the frame is this thread's to free.
                 if !RESVS.lock_irqsave().unclaim(root, block, run, idx) {
                     let _ = pmm::free_page(frame);
                 }
@@ -708,15 +632,12 @@ impl Source {
     }
 }
 
-/// Make a reservation for the block at `block` of `root`, if the block is
-/// untouched and memory allows. `true` when the table holds one for the block
-/// afterwards (also when another thread made it first).
+/// Make a reservation for the block at `block` of `root`, if the block is untouched and memory allows. `true` when the table holds one afterwards (also when another thread made it first).
 fn make_reservation(root: usize, block: usize) -> bool {
     if pmm::free_pages() < RESV_MIN_FREE_BLOCKS * resv::BLOCK_PAGES || !vmm::user_block_untouched(root, block) {
         return false;
     }
-    // SAFETY: no frame of the run reaches a reader before `claim` hands it out
-    // and the fault path zeroes it (`resolve_fault`).
+    // SAFETY: no frame of the run reaches a reader before `claim` hands it out and the fault path zeroes it (`resolve_fault`).
     let Ok(run) = (unsafe { pmm::alloc_contiguous_aligned_uninit(resv::BLOCK_PAGES, resv::BLOCK_SIZE) }) else {
         return false;
     };
@@ -731,8 +652,7 @@ fn make_reservation(root: usize, block: usize) -> bool {
     true
 }
 
-/// The frame for the fault at `page` from the block's reservation, making the
-/// reservation first when the block qualifies. `None`: take a plain page.
+/// The frame for the fault at `page` from the block's reservation, making the reservation first when the block qualifies. `None`: take a plain page.
 pub(super) fn run_frame(root: usize, page: usize, m: &Mapping) -> Option<Source> {
     let block = resv::block_of(page);
     if m.anon_obj().is_none() || !resv::covers(m.start, m.end, block) {
@@ -749,9 +669,7 @@ pub(super) fn run_frame(root: usize, page: usize, m: &Mapping) -> Option<Source>
                 pmm::zero_frame(frame);
                 return Some(Source::Run { run, idx, frame });
             }
-            // Another thread holds this frame and may be preempted before it
-            // installs. Waiting would spin on one hart. A plain page races it;
-            // the loser gives its frame back and the block is not promoted.
+            // Another thread holds this frame and may be preempted before it installs. Waiting would spin on one hart. A plain page races it; the loser gives its frame back and the block is not promoted.
             Claim::Busy => return None,
             Claim::Installed => return None,
             Claim::None if !made => {
@@ -765,16 +683,14 @@ pub(super) fn run_frame(root: usize, page: usize, m: &Mapping) -> Option<Source>
     }
 }
 
-/// A page of a reservation is installed: when it was the last, swap the
-/// block's table for one leaf.
+/// A page of a reservation is installed: when it was the last, swap the block's table for one leaf.
 pub(super) fn after_install(r: SpaceRef, block: usize, run: usize, idx: usize, write: bool) {
     let root = r.root();
     let filled = RESVS.lock_irqsave().installed(root, block, run, idx);
     if !matches!(filled, Filled::Complete(_)) {
         return;
     }
-    // Under the space's lock the mapping is still one record, so no `munmap`
-    // or `mprotect` can cut the block before the swap. Slots keep naming the frames.
+    // Under the space's lock the mapping is still one record, so no `munmap` or `mprotect` can cut the block before the swap. Slots keep naming the frames.
     let old = r.lock().filter(|sp| sp.recorded).and_then(|sp| {
         let whole = sp.set.find(block).is_some_and(|m| {
             resv::covers(m.start, m.end, block) && m.write == write && m.anon_obj().is_some()
@@ -786,10 +702,7 @@ pub(super) fn after_install(r: SpaceRef, block: usize, run: usize, idx: usize, w
     }
 }
 
-/// Reserve `[start, end)` as anonymous memory, writable iff `write`. Folds
-/// into the neighbouring anonymous object of the same permission, or makes a
-/// new one. Commits nothing. `Full`: records or objects exhausted, and the
-/// caller commits eagerly. `Overlap`: the range is not vacant.
+/// Folds into the neighbouring anonymous object of the same permission, or makes a new one. Commits nothing. `Full`: the caller commits eagerly.
 pub fn reserve(r: SpaceRef, start: usize, end: usize, write: bool) -> Result<(), MapError> {
     if start >= end {
         return Err(MapError::Invalid);
@@ -835,10 +748,7 @@ pub fn reserve(r: SpaceRef, start: usize, end: usize, write: bool) -> Result<(),
     res
 }
 
-/// Reserve `[start, end)` as pages `off..` of page-cache object `obj`,
-/// writable iff `write`; `shared` is `MAP_SHARED`. Commits and charges nothing
-/// (a shared mapping is the cache's memory). One user of `obj` until it ends.
-/// `Overlap` if not vacant; `Full` if records are exhausted.
+/// Commits and charges nothing: a shared mapping is the cache's memory. One user of `obj` until it ends.
 pub fn reserve_file(
     r: SpaceRef,
     start: usize,
@@ -866,9 +776,7 @@ pub fn reserve_file(
     Ok(())
 }
 
-/// Record `[start, end)` as shared object `obj`. The caller placed the range
-/// and maps its frames. Charges nothing: the frames are the object's.
-/// `Overlap` if a mapping holds part of it; `Full` if records are exhausted.
+/// The caller placed the range and maps its frames. Charges nothing.
 pub fn reserve_obj(r: SpaceRef, start: usize, end: usize, obj: u32) -> Result<(), MapError> {
     let mut sp = r.lock().ok_or(MapError::Full)?;
     sp.open();
@@ -879,10 +787,7 @@ pub fn reserve_obj(r: SpaceRef, start: usize, end: usize, obj: u32) -> Result<()
     res
 }
 
-/// Record `[start, end)` as the physical range at `pa`, cached as `mem`,
-/// writable iff `write`. `inherit`: a fork gives the child the same range.
-/// The caller maps the frames after this; a failed map releases the record.
-/// Never executable. `Overlap` or `Full` as [`reserve`].
+/// `inherit`: a fork gives the child the same range. A failed map releases the record. Never executable.
 pub fn reserve_phys(
     r: SpaceRef,
     start: usize,
@@ -901,17 +806,13 @@ pub fn reserve_phys(
     res
 }
 
-/// Has a mapping of an object been taken from its holder since `r` last looked
-/// for stale records ([`reap_stale`])? One load.
+/// One load. Set when a mapping was taken from its holder since the last [`reap_stale`].
 #[inline]
 pub fn stale_pending(r: SpaceRef) -> bool {
     r.stale_seen().load(Ordering::Relaxed) != memobj::memobj_stale_epoch()
 }
 
-/// Drop the records of `r`'s shared-object mappings that their object no longer
-/// books: a MOVE, a revoke or a purge took the mapping's leaves away and left
-/// the record to its own space; `dropped` is told each range, for the caller
-/// to give its address back. Under the group's layout lock.
+/// A MOVE, a revoke, or a purge took the leaves and left the record. `dropped` is told each range. Under the group's layout lock.
 pub fn reap_stale(r: SpaceRef, mut dropped: impl FnMut(usize, usize)) {
     let epoch = memobj::memobj_stale_epoch();
     r.stale_seen().store(epoch, Ordering::Relaxed);
@@ -936,18 +837,17 @@ pub fn reap_stale(r: SpaceRef, mut dropped: impl FnMut(usize, usize)) {
     }
 }
 
-/// Does any mapping hold a page of `[s, e)`?
+
 pub fn covers(r: SpaceRef, s: usize, e: usize) -> bool {
     r.lock().is_some_and(|sp| sp.recorded && sp.set.covered_pages(s, e) != 0)
 }
 
-/// Does `[s, e)` touch a mapping of a shared object?
+
 pub fn has_obj(r: SpaceRef, s: usize, e: usize) -> bool {
     r.lock().is_some_and(|sp| sp.recorded && sp.set.has_obj(s, e))
 }
 
-/// Is the one mapping of `r` that starts at `s` the physical range
-/// `[s, e)` at `pa`?
+
 pub fn is_phys_range(r: SpaceRef, s: usize, e: usize, pa: usize) -> bool {
     r.lock().is_some_and(|sp| {
         sp.recorded
@@ -957,18 +857,14 @@ pub fn is_phys_range(r: SpaceRef, s: usize, e: usize, pa: usize) -> bool {
     })
 }
 
-/// Does `[s, e)` touch a physical range?
+
 pub fn has_phys(r: SpaceRef, s: usize, e: usize) -> bool {
     r.lock().is_some_and(|sp| sp.recorded && sp.set.has_phys(s, e))
 }
 
-/// Clear the leaves of a mapping of frames another owner holds: the shared
-/// file's cache frames, a shared object's, a physical range. The space's sweeps
-/// free every user leaf they find, so these are cleared first, with the
-/// shootdown and without a free.
+/// The space's sweeps free every user leaf they find, so these are cleared first, with the shootdown and without a free.
 ///
-/// Canary `mm-rmap-missing-canary`: the leaves stay, and the sweep frees the
-/// object's frames under its other mappers.
+/// Canary `mm-rmap-missing-canary`: the leaves stay, and the sweep frees the object's frames under its other mappers.
 pub(super) fn unmap_shared(root: usize, a: usize, b: usize) {
     if cfg!(feature = "mm-rmap-missing-canary") {
         return;
@@ -992,9 +888,7 @@ impl FileRegion {
     pub const NONE: FileRegion = FileRegion { start: 0, end: 0, obj: 0, off: 0, shared: false };
 }
 
-/// The file mappings `[s, e)` touches, into `out`; how many. `Invalid` when
-/// the range would cut one (a file mapping goes whole or not at all), `Full`
-/// when `out` is too short. Nothing changes.
+/// `Invalid` when the range would cut a file mapping. `Full` when `out` is too short. Nothing changes.
 pub fn file_regions_in(r: SpaceRef, s: usize, e: usize, out: &mut [FileRegion]) -> Result<usize, MapError> {
     let Some(sp) = r.lock().filter(|sp| sp.recorded) else { return Ok(0) };
     let set = &sp.set;

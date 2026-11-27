@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the compressed-page pool (Kconfig `MM_RECLAIM_COMPRESS`), the
-//! real `crates/core/mm/src/zpool.rs`: store and restore, same-filled pages,
-//! the incompressible skip, segment compaction, the per-Domain quota, fork
-//! sharing, and the index under collisions.
-//!
-//! Not here: the kernel half (`pager.rs`: the fault path's restore, the
-//! munmap/fork/exit hooks, the segments from the page allocator), which needs
-//! a live MMU and runs in the boot gate.
+//! Store, restore, same-filled pages, compaction, the per-Domain quota, fork sharing, and the index under collisions.
 //!
 //! Canaries (discriminate / do not / did not compile), each by editing
 //! `zpool.rs`:

@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Partition allocation and time protection on x86_64 (`azos_arch_api::qos`).
-//!
-//! RDT allocation (Kconfig `X86_RDT`; Intel SDM Vol. 3B ch. 18.19, AMD PQoS
-//! on the same leaf): the tag is the CLOS of `IA32_PQR_ASSOC` (0xC8F, 63:32;
-//! RMID 9:0 stays 0), the controller the L3 masks `IA32_L3_QOS_MASK_n`
-//! (0xC90 + n), and, with Kconfig `QOS_BW_MAX_PCT`, Intel MBA's delay
-//! `IA32_L2_QoS_Ext_BW_Thrtl_n` (0xD50 + n). The masks live in each L3
-//! domain, not in one place, so each hart writes the plan's masks before its
-//! first tag after the plan changed ([`set_tag`]): every hart that tags has
-//! its own domain programmed, whichever package it is in.
-//!
-//! Time protection: IBPB (`IA32_PRED_CMD` 0x49 bit 0, Kconfig `X86_IBPB`)
-//! and the L1D flush (`IA32_FLUSH_CMD` 0x10B bit 0, Kconfig `X86_L1D_FLUSH`).
-//! An MSR is written only when CPUID says it exists: there is no MSR fault
-//! fixup in this kernel.
+//! L3 masks live in each domain, so every hart writes them before its first tag after the plan changes (SDM Vol. 3B ch. 18.19).
+//! An MSR is written only when CPUID says it exists. There is no MSR fault fixup. RMID stays 0.
 
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
 
@@ -28,17 +15,13 @@ pub const PRED_CMD_IBPB: u64 = 1;
 pub const MSR_IA32_FLUSH_CMD: u32 = 0x10B;
 pub const FLUSH_CMD_L1D: u64 = 1;
 
-/// What the CPU reports of RDT allocation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Rdt {
     /// L3 capacity bitmask length; 0: no L3 CAT.
     pub cbm_len: u8,
-    /// Highest L3 CLOS.
     pub cos_max: u16,
-    /// MBA's highest delay value; 0: no MBA (or a non-linear one, whose
-    /// values this kernel does not interpret).
+    /// 0: no MBA, or a non-linear one this kernel does not interpret.
     pub mba_max_delay: u8,
-    /// Highest MBA CLOS.
     pub mba_cos_max: u16,
 }
 
@@ -46,7 +29,6 @@ impl Rdt {
     pub const NONE: Self = Self { cbm_len: 0, cos_max: 0, mba_max_delay: 0, mba_cos_max: 0 };
 }
 
-/// The CPUID words RDT allocation is read from.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RdtLeaves {
     /// CPUID.(7,0):EBX (bit 15 PQE).
@@ -85,10 +67,7 @@ pub const fn pqr_word(clos: u16) -> u64 {
     (clos as u64) << 32
 }
 
-/// The MBA delay that caps a CLOS at `pct` percent on a CPU whose highest
-/// delay is `max_delay`: `100 - pct` rounded up to the step (`100 -
-/// max_delay`, as the SDM's linear scale has it), at most `max_delay`.
-/// `None` for no cap (`pct` 0 or 100) or no MBA.
+/// `100 - pct`, rounded up to the linear step `100 - max_delay`. `None` when there is no cap.
 pub const fn mba_delay(pct: u32, max_delay: u8) -> Option<u32> {
     if pct == 0 || pct >= 100 || max_delay == 0 || max_delay >= 100 {
         return None;
@@ -99,8 +78,7 @@ pub const fn mba_delay(pct: u32, max_delay: u8) -> Option<u32> {
     Some(if d > max_delay as u32 { max_delay as u32 } else { d })
 }
 
-/// The flush bits a CPU has from its CPUID words (CPUID.(7,0):EDX and
-/// CPUID.80000008H:EBX), under the Kconfig policies.
+/// CPUID.(7,0):EDX and CPUID.80000008H:EBX, masked by the Kconfig policies.
 pub const fn flush_caps(l7_edx: u32, e8_ebx: u32, ibpb_allowed: bool, l1d_allowed: bool) -> u8 {
     let mut m = 0;
     if ibpb_allowed && (l7_edx & (1 << 26) != 0 || e8_ebx & (1 << 12) != 0) {
@@ -120,8 +98,7 @@ static CAPS: AtomicU8 = AtomicU8::new(0);
 /// The plan generation each CPU last wrote its cache domain's masks for.
 static PROGRAMMED: [AtomicU32; azos_limits::NR_CPUS] = [const { AtomicU32::new(0) }; azos_limits::NR_CPUS];
 
-/// Decide RDT and the flushes on the boot CPU. `rdt` is `None` when the
-/// Kconfig policy forbids reading it.
+/// `rdt` is `None` when the Kconfig policy forbids reading it.
 pub fn select(rdt: Option<Rdt>, caps: u8) -> Rdt {
     let r = rdt.unwrap_or(Rdt::NONE);
     CBM_LEN.store(r.cbm_len, Ordering::Relaxed);
@@ -132,7 +109,6 @@ pub fn select(rdt: Option<Rdt>, caps: u8) -> Rdt {
     r
 }
 
-/// The highest CLOS this boot tags with; 0: none.
 #[inline(always)]
 pub fn max_partition() -> u16 {
     COS_MAX.load(Ordering::Relaxed)
@@ -152,9 +128,7 @@ pub fn caps() -> u8 {
     CAPS.load(Ordering::Relaxed)
 }
 
-/// The MSR writes that put `plan` in one cache domain, through `wr`. An id
-/// past `cos_max` has no MSR (a write would fault) and is left out; admission
-/// already said it is not isolated.
+/// An id past `cos_max` has no MSR. A write would fault, so it is left out.
 pub fn plan_writes(plan: &qos::Plan, cbm_len: u8, cos_max: u16, mba: (u8, u16), mut wr: impl FnMut(u32, u64)) {
     if plan.is_empty() {
         return;
@@ -174,9 +148,7 @@ pub fn plan_writes(plan: &qos::Plan, cbm_len: u8, cos_max: u16, mba: (u8, u16), 
     });
 }
 
-/// Tag this CPU's requests with `clos`, writing its cache domain's masks
-/// first when the plan moved since. `false`, nothing written, past the
-/// highest CLOS.
+/// Masks go out before the tag when the plan moved. `false` past the highest CLOS.
 pub fn set_tag(cpu: usize, clos: u16) -> bool {
     let max = max_partition();
     if max == 0 || (clos > max && !cfg!(feature = "rdt-clos-unchecked-canary")) {
@@ -194,7 +166,6 @@ pub fn set_tag(cpu: usize, clos: u16) -> bool {
     true
 }
 
-/// Run the flushes of `mask` this CPU has; the bits that ran.
 #[inline]
 pub fn flush(mask: u8) -> u8 {
     let run = mask & caps();
@@ -207,7 +178,6 @@ pub fn flush(mask: u8) -> u8 {
     run
 }
 
-/// The RDT leaves of this CPU (`None` past the highest basic leaf).
 #[cfg(target_arch = "x86_64")]
 pub fn read_leaves() -> RdtLeaves {
     use crate::firmware::platform::{cpuid, cpuid_max};
@@ -226,8 +196,6 @@ pub fn read_leaves() -> RdtLeaves {
     l
 }
 
-/// CPUID.(7,0):EDX and CPUID.80000008H:EBX, the words [`flush_caps`] reads
-/// (0 past the highest leaf).
 #[cfg(target_arch = "x86_64")]
 pub fn read_flush_words() -> (u32, u32) {
     use crate::firmware::platform::{cpuid, cpuid_max};

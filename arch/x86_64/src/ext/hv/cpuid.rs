@@ -1,38 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What a guest sees of the CPU: the answer to its `CPUID`.
-//!
-//! The monitor intercepts `CPUID` (SVM `icpt::CPUID`) and answers from here,
-//! never with the host's words as they are. The rule is an **allow list**:
-//! a feature bit the guest sees is a bit this file names, and a leaf this file
-//! does not know reads as zero. A deny list would hand a guest every feature a
-//! newer CPU adds, with the MSRs, XCR0 bits and exits that come with it that
-//! the monitor does not serve.
-//!
-//! * The guest is told it runs under a hypervisor (`CPUID.1:ECX[31]`) and
-//!   leaf `0x4000_0000` names it. Leaf `0x4000_0010` carries the TSC rate in
-//!   kHz (the convention of KVM and VMware that `timer.rs` reads): the guest
-//!   has no PIT, HPET or ACPI timer to calibrate against, and
-//!   `X86_TSC_FREQ_CPUID` makes it trust this leaf when the TSC is invariant
-//!   (`CPUID.80000007:EDX[8]`, passed through here).
-//! * What the guest probes at boot stays: the `X86_64_LEVEL` baseline bits
-//!   (`boot.S` tests them before long mode), `x2APIC` and `TSC-deadline`
-//!   (served by the vLAPIC), `XSAVE` and leaf `0xD` (`fp.rs`), `PAT`.
-//! * What the guest must not use is hidden: `VMX` and `SVM` (no nested
-//!   virtualization), `MONITOR`/`MWAIT` (an idle guest takes `HLT`, which the
-//!   vCPU thread sleeps on), `MTRR`, machine check, the performance counters,
-//!   thermal and power leaves, `TSC_ADJUST`, `RDTSCP`/`RDPID` (`TSC_AUX` is not
-//!   in the VMCB), `CET`, `PKU`, `LA57` (the nested tables are 47 bits wide),
-//!   every speculation-control MSR (`SPEC_CTRL`, `ARCH_CAPABILITIES`, the AMD
-//!   `AutoIBRS` bit): a guest that sees none of them never writes the MSR.
-//! * Per vCPU: the initial APIC ID (`CPUID.1:EBX[31:24]`) and the x2APIC ID
-//!   (`CPUID.B:EDX`) are the vCPU index, the same ID the vLAPIC answers in
-//!   its ID register and the guest's MADT lists.
-//!
-//! Pure: the host's `CPUID` is a parameter, so the host tests feed real CPUs'
-//! words (an AMD Zen 3 and an Intel Ice Lake) through it.
+//! Allow list. A leaf this file does not name reads as zero, so a newer CPU cannot expose an MSR the monitor does not serve.
+//! Leaf `0x4000_0010` is the TSC rate in kHz. The guest has nothing else to calibrate against. `LA57` stays hidden because the nested tables are 47 bits wide.
 
-/// The four registers `CPUID` returns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Leaf {
     pub eax: u32,
@@ -45,18 +15,13 @@ impl Leaf {
     pub const ZERO: Leaf = Leaf { eax: 0, ebx: 0, ecx: 0, edx: 0 };
 }
 
-/// The guest a `CPUID` is answered for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Guest {
-    /// This vCPU's index: its APIC ID.
     pub vcpu: u32,
-    /// vCPUs in the VM (at least 1).
     pub vcpus: u32,
-    /// The guest's TSC rate in kHz (what `RDTSC` counts at, host rate): leaf
-    /// `0x4000_0010`. Zero when unknown: the guest then calibrates by itself.
+    /// Leaf `0x4000_0010` EAX, kHz. Zero means the guest calibrates by itself.
     pub tsc_khz: u32,
-    /// The rate of the vLAPIC timer's undivided clock in kHz (leaf
-    /// `0x4000_0010`, `EBX`). Zero when unknown.
+    /// Leaf `0x4000_0010` EBX, kHz. Zero when unknown.
     pub apic_khz: u32,
     /// The guest's `XCR0` (it is not in the VMCB; the monitor keeps it).
     pub xcr0: u64,
@@ -64,13 +29,9 @@ pub struct Guest {
     pub osxsave: bool,
 }
 
-/// The highest basic leaf answered: `0xD` (XSAVE). Leaves above read zero, so
-/// `0x15` and `0x16` are absent and the guest does not take its TSC rate
-/// from them.
+/// Leaves above `0xD` read zero, so `0x15` and `0x16` are not where the TSC rate comes from.
 pub const MAX_BASIC: u32 = 0xD;
-/// The highest extended leaf answered.
 pub const MAX_EXTENDED: u32 = 0x8000_0008;
-/// The hypervisor leaf range's top.
 pub const HV_MAX: u32 = 0x4000_0010;
 /// `"AzOS"`, three times: the signature of leaf `0x4000_0000`.
 pub const HV_SIGNATURE: [u32; 3] = [u32::from_le_bytes(*b"AzOS"); 3];
@@ -91,9 +52,7 @@ pub const L1_ECX_ALLOW: u32 = 1 << 0 // SSE3
     | 1 << 28 // AVX
     | 1 << 29 // F16C
     | 1 << 30; // RDRAND
-/// `CPUID.1:ECX` bits the guest sees whatever the host has: the vLAPIC serves
-/// the x2APIC MSR window and the TSC-deadline MSR (AMD CPUs have no
-/// TSC-deadline timer; the guest gets one all the same).
+/// Always on: the vLAPIC serves x2APIC and TSC-deadline (AMD has no TSC-deadline timer).
 pub const L1_ECX_EMULATED: u32 = 1 << 21 // x2APIC
     | 1 << 24; // TSC-deadline
 /// `CPUID.1:ECX[27]`: OSXSAVE, the guest's own `CR4.OSXSAVE`.
@@ -184,14 +143,11 @@ pub const E1_EDX_ALLOW: u32 = 1 << 0
 /// `CPUID.80000007:EDX[8]`: the TSC is invariant.
 pub const E7_EDX_INVARIANT_TSC: u32 = 1 << 8;
 
-/// `XCR0` state components a guest may enable: x87, SSE, AVX and the three
-/// AVX-512 components. (`XSAVES` supervisor state, `PKRU`, `AMX` and `CET`
-/// are not offered.)
+/// x87, SSE, AVX and the three AVX-512 components. No `XSAVES` supervisor state, `PKRU`, `AMX` or `CET`.
 pub const XCR0_ALLOW: u64 = 0xE7;
-/// The state the `XSAVE` area always holds: the legacy region plus the header.
+/// Legacy region plus the `XSAVE` header.
 pub const XSAVE_BASE_BYTES: u32 = 576;
 
-/// Highest basic leaf the host has.
 fn host_max(host: &dyn Fn(u32, u32) -> Leaf) -> u32 {
     host(0, 0).eax
 }
@@ -200,15 +156,11 @@ fn host_max_ext(host: &dyn Fn(u32, u32) -> Leaf) -> u32 {
     host(0x8000_0000, 0).eax
 }
 
-/// `ceil(log2(n))`: the bit width that names `n` APIC IDs.
 const fn id_bits(n: u32) -> u32 {
     if n <= 1 { 0 } else { 32 - (n - 1).leading_zeros() }
 }
 
-/// Bytes the standard (non-compacted) `XSAVE` area takes for the components
-/// in `xcr0`: the end of the highest enabled component, from the host's
-/// sub-leaves (their size and offset are a property of the CPU, not of any
-/// `XCR0`).
+/// End of the highest enabled component. Size and offset come from the CPU, not from `xcr0`.
 pub fn xsave_bytes(host: &dyn Fn(u32, u32) -> Leaf, xcr0: u64) -> u32 {
     let mut end = XSAVE_BASE_BYTES;
     for c in 2..8u32 {
@@ -220,7 +172,6 @@ pub fn xsave_bytes(host: &dyn Fn(u32, u32) -> Leaf, xcr0: u64) -> u32 {
     end
 }
 
-/// The components of `XCR0` the host supports and the guest may enable.
 pub fn xcr0_supported(host: &dyn Fn(u32, u32) -> Leaf) -> u64 {
     if host_max(host) < 0xD {
         return 0x3 & XCR0_ALLOW;
@@ -229,9 +180,7 @@ pub fn xcr0_supported(host: &dyn Fn(u32, u32) -> Leaf) -> u64 {
     ((l.edx as u64) << 32 | l.eax as u64) & XCR0_ALLOW
 }
 
-/// Would a guest write of `xcr0` to `XCR0` be accepted (SDM vol. 1, 13.3)?
-/// x87 must stay on, AVX needs SSE, the AVX-512 components come together and
-/// need AVX, and nothing but supported components.
+/// SDM vol. 1, 13.3: x87 stays on, AVX needs SSE, AVX-512 comes as a set and needs AVX.
 pub fn xcr0_valid(host: &dyn Fn(u32, u32) -> Leaf, xcr0: u64) -> bool {
     let supported = xcr0_supported(host);
     let avx512 = 0xE0;
@@ -241,7 +190,6 @@ pub fn xcr0_valid(host: &dyn Fn(u32, u32) -> Leaf, xcr0: u64) -> bool {
         && (xcr0 & avx512 == 0 || (xcr0 & avx512 == avx512 && xcr0 & 4 != 0))
 }
 
-/// Answer `CPUID` leaf `leaf`, sub-leaf `sub`, for `g`.
 pub fn answer(host: &dyn Fn(u32, u32) -> Leaf, g: &Guest, leaf: u32, sub: u32) -> Leaf {
     match leaf {
         0x4000_0000 => Leaf { eax: HV_MAX, ebx: HV_SIGNATURE[0], ecx: HV_SIGNATURE[1], edx: HV_SIGNATURE[2] },
@@ -262,8 +210,7 @@ fn basic(host: &dyn Fn(u32, u32) -> Leaf, g: &Guest, leaf: u32, sub: u32) -> Lea
             let multi = g.vcpus > 1;
             Leaf {
                 eax: h.eax,
-                // Brand index and CLFLUSH size as the host has them; the
-                // logical processor count and the initial APIC ID are the VM's.
+                // Brand index and CLFLUSH stay the host's. The count and the initial APIC ID are the VM's.
                 ebx: h.ebx & 0xFFFF | (g.vcpus.min(255) << 16) | ((g.vcpu & 0xFF) << 24),
                 ecx: h.ecx & L1_ECX_ALLOW
                     | L1_ECX_EMULATED
@@ -276,8 +223,7 @@ fn basic(host: &dyn Fn(u32, u32) -> Leaf, g: &Guest, leaf: u32, sub: u32) -> Lea
             if sub != 0 {
                 return Leaf::ZERO;
             }
-            // Sub-leaf 0 is the only one: the speculation-control word in
-            // EDX and the sub-leaves 1 and 2 are not offered.
+            // Sub-leaf 0 only. EDX and sub-leaves 1 and 2 are not offered.
             Leaf { eax: 0, ebx: h.ebx & L7_EBX_ALLOW, ecx: h.ecx & L7_ECX_ALLOW, edx: 0 }
         }
         0xB => {
@@ -290,8 +236,7 @@ fn basic(host: &dyn Fn(u32, u32) -> Leaf, g: &Guest, leaf: u32, sub: u32) -> Lea
             Leaf { eax: shift, ebx: count, ecx: sub & 0xFF | kind << 8, edx: g.vcpu }
         }
         0xD => xsave_leaf(host, g, sub, h),
-        // 2 (cache descriptors), 3, 4 (cache parameters), 5 (MONITOR), 6
-        // (thermal and power), 9, 0xA (performance counters) and the rest.
+        // 2, 3, 4, 5, 6, 9, 0xA and the rest read as zero.
         _ => Leaf::ZERO,
     }
 }
@@ -327,9 +272,7 @@ fn extended(host: &dyn Fn(u32, u32) -> Leaf, g: &Guest, leaf: u32) -> Leaf {
         // Invariant TSC only: no power-management or RAS bits.
         0x8000_0007 => Leaf { edx: h.edx & E7_EDX_INVARIANT_TSC, ..Leaf::ZERO },
         0x8000_0008 => Leaf {
-            // Physical bits as the host, at most 46 (the nested tables take
-            // 47); linear bits 48 (LA57 is not offered). AMD's ECX[7:0] is the
-            // thread count minus one.
+            // Physical bits at most 46 (nested tables are 47 wide). Linear bits 48. AMD's ECX[7:0] is threads minus one.
             eax: (h.eax & 0xFF).min(46) | 48 << 8,
             ebx: 0,
             ecx: g.vcpus.saturating_sub(1) & 0xFF,

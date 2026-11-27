@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// Kernel heap: a per-CPU size-class cache (`slab.rs`) plus exact page runs
-/// above the largest class. `KERNEL_HEAP_SIZE` is a ceiling, not a reservation.
-///
-/// A refusal reclaims the cache and retries once; the second is null. OOM is
-/// a refusal, never a panic. Interrupt handlers may allocate: slab and page
-/// locks are taken with interrupts masked.
+/// `KERNEL_HEAP_SIZE` is a ceiling, not a reservation. A refusal reclaims the cache and retries once. The second is null. OOM is a refusal, never a panic.
+/// Interrupt handlers may allocate: slab and page locks are taken with interrupts masked.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
@@ -19,20 +15,16 @@ use crate::kheap_guard as guard;
 use crate::pmm::{self, Pfn};
 use crate::slab::{Backing, Params, Slab, NO_CLASS};
 
-/// Did `disable_all`'s token have interrupts enabled? `sstatus.SIE` on
-/// riscv64, `DAIF.I` clear on aarch64, `RFLAGS.IF` on x86_64.
+/// `sstatus.SIE` on riscv64, `DAIF.I` clear on aarch64, `RFLAGS.IF` on x86_64.
 #[inline(always)]
 fn token_on(t: u64) -> bool {
     ARCH.irq_token_enabled(t) || cfg!(feature = "kheap-token-canary")
 }
 
-/// Did [`irq_off`] find interrupts enabled? Asked inside the masked window:
-/// a no means an interrupt-context alloc must not restore them around the heap.
+/// Asked inside the masked window. A no must not restore interrupts around the heap.
 pub fn irq_was_on(t: usize) -> bool { token_on(t as u64) }
 
-/// Mask interrupts for a magazine op. The asm has no `nomem`, so magazine
-/// accesses stay inside the window. `lat-trace` uses the arch calls so the
-/// masked-window tracer sees it. Also the window for `on_this_hart`.
+/// The asm has no `nomem`, so magazine accesses stay inside this window.
 #[inline(always)]
 pub fn irq_off() -> usize {
     if cfg!(feature = "lat-trace") {
@@ -43,8 +35,7 @@ pub fn irq_off() -> usize {
     }
 }
 
-/// Undo [`irq_off`]. On riscv64 that sets `SIE` back when the token had it;
-/// on aarch64 the token is the whole of `DAIF`.
+/// On riscv64 that sets `SIE` back when the token had it. On aarch64 the token is the whole of `DAIF`.
 #[inline(always)]
 pub fn irq_restore(t: usize) {
     if cfg!(feature = "lat-trace") {
@@ -55,7 +46,6 @@ pub fn irq_restore(t: usize) {
     }
 }
 
-/// The kernel's slab geometry, all from Kconfig.
 struct KParams;
 impl Params for KParams {
     const CLASSES: &'static [usize] = azos_limits::KHEAP_SLAB_CLASS_LIST;
@@ -70,8 +60,6 @@ impl Params for KParams {
     const RANDOM: bool = azos_limits::ALLOC_RANDOM;
 }
 
-/// Slabs and magazines are page blocks of the page allocator, through the
-/// linear map; the CPU is the hart.
 struct KBacking;
 unsafe impl Backing for KBacking {
     #[inline]
@@ -102,10 +90,7 @@ unsafe impl Backing for KBacking {
     // percpu-hint: the slab calls it inside its irq_off window
     fn cpu(&self) -> usize { ARCH.hart_id() }
 
-    /// Two pool words when interrupts are on: one for the slab page, one for
-    /// [`buddy::stir`]. The pool lock is a plain spin an interrupt handler
-    /// could find held, so a masked caller never takes it and uses the tick
-    /// and hart instead (not stirred into the page allocator).
+    /// A masked caller never takes the pool lock. The tick and hart stand in, and are not stirred into the page allocator.
     fn entropy(&self, irqs_on: bool) -> u64 {
         if irqs_on {
             let mut b = [0u8; 16];
@@ -133,8 +118,6 @@ static SLAB: KSlab = Slab::new(KBacking);
 // beyond it would still be served, through the locked path.
 const _: () = assert!(crate::slab::MAX_CPUS >= azos_sync::isr_depth::MAX_HARTS);
 
-/// The allocator, census excluded. A magazine hit is inline (no frame); a
-/// large request tail-calls [`alloc_large`]; the rest tail-calls [`alloc_small`].
 #[inline(always)]
 unsafe fn inner_alloc(layout: Layout) -> *mut u8 {
     if layout.size() > KSlab::G.max { return alloc_large(layout); }
@@ -148,9 +131,7 @@ unsafe fn inner_alloc(layout: Layout) -> *mut u8 {
     alloc_small(layout)
 }
 
-/// A request above the largest class: an exact run of pages, the tail past
-/// the request's last page given straight back. Above `PMM_MAX_ORDER` (the
-/// largest block the page allocator forms) it is refused.
+/// Above `PMM_MAX_ORDER` it is refused. The tail past the request's last page is given straight back.
 #[inline(never)]
 fn alloc_large(layout: Layout) -> *mut u8 {
     let p = run_alloc(layout);
@@ -158,8 +139,6 @@ fn alloc_large(layout: Layout) -> *mut u8 {
     refused_large(layout)
 }
 
-/// The page allocator or the ceiling refused: the cache gives back what it
-/// holds, then one retry.
 #[inline(never)]
 fn refused_large(layout: Layout) -> *mut u8 {
     if SLAB.reclaim() == 0 { return null_mut(); }

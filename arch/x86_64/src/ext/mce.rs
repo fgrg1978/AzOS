@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Machine check (#MC): CR4.MCE on every CPU, and the record the handler
-//! leaves. With CR4.MCE clear a machine check is a shutdown, so the handler
-//! (`kernel/src/entry/x86_64/trap.rs`) would never run.
-//!
-//! The record is a handful of atomics: the handler runs on its own IST stack
-//! with IF and NMIs in whatever state the interrupted code had, so it can
-//! take no lock and allocate nothing (Linux's `do_machine_check` is
-//! NMI-like for the same reason). Bank decoding, CMCI and page retirement are
-//! not here; the handler stops the actuators, records and halts.
+//! With CR4.MCE clear a machine check is a shutdown.
+//! The handler runs on its IST stack with IF and NMIs as the interrupted code left them, so the record is atomics: no lock, no allocation.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,17 +13,15 @@ pub const MSR_MCG_STATUS: u32 = 0x17a;
 const CPUID_MCE: u32 = 1 << 7;
 const CPUID_MCA: u32 = 1 << 14;
 
-/// Does the CPU report machine checks (CPUID.1:EDX.MCE)?
 pub const fn has_mce(edx: u32) -> bool {
     edx & CPUID_MCE != 0
 }
 
-/// Does it have the MCG_STATUS register (both MCE and MCA)?
+/// Both MCE and MCA: `MCG_STATUS` exists.
 pub const fn has_mcg_status(edx: u32) -> bool {
     edx & (CPUID_MCE | CPUID_MCA) == CPUID_MCE | CPUID_MCA
 }
 
-/// What the last machine check was, as the handler saw it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Seen {
     pub count: u64,
@@ -41,9 +32,7 @@ pub struct Seen {
     pub mcg_status: u64,
 }
 
-/// The lock-free record. Written by the handler of whichever CPU takes the
-/// check; a second check on another CPU overwrites the fields, `count` says
-/// how many came.
+/// A second check on another CPU overwrites the fields. `count` says how many came.
 pub struct Record {
     count: AtomicU64,
     cpu: AtomicU64,
@@ -65,9 +54,7 @@ impl Record {
         }
     }
 
-    /// Leave a check: the fields first, the count last (the reader of a
-    /// non-zero count sees the fields of that check or of a later one).
-    /// Returns the new count.
+    /// Fields first, count last: a non-zero count sees this check or a later one.
     pub fn note(&self, cpu: u64, rip: u64, cs: u64, rflags: u64, mcg_status: u64) -> u64 {
         self.cpu.store(cpu, Ordering::Relaxed);
         self.rip.store(rip, Ordering::Relaxed);
@@ -96,12 +83,9 @@ impl Default for Record {
     }
 }
 
-/// The machine checks this kernel has taken.
 pub static RECORD: Record = Record::new();
 
-/// Set CR4.MCE on this CPU when it has the feature; whether it is set after.
-/// Every CPU runs it once its IDT (with the #MC gate on its own IST stack) is
-/// loaded, whichever boot protocol brought it up.
+/// Whether CR4.MCE is set after. Run once the IDT's #MC gate is on its own IST stack.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn enable_this_cpu() -> bool {
     if !has_mce(crate::firmware::platform::cpuid(1, 0).3) {
@@ -115,8 +99,7 @@ pub fn enable_this_cpu() -> bool {
     crate::mmu::cpu::read_cr4() & CR4_MCE != 0
 }
 
-/// IA32_MCG_STATUS, or 0 on a CPU without it (a read of an absent MSR is a
-/// #GP, which must not happen inside the #MC handler).
+/// `IA32_MCG_STATUS`, or 0 when the CPU lacks it. A read of an absent MSR is a #GP, which must not happen inside the #MC handler.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn mcg_status() -> u64 {
     if has_mcg_status(crate::firmware::platform::cpuid(1, 0).3) {
