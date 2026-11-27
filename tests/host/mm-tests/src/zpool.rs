@@ -215,7 +215,7 @@ fn storing_a_key_again_replaces_it() {
     store(&mut pool, OWN, 1, 5, &page(1)).unwrap();
     let second = store(&mut pool, OWN, 1, 5, &page(2)).unwrap();
     assert_eq!(pool.stats().entries, 1);
-    assert_eq!(pool.charged(OWN), second as u32, "the old copy is still charged");
+    assert_eq!(pool.charged(OWN), second as u32, "only the new copy is charged");
     assert_eq!(restore(&pool, 1, 5).unwrap(), page(2));
     // A blob replaced by a same-filled page gives its bytes back.
     store(&mut pool, OWN, 1, 5, &vec![0u8; PAGE_SIZE]).unwrap();
@@ -373,6 +373,19 @@ fn the_pool_refuses_when_every_entry_is_taken() {
     let before = pool.stats();
     assert_eq!(pool.dup_obj(1, 2), Err(Error::Full));
     assert_eq!(pool.stats(), before);
+}
+
+/// A target that already holds pages would have its entries erased and shifted under the scan of the source.
+#[test]
+fn a_dup_into_an_object_that_has_pages_is_refused_and_changes_nothing() {
+    let mut pool = Small::new(Heap::new());
+    store(&mut pool, 0, 10, 1, &page(1)).unwrap();
+    store(&mut pool, 0, 10, 2, &page(2)).unwrap();
+    store(&mut pool, 0, 20, 1, &page(3)).unwrap();
+    let before = pool.stats();
+    assert_eq!(pool.dup_obj(10, 20), Err(Error::Busy));
+    assert_eq!(pool.stats(), before);
+    assert_eq!(restore(&pool, 20, 1).unwrap(), page(3), "the target's own page is untouched");
 }
 
 #[test]
@@ -544,7 +557,7 @@ fn a_replaced_entry_has_a_new_generation_and_a_fork_keeps_its_sources() {
     let (_, c) = pool.fetch(2, 0, &mut buf).unwrap();
     // The child's entry has its source's generation: the page marker in the
     // parent's slot, which a fork copies word for word, names the child's copy.
-    assert_eq!(c, b, "a fork's entry took a generation of its own");
+    assert_eq!(c, b, "a fork's entry keeps its source's generation");
     // A release is keyed by the object as well: the child's does not touch the
     // parent's, and a second one finds nothing.
     assert!(pool.remove_if(2, 0, c));

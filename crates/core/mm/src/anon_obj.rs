@@ -269,10 +269,14 @@ impl AnonObj {
 
     /// The slots of pages `i..i + n` as one run, when all of them have storage
     /// in one place: the inline slots, or one chunk. `None` otherwise (a run
-    /// that crosses from the inline slots into a chunk, or a chunk not there).
+    /// that crosses from the inline slots into a chunk, a run over the inline
+    /// window from below it, or a chunk not there).
     #[inline]
     pub fn run(&self, i: usize, n: usize) -> Option<&[AtomicU64]> {
         let last = i.checked_add(n.checked_sub(1)?)?;
+        if i < self.ibase && last >= self.ibase {
+            return None;
+        }
         match (self.place(i)?, self.place(last)?) {
             (Place::Inline(a), Place::Inline(_)) => self.inline.get(a..a + n),
             (Place::Near(r, k), Place::Near(q, _)) if r == q => chunk_run(self.near[r].load(Ordering::Acquire), k, n),

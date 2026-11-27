@@ -8,6 +8,7 @@ use azos_arch::{ArchPlatform, ARCH};
 use azos_arch_api::{Cpu, Mmu, PagePerms, PAGE_SIZE};
 use azos_sync::SpinLock;
 use crate::addr::PhysAddr;
+use crate::kstack_lists::Lists;
 use crate::pmm;
 use crate::vmm;
 
@@ -48,18 +49,7 @@ pub const WINDOW_TAG: usize = BASE >> WINDOW_SHIFT;
 /// What an arithmetic shift of a kernel-half SP sees on aarch64, where the window is in the upper half.
 pub const WINDOW_NEG_TAG: usize = BASE.wrapping_neg() >> WINDOW_SHIFT;
 
-struct Lists {
-    free: [u32; SLOTS],
-    nfree: usize,
-    pending: [u32; PENDING_ROOM],
-    npending: usize,
-    spare: [u32; SLOTS],
-    nspare: usize,
-}
-
-static LISTS: SpinLock<Lists> = SpinLock::new(Lists {
-    free: [0; SLOTS], nfree: 0, pending: [0; PENDING_ROOM], npending: 0, spare: [0; SLOTS], nspare: 0,
-});
+static LISTS: SpinLock<Lists<SLOTS>> = SpinLock::new(Lists::new());
 
 static CPU_CACHE: [[AtomicUsize; CACHE]; CPUS] = [const { [const { AtomicUsize::new(0) }; CACHE] }; CPUS];
 static READY: AtomicUsize = AtomicUsize::new(0);
@@ -189,12 +179,9 @@ fn unmap_pages(base: usize, pages: usize) {
     }
 }
 
-/// Always fits: past `PENDING_MAX` only stacks already being unmapped arrive.
+/// Always fits: a slot is in at most one list.
 fn park(slot: u32) {
-    let mut l = LISTS.lock_irqsave();
-    let n = l.npending;
-    l.pending[n] = slot;
-    l.npending = n + 1;
+    LISTS.lock_irqsave().park(slot);
 }
 
 fn invalidate(slot: u32) {
@@ -211,25 +198,15 @@ fn flush_pending_if_due() {
 }
 
 pub fn flush_pending() {
-    let mut batch = [0u32; PENDING_ROOM];
-    let n = {
-        let l = LISTS.lock_irqsave();
-        batch[..l.npending].copy_from_slice(&l.pending[..l.npending]);
-        l.npending
-    };
-    // Canary `kstack-reuse-no-shootdown-canary`: slots are freed with no invalidation, so a stale translation on another CPU can reach a new task's stack.
-    if !cfg!(feature = "kstack-reuse-no-shootdown-canary") {
-        for &s in &batch[..n] { invalidate(s); }
-    }
-    let mut l = LISTS.lock_irqsave();
-    // Slots parked since the copy sit after the first `n`.
-    let left = l.npending - n;
-    for i in 0..left { l.pending[i] = l.pending[n + i]; }
-    l.npending = left;
-    for &s in &batch[..n] {
-        let k = l.nfree;
-        l.free[k] = s;
-        l.nfree = k + 1;
+    let mut batch = [0u32; PENDING_MAX];
+    loop {
+        let n = LISTS.lock_irqsave().take_pending(&mut batch);
+        if n == 0 { return; }
+        // Canary `kstack-reuse-no-shootdown-canary`: slots are freed with no invalidation, so a stale translation on another CPU can reach a new task's stack.
+        if !cfg!(feature = "kstack-reuse-no-shootdown-canary") {
+            for &s in &batch[..n] { invalidate(s); }
+        }
+        LISTS.lock_irqsave().release(&batch[..n]);
     }
 }
 

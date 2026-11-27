@@ -149,7 +149,8 @@ impl SwapDev for Disk {
         Ok(())
     }
     fn discard(&self, sector: u64, sectors: u32) -> Result<(), ()> {
-        if let Some(f) = self.during_discard.borrow_mut().take() {
+        let hook = self.during_discard.borrow_mut().take();
+        if let Some(f) = hook {
             f();
         }
         self.discards.borrow_mut().push((sector, sectors));
@@ -613,7 +614,7 @@ fn stores_and_a_compaction_during_the_write_do_not_move_the_segment() {
         }
     }
     // The pages stored meanwhile were never in it.
-    assert!(rig.pool.borrow().swapped(9, 0).is_none() || rig.pool.borrow().swapped(9, 0) != rig.pool.borrow().swapped(7, a[0]));
+    assert!(rig.pool.borrow().swapped(9, 0).is_none(), "a page stored meanwhile is still resident");
     for i in 0..30u64 {
         assert_eq!(rig.restore(&swap, 9, i).unwrap(), page(900 + i as u32));
     }
@@ -926,9 +927,6 @@ fn the_swap_partition_is_found_claimed_and_hidden() {
 /// commit has freed it, and the discard is the one of that slot.
 #[test]
 fn a_restored_segments_slot_is_discarded_after_the_commit() {
-    if azos_limits::BLK_DISCARD_OFF {
-        return;
-    }
     let disk = Disk::new(SW);
     let rig = Rig::<P>::new(&disk);
     let swap = rig.swap();
@@ -944,6 +942,10 @@ fn a_restored_segments_slot_is_discarded_after_the_commit() {
         assert_eq!((st.swapped, st.segments), (0, 1), "the slot is free when it is discarded");
     }));
     assert_eq!(rig.restore(&swap, 7, a[0]).unwrap(), page(a[0] as u32));
+    if azos_limits::BLK_DISCARD_OFF {
+        assert!(disk.discards.borrow().is_empty(), "discard off: the slot is released undiscarded");
+        return;
+    }
     assert_eq!(*disk.discards.borrow(), vec![(sector_of_slot(sw.slot), (SEG / SECTOR) as u32)]);
     // The medium reads zeros there now.
     assert!(disk.slot(sw.slot).iter().all(|&b| b == 0));
@@ -985,9 +987,6 @@ fn a_restore_that_fails_discards_nothing() {
 /// goes red.
 #[test]
 fn a_storm_cannot_write_the_slot_being_discarded() {
-    if azos_limits::BLK_DISCARD_OFF {
-        return;
-    }
     let disk: &'static Disk = Box::leak(Box::new(Disk::new(SW)));
     let rig = Rig::<P>::new(disk);
     let swap: &'static RefCell<S<'static>> = Box::leak(Box::new(rig.swap()));
@@ -1002,10 +1001,51 @@ fn a_storm_cannot_write_the_slot_being_discarded() {
         assert!(matches!(r, Err(SwapError::Busy)), "a storm during the discard: {r:?}");
     }));
     assert_eq!(rig.restore(swap, 7, a[0]).unwrap(), page(a[0] as u32));
+    if azos_limits::BLK_DISCARD_OFF {
+        assert!(disk.discards.borrow().is_empty(), "discard off: nothing to wait for");
+        return;
+    }
     assert_eq!(disk.writes.get(), writes, "nothing was written into the slot during its discard");
     // The discard is over: the slot is writable, and what is written there is whole.
     let rec = rig.storm(swap, 1).unwrap();
     assert_eq!(rec.segments, 1);
     assert_eq!(disk.writes.get(), writes + 1);
     assert_eq!(rig.restore(swap, 8, b[0]).unwrap(), page(b[0] as u32));
+}
+
+/// **A second swap-in finishing does not release the first one's slot.** The
+/// first swap-in's discard is in flight, a second one runs to its end inside
+/// it, and a storm that follows still gives the first slot up: it is written
+/// only once the first discard is over.
+///
+/// **Canary.** One shared mark instead of one per slot: the second swap-in
+/// clears it, the storm writes the first slot, and this row goes red.
+#[test]
+fn a_second_swap_in_does_not_free_the_slot_the_first_is_discarding() {
+    if azos_limits::BLK_DISCARD_OFF {
+        return;
+    }
+    let disk: &'static Disk = Box::leak(Box::new(Disk::new(SW)));
+    let rig = Rig::<P>::new(disk);
+    let swap: &'static RefCell<S<'static>> = Box::leak(Box::new(rig.swap()));
+    let a = rig.fill_one_segment(1, 7, 0);
+    rig.storm(swap, 1).unwrap();
+    let b = rig.fill_one_segment(1, 8, 0);
+    rig.storm(swap, 1).unwrap();
+    let c = rig.fill_one_segment(1, 9, 0);
+    let first = rig.pool.borrow().swapped(7, a[0]).unwrap().slot;
+    let writes = disk.writes.get();
+    let (pool, heap) = (rig.pool.clone(), rig.heap.clone());
+    *disk.during_discard.borrow_mut() = Some(Box::new(move || {
+        let sw = pool.borrow().swapped(8, b[0]).unwrap();
+        swap_in(&pool, swap, &heap, &sw).unwrap();
+        let r = swap_out_storm(&pool, swap, &heap, false, 1, &|| false);
+        assert!(matches!(r, Err(SwapError::Busy)), "a storm over the first discard: {r:?}");
+    }));
+    assert_eq!(rig.restore(swap, 7, a[0]).unwrap(), page(a[0] as u32));
+    assert_eq!(disk.writes.get(), writes, "nothing was written into a slot being discarded");
+    assert_eq!(disk.discards.borrow().len(), 2);
+    assert!(disk.discards.borrow().iter().any(|d| d.0 == sector_of_slot(first)), "the first slot was discarded too");
+    assert_eq!(rig.storm(swap, 1).unwrap().segments, 1);
+    assert_eq!(rig.restore(swap, 9, c[0]).unwrap(), page(c[0] as u32));
 }

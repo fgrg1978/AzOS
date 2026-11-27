@@ -28,12 +28,13 @@ pub fn fork_cow(parent_pt: usize) -> KResult<usize> {
 /// copy-on-write: each leaf is the parent's, so a store lands in the region
 /// both see. No frame is counted (the region owns them); the child's record
 /// clears the leaves before teardown. `sparse`: a missing parent leaf is
-/// skipped. On error the pages already copied are unmapped.
+/// skipped. On error every page tried is unmapped.
 pub fn fork_share_range(parent_pt: usize, child_pt: usize, va: usize, pages: usize, sparse: bool) -> KResult<()> {
-    let mut done = 0usize;
+    let mut reached = 0usize;
     let r = (|| {
         for i in 0..pages {
             let v = va.checked_add(i * PAGE_SIZE).ok_or(KernelError::InvalidArg)?;
+            reached = i + 1;
             let src = match vmm::walk(parent_pt, v, false) {
                 Ok(src) => src,
                 Err(_) if sparse => continue,
@@ -51,12 +52,11 @@ pub fn fork_share_range(parent_pt: usize, child_pt: usize, va: usize, pages: usi
             // SAFETY: the child's leaf entry for `v`, in a table its root owns
             // and no CPU runs on yet.
             unsafe { crate::pt::pt_set(dst, pte) };
-            done += 1;
         }
         Ok(())
     })();
     if r.is_err() {
-        for i in 0..done {
+        for i in 0..reached {
             vmm::unmap(child_pt, va + i * PAGE_SIZE);
         }
     }

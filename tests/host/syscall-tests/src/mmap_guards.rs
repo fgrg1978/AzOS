@@ -637,6 +637,32 @@ fn a_fork_child_shares_the_shm_mapping_it_inherited_not_a_copy_of_it() {
     azos_mm::vmm::destroy_user_pagetable(child2);
 }
 
+/// A sparse share refused past a hole takes back every leaf it gave the child, not only the first ones.
+#[test]
+fn a_refused_sparse_share_leaves_no_leaf_of_the_range_in_the_child() {
+    let _g = serial();
+    let pt = fresh_user_pt();
+    const SHM_VA: usize = 0x1200_0000;
+    let rw = PagePerms { accessed: true, dirty: true, ..PagePerms::USER_RW };
+    let space = azos_sched::shim_space(pt);
+    for va in [SHM_VA, SHM_VA + 2 * PAGE_SIZE] {
+        let f = a_page();
+        azos_mm::pager::reserve_phys(space, va, va + PAGE_SIZE, true, f, azos_arch_api::MemType::WB, false).unwrap();
+        azos_mm::vmm::map(pt, va, f, rw).unwrap();
+    }
+    azos_mm::vmm::map(pt, SHM_VA + 3 * PAGE_SIZE, a_page(), PagePerms::KERNEL_RW).unwrap();
+    let mapped = |root: usize| {
+        (0..4).filter(|i| azos_mm::vmm::translate_user(root, SHM_VA + i * PAGE_SIZE, false).is_some()).count()
+    };
+
+    let child = azos_mm::vmm::fork_cow(pt).expect("fork");
+    assert_eq!(mapped(child), 0, "the range is left out of the fork");
+    let r = azos_mm::cow::fork_share_range(pt, child, SHM_VA, 4, true);
+    assert!(matches!(r, Err(azos_common::error::KernelError::NotMapped)), "the kernel leaf is refused: {r:?}");
+    assert_eq!(mapped(child), 0, "a leaf given before the refusal stayed in the child");
+    azos_mm::vmm::destroy_user_pagetable(child);
+}
+
 /// `cow-ro-canary`: the child's code leaf is COW and the write translates.
 #[test]
 fn fork_keeps_code_and_rodata_read_only() {

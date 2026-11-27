@@ -835,6 +835,7 @@ entry, no bytes), a *blob*, or nothing: a page that does not compress below
   refused (`Error::Quota`) and the page stays resident.
 * **Fork.** `Pool::dup_obj` gives the child index entries that point at the
   parent's immutable blob (a reference count), charged to the same Domain.
+  The child's object must hold no pages (`Error::Busy` otherwise).
 * **Concurrency.** The pool is plain data behind one lock, taken for index
   operations and copies in and out of a segment. Compression, encryption and
   their inverses run outside the lock on the caller's buffers. Restoring leaves
@@ -968,6 +969,11 @@ A segment leaves in three steps, none holding the pool lock across I/O:
 once the copy is on the medium. The Domain's bytes move from the pool ledger to
 the swap ledger at the commit. A segment holding a page of a Domain on a
 `mem = "locked"` row is never picked.
+
+A segment brought back by a swap-in has its slot discarded (Kconfig `BLK_DISCARD`
+not off) after the commit freed it. Each slot has its own mark while its discard
+runs: a swap-out that picks that slot gives up and asks again later, however many
+swap-ins overlap, because the medium does not order a discard against a later write.
 
 Each staged segment is encrypted with AES-128-CTR and tagged with
 `HMAC-SHA256(mac_key, slot || nonce || ciphertext)` cut to 16 bytes, under keys

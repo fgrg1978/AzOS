@@ -268,8 +268,8 @@ pub struct Swap<'d, const SW: usize, const SEG: usize> {
     nonce: u64,
     recs: [Rec; SW],
     stats: Stats,
-    /// A storm that picks this slot asks again later.
-    trimming: Option<usize>,
+    /// Discards in flight per slot, which a swap-in does not wait for. A storm that picks such a slot asks again later.
+    trimming: [u8; SW],
     /// One resize at a time. The medium's size is not a thing two steps may change.
     resizing: bool,
     /// Reclaim passes since a segment last moved.
@@ -312,7 +312,7 @@ impl<'d, const SW: usize, const SEG: usize> Swap<'d, SW, SEG> {
             nonce: 0,
             recs: [Rec { nonce: 0, tag: [0; TAG] }; SW],
             stats: Stats::default(),
-            trimming: None,
+            trimming: [0; SW],
             resizing: false,
             idle: 0,
         }
@@ -320,6 +320,16 @@ impl<'d, const SW: usize, const SEG: usize> Swap<'d, SW, SEG> {
 
     pub fn stats(&self) -> Stats {
         self.stats
+    }
+
+    fn trims_from(&self, first: usize) -> bool {
+        self.trimming.get(first..).is_some_and(|t| t.iter().any(|&n| n != 0))
+    }
+
+    fn trim_count(&mut self, slot: usize, up: bool) {
+        if let Some(n) = self.trimming.get_mut(slot) {
+            *n = if up { n.saturating_add(1) } else { n.saturating_sub(1) };
+        }
     }
 
     fn tag_of(&self, slot: usize, nonce: u64, ct: &[u8]) -> [u8; TAG] {
@@ -417,7 +427,7 @@ where
         }
     };
     // A slot being discarded is not written until the discard is over: the medium does not order a discard against a write that follows it.
-    if swap.with(|s| s.trimming == Some(pick.slot)) {
+    if swap.with(|s| s.trimming.get(pick.slot).is_some_and(|&n| n != 0)) {
         pool.with(|p| p.abort(&pick));
         // Its own pick made others wait for a moment: they ask again.
         swap.step_end();
@@ -578,14 +588,14 @@ where
     let r = (|| {
         let books = pool.with(|p| p.slots());
         let keep = books.top.max(1).next_multiple_of(GROW_SLOTS).min(books.cap);
-        if books.cap - keep < GROW_SLOTS.min(books.cap) || swap.with(|s| s.trimming.is_some_and(|t| t >= keep)) {
+        if books.cap - keep < GROW_SLOTS.min(books.cap) || swap.with(|s| s.trims_from(keep)) {
             return None;
         }
         // Slots first: no pick names the tail from here on. A discard that started on a tail slot is looked for again after the cut.
         if !pool.with(|p| p.set_cap(keep)) {
             return None;
         }
-        if swap.with(|s| s.trimming.is_some_and(|t| t >= keep)) {
+        if swap.with(|s| s.trims_from(keep)) {
             pool.with(|p| p.set_cap(books.cap));
             return None;
         }
@@ -703,14 +713,14 @@ where
     swap.with(|s| s.stats.read += 1);
     // After the slot is reserved and before it is released: the medium does not order a discard against a later write. A `Gone` slot may already be someone else's.
     if DISCARD {
-        swap.with(|s| s.trimming = Some(sw.slot));
+        swap.with(|s| s.trim_count(sw.slot, true));
     }
     let committed = pool.with(|p| p.in_commit(sw, buf));
     if DISCARD {
         if committed.is_ok() {
             let _ = dev.discard(sector_of::<SEG>(sw.slot), (SEG / SECTOR) as u32);
         }
-        swap.with(|s| s.trimming = None);
+        swap.with(|s| s.trim_count(sw.slot, false));
     }
     match committed {
         Ok(()) | Err(PoolError::Gone) => Ok(()),

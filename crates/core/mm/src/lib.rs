@@ -44,6 +44,7 @@ pub mod image_frames;
 pub mod sealed;
 pub mod kheap;
 pub mod kstack;
+mod kstack_lists;
 /// Kconfig `KHEAP_GUARD_*`: red zones, poison and quarantine around every heap block.
 pub mod kheap_guard;
 #[cfg(feature = "kasan")]
