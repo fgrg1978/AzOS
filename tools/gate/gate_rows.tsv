@@ -1198,6 +1198,10 @@ pipe: split atomic canary	n1	crates/core/mm/** crates/core/percpu/** crates/core
 pipe: blocking O_NONBLOCK canary	n1	crates/core/bytepipe/** crates/core/rings/** tests/host/bytepipe-tests/** crates/core/abi/** tools/test/mutate.py tools/test/mutants.tsv
 pipe: blocking O_NONBLOCK write canary	n1	crates/core/bytepipe/** crates/core/bytepipe/src/lib.rs crates/core/rings/** tests/host/bytepipe-tests/** tools/test/mutate.py tools/test/mutants.tsv crates/core/abi/**
 pipe: no lock recovery canary	n1	crates/core/bytepipe/** crates/core/rings/** tests/host/bytepipe-tests/** crates/core/abi/** tools/test/mutate.py tools/test/mutants.tsv
+pipe: lock ignores stop canary	n1	crates/core/bytepipe/** crates/core/rings/** tests/host/bytepipe-tests/** crates/core/abi/** tools/test/mutate.py tools/test/mutants.tsv
+pipe: read ignores stop canary	n1	crates/core/bytepipe/** crates/core/rings/** tests/host/bytepipe-tests/** crates/core/abi/** tools/test/mutate.py tools/test/mutants.tsv
+pipe: write ignores stop canary	n1	crates/core/bytepipe/** crates/core/rings/** tests/host/bytepipe-tests/** crates/core/abi/** tools/test/mutate.py tools/test/mutants.tsv
+pipe: small scatter page canary	n1	crates/core/bytepipe/** crates/core/rings/** tests/host/bytepipe-tests/** crates/core/abi/** tools/test/mutate.py tools/test/mutants.tsv
 nvme: doorbell stride canary	n1	crates/drivers/nvme/** crates/drivers/nvme/src/lib.rs tests/host/nvme-tests/** tools/test/mutants.tsv tools/test/mutate.py
 nvme: full as empty canary	n1	crates/drivers/nvme/** crates/drivers/nvme/src/lib.rs tests/host/nvme-tests/** tools/test/mutants.tsv tools/test/mutate.py
 nvme: phase flip canary	n1	crates/drivers/nvme/** crates/drivers/nvme/src/lib.rs tests/host/nvme-tests/** tools/test/mutants.tsv tools/test/mutate.py

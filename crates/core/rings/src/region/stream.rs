@@ -137,9 +137,9 @@ pub struct Scatter {
 }
 
 impl Scatter {
-    /// `None` when there is no frame, more than [`SCATTER_MAX`], a first frame not 64-byte aligned, or a page size that is not a power of two.
+    /// `None` when there is no frame, more than [`SCATTER_MAX`], a first frame not 64-byte aligned, or a page that is not a power of two or cannot hold the ring header alone.
     pub fn new(page: usize, frames: &[usize]) -> Option<Scatter> {
-        if !page.is_power_of_two() || frames.is_empty() || frames.len() > SCATTER_MAX || frames[0] % 64 != 0 {
+        if !page.is_power_of_two() || page < RING_SLOTS || frames.is_empty() || frames.len() > SCATTER_MAX || frames[0] % 64 != 0 {
             return None;
         }
         let mut f = [0usize; SCATTER_MAX];

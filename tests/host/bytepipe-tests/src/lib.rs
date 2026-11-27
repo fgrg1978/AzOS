@@ -19,7 +19,7 @@ mod tests {
 
     /// The ring of most tests: the smallest one allowed (`PIPE_BUF` bytes).
     const DEFAULT_CAP: u32 = 4096;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread;
     use std::time::Duration;
@@ -31,16 +31,29 @@ mod tests {
         cv: Condvar,
         waits: AtomicU32,
         wakes: AtomicU32,
+        /// Every compare misses, as when a peer keeps rewriting the word.
+        churn: AtomicBool,
+        /// A signal is pending for the waiter.
+        signal: AtomicBool,
+        /// The waiter's task is being stopped.
+        stop: AtomicBool,
     }
 
     impl Sys for Futex {
         fn wait(&self, addr: usize, expected: u32) -> Slept {
             self.waits.fetch_add(1, Ordering::Relaxed);
+            if self.churn.load(Ordering::SeqCst) {
+                return Slept::Again;
+            }
             let g = self.m.lock().unwrap();
             // SAFETY: `addr` is a word of a live test region.
             let cur = unsafe { &*(addr as *const AtomicU32) }.load(Ordering::SeqCst);
             if cur != expected {
                 return Slept::Again;
+            }
+            // As the kernel futex: the value is compared first, then a pending signal or stop ends the wait.
+            if self.signal.load(Ordering::SeqCst) || self.stop.load(Ordering::SeqCst) {
+                return Slept::Interrupted;
             }
             // The backstop of the real doorbell: a lost wake shows up as a
             // slow test, not a hang.
@@ -54,6 +67,16 @@ mod tests {
         }
         fn me(&self) -> u32 {
             ME.with(|m| m.get())
+        }
+        fn stopping(&self) -> bool {
+            self.stop.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Futex {
+        fn stop_now(&self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.wake(0);
         }
     }
 
@@ -700,6 +723,86 @@ mod tests {
         assert_eq!(read, Ok(b"kept".to_vec()));
     }
 
+    /// Runs `call` as process 8 on its own thread; the receiver gets its result.
+    fn blocked<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> std::sync::mpsc::Receiver<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            play(8);
+            let _ = tx.send(call());
+        });
+        thread::sleep(Duration::from_millis(100));
+        rx
+    }
+
+    /// A live peer that never opens its lock word (forged, or stopped inside the
+    /// lock) cannot keep a caller whose task is being stopped.
+    ///
+    /// **Canary** `bytepipe-lock-ignores-stop`: the lock wait never asks `stopping`.
+    #[test]
+    fn held_lock_yields_to_stop() {
+        let _w = wd();
+        let (r, p, f) = mk(DEFAULT_CAP);
+        lock_word(&r, WLOCK).store(held_by(9), Ordering::SeqCst);
+        let f2 = f.clone();
+        let rx = blocked(move || p.write(&*f2, b"x", false));
+        assert!(rx.try_recv().is_err(), "the lock is held: the writer waits");
+        f.stop_now();
+        let got = rx.recv_timeout(Duration::from_secs(4)).expect("a stop ends the lock wait");
+        assert_eq!(got, Err(PipeError::Interrupted));
+        assert_eq!(p.len(), 0);
+        assert_eq!(lock_word(&r, WLOCK).load(Ordering::SeqCst), held_by(9) | 2, "the peer's word is not taken");
+    }
+
+    /// A signal does not end a lock wait: the caller gets the lock when its
+    /// holder's death opens it, and writes.
+    #[test]
+    fn signal_keeps_lock_wait() {
+        let _w = wd();
+        let (r, p, f) = mk(DEFAULT_CAP);
+        lock_word(&r, WLOCK).store(held_by(7), Ordering::SeqCst);
+        f.signal.store(true, Ordering::SeqCst);
+        let f2 = f.clone();
+        let rx = blocked(move || p.write(&*f2, b"after the death", false));
+        assert!(rx.try_recv().is_err(), "a pending signal does not end the lock wait");
+        recover(&p, &f, 7);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(4)).expect("the writer got the lock"), Ok(15));
+    }
+
+    /// A peer that keeps rewriting the event word makes every wait return at
+    /// once; a stop still ends the blocked read.
+    ///
+    /// **Canary** `bytepipe-read-ignores-stop`: the read loop never asks `stopping`.
+    #[test]
+    fn churned_read_yields_to_stop() {
+        let _w = wd();
+        let (_r, p, f) = mk(DEFAULT_CAP);
+        f.churn.store(true, Ordering::SeqCst);
+        let f2 = f.clone();
+        let rx = blocked(move || p.read(&*f2, &mut [0u8; 8], false));
+        assert!(rx.try_recv().is_err(), "empty, a writer left: the reader waits");
+        f.stop_now();
+        let got = rx.recv_timeout(Duration::from_secs(4)).expect("a stop ends the churned read");
+        assert_eq!(got, Err(PipeError::Interrupted));
+    }
+
+    /// The same for a writer on a full ring; the bytes it already moved are
+    /// counted.
+    ///
+    /// **Canary** `bytepipe-write-ignores-stop`: the write loop never asks `stopping`.
+    #[test]
+    fn churned_write_yields_to_stop() {
+        let _w = wd();
+        let (_r, p, f) = mk(DEFAULT_CAP);
+        f.churn.store(true, Ordering::SeqCst);
+        let f2 = f.clone();
+        let rx = blocked(move || p.write(&*f2, &vec![5u8; DEFAULT_CAP as usize + 100], false));
+        assert!(rx.try_recv().is_err(), "the ring is full: the writer waits");
+        assert_eq!(p.len(), DEFAULT_CAP);
+        f.stop_now();
+        let got = rx.recv_timeout(Duration::from_secs(4)).expect("a stop ends the churned write");
+        assert_eq!(got, Ok(DEFAULT_CAP as usize));
+    }
+
     #[test]
     fn recovery_opens_only_dead_locks() {
         let _w = wd();
@@ -852,6 +955,8 @@ mod tests {
         // SAFETY: two live pages.
         assert!(unsafe { BytePipe::open_scattered(short) }.is_none(), "the geometry needs more pages");
         assert!(Scatter::new(4096, &[]).is_none() && Scatter::new(4000, &addrs).is_none());
+        assert!(Scatter::new(128, &addrs).is_none(), "the first frame alone must hold the ring header");
+        assert!(Scatter::new(256, &addrs).is_some());
     }
 }
 
