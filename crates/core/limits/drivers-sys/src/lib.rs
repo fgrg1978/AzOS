@@ -3,8 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-// The automatic grouping can leave one parent with no symbol of its own in a
-// given config, and its glob then only repeats the core the other one brings.
+// One parent can have no symbol of its own, so its glob only repeats what the other `use` already brought.
 #[allow(unused_imports)]
 pub use azos_limits_drivers::*;
 #[allow(unused_imports)]

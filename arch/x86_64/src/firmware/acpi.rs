@@ -1,25 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! ACPI static tables, read-only: RSDP -> XSDT (or RSDT) -> MADT, HPET,
-//! MCFG, FADT, DMAR, IVRS, PPTT. What x86 boot needs from firmware (the CPUs,
-//! the IOAPICs and their interrupt source overrides, the HPET and PCIe ECAM
-//! windows, the ACPI PM timer, the IOMMU units and the RAM their devices
-//! use, and what the CPUs share) is in these tables; the DSDT's AML is not
-//! interpreted.
-//!
-//! Pure: every table is read through [`PhysMem`], no allocation, fixed
-//! capacities, so the host tests (`tests/host/x86-platform-tests`) run the
-//! same code on synthetic tables. Every table's checksum and length are
-//! checked before a field is read; a bad table is counted and skipped, not
-//! trusted.
+//! RSDP, XSDT or RSDT, then MADT, HPET, MCFG, FADT, DMAR, IVRS, PPTT. AML is not interpreted.
+//! A bad checksum or length is counted and skipped.
 
-/// Physical memory as the parser sees it: `len` bytes at `pa`, or `None`
-/// where nothing is mapped. The kernel's impl is the boot identity map.
+/// `len` bytes at `pa`, or `None` where nothing is mapped. The kernel impl is the boot identity map.
 pub trait PhysMem {
     fn read(&self, pa: u64, len: usize) -> Option<&[u8]>;
 }
 
-/// Capacities (the MADT can list more; extras are counted in `*_skipped`).
+/// Extras past these are counted in `*_skipped`.
 pub const MAX_LAPICS: usize = 256;
 pub const MAX_IOAPICS: usize = 8;
 pub const MAX_ISOS: usize = 16;
@@ -28,11 +17,7 @@ pub const MAX_MCFG: usize = 4;
 pub const MAX_TABLES: usize = 32;
 /// IOMMU units and reserved/unity-mapped regions kept per table.
 pub const MAX_IOMMUS: usize = 8;
-/// Can the boot code round `[base, base + len)` out to whole pages in a u64?
-/// The reservation of a DMAR or IVRS region computes `(base & 0xFFF) + len +
-/// 0xFFF` and `base + len + 0xFFF`; a table whose region reaches the end of the
-/// address space would overflow them (a panic at boot, where the build checks
-/// overflow). Such a region is the firmware's mistake and is refused.
+/// `(base & 0xFFF) + len + 0xFFF` and `base + len + 0xFFF` must not overflow.
 const fn rounds_to_pages(base: u64, len: u64) -> bool {
     if cfg!(feature = "x86-region-round-canary") {
         return base.checked_add(len).is_some();
@@ -59,22 +44,22 @@ fn le64(b: &[u8], o: usize) -> u64 {
     le32(b, o) as u64 | (le32(b, o + 4) as u64) << 32
 }
 
-/// The 8-bit sum ACPI requires to be zero.
+/// ACPI's 8-bit sum must be zero.
 pub fn checksum_ok(b: &[u8]) -> bool {
     b.iter().fold(0u8, |a, &x| a.wrapping_add(x)) == 0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AcpiError {
-    /// No "RSD PTR " at the given address, or none found by the scan.
+    /// No `RSD PTR ` at the address, or none in the scan.
     NoRsdp,
-    /// The RSDP failed its checksum.
+    /// Checksum failed.
     BadRsdp,
-    /// The XSDT/RSDT is unreadable or fails its checksum.
+    /// Unreadable, or the checksum failed.
     BadRoot,
 }
 
-/// One CPU from the MADT (LAPIC or x2APIC entry, enabled).
+/// Enabled LAPIC or x2APIC entry.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Cpu {
     pub apic_id: u32,
@@ -88,19 +73,17 @@ pub struct IoApic {
     pub gsi_base: u32,
 }
 
-/// An interrupt source override: ISA IRQ `source` arrives on `gsi`.
+/// ISA IRQ `source` arrives on `gsi`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Iso {
     pub bus: u8,
     pub source: u8,
     pub gsi: u32,
-    /// MPS INTI flags: polarity bits 0-1 (01 high, 11 low), trigger 2-3
-    /// (01 edge, 11 level); 00 = the bus default.
+    /// MPS INTI: polarity bits 0-1 (01 high, 11 low), trigger 2-3 (01 edge, 11 level). 00 is the bus default.
     pub flags: u16,
 }
 
 impl Iso {
-    /// Active-low? (`None`: the bus default.)
     pub const fn active_low(&self) -> Option<bool> {
         match self.flags & 0b11 {
             0b01 => Some(false),
@@ -108,7 +91,6 @@ impl Iso {
             _ => None,
         }
     }
-    /// Level-triggered? (`None`: the bus default.)
     pub const fn level(&self) -> Option<bool> {
         match (self.flags >> 2) & 0b11 {
             0b01 => Some(false),
@@ -118,7 +100,7 @@ impl Iso {
     }
 }
 
-/// A LAPIC NMI input: `uid` 0xFF / 0xFFFF_FFFF = every CPU.
+/// `uid` 0xFF or 0xFFFF_FFFF means every CPU.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct LapicNmi {
     pub uid: u32,
@@ -128,9 +110,9 @@ pub struct LapicNmi {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Madt {
-    /// The LAPIC base (the header's, or the 64-bit override's).
+    /// Header value, or the 64-bit override.
     pub lapic_addr: u64,
-    /// Bit 0 PCAT_COMPAT: dual 8259s present (to be masked).
+    /// Bit 0 PCAT_COMPAT: dual 8259s, to be masked.
     pub flags: u32,
     pub cpus: [Cpu; MAX_LAPICS],
     pub n_cpus: usize,
@@ -141,7 +123,7 @@ pub struct Madt {
     pub n_isos: usize,
     pub nmis: [LapicNmi; MAX_LAPIC_NMIS],
     pub n_nmis: usize,
-    /// Entries whose length field was short or ran past the table.
+    /// Length field short, or past the table.
     pub malformed: usize,
 }
 
@@ -174,7 +156,6 @@ impl Madt {
         &self.nmis[..self.n_nmis]
     }
 
-    /// The override for ISA IRQ `irq`, if the firmware gave one.
     pub fn iso_for(&self, irq: u8) -> Option<Iso> {
         self.isos().iter().copied().find(|o| o.bus == 0 && o.source == irq)
     }
@@ -191,9 +172,7 @@ impl Madt {
         }
     }
 
-    /// Move the CPU with `apic_id` (the boot CPU) to index 0, keeping the
-    /// others in table order: index = the kernel's dense CPU number.
-    /// `false` if the table does not list it.
+    /// Index 0 becomes the boot CPU. Later indexes stay in table order. `false` if it is not listed.
     pub fn boot_cpu_first(&mut self, apic_id: u32) -> bool {
         let Some(i) = self.cpus().iter().position(|c| c.apic_id == apic_id) else {
             return false;
@@ -209,7 +188,6 @@ impl Madt {
     }
 }
 
-/// Parse a MADT ("APIC") body. The caller has checked the header.
 pub fn parse_madt(t: &[u8], out: &mut Madt) {
     out.n_cpus = 0;
     out.cpus_skipped = 0;
@@ -283,7 +261,7 @@ pub fn parse_madt(t: &[u8], out: &mut Madt) {
     }
 }
 
-/// The HPET table: the event-timer block's MMIO base.
+/// Event-timer block MMIO base.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Hpet {
     pub addr: u64,
@@ -306,7 +284,7 @@ pub fn parse_hpet(t: &[u8]) -> Option<Hpet> {
     Some(Hpet { addr, number: t[52], min_tick: le16(t, 53) })
 }
 
-/// One MCFG entry: the ECAM window of a PCI segment's bus range.
+/// ECAM window of one PCI segment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct McfgEntry {
     pub base: u64,
@@ -316,13 +294,12 @@ pub struct McfgEntry {
 }
 
 impl McfgEntry {
-    /// The window's size: 1 MiB per bus.
+    /// 1 MiB per bus.
     pub const fn size(&self) -> u64 {
         (self.bus_end as u64 - self.bus_start as u64 + 1) << 20
     }
 }
 
-/// Parse the MCFG's entries into `out`; returns how many.
 pub fn parse_mcfg(t: &[u8], out: &mut [McfgEntry]) -> usize {
     let mut n = 0;
     let mut o = SDT_HEADER_LEN + 8;
@@ -337,8 +314,7 @@ pub fn parse_mcfg(t: &[u8], out: &mut [McfgEntry]) -> usize {
     n
 }
 
-/// A register the FADT names through a Generic Address Structure, for the
-/// 8-bit registers ACPI fixes the width of (RESET_REG, SLEEP_CONTROL_REG).
+/// Generic Address Structure for the 8-bit registers (RESET_REG, SLEEP_CONTROL_REG).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Gas {
     /// 0 system memory, 1 system I/O, 2 PCI configuration space.
@@ -357,55 +333,40 @@ impl Gas {
     }
 }
 
-/// The FADT fields the platform uses: the reset register, the PM1 control
-/// blocks and the sleep control register (S5 power-off), the SMI command
-/// that turns ACPI mode on, the DSDT and the `\_S5` sleep types read from
-/// it, and the boot-architecture flags.
+/// Reset, PM1, sleep control, the SMI command, the DSDT, and `\_S5`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Fadt {
-    /// The table's revision (header byte 8): IAPC_BOOT_ARCH exists from 2.
+    /// Header byte 8. IAPC_BOOT_ARCH exists from 2.
     pub revision: u8,
-    /// PM1a/PM1b control blocks: I/O ports (X_PM1x_CNT_BLK when it names
-    /// system I/O, else PM1x_CNT_BLK), 0 = none.
+    /// I/O port: X_PM1x_CNT_BLK when it names system I/O, else PM1x_CNT_BLK. 0 = none.
     pub pm1a_cnt: u32,
     pub pm1b_cnt: u32,
-    /// SMI_CMD and ACPI_ENABLE: the write that hands the fixed hardware to
-    /// the OS (SCI_EN) on a machine still in legacy mode; 0 = none.
+    /// The write that sets SCI_EN on a machine still in legacy mode. 0 = none.
     pub smi_cmd: u32,
     pub acpi_enable: u8,
-    /// IAPC_BOOT_ARCH: bit 0 legacy devices, bit 1 8042, bit 5 no CMOS RTC.
-    /// 0 when the table is too old (revision < 2) or too short to carry it.
+    /// Bit 0 legacy devices, bit 1 8042, bit 5 no CMOS RTC. 0 if revision < 2 or the table is short.
     pub iapc_boot_arch: u16,
-    /// CENTURY: the CMOS RAM index of the RTC's century register, 0 = the
-    /// RTC has none.
+    /// CMOS index of the RTC century. 0 means none.
     pub century: u8,
-    /// Fixed feature flags: bit 10 RESET_REG_SUP, bit 20 HW_REDUCED_ACPI.
+    /// Bit 10 RESET_REG_SUP, bit 20 HW_REDUCED_ACPI.
     pub flags: u32,
     /// RESET_REG and the value written to it.
     pub reset: Gas,
     pub reset_value: u8,
-    /// SLEEP_CONTROL_REG (ACPI 5.0+): how a hardware-reduced platform,
-    /// which has no PM1 blocks, enters a sleep state.
+    /// ACPI 5.0+. How a platform with no PM1 blocks enters a sleep state.
     pub sleep_ctl: Gas,
-    /// The DSDT's physical address (X_DSDT when set, else DSDT), 0 = none.
+    /// X_DSDT when set, else DSDT. 0 = none.
     pub dsdt: u64,
-    /// `\_S5`'s SLP_TYPa / SLP_TYPb, read from the DSDT by [`find_s5`]
-    /// (`parse` fills it); `None` when the DSDT has no plain `\_S5` package.
+    /// SLP_TYPa / SLP_TYPb from [`find_s5`]. `None` when the DSDT has no plain `\_S5` package.
     pub s5: Option<(u8, u8)>,
-    /// The ACPI PM timer's I/O port (X_PM_TMR_BLK when it is system I/O,
-    /// else PM_TMR_BLK), 0 = none. A 3.579545 MHz counter that runs in
-    /// every C-state: the calibration reference of last resort.
+    /// X_PM_TMR_BLK when it is system I/O, else PM_TMR_BLK. 0 = none. 3.579545 MHz, runs in every C-state.
     pub pm_tmr_port: u16,
-    /// FADT flag TMR_VAL_EXT (bit 8): the counter is 32 bits, else 24.
+    /// TMR_VAL_EXT (bit 8): 32 bits, else 24.
     pub pm_tmr_wide: bool,
 }
 
 impl Fadt {
-    /// Does the firmware say the machine has a port 0x60/0x64 keyboard
-    /// controller (an i8042 or equivalent)? IAPC_BOOT_ARCH bit 1, from
-    /// revision 2 on; a hardware-reduced platform (`flags` bit 20) has no
-    /// legacy devices at all. An older table (ACPI 1.0) has no such field and
-    /// describes a PC AT, where the controller is part of the machine.
+    /// IAPC_BOOT_ARCH bit 1 from revision 2. `flags` bit 20 has none. Revision < 2 is a PC AT.
     pub const fn has_8042(&self) -> bool {
         if self.flags & FADT_HW_REDUCED != 0 {
             return false;
@@ -413,15 +374,12 @@ impl Fadt {
         self.revision < 2 || self.iapc_boot_arch & 0b10 != 0
     }
 
-    /// Does the firmware say there is no CMOS RTC at ports 0x70/0x71?
-    /// IAPC_BOOT_ARCH bit 5 (ACPI 5.0A), the one flag Linux reads for it.
+    /// IAPC_BOOT_ARCH bit 5 (ACPI 5.0A). Ports 0x70/0x71.
     pub const fn no_cmos_rtc(&self) -> bool {
         self.iapc_boot_arch & FADT_BOOT_NO_CMOS_RTC != 0
     }
 
-    /// The century register, when CENTURY names one the index port reaches:
-    /// past the clock and status registers (0x00..=0x0D) and below 0x80
-    /// (index bit 7 is the NMI mask). Anything else is no century register.
+    /// 0x0E..=0x7F. 0x00..=0x0D is the clock. Index bit 7 is the NMI mask.
     pub const fn century_register(&self) -> Option<u8> {
         match self.century {
             c @ 0x0E..=0x7F => Some(c),
@@ -465,9 +423,7 @@ pub fn parse_fadt(t: &[u8]) -> Option<Fadt> {
     if t.len() >= 148 && le64(t, 140) != 0 {
         f.dsdt = le64(t, 140);
     }
-    // X_PM1a_CNT_BLK @172, X_PM1b_CNT_BLK @184: a system-I/O block wins over
-    // the legacy port; one in memory is a block this does not drive, and the
-    // legacy field stays.
+    // X_PM1a_CNT_BLK @172, X_PM1b_CNT_BLK @184: system I/O wins. Memory is not driven, and the legacy field stays.
     for (o, port) in [(172, &mut f.pm1a_cnt), (184, &mut f.pm1b_cnt)] {
         if t.len() >= o + 12 {
             let g = Gas::at(t, o);
@@ -488,16 +444,12 @@ pub fn parse_fadt(t: &[u8]) -> Option<Fadt> {
             f.pm_tmr_port = blk as u16;
         }
     }
-    // X_PM_TMR_BLK (GAS @208, ACPI 3.0+) wins when it names system I/O; one
-    // that names memory (a hardware-reduced platform) is a timer this reads
-    // no way, and the legacy field is not trusted past it.
+    // X_PM_TMR_BLK (GAS @208, ACPI 3.0+) wins for system I/O. Memory is not read, and the legacy field is dropped.
     if t.len() >= 220 && le64(t, 212) != 0 {
         f.pm_tmr_port = if t[208] == 1 && le64(t, 212) <= 0xFFFF { le64(t, 212) as u16 } else { 0 };
     }
     Some(f)
 }
-
-// ── \_S5 without an AML interpreter ────────────────────────────────────────
 
 /// AML opcodes the `\_S5` scan reads (ACPI 6.x §20.2).
 const AML_ZERO: u8 = 0x00;
@@ -510,16 +462,8 @@ const AML_QWORD: u8 = 0x0E;
 const AML_PACKAGE: u8 = 0x12;
 const AML_ROOT: u8 = b'\\';
 
-/// SLP_TYPa / SLP_TYPb of `\_S5` from the DSDT's bytes (the table, header
-/// included), without an AML interpreter: the first `Name (_S5, Package
-/// (n) { a, b, ... })` whose elements are integer constants, the shape every
-/// firmware this targets emits (QEMU's `{ 0, 0, 0, 0 }` on pc/q35, `{ 5, ...}`
-/// on microvm, AMD and Intel boards' `{ 0x05, Zero, ... }` / `{ 0x07, ... }`).
-/// A package built at run time (a `Method`, a `DefVarPackage`, an element
-/// that is a name) is `None`: reading it takes an interpreter, and the
-/// caller refuses S5 rather than guess a value. Values past the 3 bits of
-/// SLP_TYP are refused too. Where an `If` declares `_S5` in both arms the
-/// first arm's wins: the scan does not evaluate the predicate.
+/// First `Name (_S5, Package)` of integer constants. A `Method`, `DefVarPackage`, or name element is `None`.
+/// Values past the 3 bits of SLP_TYP are refused. Both arms of an `If`: the first arm wins.
 pub fn find_s5(dsdt: &[u8]) -> Option<(u8, u8)> {
     let body = dsdt.get(SDT_HEADER_LEN..)?;
     let mut i = 0;
@@ -541,7 +485,7 @@ pub fn find_s5(dsdt: &[u8]) -> Option<(u8, u8)> {
     None
 }
 
-/// `PackageOp PkgLength NumElements a b ...` right after the name.
+/// `PackageOp PkgLength NumElements` right after the name.
 fn s5_package(b: &[u8]) -> Option<(u8, u8)> {
     if *b.first()? != AML_PACKAGE {
         return None;
@@ -566,7 +510,7 @@ fn s5_package(b: &[u8]) -> Option<(u8, u8)> {
     Some((ints[0] as u8, ints[1] as u8))
 }
 
-/// An AML integer constant: its value and its length in bytes.
+/// Value and length in bytes.
 fn aml_integer(b: &[u8]) -> Option<(u64, usize)> {
     let width = match *b.first()? {
         AML_ZERO => return Some((0, 1)),
@@ -581,20 +525,18 @@ fn aml_integer(b: &[u8]) -> Option<(u64, usize)> {
     Some((v, 1 + width))
 }
 
-/// One DMAR remapping hardware unit (DRHD): an Intel VT-d register window.
+/// Intel VT-d register window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Drhd {
     pub segment: u16,
     pub base: u64,
-    /// The register window's size, from the DRHD's size field (4 KiB << n).
+    /// 4 KiB << n, from the DRHD size field.
     pub size: u64,
-    /// Flags bit 0: this unit covers every device of its segment not named
-    /// by another unit's scope.
+    /// Flags bit 0: every device of the segment not named by another unit.
     pub include_all: bool,
 }
 
-/// A region some device DMAs to while the OS runs (a DMAR RMRR, an IVRS
-/// IVMD): RAM the PMM must not hand out, `[base, base + len)`.
+/// DMAR RMRR or IVRS IVMD. RAM the PMM must not hand out, `[base, base + len)`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct DmaRegion {
     pub segment: u16,
@@ -602,20 +544,19 @@ pub struct DmaRegion {
     pub len: u64,
 }
 
-/// The DMAR table (Intel VT-d).
+/// Intel VT-d.
 #[derive(Clone, Copy, Debug)]
 pub struct Dmar {
-    /// Host address width minus one, as the table gives it.
+    /// Host address width minus one.
     pub host_addr_width: u8,
-    /// Flags bit 0 INTR_REMAP, bit 1 X2APIC_OPT_OUT, bit 2
-    /// DMA_CTRL_PLATFORM_OPT_IN.
+    /// Bit 0 INTR_REMAP, bit 1 X2APIC_OPT_OUT, bit 2 DMA_CTRL_PLATFORM_OPT_IN.
     pub flags: u8,
     pub units: [Drhd; MAX_IOMMUS],
     pub n_units: usize,
-    /// Reserved Memory Region Reporting structures.
+    /// RMRR structures.
     pub rmrr: [DmaRegion; MAX_IOMMU_REGIONS],
     pub n_rmrr: usize,
-    /// Units or regions past the capacities, and structures that were short.
+    /// Past the capacities, or short.
     pub skipped: usize,
     pub malformed: usize,
 }
@@ -640,7 +581,6 @@ impl Dmar {
     pub const fn intr_remap(&self) -> bool {
         self.flags & 1 != 0
     }
-    /// The register base of the unit that covers PCI segment 0: the DRHD with
     /// INCLUDE_PCI_ALL on segment 0, else the first DRHD on segment 0.
     pub fn segment0_unit(&self) -> Option<u64> {
         let on0 = || self.units().iter().filter(|u| u.segment == 0 && u.base != 0);
@@ -648,8 +588,6 @@ impl Dmar {
     }
 }
 
-/// Parse a DMAR body (36-byte header, host address width, flags, 10
-/// reserved bytes, then remapping structures of type/length).
 pub fn parse_dmar(t: &[u8], out: &mut Dmar) {
     *out = Dmar::EMPTY;
     if t.len() < SDT_HEADER_LEN + 12 {
@@ -685,8 +623,7 @@ pub fn parse_dmar(t: &[u8], out: &mut Dmar) {
             // RMRR: segment @6, base @8, limit @16 (inclusive).
             (1, 24..) => {
                 let (base, limit) = (le64(e, 8), le64(e, 16));
-                // A table is firmware's word: a region of the whole address
-                // space (0..=u64::MAX) has a length no u64 holds, and is refused.
+                // 0..=u64::MAX has no u64 length, and is refused.
                 let len = limit.checked_sub(base).and_then(|d| d.checked_add(1)).filter(|&l| rounds_to_pages(base, l));
                 if let Some(len) = len.filter(|_| out.n_rmrr < MAX_IOMMU_REGIONS) {
                     out.rmrr[out.n_rmrr] = DmaRegion { segment: le16(e, 6), base, len };
@@ -705,29 +642,29 @@ pub fn parse_dmar(t: &[u8], out: &mut Dmar) {
     }
 }
 
-/// One IVRS I/O virtualization hardware definition (IVHD): an AMD-Vi unit.
+/// AMD-Vi unit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Ivhd {
-    /// Block type: 0x10, or 0x11 / 0x40 (with the extended feature image).
+    /// 0x10, or 0x11 / 0x40 (those carry the extended feature image).
     pub kind: u8,
     pub flags: u8,
-    /// The unit's PCI function (bus:device.function).
+    /// Bus:device.function.
     pub device_id: u16,
     pub segment: u16,
-    /// The MMIO control-register base.
+    /// MMIO control-register base.
     pub base: u64,
-    /// The extended feature register image (types 0x11 and 0x40), else 0.
+    /// Types 0x11 and 0x40. 0 otherwise.
     pub efr: u64,
 }
 
-/// The IVRS table (AMD-Vi).
+/// AMD-Vi.
 #[derive(Clone, Copy, Debug)]
 pub struct Ivrs {
-    /// IVinfo: bits 21:15 VASize, 14:8 PASize, 0 EFRSup.
+    /// Bits 21:15 VASize, 14:8 PASize, 0 EFRSup.
     pub info: u32,
     pub units: [Ivhd; MAX_IOMMUS],
     pub n_units: usize,
-    /// IVMD memory definitions: RAM devices use unity-mapped.
+    /// RAM devices use unity-mapped.
     pub ivmd: [DmaRegion; MAX_IOMMU_REGIONS],
     pub n_ivmd: usize,
     pub skipped: usize,
@@ -750,14 +687,12 @@ impl Ivrs {
     pub fn ivmd(&self) -> &[DmaRegion] {
         &self.ivmd[..self.n_ivmd]
     }
-    /// The register base of the first AMD-Vi unit on PCI segment 0.
+    /// First unit on PCI segment 0.
     pub fn segment0_unit(&self) -> Option<u64> {
         self.units().iter().find(|u| u.segment == 0 && u.base != 0).map(|u| u.base)
     }
 }
 
-/// Parse an IVRS body (36-byte header, IVinfo, 8 reserved bytes, then IVHD
-/// and IVMD blocks of type/flags/length).
 pub fn parse_ivrs(t: &[u8], out: &mut Ivrs) {
     *out = Ivrs::EMPTY;
     if t.len() < SDT_HEADER_LEN + 12 {
@@ -775,8 +710,7 @@ pub fn parse_ivrs(t: &[u8], out: &mut Ivrs) {
         }
         let e = &t[o..o + len];
         match (kind, len) {
-            // IVHD 0x10: device id @4, base @8, segment @16. 0x11 and 0x40
-            // carry the extended feature register at @24.
+            // IVHD 0x10: device id @4, base @8, segment @16. 0x11 and 0x40 carry EFR @24.
             (0x10, 24..) | (0x11 | 0x40, 40..) => {
                 if out.n_units < MAX_IOMMUS {
                     out.units[out.n_units] = Ivhd {
@@ -795,8 +729,7 @@ pub fn parse_ivrs(t: &[u8], out: &mut Ivrs) {
             // IVMD 0x20 (all), 0x21 (select), 0x22 (range): start @16, length @24.
             (0x20..=0x22, 32..) => {
                 let (base, len) = (le64(e, 16), le64(e, 24));
-                // A region that runs past the end of the address space, or
-                // whose page rounding would, is refused, as a DMAR's.
+                // Past the end of the address space, or whose page rounding would, is refused.
                 if !rounds_to_pages(base, len) {
                     out.malformed += 1;
                 } else if out.n_ivmd < MAX_IOMMU_REGIONS {
@@ -813,17 +746,13 @@ pub fn parse_ivrs(t: &[u8], out: &mut Ivrs) {
     }
 }
 
-// ---------------------------------------------------------------
-// PPTT: the processor topology (what shares a core, a cluster, a cache)
-// ---------------------------------------------------------------
-
-/// Processors a [`Pptt`] keeps (the MADT's ceiling).
+/// Same ceiling as the MADT.
 pub const MAX_PPTT_CPUS: usize = MAX_LAPICS;
 
-/// A level the PPTT does not give.
+/// The table has no such node.
 pub const PPTT_NONE: u32 = u32::MAX;
 
-/// Deepest chain of parents, and of next-level caches, followed.
+/// Deepest parent chain, and next-level cache chain, followed.
 const PPTT_DEPTH: usize = 16;
 
 /// Processor-hierarchy flags (ACPI 6.4 table 5.158).
@@ -831,23 +760,18 @@ const PPTT_PACKAGE: u32 = 1 << 0;
 const PPTT_UID_VALID: u32 = 1 << 1;
 const PPTT_THREAD: u32 = 1 << 2;
 
-/// One processor of the PPTT, as the labels `azos_sched::topo` compares. A
-/// label is the table offset of the node that groups the processors, so it is
-/// unique across the whole table; [`PPTT_NONE`] when the table has no such
-/// node.
+/// Labels are table offsets, so they are unique. [`PPTT_NONE`] when the table has no such node.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PpttCpu {
-    /// The ACPI processor id, which the MADT's entry for the CPU also carries
-    /// (`Cpu::uid`).
+    /// ACPI processor id. The MADT entry carries the same `Cpu::uid`.
     pub uid: u32,
-    /// The core: the leaf itself, or its parent when the leaf is a thread.
+    /// The leaf, or its parent when the leaf is a thread.
     pub core: u32,
-    /// The node that holds the core, when it is not the package: the cluster.
+    /// The node holding the core, when that node is not the package.
     pub cluster: u32,
-    /// The last-level cache: the end of the next-level chain of the caches of
-    /// the outermost node that has any.
+    /// End of the next-level cache chain of the outermost node that has one.
     pub llc: u32,
-    /// The nearest node flagged as a physical package.
+    /// Nearest node flagged as a physical package.
     pub package: u32,
 }
 
@@ -855,9 +779,9 @@ pub struct PpttCpu {
 pub struct Pptt {
     pub cpus: [PpttCpu; MAX_PPTT_CPUS],
     pub n_cpus: usize,
-    /// Leaf processors past [`MAX_PPTT_CPUS`].
+    /// Leaves past [`MAX_PPTT_CPUS`].
     pub cpus_skipped: usize,
-    /// Structures whose length was short or ran past the table.
+    /// Length short, or past the table.
     pub malformed: usize,
 }
 
@@ -874,14 +798,12 @@ impl Pptt {
         &self.cpus[..self.n_cpus]
     }
 
-    /// The processor with ACPI processor id `uid`.
     pub fn for_uid(&self, uid: u32) -> Option<PpttCpu> {
         self.cpus().iter().copied().find(|c| c.uid == uid)
     }
 }
 
-/// A processor hierarchy node (type 0) at `off`: its flags, parent, ACPI id
-/// and the offsets of its private resources.
+/// Type 0 at `off`: flags, parent, ACPI id, private-resource offsets.
 struct PpttNode<'a> {
     flags: u32,
     parent: u32,
@@ -907,7 +829,7 @@ fn pptt_node(t: &[u8], off: u32) -> Option<PpttNode<'_>> {
     })
 }
 
-/// The cache structure (type 1) at `off`: its next level, 0 for none.
+/// Type 1 at `off`. Next level, or 0.
 fn pptt_cache_next(t: &[u8], off: u32) -> Option<u32> {
     let o = off as usize;
     if o < SDT_HEADER_LEN || o + 12 > t.len() || t[o] != 1 || (t[o + 1] as usize) < 12 || o + t[o + 1] as usize > t.len() {
@@ -916,8 +838,7 @@ fn pptt_cache_next(t: &[u8], off: u32) -> Option<u32> {
     Some(le32(t, o + 8))
 }
 
-/// The last cache of the longest next-level chain among `node`'s private
-/// resources: `(chain length, offset)`.
+/// `(chain length, offset)` of the longest next-level chain in `node`'s private resources.
 fn pptt_last_cache(t: &[u8], node: &PpttNode<'_>) -> Option<(usize, u32)> {
     let mut best: Option<(usize, u32)> = None;
     for r in node.resources.chunks_exact(4) {
@@ -937,12 +858,8 @@ fn pptt_last_cache(t: &[u8], node: &PpttNode<'_>) -> Option<(usize, u32)> {
     best
 }
 
-/// Parse a PPTT. The caller has checked the header.
-///
-/// A processor is a leaf of the hierarchy (no node names it as its parent)
-/// whose "ACPI processor id valid" flag is set. Walking up from it gives the
-/// labels of [`PpttCpu`]. Where the table nests clusters, the innermost one
-/// (the parent of the core) is the cluster.
+/// A processor is a leaf (nothing names it as parent) with the ACPI id valid.
+/// Nested clusters: the parent of the core is the cluster.
 pub fn parse_pptt(t: &[u8], out: &mut Pptt) {
     out.n_cpus = 0;
     out.cpus_skipped = 0;
@@ -988,7 +905,6 @@ pub fn parse_pptt(t: &[u8], out: &mut Pptt) {
     }
 }
 
-/// The labels of the leaf at `off`.
 fn pptt_cpu(t: &[u8], off: u32, leaf: &PpttNode<'_>) -> PpttCpu {
     let core_off = if leaf.flags & PPTT_THREAD != 0 && leaf.parent != 0 { leaf.parent } else { off };
     let mut cpu = PpttCpu { uid: leaf.uid, core: core_off, cluster: PPTT_NONE, llc: PPTT_NONE, package: PPTT_NONE };
@@ -1021,29 +937,26 @@ fn pptt_cpu(t: &[u8], off: u32, leaf: &PpttNode<'_>) -> PpttCpu {
     cpu
 }
 
-/// Everything the boot takes from ACPI.
 #[derive(Clone, Copy, Debug)]
 pub struct AcpiInfo {
     pub rsdp: u64,
     pub revision: u8,
-    /// Using the XSDT (64-bit pointers) rather than the RSDT.
+    /// 64-bit XSDT pointers, not the RSDT.
     pub xsdt: bool,
     pub madt: Option<Madt>,
     pub hpet: Option<Hpet>,
     pub fadt: Option<Fadt>,
-    /// Intel VT-d (DMAR) / AMD-Vi (IVRS): the IOMMU units and the RAM their
-    /// devices use. At most one of the two is present on a real machine.
+    /// At most one of DMAR and IVRS is present on a real machine.
     pub dmar: Option<Dmar>,
     pub ivrs: Option<Ivrs>,
-    /// The processor topology, when the firmware has a PPTT.
+    /// Present when the firmware has a PPTT.
     pub pptt: Option<Pptt>,
     pub mcfg: [McfgEntry; MAX_MCFG],
     pub n_mcfg: usize,
-    /// Every table read (signature, address, length), the root included,
-    /// for the reservation of their pages.
+    /// Signature, address, length, root included, so their pages can be reserved.
     pub tables: [([u8; 4], u64, u32); MAX_TABLES],
     pub n_tables: usize,
-    /// Tables skipped for a bad checksum, length or address.
+    /// Bad checksum, length, or address.
     pub bad_tables: usize,
 }
 
@@ -1072,8 +985,7 @@ impl AcpiInfo {
         &self.tables[..self.n_tables]
     }
 
-    /// The RAM ranges devices DMA to under the IOMMU's unity map (DMAR RMRRs,
-    /// IVRS IVMDs): `(base, len)`, to keep out of the page allocator.
+    /// `(base, len)` of RMRR and IVMD ranges. Keep them out of the page allocator.
     pub fn for_each_dma_region(&self, mut f: impl FnMut(u64, u64)) {
         if let Some(d) = &self.dmar {
             d.rmrr().iter().for_each(|r| f(r.base, r.len));
@@ -1083,7 +995,6 @@ impl AcpiInfo {
         }
     }
 
-    /// Number of IOMMU units the firmware lists, and which kind.
     pub fn iommu(&self) -> Option<(&'static str, usize)> {
         match (&self.dmar, &self.ivrs) {
             (Some(d), _) if d.n_units != 0 => Some(("Intel VT-d", d.n_units)),
@@ -1100,7 +1011,7 @@ impl AcpiInfo {
     }
 }
 
-/// Is there a valid RSDP at `pa`? Returns (revision, rsdt, xsdt).
+/// `(revision, rsdt, xsdt)` when the checksum holds.
 pub fn check_rsdp<M: PhysMem>(mem: &M, pa: u64) -> Result<(u8, u32, u64), AcpiError> {
     let b = mem.read(pa, 20).ok_or(AcpiError::NoRsdp)?;
     if &b[0..8] != b"RSD PTR " {
@@ -1126,9 +1037,7 @@ pub fn check_rsdp<M: PhysMem>(mem: &M, pa: u64) -> Result<(u8, u32, u64), AcpiEr
     Ok((rev, rsdt, 0))
 }
 
-/// The legacy RSDP search (no pointer from the boot protocol): the first
-/// KiB of the EBDA (segment at 0x40E), then 0xE0000..0x100000, on 16-byte
-/// boundaries.
+/// First KiB of the EBDA (segment at 0x40E), then 0xE0000..0x100000, on 16-byte boundaries.
 pub fn find_rsdp<M: PhysMem>(mem: &M) -> Option<u64> {
     let scan = |start: u64, end: u64| -> Option<u64> {
         let mut pa = start & !15;
@@ -1151,7 +1060,6 @@ pub fn find_rsdp<M: PhysMem>(mem: &M) -> Option<u64> {
     scan(0xE_0000, 0x10_0000)
 }
 
-/// A table's bytes at `pa` once its header length and checksum are good.
 pub fn table<M: PhysMem>(mem: &M, pa: u64) -> Option<&[u8]> {
     if pa == 0 {
         return None;
@@ -1165,8 +1073,6 @@ pub fn table<M: PhysMem>(mem: &M, pa: u64) -> Option<&[u8]> {
     if checksum_ok(t) { Some(t) } else { None }
 }
 
-/// Walk the root table from the RSDP at `rsdp_pa` and parse what the
-/// platform uses into `out`.
 pub fn parse<M: PhysMem>(mem: &M, rsdp_pa: u64, out: &mut AcpiInfo) -> Result<(), AcpiError> {
     *out = AcpiInfo::EMPTY;
     let (rev, rsdt, xsdt) = check_rsdp(mem, rsdp_pa)?;
@@ -1193,15 +1099,13 @@ pub fn parse<M: PhysMem>(mem: &M, rsdp_pa: u64, out: &mut AcpiInfo) -> Result<()
         out.note(sig, pa, t.len() as u32);
         match &sig {
             b"APIC" => {
-                // In place: a Madt is ~3 KiB, too big to move through the
-                // boot stack twice.
+                // A Madt is ~3 KiB. Filling it in place keeps it off the boot stack.
                 let m = out.madt.insert(Madt::EMPTY);
                 parse_madt(t, m);
             }
             b"HPET" => out.hpet = parse_hpet(t),
             b"FACP" => {
-                // The DSDT is read here, while the boot identity map can
-                // reach it: `\_S5` for the power-off, nothing else.
+                // Read while the boot identity map can reach it. `\_S5` only.
                 out.fadt = parse_fadt(t).map(|mut f| {
                     f.s5 = table(mem, f.dsdt).filter(|d| &d[0..4] == b"DSDT").and_then(find_s5);
                     f

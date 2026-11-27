@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The local APIC, per CPU: x2APIC (MSRs 0x800+) when the CPU has it and
-//! Kconfig `X86_X2APIC` allows it, else xAPIC MMIO at the MADT/IA32_APIC_BASE
-//! address. One mode for the whole machine, chosen once by [`select_mode`]
-//! on the boot CPU; every CPU then runs [`init_local`].
-//!
-//! The vector map is [`super::encode`]'s; device lines go through
-//! [`super::ioapic`].
+//! x2APIC (MSRs 0x800+) or xAPIC MMIO. One mode for the machine, chosen once on the boot CPU.
 
 #![cfg(target_arch = "x86_64")]
 
@@ -27,10 +21,7 @@ static X2APIC: AtomicBool = AtomicBool::new(false);
 /// The xAPIC register window (identity-mapped by `kernel_mmio_windows`).
 static XAPIC_BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// Choose x2APIC or xAPIC for every CPU (boot CPU, before [`init_local`]), by
-/// [`encode::apic_mode`]: Kconfig `X86_X2APIC`, the CPU's CPUID bit, the
-/// largest APIC ID in the MADT and the DMAR's X2APIC_OPT_OUT. Returns true
-/// for x2APIC and the reason.
+/// Boot CPU, before [`init_local`]. True means x2APIC. DMAR X2APIC_OPT_OUT can force xAPIC.
 pub fn select_mode() -> (bool, encode::ApicWhy) {
     use azos_arch_api::isa::{x86_64::X2APIC as policy, ExtPolicy};
     let p = platform();
@@ -43,13 +34,12 @@ pub fn select_mode() -> (bool, encode::ApicWhy) {
     (x2, why)
 }
 
-/// The mode [`select_mode`] chose.
 #[inline]
 pub fn x2apic() -> bool {
     X2APIC.load(Ordering::Relaxed)
 }
 
-/// The xAPIC MMIO window (`None` in x2APIC mode): one page.
+/// xAPIC page, or `None` in x2APIC mode.
 pub fn mmio_window() -> Option<usize> {
     if x2apic() { None } else { Some(XAPIC_BASE.load(Ordering::Relaxed)) }
 }
@@ -76,15 +66,12 @@ pub fn write(reg: u32, v: u32) {
     }
 }
 
-/// This CPU's APIC ID (32-bit in x2APIC mode, 8-bit in xAPIC mode).
+/// 32-bit in x2APIC mode, bits 31:24 in xAPIC mode.
 pub fn id() -> u32 {
     if x2apic() { read(LAPIC_ID) } else { read(LAPIC_ID) >> 24 }
 }
 
-/// Enable this CPU's LAPIC in the chosen mode: spurious vector, TPR 0, the
-/// LINT pins (LINT0 masked: the 8259s are not wired through; the MADT's NMI
-/// entries for this CPU on their pin), the error vector, the timer masked
-/// until `timer::init_local`. `cpu` is the dense CPU number.
+/// LINT0 stays masked (8259s are not wired). Timer stays masked until `timer::init_local`.
 pub fn init_local(cpu: usize) {
     let base = cpu::rdmsr(APIC_BASE_MSR);
     if x2apic() {
@@ -128,19 +115,15 @@ pub fn init_local(cpu: usize) {
     eoi();
 }
 
-/// End of interrupt for the vector in service (never for the spurious one).
 #[inline(always)]
 pub fn eoi() {
     write(LAPIC_EOI, 0);
 }
 
-/// Send the ICR low word `low` to APIC ID `dest`. `false` if the destination
-/// is unreachable in this mode (above 255 in xAPIC mode).
+/// `false` when `dest` does not fit this mode (above 255 in xAPIC).
 pub fn send_raw(dest: u32, low: u32) -> bool {
     if x2apic() {
-        // x2APIC ICR writes are not serializing: order earlier stores (the
-        // enqueue an IPI announces) before the IPI, as Linux's
-        // weak_wrmsr_fence does.
+        // x2APIC ICR writes are not serializing. Order the announced stores before the IPI.
         // SAFETY: fences only.
         unsafe { core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags)) };
         cpu::wrmsr(x2apic_msr(LAPIC_ICR_LOW), icr_x2apic(dest, low));
@@ -166,7 +149,6 @@ fn wait_icr_idle() {
     }
 }
 
-/// A fixed-vector IPI to dense CPU `cpu`.
 pub fn send_ipi(cpu: usize, vector: u8) -> bool {
     match platform().apic_id(cpu) {
         Some(dest) => send_raw(dest, icr_fixed(vector)),
@@ -174,40 +156,27 @@ pub fn send_ipi(cpu: usize, vector: u8) -> bool {
     }
 }
 
-/// A fixed-vector IPI to every CPU but this one (the shootdown broadcast).
 pub fn send_ipi_all_but_self(vector: u8) {
     send_raw(0, icr_fixed(vector) | ICR_ALL_BUT_SELF);
 }
 
-/// The MSI address/data that deliver `vector` to dense CPU `cpu`.
 pub fn msi(cpu: usize, vector: u8) -> Option<(u64, u32)> {
     let dest = platform().apic_id(cpu)?;
     Some((encode::msi_address(dest)?, encode::msi_data(vector)))
 }
 
-// ── MSI vectors ─────────────────────────────────────────────────────────────
-//
-// PCI MSI and MSI-X deliver straight to a LAPIC, with no IOAPIC line: the
-// device writes `msi(cpu, vector)`'s address/data pair. The vectors come from
-// a block just above the IOAPIC lines (`encode::msi_block`), so `dispatch`
-// tells an MSI from a GSI by number alone.
-
 /// Most MSI vectors handed out (Kconfig `X86_MSI_VECTORS`).
 const MSI_MAX: usize = azos_limits::X86_MSI_VECTORS;
 const _: () = assert!(MSI_MAX >= 1 && MSI_MAX <= 128, "X86_MSI_VECTORS is 1..=128");
 
-/// The block's first vector and size, fixed by the first [`msi_alloc`]
-/// (0 until then: no MSI vector is owned).
+/// 0 until the first [`msi_alloc`]: no MSI vector is owned.
 static MSI_FIRST: AtomicU8 = AtomicU8::new(0);
 static MSI_ROOM: AtomicU8 = AtomicU8::new(0);
-/// Vectors handed out so far.
 static MSI_USED: AtomicU8 = AtomicU8::new(0);
-/// Deliveries per MSI vector (index = vector - first).
+/// Index is `vector - first`.
 static MSI_HITS: [AtomicU32; MSI_MAX] = [const { AtomicU32::new(0) }; MSI_MAX];
 
-/// Reserve `n` consecutive MSI vectors; the first one. `None` once the block
-/// is spent, or before the IOAPICs are registered (the block sits above them).
-/// Boot CPU, during device bring-up.
+/// First of `n` consecutive vectors. `None` if the block is spent or no IOAPIC is registered yet.
 pub fn msi_alloc(n: u8) -> Option<u8> {
     if MSI_FIRST.load(Ordering::Acquire) == 0 {
         let limit = super::ioapic::gsi_limit();
@@ -228,14 +197,10 @@ pub fn msi_alloc(n: u8) -> Option<u8> {
         .map(|used| first + used)
 }
 
-/// Vectors of the block given back ([`msi_free`]), one bit per vector of the
-/// block (`vector - first`), for [`msi_alloc_one`] to hand out again.
+/// Bit `vector - first`, for [`msi_alloc_one`] to hand out again.
 static MSI_FREED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// One MSI vector for a ring-3 handler (`PORT_SRC_IRQ` on an MSI line): a
-/// vector given back by [`msi_free`] first, else a new one ([`msi_alloc`]).
-/// Unlike the kernel's, it is returned when the binding goes, so a driver that
-/// restarts does not spend the block. `None` once the block is spent.
+/// A freed vector first, else a new one. Returned when the binding goes, so a restart does not spend the block.
 pub fn msi_alloc_one() -> Option<u8> {
     let first = MSI_FIRST.load(Ordering::Acquire);
     if first != 0 {
@@ -253,8 +218,7 @@ pub fn msi_alloc_one() -> Option<u8> {
     msi_alloc(1)
 }
 
-/// Give back a vector [`msi_alloc_one`] handed out. A vector outside the
-/// block is ignored.
+/// A vector outside the block is ignored.
 pub fn msi_free(vector: u8) {
     let first = MSI_FIRST.load(Ordering::Acquire);
     let i = vector.wrapping_sub(first) as usize;
@@ -263,14 +227,12 @@ pub fn msi_free(vector: u8) {
     }
 }
 
-/// Does `vector` belong to a reserved MSI vector?
 #[inline]
 pub fn msi_owns(vector: u8) -> bool {
     let first = MSI_FIRST.load(Ordering::Acquire);
     first != 0 && vector >= first && (vector - first) < MSI_USED.load(Ordering::Acquire)
 }
 
-/// Count a delivery on `vector` (the interrupt path, before its handler).
 #[inline]
 pub fn msi_note(vector: u8) {
     let first = MSI_FIRST.load(Ordering::Acquire);
@@ -279,7 +241,6 @@ pub fn msi_note(vector: u8) {
     }
 }
 
-/// Deliveries counted on `vector`.
 pub fn msi_delivered(vector: u8) -> u32 {
     let first = MSI_FIRST.load(Ordering::Acquire);
     MSI_HITS.get(vector.wrapping_sub(first) as usize).map_or(0, |h| h.load(Ordering::Relaxed))

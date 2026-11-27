@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! riscv64's [`ArchEntry`]: the early-boot hooks `boot::early_main` calls
-//! and the rest of the boot (`boot_hooks.rs`), and the secondary-hart steps
-//! the shared `boot::smp::secondary_main` calls.
-//! Every method is `#[inline(always)]` on a zero-sized type, so a call
-//! through `crate::ARCH_ENTRY` compiles to the hook body itself.
-
 use azos_arch::{cpu, ArchEntry};
 
-/// The riscv64 boot sequence (`crate::ARCH_ENTRY`).
 pub struct Entry;
 
 impl ArchEntry for Entry {
@@ -109,62 +102,39 @@ impl ArchEntry for Entry {
         crate::boot_hooks::arch_enter_scheduler(hart_id)
     }
 
-    /// Also noted by the waker before `hart_start`; a hart that arrives here
-    /// without being started (firmware HSM state, a resumed hart) must still
-    /// be in the shootdown's scan before it can publish a root.
+    /// A hart that was not started must still be in the shootdown scan before it publishes a root.
     #[inline(always)]
     fn secondary_tlb_online(&self, cpu: usize) {
         azos_arch::tlb::note_hart_online(cpu);
     }
 
-    /// This hart's controller state, then timer, software AND external
-    /// interrupts in `sie` (boot.S cleared it).
-    ///
-    /// `SIE_SSIE` was once missing here, and that was the whole K-C15
-    /// doorbell: a cross-hart wake set `sip.SSIP` on a hart whose
-    /// `sie.SSIE` was clear, so the wake waited for the next tick (vsbench
-    /// `ipc-rt`: 5-15 ms against Linux's 276-417 us, gone at `-smp 1`).
-    ///
-    /// `SEIE`: a ring-3 line is routed to the hart its binding
-    /// task is pinned to (`azos_irq::user_irq`), so every hart claims
-    /// external interrupts. PLIC: this hart's S-context threshold 0 (OpenSBI
-    /// leaves 7, "mask all"; the global priorities, set once by the boot
-    /// hart, hold ring 3's masks and are not rewritten). AIA: this hart's
-    /// IMSIC file and the wired identities (`user_irq::hart_ready`). The
-    /// context's enable bits are only set by a ring-3 route to this hart.
+    /// OpenSBI leaves the S-context threshold at 7. Every hart claims `SEIE`: a ring-3 line is pinned to one hart.
     #[inline(always)]
     fn secondary_irq_init(&self, cpu: usize) {
         azos_irq::irqchip::init(cpu as u32);
         let sie = cpu::read_sie();
         #[cfg(not(feature = "irq-secondary-seie-canary"))]
         cpu::write_sie(sie | cpu::SIE_STIE | cpu::SIE_SSIE | cpu::SIE_SEIE);
-        // Canary: the secondary entry as it was, SEIE clear. A ring-3 line
-        // routed here is never taken: captest's first delivery times out.
+        // SEIE stays clear, so a ring-3 line routed here is never taken.
         #[cfg(feature = "irq-secondary-seie-canary")]
         cpu::write_sie(sie | cpu::SIE_STIE | cpu::SIE_SSIE);
         azos_irq::user_irq::hart_ready(cpu as u32);
-        // This hart's `scounteren`: the clock, and the counters ring 3 may read.
         azos_arch::pmu::start_this_cpu();
-        // This hart's `senvcfg`: U-mode's environment (`azos_arch::ext::senvcfg`).
         azos_arch::ext::senvcfg::init_this_hart();
     }
 
-    /// The first tick for this hart (SBI `set_timer` / `stimecmp`).
     #[inline(always)]
     fn secondary_timer_init(&self, cpu: usize) {
         azos_time::set_next_tick(cpu as u32);
     }
 
-    /// Nothing to publish: `kernel_main` on riscv64 does not wait for a
-    /// per-hart online flag (the HSM `hart_start` return is its readback).
+    /// `hart_start`'s return is the readback. There is no per-hart online flag.
     #[inline(always)]
     fn secondary_publish_online(&self, _cpu: usize) {}
 
-    /// The vDSO clock on riscv64: the watchdog tick count and `rdtime` in ms
-    /// at the fixed `TIMER_FREQ`.
     #[inline(always)]
     fn vdso_counter_scale(&self) -> Option<(u64, u64, u64)> {
-        // `rdtime` already counts at TIMER_FREQ: nothing to convert.
+        // `rdtime` already counts at `TIMER_FREQ`.
         None
     }
 

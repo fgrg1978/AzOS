@@ -1,48 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Limine boot entry (Kconfig `X86_BOOT_LIMINE`, cargo feature
-//! `x86-limine`): the request structs the loader fills, and
-//! [`limine_prepare`], the Rust half of `_limine_start` (boot.S).
-//!
-//! **What Limine does differently from PVH.** It enters in 64-bit mode on
-//! ITS page tables (a higher-half map of the kernel at wherever it loaded
-//! it, plus an HHDM), with its own stack, GDT and IDT. This kernel needs
-//! three things PVH gave it: a way to turn an image address into a physical
-//! one (`mmu::image_phys`: the image is linked in the top 2 GiB, and where
-//! the loader put it is a runtime fact, not a constant), boot.S's page
-//! tables (0..4 GiB 1:1, the direct map, the image at its link address), and
-//! its boot information as a PVH `hvm_start_info`. So `_limine_start` runs
-//! this function on a static stack, before any switch of tables:
-//!
-//!   1. read the responses into a [`Snapshot`] (they live in loader memory
-//!      that only the loader's tables map);
-//!   2. record the slide between the physical address Limine gave the image
-//!      and the one its link address implies, build the image map (4 KiB
-//!      leaves, wherever the frames are) and refuse an image the map cannot
-//!      hold or that lies where the 32-bit stages cannot reach;
-//!   3. fill the same page-table statics boot.S fills, and the PVH-shaped
-//!      record (E820 memory map, RSDP) `firmware::platform::discover` reads;
-//!   4. return the CR3 value; the asm installs it and continues at the same
-//!      virtual addresses, into boot.S's shared 64-bit tail.
-//!
-//! The image is not copied and nothing assumes a physical address for it:
-//! `plan_relocation` and the fixed 32 MiB link-time physical base are gone.
-//! The loader's memory-map entry for the image is not RAM, so the page
-//! allocator never sees those frames.
-//!
-//! The module request's files become the record's PVH module list, so the
-//! microcode loader reads one list whichever entry ran.
-//!
-//! Not done: no command line (the kernel-file request is not made), the
-//! loader's parked APs are left to the INIT/SIPI path (their memory stays
-//! reserved), 5-level paging is not requested, and the kernel is not
-//! position-independent in virtual space: the loader's KASLR is off for a
-//! non-relocatable ELF, so the virtual base is the link address (the next
-//! step toward KASLR is `-C relocation-model=pie`, which this slide does not
-//! need).
-//!
-//! Untested on a real Limine: see `azos_arch::firmware::limine` for the provenance of
-//! the protocol constants (every one `[verify]`).
+//! Limine enters in 64-bit on its own tables. This fills boot.S's tables and a PVH `hvm_start_info`, then returns CR3.
+//! Responses live only in the loader's map, so they are copied before the switch. The image's map entry is not RAM.
 
 use core::cell::UnsafeCell;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
@@ -51,7 +10,7 @@ use azos_arch::firmware::bootinfo::{HvmStartInfo, MemEntry, ModEntry, MAX_MEM_EN
 use azos_arch::firmware::limine::{self as lm, FbInfo, Responses, Snapshot, VirtMem};
 use azos_arch::mmu::{image_phys, set_image_slide, slide_for, DIRECT_MAP_BASE, KERNEL_VA_OFFSET};
 
-// ── the requests (section `.limine_requests`, kept by the linker script) ────
+// `.limine_requests` is kept by the linker script. The loader fills these before the kernel runs.
 
 /// A request: the id, the revision we ask for, and the response pointer the
 /// loader fills (read volatile: no one in Rust writes it).
@@ -127,7 +86,7 @@ static REQ_MODULE: Request = Request::new(lm::ID_MODULE);
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END: Words<2> = Words(UnsafeCell::new(lm::REQUESTS_END_MARKER));
 
-// ── boot-time state ─────────────────────────────────────────────────────────
+
 
 /// Written by the boot CPU in `limine_prepare` (before anything else runs),
 /// read-only after.
@@ -196,7 +155,7 @@ impl VirtMem for LiveMem {
     }
 }
 
-// ── refusing: COM1, then power off ──────────────────────────────────────────
+
 
 use azos_arch::cpu::COM1;
 
@@ -289,7 +248,7 @@ fn map_error_text(e: azos_arch::smp::InstallError) -> &'static str {
     }
 }
 
-// ── the Rust half of `_limine_start` ────────────────────────────────────────
+
 
 /// Called by `_limine_start` on a static stack, in the loader's address
 /// space. Returns the CR3 value for boot.S's tables; the image is where the
@@ -407,7 +366,7 @@ unsafe fn build_tables(image_pd: u64) -> u64 {
     pa(pml4)
 }
 
-// ── what later boot code reads ──────────────────────────────────────────────
+
 
 fn handoff() -> &'static Handoff {
     // SAFETY: written once in `limine_prepare`, before anything else ran.

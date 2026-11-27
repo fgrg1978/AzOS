@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! libFuzzer target: CONFIG.INI as the kernel reads it at boot
-//! (`cfg_load_verified`, both trust outcomes), every accessor, and the
-//! serialise -> reload round trip the kernel relies on when it writes the
-//! factory defaults back to the card on first boot.
-//!
-//! The parser's state is a set of statics; every iteration starts with a load,
-//! which replaces all of it, so iterations do not leak into each other.
+//! The parser's state is static. Every iteration starts with a load, so one iteration cannot leak into the next.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -23,11 +17,9 @@ fn snapshot() -> Vec<(Vec<u8>, Vec<u8>)> {
 fuzz_target!(|data: &[u8]| {
     let Some((&flags, ini)) = data.split_first() else { return };
 
-    // The boot path, with and without a verified signature.
     let _ = cfg_load_verified(ini, flags & 1 != 0);
 
-    // The parser alone, then everything a reader of the table can do.
-    // A refused file (e.g. a repeated key) is a valid outcome, not a finding.
+    // A refused file (a repeated key) is a valid outcome.
     let _ = cfg_load(ini);
     assert!(cfg_count() <= MAX_ENTRIES);
     let before = snapshot();
@@ -38,9 +30,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = cfg_get_i32(k, -7);
     }
 
-    // Round trip: what `cfg_serialize` writes must load back to the same
-    // table. Skipped when the load cut something (a cut can end in
-    // whitespace that the reload trims; counted and reported at boot).
+    // Skipped when the load cut something: a cut can end in whitespace the reload trims.
     let cut = cfg_truncated_count() != 0
         || cfg_dropped_count() != 0
         || before.iter().any(|(k, _)| k.len() == MAX_KEY);
@@ -51,7 +41,6 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(snapshot(), before, "serialised table reloads differently");
     }
 
-    // `cfg_set` with a key/value taken from the input itself.
     if let Some(pos) = ini.iter().position(|&b| b == b'=') {
         let (k, v) = (&ini[..pos], &ini[pos + 1..]);
         let k = &k[..k.len().min(MAX_KEY + 1)];

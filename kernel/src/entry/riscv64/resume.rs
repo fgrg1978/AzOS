@@ -1,26 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! riscv64's saved-context path (Kconfig `CPU_IDLE_POWERDOWN`, `CPU_HOTPLUG`):
-//! a hart that loses its context (a non-retentive `hart_suspend`, or a stop the
-//! kernel will undo) keeps it in its [`SaveArea`] and comes back through
-//! `_secondary_start`, the entry every secondary hart boots through.
-//!
-//! * `azos_cpu_save_run(area, finisher, arg)`: store `ra`, `sp`, `gp`, `tp`,
-//!   `s0..s11` and `satp`, `stvec`, `sscratch`, `sstatus` in `area`, call
-//!   `finisher(arg)` (the firmware call that takes the hart away) and return its
-//!   value, which is an error: when the call works the hart does not come back
-//!   here.
-//! * `_secondary_start` (boot.S), once it has a stack and a trap vector, asks
-//!   `azos_cpu_resume_check(hart)` for a slot; a slot goes to
-//!   `azos_cpu_resume_restore`, no slot to `secondary_main` as ever.
-//! * `azos_cpu_resume_restore(area)`: publish the saved root for the TLB
-//!   shootdown (the context switch's order: before the `csrw`), install `satp`,
-//!   `stvec`, `sscratch`, `sstatus`, reload the registers and return
-//!   `RESUMED` from `azos_cpu_save_run`, to the caller that saved them.
-//!
-//! The hart runs at `satp = 0` until the `csrw`, at its physical addresses,
-//! which are the kernel's virtual ones (the image is identity mapped), and the
-//! stack it restores is mapped by the root it restores.
+//! A hart that loses its context comes back through `_secondary_start`.
+//! Publish the saved root before `csrw satp`. Until then the hart runs at `satp = 0`, and the stack it restores must be in that root.
 
 use azos_arch::firmware::SaveArea;
 use core::mem::offset_of;

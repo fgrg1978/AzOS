@@ -1,42 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Linker-script parameters for the translation granule.
-//!
-//! `arch/aarch64/boot/linker-aarch64.ld` aligns every output section to a page (W^X
-//! remaps whole pages, so `.text` and `.rodata` must not share one) and
-//! links the kernel `KERNEL_VA_OFFSET` above its load address. Both depend
-//! on the granule the cargo features `page-16k` / `page-64k` select
-//! (config/arch/Kconfig.isa `AARCH64_PAGE_*`; neither = 4 KiB). A linker script
-//! cannot read a cargo feature, so this writes them into
-//! `$OUT_DIR/azos_granule.ld`, which the script `INCLUDE`s through the
-//! search path added below.
-//!
-//! The values are not trusted on their own: the script ASSERTs both against
-//! absolute symbols `boot.S` emits from Rust's own constants
-//! (`_azos_page_size_check`, `_kernel_va_offset_check`), so if this file
-//! and `arch/aarch64/src/mmu.rs` ever disagree the kernel fails
-//! to link. The riscv64 linker scripts do not include the file.
-//!
-//! The image's RAM region is the configuration's too (`azos_ram.ld`,
-//! `AZOS_RAM_BYTES` = Kconfig `RAM_SIZE`): the default riscv64 and aarch64
-//! scripts link into a region of the RAM the board is configured with, so a
-//! preset whose static tables are large (a server's task, socket and
-//! capability tables) links when its RAM holds them, and one whose RAM does
-//! not stops the link naming the bytes it overflows by.
-//!
-//! It also owns the link half of virtual KASLR (config/kernel/Kconfig.hardening,
-//! KASLR): any policy but `n`, where the choice exists, links the kernel as a
-//! static position-independent executable, so the boot's relocation walk
-//! (`*_early_kaslr`) has a table of `R_*_RELATIVE` entries to apply. The
-//! decision is read from the same configuration `azos_limits` compiles the
-//! policy from (`KCONFIG_CONFIG`, else the workspace `.config`), so the code
-//! that slides the image and the link that makes sliding it sound can never
-//! disagree, whichever command line built the kernel. They did once: every
-//! gate and check-fast build passed only `kconfig_to_cargo.py --base`, the
-//! link args lived in `--rustflags`, and a `probe` kernel with an empty table
-//! slid its image anyway, its data still pointing at the link address (the
-//! boot hung at the first indirect call after the NX sweep took X off that
-//! address's alias).
+//! Linker scripts cannot see cargo features or Kconfig, so the granule,
+//! the RAM region and the KASLR `-pie` args are written from here.
+//! The aarch64 script ASSERTs the granule against symbols `boot.S` emits.
 
 use std::env;
 use std::fs;
@@ -48,8 +14,7 @@ fn main() {
     if f16 && f64 {
         panic!("kernel features `page-16k` and `page-64k` are exclusive (Kconfig AARCH64_PAGE_* is a choice)");
     }
-    // Page size and input range, mirroring arch-aarch64's `Granule` table:
-    // 4 KiB and 16 KiB walk three levels at 39 bits, 64 KiB needs 48.
+    // 4 KiB and 16 KiB walk 39 bits; 64 KiB needs 48 (aarch64 `Granule`).
     let (page, va_bits): (u64, u32) = if f64 {
         (65536, 48)
     } else if f16 {
@@ -65,7 +30,7 @@ fn main() {
          KERNEL_VA_OFFSET_LITERAL = {offset:#x};\n"
     );
     let path = out.join("azos_granule.ld");
-    // Rewrite only on change, so an unchanged granule does not relink.
+    // An unchanged file must not relink the kernel.
     if fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
         fs::write(&path, text).expect("write azos_granule.ld");
     }
@@ -76,10 +41,7 @@ fn main() {
     kaslr_link();
 }
 
-/// A cargo `*-canary` feature breaks a mechanism on purpose, for a gate row
-/// that proves its test goes red. It never belongs to a release or a
-/// certifiable image: the build stops, naming the features, unless the
-/// configuration is BUILD_TYPE_DEV. A host build, or one with no .config, is not checked.
+/// A cargo `*-canary` feature is a deliberate break, refused outside BUILD_TYPE_DEV.
 fn refuse_canaries_outside_dev() {
     let Some(text) = bare_kconfig() else { return };
     if text.lines().any(|l| l.trim() == "CONFIG_BUILD_TYPE_DEV=y") {
@@ -101,8 +63,7 @@ fn refuse_canaries_outside_dev() {
     }
 }
 
-/// The Kconfig text a bare-metal kernel build reads, as
-/// crates/core/limits/build.rs finds it; `None` for a host build.
+/// Kconfig text of a bare-metal build, or `None` on the host.
 fn bare_kconfig() -> Option<String> {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("none") {
         return None;
@@ -123,9 +84,7 @@ fn bare_kconfig() -> Option<String> {
     Some(fs::read_to_string(&cfg).unwrap_or_default())
 }
 
-/// `azos_ram.ld`: `AZOS_RAM_BYTES`, the RAM the configuration expects, and
-/// `AZOS_DRAM_BASE`, where riscv64 RAM starts (Kconfig RISCV_DRAM_BASE; 0 on
-/// the ISAs that link elsewhere).
+/// `AZOS_RAM_BYTES` from `RAM_SIZE`, and riscv64's `AZOS_DRAM_BASE` (0 elsewhere).
 fn ram_region(out: &std::path::Path) {
     let Some(text) = bare_kconfig() else { return };
     let mib: u64 = text
@@ -150,20 +109,12 @@ fn ram_region(out: &std::path::Path) {
     }
 }
 
-/// The `-pie` link of a kernel whose KASLR policy is not `n` (module doc).
-/// `-pie` is explicit because the bare-metal targets do not ask for it,
-/// `--no-dynamic-linker` keeps lld from wanting an interpreter, `-z notext`
-/// lets read-only tables carry relocations (the boot applies them before the
-/// pages are made read-only), `-z norelro` drops the RELRO segment nothing
-/// would apply. The codegen half stays in tools/build/kconfig_to_cargo.py
-/// (kaslr_rustflags): x86_64 needs `-C relocation-model=pie`, which only
-/// RUSTFLAGS can set; a build without it fails to link here (`R_X86_64_32S`
-/// in a `-pie` link) instead of producing an image the boot cannot slide.
+/// Bare-metal targets do not ask for `-pie`. `-z notext` lets the boot relocate read-only tables first.
+/// x86_64 also needs `-C relocation-model=pie` in RUSTFLAGS, or this link dies on `R_X86_64_32S`.
 fn kaslr_link() {
     let Some(text) = bare_kconfig() else { return };
     let on = |k: &str| text.lines().any(|l| l.trim() == format!("CONFIG_{k}=y"));
-    // `azos_arch_api::kaslr::ENABLED`: available and not `n` (a choice with
-    // no member set reads as `probe`, as ExtPolicy::from_kconfig does).
+    // An unset KASLR choice reads as `probe`, as `ExtPolicy::from_kconfig` does.
     if !on("KASLR_AVAILABLE") || on("KASLR_NEVER") {
         return;
     }

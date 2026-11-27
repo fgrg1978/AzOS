@@ -1,18 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! aarch64 boot hooks: the ISA-specific steps of the generic early boot
-//! (`boot::early_main`, kernel/src/boot/early.rs), which calls them through
-//! this ISA's `ArchEntry` (`arch_entry.rs`), plus the late VirtIO mapping,
-//! the PSCI `CPU_ON` secondary wake with its online readback and cross-core
-//! SGI proof, and the hand-off to the scheduler.
-//!
-//! What is aarch64's own here: the entry-EL and SCTLR/FDT/FP proofs, the DTB
-//! reservation, TTBR1 publication and the device-only TTBR0, the guard
-//! readbacks and PAN probe, GICv3 + ITS, the PL011 interrupt, PSCI, the EL1
-//! virtual timer and the boot self-tests that need interrupts (svc, ticks,
-//! FP across an interrupt, IRQ stack, TTBR1 alias, granule, TCR). The common
-//! steps (console, memory map, page tables, W^X/NX, guards, heap) are in
-//! `early_main` (`tools/lint/boot_seq_lint.py` keeps them there).
+//! The aarch64 steps of early boot: SCTLR and the DTB, the GIC, PSCI and the EL1 timer.
 
 use azos_arch_api::isa::aarch64 as policy;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -23,27 +11,17 @@ use azos_arch::{timer as arch_timer, Interrupts, ARCH};
 use azos_drv_base::platform::hw;
 use core::sync::atomic::Ordering as AOrdering;
 
-/// `SCTLR_EL1` as read before the first lock (`pre_console`), printed by
-/// `boot_banner` once `kprintln!` is safe.
 static SCTLR_BEFORE_FIRST_LOCK: AtomicU64 = AtomicU64::new(0);
 
-/// The scheduler tick on aarch64. Mirrors `clint::SCHED_HZ`'s boot default
-/// (100 Hz): read by `timer_init` (the period) and `boot_selftests` (the
-/// expected tick time).
 pub(crate) const AARCH64_SCHED_HZ: u64 = 100;
 
-/// The parsed device tree (`None`: no pointer, or one that did not parse).
 pub struct Firmware {
     info: Option<azos_dtb::DtbInfo>,
-    /// The logical CPUs and their MPIDR affinities (`azos_percpu::CpuMap`).
     cpus: azos_percpu::CpuMap,
-    /// The GIC the tree names (`azos_irq::gic`); `None`: no tree, or
-    /// no GIC node in it.
     gic: Option<azos_irq::gic::Gic>,
 }
 
-/// `true` when boot.S dropped from EL2 to EL1. Written by boot.S before the
-/// drop (or left 0 if none was needed); see that file's header comment.
+/// Written by boot.S before the drop, or left 0 when none was needed.
 fn entered_at_el2() -> bool {
     unsafe extern "C" {
         static boot_entry_el: u8;
@@ -51,66 +29,40 @@ fn entered_at_el2() -> bool {
     unsafe { core::ptr::read_volatile(&raw const boot_entry_el) != 0 }
 }
 
-/// Read BEFORE `uart::init()`: the very first atomic `kernel_main` reaches
-/// is inside it (`UartGuard`'s spinlock, a `compare_exchange`), so this is
-/// the closest a Rust-level read can get to proving the constraint boot.S's
-/// `aarch64_early_mmu_init` call exists to satisfy: the MMU is ON before
-/// that first atomic runs. Printed by `boot_banner`.
+/// Before `uart::init`. Its spinlock is the first atomic, and the MMU must already be on.
 #[inline(always)]
 pub fn pre_console(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
     arch_timer::clock_init();
     SCTLR_BEFORE_FIRST_LOCK.store(azos_arch::sysregs::read_sctlr_el1(), Ordering::Relaxed);
     console_from_dt(dtb_ptr, dt);
     publish_board(dtb_ptr, dt);
-    // The baseline level (Kconfig AARCH64_LEVEL), before the first lock:
-    // a level's codegen (`+lse` from 8.1, `+rcpc` from 8.3) would fault on
-    // an older core at its first atomic, so this is the last point where a
-    // refusal can still be printed. Reads ID registers only; refuses with a
-    // message and powers off.
+    // Before the first lock. `+lse` or `+rcpc` would fault on an older core at that atomic.
     let regs = azos_arch::cpu::features::read_id_regs();
     if let Some(missing) = azos_arch::cpu::features::level_missing(&regs, policy::LEVEL_MINOR) {
         crate::boot::isa::refuse_level(policy::LEVEL, missing);
     }
-    // `A64_PAN=probe`: every UserAccess window keys on this answer, the one
-    // boot.S already acted on for PSTATE.PAN. Before the first task exists.
+    // `A64_PAN=probe`. Every UserAccess window keys on this, and boot.S already set PSTATE.PAN from it.
     azos_arch::sysregs::pan_init(regs.pan());
 }
 
-/// The board from the device tree, published before any driver binds (the
-/// machine's name today; the console was chosen from the same tree above).
+
 fn publish_board(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
     use azos_board::BoardSource;
     if dt.is_none() {
         return;
     }
-    // SAFETY: the loader's tree, readable through the bootstrap map
-    // (`console_from_dt` read it already).
+    // SAFETY: the loader's tree, readable through the bootstrap map.
     if let Ok(b) = unsafe { azos_board::Dtb::new(dtb_ptr as *const u8) }.probe() {
         let _ = azos_board::publish(b);
     }
 }
 
-/// What [`console_from_dt`] found, for `boot_banner`: the console's window
-/// (0: the tree named none, the PL011 at `platform::hw::UART_BASE` stays), its
-/// kind, and how many blocks of the bootstrap map past the end of RAM it made
-/// Device.
+/// 0 means the tree named no UART. The PL011 at `platform::hw::UART_BASE` stays.
 static DT_CONSOLE: AtomicU64 = AtomicU64::new(0);
 static DT_CONSOLE_AUX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static DT_DEVICE_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
-/// The console the device tree names, chosen before the first byte is
-/// printed: `/chosen/stdout-path`'s node, a PL011 (`arm,pl011`) or the
-/// BCM2835 mini UART (`brcm,bcm2835-aux-uart`), at its `reg` translated
-/// through the buses' `ranges` (a Raspberry Pi 3's 0x7e215040 is the CPU's
-/// 0x3f215040, a Pi 5's 0x7d001000 the CPU's 0x10_7d00_1000). First the
-/// bootstrap identity map's DRAM gigabyte above the end of RAM (`/memory`)
-/// becomes Device: on a Pi 3 the console is there; a console outside both
-/// of the map's gigabytes gets a block of its own (`early_map_device`). With no tree, no `stdout-path`, or a UART this kernel has no
-/// driver for, the console stays the PL011 at QEMU `virt`'s address.
-///
-/// `dt` is the tree `early_main` parsed; it is read again at its physical
-/// address `dtb_ptr`: the bootstrap map still holds the low half, and covers
-/// it (`aarch64_early_kaslr` read it already).
+/// A Pi 3's console sits in the DRAM gigabyte past the end of RAM, which becomes Device first. A console past both gigabytes gets its own block.
 fn console_from_dt(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
     let Some(i) = dt else { return };
     let p = dtb_ptr as *const u8;
@@ -118,8 +70,7 @@ fn console_from_dt(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
         let n = crate::entry::aarch64::early_map_devices((i.mem_base + i.mem_size) as u64);
         DT_DEVICE_BLOCKS.store(n as u64, Ordering::Relaxed);
     }
-    // SAFETY: the loader's tree (`early_main` parsed it), readable through
-    // the bootstrap map.
+    // SAFETY: the loader's tree, readable through the bootstrap map.
     let Some(node) = (unsafe { azos_dtb::dtb_stdout_node(p) }) else { return };
     let mut found = None;
     // SAFETY: as above.
@@ -136,26 +87,22 @@ fn console_from_dt(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
             }
         });
     }
-    // A console beyond both of the bootstrap map's gigabytes (a Raspberry Pi
-    // 5's, past 64 GiB) gets a Device block of its own first; one the map
-    // cannot reach is not selected.
+    // Past both gigabytes (a Pi 5, past 64 GiB) gets its own Device block. One the map cannot reach is not selected.
     if let Some((base, kind)) = found.filter(|&(base, _)| crate::entry::aarch64::early_map_device(base as u64)) {
         azos_console::uart::select_console(base, kind);
         DT_CONSOLE.store(base as u64, Ordering::Relaxed);
         let aux = kind == azos_console::uart::ConsoleUart::Bcm2835Aux;
         DT_CONSOLE_AUX.store(aux, Ordering::Relaxed);
-        // The early trap's console from here on; it drives only a PL011.
+        // The early trap drives only a PL011.
         crate::entry::aarch64::AZOS_EARLY_UART.store(if aux { 0 } else { base as u64 }, Ordering::Relaxed);
     }
 }
 
-/// Nothing: boot.S installs the kernel's vector (after its early trap's)
-/// before `kernel_main`.
+/// boot.S installs the vector before `kernel_main`.
 #[inline(always)]
 pub fn trap_init() {}
 
-/// The banner, the entry EL, then the proofs that need only the console:
-/// MMU on before the first lock, the FDT handoff in x0, FP/SIMD at EL1.
+
 #[inline(always)]
 pub fn boot_banner(hart_id: usize, dtb_ptr: usize) {
     let entry_el_2 = entered_at_el2();
@@ -182,13 +129,7 @@ pub fn boot_banner(hart_id: usize, dtb_ptr: usize) {
     }
     kprintln!();
 
-    // MARKER, asserted by the gate: proves `aarch64_early_mmu_init` ran,
-    // and ran BEFORE the spinlock `uart::init()` just took — the ordering
-    // task 2 exists to guarantee, not merely the end state. Canary: drop
-    // the `bl aarch64_early_mmu_init` from `boot.S` and this reads OFF —
-    // QEMU tolerates the exclusive access to Device memory that follows
-    // (real silicon is not obliged to), so this readback is the only
-    // thing in the boot log that goes red.
+    // Canary: drop `bl aarch64_early_mmu_init` from boot.S and this reads OFF. QEMU tolerates the exclusive access that follows.
     kprintln!("[MM] SCTLR_EL1.M before first spinlock: {} ({:#x})",
         if sctlr_before_first_lock & azos_arch::sysregs::SCTLR_EL1_M != 0 { "ON" } else { "OFF" },
         sctlr_before_first_lock);
@@ -207,8 +148,8 @@ pub fn boot_banner(hart_id: usize, dtb_ptr: usize) {
     match dtb_probe {
         // MARKER, asserted by the gate. Canary: boot the plain ELF
         // (skip the `llvm-objcopy -O binary` step) instead of the
-        // `.img` — QEMU hands x0 == 0 for that load method (established
-        // fact, this task's brief), so this line never prints and the
+        // `.img` — QEMU hands x0 == 0 for that load method, so this line
+        // never prints and the
         // gate's grep for it fails.
         Some((magic, totalsize)) => kprintln!(
             "[BOOT] FDT at x0: magic={:#010x} totalsize={} bytes", magic, totalsize),
@@ -217,25 +158,12 @@ pub fn boot_banner(hart_id: usize, dtb_ptr: usize) {
              falling back to platform defaults", dtb_ptr),
     }
 
-    // FP/SIMD self-check. **Deliberately executes FP instructions**, so a
-    // boot that lost EL1's FP/SIMD permission traps here (EC=0x07) instead
-    // of passing. That permission — CPACR_EL1.FPEN, set in boot.S — was
-    // missing on the EL1 crate::entry path, and this minimal
-    // kernel_main emitted no FP of its own, so nothing noticed. The operands
-    // go through `black_box` so the compiler cannot fold the result into a
-    // constant and skip the instructions; the printed value pins that they
-    // actually ran. The gate's `aarch64 kernel boots` rows require this line.
-    //
-    // The kernel is soft-float, so `1.5 * 1.5 + 0.25` written in Rust would
-    // run in software and prove nothing about CPACR_EL1. `fp_self_check`
-    // executes the real `fmul`/`fadd` in asm; EL1 still needs FPEN because
-    // the lazy user-FP save/restore runs at EL1. Printing the result through
-    // `f64::from_bits` keeps the gate's marker text unchanged.
+    // Soft-float Rust would not touch CPACR_EL1. The asm `fmul`/`fadd` traps (EC=0x07) if FPEN is clear.
     let fp = f64::from_bits(crate::entry::aarch64::ext::selftests::fp_self_check(1.5f64.to_bits(), 0.25f64.to_bits()));
     kprintln!("[BOOT] FP/SIMD at EL1: 1.5*1.5+0.25 = {}", fp);
 }
 
-/// `/chosen/bootargs` of the device tree at `dtb_ptr` (`ArchEntry::kernel_cmdline`).
+
 pub fn kernel_cmdline(dtb_ptr: usize, out: &mut [u8]) -> Option<usize> {
     if dtb_ptr == 0 {
         return None;
@@ -244,11 +172,9 @@ pub fn kernel_cmdline(dtb_ptr: usize, out: &mut [u8]) -> Option<usize> {
     unsafe { azos_dtb::dtb_bootargs(dtb_ptr as *const u8, out) }
 }
 
-/// Print what the DTB says (`dt`: `early_main`'s parse of it).
 #[inline(always)]
 pub fn firmware_table(_hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbInfo>) -> Firmware {
-    // The boot PE (the primary `boot.S` selected, affinity 0) is CPU 0, then
-    // `/cpus` in document order: each node's `reg` is an MPIDR affinity.
+    // The boot PE is CPU 0. Each `/cpus` node's `reg` is an MPIDR affinity.
     let boot = azos_arch::cpu::read_mpidr().affinity_key() as usize;
     let cpus = crate::boot::dtb_cpu_map(if dt.is_some() { dtb_ptr } else { 0 }, boot,
         |reg| azos_arch::cpu::mpidr_affinity_key(reg) as usize);
@@ -270,13 +196,7 @@ pub fn firmware_table(_hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbI
     Firmware { info: dt, cpus, gic }
 }
 
-/// The secondaries a spin table holds (`enable-method = "spin-table"`, a
-/// Raspberry Pi 3), released now into the kernel's own pen (boot.S
-/// `_aarch64_spin_pen`), where they wait with the MMU off until
-/// `wake_secondaries` starts them. Now, because the release word is a
-/// physical address the bootstrap identity map still reaches (RAM page 0 on
-/// a Pi, which the null guard later takes out of the linear map); the pen is
-/// in the image, which nothing moves or frees.
+/// Released now. The release word is a physical address the bootstrap map still reaches. The null guard later takes that page out of the linear map.
 fn spin_table_release(dtb_ptr: usize, cpus: &azos_percpu::CpuMap) {
     unsafe extern "C" {
         fn _aarch64_spin_pen();
@@ -293,11 +213,9 @@ fn spin_table_release(dtb_ptr: usize, cpus: &azos_percpu::CpuMap) {
     let mut released = 0;
     for c in &spin[..n.min(spin.len())] {
         let key = azos_arch::cpu::mpidr_affinity_key(c.reg) as usize;
-        // Logical CPU 0 is the one running this; a CPU the map left out is
-        // never started, so it stays in the firmware's loop.
+        // CPU 0 is this one. A CPU the map left out stays in the firmware's loop.
         let Some(cpu) = (1..cpus.len()).find(|&i| cpus.hw_id(i) == Some(key)) else { continue };
-        // SAFETY: the tree's release word, identity-mapped by the bootstrap
-        // map (it is RAM below the image); `pen` is the pen's physical address.
+        // SAFETY: the tree's release word, identity-mapped by the bootstrap map. `pen` is its physical address.
         unsafe { azos_arch::smp::spin_table_release(cpu, c.release_addr, pen) };
         released += 1;
     }
@@ -306,8 +224,7 @@ fn spin_table_release(dtb_ptr: usize, cpus: &azos_percpu::CpuMap) {
     }
 }
 
-/// The interrupt controller of the tree at `dtb_ptr` (`azos_irq::gic`
-/// decides which compatibles count).
+
 fn dtb_gic(dtb_ptr: usize) -> Option<azos_irq::gic::Gic> {
     let mut found = azos_irq::gic::Finder::new();
     // SAFETY: the firmware's device-tree pointer, as `dtb_cpu_map` reads it.
@@ -317,11 +234,7 @@ fn dtb_gic(dtb_ptr: usize) -> Option<azos_irq::gic::Gic> {
     found.done()
 }
 
-/// GICv3 or GICv2: a tree that names a GIC-400 / Cortex-A15 GIC with both its
-/// windows selects the GICv2 backend (`gicv2`), which `gic` then hands every
-/// access to; anything else keeps the GICv3 at QEMU `virt`'s fixed addresses.
-/// Before the device windows are mapped (`kernel_mmio_windows` reads the
-/// GICv2's two back).
+/// A GIC-400 with both windows selects GICv2, the BCM2836 pair selects `bcm2836`. Anything else keeps the GICv3 at QEMU's addresses. Before the device windows are mapped.
 #[inline(always)]
 pub fn irqchip_probe(fw: &Firmware) {
     use azos_irq::gic::Gic;
@@ -608,7 +521,7 @@ pub fn mmu_enabled() {
     // ran in `boot.S`, before `kernel_main` was even called. Before this
     // store, `SECONDARY_TTBR1_PA` reads `0` and that function refuses, so the
     // secondary parks — see `SECONDARY_TTBR1_PA`'s own doc for why a
-    // secondary attaching the boot alias instead is exactly U01-1.
+    // secondary must never attach the boot alias.
     crate::entry::aarch64::SECONDARY_TTBR1_PA.store(
         azos_mm::vmm::kernel_pagetable(), Ordering::Release);
 
@@ -1148,7 +1061,7 @@ pub fn arch_map_late_mmio() {
     }
     let len = hw::VIRTIO_MMIO_STRIDE * hw::VIRTIO_MMIO_COUNT;
     // Unmapped, the first virtio probe takes a kernel data abort (the fatal
-    // path) with nothing to say why: name it here (K1 L8).
+    // path) with nothing to say why: name it here.
     if !crate::boot::map_mmio_region(hw::VIRTIO_MMIO_BASE, len) {
         azos_records::kwarn!("[MM] virtio-mmio {:#x} (+{:#x}) not mapped", hw::VIRTIO_MMIO_BASE, len);
     }
@@ -1186,7 +1099,7 @@ pub fn arch_enter_scheduler(_hart_id: usize) -> ! {
 // `ext::its_route`). Behind a lock rather than a `static mut` handed out as
 // `&'static mut`: two such references (a target lookup while a prepare holds
 // one, or two CPUs) were undefined behaviour that only the boot being
-// single-threaded kept from happening (K1 L7).
+// single-threaded kept from happening.
 #[cfg(not(feature = "hyp-monitor"))]
 static ITS: azos_sync::SpinLock<azos_arch::irq::its::ItsDriver> =
     azos_sync::SpinLock::new(azos_arch::irq::its::ItsDriver::new(azos_arch::irq::its::ITS_BASE));

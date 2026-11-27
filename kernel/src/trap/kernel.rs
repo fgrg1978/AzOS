@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's implementation of the trap services: the one place the
-//! generic trap policy (`syscall.rs`, `fault.rs`, `irq.rs`) meets the
-//! scheduler, the memory manager, the tracer and the console.
-//!
-//! [`ArchFrame`] is what an ISA adds to [`Frame`] for the parts of the flow
-//! that name kernel types: how the IPC fast path reads the frame's registers,
-//! how the argument list and the fork snapshot are built from it, how an
-//! `exec`'s new frame is laid out, how signals are delivered into it.
 
 use core::fmt;
 
@@ -23,68 +15,44 @@ impl<T> ForeignRegs for T {}
 use super::frame::{Cow, Demand, Disposition, EntryKind, FaultServices, Frame, IrqServices, SyscallServices};
 use super::irq::Resched;
 
-/// What an ISA adds to [`Frame`] for the kernel-typed half of the trap flow.
 pub(crate) trait ArchFrame: Frame + ForeignRegs + Sized {
-    /// The IPC fast path's view of this frame: arguments in, extra results out,
-    /// and the resume stub.
     type Ipc<'a>: azos_syscall::fastpath::IpcRegs
     where
         Self: 'a;
     fn ipc(&mut self) -> Self::Ipc<'_>;
 
-    /// Does a fork need a snapshot built from the frame? `false`: the frame's
-    /// own register file is handed over as it is (riscv64).
+    /// `false`: the frame's own register file is handed over as it is (riscv64).
     const SNAPSHOT_REGS: bool;
 
-    /// The six argument registers.
     fn syscall_args(&self) -> [u64; 6];
-    /// The user stack pointer at the trap.
     fn user_sp(&self) -> u64;
-    /// Run `f` with the register file the fork arms read: built from the frame
-    /// when `wanted` (only the calls that read it pay for it: the aarch64
-    /// snapshot is 528 bytes of FP state, and copying it on every call cost
-    /// the syscall floor 413 -> 708 instructions), else a static zero set.
+    /// The aarch64 snapshot is 528 bytes of FP state. Copying it on every call took the syscall floor from 413 to 708 instructions, so only the calls that read it pay.
     fn with_user_regs<R>(&self, wanted: bool, f: impl FnOnce(&azos_sched::UserRegs) -> R) -> R;
-    /// Write the extra result registers `a1..a6` (`x1..x6`, `rdx rsi rdi r8 r9 r10`).
-    /// Only arms that fill them are copied back: userspace may assume the
-    /// others survive the call.
+    /// `a1..a6` (`x1..x6`, `rdx rsi rdi r8 r9 r10`). Only arms that fill them are copied back. Userspace may assume the others survive.
     fn write_out(&mut self, regs: &[u64; 6]);
-    /// The frame an `exec` enters its new image through: the entry point, a
-    /// user stack, every other register zero (the old image's must not reach
-    /// a new image bound to another filter and row). The address-space word
-    /// to install.
+    /// Entry point and user stack. Every other register is zero, so the old image does not reach a new image bound to another filter and row.
     fn exec_enter(&mut self, ctx: &azos_sched::ExecHandoff) -> u64;
-    /// Deliver the signals (or apply the `rt_sigreturn`) of the current task
-    /// at its return to user mode, from a syscall or from an interrupt. Out of
-    /// line and not cold: a cold callee reshapes the hot caller.
+    /// Out of line and not cold: a cold callee reshapes the hot caller.
     #[cfg(feature = "personality-linux")]
     fn deliver_work(&mut self, from_syscall: bool);
-    /// Does `cpu`'s interrupt stack still carry its magic word (riscv64's)?
     fn irq_stack_intact(_cpu: usize) -> bool {
         true
     }
-    /// A diagnostic hook for a reserved syscall number (`irq-in-syscall-probe`).
     fn probe(_num: u64) -> Option<u64> {
         None
     }
-    /// The ISA's own cases of a page fault (a probe's one load): handled?
     fn arch_page_fault(&mut self) -> bool {
         false
     }
-    /// The ISA's own cases of an exception, before the generic policy.
     fn arch_exception(&mut self) -> Disposition {
         Disposition::Default
     }
 }
 
-/// The reschedule flags of this kernel's CPUs, and the gate that keeps them
-/// unspent until the boot CPU enters the scheduler.
+/// Unspent until the boot CPU enters the scheduler.
 pub static RESCHED: Resched<{ crate::MAX_HARTS }> = Resched::new();
 
-/// The kernel, as the services of the trap policy.
 pub struct Kernel;
-
-// ── Syscalls ────────────────────────────────────────────────────────────────
 
 impl<F: ArchFrame> SyscallServices<F> for Kernel {
     type Entry = SyscallEntry;
@@ -131,8 +99,7 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
         azos_syscall::syscall_verdict(num)
     }
 
-    /// Without a non-native personality every task is native: the word is a
-    /// constant.
+    /// Without a non-native personality every task is native, so the word is a constant.
     #[inline(always)]
     fn refused() -> i64 {
         #[cfg(feature = "personality-linux")]
@@ -180,9 +147,7 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
         }
     }
 
-    /// The lean entry's IPC branch: the fast path in the caller's own frame,
-    /// no frame between, then on a miss the ordinary dispatch without its own
-    /// try ([`dispatch`]`::<false>`): nothing is done twice.
+    /// On a miss, ordinary dispatch with `TRY_FAST` false, so nothing is done twice.
     #[inline(always)]
     fn fast_or_dispatch(frame: &mut F, num: u64, entry: SyscallEntry) -> i64 {
         if azos_syscall::fastpath::wants(num) && matches!(entry, SyscallEntry::Native) {
@@ -203,8 +168,7 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
         azos_sched::take_current_task_exec_ctx()
     }
 
-    /// Out of line and cold: it runs once per exec, and the flow's tail is
-    /// every syscall's.
+    /// Once per exec. The flow's tail is every syscall, so this stays cold.
     #[cold]
     #[inline(never)]
     fn exec_enter(frame: &mut F, ctx: azos_sched::ExecHandoff) -> u64 {
@@ -223,8 +187,7 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
     }
 
     #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
-    /// A foreign-ABI request first: a reflected or resumed thread returns
-    /// to the frame it names, and its signals wait for its next return.
+    /// A reflected or resumed thread returns to the frame it names. Its signals wait for its next return.
     #[inline(never)]
     fn return_work(frame: &mut F) {
         #[cfg(feature = "personality-foreign")]
@@ -236,15 +199,10 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
     }
 }
 
-/// Everything a syscall the filter did not answer needs: its arguments, the
-/// out-parameter and the copy-back of the extra result registers. Out of line
-/// so the common path keeps its frame (SYSFLOOR). `TRY_FAST`: the IPC fast
-/// path first (every caller but the lean entry's IPC branch, which tried it).
+/// Out of line so the common path keeps its frame (SYSFLOOR). `TRY_FAST` tries the IPC fast path first. The lean entry's IPC branch already tried it.
 #[inline(never)]
 fn dispatch<F: ArchFrame, const TRY_FAST: bool>(frame: &mut F, num: u64, entry: SyscallEntry) -> i64 {
-    // Kconfig IPC_FASTPATH: a fast call or reply whose peer is parked is
-    // finished here, after the filter verdict and before the table; `None`
-    // means nothing was done.
+    // A fast call or reply whose peer is parked finishes here, after the filter verdict and before the table. `None` means nothing was done.
     if TRY_FAST && azos_syscall::fastpath::wants(num) && matches!(entry, SyscallEntry::Native) {
         if let Some(r) = azos_syscall::fastpath::entry(num, &mut frame.ipc()) {
             return r;
@@ -293,8 +251,6 @@ impl super::foreign::ForeignServices for Kernel {
         kill(azos_abi::exit_note::code::FAULT_SEGV)
     }
 }
-
-// ── Faults ──────────────────────────────────────────────────────────────────
 
 /// Console reports of user tasks killed by a fault: a burst of 10 per 5 s,
 /// then one line counting what was dropped (Linux's `printk_ratelimit`
@@ -507,8 +463,6 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
     }
 }
 
-// ── Interrupts ──────────────────────────────────────────────────────────────
-
 impl<F: ArchFrame> IrqServices<F> for Kernel {
     type ArmGuard = azos_sync::qsbr::TrapBoundary;
     type ExitGuard = (azos_sync::lockdep::UserReturn, azos_sync::qsbr::TrapBoundary);
@@ -596,8 +550,6 @@ impl<F: ArchFrame> IrqServices<F> for Kernel {
         azos_sched::schedule();
     }
 }
-
-// ── Work every ISA's interrupt arms share ───────────────────────────────────
 
 impl Kernel {
     /// An inter-processor interrupt's first work, on every ISA. The panic

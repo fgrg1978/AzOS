@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A landing pad at every global assembly entry, aarch64 and x86_64.
-//!
-//! riscv64 is not scanned: it has no CFI symbol and its assembly carries no
-//! landing pad (config/subsys/Kconfig.topology says why).
+//! riscv64 is not scanned: it has no CFI symbol and its assembly carries no landing pad.
 
 use crate::scan::{check, scan, without_pad_after, Isa, Missing};
 use std::collections::BTreeSet;
 
-/// One scanned source and the symbols that carry no pad, each with the reason.
 struct Src {
     path: &'static str,
     isa: Isa,
@@ -56,8 +52,7 @@ const SOURCES: &[Src] = &[
     Src {
         path: "kernel/src/entry/x86_64/asm/boot.S",
         isa: Isa::X86_64,
-        // `_start` is 32-bit code (skipped by the scanner's mode tracking); the
-        // exception stubs run on the boot IDT, before CR4.CET is set.
+        // `_start` is 32-bit, so mode tracking skips it and it needs no exemption.
         exempt: &[("long_entry", "far-jumped to from the 32-bit boot stage, before CR4.CET is set; global because boot-pa-x86_64.ld names it")],
     },
     Src { path: "kernel/src/entry/x86_64/asm/ap_entry.S", isa: Isa::X86_64, exempt: &[] },
@@ -110,7 +105,6 @@ fn entry_asm_has_a_pad_at_every_global_entry() {
 
 #[test]
 fn the_scan_reaches_the_entries_it_is_for() {
-    // A scan that parsed nothing would pass the row above.
     let mut seen = BTreeSet::new();
     for s in SOURCES {
         let exempt: BTreeSet<&str> = s.exempt.iter().map(|(n, _)| *n).collect();
@@ -145,8 +139,6 @@ fn every_exemption_is_reasoned() {
     }
 }
 
-// ── the scanner itself, on fixtures ─────────────────────────────────────────
-
 fn fixture(isa: Isa, text: &str) -> Vec<String> {
     scan(text, isa, &BTreeSet::new()).into_iter().map(|m| m.symbol).collect()
 }
@@ -176,8 +168,6 @@ fn the_scanner_reads_global_asm_strings() {
     assert!(fixture(Isa::Aarch64, &ok).is_empty());
 }
 
-// ── what the pads are for ──────────────────────────────────────────────────
-
 fn read(rel: &str) -> String {
     std::fs::read_to_string(crate::repo().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
@@ -196,10 +186,7 @@ fn the_x86_vector_stubs_start_with_a_pad_and_fit_their_slot() {
 
 #[test]
 fn the_x86_context_switch_resumes_through_a_return_when_ibt_is_on() {
-    // The resume address is the instruction after a `call`, no ENDBR64: an
-    // indirect `jmp` (or the retpoline thunk's) would be a #CP. The IBT arm
-    // (`.if CET_IBT`) must be the `ret`; the indirect forms live in the
-    // `.elseif`/`.else` arms, which an `n` build takes.
+    // Resume is the instruction after `call`, with no ENDBR64, so an indirect jmp is a #CP.
     let t = read("kernel/src/entry/x86_64/asm/context_switch.S");
     let code: String = t.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
     let a = code.find(".if CET_IBT").expect("the IBT arm of the resume is gone");

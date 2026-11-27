@@ -24,8 +24,6 @@ use hv::vgic::*;
 use hv::vtimer::*;
 use hv::{availability, availability_from_state, classify_hvc, Availability, HvcClass, Reason};
 
-// ── the EL2 stub's dispatch ─────────────────────────────────────────────
-
 #[test]
 fn the_stub_answers_the_probe_and_forwards_exactly_the_psci_calls() {
     // The assembly tests the same bits in the same order; this table is the
@@ -73,8 +71,6 @@ fn the_boot_record_decides_availability() {
     assert_eq!(availability(), Availability::Absent(Reason::EntryEl1));
     assert_eq!(hv::probe(), None, "no HVC is issued without a resident stub");
 }
-
-// ── VTCR_EL2 / VTTBR_EL2 ────────────────────────────────────────────────
 
 #[test]
 fn vtcr_fields_sit_where_the_architecture_puts_them() {
@@ -154,8 +150,6 @@ fn vttbr_carries_the_root_and_the_vmid_and_checks_alignment() {
     assert_eq!(one.vttbr(0x4000_1000, 0xFF), Ok(0x4000_1000 | 0xFFu64 << 48));
 }
 
-// ── stage-2 descriptors ─────────────────────────────────────────────────
-
 #[test]
 fn a_ram_page_descriptor_has_every_field_in_place() {
     let pa = 0x8123_4000u64;
@@ -233,8 +227,6 @@ fn a_table_descriptor_is_valid_with_bit_one_and_the_next_table() {
     assert_eq!(table_desc(0x4000_3010), Err(S2Error::Misaligned));
     assert_eq!(table_desc(1 << 48), Err(S2Error::PaTooWide));
 }
-
-// ── the mapper, over an arena of tables ─────────────────────────────────
 
 const ARENA_BASE: u64 = 0x1_0000_0000;
 
@@ -418,8 +410,6 @@ fn the_mapper_refuses_what_it_cannot_place() {
     assert!(matches!(Stage2::new(VtcrConfig::new(40, 2).unwrap(), &mut tiny), Err(S2Error::NoMemory)));
 }
 
-// ── the vGICv3 list registers ───────────────────────────────────────────
-
 #[test]
 fn an_lr_has_every_field_at_its_architected_bit() {
     let lr = lr_value(LrState::Pending, 0x1234, 0xA0, true, None, false);
@@ -544,8 +534,6 @@ fn the_queue_is_bounded_and_the_lr_count_is_clamped() {
     w.absorb(&[0]);
     assert_eq!(w.elrsr(), 0b1111);
 }
-
-// ── the virtual timer ───────────────────────────────────────────────────
 
 #[test]
 fn cnthctl_grants_the_host_the_physical_timer_and_traps_it_for_a_guest() {

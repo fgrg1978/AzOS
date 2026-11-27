@@ -1,21 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Intel half of the x86_64 hypervisor primitives
-//! (`arch/x86_64/src/ext/hv/{vmx,ept}.rs`), checked on the host.
-//!
-//! QEMU's TCG has no VMX and there is no Intel machine in the lab yet, so
-//! nothing here can be proven by running a guest. What is proven instead is
-//! everything that does not need the instructions, against numbers from the
-//! Intel SDM (vol. 3 appendices B and C, chapters 24-27 and 29; vol. 4
-//! appendix A), not from the code under test: a VMCS field encoding that is
-//! wrong by one is a `VMfail` or a silently different field on hardware, an
-//! EPT entry in the x86 PTE format is an EPT misconfiguration, a control bit
-//! that is wrong is an exit the service never sees.
-//!
-//! The last module runs the real guest entry (`vcpu::enter`) over a scripted
-//! CPU (`Cpu`: each `VMLAUNCH` plays the next step of the guest and leaves the
-//! exit the hardware would) and the real translation between the VMCB image
-//! and the VMCS.
+//! Numbers from the Intel SDM (vol. 3 appendices B and C, chapters 24-27 and 29; vol. 4 appendix A). A VMCS encoding off by one is a `VMfail` or a different field. An EPT entry in the x86 PTE format is a misconfiguration.
 
 use azos_arch::hv::vmx::{self, field, reason, VmcsIo};
 use std::collections::HashMap;
@@ -1405,8 +1390,7 @@ mod format {
     }
 }
 
-/// The real guest entry (`vcpu::enter`) and the real VMX translation over a
-/// scripted CPU: each `VMLAUNCH` plays the next step of the guest.
+/// Each `VMLAUNCH` plays the next step of the guest.
 mod enter {
     use super::*;
     use azos_arch::hv::apic::{ApicEvent, Gp, LocalApic};

@@ -1,52 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Accessed-bit seam of page aging (MM-MGLRU): the walk behind
-//! [`Mmu::harvest_accessed`] and [`Mmu::resolve_accessed_fault`].
-//!
-//! One walker for every ISA, built only from the word-level methods the
-//! three ports already implement ([`Mmu::vpn`], [`Mmu::pte_is_leaf`],
-//! [`Mmu::pte_phys`], [`Mmu::pte_perms`], the contiguous-run family) and the
-//! two aging primitives each port adds ([`Mmu::pte_accessed_bit`] and
-//! [`Mmu::table_word`]). A port cannot disagree with another on what a run or
-//! a block does, because there is one copy of the rule.
-//!
-//! The rules:
-//! * **Only user leaves.** A table word, an empty or marker word, and a leaf
-//!   with `user = false` are never touched: the kernel half a user root
-//!   shares is not aged through a user root.
-//! * **Atomic read-modify-write, never a store.** A CPU with hardware
-//!   dirty-state updates may set D in the same word while A is cleared; a
-//!   compare-and-swap that retries on a changed word cannot lose it (a plain
-//!   store would, and the reclaimer would then drop a dirty page as clean).
-//! * **A run is one unit.** The sixteen words of an aarch64 contiguous run
-//!   or a riscv64 Svnapot run must stay equal, so the run's A is the OR of its
-//!   members' and clearing or setting it touches every member.
-//! * **A block is one unit.** A 2 MiB or 1 GiB leaf has one A bit: it is
-//!   reported for every page of the range the leaf covers.
+//! Only user leaves are aged. The kernel half a user root shares is left alone.
+//! Hardware can set D in the same word, so A is cleared with a compare-and-swap. A store would drop a dirty page as clean.
+//! A contiguous run stays equal, so its A is the OR of the members and every member is updated.
+//! A block has one A bit, reported for every page it covers.
 
 use crate::Mmu;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Most pages one [`Mmu::harvest_accessed`] call reports: one bit each in the
-/// `u64` it returns.
+/// One bit per page in the `u64` [`harvest`] returns.
 pub const HARVEST_MAX_PAGES: usize = 64;
 
-/// Where a walk toward one address stopped.
 enum Slot {
-    /// A leaf word at `level`, translating `span` bytes.
     Leaf { word: *const AtomicU64, level: usize, span: usize },
-    /// No leaf: an empty (or marker, or demand) word covering `span` bytes,
-    /// none of them mapped.
     Hole { span: usize },
 }
 
-/// Bytes one entry at `level` translates.
 #[inline]
 fn level_span<M: Mmu + ?Sized>(m: &M, level: usize) -> usize {
     M::PAGE_SIZE << (level * m.entries_per_table().trailing_zeros() as usize)
 }
 
-/// Walk `root_phys` toward `va` and stop at the first leaf or hole.
 fn find<M: Mmu + ?Sized>(m: &M, root_phys: usize, va: usize) -> Slot {
     let mut table = root_phys;
     let mut level = m.levels() - 1;
@@ -67,14 +41,6 @@ fn find<M: Mmu + ?Sized>(m: &M, root_phys: usize, va: usize) -> Slot {
     }
 }
 
-/// Apply `f` atomically to the user leaf at `word`, a leaf of `level`: `f`
-/// sees the current word and returns the new one, or `None` to leave it. The
-/// compare-and-swap is retried while the word changes under it, and every
-/// attempt re-checks that the word is still a user leaf, so a slot unmapped or
-/// repointed since the walk is left alone.
-///
-/// Returns `(had_accessed, changed)`: whether the word `f` last saw had A set,
-/// and whether `f`'s result was written.
 fn rmw_leaf<M: Mmu + ?Sized>(m: &M, level: usize, word: &AtomicU64, f: &impl Fn(u64) -> Option<u64>) -> (bool, bool) {
     let bit = m.pte_accessed_bit();
     let mut cur = word.load(Ordering::Acquire);
@@ -91,10 +57,6 @@ fn rmw_leaf<M: Mmu + ?Sized>(m: &M, level: usize, word: &AtomicU64, f: &impl Fn(
     }
 }
 
-/// Run `f` (see [`rmw_leaf`]) on the leaf at `word` and, when it is a member
-/// of a contiguous run, on every other member too. Returns `(any_had_accessed,
-/// any_changed, span_bytes)`: the span is the run's, or the leaf's own `span`
-/// for a plain leaf or a block.
 fn rmw_unit<M: Mmu + ?Sized>(
     m: &M, word: *const AtomicU64, level: usize, va: usize, span: usize, f: impl Fn(u64) -> Option<u64>,
 ) -> (bool, bool, usize) {
@@ -120,7 +82,6 @@ fn rmw_unit<M: Mmu + ?Sized>(
     (had, changed, run * M::PAGE_SIZE)
 }
 
-/// [`Mmu::harvest_accessed`].
 pub(crate) fn harvest<M: Mmu + ?Sized>(m: &M, root_phys: usize, va: usize, pages: usize) -> u64 {
     let bit = m.pte_accessed_bit();
     if bit == 0 {
@@ -150,7 +111,6 @@ pub(crate) fn harvest<M: Mmu + ?Sized>(m: &M, root_phys: usize, va: usize, pages
     bitmap
 }
 
-/// [`Mmu::resolve_accessed_fault`].
 pub(crate) fn resolve<M: Mmu + ?Sized>(m: &M, root_phys: usize, va: usize) -> bool {
     let bit = m.pte_accessed_bit();
     if bit == 0 {

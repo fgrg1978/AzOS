@@ -1,39 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The x86 platform as the boot found it: the PVH `hvm_start_info` (memory
-//! map, command line, RSDP), the ACPI tables (CPUs, IOAPICs, overrides,
-//! HPET, MCFG), the virtio-mmio transports, and the AP trampoline page.
-//!
-//! [`discover`] fills it once, on the boot CPU, from `firmware_table`
-//! (before the PMM, with boot.S's 0..4 GiB identity map live); after that it
-//! is read-only and every accessor is a plain load. The pure decisions are
-//! in [`crate::firmware::bootinfo`] and [`crate::firmware::acpi`]; this file only reads memory
-//! and CPUID and stores the answers.
+//! Filled once, on the boot CPU, while boot.S's 0..4 GiB identity map is live. Read-only after.
 
 use core::cell::UnsafeCell;
 
 use crate::firmware::acpi::{self, AcpiError, AcpiInfo, PhysMem};
 use crate::firmware::bootinfo::{self, HvmStartInfo, MemEntry, ModEntry, VirtioMmio, MAX_MEM_ENTRIES, MAX_MODULES, PVH_MAGIC};
 
-/// The dense CPU-number ceiling (Kconfig `NR_CPUS`).
 pub const NR_CPUS: usize = azos_limits::NR_CPUS;
-/// The command-line bytes kept (Kconfig `X86_CMDLINE_MAX`).
 pub const CMDLINE_MAX: usize = azos_limits::X86_CMDLINE_MAX;
-/// virtio-mmio transports kept and scanned (Kconfig `X86_VIRTIO_MMIO_MAX`).
 pub const VIRTIO_MAX: usize = azos_limits::X86_VIRTIO_MMIO_MAX;
 
-/// Boot-time state: written by the boot CPU only, inside [`discover`],
-/// before any other CPU runs or any interrupt is enabled; read-only after.
 struct BootCell<T>(UnsafeCell<T>);
 // SAFETY: see the type doc: one writer, before any concurrent reader exists.
 unsafe impl<T> Sync for BootCell<T> {}
 
-/// Where a fact came from, for the boot log.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {
     None,
     Pvh,
-    /// The PVH-shaped record the Limine entry builds from Limine's responses.
     Limine,
     Scan,
     Madt,
@@ -53,7 +38,6 @@ pub struct Platform {
     pub cmdline_len: usize,
     /// The command line's full length (it may have been cut to CMDLINE_MAX).
     pub cmdline_full_len: usize,
-    /// The boot modules `(physical address, bytes)`, in the loader's order.
     pub modules: [(u64, u64); MAX_MODULES],
     pub n_modules: usize,
     /// Modules past `MAX_MODULES`, and entries that could not be read.
@@ -105,7 +89,6 @@ static PLATFORM: BootCell<Platform> = BootCell(UnsafeCell::new(Platform {
     trampoline_pa: None,
 }));
 
-/// The platform the boot found (read-only once [`discover`] has run).
 #[inline]
 pub fn platform() -> &'static Platform {
     // SAFETY: written only inside `discover`, before any concurrent reader.
@@ -122,36 +105,29 @@ impl Platform {
     pub fn virtio(&self) -> &[VirtioMmio] {
         &self.virtio[..self.n_virtio]
     }
-    /// The boot modules `(physical address, bytes)`.
     pub fn modules(&self) -> &[(u64, u64)] {
         &self.modules[..self.n_modules]
     }
     pub fn madt(&self) -> Option<&acpi::Madt> {
         self.acpi.madt.as_ref()
     }
-    /// The APIC ID of dense CPU `cpu`.
     pub fn apic_id(&self, cpu: usize) -> Option<u32> {
         if cpu < self.n_cpus { Some(self.apic_ids[cpu]) } else { None }
     }
-    /// The dense CPU number of APIC ID `apic_id`.
     pub fn cpu_of_apic(&self, apic_id: u32) -> Option<usize> {
         self.apic_ids[..self.n_cpus].iter().position(|&a| a == apic_id)
     }
-    /// The GSI, level and polarity of ISA IRQ `irq`: the MADT override if
-    /// any, else the ISA default (same number, edge, active-high).
+    /// No MADT override: same number, edge, active-high.
     pub fn isa_irq(&self, irq: u8) -> (u32, bool, bool) {
         match self.madt().and_then(|m| m.iso_for(irq)) {
             Some(o) => (o.gsi, o.level().unwrap_or(false), o.active_low().unwrap_or(false)),
             None => (irq as u32, false, false),
         }
     }
-    /// The virtio-mmio transport at `base`'s GSI.
     pub fn virtio_gsi(&self, base: u64) -> Option<u32> {
         self.virtio().iter().find(|d| d.base == base).map(|d| d.gsi)
     }
-    /// The page spans the boot information occupies (start_info, memory map,
-    /// command line, every ACPI table): what the PMM must not hand out and
-    /// the trampoline must not overwrite.
+    /// Spans the PMM must not hand out and the trampoline must not overwrite.
     pub fn for_each_boot_span(&self, mut f: impl FnMut(u64, u64)) {
         if self.start_info_pa != 0 {
             f(self.start_info_pa, core::mem::size_of::<HvmStartInfo>() as u64);
@@ -172,7 +148,7 @@ impl Platform {
     }
 }
 
-/// The boot identity map (boot.S: 0..4 GiB, 2 MiB pages) as [`PhysMem`].
+/// boot.S: 0..4 GiB, 2 MiB pages.
 struct BootIdentity;
 
 const IDENTITY_LIMIT: u64 = 1 << 32;
@@ -182,21 +158,17 @@ impl PhysMem for BootIdentity {
         if pa == 0 || pa.checked_add(len as u64)? > IDENTITY_LIMIT {
             return None;
         }
-        // SAFETY: boot.S maps 0..4 GiB 1:1 and nothing writes the firmware
-        // tables; only called from `discover`, before the kernel tables.
+        // SAFETY: boot.S maps 0..4 GiB 1:1 and nothing writes the firmware tables; only called from `discover`, before the kernel tables.
         Some(unsafe { core::slice::from_raw_parts(pa as *const u8, len) })
     }
 }
 
-/// `cpuid` leaf/subleaf: (eax, ebx, ecx, edx).
 #[inline]
 pub fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
     let r = core::arch::x86_64::__cpuid_count(leaf, sub);
     (r.eax, r.ebx, r.ecx, r.edx)
 }
 
-/// The machine the power sequences (`firmware::power`) drive: port I/O, the
-/// FADT's memory-mapped registers, the TSC delay.
 pub struct HwPower;
 
 impl crate::firmware::power::PowerIo for HwPower {
@@ -216,8 +188,7 @@ impl crate::firmware::power::PowerIo for HwPower {
         crate::cpu::outl(port, v)
     }
     fn write8(&mut self, pa: u64, v: u8) {
-        // SAFETY: a FADT register the kernel maps 1:1 with its device
-        // windows (`firmware::power::for_each_mmio_register`).
+        // SAFETY: a FADT register the kernel maps 1:1 with its device windows (`firmware::power::for_each_mmio_register`).
         unsafe { core::ptr::write_volatile(pa as usize as *mut u8, v) }
     }
     fn delay_us(&mut self, us: u64) {
@@ -225,13 +196,11 @@ impl crate::firmware::power::PowerIo for HwPower {
     }
 }
 
-/// The highest basic CPUID leaf.
 pub fn cpuid_max() -> u32 {
     cpuid(0, 0).0
 }
 
-/// This CPU's APIC ID: the 32-bit x2APIC ID from leaf 0xB when the CPU has
-/// it, else the 8-bit initial APIC ID of leaf 1.
+/// Leaf 0xB's 32-bit x2APIC ID when the CPU has it, else leaf 1's 8-bit initial APIC ID.
 pub fn cpuid_apic_id() -> u32 {
     if cpuid_max() >= 0xB {
         let (_, ebx, _, edx) = cpuid(0xB, 0);
@@ -253,7 +222,6 @@ pub unsafe fn discover(start_info_pa: usize) {
     let mem = BootIdentity;
     p.start_info_pa = start_info_pa as u64;
 
-    // ── PVH start_info: the memory map, the command line, the RSDP ──
     let si = mem.read(start_info_pa as u64, core::mem::size_of::<HvmStartInfo>())
         // SAFETY: size_of::<HvmStartInfo>() readable bytes; read_unaligned.
         .map(|b| unsafe { core::ptr::read_unaligned(b.as_ptr() as *const HvmStartInfo) })
@@ -291,7 +259,6 @@ pub unsafe fn discover(start_info_pa: usize) {
             p.cmdline_full_len = len;
             p.cmdline_len = len.min(CMDLINE_MAX);
         }
-        // The modules: where each file is; the list itself is not kept.
         if si.modlist_paddr != 0 {
             for i in 0..si.nr_modules as usize {
                 let pa = si.modlist_paddr + (i * core::mem::size_of::<ModEntry>()) as u64;
@@ -310,7 +277,6 @@ pub unsafe fn discover(start_info_pa: usize) {
         }
     }
 
-    // ── ACPI ──
     let from_limine = si.is_some_and(|s| s.flags & bootinfo::START_INFO_LIMINE != 0);
     let rsdp = match si.map(|s| s.rsdp_paddr).filter(|&r| r != 0) {
         Some(r) => {
@@ -324,7 +290,6 @@ pub unsafe fn discover(start_info_pa: usize) {
         None => Some(AcpiError::NoRsdp),
     };
 
-    // ── CPUs: MADT order, the boot CPU first, NR_CPUS at most ──
     p.bsp_apic_id = cpuid_apic_id();
     let base_msr = crate::cpu::rdmsr(crate::irq::encode::APIC_BASE_MSR);
     p.lapic_pa = base_msr & crate::irq::encode::APIC_BASE_ADDR_MASK;
@@ -349,16 +314,13 @@ pub unsafe fn discover(start_info_pa: usize) {
         }
     }
 
-    // ── virtio-mmio: the command line (microvm without ACPI), else the
-    //    machine's fixed layout ──
     let (n, bad) = bootinfo::parse_virtio_mmio(&p.cmdline[..p.cmdline_len], &mut p.virtio);
     p.virtio_bad = bad;
     if n != 0 {
         p.n_virtio = n;
         p.virtio_source = Source::Cmdline;
     } else if VIRTIO_MAX != 0 && !from_limine {
-        // (Not on a PC booted through Limine: its virtio devices are PCI, and
-        // the microvm's fixed mmio window is not there.)
+        // Limine virtio is PCI. The microvm's fixed MMIO window is not there.
         let second = p.madt().is_some_and(|m| m.ioapics().iter().any(|io| io.gsi_base == 24));
         let (gsi0, count) = bootinfo::microvm_virtio_layout(p.acpi_err.is_none(), second);
         p.n_virtio = count.min(VIRTIO_MAX);
@@ -372,7 +334,6 @@ pub unsafe fn discover(start_info_pa: usize) {
         p.virtio_source = Source::MicrovmLayout;
     }
 
-    // ── The AP trampoline page: low RAM no boot information or module sits in ──
     let mut avoid = [(0u64, 0u64); 4 + acpi::MAX_TABLES + 2 * acpi::MAX_IOMMU_REGIONS + MAX_MODULES];
     let mut na = 0;
     let mut add = |s: u64, l: u64| {
@@ -388,11 +349,7 @@ pub unsafe fn discover(start_info_pa: usize) {
     p.trampoline_pa = bootinfo::pick_trampoline(p.memmap(), &avoid[..na], azos_limits::X86_AP_TRAMPOLINE_PA as u64);
 }
 
-/// Remap both 8259 PICs above the exception vectors (a spurious IRQ 7/15
-/// then lands on a harmless vector, never on #DF) and mask every line: the
-/// IOAPIC and the LAPIC carry every interrupt. Every port written here is
-/// the kernel's from then on: no ring-3 grant may open one (an unmasked
-/// 8259 line would raise a vector the kernel never routed).
+/// A spurious IRQ 7/15 must not land on #DF. Every port written here stays the kernel's.
 pub fn mask_8259() {
     for (port, v) in crate::irq::encode::pic_remap(crate::irq::encode::PIC_VECTOR_BASE) {
         azos_arch_api::ioport::reserve(port, port);

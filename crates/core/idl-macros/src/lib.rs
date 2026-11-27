@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `#[azos_interface(id = N, level = L [, words = W])]` (L13). Use it through
-//! `azos_idl`, which documents the generated items and the wire form.
-//!
-//! The expansion is `expand`, a plain function over `proc_macro2` tokens, so
-//! the unit tests below check the exact error of every refusal.
+//! `#[azos_interface(id = N, level = L [, words = W])]`. `expand` is a plain function so the tests below see the exact error.
 #![forbid(unsafe_code)]
 
 mod lint;

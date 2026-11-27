@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Partition admission and time protection on the machine the ktest kernel
-//! runs on: the controller its probe found, and the flushes its CPU runs.
-//! Under QEMU no ISA models a cache controller (MPAM, RDT or CBQRI), so a
-//! partitioned row is not isolated. The flushes are the CPU's own
-//! (`Cpu::time_protect_caps`; aarch64 `-cpu max` has FEAT_SPECRES, riscv64
-//! none), printed for the row's log; the per-ISA decode is pinned by
-//! tests/host/arch-tests `qos_tests`.
+//! QEMU models no cache controller, so a partitioned row is not isolated here.
 
 use azos_arch::Cpu;
 use azos_arch_api::qos::{self, mech};

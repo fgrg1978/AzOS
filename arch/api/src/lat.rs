@@ -1,58 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Masked-window tracer: the longest stretch each hart spent with interrupts
-//! masked, and the longest with preemption disabled (Linux's `irqsoff` and
-//! `preemptoff` tracers, reduced to what a worst-case latency budget needs).
-//!
-//! Compiled only with the `lat-trace` feature (Kconfig `LAT_TRACE`). Without
-//! it this module does not exist and no hook calls it, so the default kernel
-//! carries no code and no data for it.
-//!
-//! # Model
-//!
-//! Two independent tracks per hart, [`Kind::Irq`] and [`Kind::Preempt`]. The
-//! ISA crates call [`open`] on the transition into the masked state and
-//! [`close`] on the transition out of it, passing their own hart id, the
-//! counter value and a *site*: an opaque `usize` (the kernel passes
-//! `&'static core::panic::Location` pointers). This module never interprets a
-//! site; it only keeps them.
-//!
-//! Per track: the current window (open flag, start time, start site), the
-//! longest window seen (length, start site, end site), a window count, and a
-//! small table keyed by start site holding each site's longest window. The
-//! table is what answers "which call sites are the worst", which a single
-//! maximum cannot.
-//!
-//! # Missed transitions
-//!
-//! Not every transition goes through a hook: `sret`/`eret` into a task's first
-//! run and the instructions between a trap handler's return and the
-//! `sret`/`eret` re-enable interrupts without one. A window whose end was not
-//! seen must not be reported as one long window, so [`open`] on a track that
-//! is already open discards the stale window and counts it in `unpaired`
-//! instead of extending it. The tracer therefore under-reports (a lost window)
-//! rather than over-reports; `unpaired` says how many were lost.
-//!
-//! # Concurrency
-//!
-//! Each track is written only by its own hart, with interrupts masked (the IRQ
-//! track is updated while still masked; the ISA crates mask around the
-//! preempt hooks). Readers on other harts see a racy but word-consistent
-//! snapshot: every field is an atomic accessed with `Relaxed`. [`reset`] from
-//! one hart while another hart is closing a window can leave that one window
-//! recorded after the reset; it is a measurement aid, not a barrier.
+//! Longest interrupts-masked and preemption-disabled windows per hart (`lat-trace`).
+//! [`open`] on a track that is already open drops that window into `unpaired` instead of extending it.
+//! Each hart writes only its own track, with `Relaxed` atomics.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-/// Tracked harts: the CPU ceiling (Kconfig `NR_CPUS`), as `MAX_HARTS` and
-/// `azos_sync::preempt::SLOTS` are.
+/// The same ceiling as `MAX_HARTS` and `azos_sync::preempt::SLOTS`.
 pub const HARTS: usize = azos_limits::NR_CPUS;
-/// Distinct start sites remembered per hart and track. A full table evicts
-/// its shortest entry for a longer window (see [`close`]), so the longest
-/// sites are always kept whatever the number of distinct sites.
+/// A full table evicts its shortest entry, so the longest sites stay.
 pub const SITES: usize = 64;
 
-/// Which masked state a window measures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Interrupts masked on the hart (`sstatus.SIE` clear / `DAIF.I` set).
@@ -106,19 +64,14 @@ impl Track {
     }
 }
 
-/// The new-maximum hook's signature: `(kind, hart, length, open site, close site)`.
+/// `(kind, hart, length, open site, close site)`.
 pub type NewMaxHook = fn(Kind, usize, u64, usize, usize);
 
 azos_common::ro_hook! {
-    /// Called with `(kind, hart, length, open site, close
-    /// site)` each time [`close`] measures a new longest window on a track. The
-    /// kernel tracer installs it (Kconfig `KTRACE_CLASS_LAT`); unset means none.
-    /// A function address rather than a dependency: this crate sits below the
-    /// tracer.
+    /// A function address, not a dependency. This crate sits below the tracer. Unset means none.
     static NEW_MAX_HOOK: NewMaxHook;
 }
 
-/// Install the new-maximum hook (once, at boot).
 pub fn set_new_max_hook(f: NewMaxHook) {
     NEW_MAX_HOOK.set(f);
 }
@@ -130,10 +83,7 @@ fn track(kind: Kind, hart: usize) -> Option<&'static Track> {
     TRACKS.get(hart).map(|t| &t[kind as usize])
 }
 
-/// A masked window starts on `hart` at counter value `now`, at `site`.
-///
-/// If a window is already open on this track its end was never seen: it is
-/// discarded (counted in `unpaired`), not extended.
+/// An already-open window is counted in `unpaired` and dropped, not extended.
 #[inline]
 pub fn open(kind: Kind, hart: usize, now: u64, site: usize) {
     let Some(t) = track(kind, hart) else { return };
@@ -145,8 +95,6 @@ pub fn open(kind: Kind, hart: usize, now: u64, site: usize) {
     t.open.store(true, Relaxed);
 }
 
-/// The window open on `hart` ends at counter value `now`, at `site`.
-/// No-op when no window is open.
 pub fn close(kind: Kind, hart: usize, now: u64, site: usize) {
     let Some(t) = track(kind, hart) else { return };
     if !t.open.load(Relaxed) {
@@ -164,9 +112,7 @@ pub fn close(kind: Kind, hart: usize, now: u64, site: usize) {
             f(kind, hart, len, start, site);
         }
     }
-    // Open addressing on the site value: the probe starts at its hash and
-    // stops at its own slot or the first empty one, so the common case is a
-    // couple of loads rather than a scan of the table.
+    // Open addressing. The probe stops at its own slot or the first empty one.
     let h = start.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as usize) >> 7;
     let mut shortest = 0usize;
     for i in 0..SITES {
@@ -188,8 +134,7 @@ pub fn close(kind: Kind, hart: usize, now: u64, site: usize) {
             shortest = k;
         }
     }
-    // Full: a window longer than the shortest kept one replaces it. The
-    // evicted site's count is lost; its maximum was below every kept one.
+    // A longer window replaces the shortest. The evicted count is lost. Its maximum was below every one kept.
     t.sites_full.fetch_add(1, Relaxed);
     let s = &t.sites[shortest];
     if len > s.max.load(Relaxed) {
@@ -200,30 +145,22 @@ pub fn close(kind: Kind, hart: usize, now: u64, site: usize) {
     }
 }
 
-/// Is a window open on this track right now?
 pub fn is_open(kind: Kind, hart: usize) -> bool {
     track(kind, hart).map(|t| t.open.load(Relaxed)).unwrap_or(false)
 }
 
-/// One hart's track, as read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
-    /// Longest closed window, in counter ticks.
+    /// Counter ticks.
     pub max: u64,
-    /// Site that opened it.
     pub max_start: usize,
-    /// Site that closed it.
     pub max_end: usize,
-    /// Windows closed.
     pub windows: u64,
-    /// Windows discarded because their end was never seen.
     pub unpaired: u32,
-    /// Windows whose start site found the site table full (each either
-    /// evicted the shortest entry or was not kept).
+    /// The start site found the table full. It evicted the shortest entry, or it was not kept.
     pub sites_full: u32,
 }
 
-/// Read one hart's track.
 pub fn summary(kind: Kind, hart: usize) -> Summary {
     let Some(t) = track(kind, hart) else { return Summary::default() };
     Summary {
@@ -284,8 +221,7 @@ pub fn top_sites(kind: Kind, out: &mut [SiteRecord]) -> usize {
     n
 }
 
-/// Forget every maximum, count and site on every hart. Open windows stay
-/// open, so the window in progress on the calling hart is still measured.
+/// Open windows stay open, so the one in progress is still measured.
 pub fn reset() {
     for h in TRACKS.iter() {
         for t in h.iter() {

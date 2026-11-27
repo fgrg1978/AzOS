@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The hardware side of the TLB shootdowns: x86_64 INVLPGB (operands, range
-//! plan, selection; `arch/x86_64/src/tlb.rs`) and
-//! riscv64 Svinval (encodings, threshold, selection;
-//! `arch/riscv/src/tlb.rs`). A wrong bit here is silent until a
-//! Zen 3+ part or an Svinval hart executes it: QEMU's TCG has no INVLPGB (the
-//! x86_64 gate runs the IPI fallback); whether a riscv64 gate CPU model has
-//! Svinval is reported by the `[ISA]` line. The CPUID decode (EBX[3], EDX[15:0]) is tested in
-//! `arch-x86_64/src/cpu/features.rs` itself.
+//! A wrong INVLPGB or Svinval bit is silent until a Zen 3+ part or an Svinval hart executes it. QEMU TCG has no INVLPGB.
 
 #[cfg(test)]
 mod x86_invlpgb {
@@ -23,11 +16,7 @@ mod x86_invlpgb {
         v
     }
 
-    /// RAX = page frame | flags (bit 0 VA, 3 global), ECX = pages - 1 with
-    /// the stride bit clear, EDX = 0: neither PCID-valid (RAX bit 1) nor
-    /// ASID-valid (bit 2) is ever set, so every PCID of every CPU is reached
-    /// (AMD APM Vol. 3, INVLPGB). Each field is pinned by a value that turns
-    /// a shifted or merged field into a different number.
+    /// RAX = page frame | flags (bit 0 VA, 3 global), ECX = pages - 1, EDX = 0. Neither PCID-valid (bit 1) nor ASID-valid (bit 2) is set (AMD APM Vol. 3, INVLPGB).
     #[test]
     fn the_operands_put_each_field_in_its_register_and_bit() {
         let o = invlpgb_operands(Some(0x7fff_dead_b000), 1, false);
@@ -43,8 +32,7 @@ mod x86_invlpgb {
         assert_eq!(o.rax & PCID, 0, "a PCID scope would leave stale harts' older-generation entries");
     }
 
-    /// No address: the VA flag stays clear and the count is not sent (the
-    /// instruction ignores it, but a stale count must not leak into ECX).
+    /// No address: the VA flag stays clear, and a stale count must not leak into ECX.
     #[test]
     fn an_operand_without_an_address_names_no_page() {
         let o = invlpgb_operands(None, 5, false);
@@ -53,8 +41,6 @@ mod x86_invlpgb {
         assert_eq!((o.rax, o.ecx, o.edx), (GLOBAL, 0, 0));
     }
 
-    /// A page run is cut at the CPU's limit and the chunks tile the run
-    /// exactly: no page twice, none missing, every chunk within the limit.
     #[test]
     fn a_page_run_is_chunked_at_the_cpu_limit_and_covers_it_exactly() {
         let f = LocalFlush::Pages { start: 0x10_0000, pages: 7 };
@@ -76,8 +62,6 @@ mod x86_invlpgb {
         }
     }
 
-    /// The context flush is one address-less INVLPGB of every PCID; everything
-    /// is one global INVLPGB.
     #[test]
     fn a_context_or_total_flush_is_one_instruction_without_an_address() {
         let v = collect(LocalFlush::Context, false, 4);
@@ -87,8 +71,7 @@ mod x86_invlpgb {
                    "a kernel-wide flush is global whatever the caller said");
     }
 
-    /// The plan follows `local_flush_for`: a range above the ceiling becomes
-    /// the context flush, one instruction, not hundreds of page INVLPGBs.
+    /// A range above the ceiling becomes the context flush, one instruction.
     #[test]
     fn a_long_range_becomes_a_context_flush_past_the_ceiling() {
         let page = 4096;
@@ -103,8 +86,7 @@ mod x86_invlpgb {
         assert_eq!(collect(k, true, 8)[0].rax, GLOBAL);
     }
 
-    /// `icache_sync_all` sends an empty kernel range to interrupt every CPU;
-    /// INVLPGB interrupts nobody, so that request must stay on the IPI.
+    /// INVLPGB interrupts nobody, so the empty kernel range stays on the IPI.
     #[test]
     fn the_empty_kernel_range_keeps_the_ipi() {
         assert!(kernel_uses_invlpgb(true, 4096));
@@ -114,8 +96,6 @@ mod x86_invlpgb {
         assert!(!kernel_uses_invlpgb(false, 0));
     }
 
-    /// The boot decision: INVLPGB only when the choice is not `n`, the CPU
-    /// reports it and its limit is usable. One test owns the global.
     #[test]
     fn the_selection_needs_policy_cpu_bit_and_a_page_limit() {
         assert!(!invlpgb_on(), "off until a boot selects it");
@@ -136,9 +116,7 @@ mod x86_invlpgb {
 mod rv_svinval {
     use crate::tlb::*;
 
-    /// The words are the privileged spec's, checked against LLVM's assembler
-    /// (`llvm-mc -triple=riscv64 -mattr=+svinval`): `sinval.vma` is the
-    /// `sfence.vma` format (0x12B50073 for a0, a1) with funct7 0001011.
+    /// `sinval.vma` is the `sfence.vma` format (0x12B50073 for a0, a1) with funct7 0001011.
     #[test]
     fn the_svinval_words_are_the_specified_encodings() {
         assert_eq!(SFENCE_W_INVAL, 0x1800_0073);
@@ -155,7 +133,6 @@ mod rv_svinval {
         assert_eq!(sinval_vma_word(0, 6) >> 20 & 0x1F, 6);
     }
 
-    /// One page keeps `sfence.vma`; the bracket pays off from the second.
     #[test]
     fn the_bracket_is_used_from_the_second_page_and_only_when_on() {
         assert_eq!(SVINVAL_MIN_PAGES, 2);
@@ -167,8 +144,6 @@ mod rv_svinval {
         assert!(!use_svinval(false, 4096));
     }
 
-    /// The probe runs only when the choice is not `n`; its verdict is the
-    /// decision. One test owns the global.
     #[test]
     fn the_selection_executes_the_probe_only_when_allowed() {
         use std::cell::Cell;

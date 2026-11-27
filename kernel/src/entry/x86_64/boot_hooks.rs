@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! x86_64 boot hooks, matched to `entry/{riscv64,aarch64}/boot_hooks.rs`.
-//! `arch_entry.rs` exposes them as the `ArchEntry` impl; the generic early
-//! boot (`boot::early_main`) calls them. The platform hooks (boot
-//! information, ACPI, APIC, timer, SMP) are implemented over
-//! `azos_arch::{firmware::{platform, acpi}, irq::{apic, ioapic}, timer, smp}`.
+//! The x86_64 steps of early boot: firmware, ACPI, the APIC and the timer.
 
 use azos_records::kprintln;
 
@@ -973,7 +969,7 @@ pub fn kernel_line_release(gsi: u32, _: u32) {
 #[cfg(feature = "net")]
 #[inline(always)]
 pub fn net_mmio_unmask(_hart: usize, line: u32) {
-    // A line that failed to unmask leaves the NIC polled, silently (K1 L8).
+    // A line that failed to unmask leaves the NIC polled, silently.
     if !azos_arch::irq::ioapic::set_masked(line, false) {
         azos_records::kwarn!("[APIC] NIC GSI {} not unmasked: no IOAPIC pin serves it", line);
     }

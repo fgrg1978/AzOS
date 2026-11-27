@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kconfig choices -> compiler flags, through the real Kconfig tree and
-//! `tools/build/kconfig_to_cargo.py` (the one place that turns Kconfig into rustc
-//! flags: kernel `--rustflags`, user images `--user-rustflags`).
-
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -13,7 +9,6 @@ fn scratch(name: &str) -> PathBuf {
     d.join(name)
 }
 
-/// Expand a synthetic `.config` with the repository's Kconfig and return its path.
 pub(crate) fn expand(name: &str, lines: &[&str]) -> PathBuf {
     let cfg = scratch(name);
     std::fs::write(&cfg, lines.join("\n") + "\n").unwrap();
@@ -118,11 +113,7 @@ fn x86_64_retpoline_and_branch_protection_compose() {
     assert!(k.contains(CF) && k.contains("-Z retpoline -Z retpoline-external-thunk"), "{k}");
 }
 
-/// Zicfilp and Zicfiss have a probe and a refusal (RV_ZICFILP, RV_ZICFISS) and no
-/// codegen: a `require` changes no flag of the kernel or the user images, which
-/// stay without pads until the compiler and the boot enable them
-/// (config/kernel/Kconfig.hardening, "Not done"). Canary: emit
-/// `-Z cf-protection=branch` for riscv64 and the first assert fails.
+/// Canary: emit `-Z cf-protection=branch` for riscv64 and the first assert fails.
 #[test]
 fn riscv64_probes_zicfilp_and_zicfiss_but_emits_no_cfi_codegen() {
     for (name, lines) in [("rv.config", vec![RV]),

@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The landing-pad scanner: for every global symbol an assembly source
-//! defines in executable code, the first instruction after its label must be
-//! the ISA's landing pad, unless the symbol is on the exemption list with its
-//! reason.
-//!
-//! The sources are the `.S` files of `kernel/src/entry/<isa>/asm` and the
-//! `global_asm!` text of the arch crates (a Rust file is read line by line,
-//! with the quotes and the trailing comma of a `".globl x",` line stripped,
-//! so one scanner serves both). Section and mode are tracked: a symbol in
-//! `.data`/`.bss`/`.rodata`/`.note`, or in 16/32-bit code, has no pad to carry.
-
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,12 +9,10 @@ pub enum Isa {
 }
 
 impl Isa {
-    /// Is `ins` (an instruction line, comments stripped) this ISA's landing pad?
     fn is_pad(self, ins: &str) -> bool {
         let ins = ins.trim();
         match self {
-            // BTI is HINT #32|#34|#36|#38 (`bti`, `bti c`, `bti j`, `bti jc`); a pad
-            // for a `bl`/`br` target is c, j or jc.
+            // HINT #34/#36/#38 are `bti c`/`j`/`jc`. The `bti` mnemonic also covers bare `bti`.
             Isa::Aarch64 => {
                 let ins = ins.split_whitespace().collect::<Vec<_>>().join(" ");
                 ins.starts_with("bti") || ["hint #34", "hint #36", "hint #38"].iter().any(|h| ins.starts_with(h))
@@ -43,15 +30,14 @@ pub struct Missing {
     pub found: String,
 }
 
-/// A line of assembly, with the Rust string syntax around it stripped.
 fn asm_line(raw: &str) -> String {
     let mut s = raw.trim();
-    // `"  .globl foo",` / `"foo:",` / `concat!(...)` forms of global_asm!.
+    // `global_asm!` lines look like `"  .globl foo",` or `"foo:",`.
     if let Some(r) = s.strip_prefix('"') {
         s = r.trim_end_matches(',').trim_end().trim_end_matches('"');
     }
     let s = s.trim_end_matches("\\n").trim_end_matches("\\n\\");
-    // Comments: `//`, `#` (only at line start in GNU as for ARM/x86), `;`.
+    // `#` starts a comment only at the beginning of a line. Mid-line it is an aarch64 immediate.
     let s = match s.find("//") {
         Some(i) => &s[..i],
         None => s,
@@ -63,7 +49,6 @@ fn asm_line(raw: &str) -> String {
     s.to_string()
 }
 
-/// Section state of a source: `true` when the current section is executable.
 struct Sections {
     cur: bool,
     stack: Vec<bool>,
@@ -95,18 +80,16 @@ impl Sections {
     }
 }
 
-/// Scan one source. `exempt` is the exemption list of this file: symbols that
-/// legitimately carry no pad.
+/// Globals in executable 64-bit code whose first instruction is not a landing pad.
 pub fn scan(text: &str, isa: Isa, exempt: &BTreeSet<&str>) -> Vec<Missing> {
     check(text, isa, exempt).1
 }
 
-/// [`scan`], and the global symbols it actually looked at (so a row can
-/// prove the scan is not vacuous: that it reached the entries it should).
+/// [`scan`], plus every global the walk actually looked at.
 pub fn check(text: &str, isa: Isa, exempt: &BTreeSet<&str>) -> (Vec<String>, Vec<Missing>) {
     let mut checked = Vec::new();
     let lines: Vec<(usize, String)> = text.lines().enumerate().map(|(n, l)| (n + 1, asm_line(l))).collect();
-    // Pass 1: the global names (a `.globl a, b, c` list too).
+    // One `.globl` can name several symbols.
     let mut globals = BTreeSet::new();
     for (_, l) in &lines {
         for dir in [".globl", ".global"] {
@@ -122,8 +105,6 @@ pub fn check(text: &str, isa: Isa, exempt: &BTreeSet<&str>) -> (Vec<String>, Vec
             }
         }
     }
-    // Pass 2: walk the file, tracking section and code mode, and check each
-    // global's label.
     let mut sec = Sections { cur: true, stack: Vec::new() };
     let mut mode64 = true;
     let mut out = Vec::new();
@@ -148,11 +129,10 @@ pub fn check(text: &str, isa: Isa, exempt: &BTreeSet<&str>) -> (Vec<String>, Vec
             continue;
         }
         checked.push(name.to_string());
-        // The first instruction after the label.
         let mut found = String::from("<end of file>");
         for (_, nl) in lines.iter().skip(i + 1) {
             let nl = nl.as_str();
-            // Blank, a directive (`.balign`, `.type`), or another label of the same entry.
+            // Skip blanks, directives, and a second label on the same entry.
             if nl.is_empty() || nl.starts_with('.') || nl.ends_with(':') {
                 continue;
             }
@@ -166,8 +146,7 @@ pub fn check(text: &str, isa: Isa, exempt: &BTreeSet<&str>) -> (Vec<String>, Vec
     (checked, out)
 }
 
-/// `text` with the pad that follows the first line of `label` blanked out
-/// (the canary rows: the scan must then name that symbol).
+/// The canary rows: blank the pad after `label` so the scan must name that symbol.
 pub fn without_pad_after(text: &str, label: &str, isa: Isa) -> String {
     let mut seen = false;
     let mut done = false;

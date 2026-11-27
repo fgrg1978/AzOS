@@ -1,53 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What an `[envelope.NAME]` row of kind `delete`, `egress`, `config`, `ota` or
-//! `rt_time` lets a Domain do.
-//!
-//! The filesystem, the network stack, the configuration store, the updater,
-//! and the scheduler all sit below the effect gate
-//! (`azos_actuation::effect_gate`) and cannot depend on it. They share the
-//! operation numbers and the ceiling tables, so those live here. `config`,
-//! `ota`, and `rt_time` go through one hook ([`set_ask_gate`], [`asked`]).
-//!
-//! A row's `level` is a ceiling (`full`, `cautious`, `slow`, `contained`, the
-//! numbers 0 to 3 below, the order of `azos_topology::Envelope`):
-//!
-//! | level       | `delete` lets through                         | `egress` lets through            |
-//! |-------------|-----------------------------------------------|----------------------------------|
-//! | `full` (0)  | every delete                                  | every destination                |
-//! | `cautious`  | every delete but the drop of a snapshot       | loopback, link and private nets  |
-//! | `slow`      | a truncate (cut a file, keep its head)        | loopback and the local link      |
-//! | `contained` | no delete                                     | loopback only                    |
-//!
-//! | level       | `config` lets through            | `ota` lets through      | `rt_time` lets through (one reservation's density) |
-//! |-------------|----------------------------------|-------------------------|----------------------------------------------------|
-//! | `full` (0)  | every key                        | stage and switch        | up to a whole hart                                 |
-//! | `cautious`  | every key but those that open a way in or change what boots | stage, no switch | half a hart                    |
-//! | `slow`      | only tuning keys                 | nothing                 | a tenth of a hart                                  |
-//! | `contained` | no key                           | nothing                 | no reservation                                     |
+//! Ceilings shared by the filesystem, network, config, updater and scheduler. None of those can depend on the effect gate.
+//! `cautious` delete keeps a snapshot. `slow` delete is a truncate only. `contained` deletes nothing. Egress narrows to loopback. `rt_time` goes from a whole hart to none.
 
-/// Number of envelope levels: `full`, `cautious`, `slow`, `contained`.
 pub const LEVELS: u8 = 4;
 
-/// One way a change to a volume takes stored data away. The number is the
-/// op word of the effect gate's record and, in that order, how much the op
-/// destroys: a [`DeleteOp::Truncate`] keeps the head of the file, an unlink
-/// loses the file, a snapshot drop loses a whole generation of the volume.
+/// The record's op word, in order of how much the op destroys. Truncate keeps the head. A snapshot drop loses a generation of the volume.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum DeleteOp {
-    /// A file is cut short (`truncate` to below its size).
     Truncate = 1,
-    /// A rename whose target name already holds a file: the target is gone.
+    /// A rename whose target name already holds a file.
     Replace = 2,
-    /// A file is unlinked.
     Unlink = 3,
-    /// A snapshot of an azvol volume is dropped: every block only it kept is freed.
+    /// Every block only that snapshot kept is freed.
     SnapshotDrop = 4,
 }
 
 impl DeleteOp {
-    /// `1` through `4` are the delete ops. Any other record byte is `None`.
     pub const fn from_u8(n: u8) -> Option<DeleteOp> {
         match n {
             1 => Some(DeleteOp::Truncate),
@@ -58,8 +28,6 @@ impl DeleteOp {
         }
     }
 
-    /// Whether `level` allows this delete. `full` allows all four, `cautious`
-    /// stops at an unlink, `slow` allows a truncate, `contained` allows none.
     /// A level above `contained` is treated as `contained`.
     pub const fn permitted(self, level: u8) -> bool {
         let ceiling = match level {
@@ -72,23 +40,18 @@ impl DeleteOp {
     }
 }
 
-/// How far from this node a destination address is. A destination that is
-/// this node itself (loopback, one of its own addresses) has no class: the
-/// packet never leaves, and nothing gates it.
+/// Loopback, and one of this node's own addresses, has no class. The packet never leaves.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum DestClass {
-    /// The local link only: link-local unicast, multicast, broadcast.
     Link = 1,
-    /// A private network, reached through a router: RFC 1918, the shared
-    /// address space (100.64.0.0/10), IPv6 unique-local addresses.
+    /// RFC 1918, 100.64.0.0/10, and IPv6 unique-local.
     Private = 2,
-    /// Past the private ranges. A packet to this class would leave the site.
+    /// Past the private ranges. The packet would leave the site.
     Public = 3,
 }
 
 impl DestClass {
-    /// `1` through `3` are the destination classes. `0` is not a class.
     pub const fn from_u8(n: u8) -> Option<DestClass> {
         match n {
             1 => Some(DestClass::Link),
@@ -98,9 +61,6 @@ impl DestClass {
         }
     }
 
-    /// Whether `level` lets a first packet to this class leave. `full` reaches
-    /// every class, `cautious` stops at a private network, `slow` stays on the
-    /// local link, and `contained` sends nothing. So does any higher level.
     pub const fn permitted(self, level: u8) -> bool {
         let reach = match level {
             0 => DestClass::Public as u8,
@@ -112,10 +72,7 @@ impl DestClass {
     }
 }
 
-/// The class of an IPv4 destination; `None` for loopback (`127.0.0.0/8`) and
-/// the unspecified address, which stay on the node. Whether the address is
-/// one of the node's own is the network stack's to say; it holds the
-/// interfaces.
+/// `None` for `127.0.0.0/8` and the unspecified address. Whether it is one of the node's own addresses is the network stack's to say.
 pub const fn classify_v4(a: [u8; 4]) -> Option<DestClass> {
     if a[0] == 127 || (a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0) {
         return None;
@@ -134,8 +91,7 @@ pub const fn classify_v4(a: [u8; 4]) -> Option<DestClass> {
     Some(DestClass::Public)
 }
 
-/// The class of an IPv6 destination; `None` for `::1` and `::`. An
-/// IPv4-mapped address (`::ffff:a.b.c.d`) is classed by its IPv4 half.
+/// `None` for `::1` and `::`. An IPv4-mapped address is classed by its IPv4 half.
 pub const fn classify_v6(a: [u8; 16]) -> Option<DestClass> {
     let mut i = 0;
     let mut zero_prefix = true;
@@ -164,24 +120,18 @@ pub const fn classify_v6(a: [u8; 16]) -> Option<DestClass> {
     Some(DestClass::Public)
 }
 
-/// What writing one configuration key can change, ordered by how much it can
-/// hurt. The number is the op word of the effect gate's record.
+/// The record's op word, ordered by how much the write can hurt.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum ConfigOp {
-    /// A key that tunes behaviour (rates, limits, addresses, gains).
     Tune = 1,
-    /// A key that arms or disarms a guard: the e-stop pin, the watchdog, the
-    /// panic reboot.
+    /// The e-stop pin, the watchdog, the panic reboot.
     Arm = 2,
-    /// A key that opens a way in or changes what boots: the OTA listener, the
-    /// bench halt, the autorun image, the companion's address. A signed
-    /// `CONFIG.INI` protects these first (`azos_config::signed`).
+    /// The OTA listener, the bench halt, the autorun image, the companion's address. A signed `CONFIG.INI` protects these first.
     Open = 3,
 }
 
 impl ConfigOp {
-    /// `1` through `3` are the config ops. A byte this enum does not use is `None`.
     pub const fn from_u8(n: u8) -> Option<ConfigOp> {
         match n {
             1 => Some(ConfigOp::Tune),
@@ -191,7 +141,7 @@ impl ConfigOp {
         }
     }
 
-    /// Which op writing `key` is. A key this match does not name tunes.
+    /// A key this match does not name tunes.
     pub fn of_key(key: &[u8]) -> ConfigOp {
         match key {
             b"ota_auto_recv_port" | b"bench_boot" | b"autorun" => ConfigOp::Open,
@@ -203,8 +153,6 @@ impl ConfigOp {
         }
     }
 
-    /// Whether `level` allows this write. `full` allows all three, `cautious`
-    /// stops at arming a guard, `slow` allows tuning, `contained` allows none.
     /// Out-of-range levels behave as `contained`.
     pub const fn permitted(self, level: u8) -> bool {
         let ceiling = match level {
@@ -217,9 +165,7 @@ impl ConfigOp {
     }
 }
 
-/// The first eight bytes of a configuration key, little-endian, zero padded:
-/// what a record carries of the key (enough to read `estop_gpio_pin` and
-/// `watchdog_ms` apart in a dump).
+/// The first eight bytes, little-endian, zero padded. Enough to tell `estop_gpio_pin` from `watchdog_ms` in a dump.
 pub fn key_word(key: &[u8]) -> u64 {
     let mut b = [0u8; 8];
     let n = key.len().min(8);
@@ -227,20 +173,17 @@ pub fn key_word(key: &[u8]) -> u64 {
     u64::from_le_bytes(b)
 }
 
-/// One step of applying a whole-system update, in the order it destroys the
-/// running system's options. The number is the op word of the gate's record.
+/// The record's op word, in the order it destroys the running system's options.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum OtaOp {
-    /// The set is written into the inactive slot. The running system is not
-    /// touched: a stager that is refused here has changed nothing.
+    /// The inactive slot. A refusal here has changed nothing.
     Stage = 1,
-    /// The boot record names the staged slot: the next boot runs it.
+    /// The boot record names the staged slot.
     Switch = 2,
 }
 
 impl OtaOp {
-    /// `1` is stage and `2` is switch. Anything else is not a step.
     pub const fn from_u8(n: u8) -> Option<OtaOp> {
         match n {
             1 => Some(OtaOp::Stage),
@@ -249,10 +192,7 @@ impl OtaOp {
         }
     }
 
-    /// Whether `level` allows this step. `full` allows both. `cautious` allows
-    /// staging only, so a Domain can prepare an update that another Domain
-    /// switches. `slow` and `contained` allow neither. A higher level matches
-    /// `contained`.
+    /// `cautious` allows staging only, so one Domain can prepare an update another Domain switches. A higher level matches `contained`.
     pub const fn permitted(self, level: u8) -> bool {
         let ceiling = match level {
             0 => OtaOp::Switch as u8,
@@ -263,14 +203,12 @@ impl OtaOp {
     }
 }
 
-/// The badge the kernel stamps on a row's call capability on the package
-/// installer's endpoint: the row's `ota` ceiling plus one, so that an
-/// unbadged call (0) carries no ceiling and is held back.
+/// The row's `ota` ceiling plus one. An unbadged call is 0 and is held back.
 pub const fn ota_badge(level: u8) -> u32 {
     level as u32 + 1
 }
 
-/// The `ota` ceiling a call's badge carries, `None` for an unbadged call.
+/// `None` for an unbadged call.
 pub const fn ota_badge_level(badge: u64) -> Option<u8> {
     if badge == 0 || badge > u8::MAX as u64 + 1 {
         return None;
@@ -279,9 +217,7 @@ pub const fn ota_badge_level(badge: u64) -> Option<u8> {
 }
 
 impl OtaOp {
-    /// Does the caller whose call carried `badge` ([`ota_badge`]) hold this
-    /// step? A call with no valid badge holds none: the installer cannot tell
-    /// whose row it would be staging for.
+    /// No valid badge holds nothing. The installer cannot tell whose row it would be staging for.
     pub const fn held_by_badge(self, badge: u64) -> bool {
         match ota_badge_level(badge) {
             Some(level) => self.permitted(level),
@@ -290,61 +226,48 @@ impl OtaOp {
     }
 }
 
-/// Parts per million in a whole hart: the unit of a reservation's density.
+/// Parts per million of a whole hart.
 pub const RT_PPM: u32 = 1_000_000;
 
-/// The densest single reservation each level lets a Domain make, in parts per
-/// million of a hart: `full` a whole hart (the scheduler's own admission is
-/// the limit), `cautious` half, `slow` a tenth, `contained` none.
+/// `full` is a whole hart, and the scheduler's own admission is the limit. `cautious` is half, `slow` a tenth, `contained` none.
 pub const RT_CEILING_PPM: [u32; LEVELS as usize] = [RT_PPM, RT_PPM / 2, RT_PPM / 10, 0];
 
-/// [`RT_CEILING_PPM`] for `level`. A level past the last one uses the last entry.
+/// A level past the last one uses the last entry.
 pub const fn rt_ceiling_ppm(level: u8) -> u32 {
     RT_CEILING_PPM[if level < LEVELS { level as usize } else { LEVELS as usize - 1 }]
 }
 
-/// Whether `level` allows a reservation of `density_ppm` of a hart.
 pub const fn rt_permitted(level: u8, density_ppm: u32) -> bool {
     density_ppm <= rt_ceiling_ppm(level)
 }
 
-/// An effect of the kinds that the scheduler, the updater and the
-/// configuration store ask about, as the gate's hook receives it. The first
-/// two are the calling task's (the hook finds it); a reservation names the
-/// task it admits.
+/// Config and OTA are the calling task's. The hook finds that task. A reservation names the task it admits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ask {
-    /// A write of a configuration key: its op and its first eight bytes
-    /// ([`key_word`]).
     Config { op: ConfigOp, key: u64 },
-    /// A step of applying an update to `slot`.
     Ota { op: OtaOp, slot: u8 },
-    /// A real-time reservation for task `tid`, of `density_ppm` parts per
-    /// million of a hart.
     RtTime { tid: u32, density_ppm: u32 },
 }
 
-/// The effect gate, as these crates see it: `true` lets the effect go ahead,
-/// `false` is a refusal the gate has already written down (rule and receipt).
+/// `false` is a refusal the gate has already written down.
 pub type AskGate = fn(Ask) -> bool;
 
 crate::ro_hook! {
     static ASK_GATE: AskGate;
 }
 
-/// Install the gate (boot, once). Unset, every ask is let through.
+/// Unset, every ask is let through.
 pub fn set_ask_gate(f: AskGate) {
     ASK_GATE.set(f);
 }
 
-/// Host tests: forget the installed gate (hooks are process-wide there).
+/// Hooks are process-wide in a host test.
 #[cfg(not(any(target_os = "none", target_os = "azos")))]
 pub fn clear_ask_gate_for_test() {
     ASK_GATE.clear_for_tests();
 }
 
-/// May the effect go ahead? `true` with no gate installed (a build without
-/// the effect gate, a host suite that wires none).
+/// `true` when no gate is installed.
 pub fn asked(a: Ask) -> bool {
     match ASK_GATE.get() {
         Some(f) => f(a),
@@ -352,8 +275,6 @@ pub fn asked(a: Ask) -> bool {
     }
 }
 
-/// May the calling task write configuration key `key`? ([`asked`] for a
-/// [`ConfigOp::of_key`] write.)
 pub fn config_write_admitted(key: &[u8]) -> bool {
     asked(Ask::Config { op: ConfigOp::of_key(key), key: key_word(key) })
 }

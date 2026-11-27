@@ -1,20 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! aarch64 saved context and CPU stop (`arch/aarch64/src/firmware.rs`,
-//! Kconfig `CPU_IDLE_POWERDOWN` and `CPU_HOTPLUG`): the layout the resume asm
-//! reads, the PSCI numbers of the stop, and what the idle ladder does with a
-//! power-down state before and after the kernel has a resume entry.
-//!
-//! Canary (three buckets). Discriminates: `the_layout_is_all_words_in_asm_order`
-//! (`azos_cpu_save_run` / `azos_cpu_resume_restore` in
-//! `kernel/src/entry/aarch64/resume.rs` take these offsets),
-//! `a_power_down_state_waits_for_the_resume_entry` (red before `set_resume`
-//! if the ladder ignores the entry). Does not discriminate: the host
-//! `cpu_suspend_powerdown` answers `PSCI_NOT_SUPPORTED`; booting is the
-//! testing week.
+//! Canary: `the_layout_is_all_words_in_asm_order`, `a_power_down_state_waits_for_the_resume_entry`.
 
-// Its own copy of the module: the resume entry is process-wide state, and the
-// ladder tests of `idle_deep` (the shared copy) assert a kernel with none.
+// Own copy: `idle_deep` asserts the shared module still has no resume entry.
 #[allow(dead_code)]
 #[path = "../../../../arch/aarch64/src/firmware.rs"]
 mod firmware;
@@ -42,7 +30,7 @@ fn the_layout_is_all_words_in_asm_order() {
     assert_eq!(offset_of!(SaveArea, tpidr_el0), 8 + 15 * 8);
     assert_eq!(offset_of!(SaveArea, tpidrro_el0), 8 + 16 * 8);
     assert_eq!(offset_of!(SaveArea, contextidr), 8 + 17 * 8);
-    // 19 words, rounded to the 16-byte alignment (the asm cleans whole lines).
+    // 19 words, rounded up to the 16-byte alignment.
     assert_eq!(size_of::<SaveArea>(), 160);
     assert_eq!(align_of::<SaveArea>(), 16);
 }
@@ -76,7 +64,7 @@ fn the_resume_sentinel_is_no_psci_code() {
 fn local_timer_stop_stays_out_either_way() {
     assert_eq!(st(Some(POWERDOWN), true).enterable_with_resume(O), None);
     assert_eq!(st(Some(POWERDOWN), false).enterable_with_resume(O), Some(POWERDOWN));
-    // A standby state is not "with resume": it needs none.
+    // A standby state needs no resume entry, so this path does not offer it.
     assert_eq!(st(Some(STANDBY), false).enterable_with_resume(O), None);
     assert_eq!(st(None, false).enterable_with_resume(O), None);
 }
@@ -108,13 +96,7 @@ fn a_power_down_state_waits_for_the_resume_entry() {
     assert_eq!(l.entry(2), Some(STANDBY), "retired for good");
 }
 
-/// The mask the boot hands the energy model (`idle_powerdown_depths`): bit
-/// `d - 1` is a power-down state the kernel can enter. Which states those are
-/// depends on the firmware's `power_state` format, which only the arch knows:
-/// the same word is a power-down state in the original format (StateType bit
-/// 16) and a standby state in the extended one (bit 30). A bit missing lets a
-/// real-time CPU into a state that loses its context. Discriminates: a mask
-/// taken from the retentive states, or one that ignores the format.
+/// Bit `d - 1` is a context-loss depth. StateType is bit 16 originally, bit 30 when extended.
 #[test]
 fn the_powerdown_mask_names_the_states_that_lose_the_context() {
     let l = IdleLadder::EMPTY;
@@ -127,12 +109,10 @@ fn the_powerdown_mask_names_the_states_that_lose_the_context() {
     ];
     assert_eq!(l.install(&states, O), 0b0001);
     assert_eq!(l.powerdown_mask(), 0b1010);
-    // The same words under the extended format: bit 16 is a StateID bit there,
-    // so they are standby states, and nothing loses the context.
+    // Extended format: bit 16 is a StateID bit, so these words are standby states.
     let x = IdleLadder::EMPTY;
     assert_eq!(x.install(&states, PowerStateFormat::Extended), 0b1011);
     assert_eq!(x.powerdown_mask(), 0);
-    // A retired state leaves the mask, as it leaves the ladder.
     l.retire(POWERDOWN);
     assert_eq!(l.powerdown_mask(), 0b1000);
 }

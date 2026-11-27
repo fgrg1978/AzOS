@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The per-ISA partition and time-protection paths (`arch/*/src/ext/qos.rs`):
-//! the decoders read the fields the vendor documents name, a tag past the
-//! hardware is refused, and the controller sequences write what the plan says.
+//! A tag past the hardware width is refused. The controller writes the plan's sequence.
 
 use std::cell::RefCell;
 
@@ -11,7 +9,6 @@ use azos_arch_api::qos::{Plan, Regs};
 // `rv_qos` reads the tag width from its sibling `super::ssqosid`.
 use crate::ssqosid;
 
-/// A controller's registers: every write kept, reads answered by `read`.
 struct Model {
     writes: RefCell<Vec<(usize, u64)>>,
     read: Box<dyn Fn(usize, usize) -> u64>,

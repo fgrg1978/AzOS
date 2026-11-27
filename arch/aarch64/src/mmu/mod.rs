@@ -1,86 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! VMSAv8-64 stage-1 descriptors for `azos_arch_api::Mmu`.
-//!
-//! Three levels, granule from [`GRANULE`] (Kconfig `AARCH64_PAGE_*`). The
-//! default is 4 KiB, `T0SZ=25`, a 39-bit input range. Descriptor bits match
-//! across granules; [`Granule`] carries the index width and input range.
-//! Output addresses are granule-aligned, so the 4 KiB output mask reads
-//! them back (LPA `[15:12]` is never set).
-//!
-//! Trait level `0` is the leaf (ARM L3) and `LEVELS - 1` is the root
-//! (ARM L1). Bits `[1:0]` change meaning with the level: `0b11` is a table
-//! at L1/L2 and a page at L3; `0b01` is a block at L1/L2 and reserved at
-//! L3. Leafness needs the level.
-//!
-//! Arm ARM §D8.3 leaves `[58:55]` for software. `SW_COW` (bit 55) is mm's
-//! fork marker; `SW_DIRTY` (bit 56) is a software dirty bit. Stage-1 here
-//! has no hardware dirty management.
+//! Trait level 0 is ARM L3. Bits `[1:0]`: `0b11` is a table at L1/L2 and a page at L3. `0b01` is a block at L1/L2 and reserved at L3.
+//! Arm ARM §D8.3 leaves `[58:55]` for software. `SW_COW` is bit 55, `SW_DIRTY` bit 56. No hardware dirty state here.
 
 use azos_arch_api::{MemType, PagePerms, MmuError};
 
-// The EL2 -> EL1 trampoline and the identity-map MMU enable. Bare-metal only:
-// both program EL1/EL2 state, and `boot` carries ELF-section assembly. Host
-// tests pull THIS file for the descriptor arithmetic below (`#[path]`, and
-// `tests/host/arch-tests` among them), where neither could assemble.
+// Host tests compile this file. The trampoline and the MMU enable do not assemble there.
 #[cfg(target_os = "none")]
 pub mod boot;
 #[cfg(target_os = "none")]
 pub mod setup;
-// Virtual KASLR (Kconfig `KASLR`): the image window and the image base are
-// pure and host-tested; the boot half (RNDRRS, the relocation walk) is
-// bare-metal only.
+
 pub mod kaslr;
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod kaslr_boot;
-// PT_PROTECTION (Kconfig `A64_POE`): the pool's overlay index and the write window.
+
 pub mod ptwin;
-// Stage-1 indirect permissions (Kconfig `A64_S1PIE`): PIR_EL1, PIRE0_EL1, TCR2_EL1.
+
 pub mod pie;
 
-/// Page size in bytes: the translation granule this build selected
-/// (`azos_arch_api::PAGE_SIZE`; Kconfig `AARCH64_PAGE_*`).
 pub const PAGE_SIZE: usize = azos_arch_api::PAGE_SIZE;
 
-/// log2(PAGE_SIZE) — bits shifted off a VA / PA to get a page number.
 pub const PAGE_SHIFT: usize = azos_arch_api::PAGE_SHIFT;
 
 pub use pte_fmt::LEVELS;
 
-/// One VMSAv8-64 stage-1 translation regime: a granule plus the input range
-/// (`T0SZ` / `T1SZ = 64 - va_bits`) chosen for it.
-///
-/// Every granule here walks exactly three levels, so `crates/core/mm`'s
-/// three-level walk (trait levels 2, 1, 0) is unchanged:
-///
-/// | granule | va_bits | root (trait 2)        | trait 1 slot | trait 0 page |
-/// |---------|---------|-----------------------|--------------|--------------|
-/// | 4 KiB   | 39      | ARM L1, 512 × 1 GiB   | 2 MiB        | 4 KiB        |
-/// | 16 KiB  | 39      | ARM L1, 8 × 64 GiB    | 32 MiB       | 16 KiB       |
-/// | 64 KiB  | 48      | ARM L1, 64 × 4 TiB    | 512 MiB      | 64 KiB       |
-///
-/// 16 KiB keeps the 39-bit range (and so `KERNEL_VA_OFFSET` and the whole
-/// virtual layout) of the 4 KiB build; its root has 8 live entries. 64 KiB
-/// at 39 bits would walk two levels, so it takes 48 bits instead and its
-/// upper half moves to `0xFFFF_0000_0000_0000`.
+/// 64 KiB at 39 bits would walk two levels, so this build uses 48 bits and the upper half moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Granule {
-    /// log2 of the page size.
     pub page_shift: usize,
-    /// Input-address bits (`64 - T0SZ`), same for TTBR0 and TTBR1.
+    /// `64 - T0SZ`, same for TTBR0 and TTBR1.
     pub va_bits: usize,
 }
 
-/// 4 KiB granule, 39-bit input range — the default.
 pub const GRANULE_4K: Granule = Granule { page_shift: 12, va_bits: 39 };
-/// 16 KiB granule, 39-bit input range (8-entry root).
 pub const GRANULE_16K: Granule = Granule { page_shift: 14, va_bits: 39 };
-/// 64 KiB granule, 48-bit input range (64-entry root).
 pub const GRANULE_64K: Granule = Granule { page_shift: 16, va_bits: 48 };
 
 impl Granule {
-    /// The granule for a page shift; panics (at compile time when used in a
-    /// const) for one VMSAv8-64 does not have.
+    /// Panics for a shift VMSAv8-64 does not have.
     #[inline(always)]
     pub const fn for_page_shift(shift: usize) -> Granule {
         match shift {
@@ -90,31 +48,27 @@ impl Granule {
             _ => panic!("VMSAv8-64 granules are 4, 16 and 64 KiB"),
         }
     }
-    /// Page size in bytes.
     #[inline(always)]
     pub const fn page_size(self) -> usize { 1 << self.page_shift }
-    /// Index bits per table: a table is one page of 8-byte descriptors.
+    /// A table is one page of 8-byte descriptors.
     #[inline(always)]
     pub const fn index_bits(self) -> usize { self.page_shift - 3 }
-    /// Descriptors per table.
     #[inline(always)]
     pub const fn entries(self) -> usize { 1 << self.index_bits() }
-    /// The VA bit a trait-`level` index starts at.
+    /// VA bit where the trait-`level` index starts.
     #[inline(always)]
     pub const fn level_shift(self, level: usize) -> usize {
         self.page_shift + self.index_bits() * level
     }
-    /// Bytes one entry at trait `level` maps (a page at 0, a block at 1).
+
     #[inline(always)]
     pub const fn level_size(self, level: usize) -> usize { 1 << self.level_shift(level) }
-    /// Descriptors the root table indexes for this input range.
+
     #[inline(always)]
     pub const fn root_entries(self) -> usize {
         1 << (self.va_bits - self.level_shift(LEVELS - 1))
     }
-    /// The index into the table at trait `level` that `va` selects. The root
-    /// index is masked to the input range, so an upper-half (TTBR1) address
-    /// selects the same slot as its low alias.
+    /// Root index is masked to the input range, so a TTBR1 address selects its low alias's slot.
     #[inline(always)]
     pub const fn vpn(self, va: usize, level: usize) -> usize {
         let mask = if self.root_entries() == self.entries() || level != LEVELS - 1 {
@@ -124,36 +78,31 @@ impl Granule {
         };
         (va >> self.level_shift(level)) & mask
     }
-    /// `TCR_EL1.T0SZ` / `T1SZ`.
+
     #[inline(always)]
     pub const fn tsz(self) -> u64 { (64 - self.va_bits) as u64 }
-    /// `TCR_EL1.TG0` encoding (4 KiB `0b00`, 64 KiB `0b01`, 16 KiB `0b10`).
+    /// 4 KiB `0b00`, 64 KiB `0b01`, 16 KiB `0b10`.
     #[inline(always)]
     pub const fn tg0(self) -> u64 {
         match self.page_shift { 12 => 0b00, 16 => 0b01, _ => 0b10 }
     }
-    /// `TCR_EL1.TG1` encoding — NOT TG0's (16 KiB `0b01`, 4 KiB `0b10`,
-    /// 64 KiB `0b11`; `0b00` is reserved).
+    /// Not TG0's encoding. 16 KiB `0b01`, 4 KiB `0b10`, 64 KiB `0b11`. `0b00` is reserved.
     #[inline(always)]
     pub const fn tg1(self) -> u64 {
         match self.page_shift { 14 => 0b01, 12 => 0b10, _ => 0b11 }
     }
-    /// The upper-half linear-map offset: every VA bit above the input range.
+
     #[inline(always)]
     pub const fn kernel_va_offset(self) -> u64 { !((1u64 << self.va_bits) - 1) }
-    /// Pages one contiguous-hint run of level-3 descriptors spans (Arm ARM
-    /// D8.6, "The Contiguous bit"): 16 at a 4 KiB granule (64 KiB), 128 at
-    /// 16 KiB and 32 at 64 KiB (2 MiB both).
+    /// Arm ARM D8.6: 16 pages at 4 KiB, 128 at 16 KiB, 32 at 64 KiB.
     #[inline(always)]
     pub const fn contig_pages(self) -> usize {
         match self.page_shift { 12 => 16, 14 => 128, _ => 32 }
     }
-    /// Bytes of one contiguous-hint run.
+
     #[inline(always)]
     pub const fn contig_size(self) -> usize { self.contig_pages() * self.page_size() }
-    /// Does `ID_AA64MMFR0_EL1` say this PE implements the granule for stage
-    /// 1? `TGran4` `[31:28]` and `TGran64` `[27:24]` read `0b1111` when
-    /// absent; `TGran16` `[23:20]` reads `0b0000` when absent.
+    /// `TGran4` `[31:28]` and `TGran64` `[27:24]` are `0b1111` when absent. `TGran16` `[23:20]` is `0b0000` when absent.
     #[inline(always)]
     pub const fn supported_by(self, mmfr0: u64) -> bool {
         match self.page_shift {
@@ -164,32 +113,16 @@ impl Granule {
     }
 }
 
-/// The granule this build was configured for.
 pub const GRANULE: Granule = Granule::for_page_shift(PAGE_SHIFT);
 
-/// The bootstrap identity map's DRAM window: one gigabyte
-/// (`mmu::setup::enable_identity_map`).
 pub const BOOT_WINDOW: u64 = 1 << 30;
 
-/// The gigabyte the bootstrap map makes Device, for a DRAM window at
-/// `base_pa`: the one at PA 0 when DRAM starts at or above 1 GiB (QEMU
-/// `virt`: the GIC, the PL011 and virtio-mmio sit below its RAM at 1 GiB),
-/// else the one right after the DRAM window (a board whose RAM starts at 0,
-/// the Raspberry Pi 3: its ARM-local interrupt controller is at 1 GiB). A
-/// board's devices inside the DRAM gigabyte itself (the Pi's peripherals at
-/// 0x3F00_0000, above the end of RAM) are made Device later, from the device
-/// tree's `/memory` ([`boot_tail_blocks`]).
+/// PA 0 when DRAM starts at or above 1 GiB (QEMU virt devices sit below RAM). Otherwise the gigabyte after the DRAM window.
 pub const fn boot_device_window(base_pa: u64) -> u64 {
     if base_pa >= BOOT_WINDOW { 0 } else { base_pa + BOOT_WINDOW }
 }
 
-/// The level-2 entries of the bootstrap map's DRAM window at `base_pa` (granule
-/// `g`) that lie wholly in `[ram_end, base_pa + 1 GiB)`: the window's tail
-/// past the end of RAM, which a board may use for devices. `(first index,
-/// count)`, count 0 when RAM fills the window or a block is too large to
-/// leave RAM out (64 KiB: 512 MiB blocks). A block that holds the end of RAM
-/// stays Normal, and so does the first block (the level-3 table's: the image
-/// is in it).
+/// `(first, count)` of level-2 blocks past RAM. The block that holds the end of RAM stays Normal, and so does the image's first block.
 pub const fn boot_tail_blocks(g: Granule, base_pa: u64, ram_end: u64) -> (usize, usize) {
     let block = g.level_size(1) as u64;
     let blocks = (BOOT_WINDOW / block) as usize;
@@ -206,19 +139,14 @@ pub const fn boot_tail_blocks(g: Granule, base_pa: u64, ram_end: u64) -> (usize,
     }
     (first + start, blocks - start)
 }
-/// First byte `setup::extend_ttbr1_alias` maps: the end of the TTBR1 boot
-/// alias's own window at `base_pa`, or the 2 MiB-aligned `ram_start` if that
-/// lies past it.
+/// End of the alias window, or the level-2-aligned `ram_start` when that lies past it.
 pub const fn boot_alias_extension_from(g: Granule, base_pa: u64, ram_start: u64) -> u64 {
     let from = base_pa + BOOT_WINDOW;
     let start = ram_start & !(g.level_size(1) as u64 - 1);
     if start > from { start } else { from }
 }
 
-/// Pages of page table the extension of RAM `[ram_start, end)` takes: one per
-/// root slot past the alias's own table. Its window is one root slot at
-/// 4 KiB; at 16 and 64 KiB a slot spans 64 GiB and 4 TiB, so the window's
-/// table also holds the blocks that follow it.
+/// At 16 and 64 KiB one root slot already holds the blocks after the window.
 pub const fn boot_alias_extension_tables(g: Granule, base_pa: u64, ram_start: u64, end: u64) -> usize {
     let from = boot_alias_extension_from(g, base_pa, ram_start);
     if end <= from {
@@ -231,28 +159,16 @@ pub const fn boot_alias_extension_tables(g: Granule, base_pa: u64, ram_start: u6
     if last < first { 0 } else { (last - first + 1) as usize }
 }
 
-/// Where the bootstrap identity map can put one more Device block, for a
-/// device at `pa` that neither of its gigabytes holds: the console of a board
-/// whose peripherals are far above its RAM (a Raspberry Pi 5's PL011 at
-/// 0x10_7d00_1000, beyond 64 GiB). See [`boot_device_block`].
+/// A device neither boot gigabyte holds. 16 and 64 KiB root slots span 64 GiB and 4 TiB, so it may share the DRAM table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootBlock {
-    /// The DRAM window or the device gigabyte already holds `pa`.
     Covered,
-    /// `pa` is past the input range: no identity map reaches it.
     OutOfRange,
-    /// A level-2 block in the DRAM window's own table, at `index`: `pa` shares
-    /// its root slot (16 and 64 KiB, whose root slots span 64 GiB and 4 TiB).
+    /// `pa` shares the DRAM window's root slot.
     Shared { index: usize, block: u64 },
-    /// A level-2 block at `index` of a table of its own, linked from root
-    /// slot `root` (a 4 KiB root slot is one gigabyte; a 16 KiB one has no
-    /// block descriptor, so a table either way).
+    /// Needs its own table. A 16 KiB granule has no level-2 block descriptor.
     Own { root: usize, index: usize, block: u64 },
 }
-
-/// The block [`BootBlock`] names for `pa`, with the DRAM window at `base_pa`
-/// (granule `g`): `block` is `pa` rounded down to the level-2 block size
-/// (2 MiB, 32 MiB or 512 MiB).
 pub const fn boot_device_block(g: Granule, base_pa: u64, pa: u64) -> BootBlock {
     let dev = boot_device_window(base_pa);
     if (pa >= base_pa && pa - base_pa < BOOT_WINDOW) || (pa >= dev && pa - dev < BOOT_WINDOW) {
@@ -272,47 +188,30 @@ pub const fn boot_device_block(g: Granule, base_pa: u64, pa: u64) -> BootBlock {
 }
 const _: () = assert!(GRANULE.page_size() == PAGE_SIZE);
 
-/// Pages in one contiguous-hint run at this build's granule.
 pub const CONT_PAGES: usize = GRANULE.contig_pages();
-/// Bytes in one contiguous-hint run: a power of two, and a divisor of the
-/// span of one level-3 table, so a run never straddles two tables.
+/// A power of two and a divisor of one level-3 table, so a run never straddles two tables.
 pub const CONT_SIZE: usize = GRANULE.contig_size();
 const _: () = assert!(CONT_PAGES.is_power_of_two() && CONT_PAGES <= GRANULE.entries());
 
-/// Entries per table (512 at 4 KiB, 2048 at 16 KiB, 8192 at 64 KiB).
 pub const ENTRIES_PER_TABLE: usize = GRANULE.entries();
 
-/// Round `addr` up to the next page boundary (inclusive of `addr`
-/// when already aligned). Mirrors `arch-riscv64::mmu::page_align_up`
-/// so kernel call sites can use the facade re-export unchanged.
 pub const fn page_align_up(addr: usize) -> usize {
     (addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
 }
 
-/// Round `addr` down to the start of its containing page.
 pub const fn page_align_down(addr: usize) -> usize {
     addr & !(PAGE_SIZE - 1)
 }
 
-/// True iff `addr` is the start of a page.
 pub const fn is_page_aligned(addr: usize) -> bool {
     addr & (PAGE_SIZE - 1) == 0
 }
 
-/// Index mask of a non-root table, and of the root (equal at 4 KiB).
 const IDX_MASK: usize = GRANULE.entries() - 1;
 const ROOT_MASK: usize = GRANULE.root_entries() - 1;
-/// VA bits each level's index moves by (9 at 4 KiB).
 const IDX_BITS: usize = GRANULE.index_bits();
 
-/// The index into the table at trait `level` that `va` selects. At 4 KiB the
-/// same VPN split as Sv39 — see the module doc and [`Granule::vpn`].
-///
-/// Written over plain constants rather than as a call to `GRANULE.vpn`: this
-/// is `#[inline]` into `crates/core/mm`'s walks, and there the arithmetic must
-/// fold to Sv39's `(va >> (12 + 9 * level)) & 0x1FF` — at 4 KiB the two masks
-/// are the same constant, so the `level` test disappears even when `level` is
-/// a loop variable.
+/// Plain constants, not `GRANULE.vpn`: inlined into `mm`'s walks this must fold to `(va >> (12 + 9 * level)) & 0x1FF` at 4 KiB even when `level` is a loop variable.
 #[inline]
 pub const fn vpn(va: usize, level: usize) -> usize {
     let mask = if level == LEVELS - 1 { ROOT_MASK } else { IDX_MASK };
@@ -320,33 +219,21 @@ pub const fn vpn(va: usize, level: usize) -> usize {
 }
 const _: () = assert!(vpn(0x7F_FFFF_F000, 2) == GRANULE.vpn(0x7F_FFFF_F000, 2));
 
-// Raw bit layout: Arm ARM §D8.3.
-
 #[path = "pte_fmt.rs"]
 pub mod pte_fmt;
 #[allow(unused_imports)] // reason: the crate's public surface; a #[path] host include uses few of them
 pub use pte_fmt::{empty, is_leaf, is_table, is_valid, make_table, phys_addr, AF};
 use pte_fmt::{AP_EL0, AP_RO, CONT, DBM, OA_MASK, PXN, TYPE_TABLE_OR_PAGE, UXN, VALID};
 const ATTRIDX_SHIFT: u32 = 2;
-/// `MAIR_EL1` indices and the bytes at those indices. Idx 0 is
-/// Device-nGnRE (`0x04`), idx 1 is Normal WB (`0xFF`). Both live here so a
-/// leaf's AttrIdx and the byte `mmu/setup.rs` programs cannot disagree.
+/// Idx 0 is Device-nGnRE (`0x04`), idx 1 Normal WB (`0xFF`), so a leaf and `mmu/setup.rs` cannot disagree.
 pub const MAIR_IDX_DEVICE: u64 = 0;
 pub const MAIR_IDX_NORMAL: u64 = 1;
-/// `MemType::NC`: Normal memory, Inner+Outer Non-cacheable.
 pub const MAIR_IDX_NORMAL_NC: u64 = 2;
-/// `MemType::WC`: the same Normal Non-cacheable attribute under its own
-/// index, so a decoded leaf tells `WC` from `NC` (Normal NC already allows
-/// gathering and reordering, which is what write-combining needs).
+/// Same attribute as NC, own index, so a decoded leaf can tell WC from NC.
 pub const MAIR_IDX_NORMAL_WC: u64 = 3;
-/// Device-nGnRE: non-Gathering, non-Reordering, Early write ack.
 pub const MAIR_ATTR_DEVICE_NGNRE: u64 = 0x04;
-/// Normal memory, Inner+Outer Write-Back non-transient, R+W allocate.
 pub const MAIR_ATTR_NORMAL_WB: u64 = 0xFF;
-/// Normal memory, Inner+Outer Non-cacheable.
 pub const MAIR_ATTR_NORMAL_NC: u64 = 0x44;
-/// The `MAIR_EL1` value `mmu/setup.rs` programs, derived from the pairs
-/// above rather than written out a second time.
 pub const MAIR_VALUE: u64 = (MAIR_ATTR_NORMAL_WB << (8 * MAIR_IDX_NORMAL))
     | (MAIR_ATTR_DEVICE_NGNRE << (8 * MAIR_IDX_DEVICE))
     | (MAIR_ATTR_NORMAL_NC << (8 * MAIR_IDX_NORMAL_NC))
@@ -355,38 +242,24 @@ const ATTRIDX_DEVICE: u64 = MAIR_IDX_DEVICE << ATTRIDX_SHIFT;
 const ATTRIDX_NORMAL: u64 = MAIR_IDX_NORMAL << ATTRIDX_SHIFT;
 const ATTRIDX_NORMAL_NC: u64 = MAIR_IDX_NORMAL_NC << ATTRIDX_SHIFT;
 const ATTRIDX_NORMAL_WC: u64 = MAIR_IDX_NORMAL_WC << ATTRIDX_SHIFT;
-/// SH\[1:0\] = 0b11 (Inner Shareable) — Normal cacheable mappings on SMP
-/// must be IS for coherence with other PEs.
+/// Inner Shareable. Normal cacheable mappings on SMP must be IS.
 const SH_INNER: u64 = 0b11 << 8;
-/// nG — non-global.
 const NG: u64 = 1 << 11;
-/// Software bit: mm's copy-on-write marker (see module doc).
 const SW_COW: u64 = 1 << 55;
-/// Software bit: mm's software-tracked dirty marker (see module doc).
 const SW_DIRTY: u64 = 1 << 56;
 
-/// What a writable leaf carries besides AP\[2\] clear: DBM in an `A64_S1PIE`
-/// build, where it is the write bit of the indirect-permission index
-/// ([`pie`]), as Linux's `PTE_WRITE`; nothing otherwise, so the split
-/// monitor's no-DBM rule holds (Kconfig keeps the two apart). A read-only or
-/// copy-on-write leaf never has it. `TCR_EL1.HD` is never set, so the direct
-/// permissions ignore the bit.
+/// DBM is the indirect write bit under `A64_S1PIE`. Otherwise 0: `TCR_EL1.HD` is never set, so direct permissions ignore it.
 pub const WRITE_DBM: u64 = if azos_limits::A64_S1PIE_PROBE || azos_limits::A64_S1PIE_REQUIRE { DBM } else { 0 };
 
-/// Encode the level-independent attribute bits `perms` implies (AttrIdx,
-/// AP, PXN/UXN, nG — everything except `VALID`/the type bit/the physical
-/// address), for [`make_leaf`].
-///
-/// AF is always set: every leaf this tree creates requests `accessed`.
+/// AF is always set.
 fn attr_bits(perms: PagePerms) -> Result<u64, MmuError> {
     attr_bits_with(perms, WRITE_DBM)
 }
 
-/// [`attr_bits`] with the write bit `write_dbm` ([`WRITE_DBM`] or 0): the host
-/// rows build both encodings whatever the Kconfig.
+
 pub fn attr_bits_with(perms: PagePerms, write_dbm: u64) -> Result<u64, MmuError> {
     if !perms.read {
-        // No EL0/EL1-reachable "no read" encoding on VMSAv8 stage 1.
+        // VMSAv8 stage 1 has no EL0/EL1 "no read" encoding.
         return Err(MmuError::UnrepresentablePerms);
     }
     let mut attrs = AF | SH_INNER;
@@ -396,13 +269,9 @@ pub fn attr_bits_with(perms: PagePerms, write_dbm: u64) -> Result<u64, MmuError>
         MemType::NC => ATTRIDX_NORMAL_NC,
         MemType::Device => ATTRIDX_DEVICE,
     };
-    // AP[1] (EL0 reach) and AP[2] (read-only) are independent bits: AP=00
-    // is EL1-only R/W, AP=01 is EL0+EL1 R/W, AP=10 is EL1-only R/O, AP=11
-    // is EL0+EL1 R/O.
     if perms.user {
         attrs |= AP_EL0;
-        // EL1 must not execute a page EL0 can reach (ret2usr). PXN is
-        // independent of whether EL0 itself may execute it.
+        // EL1 must not execute a page EL0 can reach (ret2usr).
         attrs |= PXN;
     }
     if !perms.write {
@@ -417,9 +286,7 @@ pub fn attr_bits_with(perms: PagePerms, write_dbm: u64) -> Result<u64, MmuError>
         }
     }
     if !perms.user {
-        // AP[1] = 0 does not stop EL0 fetch: AP = 00 with UXN = 0 is the
-        // EL0 execute-only encoding. Exec is decoded from PXN, so UXN does
-        // not change the permission a kernel leaf reports.
+        // AP = 00 with UXN = 0 is EL0 execute-only. Kernel exec is decoded from PXN.
         attrs |= UXN;
     }
     if perms.user {
@@ -431,25 +298,18 @@ pub fn attr_bits_with(perms: PagePerms, write_dbm: u64) -> Result<u64, MmuError>
     Ok(attrs)
 }
 
-/// GP (bit 50): FEAT_BTI guarded page. [`attr_bits`] never sets it.
+/// FEAT_BTI guarded page. Reserved without the extension. [`attr_bits`] never sets it.
 const GP: u64 = 1 << 50;
-
-/// The leaf `word` as a guarded page (FEAT_BTI only: the bit is reserved
-/// without it).
 pub const fn guarded(word: u64) -> u64 {
     word | GP
 }
 
-/// Whether ring 3's text is mapped as BTI guarded pages (the GP bit on a
-/// [`PagePerms::USER_RX`] leaf): the condition under which a `bti` landing
-/// pad is enforced at EL0. The vDSO's `HWCAP_A64_BTI` is gated on it.
+/// vDSO `HWCAP_A64_BTI` follows this.
 pub fn user_text_is_guarded() -> bool {
     matches!(attr_bits(PagePerms::USER_RX), Ok(a) if a & GP != 0)
 }
 
-/// Whether [`MAIR_VALUE`] holds a Normal-Tagged attribute (`0xF0`), the
-/// memory type MTE tag checks apply to. The vDSO's `HWCAP_A64_MTE` is
-/// gated on it.
+/// `0xF0` is Normal-Tagged, the type MTE checks. Gates vDSO `HWCAP_A64_MTE`.
 pub const fn mair_has_tagged_normal() -> bool {
     let mut i = 0;
     while i < 8 {
@@ -461,28 +321,11 @@ pub const fn mair_has_tagged_normal() -> bool {
     false
 }
 
-/// Decode the attribute bits [`attr_bits`] encodes, back into [`PagePerms`].
-/// Level-independent: attribute bits live in the same positions regardless
-/// of whether the word is a page (L3) or block (L1/L2) descriptor.
 fn perms_from_attr_bits(word: u64) -> PagePerms {
     let user = word & AP_EL0 != 0;
-    // A kernel GCS leaf (`pie::gcs_leaf`) has AP[2] clear but grants no plain
-    // store: it decodes read-only, so a decode-and-rebuild (`make_leaf` of
-    // `perms_of`) makes it a read-only page, never a writable one.
+    // A GCS leaf has AP[2] clear but grants no plain store. Decode it read-only or a rebuild becomes writable.
     let ro = word & AP_RO != 0 || pie::is_gcs_leaf(word);
-    // `attr_bits` now sets PXN unconditionally on every user
-    // page (EL1 must never execute a page EL0 can reach — the ret2usr
-    // hardening), so PXN alone no longer tells us whether the ORIGINAL
-    // `perms.exec` request was true or false for a user page. UXN still
-    // does: for a user page `attr_bits` only sets UXN when `!exec`. For a
-    // kernel-only page (`!user`) UXN is always set, so PXN is
-    // still the right (and only) signal there — exactly the pre-existing
-    // behavior (kernel-only leaves now ALWAYS carry UXN — see `attr_bits` —
-    // which is exactly why their exec must come from PXN). Getting this wrong silently strips `exec` off every user
-    // page on decode → re-encode round trip (COW resolution, permission
-    // widening, W^X re-checks), which would make a legitimately
-    // executable user text page non-executable the first time its PTE is
-    // read back and rewritten.
+    // User exec comes from UXN. PXN is set on every user page (ret2usr), so reading exec from PXN would strip it on a rewrite. Kernel leaves always have UXN, so their exec comes from PXN.
     let exec = if user { word & UXN == 0 } else { word & PXN == 0 };
     PagePerms {
         read: true,
@@ -500,8 +343,6 @@ fn perms_from_attr_bits(word: u64) -> PagePerms {
     }
 }
 
-/// Build a fresh leaf descriptor for `pa`, valid when read AT `level`
-/// (trait numbering), carrying `perms`.
 #[inline]
 pub fn make_leaf(pa: usize, perms: PagePerms, level: usize) -> Result<u64, MmuError> {
     if pa & (PAGE_SIZE - 1) != 0 {
@@ -512,11 +353,7 @@ pub fn make_leaf(pa: usize, perms: PagePerms, level: usize) -> Result<u64, MmuEr
     Ok(((pa as u64) & OA_MASK) | VALID | type_bit | attrs)
 }
 
-/// Build member `index` of the contiguous run whose first frame is `run_pa`:
-/// a level-3 page descriptor for `run_pa + index * PAGE_SIZE` with the hint
-/// bit. Every member of a run carries the same attributes (`perms`); `run_pa`
-/// must be aligned to [`CONT_SIZE`], the virtual base the same (the caller
-/// plans it, `azos_arch_api::contig`).
+/// `run_pa` aligned to [`CONT_SIZE`]. Every member carries the same attributes.
 #[inline]
 pub fn make_contig_leaf(run_pa: usize, index: usize, perms: PagePerms) -> Result<u64, MmuError> {
     if run_pa & (CONT_SIZE - 1) != 0 || index >= CONT_PAGES {
@@ -525,173 +362,116 @@ pub fn make_contig_leaf(run_pa: usize, index: usize, perms: PagePerms) -> Result
     Ok(make_leaf(run_pa + index * PAGE_SIZE, perms, 0)? | CONT)
 }
 
-/// Is `word` a valid descriptor carrying the contiguous hint?
 #[inline]
 pub const fn is_contig(word: u64) -> bool {
     word & (VALID | CONT) == VALID | CONT
 }
 
-/// `word` without the hint: the same frame and attributes as a lone page.
 #[inline]
 pub const fn clear_contig(word: u64) -> u64 {
     word & !CONT
 }
 
-/// Decode a leaf word's permissions.
 #[inline]
 pub fn perms_of(word: u64) -> PagePerms {
     perms_from_attr_bits(word)
 }
 
-/// Is `word` valid with the software COW bit set? A page marker's kind field
-/// overlaps that bit (55), so a word that is not valid is never COW.
+/// Bit 55 also belongs to a page marker, so an invalid word is never COW.
 #[inline]
 pub const fn is_cow(word: u64) -> bool { is_valid(word) && word & SW_COW != 0 }
 
-/// Mark a writable leaf as COW-shared: clear the write permission (AP_RO
-/// set, [`WRITE_DBM`] cleared), set the software COW marker.
 #[inline]
 pub const fn share_cow(word: u64) -> u64 {
     share_cow_with(word, WRITE_DBM)
 }
 
-/// [`share_cow`] for the write bit `write_dbm`.
 #[inline]
 pub const fn share_cow_with(word: u64, write_dbm: u64) -> u64 {
     (word | AP_RO | SW_COW) & !write_dbm
 }
 
-/// Break a COW-shared leaf: clear the COW marker, clear AP_RO and set
-/// [`WRITE_DBM`] (restore write), set the software dirty marker (the page was
-/// just written by the copy that precedes this call).
 #[inline]
 pub const fn break_cow(word: u64) -> u64 {
     break_cow_with(word, WRITE_DBM)
 }
 
-/// [`break_cow`] for the write bit `write_dbm`.
 #[inline]
 pub const fn break_cow_with(word: u64, write_dbm: u64) -> u64 {
     (word & !SW_COW & !AP_RO) | SW_DIRTY | write_dbm
 }
 
-// TTBR1 / TCR_EL1 upper-half fields.
-
-/// Linear-map offset for the kernel's upper half: bits `[63:39]` all set,
-/// matching `T1SZ = 25` (a 39-bit TTBR1 input range — the same width as
-/// TTBR0's own `T0SZ = 25` in `mmu::setup::TCR_VALUE`, so both halves cover
-/// the same span). Any VA with these top bits set walks through TTBR1;
-/// everything else walks through TTBR0. `phys_to_virt(pa) = pa |
-/// KERNEL_VA_OFFSET`, and the inverse masks it back off — matching the
-/// Linux arm64 `PAGE_OFFSET` idiom (a fixed OR/AND, not a subtract): a
-/// physical address is never already "high", so OR is exact, and masking
-/// is idempotent on an address that is already a valid low PA.
+/// OR, not subtract: a physical address is never already in the upper half.
 pub const KERNEL_VA_OFFSET: u64 = GRANULE.kernel_va_offset();
 const _: () = assert!(
     PAGE_SHIFT != 12 || KERNEL_VA_OFFSET == 0xFFFF_FF80_0000_0000,
     "the 4 KiB build's upper half must stay where arch/aarch64/boot/linker-aarch64.ld links it",
 );
-/// The end of the kernel task stack window (`crates/core/mm/src/kstack.rs`):
-/// the top of TTBR1's lower half, the linear map's end, below the image
-/// half. RAM never reaches it on a board this kernel boots.
+/// Top of TTBR1's lower half. RAM never reaches it on a board this kernel boots.
 pub const KSTACK_WINDOW_END: usize = (KERNEL_VA_OFFSET + (1u64 << (GRANULE.va_bits - 1))) as usize;
 
-/// `TCR_EL1.T1SZ` field position — mirrors `T0SZ` at bits `[5:0]`.
 const TCR_T1SZ_SHIFT: u64 = 16;
 const TCR_T1SZ_MASK: u64 = 0x3F << TCR_T1SZ_SHIFT;
-/// `TCR_EL1.EPD1` (bit 23) — 0 enables TTBR1 walks, 1 disables them.
-/// `mmu::setup::TCR_VALUE` sets this to 1 (TTBR1 unused) at boot;
-/// `enable_ttbr1_alias` clears it — the one bit that turns TTBR1 live.
+/// Bit 23. Boot sets it. Clearing it is what turns TTBR1 walks on.
 pub const TCR_EPD1: u64 = 1 << 23;
 const TCR_IRGN1_SHIFT: u64 = 24;
 const TCR_ORGN1_SHIFT: u64 = 26;
 const TCR_SH1_SHIFT: u64 = 28;
 const TCR_TG1_SHIFT: u64 = 30;
 
-/// The TTBR1 sibling of `mmu::setup::TCR_VALUE`'s T0SZ/IRGN0/ORGN0/SH0/TG0
-/// bits: same values, upper-half field positions. OR this into a LIVE
-/// `TCR_EL1` read — never write it standalone, which would clobber T0SZ
-/// and every other lower-half field TTBR0 still needs.
-///
-/// **`TG1`'s encoding is not `TG0`'s.** `TG0 = 0b00` means 4 KiB, but
-/// `TG1 = 0b00` is RESERVED — 4 KiB under `TG1` is `0b10` (Arm ARM
-/// §D8.2.10, `TCR_EL1.TG1`). Reusing `TG0`'s encoding here would silently
-/// select an undefined granule instead of failing to build; canary (a)
-/// (swap `0b10` for `0b00`) below is what proves this distinction is
-/// load-bearing rather than a comment no test reads.
+/// OR into a live `TCR_EL1`. Writing it alone clobbers TTBR0's fields.
+/// Arm ARM §D8.2.10: `TG1 = 0b00` is reserved, 4 KiB is `0b10`. canary (a) swaps `0b10` for `0b00`.
 pub const TCR_TTBR1_BITS: u64 = (GRANULE.tsz() << TCR_T1SZ_SHIFT) // T1SZ = 25 at 4/16 KiB
     | (0b01 << TCR_IRGN1_SHIFT)                             // IRGN1  Normal WB inner
     | (0b01 << TCR_ORGN1_SHIFT)                              // ORGN1  Normal WB outer
     | (0b11 << TCR_SH1_SHIFT)                                 // SH1    Inner shareable
     | (GRANULE.tg1() << TCR_TG1_SHIFT);                        // TG1    4 KiB = 0b10 (NOT TG0's 0b00)
 
-/// `TCR_EL1.E0PD1` (FEAT_E0PD, bit 56; bit 55 is `E0PD0`, the TTBR0 half,
-/// which EL0 must keep using). Set: an EL0 access to the TTBR1 (kernel)
-/// half faults at once, without a walk, so its latency does not tell
-/// whether the address is mapped (Kconfig `A64_E0PD`).
+/// Bit 56. Bit 55 is `E0PD0` and must stay clear: EL0 still walks TTBR0.
 pub const TCR_E0PD1: u64 = 1 << 56;
 
-/// `tcr` with `E0PD1` set (`on`) or clear, every other bit as it was. Pure:
-/// the boot's decision is `A64_E0PD`'s gate over ID_AA64MMFR2_EL1.E0PD.
 #[inline]
 pub const fn tcr_with_e0pd1(tcr: u64, on: bool) -> u64 {
     if on { tcr | TCR_E0PD1 } else { tcr & !TCR_E0PD1 }
 }
 
-/// `TCR_EL1.E0PD1` of a live register read.
 #[inline]
 pub const fn tcr_e0pd1(tcr: u64) -> bool {
     tcr & TCR_E0PD1 != 0
 }
 
-/// `TCR_EL1.HA` (FEAT_HAFDBS, bit 39): the PE sets AF itself when it
-/// translates through a descriptor that has it clear, instead of taking an
-/// Access Flag fault (Kconfig `A64_HAFDBS`). RES0 without FEAT_HAFDBS.
-///
-/// `TCR_EL1.HD` (bit 40, hardware dirty state) is never set: it acts on a
-/// descriptor with the DBM bit (51), which an `A64_S1PIE` build puts on every
-/// writable leaf ([`WRITE_DBM`]) as the write bit of the indirect index, and
-/// the direct permissions rely on it being inert there. When a user of
-/// dirty-state tracking appears, it brings its own switch and its own write
-/// bit.
+/// Bit 39. `HD` (bit 40) stays clear: DBM on a writable leaf is the indirect write bit and must stay inert.
 pub const TCR_HA: u64 = 1 << 39;
 
-/// `tcr` with `HA` set, every other bit as it was. Pure: the boot's decision
-/// is `A64_HAFDBS`'s gate over ID_AA64MMFR1_EL1.HAFDBS.
 #[inline]
 pub const fn tcr_with_ha(tcr: u64) -> u64 {
     tcr | TCR_HA
 }
 
-/// `TCR_EL1.HA` of a live register read.
 #[inline]
 pub const fn tcr_ha(tcr: u64) -> bool {
     tcr & TCR_HA != 0
 }
 
-/// Extract `TCR_EL1.T0SZ` (bits `[5:0]`) from a live register read — read
-/// back what the hardware actually latched, not the constant that asked
-/// for it.
+/// Bits `[5:0]` of a live read, not the constant that asked for them.
 #[inline]
 pub const fn tcr_t0sz(tcr: u64) -> u64 {
     tcr & 0x3F
 }
 
-/// Extract `TCR_EL1.T1SZ` (bits `[21:16]`).
+/// Bits `[21:16]`.
 #[inline]
 pub const fn tcr_t1sz(tcr: u64) -> u64 {
     (tcr & TCR_T1SZ_MASK) >> TCR_T1SZ_SHIFT
 }
 
-/// `TCR_EL1.IPS` (bits `[34:32]`) from a live read. Must match
-/// `ID_AA64MMFR0_EL1.PARange`, clamped (`mmu::setup::ips_field`).
+/// Bits `[34:32]`. Must match `ID_AA64MMFR0_EL1.PARange`, clamped.
 #[inline]
 pub const fn tcr_ips(tcr: u64) -> u64 {
     (tcr >> 32) & 0x7
 }
 
-/// `TCR_EL1.AS` (bit 36): 0 = 8-bit ASID, 1 = 16-bit. A RES0 implementation
-/// ignores the request; the readback is what landed.
+/// Bit 36. A RES0 implementation ignores the request. The readback is what landed.
 #[inline]
 pub const fn tcr_as(tcr: u64) -> u64 {
     (tcr >> 36) & 0x1

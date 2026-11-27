@@ -1,27 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `azos_arch_api::lazy_fp`: the user FP state machine every ISA shares,
-//! driven through a two-CPU stand-in whose registers are one word per CPU.
-//! The switch-out side (the asm that saves a live state before it releases
-//! the outgoing slot) is played by `take_live`, which does the same thing.
-
 use azos_arch_api::lazy_fp::{FpFirstUse, LazyFp, UserFp};
 use core::cell::Cell;
 
 const INIT: u32 = 7;
 const CPUS: usize = 2;
 
-/// Registers, the live word and the trap state of each CPU; `at` is the CPU
-/// the next primitive runs on (the real ones act on the executing CPU).
+/// `at` is the CPU the next primitive runs on.
 struct Hw {
     at: Cell<usize>,
     regs: [Cell<u32>; CPUS],
     live: [Cell<usize>; CPUS],
     enabled: [Cell<bool>; CPUS],
-    /// The frame each CPU's last enable and disable were given.
     enabled_for: [Cell<usize>; CPUS],
     disabled_for: [Cell<usize>; CPUS],
-    /// Whether the registers were written since they were loaded.
     dirty: Cell<bool>,
     saves: Cell<u32>,
     accept_no_task: bool,
@@ -87,18 +79,15 @@ impl UserFp for Hw {
 
 type Fp = LazyFp<Hw, 4>;
 
-/// `task`'s first FP instruction on `cpu`: the state becomes live there.
 fn first_use(fp: &Fp, hw: &Hw, cpu: usize, task: (usize, u32)) -> bool {
     hw.at.set(cpu);
     unsafe { fp.make_live(hw, cpu, Some(task), frame_of(task)) }
 }
 
-/// The user trap frame of `task`: one address per task, as a real one is.
 fn frame_of(task: (usize, u32)) -> usize {
     0x1000 + task.0 * 0x100
 }
 
-/// The task running on `cpu` leaves it with its state live.
 fn switch_out(fp: &Fp, hw: &Hw, cpu: usize) {
     hw.at.set(cpu);
     unsafe { fp.release(hw, cpu, true) }
@@ -107,8 +96,6 @@ fn switch_out(fp: &Fp, hw: &Hw, cpu: usize) {
 const A: (usize, u32) = (0, 1);
 const B: (usize, u32) = (1, 2);
 
-/// The leaver's registers reach its area, the arrival's area reaches the
-/// registers, and the CPU's FP traps again for whoever runs next.
 #[test]
 fn the_owner_hands_off_at_a_switch() {
     let (fp, hw) = (Fp::new(), Hw::new());
@@ -129,8 +116,6 @@ fn the_owner_hands_off_at_a_switch() {
     assert_eq!(hw.enabled_for[0].get(), frame_of(A), "enabled for the frame the first use named");
 }
 
-/// The frame a first use named is the one the switch-out disables, whichever
-/// task's trap made the state live since.
 #[test]
 fn the_switch_out_disables_the_frame_of_the_first_use() {
     let (fp, hw) = (Fp::new(), Hw::new());
@@ -142,8 +127,6 @@ fn the_switch_out_disables_the_frame_of_the_first_use() {
     assert_eq!(hw.disabled_for[0].get(), frame_of(B));
 }
 
-/// A state the task did not write since it was loaded is not saved: the area
-/// already holds it.
 #[test]
 fn a_state_nobody_wrote_is_not_saved() {
     let (fp, hw) = (Fp::new(), Hw::new());
@@ -159,7 +142,6 @@ fn a_state_nobody_wrote_is_not_saved() {
     assert_eq!(hw.saves.get(), 1, "dirty: saved");
 }
 
-/// A task that has exited is not written to: its slot may be someone else's.
 #[test]
 fn a_task_that_has_exited_is_not_written() {
     let (fp, hw) = (Fp::new(), Hw::new());
@@ -173,8 +155,6 @@ fn a_task_that_has_exited_is_not_written() {
     assert!(!hw.enabled[0].get());
 }
 
-/// A fork child's state is installed by its parent, and loaded by the
-/// child's first use.
 #[test]
 fn an_installed_state_is_loaded_by_the_childs_first_use() {
     let (fp, hw) = (Fp::new(), Hw::new());
@@ -186,8 +166,6 @@ fn an_installed_state_is_loaded_by_the_childs_first_use() {
     assert_eq!(hw.reg(0), 111);
 }
 
-/// A sigreturn's state goes into the area and, when live here, the registers,
-/// so a clean state stays clean; a task without a state is left alone.
 #[test]
 fn a_replaced_state_reaches_the_area_and_the_live_registers() {
     let (fp, hw) = (Fp::new(), Hw::new());
@@ -213,7 +191,6 @@ fn a_replaced_state_reaches_the_area_and_the_live_registers() {
     assert_eq!(hw.reg(0), INIT, "B never used the file: nothing to replace");
 }
 
-/// A new task in a slot another task used does not see that task's state.
 #[test]
 fn a_reused_slot_starts_from_the_initial_state() {
     let (fp, hw) = (Fp::new(), Hw::new());
@@ -224,9 +201,6 @@ fn a_reused_slot_starts_from_the_initial_state() {
     assert_eq!(hw.reg(0), INIT, "the slot's old state is not loaded for a new TID");
 }
 
-/// A fork snapshot reads the registers only where they are the task's; on
-/// another CPU, or off CPU, it reads the area, and a task that never used
-/// the file gets the initial state.
 #[test]
 fn a_snapshot_reads_the_registers_only_where_the_state_is_live() {
     let (fp, hw) = (Fp::new(), Hw::new());
@@ -251,7 +225,6 @@ fn a_snapshot_reads_the_registers_only_where_the_state_is_live() {
     assert!(!unsafe { fp.snapshot(&hw, 1, None, true, &mut fresh) });
 }
 
-/// The word is per CPU: a state live on one CPU is not live on the other.
 #[test]
 fn live_is_per_cpu() {
     let (fp, hw) = (Fp::new(), Hw::new());
@@ -265,8 +238,6 @@ fn live_is_per_cpu() {
     assert!(hw.enabled[0].get() && !hw.enabled[1].get());
 }
 
-/// An exec drops the live state without saving it, and the new image starts
-/// from the initial state.
 #[test]
 fn an_exec_discards_the_state() {
     let (fp, hw) = (Fp::new(), Hw::new());
@@ -281,8 +252,6 @@ fn an_exec_discards_the_state() {
     assert_eq!(hw.reg(0), INIT);
 }
 
-/// A fork child's saved state is the parent's snapshot; the registers (the
-/// child is not running user code yet) are not touched, its first use loads it.
 #[test]
 fn a_fork_child_adopts_without_loading() {
     let (fp, hw) = (Fp::new(), Hw::new());
@@ -295,8 +264,6 @@ fn a_fork_child_adopts_without_loading() {
     assert_eq!(hw.reg(0), 111);
 }
 
-/// Kernel SIMD takes the registers: a live user state is saved first, and
-/// with nothing live nothing is saved or changed.
 #[test]
 fn the_kernel_takes_a_live_state_only_after_saving_it() {
     let (fp, hw) = (Fp::new(), Hw::new());
@@ -312,7 +279,6 @@ fn the_kernel_takes_a_live_state_only_after_saving_it() {
     assert_eq!(hw.reg(0), 111);
 }
 
-/// With no current task the ISA decides, and nothing is marked live.
 #[test]
 fn no_current_task_is_the_isas_call() {
     let fp = Fp::new();
@@ -325,9 +291,6 @@ fn no_current_task_is_the_isas_call() {
     assert_eq!(hw.live[0].get(), 0);
 }
 
-/// An eager ISA loads the arriving task's state at the switch-in, for the
-/// frame its first use named, and only if it has used the file: any other
-/// task is left to its first use.
 #[test]
 fn the_next_task_s_state_is_loaded_before_it_runs() {
     let (fp, hw) = (Fp::new(), Hw::new());
@@ -354,9 +317,6 @@ fn the_next_task_s_state_is_loaded_before_it_runs() {
     assert_eq!(hw.reg(0), 333, "an installed state has no frame yet: its first use loads it");
 }
 
-/// Whatever way a state stops being live (a switch, an exited owner, an exec), the registers hold no task's values afterwards,
-/// so a task whose first use traps, or that never uses the file, cannot read
-/// them.
 #[test]
 fn a_released_state_is_scrubbed() {
     let (fp, hw) = (Fp::new(), Hw::new());

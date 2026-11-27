@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! x86_64 secondary CPUs: `_secondary_start` (asm/ap_entry.S) and the boot
-//! CPU's bring-up check, as `entry/aarch64/smp.rs` does after PSCI. Each AP
-//! is started by `azos_sched::smp::wake_harts` -> `Boot::hart_start`
-//! (INIT-SIPI-SIPI, `azos_arch::smp`).
+//! Each AP is started with INIT-SIPI-SIPI.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -57,17 +54,11 @@ pub(crate) fn firmware_labels(n: usize, _dtb_ptr: usize, raw: &mut [CpuRaw]) -> 
     Source::Cpuid
 }
 
-/// The Rust half of `_secondary_start`: this CPU's own GDT + TSS (IST), the
-/// shared IDT, its GS-relative per-CPU area, the `syscall` MSRs and FP
-/// state (`cpu_init::init_cpu`), then its paging registers (PAT, WP, PGE,
-/// PCIDE) and SMEP/SMAP as the boot CPU chose them, before the common
-/// `secondary_main`. Interrupts are off throughout.
+/// Interrupts stay off until `secondary_main`.
 #[unsafe(no_mangle)]
 pub extern "C" fn x86_64_secondary_entry(cpu: usize) -> ! {
     super::ext::cpu_init::init_cpu(cpu);
-    // CR4.PKS and IA32_PKRS are per CPU (Kconfig X86_PKS): the pool the boot CPU
-    // locked, before this CPU does any other work. A CPU that cannot deny
-    // writes to it would leave the pool open for the whole system: it stops.
+    // Per CPU. A CPU that cannot deny writes to the pool leaves it open for the whole system.
     #[cfg(feature = "pt-protection")]
     if azos_mm::ptprot::keyed() {
         use azos_arch::ArchPlatform;
@@ -77,16 +68,11 @@ pub extern "C" fn x86_64_secondary_entry(cpu: usize) -> ! {
         }
         kprintln!("[MM] CPU {}: page-table pool write-protected", cpu);
     }
-    // Kconfig X86_UCODE_LOAD: the boot CPU's patch, before this CPU's CPUID
-    // is read for its core type and before its mitigation MSRs below.
+    // The boot CPU's patch, before this CPU's CPUID and its mitigation MSRs.
     super::ext::ucode::this_cpu(cpu);
-    // The boot CPU's `wake_harts` waits for this, and the hold below would keep
-    // `secondary_main`'s from coming in time.
+    // `wake_harts` waits for this. The hold below would miss that window.
     crate::boot::smp::refuse_if_it_differs(cpu);
-    // CPUID answers for the CPU that runs it: this CPU's core type, for the
-    // scheduler's core classes and the energy model, which the boot CPU installs
-    // once every CPU has recorded. Held here, interrupts off, until then: no CPU
-    // enters the scheduler before they are in place.
+    // Held here, interrupts off, until every CPU has recorded. No CPU enters the scheduler before that.
     super::ext::hybrid::record_level_this_cpu(cpu);
     azos_arch::ext::hybrid::record_this_cpu(cpu);
     while !CORE_TYPES_RELEASE.load(Ordering::Acquire) {
@@ -95,27 +81,20 @@ pub extern "C" fn x86_64_secondary_entry(cpu: usize) -> ! {
     let caps = crate::boot_hooks::paging_caps();
     let _ = azos_arch::mmu::cpu::setup_paging_regs(&caps);
     let st = azos_arch::mmu::cpu::enable_access_protection(&caps);
-    // Kconfig X86_CET_IBT: CR4.CET and IA32_S_CET are per CPU.
+    // CR4.CET and IA32_S_CET are per CPU.
     let ibt = crate::boot_hooks::enable_ibt();
-    // MSR_TEST_CTRL is per core (Kconfig X86_SPLIT_LOCK); a no-op unless the boot CPU wanted it.
+    // Per core. A no-op unless the boot CPU wanted it.
     let split_lock = azos_arch::ext::splitlock::enable_this_cpu();
-    // Every CPU must run as the boot CPU chose (K1 L1): `trap_entry.S`'s
-    // `clac` follows the boot CPU's SMAP (`X86_64_SMAP_ON` is global), so a
-    // CPU without it takes #UD at its first trap, and one whose SMEP, SMAP or
-    // IBT did not take runs unprotected. Named here, before this CPU takes any
-    // trap. Not parked: `wake_harts` counted it online already, so a parked
-    // CPU would strand the tasks queued on it; the FAILED line is the report.
+    // `clac` follows the boot CPU's SMAP, so a CPU without it takes #UD at its first trap. Not parked: `wake_harts` already counted it online.
     let mine = protection(&st, ibt, split_lock);
     let boot = BOOT_PROTECTION.load(Ordering::Acquire);
     if mine != boot {
         azos_records::kerr!("[SMP] FAILED: CPU {} runs protection {:#x}, the boot CPU {:#x} \
             (bits: NXE WP PGE PCIDE SMEP SMAP UMIP IBT SPLIT-LOCK PKS)", cpu, mine, boot);
     }
-    // IA32_SPEC_CTRL, EFER.AIBRS, DE_CFG, MCU_OPT_CTRL are per CPU (Kconfig
-    // X86_MIT_*); the boot CPU decided, each CPU writes its own.
+    // IA32_SPEC_CTRL, EFER.AIBRS, DE_CFG, MCU_OPT_CTRL are per CPU. The boot CPU decided.
     azos_arch::ext::mitigations::apply_this_cpu();
-    // A CPU taken offline (CPU hotplug) left its context in a slot: it goes
-    // back to it, on its own tables as just loaded. A first start has none.
+    // A CPU taken offline left its context here. A first start has none.
     if super::resume::WANTED {
         let area = azos_arch::smp::resume_area(cpu);
         if !area.is_null() {
@@ -126,13 +105,10 @@ pub extern "C" fn x86_64_secondary_entry(cpu: usize) -> ! {
     crate::boot::smp::secondary_main(cpu)
 }
 
-/// The boot CPU has installed the energy model (or decided there is none):
-/// the secondaries may go on. Set once, by `wake_secondaries`, whatever the
-/// model; a CPU that comes up later (hotplug) finds it set.
+/// Set once. A CPU that comes up later finds it set.
 static CORE_TYPES_RELEASE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Wait up to `s` seconds for `done`, polling: this is the window in which a
-/// started secondary records its core type, a few microseconds in practice.
+
 fn poll_until(s: u64, done: impl Fn() -> bool) -> bool {
     use azos_arch::{Cpu, ARCH};
     let deadline = deadline_s(s);
@@ -248,18 +224,8 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
     }
 }
 
-// Every online CPU is a target of a kernel-wide shootdown and of
-// `icache_sync_all`'s serialising IPI, a CPU that has only run kernel tasks
-// too: the context switch never writes its CR3 (every kernel task's word is
-// the kernel root the trampoline loaded), so only the online step
-// (`ArchEntry::secondary_tlb_online`, `tlb::join`) publishes it. The late
-// runner finds every other online CPU's word published, then posts
-// `icache_sync_all`'s empty kernel request and requires it to have named every
-// other online CPU: `shootdown_kernel` returns only once each named CPU has
-// cleared its PENDING bit. The empty request is always the IPI, INVLPGB or not.
-// Runtime canary `x86-tlb-join-skip`: the APs publish nothing when they come
-// online, so one that has not run a ring-3 task yet keeps 0 and this test
-// alone goes not ok, before any request is posted (nothing waits on it).
+// A kernel-only CPU's context switch never writes CR3, so only the online step publishes it. The empty request is always the IPI.
+// Runtime canary `x86-tlb-join-skip`: APs publish nothing when they come online, so a CPU that has not run ring 3 keeps 0 and this test goes not ok before any request is posted.
 #[cfg(feature = "ktest")]
 azos_ktest::ktest_late! {
     fn tlb_kernel_shootdown_names_every_online_cpu() {

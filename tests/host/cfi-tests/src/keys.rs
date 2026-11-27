@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The pure halves of `cpu/cfi.rs`: the aarch64 key mix and `EnIA`, the
-//! x86_64 `IA32_S_CET` word.
-
 use crate::a64_cfi::{derive_key, isar0_has_rng, signing_on};
 use crate::x86_cfi::{CR4_CET, IA32_S_CET, S_CET_ENDBR_EN, S_CET_KERNEL, S_CET_NO_TRACK_EN};
 
-/// The key as the rows draw it. Under `key-canary` the counter is ignored, as
-/// a mix that forgot an input would: the rows that move the counter must fail.
+/// Under `key-canary` the counter is ignored, as a mix that forgot an input would.
 fn key(rng: [u64; 2], counter: u64, ids: u64, addr: u64) -> (u64, u64) {
     let counter = if cfg!(feature = "key-canary") { 0 } else { counter };
     derive_key(rng, counter, ids, addr)

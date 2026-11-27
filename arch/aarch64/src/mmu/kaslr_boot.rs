@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The boot half of aarch64 virtual KASLR (Kconfig `KASLR`): gather the seed,
-//! choose the base, apply the relocations.
-//!
-//! **When it runs.** Once, on the boot CPU, from `boot.S`, after
-//! `aarch64_early_mmu_init` (the identity map is live, so the image, the
-//! relocation table and the device tree are all readable and writable at
-//! their physical addresses) and before the jump to the upper half. The
-//! image still holds link-time values in every pointer-bearing word: the
-//! relocations are what this applies. So everything reachable from [`boot`]
-//! must not read such a word. That constrains the code, not the data:
-//!
-//!  * addresses reach these functions as arguments from `boot.S`
-//!    (`adrp`/`add`, so they are the physical addresses the PC runs at), never
-//!    through a `static`'s address taken here, a vtable or a function pointer;
-//!  * no `panic!`, no indexing, no formatting: the panic path loads a
-//!    `Location` through a pointer the relocations have not fixed yet. The
-//!    shared arithmetic in `azos_arch_api::kaslr` has the same rule.
-//!
-//! Position-independent (`adrp`/`add`/`bl`): it runs low and was linked high.
+//! Once, on the boot CPU, after the identity map and before the upper-half jump.
+//! Pointer words still hold link-time values, so this path takes physical addresses from `boot.S` and must not panic.
 
 use azos_arch_api::kaslr::{self as shared, Failure, SEED_DT, SEED_HW};
 
@@ -34,9 +17,7 @@ fn has_rng() -> bool {
     (isar0 >> 60) & 0xF != 0
 }
 
-/// One `RNDRRS` word, or `None` when Kconfig `A64_RNG` is `n`, the core has no
-/// FEAT_RNG, or the source stays empty for the configured number of tries
-/// (Kconfig `ENTROPY_CPU_RETRIES`).
+/// `None` when `A64_RNG` is off, the core has no FEAT_RNG, or the source stays empty for `ENTROPY_CPU_RETRIES` tries.
 #[inline(always)]
 fn rndrrs() -> Option<u64> {
     if !azos_arch_api::isa::aarch64::RNG.gate(has_rng()) {
@@ -45,9 +26,7 @@ fn rndrrs() -> Option<u64> {
     let mut tries = 0u32;
     loop {
         let (v, ok): (u64, u64);
-        // SAFETY: FEAT_RNG was just probed, so RNDRRS is readable at EL1. A
-        // read with no data sets NZCV.Z (and returns 0); `cset ne` captures
-        // it. Writes NZCV (no `preserves_flags`).
+        // SAFETY: FEAT_RNG was just probed, so RNDRRS is readable at EL1. No data sets NZCV.Z and the read writes NZCV.
         unsafe {
             core::arch::asm!(
                 "mrs {v}, S3_3_C2_C4_1",
@@ -66,18 +45,13 @@ fn rndrrs() -> Option<u64> {
     }
 }
 
-/// The seed and which sources gave it. `dtb_bytes` is how much of the device
-/// tree the identity map covers (0 = no device tree to read); a tree whose own
-/// size (its header's `totalsize`) overlaps the image `[img, img_end)` is not
-/// read (the walk writes there and the seed properties are erased in place).
+/// `dtb_bytes` is how much of the tree the identity map covers. A tree whose `totalsize` overlaps `[img, img_end)` is not read.
 ///
 /// # Safety
-/// `dtb` must be readable and writable for `dtb_bytes` bytes through the
-/// identity map when `dtb_bytes` is not 0.
+/// `dtb` is readable and writable for `dtb_bytes` bytes when `dtb_bytes` is not 0.
 unsafe fn seed(dtb: u64, dtb_bytes: usize, img: u64, img_end: u64) -> (Option<u64>, u64) {
     let hw = rndrrs();
-    // The tree's own size, not the window it sits in (QEMU puts the Image
-    // right behind its tree, inside that window).
+    // QEMU puts the Image inside the window the tree was given, so use the header's `totalsize`.
     // SAFETY: the caller's contract.
     let dt_len = if dtb_bytes != 0 { unsafe { shared::fdt_size(dtb as *const u8, dtb_bytes) } } else { None };
     let dt = match dt_len {
@@ -87,31 +61,16 @@ unsafe fn seed(dtb: u64, dtb_bytes: usize, img: u64, img_end: u64) -> (Option<u6
         }
         _ => None,
     };
-    // A zero seed is the erased property of an earlier boot stage (or a
-    // loader that left it blank): not a source.
+    // A zero seed is an erased property, not a source.
     let dt = match dt { Some(0) => None, other => other };
     let sources = (hw.is_some() as u64) * SEED_HW | (dt.is_some() as u64) * SEED_DT;
     (shared::mix(hw, dt), sources)
 }
 
-/// Choose the image base, apply the relocations and record the result.
-///
-/// `img`/`img_end` are the physical addresses of `_start` and `_kernel_end`
-/// (the image as the loader placed it), `rela`/`rela_end` those of the
-/// relocation table inside it, `link_pa` the physical address the image was
-/// linked to load at, `dtb` the device tree and `dtb_bytes` how much of it the
-/// identity map covers.
-///
-/// The loader need not have put the image at `link_pa`: a Raspberry Pi 3's
-/// RAM starts at 0 and its firmware loads the image at 0x80000, while the link
-/// assumes QEMU `virt`'s 0x4008_0000. The image's home is then the linear
-/// map's alias of where it actually is (`KERNEL_VA_OFFSET | img`), the slide
-/// is chosen from there, and the relocation moves every pointer from the link
-/// VA to the run VA in the same walk (`kaslr::run_plan`).
+/// `img`/`img_end` are `_start` and `_kernel_end` as the loader placed them. The slide is from `KERNEL_VA_OFFSET | img`, not from the link address.
 ///
 /// # Safety
-/// Boot CPU, EL1, identity map live, the arguments as above, before any
-/// relocation has been applied and before the jump to the upper half.
+/// Boot CPU, EL1, identity map live, before any relocation and before the upper-half jump.
 pub unsafe fn boot(
     dtb: u64,
     dtb_bytes: usize,
@@ -124,15 +83,9 @@ pub unsafe fn boot(
     // SAFETY: the caller's contract.
     let (entropy, sources) = unsafe { seed(dtb, dtb_bytes, img, img_end) };
     let bytes = img_end.wrapping_sub(img);
-    // The link-time VA of the image's first byte: the link offset is the
-    // linear map's, over the link physical address.
     let link_va = KERNEL_VA_OFFSET | link_pa;
     let (plan, delta) = run_plan(link_va, img, bytes, entropy);
-    // Even with delta 0 the walk runs: the linker leaves a RELA target zero,
-    // and the word must hold its link-time value. It runs before a `require`
-    // refusal is reported too, so the message's own pointers are valid when it
-    // is printed. Every target, and the table itself, is checked against
-    // `[img, img_end)` first.
+    // Delta 0 still walks: a RELA target is left zero and must become its link-time value. The walk also runs before a refusal is reported.
     // SAFETY: `rela..rela_end` lies inside the image (checked), which the
     // identity map maps writable and the caller owns; nothing else runs.
     let applied = unsafe {
@@ -145,8 +98,7 @@ pub unsafe fn boot(
         Ok(p) => p,
         Err(c) => return Err(Failure::Refused(c)),
     };
-    // Recorded after the walk: `boot.S` reads the bias for the jump to the
-    // upper half, and every secondary reads it when it starts.
+    // `boot.S` and every secondary read the bias after the walk.
     set_image_bias(plan.image_va.wrapping_sub(img), plan.bits, sources);
     Ok(())
 }

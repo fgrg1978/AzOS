@@ -1,68 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! BCM2836 local controller and BCM2835 armctrl, for a machine with no GIC.
-//! [`select`] runs when the device tree names both; `irq::gic` then keeps
-//! GIC INTIDs:
-//!
-//! | INTID    | source |
-//! |----------|--------|
-//! | 0..=15   | SGI `n`: bit `n` of the target core's mailbox 0 |
-//! | 23       | PMU (local source 9) |
-//! | 26, 27   | EL2 physical timer, virtual timer (local 2, 3) |
-//! | 29, 30   | secure and non-secure EL1 physical timers (local 0, 1) |
-//! | 32 + `h` | armctrl line `h = bank * 32 + n` (bank 0: eight ARM lines) |
-//!
-//! PPI numbers match the GIC bindings. No priorities, no trigger config
-//! (every line is level), no per-line routing. GPU interrupts share one
-//! core (`GPU_INT_ROUTING`, core 0 at reset). An SGI is acknowledged in
-//! [`iar`], so [`eoir`] writes nothing. QA7 §4; BCM2835 ARM Peripherals §7.
+//! BCM2836 local controller and BCM2835 armctrl, no GIC. QA7 §4; BCM2835 ARM Peripherals §7.
+//! Every line is level. GPU interrupts share core 0. An SGI is acknowledged in [`iar`].
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-// Local controller registers (QA7 §4)
-
 const LOCAL_PMU_ROUTE_SET: usize = 0x10;
 const LOCAL_PMU_ROUTE_CLR: usize = 0x14;
-/// Core `n`'s timer interrupt control: bits 0..3 send CNTPS, CNTPNS, CNTHP,
-/// CNTV to the core's IRQ.
+/// Core `n`: bits 0..3 send CNTPS, CNTPNS, CNTHP, CNTV to the core's IRQ. QA7 §4.
 const LOCAL_TIMER_INT_CTRL0: usize = 0x40;
-/// Core `n`'s mailbox interrupt control: bits 0..3 send mailboxes 0..3 to its
-/// IRQ.
+/// Core `n`: bits 0..3 send mailboxes 0..3 to its IRQ.
 const LOCAL_MAILBOX_INT_CTRL0: usize = 0x50;
-/// Core `n`'s IRQ source.
+
 const LOCAL_IRQ_PENDING0: usize = 0x60;
-/// Mailbox 0 of core `n`: write-set at `0x80 + 16n`, read and
-/// write-one-to-clear at `0xC0 + 16n`.
+/// Mailbox 0 of core `n`: write-set at `0x80 + 16n`, write-one-to-clear at `0xC0 + 16n`.
 const LOCAL_MAILBOX0_SET0: usize = 0x80;
 const LOCAL_MAILBOX0_CLR0: usize = 0xC0;
 
-/// The local IRQ-source bits.
+
 const SRC_MAILBOX0: u32 = 1 << 4;
 const SRC_GPU: u32 = 1 << 8;
-
-// armctrl registers (BCM2835 ARM Peripherals §7.5, from the node's `reg`)
 
 const ARM_PENDING_BASIC: usize = 0x00;
 const ARM_PENDING1: usize = 0x04;
 const ARM_PENDING2: usize = 0x08;
-/// The enable and disable registers, indexed by bank (0: the basic one).
+/// Indexed by bank. Bank 0 is the basic register.
 const ARM_ENABLE: [usize; 3] = [0x18, 0x10, 0x14];
 const ARM_DISABLE: [usize; 3] = [0x24, 0x1C, 0x20];
 
-/// Lines per armctrl bank; bank 0 has eight.
+
 const BANK_LINES: u32 = 32;
-/// The number of armctrl lines: 32 + 8 would leave a gap, so the INTID space
-/// is three whole banks.
+/// 32 + 8 would leave a gap, so the INTID space is three whole banks.
 pub const ARMCTRL_LINES: u32 = 3 * BANK_LINES;
-/// The first INTID past the controller's: what `gic::note_spi_limit`'s twin
-/// records, so ring 3 cannot bind past it.
+/// First INTID past the controller. Ring 3 cannot bind past it.
 pub const INTID_LIMIT: u32 = 32 + ARMCTRL_LINES;
 
-// Pure mapping — no `target_arch` gate
-
-/// The INTID of a local source (`brcm,bcm2836-l1-intc`'s first cell). The
-/// mailboxes (4..7) are SGIs, not named by a source number; the GPU line (8)
-/// is the armctrl cascade.
+/// Local source (`brcm,bcm2836-l1-intc` cell). Mailboxes 4..7 are SGIs. GPU line 8 is the armctrl cascade.
 pub const fn local_intid(hwirq: u32) -> Option<u32> {
     match hwirq {
         0 => Some(29),
@@ -74,8 +47,7 @@ pub const fn local_intid(hwirq: u32) -> Option<u32> {
     }
 }
 
-/// The local timer-control bit of a PPI (the inverse of [`local_intid`] for
-/// the four timers).
+
 pub const fn timer_bit(intid: u32) -> Option<u32> {
     match intid {
         29 => Some(0),
@@ -86,8 +58,7 @@ pub const fn timer_bit(intid: u32) -> Option<u32> {
     }
 }
 
-/// The INTID of armctrl line `n` of `bank` (`brcm,bcm2836-armctrl-ic`'s two
-/// cells). Bank 0 has eight lines.
+
 pub const fn armctrl_intid(bank: u32, n: u32) -> Option<u32> {
     if bank > 2 || n >= BANK_LINES || (bank == 0 && n >= 8) {
         return None;
@@ -95,7 +66,7 @@ pub const fn armctrl_intid(bank: u32, n: u32) -> Option<u32> {
     Some(32 + bank * BANK_LINES + n)
 }
 
-/// `(bank, bit)` of an armctrl INTID.
+
 pub const fn armctrl_line(intid: u32) -> Option<(usize, u32)> {
     if intid < 32 || intid >= INTID_LIMIT {
         return None;
@@ -104,22 +75,17 @@ pub const fn armctrl_line(intid: u32) -> Option<(usize, u32)> {
     Some(((h / BANK_LINES) as usize, h % BANK_LINES))
 }
 
-/// The basic-pending word's bits: the ARM block's eight lines, "bank 1 / bank
-/// 2 has more", and the eleven GPU lines it repeats ("shortcuts").
+
 const BASIC_ARM: u32 = 0xFF;
 const BASIC_BANK1: u32 = 1 << 8;
 const BASIC_BANK2: u32 = 1 << 9;
 const SHORTCUT1: u32 = 0x0000_7C00;
 const SHORTCUT2: u32 = 0x001F_8000;
 const SHORTCUT_SHIFT: u32 = 10;
-/// The GPU line each shortcut bit stands for, in its bank (Linux
-/// `irq-bcm2835.c`'s `shortcuts`): bits 10..14 are bank 1's 7, 9, 10, 18,
-/// 19, bits 15..20 bank 2's 21..25 and 30.
+/// Shortcut bits 10..14 are bank 1 lines 7, 9, 10, 18, 19. Bits 15..20 are bank 2 lines 21..25 and 30.
 const SHORTCUTS: [u32; 11] = [7, 9, 10, 18, 19, 21, 22, 23, 24, 25, 30];
 
-/// The armctrl line to take next, from the three pending words, as Linux
-/// walks them: an ARM-block line first, then a shortcut, then bank 1, then
-/// bank 2. `None` when nothing is pending.
+/// ARM-block line, then a shortcut, then bank 1, then bank 2.
 pub const fn next_armctrl_line(basic: u32, pending1: u32, pending2: u32) -> Option<u32> {
     let valid = basic & (BASIC_ARM | BASIC_BANK1 | BASIC_BANK2 | SHORTCUT1 | SHORTCUT2);
     if valid == 0 {
@@ -145,10 +111,7 @@ pub const fn next_armctrl_line(basic: u32, pending1: u32, pending2: u32) -> Opti
     None
 }
 
-/// What a core's IRQ source word says to take: an SGI from mailbox 0 (`mbox`
-/// is that mailbox's word), a timer or the PMU, or the armctrl cascade
-/// (`Cascade`). In that order: an IPI before the tick, the tick before a
-/// peripheral.
+/// Mailbox SGI, then a local timer or the PMU, then the armctrl cascade. An IPI before the tick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Sgi(u32),
@@ -182,18 +145,13 @@ pub const fn decode_source(src: u32, mbox: u32) -> Source {
     Source::None
 }
 
-// Selection
-
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOCAL: AtomicUsize = AtomicUsize::new(0);
 static LOCAL_SIZE: AtomicUsize = AtomicUsize::new(0);
 static ARMCTRL: AtomicUsize = AtomicUsize::new(0);
 static ARMCTRL_SIZE: AtomicUsize = AtomicUsize::new(0);
 
-/// Select this backend: the local controller at `local` (`local_size` bytes)
-/// and armctrl at `armctrl`. Boot calls it once, before any `irq::gic`
-/// function runs and before the windows are mapped (read back through
-/// [`windows`]).
+/// Once, before any `irq::gic` call and before the windows are mapped.
 pub fn select(local: usize, local_size: usize, armctrl: usize, armctrl_size: usize) {
     LOCAL.store(local, Ordering::Relaxed);
     LOCAL_SIZE.store(local_size, Ordering::Relaxed);
@@ -202,21 +160,19 @@ pub fn select(local: usize, local_size: usize, armctrl: usize, armctrl_size: usi
     ACTIVE.store(true, Ordering::Release);
 }
 
-/// Whether the BCM2836 pair is the controller of this boot.
+
 #[inline(always)]
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-/// The two MMIO windows the boot maps: `(local, armctrl)`, each `(base, bytes)`.
+
 pub fn windows() -> [(usize, usize); 2] {
     [
         (LOCAL.load(Ordering::Relaxed), LOCAL_SIZE.load(Ordering::Relaxed)),
         (ARMCTRL.load(Ordering::Relaxed), ARMCTRL_SIZE.load(Ordering::Relaxed)),
     ]
 }
-
-// MMIO
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
@@ -242,17 +198,14 @@ fn armctrl() -> usize {
     ARMCTRL.load(Ordering::Relaxed)
 }
 
-/// The calling core's number in the local block: its MPIDR `Aff0` (the four
-/// Cortex-A53s of a BCM2837 are cluster 0, cores 0..3).
+/// MPIDR `Aff0`. A BCM2837's four Cortex-A53s are cluster 0, cores 0..3.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn my_core() -> usize {
     (crate::cpu::read_mpidr().affinity_key() & 0x3) as usize
 }
 
-/// Every armctrl line disabled. The local block's prescaler and timer source
-/// are the firmware's (they set the generic timer's rate, which the kernel
-/// reads from `CNTFRQ_EL0`), and the GPU's interrupts stay routed to core 0.
+/// The prescaler and the GPU route stay as the firmware left them. The rate is read from `CNTFRQ_EL0`.
 #[cfg(target_arch = "aarch64")]
 pub fn init_distributor() {
     let a = armctrl();
@@ -263,8 +216,7 @@ pub fn init_distributor() {
     }
 }
 
-/// The calling core: its timer and mailbox interrupts off, its mailbox 0
-/// cleared. [`enable_ppi`] turns individual sources on.
+
 #[cfg(target_arch = "aarch64")]
 pub fn init_cpu_interface() {
     let l = local();
@@ -276,14 +228,13 @@ pub fn init_cpu_interface() {
     }
 }
 
-/// Send the SGI or PPI `intid` to the calling core: an SGI is mailbox 0's
-/// interrupt, a timer its control bit, the PMU its routing bit.
+
 #[cfg(target_arch = "aarch64")]
 pub fn enable_ppi(intid: u32) {
     set_ppi(intid, true);
 }
 
-/// Stop the SGI or PPI `intid` on the calling core.
+
 #[cfg(target_arch = "aarch64")]
 pub fn disable_ppi(intid: u32) {
     set_ppi(intid, false);
@@ -309,7 +260,7 @@ fn set_ppi(intid: u32, on: bool) {
     }
 }
 
-/// Enable armctrl line `intid`.
+
 #[cfg(target_arch = "aarch64")]
 pub fn enable_spi(intid: u32) {
     if let Some((bank, bit)) = armctrl_line(intid) {
@@ -317,7 +268,7 @@ pub fn enable_spi(intid: u32) {
     }
 }
 
-/// Disable armctrl line `intid`.
+
 #[cfg(target_arch = "aarch64")]
 pub fn disable_spi(intid: u32) {
     if let Some((bank, bit)) = armctrl_line(intid) {
@@ -328,9 +279,7 @@ pub fn disable_spi(intid: u32) {
     }
 }
 
-/// `(router, edge, enabled)` of armctrl line `intid`, as `gic::spi_state`
-/// reports them: the router is the core the GPU's interrupts go to (0, left
-/// at its reset value), never edge.
+/// Router is core 0, the GPU reset route. Never edge.
 #[cfg(target_arch = "aarch64")]
 pub fn spi_state(intid: u32) -> (u64, bool, bool) {
     let Some((bank, bit)) = armctrl_line(intid) else { return (0, false, false) };
@@ -338,8 +287,7 @@ pub fn spi_state(intid: u32) -> (u64, bool, bool) {
     (0, false, en & (1 << bit) != 0)
 }
 
-/// Send SGI `intid` to the core with affinity `target_affinity`: a bit of its
-/// mailbox 0.
+
 #[cfg(target_arch = "aarch64")]
 pub fn send_sgi(target_affinity: u32, intid: u8) {
     let core = (target_affinity & 0x3) as usize;
@@ -349,9 +297,7 @@ pub fn send_sgi(target_affinity: u32, intid: u8) {
     }
 }
 
-/// The interrupt to handle (1023 when none): the calling core's source word
-/// decoded ([`decode_source`]), an SGI acknowledged by clearing its mailbox
-/// bit, an armctrl line found through the pending words.
+/// 1023 when nothing is pending. An SGI is acknowledged by clearing its mailbox bit.
 #[cfg(target_arch = "aarch64")]
 pub fn iar() -> u32 {
     let l = local();
@@ -375,8 +321,7 @@ pub fn iar() -> u32 {
     }
 }
 
-/// Nothing to end: the SGI was acknowledged by [`iar`], every other line is a
-/// level its device drops.
+/// The SGI was acknowledged in [`iar`]. Every other line is a level its device drops.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub fn eoir(_intid: u32) {}

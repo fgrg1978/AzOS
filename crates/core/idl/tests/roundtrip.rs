@@ -246,18 +246,15 @@ fn req(op: u16, words: &[u64]) -> MsgDesc {
 
 #[test]
 fn the_server_refuses_what_it_cannot_serve() {
-    // good
     let (rep, r) = dispatch_raw(&req(1, &[1, 2]));
     assert_eq!((r, rep.words[0], rep.words[1], rep.n_words), (Ok(()), 0, 3, 2));
     // unknown op, and op 0 (a zeroed message is never valid)
     assert_eq!(dispatch_raw(&req(99, &[])).1, Err(IdlError::BadOp));
     assert_eq!(dispatch_raw(&req(0, &[])).1, Err(IdlError::BadOp));
     assert_eq!(dispatch_raw(&MsgDesc::default()).1, Err(IdlError::Malformed));
-    // wrong interface
     let mut m = req(1, &[1, 2]);
     m.words[0] = header(0x1234, 2, 1);
     assert_eq!(dispatch_raw(&m).1, Err(IdlError::BadInterface));
-    // a client built against a newer level
     let mut m = req(1, &[1, 2]);
     m.words[0] = header(0x4D54_0001, 3, 1);
     assert_eq!(dispatch_raw(&m).1, Err(IdlError::LevelTooNew));
@@ -291,19 +288,14 @@ fn the_client_maps_replies_and_transport_failures() {
     impl Transport for Fixed {
         fn call(&self, m: &mut MsgDesc) -> Result { (self.0)(m); Ok(()) }
     }
-    // status refused
     let mut c = CalcClient::new(Fixed(|m| { m.words[0] = IdlError::LevelTooNew.status(); m.n_words = 1; }));
     assert_eq!(c.add(1, 2), Err(IdlError::LevelTooNew));
-    // short reply
     let mut c = CalcClient::new(Fixed(|m| { m.words[0] = 0; m.n_words = 1; }));
     assert_eq!(c.add(1, 2), Err(IdlError::Malformed));
-    // empty reply
     let mut c = CalcClient::new(Fixed(|m| { m.n_words = 0; }));
     assert_eq!(c.add(1, 2), Err(IdlError::Malformed));
-    // a return that does not fit: u32 reply of 1<<40
     let mut c = CalcClient::new(Fixed(|m| { m.words[0] = 0; m.words[1] = 1 << 40; m.n_words = 2; }));
     assert_eq!(c.add(1, 2), Err(IdlError::Malformed));
-    // an unexpected capability in a reply with none declared
     let mut c = CalcClient::new(Fixed(|m| { m.words[0] = 0; m.words[1] = 3; m.n_words = 2; m.n_caps = 1; }));
     assert_eq!(c.add(1, 2), Err(IdlError::Malformed));
 }
@@ -353,8 +345,6 @@ fn cap_is_a_typed_copy_handle() {
     assert_eq!(a.raw(), 3);
     assert_eq!(core::mem::size_of::<Cap<Motor>>(), 4);
 }
-
-// ── Lent<T>: a capability lent in a reply, or none ──────────────────────
 
 #[azos_interface(id = 0x4D54_0002, level = 1)]
 pub trait Lender {

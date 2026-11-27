@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! x86_64's `ArchEntry`, matched to `entry/{riscv64,aarch64}/
-//! arch_entry.rs`: the boot hooks, and the secondary-CPU steps the shared
-//! `boot::smp::secondary_main` calls.
-
 use azos_arch::ArchEntry;
 
-/// The x86_64 boot sequence (`crate::ARCH_ENTRY`).
 pub struct Entry;
 
 impl ArchEntry for Entry {
@@ -69,8 +64,7 @@ impl ArchEntry for Entry {
         crate::boot_hooks::arch_map_late_mmio()
     }
 
-    /// The shared spin-site rewrite, as on riscv64 and aarch64: x86_64 links
-    /// no `SpinWait` probe site, so it finds none and returns.
+    /// No `SpinWait` probe site is linked, so the rewrite finds none.
     fn boot_patch(&self, text_start: usize, text_end: usize) {
         crate::boot::spin_patch::patch(text_start, text_end)
     }
@@ -89,15 +83,9 @@ impl ArchEntry for Entry {
         crate::boot_hooks::arch_enter_scheduler(hart_id)
     }
 
-    /// Join the shootdown IPI set (x86 has no broadcast TLB invalidate):
-    /// the scan bound and this CPU's live CR3 (`tlb::join`), so a CPU that
-    /// only ever runs kernel tasks, whose CR3 the context switch never
-    /// writes, is a target of every kernel-wide shootdown and of
-    /// `icache_sync_all`. After `secondary_irq_init` (the LAPIC takes the
-    /// vector), before interrupts are unmasked.
+    /// No broadcast TLB invalidate. A CPU that only runs kernel tasks never has its CR3 written by the switch, so it joins here.
     fn secondary_tlb_online(&self, cpu: usize) {
-        // Runtime canary `x86-tlb-join-skip`: the scan bound only, as before
-        // the online publication.
+        // Runtime canary `x86-tlb-join-skip`: the scan bound only.
         if canary!("x86-tlb-join-skip") {
             azos_arch::tlb::note_hart_online(cpu);
             return;
@@ -105,16 +93,12 @@ impl ArchEntry for Entry {
         azos_arch::tlb::join(cpu);
     }
 
-    /// This CPU's LAPIC in the boot CPU's mode (x2APIC or xAPIC): spurious
-    /// vector, TPR 0, LINT/NMI, error vector; then it may take ring-3 lines.
     fn secondary_irq_init(&self, cpu: usize) {
         azos_arch::irq::apic::init_local(cpu);
-        // This CPU's counters and its `CR4.PCE` (the plan is the boot CPU's).
         azos_arch::pmu::start_this_cpu();
         azos_irq::user_irq::hart_ready(cpu as u32);
     }
 
-    /// The LAPIC timer in the boot CPU's mode, at the boot CPU's period.
     fn secondary_timer_init(&self, _cpu: usize) {
         azos_arch::timer::init_local();
         let period = crate::entry::x86_64::irq::TICK_PERIOD.load(core::sync::atomic::Ordering::Relaxed);
@@ -123,18 +107,13 @@ impl ArchEntry for Entry {
         }
     }
 
-    /// The online flag the boot CPU's `wake_secondaries` waits on.
     fn secondary_publish_online(&self, cpu: usize) {
         if let Some(slot) = crate::entry::x86_64::irq::CORE_ONLINE.get(cpu) {
             slot.store(true, core::sync::atomic::Ordering::Release);
         }
     }
 
-    /// The TSC's scale to the clock (`azos_arch::timer`'s calibration, final
-    /// before the vDSO is installed): ring 3 reads the TSC (`CR4.TSD`
-    /// clear) and converts it exactly as `now_ticks` does. None while the
-    /// clock is not the TSC (Kconfig `X86_TSC_CLOCK`): ring 3 then asks the
-    /// kernel, as after a demotion (`ext::tsc_watchdog`).
+    /// `None` while the clock is not the TSC: ring 3 asks the kernel.
     fn vdso_counter_scale(&self) -> Option<(u64, u64, u64)> {
         if cfg!(feature = "vdso-force-syscall") || azos_arch::timer::clock() != azos_arch::timer::Clocksource::Tsc {
             return None;
@@ -142,7 +121,6 @@ impl ArchEntry for Entry {
         Some(azos_arch::timer::counter_scale())
     }
 
-    /// The vDSO clock: tick count and the clock (TIMER_FREQ) in ms.
     fn vdso_clock(&self) -> Option<(u64, u64)> {
         let hz = azos_arch::timer::TICK_HZ;
         let now = azos_time::now();

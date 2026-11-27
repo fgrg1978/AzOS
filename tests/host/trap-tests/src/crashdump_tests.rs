@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The crash dump's hook in the fault policy (`kernel/src/trap/fault.rs`,
-//! `kill_user`): a fault that kills a ring-3 task leaves its dump FIRST, once,
-//! with the status the task is killed with; nothing else does. The kill tears
-//! the task's page table and capability table down, so a dump taken after it
-//! would read nothing.
+//! A dump taken after the kill would read nothing: the kill tears the task's page table down.
 
 use crate::fakes::*;
 use crate::trap::fault::{exception, page_fault};
@@ -23,10 +19,6 @@ fn dumps() -> usize {
     logged().iter().filter(|l| l.starts_with("crashdump ")).count()
 }
 
-/// **An unresolved user page fault dumps once, before the kill, with SIGSEGV.**
-///
-/// **Canary.** Call `S::kill` straight from `page_fault` (not through
-/// `kill_user`): no `crashdump` line, and the first assert fails.
 #[test]
 fn a_killing_page_fault_dumps_before_the_kill() {
     let segv = es::FAULT_SEGV;
@@ -46,8 +38,6 @@ fn a_killing_page_fault_dumps_before_the_kill() {
     }
 }
 
-/// **A suppressed console report still dumps**: the rate limit is on the
-/// console, the dump is the record.
 #[test]
 fn a_suppressed_report_still_dumps() {
     reset();
@@ -57,8 +47,6 @@ fn a_suppressed_report_still_dumps() {
     assert_eq!(dumps(), 1, "{:?}", logged());
 }
 
-/// **A user exception dumps with the status its cause names**, and so does an
-/// ISA's own kill (x86_64's split lock).
 #[test]
 fn a_killing_exception_dumps_with_its_status() {
     reset();
@@ -74,12 +62,6 @@ fn a_killing_exception_dumps_with_its_status() {
     assert!(saw(&format!("crashdump {}", es::FAULT_ALIGN)) && dumps() == 1, "{:?}", logged());
 }
 
-/// **Nothing else dumps**: a resolved fault (the task goes on), a fault or
-/// exception in the kernel and one that is the machine's own (fatal: the
-/// panic path has `CRASH.LOG`).
-///
-/// **Canary.** Call the hook at the top of `page_fault`: the resolved COW
-/// break dumps and the first assert fails.
 #[test]
 fn only_a_killed_user_task_dumps() {
     reset();
@@ -104,12 +86,6 @@ fn only_a_killed_user_task_dumps() {
     assert_eq!(dumps(), 0, "{:?}", logged());
 }
 
-/// **A kill the ISA decides from the KERNEL's frame dumps nothing**: the
-/// registers of that frame are the kernel's, and the dump is a file ring 3
-/// can read. (x86_64's split lock taken in a system call.)
-///
-/// **Canary.** Drop the `came_from_user` test in `kill_user`: the dump is
-/// taken from the kernel-mode frame and the assert fails.
 #[test]
 fn a_kill_from_the_kernels_frame_dumps_nothing() {
     reset();

@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! AP start: INIT-SIPI-SIPI through the LAPIC to the MADT APIC ID of a dense
-//! CPU number, through the real-mode trampoline in `ext/ap_trampoline.S`.
-//!
-//! [`install`] (boot CPU, from `firmware_table`) copies the whole trampoline
-//! (its 16-, 32- and 64-bit stages, GDT and parameter block: position
-//! independent) to the trampoline page (`platform().trampoline_pa`), patches
-//! the parameters that depend on where the page and the tables are, and
-//! builds the AP's first page tables: the first GiB in 2 MiB leaves 1:1 (the
-//! trampoline page, where the AP turns paging on) and the kernel image at its
-//! link address, through the same image map the Limine entry boots on
-//! ([`build_image_map`]: the image is wherever the loader put it, so its
-//! frames are named, not assumed). Both are constant afterwards.
-//! [`hart_start`] then publishes the boot CPU's own CR0/CR3/CR4/EFER, GDT,
-//! IDT and segments in [`X86_AP_BOOT`], sends the IPIs and waits for the
-//! AP's ack, so one block serves every AP in turn.
+//! INIT-SIPI-SIPI through a real-mode trampoline below 1 MiB (`ext/ap_trampoline.S`).
+//! The image map names the loader's frames. It is not a fixed physical window.
 
 #![cfg(target_arch = "x86_64")]
 
@@ -45,7 +32,7 @@ core::arch::global_asm!(
 unsafe extern "C" {
     static x86_ap_trampoline_start: u8;
     static x86_ap_trampoline_end: u8;
-    // The parameter block inside the copied page (ext/ap_trampoline.S), patched by `install`.
+    // Inside the copied page. `install` patches these.
     static x86_ap_tr_gdtr: u8;
     static x86_ap_tr_far32: u8;
     static x86_ap_tr_far64: u8;
@@ -56,8 +43,7 @@ unsafe extern "C" {
     static x86_ap_start64: u8;
 }
 
-/// What the AP's 64-bit stage loads (layout read by `ext/ap_trampoline.S`).
-/// `gdtr`/`idtr` hold the 10-byte `sgdt`/`sidt` image in their first bytes.
+/// Layout read by `ext/ap_trampoline.S`. `gdtr`/`idtr` hold the 10-byte image in the first bytes.
 #[repr(C, align(16))]
 pub struct ApBoot {
     pub cr0: AtomicU64,
@@ -70,7 +56,7 @@ pub struct ApBoot {
     pub ss: AtomicU64,
     pub entry: AtomicU64,
     pub arg: AtomicU64,
-    /// `arg + 1` once the AP has read the block; 0 while pending.
+    /// `arg + 1` once the AP has read the block. 0 while pending.
     pub ack: AtomicU64,
 }
 
@@ -89,8 +75,7 @@ pub static X86_AP_BOOT: ApBoot = ApBoot {
     ack: AtomicU64::new(0),
 };
 
-/// The trampoline's stack for its one far return (`X86_AP_STACK_TOP` is
-/// its end); 16-byte aligned.
+/// Far-return stack. `X86_AP_STACK_TOP` is the end.
 #[repr(C, align(16))]
 pub struct ApStack(pub [u64; 8]);
 #[unsafe(no_mangle)]
@@ -106,34 +91,30 @@ core::arch::global_asm!(
 #[repr(C, align(4096))]
 pub struct PageTable(pub [u64; 512]);
 
-/// The AP's first tables (read by the 32-bit stage; the CPU sets A bits).
+/// The 32-bit stage reads these. The CPU sets A bits.
 #[unsafe(no_mangle)]
 pub static mut X86_AP_PML4: PageTable = PageTable([0; 512]);
 #[unsafe(no_mangle)]
 pub static mut X86_AP_PDPT: PageTable = PageTable([0; 512]);
 #[unsafe(no_mangle)]
 pub static mut X86_AP_PD: PageTable = PageTable([0; 512]);
-/// The PDPT of the [`KERNEL_VA_OFFSET`] slot: its entry for the image's
-/// first GiB names [`X86_IMAGE_PD`].
+/// [`KERNEL_VA_OFFSET`] slot. Its image GiB names [`X86_IMAGE_PD`].
 #[unsafe(no_mangle)]
 pub static mut X86_AP_PDPT_HI: PageTable = PageTable([0; 512]);
-/// Above [`X86_AP_PML4`] when the boot CPU runs 5-level paging (LA57).
+/// Used when the boot CPU has LA57 set. Sits above [`X86_AP_PML4`].
 #[unsafe(no_mangle)]
 pub static mut X86_AP_PML5: PageTable = PageTable([0; 512]);
 
-/// Page tables of the image map: 2 MiB of image each, plus one for a start
-/// that is not 2 MiB-aligned (Kconfig `X86_IMAGE_MAX_MIB`).
+/// One table per 2 MiB of image, plus one when the start is not 2 MiB-aligned.
 pub const IMAGE_PT_PAGES: usize = (azos_limits::X86_IMAGE_MAX_MIB as usize).div_ceil(2) + 1;
 
-/// The page directory of the image's first GiB, and its tables: the boot
-/// CPU's map under Limine (`limine_prepare`) and every AP's (`install`).
+/// Image's first GiB. Limine boots on it, and every AP reuses it.
 #[unsafe(no_mangle)]
 pub static mut X86_IMAGE_PD: PageTable = PageTable([0; 512]);
 #[unsafe(no_mangle)]
 pub static mut X86_IMAGE_PTS: [PageTable; IMAGE_PT_PAGES] = [const { PageTable([0; 512]) }; IMAGE_PT_PAGES];
 
-/// The image map exists: the Limine entry built it and boots on it, so
-/// `install` must not build it again under that CPU (the map does not change).
+/// Limine already built it. `install` must not rebuild it under that CPU.
 static IMAGE_MAP_BUILT: AtomicBool = AtomicBool::new(false);
 
 const PTE_P: u64 = 1;
@@ -141,30 +122,23 @@ const PTE_RW: u64 = 1 << 1;
 const PTE_PS: u64 = 1 << 7;
 const FOUR_GIB: u64 = 1 << 32;
 
-/// Why [`install`] could not prepare AP start.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InstallError {
     /// No RAM page below 1 MiB is free of boot information.
     NoTrampolinePage,
-    /// A page table of the AP start (or the image map) is above 4 GiB: the
-    /// 32-bit stage loads CR3 with a 32-bit move.
+    /// The 32-bit stage loads CR3 with a 32-bit move.
     TablesAbove4GiB,
-    /// The image is larger than Kconfig `X86_IMAGE_MAX_MIB` or leaves the
-    /// first GiB of its window.
+    /// Larger than `X86_IMAGE_MAX_MIB`, or outside the first GiB of its window.
     Image(ImageMapError),
 }
 
-/// The physical address of a kernel symbol: an image address, translated
-/// through the slide the boot recorded ([`crate::mmu::image_phys`]).
+/// Image address through the slide [`crate::mmu::image_phys`] recorded.
 #[inline]
 fn pa_of<T>(p: *const T) -> u64 {
     image_phys(p as u64)
 }
 
-/// Build the image map ([`X86_IMAGE_PD`], [`X86_IMAGE_PTS`]) for the image
-/// `[start, end)` (kernel virtual addresses) at the recorded slide; the
-/// physical address of the directory. Built once; later calls return the
-/// directory.
+/// Physical address of the directory. Later calls return the one already built.
 ///
 /// # Safety
 /// Boot CPU, before the map is loaded by another CPU or CR3 names it
@@ -191,8 +165,6 @@ pub unsafe fn build_image_map(start: usize, end: usize) -> Result<u64, InstallEr
     Ok(pa)
 }
 
-/// Copy the trampoline, patch its parameters and build the AP tables.
-///
 /// # Safety
 /// Boot CPU, from `firmware_table`, after `firmware::platform::discover`, no AP
 /// started; `[image_start, image_end)` is the kernel image (kernel virtual
@@ -214,9 +186,8 @@ pub unsafe fn install(image_start: usize, image_end: usize) -> Result<u64, Insta
     let table = |pa: u64| pa | PTE_P | PTE_RW;
     // SAFETY: the caller's contract: no AP runs, nothing else touches these.
     unsafe {
-        // 1:1: PML4[0] -> PDPT[0] -> PD (the first GiB, for the trampoline
-        // page). At the offset: PML4[slot] -> PDPT_HI[slot] -> the image
-        // directory. Under LA57 PML5[0] and PML5[slot] both name the PML4.
+        // 1:1 first GiB for the trampoline page. The high slot names the image directory.
+        // Under LA57 both PML5 slots name this PML4.
         (*pml4).0[0] = table(pa_of(pdpt));
         (*pml4).0[crate::mmu::vpn(kva, 3)] = table(pa_of(pdpt_hi));
         (*pml5).0[0] = table(pa_of(pml4));
@@ -227,8 +198,7 @@ pub unsafe fn install(image_start: usize, image_end: usize) -> Result<u64, Insta
             *e = ((i as u64) << 21) | PTE_P | PTE_RW | PTE_PS;
         }
 
-        // The page: the stages, then the parameters that name this page and
-        // these tables (the stage code is position independent).
+        // Stage code is position independent. The parameters name this page and these tables.
         let src = &raw const x86_ap_trampoline_start;
         let len = (&raw const x86_ap_trampoline_end) as usize - src as usize;
         let dst = (tramp + crate::mmu::DIRECT_MAP_BASE) as usize as *mut u8;
@@ -236,8 +206,7 @@ pub unsafe fn install(image_start: usize, image_end: usize) -> Result<u64, Insta
         let off = |sym: *const u8| sym as usize - src as usize;
         let put32 = |sym: *const u8, v: u32| (dst.add(off(sym)) as *mut u32).write_unaligned(v);
         let here = |sym: *const u8| tramp as u32 + off(sym) as u32;
-        // lgdt's base, the 32-bit and 64-bit far-jump offsets (their selectors
-        // are in the stub), CR3 for the AP's depth and the LA57 flag.
+        // Far-jump selectors stay in the stub. These are the offsets, CR3, and the LA57 flag.
         put32((&raw const x86_ap_tr_gdtr).add(2), here(&raw const x86_ap_gdt));
         put32(&raw const x86_ap_tr_far32, here(&raw const x86_ap_start32));
         put32(&raw const x86_ap_tr_far64, here(&raw const x86_ap_start64));
@@ -267,7 +236,6 @@ fn read_cr4() -> u64 {
     v
 }
 
-/// Publish this CPU's state for the next AP.
 fn publish(entry: usize, arg: usize) {
     let b = &X86_AP_BOOT;
     let (mut gdtr, mut idtr) = ([0u64; 2], [0u64; 2]);
@@ -280,7 +248,7 @@ fn publish(entry: usize, arg: usize) {
         core::arch::asm!("mov {0:x}, cs", "mov {1:x}, ss", out(reg) cs, out(reg) ss, options(nomem, nostack, preserves_flags));
     }
     b.cr0.store(read_cr0(), Ordering::Relaxed);
-    // PCID bits off: CR4.PCIDE may only be set with CR3[11:0] clear.
+    // CR4.PCIDE may only be set with CR3[11:0] clear.
     b.cr3.store(read_cr3() & !0xFFF, Ordering::Relaxed);
     b.cr4.store(read_cr4(), Ordering::Relaxed);
     b.efer.store(crate::cpu::rdmsr(0xC000_0080), Ordering::Relaxed);
@@ -292,8 +260,7 @@ fn publish(entry: usize, arg: usize) {
     b.ss.store(ss as u64, Ordering::Relaxed);
     b.entry.store(entry as u64, Ordering::Relaxed);
     b.arg.store(arg as u64, Ordering::Relaxed);
-    // Release: every field above is visible before the AP can see ack == 0
-    // and before the IPI that starts it.
+    // Release: the fields above are visible before ack == 0 and before the IPI.
     b.ack.store(0, Ordering::Release);
 }
 
@@ -301,9 +268,7 @@ fn acked(arg: usize) -> bool {
     X86_AP_BOOT.ack.load(Ordering::Acquire) == arg as u64 + 1
 }
 
-/// Start dense CPU `cpu` at `entry` (64-bit, kernel tables, `%rdi = arg`,
-/// no stack: the entry sets its own) with INIT, then up to two STARTUPs
-/// (Intel's MP initialization protocol), and wait for its ack.
+/// INIT, then up to two STARTUPs. `%rdi = arg`, no stack. The entry sets its own.
 pub fn hart_start(cpu: usize, entry: usize, arg: usize) -> Result<(), HartStartError> {
     let p = platform();
     let apic_id = p.apic_id(cpu).ok_or(HartStartError::InvalidHartId)?;
@@ -336,45 +301,16 @@ pub fn hart_start(cpu: usize, entry: usize, arg: usize) -> Result<(), HartStartE
     Err(HartStartError::Other(-3))
 }
 
-// ---------------------------------------------------------------------------
-// A CPU that stops and starts again (CPU hotplug, Kconfig `CPU_HOTPLUG`)
-// ---------------------------------------------------------------------------
-//
-// Offline: the CPU keeps its callee-saved registers and stack pointer in its
-// [`SaveArea`], says it is parked ([`cpu_parked`]) and halts with interrupts
-// off, forever. Whoever asked then puts it in wait-for-SIPI with an INIT
-// ([`park_init`]), which also makes sure it can no longer take an NMI onto a
-// stack nobody uses. Online: [`hart_start`] as at boot (INIT, SIPI, SIPI)
-// lands the CPU at `_secondary_start` and `x86_64_secondary_entry`
-// (`kernel/src/entry/x86_64/smp.rs`), which loads the CPU's own tables as for
-// any AP and then, finding its slot pending ([`resume_area`]), jumps
-// to `azos_cpu_resume_restore` (`kernel/src/entry/x86_64/resume.rs`) instead of
-// `secondary_main`: the registers and the stack come back and
-// `azos_cpu_save_run` returns [`RESUMED`] to the idle task that stopped.
-//
-// No other x86_64 idle state needs a resume path. HLT, MWAIT and the deep
-// C-states (C6 and below included) keep the architectural state in hardware:
-// the CPU resumes after the instruction with every register, so the idle seam
-// (`Cpu::cpu_idle`) has nothing to save. Only S3 loses the context, and that is
-// the system suspend (Kconfig `SYSTEM_SUSPEND`, which the kernel refuses today
-// for want of an AML interpreter). This is the difference from riscv64 (HSM
-// non-retentive suspend) and aarch64 (PSCI power-down `CPU_SUSPEND`), where
-// the firmware drops the context and `CPU_IDLE_POWERDOWN` supplies the entry.
-
-/// What `azos_cpu_save_run` returns on the path that comes back through the
-/// resume entry.
+/// What `azos_cpu_save_run` returns when the CPU comes back through the resume entry.
+/// HLT, MWAIT and C-states keep architectural state. Only this stop, and S3, drop it.
 pub const RESUMED: isize = isize::MAX;
 
-/// A CPU's saved context: the registers the System V ABI keeps across a call,
-/// the stack pointer (which points at the return address) and CR3. 8-byte
-/// fields in the order `azos_cpu_save_run` stores them; the asm takes the
-/// offsets from here.
+/// Callee-saved registers, the stack pointer, and CR3, in the order `azos_cpu_save_run` stores them.
 #[repr(C, align(16))]
 pub struct SaveArea {
-    /// 1 from before the context is saved until the resume entry takes it (or
-    /// the call that saved it returns).
+    /// 1 from the save until the resume entry takes it, or the saving call returns.
     pub pending: AtomicU64,
-    /// The dense CPU number (the TLB scan is indexed by it).
+    /// Dense CPU number. The TLB scan is indexed by it.
     pub cpu: AtomicU64,
     pub rbx: u64,
     pub rbp: u64,
@@ -386,7 +322,7 @@ pub struct SaveArea {
     pub cr3: u64,
 }
 
-// The layout the asm and the layout test read: ten words, 16-byte aligned.
+// Ten words, 16-byte aligned. The asm and the layout test read these offsets.
 const _: () = assert!(core::mem::size_of::<SaveArea>() == 80);
 const _: () = assert!(core::mem::offset_of!(SaveArea, rbx) == 16);
 const _: () = assert!(core::mem::offset_of!(SaveArea, cr3) == 72);
@@ -397,7 +333,7 @@ impl SaveArea {
     };
 }
 
-/// Set by a CPU just before it halts for good; cleared when it is back.
+/// Set just before the halt. Cleared when the CPU is back.
 static PARKED: [AtomicBool; azos_limits::NR_CPUS] = [const { AtomicBool::new(false) }; azos_limits::NR_CPUS];
 
 azos_common::ro_hook! {
@@ -407,11 +343,7 @@ static SAVE_SLOTS: core::sync::atomic::AtomicPtr<SaveArea> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 static SAVE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// The kernel can take a CPU offline: `hook` redoes a CPU's interrupt and
-/// timer state after it is back (given the CPU number) and `slots` points at
-/// one [`SaveArea`] per possible CPU, `count` of them, owned by the kernel (so
-/// they are linked only when the kernel asks for this path: Kconfig
-/// `CPU_HOTPLUG`). Boot CPU, before a CPU can be taken offline.
+/// `hook` redoes interrupt and timer state after the CPU is back.
 ///
 /// # Safety
 /// `slots` is valid for reads and writes of `count` areas for the life of the
@@ -422,7 +354,6 @@ pub unsafe fn set_resume(hook: fn(usize), slots: *mut SaveArea, count: usize) {
     RESUME_HOOK.set(hook);
 }
 
-/// `cpu`'s slot, if the kernel gave one.
 fn slot(cpu: usize) -> Option<*mut SaveArea> {
     if cpu < SAVE_COUNT.load(Ordering::Acquire) {
         // SAFETY: `set_resume`'s contract: `count` areas from `slots`.
@@ -432,9 +363,7 @@ fn slot(cpu: usize) -> Option<*mut SaveArea> {
     }
 }
 
-/// The slot `cpu` must restore, taken once (`pending` cleared), or null: the
-/// secondary entry's question (`x86_64_secondary_entry`), asked after the
-/// CPU's own tables are loaded.
+/// Taken once (`pending` cleared), or null. Asked after this CPU's tables are loaded.
 pub fn resume_area(cpu: usize) -> *mut SaveArea {
     match slot(cpu) {
         // SAFETY: `slot` returned a valid area.
@@ -447,8 +376,7 @@ unsafe extern "C" {
     fn azos_cpu_save_run(area: *mut SaveArea, finisher: extern "C" fn(usize) -> isize, arg: usize) -> isize;
 }
 
-/// The CPU halts for good: the finisher of a stop. Interrupts are off; it
-/// never returns, so a stop cannot fail on x86_64.
+/// Never returns. A stop cannot fail on x86_64.
 extern "C" fn finish_cpu_park(cpu: usize) -> isize {
     if let Some(p) = PARKED.get(cpu) {
         p.store(true, Ordering::Release);
@@ -459,8 +387,7 @@ extern "C" fn finish_cpu_park(cpu: usize) -> isize {
     }
 }
 
-/// Stop the calling CPU, keeping its context. Returns [`RESUMED`] once
-/// [`hart_start`] has brought it back: it then runs on from this call.
+/// Returns [`RESUMED`] once [`hart_start`] brings the CPU back, and then runs on from here.
 ///
 /// # Safety
 /// The CPU's queues drained and its timers moved (`azos_sched::smp`); the
@@ -493,21 +420,18 @@ pub unsafe fn stop_current() -> isize {
     r
 }
 
-/// Has `cpu` halted for good (its [`stop_current`] reached the halt)?
 pub fn cpu_parked(cpu: usize) -> bool {
     PARKED.get(cpu).is_some_and(|p| p.load(Ordering::Acquire))
 }
 
-/// Put the parked CPU `cpu` in wait-for-SIPI with an INIT. `false` if its
-/// APIC ID is unknown or out of reach.
+/// Wait-for-SIPI via INIT. `false` if the APIC id is unknown or out of reach.
 pub fn park_init(cpu: usize) -> bool {
     let Some(apic_id) = platform().apic_id(cpu) else { return false };
     crate::irq::apic::send_raw(apic_id, encode::icr_init())
         && crate::irq::apic::send_raw(apic_id, encode::icr_init_deassert())
 }
 
-/// The platform can start and stop CPUs: it knows `cpu`'s APIC ID and has the
-/// trampoline page [`hart_start`] needs.
+/// APIC id known, and the trampoline page [`hart_start`] needs is present.
 pub fn cpu_stop_available(cpu: usize) -> bool {
     let p = platform();
     p.apic_id(cpu).is_some() && p.trampoline_pa.is_some()

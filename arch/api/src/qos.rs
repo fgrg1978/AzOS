@@ -1,37 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The resource-partition and time-protection contract every ISA answers
-//! through [`crate::Cpu`]: which partition id a hart may tag its memory
-//! requests with, which controller apportions cache by that tag, and which
-//! timing-carrying state a hart can flush on a Domain switch.
-//!
-//! | ISA     | tag (`set_qos_tag`)              | allocation controller (`qos_controller`)      | flush (`time_protect`)       | Kconfig                          |
-//! |---------|----------------------------------|-----------------------------------------------|------------------------------|----------------------------------|
-//! | riscv64 | Ssqosid `srmcfg` RCID            | CBQRI capacity controller (MMIO, device tree) | none is architected          | RV_SSQOSID, RV_CBQRI             |
-//! | aarch64 | MPAM `MPAM0_EL1`/`MPAM1_EL1` PARTID | MPAM MSC cache portions (MMIO, device tree) | FEAT_SPECRES `CFP/DVP/CPP RCTX` | A64_MPAM, A64_SPECRES         |
-//! | x86_64  | RDT `IA32_PQR_ASSOC` CLOS        | RDT CAT L3 masks and MBA (MSRs)               | IBPB, `IA32_FLUSH_CMD` L1D   | X86_RDT, X86_IBPB, X86_L1D_FLUSH |
-//!
-//! A tag is not isolation: a hart can tag with no controller behind it
-//! (Ssqosid alone, MPAM system registers with no MSC). [`isolation`] says
-//! whether a partition id is apportioned a share no other partition holds,
-//! and why not. An id that does not fit is refused, never masked: a masked
-//! id would alias another partition.
-//!
-//! The shares are the [`Plan`]: the partition ids the topology uses, each
-//! given an equal, disjoint, contiguous slice of the capacity bitmask, and
-//! the default partition 0 the first slice ([`cbm`]). The arch crates
-//! program their controllers from [`PLAN`].
+//! Partition tags and cache shares. A tag with no controller behind it is not isolation.
+//! An id that does not fit is refused, never masked: a masked id would alias another partition.
 
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
-/// Kconfig `QOS_PARTITIONS_MAX`: how many non-default partition ids the plan holds.
+/// Non-default partition ids the plan holds.
 pub const MAX_PARTITIONS: usize = azos_limits::QOS_PARTITIONS_MAX as usize;
 
-/// Kconfig `QOS_BW_MAX_PCT`: the memory-bandwidth cap of each non-default
-/// partition, in percent; 0 leaves bandwidth as the hardware reset it.
+/// Percent. 0 leaves bandwidth as the hardware reset it.
 pub const BW_MAX_PCT: u32 = azos_limits::QOS_BW_MAX_PCT as u32;
 
-/// Which controller stands behind the tag (a record's number).
+/// A record's number.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Kind {
@@ -47,8 +27,7 @@ pub struct Controller {
     pub kind: Kind,
     /// The highest id the hart can tag a request with; 0: it cannot tag.
     pub tag_max: u16,
-    /// The highest id the allocation controller holds a share for; 0: no
-    /// controller behind the tag.
+    /// 0: no controller behind the tag.
     pub alloc_max: u16,
     /// Width of the capacity bitmask (cache ways or portions), at most 64.
     pub cbm_width: u8,
@@ -57,7 +36,6 @@ pub struct Controller {
 impl Controller {
     pub const NONE: Self = Self { kind: Kind::None, tag_max: 0, alloc_max: 0, cbm_width: 0 };
 
-    /// Can a partition be isolated at all here?
     pub const fn isolates(&self) -> bool {
         self.tag_max != 0 && self.alloc_max != 0 && self.cbm_width != 0
     }
@@ -73,8 +51,7 @@ pub enum Refusal {
     TagOnly = 2,
     /// The id is above what the tag field or the controller holds.
     AboveMax = 3,
-    /// The plan has no slice for it: more partitions than [`MAX_PARTITIONS`]
-    /// or than the bitmask has bits for, or an id the boot did not plan.
+    /// More partitions than [`MAX_PARTITIONS`] or the bitmask, or an id the boot did not plan.
     PlanFull = 4,
 }
 
@@ -84,8 +61,7 @@ impl Refusal {
     }
 }
 
-/// The tag a Domain that asks for `want` runs under on a hart that tags up
-/// to `tag_max`: `want` when it fits (0 always does), else refused.
+/// 0 always fits. Anything above `tag_max` is refused.
 pub const fn tag(want: u16, tag_max: u16) -> Result<u16, Refusal> {
     if want == 0 {
         Ok(0)
@@ -100,8 +76,7 @@ pub const fn tag(want: u16, tag_max: u16) -> Result<u16, Refusal> {
     }
 }
 
-/// Is partition `want` isolated on `c`, given its place in the plan
-/// (`rank`: [`Plan::rank`])? The default partition 0 needs nothing.
+/// Partition 0 needs nothing. `rank` is [`Plan::rank`].
 pub const fn isolation(want: u16, c: Controller, rank: Option<(usize, usize)>) -> Result<(), Refusal> {
     if want == 0 {
         return Ok(());
@@ -121,10 +96,7 @@ pub const fn isolation(want: u16, c: Controller, rank: Option<(usize, usize)>) -
     }
 }
 
-/// The capacity bitmask of slice `rank` of `count` on a `width`-bit
-/// controller: equal contiguous slices from bit 0, the last one taking the
-/// remainder. `None` when the bitmask has fewer bits than slices, or `rank`
-/// is not one of them.
+/// Equal contiguous slices from bit 0. The last slice takes the remainder. `None` when there are fewer bits than slices.
 pub const fn cbm(width: u8, rank: usize, count: usize) -> Option<u64> {
     let w = if width > 64 { 64 } else { width as usize };
     if count == 0 || rank >= count || w < count {
@@ -137,16 +109,13 @@ pub const fn cbm(width: u8, rank: usize, count: usize) -> Option<u64> {
     Some(ones << lo)
 }
 
-/// `pct` percent of `full` units, rounded down, at least 1 and at most
-/// `full` (a cap of 0 units would starve the partition).
+/// Rounded down, at least 1 unless `full` is 0. A cap of 0 units would starve the partition.
 pub const fn share_of(pct: u32, full: u32) -> u32 {
     let v = (pct as u64 * full as u64 / 100) as u32;
     if v == 0 { if full == 0 { 0 } else { 1 } } else if v > full { full } else { v }
 }
 
-/// The partition ids the topology uses, sorted, and a generation that moves
-/// on every publish so a controller programmed per hart (x86 MSRs) knows to
-/// program again.
+/// The generation moves on every publish, so a controller programmed per hart (x86 MSRs) programs again.
 pub struct Plan {
     ids: [AtomicU16; MAX_PARTITIONS],
     len: AtomicUsize,
@@ -158,9 +127,7 @@ impl Plan {
         Self { ids: [const { AtomicU16::new(0) }; MAX_PARTITIONS], len: AtomicUsize::new(0), gen: AtomicU32::new(0) }
     }
 
-    /// Make `ids` the plan: 0 and duplicates dropped, sorted, the lowest
-    /// [`MAX_PARTITIONS`] kept. How many it holds. Boot admission only,
-    /// before a partitioned task runs.
+    /// 0 and duplicates dropped, sorted, the lowest [`MAX_PARTITIONS`] kept. Boot admission only, before a partitioned task runs.
     pub fn publish(&self, ids: impl IntoIterator<Item = u16>) -> usize {
         let mut held = [0u16; MAX_PARTITIONS];
         let mut n = 0;
@@ -191,7 +158,6 @@ impl Plan {
         n
     }
 
-    /// How many partition ids the plan holds.
     pub fn len(&self) -> usize {
         self.len.load(Ordering::Relaxed)
     }
@@ -205,13 +171,12 @@ impl Plan {
         self.gen.load(Ordering::Acquire)
     }
 
-    /// The `i`th partition id, by rank minus one.
+    /// Rank minus one. 0 is the default and is not stored.
     pub fn id(&self, i: usize) -> u16 {
         self.ids.get(i).map_or(0, |s| s.load(Ordering::Relaxed))
     }
 
-    /// The slice of partition `id`: `(rank, count)` for [`cbm`], the default
-    /// partition at rank 0. `None` for an id the plan does not hold.
+    /// `(rank, count)` for [`cbm`]. The default partition is rank 0. `None` if the plan does not hold `id`.
     pub fn rank(&self, id: u16) -> Option<(usize, usize)> {
         let n = self.len();
         if id == 0 {
@@ -220,7 +185,6 @@ impl Plan {
         (0..n).find(|&i| self.id(i) == id).map(|i| (i + 1, n + 1))
     }
 
-    /// Every partition of the plan with its slice, the default first.
     pub fn for_each(&self, mut f: impl FnMut(u16, usize, usize)) {
         let n = self.len();
         f(0, 0, n + 1);
@@ -254,14 +218,9 @@ pub mod mech {
     pub const FLUSH: u8 = L1D | BRANCH;
 }
 
-/// Kconfig `QOS_CONTROLLERS_MAX`.
 pub const MAX_CONTROLLERS: usize = azos_limits::QOS_CONTROLLERS_MAX as usize;
 
-/// The memory-mapped cache controllers the boot found (riscv64 CBQRI,
-/// aarch64 MPAM MSC): mapped base, capacity-bitmask width and the highest
-/// partition id each holds. One that did not fit is counted in `dropped`,
-/// and then no partition is isolated: a controller left unprogrammed keeps
-/// sharing its whole cache.
+/// One that did not fit is counted in `dropped`, and then no partition is isolated. An unprogrammed controller keeps sharing its whole cache.
 pub struct MmioControllers {
     base: [AtomicUsize; MAX_CONTROLLERS],
     width: [AtomicU16; MAX_CONTROLLERS],
@@ -281,8 +240,7 @@ impl MmioControllers {
         }
     }
 
-    /// Record a controller at mapped `base`. `false` (and counted) when the
-    /// table is full. Boot only, one CPU.
+    /// `false`, and counted, when the table is full. Boot only, one CPU.
     pub fn add(&self, base: usize, width: u16, max_id: u16) -> bool {
         let n = self.len.load(Ordering::Relaxed);
         if n >= MAX_CONTROLLERS {
@@ -304,7 +262,7 @@ impl MmioControllers {
         self.len() == 0
     }
 
-    /// A controller refused the plan: from now on none counts as isolating.
+    /// A controller refused the plan. After that, none counts as isolating.
     pub fn invalidate(&self) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
     }
@@ -313,16 +271,13 @@ impl MmioControllers {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// `(base, width, max_id)` of each controller.
     pub fn for_each(&self, mut f: impl FnMut(usize, u16, u16)) {
         for i in 0..self.len() {
             f(self.base[i].load(Ordering::Relaxed), self.width[i].load(Ordering::Relaxed), self.ids[i].load(Ordering::Relaxed));
         }
     }
 
-    /// What every controller can give, `(cbm_width, alloc_max)`: the
-    /// smallest of each, capped at 64 bits; `(0, 0)` with none, or with one
-    /// the table dropped.
+    /// The smallest of each, capped at 64 bits. `(0, 0)` with none, or when the table dropped one.
     pub fn common(&self) -> (u8, u16) {
         if self.is_empty() || self.dropped() != 0 {
             return (0, 0);
@@ -342,17 +297,14 @@ impl Default for MmioControllers {
     }
 }
 
-/// One ISA's device-tree cache controllers (`Cpu::qos_dt_controllers`), which
-/// the kernel's boot maps and records before the plan is published.
+/// Mapped and recorded before the plan is published.
 #[derive(Clone, Copy)]
 pub struct DtSpec {
     /// The nodes' `compatible`.
     pub compat: &'static str,
     /// Where they are recorded.
     pub into: &'static MmioControllers,
-    /// `(capacity width, highest id)` of the node mapped at the address,
-    /// from its registers and its `riscv,cbqri-rcid` count; `None`: it
-    /// partitions no cache.
+    /// `(capacity width, highest id)` from the registers and `riscv,cbqri-rcid`. `None`: it partitions no cache.
     pub read: fn(usize, Option<u32>) -> Option<(u16, u16)>,
     /// The hart can tag for them; without it nothing is read.
     pub tags: bool,
@@ -360,8 +312,7 @@ pub struct DtSpec {
     pub require: bool,
 }
 
-/// A controller's registers, so the programming sequences are host-tested
-/// against a model and run on hardware through [`Mapped`].
+/// The same sequences run on a host model and, through [`Mapped`], on hardware.
 pub trait Regs {
     fn read32(&self, off: usize) -> u32;
     fn write32(&self, off: usize, v: u32);

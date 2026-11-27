@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! aarch64's [`ArchEntry`]: the boot hooks (`boot_hooks.rs`) and the
-//! secondary-core steps the shared `boot::smp::secondary_main` calls.
-//! Every method is `#[inline(always)]` on a zero-sized type, so a call
-//! through `crate::ARCH_ENTRY` compiles to the hook body itself.
 
 use azos_arch::irq::gic;
 use azos_arch::ArchEntry;
 use core::sync::atomic::Ordering;
 
-/// The aarch64 boot sequence (`crate::ARCH_ENTRY`).
 pub struct Entry;
 
 impl ArchEntry for Entry {
@@ -104,8 +99,7 @@ impl ArchEntry for Entry {
         crate::boot::spin_patch::patch(text_start, text_end)
     }
     fn cpu_commitments(&self) -> (u64, u64) {
-        // Each is selected once, from the boot CPU, and run on every CPU: the
-        // spin CAS, the wait, the shootdown's range form, the seed.
+        // Packed once on the boot CPU and applied on every CPU: spin CAS, wait, shootdown range, seed.
         let regs = azos_arch::cpu::features::read_id_regs();
         let f = regs.features();
         (0, f.lse as u64 | (regs.wfxt() as u64) << 1 | (regs.tlbirange() as u64) << 2 | (f.rng as u64) << 3)
@@ -120,11 +114,7 @@ impl ArchEntry for Entry {
         crate::boot_hooks::arch_enter_scheduler(hart_id)
     }
 
-    /// No scan set to join: this ISA's shootdown is a broadcast `TLBI ...IS`,
-    /// which reaches every PE in the inner-shareable domain (riscv64's SBI
-    /// remote fence needs the hart in its mask). Under the resident monitor
-    /// this is also where the PE is pinned, after its last write to the
-    /// translation controls.
+    /// Broadcast `TLBI ...IS` reaches every PE, so there is no scan set to join. The resident monitor pins this PE here, after its last write to the translation controls.
     #[inline(always)]
     fn secondary_tlb_online(&self, cpu: usize) {
         #[cfg(feature = "hyp-monitor")]
@@ -133,38 +123,21 @@ impl ArchEntry for Entry {
         let _ = cpu;
     }
 
-    /// Per-PE GIC: find THIS PE's own redistributor by its own MPIDR affinity
-    /// (never assume frame index == hart id — `gic::find_redistributor`),
-    /// wake it, enable the CPU interface, enable SGI 0 (this kernel's
-    /// cross-core IPI) and the EL1 virtual timer PPI. `MAX_HARTS` bounds the
-    /// walk to exactly the frames `kernel_main` mapped (`GICR_STRIDE *
-    /// MAX_HARTS`): further would read unmapped Device space. Under a GICv2
-    /// there is no redistributor: the CPU interface and the banked SGI/PPI
-    /// registers are this PE's own (`secondary_init` returns 0, which
-    /// `enable_ppi_at` does not read).
-    ///
-    /// Then this PE's EL0-visible state (`sysregs::init_el0_state`:
-    /// `CNTKCTL_EL1`, `TPIDRRO_EL0`), which is per PE: the boot CPU's own
-    /// call does not cover this core; a ring-3 task migrated here would trap
-    /// on its first `CNTVCT_EL0` read and read firmware's `TPIDRRO_EL0`.
+    /// The redistributor is this PE's MPIDR affinity, not the hart index, and the walk stops at `MAX_HARTS` (past that is unmapped Device space). GICv2 has none: `secondary_init` returns 0. `CNTKCTL_EL1` and `TPIDRRO_EL0` are per PE.
     #[inline(always)]
     fn secondary_irq_init(&self, _cpu: usize) {
         let rd_base = azos_arch::smp::secondary_init(crate::MAX_HARTS);
         gic::enable_ppi_at(rd_base, 0);
         gic::enable_ppi_at(rd_base, crate::entry::aarch64::TIMER_PPI_ENABLED);
-        // The PMU's overflow PPI, when the boot CPU found one (`pmu_irq`).
         if azos_arch::pmu::irq() != 0 {
             gic::enable_ppi_at(rd_base, azos_arch::pmu::irq());
         }
         azos_arch::sysregs::init_el0_state();
-        // This PE's own counters (`Pmu`, the tracer's cycle timestamps):
-        // PMUv3 state is per PE.
+        // PMUv3 is per PE.
         azos_arch::pmu::start_this_cpu();
     }
 
-    /// This core's own periodic tick at the SAME period the boot CPU computed
-    /// from the live `CNTFRQ_EL0` (`entry::aarch64::TICK_PERIOD`).
-    /// `CNTV_CTL_EL0`/`CNTV_CVAL_EL0` are banked per PE.
+    /// `CNTV_CTL_EL0` and `CNTV_CVAL_EL0` are banked per PE, at the period the boot CPU stored.
     #[inline(always)]
     fn secondary_timer_init(&self, _cpu: usize) {
         let period = crate::entry::aarch64::TICK_PERIOD.load(Ordering::Relaxed);
@@ -173,14 +146,8 @@ impl ArchEntry for Entry {
         }
     }
 
-    /// Publish this core for `kernel_main`'s readback loop: MPIDR and hart id
-    /// first (Relaxed), `CORE_ONLINE` last (Release) — the boot CPU's Acquire
-    /// load of `CORE_ONLINE` makes every store before it visible in one step.
-    /// The hart id is re-derived through `current_cpu_id()` (a fresh
-    /// `MRS TPIDR_EL1`), not the argument. boot.S's canary (b) — drop its
-    /// `msr TPIDR_EL1` — does NOT fail this readback: `secondary_main` has
-    /// already rewritten `TPIDR_EL1` (`set_percpu_base`). It fails the
-    /// TTBR0/TTBR1 and CPACR_EL1 readbacks the earlier boot code publishes.
+    /// `CORE_ONLINE` is Release after the Relaxed MPIDR and hart-id stores, so one Acquire on the boot CPU sees them. The hart id is a fresh `MRS TPIDR_EL1`, not the argument.
+    /// boot.S's canary (b) drops `msr TPIDR_EL1` and still passes this readback: `secondary_main` already rewrote `TPIDR_EL1`. It fails the TTBR0/TTBR1 and CPACR_EL1 readbacks.
     #[inline(always)]
     fn secondary_publish_online(&self, cpu: usize) {
         let mpidr_raw = azos_arch::cpu::read_mpidr().raw;
@@ -196,8 +163,6 @@ impl ArchEntry for Entry {
         }
     }
 
-    /// The vDSO clock on aarch64: the tick count and `CNTVCT_EL0` in ms at
-    /// the live `CNTFRQ_EL0` captured at boot. `None` until both are known.
     #[inline(always)]
     fn vdso_counter_scale(&self) -> Option<(u64, u64, u64)> {
         Some((0, 0, azos_arch::timer::counter_to_ticks_mult()))

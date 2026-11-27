@@ -38,8 +38,6 @@ fn accepts(item: &str) -> String {
     accepted(ATTR, item)
 }
 
-// ── anti-Unix lint ──────────────────────────────────────────────────────
-
 #[test]
 fn raw_integer_fd_parameter_is_refused() {
     rejects("trait T { fn read(&mut self, fd: i32) -> u32; }", "raw integer fd");
@@ -130,8 +128,6 @@ fn every_refusal_is_reported_not_only_the_first() {
     assert!(e.contains("raw integer fd") && e.contains("`&str`"), "{e}");
 }
 
-// ── attributes ──────────────────────────────────────────────────────────
-
 fn flags_of(src: &str) -> Vec<u8> {
     // The op-table rows carry `flags : N`.
     let mut v = Vec::new();
@@ -164,8 +160,6 @@ fn flags_are_mutually_exclusive() {
     rejects("trait T { #[at_most_once] #[idempotent] fn a(&mut self); }", "mutually exclusive");
     rejects("trait T { #[idempotent(3)] fn a(&mut self); }", "takes no arguments");
 }
-
-// ── failure contract ────────────────────────────────────────────────────
 
 /// The value that follows `key :` in each op-table row, in method order (the
 /// client stub's own `deadline_ns` field follows the rows: take the first
@@ -245,8 +239,6 @@ fn an_irreversible_op_must_declare_on_failure() {
     accepts("trait T { #[idempotent] fn a(&mut self); #[at_most_once] fn b(&mut self); fn c(&mut self); }");
 }
 
-// ── op numbers ──────────────────────────────────────────────────────────
-
 #[test]
 fn op_numbers_follow_method_order_from_one() {
     let src = accepts("trait T { fn first(&mut self); fn second(&mut self); fn third(&mut self); }");
@@ -262,8 +254,6 @@ fn the_size_check_is_emitted_for_request_and_reply() {
     assert!(src.contains("assert ! (TIdl :: REP_WORDS_F <= TIdl :: WORDS"), "{src}");
     assert!(src.contains("TIdl :: REQ_CAPS_F <= :: azos_idl :: CAPS_MAX"), "{src}");
 }
-
-// ── interface arguments and shape ───────────────────────────────────────
 
 #[test]
 fn attribute_arguments_are_checked() {
@@ -296,8 +286,6 @@ fn the_trait_shape_is_checked() {
     assert!(expand(ts(ATTR), ts("struct S;")).is_err());
 }
 
-// ── explicit op numbers ────────────────────────────────────────────────
-
 /// An interface that shares its op numbers with another table names each one;
 /// a method that takes its position beside them, a repeated `#[op]` or a
 /// literal-free form is refused. The attribute leaves the emitted trait.
@@ -314,8 +302,6 @@ fn explicit_op_numbers_are_all_or_nothing() {
     rejects("trait T { #[op(3)] fn a(&mut self); }", "`#[op = N]` takes a `u16` constant expression");
 }
 
-// ── the ring stub ───────────────────────────────────────────────────────
-
 #[test]
 fn every_interface_gets_a_ring_stub_and_a_reply_name_may_not_collide() {
     let t = accepts("trait Probe { fn ping(&self, v: u32) -> u32; }");
@@ -323,8 +309,6 @@ fn every_interface_gets_a_ring_stub_and_a_reply_name_may_not_collide() {
     assert!(t.contains("fn ping_reply"), "{t}");
     rejects("trait Probe { fn ping(&self) -> u32; fn ping_reply(&self) -> u32; }", "collides with the ring stub");
 }
-
-// ── the effect word ─────────────────────────────────────────────────────
 
 /// Bits 3-4 carry the class plus one, bit 5 `physical`, beside the delivery
 /// flag; the attribute leaves the emitted trait.
@@ -359,8 +343,6 @@ fn effect_attributes_are_checked() {
     rejects("trait T { #[effect = safe] fn a(&mut self); }", "takes one class");
     rejects("trait T { #[effect(safe)] #[effect(safe)] fn a(&mut self); }", "`#[effect]` twice");
 }
-
-// ── unstable ops ────────────────────────────────────────────────────────
 
 /// An unstable op is marked in its row, and its dispatch arm and its direct
 /// stub answer `Unsupported` unless `SERVE_UNSTABLE`; a stable op's do not.

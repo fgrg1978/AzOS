@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kernel tasks that `kernel_main` creates, grouped by subsystem. Everything
-//! is re-exported so `kernel_main` names each task entry point directly.
-
 // The placement class of each kernel task (Kconfig `TASK_*_PLACE`).
 pub(crate) mod place;
 // The tasks kernel_main creates before the secondaries run, in its order.

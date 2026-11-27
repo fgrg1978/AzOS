@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! x86_64 PC power probe (`arch/x86_64/src/cpu/pstate.rs`): which
-//! of the level request (HWP, CPPC) and the energy counter (RAPL) a CPU is
-//! allowed to be asked for. The temperature sensor is `azos_thermal::x86_sensor`'s.
-//!
-//! The mistake that matters is silent until a real machine: the kernel has no
-//! fixup for a `rdmsr` of an MSR the CPU lacks, so a gate that lets one
-//! through is a #GP in the thermal task. Every gate has a test that flips only
-//! that gate, and the machine QEMU's TCG presents (hypervisor bit set, none of
-//! the bits) is asserted to be the empty answer.
-//!
-//! Canaries (by hand, each must turn the named test red): drop the
-//! hypervisor test in `probe` -> `a_hypervisor_has_none_of_it`; make
-//! `intel_rapl` accept every model -> `intel_rapl_is_for_the_models_that_have_it`;
-//! read `E8_EBX_CPPC` from bit 26 -> `cppc_is_its_own_cpuid_bit_on_amd_only`.
+//! The kernel has no fixup for `rdmsr` of an MSR the CPU lacks, so a gate that lets one through is a #GP in the thermal task.
+//! Canary: drop the hypervisor test in `probe` and `a_hypervisor_has_none_of_it` goes red. Make `intel_rapl` accept every model and `intel_rapl_is_for_the_models_that_have_it` goes red. Read `E8_EBX_CPPC` from bit 26 and `cppc_is_its_own_cpuid_bit_on_amd_only` goes red.
 
 use crate::cpu::features::CpuidLeaves;
 use crate::cpu::pstate::*;

@@ -2,33 +2,18 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 
-//! The POSIX byte pipe: an [`azos_rings::region::SpscStream`] in a region both
-//! ends map, end counts and sleep events in its header, the futex as doorbell.
-//! Bytes move without a kernel entry unless a side has to sleep.
-//!
-//! Many processes may hold one end (fork, `2>&1`), so writers take a lock word
-//! around the head and readers one around the tail. A lock word records its
-//! owner, so the kernel can open the lock of a process that died holding it;
-//! that is safe because the ring publishes an index only after the copy.
-//!
-//! Only the kernel writes the end counts ([`Header`]), per holding process: a
-//! process that dies at any instruction cannot leave a count half given up.
-//! `O_NONBLOCK` belongs to the open file description, not the region, so it is
-//! an argument of each call.
-//!
-//! A sleeper loads its event word, looks, announces, looks again and sleeps
-//! while the word is unchanged; a waker changes the state, then bumps the word.
-//! Without the word, a change that moves no ring index (the last writer
-//! leaving) would be a lost wake.
+//! A lock word records its owner so the kernel can open a lock a dead process still holds. The ring publishes an index only after the copy.
+//! Only the kernel writes the end counts, so a process that dies mid-update cannot leave one half given up.
+//! A waker bumps the event word after the state change. The last writer leaving moves no ring index, and without the word that wake is lost.
 
 pub use azos_rings::region::{Scatter, SCATTER_MAX};
 use azos_rings::region::{RingStep, SpscStream, RING_SLOTS};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Writes up to this size are atomic (Linux's value; POSIX asks for 512 or more).
+/// Writes up to this size are atomic. POSIX asks for 512 or more.
 pub const PIPE_BUF: usize = 4096;
 
-/// Header bytes before the data: the ring's header, with this crate's words in its spare space.
+/// The ring header, with this crate's words in its spare space.
 pub const HEADER_BYTES: usize = RING_SLOTS;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"BPIP");
@@ -56,48 +41,41 @@ pub enum End {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PipeError {
-    /// `Again`: an `O_NONBLOCK` call would have slept.
     WouldBlock,
-    /// `BrokenPipe`: no reader end is left.
     Broken,
-    /// `Interrupted`: a stop request ended the sleep.
     Interrupted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slept {
-    /// A wake, a changed word or a backstop timeout: look again.
     Again,
     Interrupted,
 }
 
-/// The futex doorbell, keyed by region and offset.
 pub trait Sys {
-    /// Sleep while the word at `addr` equals `expected`.
     fn wait(&self, addr: usize, expected: u32) -> Slept;
     fn wake(&self, addr: usize);
-    /// The caller's process id, recorded as a lock's owner; 0 names nobody, never recovered.
+    /// 0 names nobody and is never recovered.
     fn me(&self) -> u32;
 }
 
-/// The largest process id a lock word can record above its two flag bits.
+/// Above the two flag bits.
 pub const MAX_OWNER: u32 = u32::MAX >> LOCK_OWNER_SHIFT;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BytePipe {
     base: usize,
     ring: SpscStream,
-    /// The region's frames, when the kernel sees them through its direct map, not as one run.
+    /// Frames of the region, when the kernel sees them through its direct map.
     scatter: Option<Scatter>,
 }
 
 fn word(base: usize, off: usize) -> &'static AtomicU32 {
-    // SAFETY: `base` maps at least HEADER_BYTES, 64-byte aligned by the constructors'
-    // contract, shared only with holders of this layout; the words are atomics.
+    // SAFETY: `base` maps at least HEADER_BYTES, 64-byte aligned by the constructors' contract, shared only with holders of this layout. The words are atomics.
     unsafe { &*((base + off) as *const AtomicU32) }
 }
 
-/// The counts, locks and events of the first page: all the kernel needs of a pipe it does not map.
+/// Counts, locks and events. Enough for a kernel that does not map the pipe.
 #[derive(Clone, Copy, Debug)]
 pub struct Header {
     base: usize,
@@ -115,15 +93,13 @@ impl Header {
         word(self.base, if end == End::Write { H_WRITERS } else { H_READERS })
     }
 
-    /// `false` when the count cannot grow.
     pub fn add_end(&self, end: End) -> bool {
         self.count(end)
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
             .is_ok()
     }
 
-    /// On the last holder of `end` the other side's event is bumped and `wake` gets its
-    /// offset, so its sleepers see end of file or `BrokenPipe`. A count never wraps.
+    /// The last holder bumps the other side's event. `wake` gets that offset. A count never wraps.
     pub fn drop_end(&self, end: End, wake: impl FnOnce(usize)) {
         let left = match self.count(end).fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)) {
             Ok(was) => was - 1,
@@ -137,7 +113,7 @@ impl Header {
         wake(event);
     }
 
-    /// Open the locks `owner` died holding; `wake` gets the offset of each.
+    /// `wake` gets the offset of each lock `owner` still held.
     pub fn recover_locks(&self, owner: u32, mut wake: impl FnMut(usize)) {
         if owner == 0 || owner > MAX_OWNER {
             return;
@@ -171,7 +147,7 @@ impl BytePipe {
         SpscStream::bytes(cap)
     }
 
-    /// The largest power-of-two capacity that fits in `bytes`; `None` below [`PIPE_BUF`].
+    /// `None` below [`PIPE_BUF`].
     pub fn cap_for(bytes: usize) -> Option<u32> {
         let room = bytes.checked_sub(HEADER_BYTES)?;
         if room < PIPE_BUF {
@@ -234,7 +210,6 @@ impl BytePipe {
         self.ring.len()
     }
 
-    /// `poll`'s writable.
     pub fn has_room(&self) -> bool {
         self.ring.len() < self.ring.cap
     }
@@ -274,7 +249,7 @@ impl BytePipe {
         Lock { sys, addr: self.base + off, w }
     }
 
-    /// Blocks while empty with a writer left, unless `nonblock`. `Ok(0)` is end of file.
+    /// `Ok(0)` is end of file.
     pub fn read<S: Sys>(&self, sys: &S, buf: &mut [u8], nonblock: bool) -> Result<usize, PipeError> {
         if buf.is_empty() {
             return Ok(0);
@@ -323,8 +298,7 @@ impl BytePipe {
         Some(n)
     }
 
-    /// Up to [`PIPE_BUF`] bytes are atomic. Blocks while full, unless `nonblock`; once
-    /// some bytes moved, an error comes after their count.
+    /// Up to [`PIPE_BUF`] bytes land whole. Once some bytes moved, an error comes after their count.
     pub fn write<S: Sys>(&self, sys: &S, buf: &[u8], nonblock: bool) -> Result<usize, PipeError> {
         if buf.is_empty() {
             return Ok(0);
@@ -357,7 +331,6 @@ impl BytePipe {
         }
     }
 
-    /// All of `src` that fits once `need` bytes are free, so an atomic write lands whole.
     fn put<S: Sys>(&self, sys: &S, src: &[u8], need: usize) -> Option<usize> {
         if (self.ring.free() as usize) < need {
             return None;

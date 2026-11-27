@@ -1,86 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kernel virtual address-space layout randomization (Kconfig `KASLR`), the
-//! parts every ISA shares and a host can test: the policy, the slide
-//! choice, the relocation walk and the device-tree seed.
-//!
-//! **What is randomized.** The kernel image's virtual base, on all three ISAs.
-//! The image is linked position-independent (a `-pie` link, kernel/build.rs;
-//! the code is PC-relative, `tools/build/kconfig_to_cargo.py` `kaslr_rustflags`), the boot
-//! picks a random, block-aligned virtual base inside the ISA's image window,
-//! maps the image there and applies the image's relative relocations
-//! (`R_*_RELATIVE`) with the difference between that base and the link
-//! address. Nothing else moves: the linear map of RAM keeps its fixed
-//! offset (aarch64, x86_64's direct map) or its identity (riscv64), which is
-//! why the window must not overlap it (the ISA's layout says where it is).
-//!
-//! | ISA     | image window                                  | step  | where the seed comes from        |
-//! |---------|-----------------------------------------------|-------|----------------------------------|
-//! | aarch64 | upper half of the TTBR1 range (256 GiB, 4 KiB)| 2 MiB | RNDRRS, `/chosen/kaslr-seed`     |
-//! | riscv64 | the Sv39 upper half (256 GiB)                 | 2 MiB | Zkr `seed` CSR, `/chosen` seeds  |
-//! | x86_64  | the first GiB of the top 2 GiB (`-mcmodel=kernel`) | 2 MiB | RDSEED, RDRAND             |
-//!
-//! **Why these functions are panic-free and pointer-based.** The boot runs
-//! them before the relocations are applied, on a stack with no frame to
-//! unwind to: a panic would reach the panic handler through a relocated
-//! pointer that does not hold a valid address yet. They index nothing,
-//! allocate nothing, return a value for every input, and touch no `static`.
-//!
-//! The ISA crates own the layout numbers ([`Layout`]) and the entropy
-//! sources; this module owns the arithmetic, so the same tests cover every
-//! ISA's numbers.
+//! Slide the kernel image inside a window that does not overlap the linear map.
+//! Panic-free and pointer-based: this runs before relocations, so a panic would jump through an address that is not valid yet.
 
 use crate::isa::ExtPolicy;
 
-/// Kconfig `KASLR`: `n` never randomizes, `probe` randomizes when the boot
-/// finds entropy, `require` refuses to boot without it.
+/// `n` never randomizes. `probe` randomizes when the boot finds entropy. `require` refuses to boot without it.
 pub const POLICY: ExtPolicy = ExtPolicy::from_kconfig(azos_limits::KASLR_NEVER, azos_limits::KASLR_REQUIRE);
 
-/// Is this build position-independent and does its boot try to slide it?
-/// `KASLR_AVAILABLE` (config/kernel/Kconfig.hardening) is false where the choice is
-/// hidden (a small riscv64 board, the x86_64 Limine image), which a hidden
-/// choice would otherwise read as `probe`; then no relocation code is built.
+/// A hidden choice would read as `probe`. `KASLR_AVAILABLE` is false there, so no relocation code is built.
 pub const ENABLED: bool = azos_limits::KASLR_AVAILABLE && POLICY.allowed();
 
-/// Seed bookkeeping the boot reports: the hardware source
-/// (RNDRRS, the `seed` CSR, RDSEED/RDRAND) fed the slide.
+/// RNDRRS, the `seed` CSR, or RDSEED/RDRAND fed the slide.
 pub const SEED_HW: u64 = 1;
 /// The device tree's `/chosen/kaslr-seed` or `/chosen/rng-seed` fed the slide.
 pub const SEED_DT: u64 = 2;
 
-// ── the slide ──────────────────────────────────────────────────────────────
-//
-// **Every function the boot calls before its relocations are applied is
-// `#[inline(always)]`.** The x86_64 `pie` build makes calls between crates
-// direct (`kaslr_rustflags`, tools/build/kconfig_to_cargo.py), but a call the
-// linker had to route through the GOT would load a slot that holds zero until
-// the walk this module implements has run. Inlined into the arch crate's boot
-// function, the arithmetic is code in one place and calls nothing, whatever
-// the flags and the linker do.
+// `#[inline(always)]` on everything the boot calls before relocations: a GOT slot still holds zero.
 
-/// Where an ISA lets the kernel image sit, in bytes of virtual address
-/// space counted from the window's start (so no value here has to represent
-/// 2^64, the top of an upper-half window).
+/// Bytes from the window's start, so no value has to represent 2^64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
-    /// First virtual address of the image window.
     pub window_start: u64,
-    /// Size of the window in bytes.
     pub window_bytes: u64,
-    /// Granule of the slide: the image's virtual and physical addresses
-    /// agree modulo this, so the boot maps it with blocks of this size
-    /// (2 MiB at a 4 KiB granule on aarch64).
+    /// Virtual and physical addresses agree modulo this, so the boot maps with blocks of this size (2 MiB at a 4 KiB granule on aarch64).
     pub align: u64,
-    /// The image must not straddle a multiple of this (the span one
-    /// page-table root entry covers), so one table maps all of it. A power
-    /// of two that is a multiple of `align`; `window_start` and
-    /// `window_bytes` are multiples of it.
+    /// The image must not straddle a multiple of this (one page-table root entry), so one table maps it. A power of two, a multiple of `align`, and `window_start` and `window_bytes` are multiples of it.
     pub no_cross: u64,
 }
 
 impl Layout {
-    /// Is the layout internally consistent (the checks the tests and the
-    /// boot's `const` assertions rely on)?
     pub const fn is_valid(&self) -> bool {
         self.align.is_power_of_two()
             && self.no_cross.is_power_of_two()
@@ -91,39 +40,25 @@ impl Layout {
     }
 }
 
-/// The image placed by [`pick_slide`].
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slide {
-    /// Virtual address of the image's first byte.
     pub image_va: u64,
-    /// Virtual address of the first mapped block (`image_va` rounded down to
-    /// the layout's `align`).
+    /// `image_va` rounded down to `align`.
     pub block_va: u64,
-    /// Blocks the image occupies from `block_va`.
     pub blocks: u64,
 }
 
-/// Why no slide was chosen.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlideError {
-    /// The layout is not [`Layout::is_valid`].
     BadLayout,
-    /// The image (plus its offset inside its first block) does not fit in
-    /// one `no_cross` span.
+    /// The image plus its offset in the first block does not fit in one `no_cross` span.
     ImageTooLarge,
 }
 
-/// Choose the image's virtual base.
-///
-/// `phase` is the image's physical start modulo `layout.align` (virtual and
-/// physical addresses must agree modulo the block size for a block map), and
-/// `bytes` its size from first byte to the end of its last page. `entropy`
-/// is the seed; every valid slot is equally likely up to a modulo bias of
-/// `slots / 2^64`, below 2^-20 for any window a 64-bit address space has.
-///
-/// The result is deterministic in its inputs and always satisfies: inside
-/// the window; `image_va % align == phase`; no `no_cross` boundary inside
-/// `[image_va, image_va + bytes)`.
+/// `phase` is the physical start modulo `align` (a block map needs them to agree). Bias is below `slots / 2^64`.
+/// Inside the window, `image_va % align == phase`, and no `no_cross` boundary inside the image.
 #[inline(always)]
 pub const fn pick_slide(layout: &Layout, phase: u64, bytes: u64, entropy: u64) -> Result<Slide, SlideError> {
     let g = match geometry(layout, phase, bytes) {
@@ -137,8 +72,7 @@ pub const fn pick_slide(layout: &Layout, phase: u64, bytes: u64, entropy: u64) -
     Ok(Slide { image_va: block_va + phase, block_va, blocks: g.blocks })
 }
 
-/// The number of distinct slides [`pick_slide`] can return (0 when it would
-/// return an error); the entropy it draws on is [`slide_bits`] of this.
+/// 0 when [`pick_slide`] would return an error.
 #[inline(always)]
 pub const fn slide_slots(layout: &Layout, phase: u64, bytes: u64) -> u64 {
     match geometry(layout, phase, bytes) {
@@ -147,13 +81,11 @@ pub const fn slide_slots(layout: &Layout, phase: u64, bytes: u64) -> u64 {
     }
 }
 
-/// The counts a slide is chosen from.
 struct Geometry {
-    /// Blocks the image touches.
     blocks: u64,
-    /// Start blocks inside one `no_cross` region that keep the image whole.
+    /// Starts inside one `no_cross` region that keep the image whole.
     starts: u64,
-    /// Slides in the window: regions times starts. Never 0.
+    /// Regions times starts. Never 0.
     slots: u64,
 }
 
@@ -176,36 +108,30 @@ const fn geometry(layout: &Layout, phase: u64, bytes: u64) -> Result<Geometry, S
     Ok(Geometry { blocks, starts, slots: regions * starts })
 }
 
-/// Whole bits of `slots` (floor of log2; 0 for 0 or 1 slot).
+/// Floor of log2. 0 for 0 or 1 slot.
 #[inline(always)]
 pub const fn slide_bits(slots: u64) -> u32 {
     if slots < 2 { 0 } else { 63 - slots.leading_zeros() }
 }
 
-/// What the boot does, once it knows the policy and whether it got entropy
-/// and a slot.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Slide the image to this base.
     Slide(Slide),
-    /// Keep the link address: the policy is `probe` and nothing could be
-    /// chosen (no entropy source, or the image does not fit).
+    /// `probe`, and nothing could be chosen. Keep the link address.
     Unslid(Cause),
-    /// Refuse to boot: the policy is `require` and nothing could be chosen.
+    /// `require`, and nothing could be chosen.
     Refuse(Cause),
 }
 
-/// Why there is no slide.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
-    /// No entropy source answered.
     NoEntropy,
-    /// The layout or the image size leaves no slot.
     NoSlot,
 }
 
 impl Cause {
-    /// The words the boot prints.
     pub const fn text(self) -> &'static str {
         match self {
             Cause::NoEntropy => "no entropy source (the CPU's random-number source, or a device-tree seed)",
@@ -214,12 +140,11 @@ impl Cause {
     }
 }
 
-/// Resolve the policy. `entropy` is `None` when no source answered.
+/// `entropy` is `None` when no source answered.
 #[inline(always)]
 pub const fn decide(policy: ExtPolicy, layout: &Layout, phase: u64, bytes: u64, entropy: Option<u64>) -> Outcome {
     if !policy.allowed() {
-        // Never reached by a build whose policy is `n` (it compiles no
-        // relocation code); kept total so the tests cover every policy.
+        // Policy `n` compiles no relocation code. Kept so tests cover every policy.
         return Outcome::Unslid(Cause::NoSlot);
     }
     let cause = match entropy {
@@ -235,10 +160,7 @@ pub const fn decide(policy: ExtPolicy, layout: &Layout, phase: u64, bytes: u64, 
     }
 }
 
-/// Fold two entropy words (either may be absent) into one seed. XOR of
-/// independent sources is at least as unpredictable as the best of them; a
-/// source an attacker can read (a device-tree seed that stayed in memory)
-/// does not weaken a hardware one it is mixed with.
+/// XOR. A readable device-tree seed does not weaken a hardware word it is mixed with.
 #[inline(always)]
 pub const fn mix(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
@@ -248,21 +170,17 @@ pub const fn mix(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
-/// The numbers a boot acts on once the policy is resolved.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// Added to every relocation addend: run VA minus link VA, wrapping. 0
-    /// when the image stays where it was linked.
+    /// Added to every relocation addend: run VA minus link VA, wrapping. 0 when the image stays where it was linked.
     pub delta: u64,
-    /// The run VA of the image's first byte.
     pub image_va: u64,
     /// Whole bits of entropy the slide drew on; 0 when it did not slide.
     pub bits: u32,
 }
 
-/// Resolve the build's policy ([`POLICY`]) for an image of `bytes` bytes whose
-/// first byte is linked at `link_va` and loaded at `img_pa`, with `entropy`
-/// (`None` = no source answered). `Err` is the cause of a `require` refusal.
+/// `Err` is why a `require` boot stops. `entropy` is `None` when no source answered.
 #[inline(always)]
 pub const fn plan(layout: &Layout, link_va: u64, img_pa: u64, bytes: u64, entropy: Option<u64>) -> Result<Plan, Cause> {
     let phase = img_pa & layout.align.wrapping_sub(1);
@@ -277,12 +195,7 @@ pub const fn plan(layout: &Layout, link_va: u64, img_pa: u64, bytes: u64, entrop
     }
 }
 
-/// The blocks an image mapping needs, from the chosen base: the first block's
-/// VA and PA (both rounded down to the block) and the block count, for an
-/// image of `bytes` whose first byte is at `image_va` / `image_pa`.
-///
-/// `image_va` and `image_pa` agree modulo the block, by construction of the
-/// slide ([`pick_slide`]'s `phase`).
+/// Both ends rounded down to the block. They agree modulo the block by [`pick_slide`]'s `phase`.
 #[inline(always)]
 pub const fn image_blocks(layout: &Layout, image_va: u64, image_pa: u64, bytes: u64) -> (u64, u64, u64) {
     let mask = layout.align - 1;
@@ -292,24 +205,21 @@ pub const fn image_blocks(layout: &Layout, image_va: u64, image_pa: u64, bytes: 
     (va_block, pa_block, blocks)
 }
 
-/// Do `[a, a + alen)` and `[b, b + blen)` share a byte? (Empty ranges never.)
+/// Empty ranges never share a byte.
 #[inline(always)]
 pub const fn overlaps(a: u64, alen: u64, b: u64, blen: u64) -> bool {
     alen != 0 && blen != 0 && a < b.saturating_add(blen) && b < a.saturating_add(alen)
 }
 
-/// Why the boot cannot continue.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// Policy `require` and no slide could be chosen.
     Refused(Cause),
-    /// The relocation table holds something the walk does not apply.
     Relocation(RelocError),
 }
 
 impl Failure {
-    /// The line the boot prints on its early console before it stops: no
-    /// console exists yet, so these are fixed byte strings.
+    /// Fixed bytes. No console exists yet, so this is what the early printer gets.
     pub const fn text(&self) -> &'static [u8] {
         match self {
             Failure::Refused(Cause::NoEntropy) => {
@@ -328,55 +238,28 @@ impl Failure {
     }
 }
 
-// ── relocations ────────────────────────────────────────────────────────────
-
 /// `Elf64_Rela`: 24 bytes.
 pub const RELA_BYTES: usize = 24;
 
-/// `R_AARCH64_RELATIVE`.
 pub const R_AARCH64_RELATIVE: u32 = 1027;
-/// `R_RISCV_RELATIVE`.
 pub const R_RISCV_RELATIVE: u32 = 3;
-/// `R_X86_64_RELATIVE`.
 pub const R_X86_64_RELATIVE: u32 = 8;
 
-/// Why [`apply_relative`] stopped. Every variant is a build defect or a
-/// corrupt image: the boot reports it and halts, since a half-relocated
-/// kernel cannot run.
+/// A half-relocated kernel cannot run, so the boot halts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelocError {
-    /// The table's size is not a whole number of entries.
     TableSize,
-    /// Entry `index` is not the relative type the ISA's linker emits:
-    /// a symbol-bound relocation means the link was not position-independent
-    /// in the way this code assumes.
+    /// A symbol-bound relocation means the link was not position-independent in the way this walk assumes.
     UnsupportedType { index: usize, ty: u32 },
-    /// Entry `index` writes outside `[link_start, link_start + len)`.
+    /// Writes outside `[link_start, link_start + len)`.
     OutsideImage { index: usize },
-    /// The table itself is not inside the image it relocates (a boot stage
-    /// handed over bounds that do not belong to this image).
+    /// The boot stage handed bounds that are not this image.
     TableOutsideImage,
-    /// The table is empty: the image was not linked `-pie`. A Rust kernel
-    /// always holds pointers in data (vtables, the registries), so an image
-    /// with nothing to relocate is a link that lost its position-independent
-    /// flags, not one that needs none; slid, its data would keep pointing at
-    /// the link address and the boot would die at the first indirect call
-    /// once that address's alias stops being executable.
+    /// Not linked `-pie`. A Rust image always has pointers in data. Slid, they would still name the link address.
     EmptyTable,
 }
 
-/// Apply every `R_*_RELATIVE` entry of the table `[rela, rela + rela_bytes)`
-/// to the image bytes at `dest`.
-///
-/// An entry says: the 64-bit word at link address `r_offset` holds
-/// `r_addend` + (the image's link-to-run distance). `link_start` is the
-/// link address of the image's first byte and `len` its size in bytes, so
-/// the word lives at `dest + (r_offset - link_start)`; `delta` is the
-/// distance (run address minus link address, wrapping) and `ty` the ISA's
-/// relative type. The word becomes `r_addend + delta`, wrapping.
-///
-/// Returns the number of entries applied. Stops at the first entry it
-/// cannot apply, leaving earlier ones applied.
+/// The word at `r_offset` becomes `r_addend + delta`. Stops at the first entry it cannot apply. Earlier ones stay applied.
 ///
 /// # Safety
 /// `rela` must be readable for `rela_bytes`, `dest` writable for `len`
@@ -422,14 +305,7 @@ pub unsafe fn apply_relative(
     Ok(n)
 }
 
-/// [`apply_relative`] for the image `[img, img_end)` (physical, where the boot
-/// runs and the image is writable) with its table `[rela, rela_end)`, which
-/// must lie inside the image: the bounds come from linker symbols the boot
-/// stage took with PC-relative addressing, and a stage that passed anything
-/// else would have the walk read an arbitrary table and write wherever its
-/// entries point. Every entry's target is then checked against the image. An
-/// empty table is refused ([`RelocError::EmptyTable`]): the boot calls this
-/// only for a KASLR build, whose `-pie` link always has entries.
+/// The table must lie inside the image. The bounds are PC-relative linker symbols. An empty table is refused.
 ///
 /// # Safety
 /// As [`apply_relative`]: the image is writable at `img` for its length,
@@ -454,8 +330,6 @@ pub unsafe fn relocate_image(
     unsafe { apply_relative(rela as *const u8, (rela_end - rela) as usize, img as *mut u8, img_end - img, link_va, delta, ty) }
 }
 
-// ── the device-tree seed ───────────────────────────────────────────────────
-
 const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_BEGIN_NODE: u32 = 1;
 const FDT_END_NODE: u32 = 2;
@@ -463,7 +337,7 @@ const FDT_PROP: u32 = 3;
 const FDT_NOP: u32 = 4;
 const FDT_END: u32 = 9;
 
-/// Read a big-endian u32 at `blob + off` if `off + 4 <= total`.
+/// `None` unless `off + 4 <= total`.
 ///
 /// # Safety
 /// `blob` must be readable for `total` bytes.
@@ -476,8 +350,7 @@ unsafe fn be32(blob: *const u8, total: usize, off: usize) -> Option<u32> {
     Some(u32::from_be(unsafe { core::ptr::read_unaligned(blob.add(off) as *const u32) }))
 }
 
-/// Is the NUL-terminated string at `blob + off` (inside `limit` bytes) equal
-/// to `want`? Returns the offset just past its NUL on a match.
+/// The offset just past the NUL on a match.
 ///
 /// # Safety
 /// `blob` must be readable for `limit` bytes.
@@ -501,8 +374,7 @@ unsafe fn str_eq(blob: *const u8, limit: usize, off: usize, want: &[u8]) -> Opti
     if unsafe { *blob.add(off + i) } != 0 { None } else { Some(off + i + 1) }
 }
 
-/// Length of the NUL-terminated string at `blob + off`, counting the NUL,
-/// or `None` if it runs past `limit`.
+/// Counts the NUL. `None` if it runs past `limit`.
 ///
 /// # Safety
 /// `blob` must be readable for `limit` bytes.
@@ -519,10 +391,7 @@ unsafe fn str_len(blob: *const u8, limit: usize, off: usize) -> Option<usize> {
     None
 }
 
-/// The size of the flattened device tree at `blob`: its header's `totalsize`
-/// capped at `max_bytes`, or `None` when the bytes are not a device tree. The
-/// boot's overlap check (a tree inside the image is not touched) uses this
-/// bound, not the window the tree happens to sit in.
+/// Header `totalsize`, capped at `max_bytes`. The overlap check uses this bound, not the window the tree sits in.
 ///
 /// # Safety
 /// `blob` must be readable for 8 bytes, or for `max_bytes` if that is less.
@@ -538,16 +407,7 @@ pub unsafe fn fdt_size(blob: *const u8, max_bytes: usize) -> Option<usize> {
     }
 }
 
-/// Take the seeds a loader left in `/chosen` out of a flattened device tree:
-/// `kaslr-seed` (8 bytes, the Linux arm64/riscv convention) and `rng-seed`
-/// (any length, what U-Boot and OpenSBI add for the kernel's entropy pool).
-/// Return the XOR of every 8-byte word of both and overwrite each property
-/// with zeros in place, as Linux does, so the seed that placed the kernel is
-/// not left in memory for anything that walks the tree later. `None` when the
-/// blob is not a device tree, has neither property or only empty ones.
-///
-/// A tree damaged after a seed was taken still returns what was taken: the
-/// property is already erased, so dropping the value would lose it.
+/// XOR of `kaslr-seed` (8 bytes) and `rng-seed`, then the properties are zeroed in place. A tree damaged after that still returns what was taken.
 ///
 /// # Safety
 /// `blob` must be readable and writable for the `totalsize` its own header
@@ -563,9 +423,7 @@ pub unsafe fn take_dt_seed(blob: *mut u8, max_bytes: usize) -> Option<u64> {
     taken
 }
 
-/// Walk the structure block; fold and erase the seeds of `/chosen` into
-/// `taken`. `None` stops the walk early (end of the tree, or a damaged one);
-/// what was taken before stays in `taken`.
+/// `None` stops early. What was already taken stays.
 ///
 /// # Safety
 /// `blob` readable and writable for `total` bytes.
@@ -587,8 +445,7 @@ unsafe fn scan_chosen(blob: *mut u8, total: usize, taken: &mut Option<u64>) -> O
         match tok {
             FDT_BEGIN_NODE => {
                 depth += 1;
-                // The root (depth 1) has an empty name; "chosen" is its child. A node
-                // below it must not end the match: its properties are not /chosen's.
+                // The root (depth 1) has an empty name. "chosen" is its child. A node below it is not /chosen.
                 if depth == 2 {
                     in_chosen = unsafe { str_eq(blob, total, p, b"chosen") }.is_some();
                 }
@@ -618,15 +475,13 @@ unsafe fn scan_chosen(blob: *mut u8, total: usize, taken: &mut Option<u64>) -> O
                     let is_kaslr = len == 8 && unsafe { str_eq(blob, total, name, b"kaslr-seed") }.is_some();
                     let is_rng = len != 0 && unsafe { str_eq(blob, total, name, b"rng-seed") }.is_some();
                     if is_kaslr || is_rng {
-                        // Fold the property into 8 bytes (XOR of its words; the
-                        // last, partial one zero-padded), then erase it.
+                        // Fold into 8 bytes (XOR of its words, a partial last one zero-padded), then erase it.
                         let mut acc = 0u64;
                         let mut i = 0usize;
                         while i < len {
                             // SAFETY: data + len <= next <= total.
                             let b = unsafe { *blob.add(data + i) } as u64;
-                            // kaslr-seed is a big-endian cell pair, so is the word order
-                            // of the fold: byte i lands in bits 56 - 8 * (i % 8).
+                            // kaslr-seed is a big-endian cell pair, so byte i lands in bits 56 - 8 * (i % 8).
                             acc ^= b << (56 - 8 * (i % 8) as u32);
                             unsafe { *blob.add(data + i) = 0 };
                             i += 1;

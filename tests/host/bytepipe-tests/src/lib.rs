@@ -157,8 +157,6 @@ mod tests {
         (r, p, Arc::new(Futex::default()))
     }
 
-    // ------------------------------------------------------------ basics
-
     #[test]
     fn bytes_in_order_across_wrap() {
         let _w = wd();
@@ -198,8 +196,6 @@ mod tests {
         assert_eq!(BytePipe::cap_for(256 + 65536), Some(65536));
         assert_eq!(BytePipe::cap_for(256 + 4095), None);
     }
-
-    // ------------------------------------------------- point 1: EOF
 
     #[test]
     fn eof_after_last_writer() {
@@ -247,8 +243,6 @@ mod tests {
         drop(r);
     }
 
-    // ------------------------------------------------- point 2: BrokenPipe
-
     #[test]
     fn write_without_reader_broken() {
         let _w = wd();
@@ -287,8 +281,6 @@ mod tests {
         assert_eq!(w.join().unwrap(), Ok(DEFAULT_CAP as usize), "the bytes stored, then the break on the next call");
         assert_eq!(p.write(&*f, b"x", false), Err(PipeError::Broken));
     }
-
-    // ------------------------------------------------- point 3: O_NONBLOCK
 
     #[test]
     fn nonblocking_read_empty_would_block() {
@@ -335,8 +327,6 @@ mod tests {
         assert_eq!(write_in(p, &f, vec![9u8; 100], true), Err(PipeError::WouldBlock), "100 <= PIPE_BUF: whole or nothing");
         assert_eq!(p.len() as usize, cap - 10, "nothing of it was stored");
     }
-
-    // ------------------------------------------------- point 4: PIPE_BUF
 
     #[test]
     fn atomic_writes_never_interleave() {
@@ -434,8 +424,6 @@ mod tests {
         assert!(BytePipe::cap_for(256 + PIPE_BUF).is_some());
     }
 
-    // ------------------------------------------------- the doorbell
-
     #[test]
     fn partly_full_ring_skips_kernel() {
         let _w = wd();
@@ -500,8 +488,6 @@ mod tests {
         assert_eq!(next, 20_000);
         assert!(t0.elapsed() < Duration::from_secs(20), "a lost wake costs the 2 s backstop each time");
     }
-
-    // ------------------------------------------------- fork (the model)
 
     /// What a process holds of one pipe: its description of each end (a
     /// count of the dup'd fds that name it) and the mapping, which is the
@@ -658,8 +644,6 @@ mod tests {
         assert_eq!(p.writers(), 1);
     }
 
-    // ------------------------------------------------- the owner of a lock
-
     // The two lock words sit at these header offsets (`H_WLOCK`, `H_RLOCK`);
     // a test that plays a process dead inside the lock writes one directly.
     const WLOCK: usize = 32;
@@ -772,8 +756,6 @@ mod tests {
         assert_eq!(lock_word(&r, RLOCK).load(Ordering::SeqCst), 0);
     }
 
-    // ------------------------------------------------- the header the kernel reads
-
     #[test]
     fn kernel_view_needs_magic_alignment() {
         let _w = wd();
@@ -803,8 +785,6 @@ mod tests {
         p.header().drop_end(End::Read, |_| again += 1);
         assert_eq!(again, 0, "a second reader remained: not the last");
     }
-
-    // ---- a region the kernel reaches one frame at a time -------------------
 
     #[repr(align(4096))]
     struct Page([u8; 4096]);

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Generates the safety-read list from the tagged lines of
-//! `config/subsys/Kconfig.drivers` and the hardware-bus id files.
+//! Safety-read driver names and their hardware-bus ids, generated at build time.
 
 use std::env;
 use std::fs;
@@ -15,11 +14,7 @@ fn main() {
     emit_safety_read(&out_dir);
 }
 
-/// `OUT_DIR/safety_read.rs`: the `DRV_<NAME>` names of the `# safety-read:` lines of
-/// `config/subsys/Kconfig.drivers` (the drivers a safety decision reads; kconfig_to_cargo.py
-/// reads them too), and the ids their drivers answer to: every line of every listed hwbus.ids
-/// whose driver a tag names with `hwbus=<driver>,...`, whatever its `if=`, so the list is the
-/// same in every configuration. No file, no line, or an unknown `hwbus=` name fails the build.
+/// `# safety-read: NAME [hwbus=<driver>,...] ...`. Every ids line for a named driver is included, whatever its `if=`. A missing file or an unknown driver fails the build.
 fn emit_safety_read(out_dir: &std::path::Path) {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
     let root = manifest.join("../../..");
@@ -92,8 +87,7 @@ fn emit_safety_read(out_dir: &std::path::Path) {
     .expect("write safety_read.rs");
 }
 
-/// Stop the build with one line on stderr (cargo prints it under the failing
-/// build script), not a panic backtrace: the gate greps this line.
+/// One stderr line. The gate greps it.
 fn fail(why: &str) -> ! {
     eprintln!("error: azos_safety_list: {}", why);
     std::process::exit(1);

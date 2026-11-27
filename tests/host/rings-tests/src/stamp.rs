@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's stamp on a published sample: `StampBook`, `GenCounter` and
-//! `BytesProducer::push_stamped` (Kconfig `EFFECT_FRESHNESS`).
-//!
-//! **Canaries.** `canary-stamp-no-seq-check`: the book hands back the entry of
-//! whichever sample shares the slot (`a_lapped_sample_has_no_stamp` goes red).
-//! `canary-stamp-dropped`: the producer stamps what it dropped
-//! (`a_dropped_sample_has_no_stamp` goes red).
+//! `canary-stamp-no-seq-check`: the book hands back the entry of whichever sample shares the slot.
+//! `canary-stamp-dropped`: the producer stamps what it dropped.
 
 use azos_rings::region::{BytesProducer, Publish, RingStep, SpscBytes};
 use azos_rings::{GenCounter, Stamp, StampBook};

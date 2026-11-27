@@ -1,45 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The boot-once rewrite of the `SpinWait` probe sites:
-//! Linux's ALTERNATIVE for Kconfig RV_ZACAS / RV_ZAWRS / RV_ZIHINTPAUSE /
-//! A64_LSE at `probe` (`arch/api/src/spin.rs`,
-//! `azos_trace::jump::KIND_*_ALT`).
-//!
-//! Every site is linked as its safe form (a branch to the out-of-line
-//! LR/SC or LL/SC loop, or a nop), so each lock taken before this runs, and
-//! every lock on a kernel that cannot patch, is correct on any core. Here,
-//! from `ArchEntry::boot_patch` on the boot CPU before any secondary starts,
-//! each site whose extension the boot probe confirmed (`SpinWait::
-//! boot_site_wanted`) becomes the extension's instruction through the one
-//! text-write path (`azos_mm::text_poke`, W^X kept). After this a probe
-//! site costs what `require` costs: no flag load, no branch. Never again
-//! after boot. Under `n`/`require` no site is linked and this prints
-//! nothing.
+//! Boot-once rewrite of `SpinWait` probe sites, on the boot CPU before any secondary.
+//! Each site is linked as the safe form, so a lock taken before the patch is still correct.
 
 use azos_arch::SpinWait as _;
 use azos_trace::jump::{self, KeySite};
 
-// The emitters (the ISA crates, which see only azos_arch_api) mirror the
-// table's numbers; they must agree.
+// The ISA emitters copy these numbers and have to match.
 const _: () = assert!(azos_arch_api::spin::SITE_KEY_CAS == jump::KEY_SPIN_CAS);
 const _: () = assert!(azos_arch_api::spin::SITE_KEY_WAIT == jump::KEY_SPIN_WAIT);
 const _: () = assert!(azos_arch_api::spin::SITE_KEY_RELAX == jump::KEY_SPIN_RELAX);
 const _: () = assert!(azos_arch_api::spin::SITE_KIND_RV_ALT == jump::KIND_RV_ALT);
 const _: () = assert!(azos_arch_api::spin::SITE_KIND_A64_ALT == jump::KIND_A64_ALT);
 
-/// The spin sites the kernel links (none outside `probe`).
+/// Linked spin sites. `n` and `require` link none.
 pub(crate) fn sites() -> impl Iterator<Item = &'static KeySite> {
     azos_trace::key_sites()
         .iter()
         .filter(|s| matches!(s.key, jump::KEY_SPIN_CAS | jump::KEY_SPIN_WAIT | jump::KEY_SPIN_RELAX))
 }
 
-/// The word at a site.
+/// The instruction word at a site.
 pub(crate) fn word_at(s: &KeySite) -> u32 {
     insn_at(s.site as usize)
 }
 
-/// The 32-bit instruction at `va`: a riscv64 site may sit at 2 mod 4.
+/// Two halfword loads: a riscv64 site may sit at 2 mod 4.
 fn insn_at(va: usize) -> u32 {
     let p = va as *const u16;
     // SAFETY: a site address from the linked table (2-aligned), inside the
@@ -47,8 +33,7 @@ fn insn_at(va: usize) -> u32 {
     unsafe { core::ptr::read_volatile(p) as u32 | (core::ptr::read_volatile(p.add(1)) as u32) << 16 }
 }
 
-/// Does the site hold the word the boot probe asks for: the replacement
-/// when its extension is in use, the linked form otherwise?
+/// The replacement when the extension is in use, the linked form otherwise.
 pub(crate) fn holds_wanted(s: &KeySite) -> bool {
     let w = word_at(s);
     if azos_arch::ARCH.boot_site_wanted(s.key) {
@@ -58,8 +43,7 @@ pub(crate) fn holds_wanted(s: &KeySite) -> bool {
     }
 }
 
-/// Rewrite every wanted spin site; print the census and the first
-/// rewritten site (its address and word, for a disassembly by hand).
+/// Rewrite every wanted site and print the census, plus the first site's word.
 pub(crate) fn patch(text_start: usize, text_end: usize) {
     let total = sites().count();
     if total == 0 {
@@ -127,10 +111,7 @@ pub(crate) fn patch(text_start: usize, text_end: usize) {
     }
 }
 
-// Every linked spin site holds the word the boot probe asks for: the
-// extension's instruction where it was confirmed, the linked form (the
-// fallback) elsewhere. Canary: `canary=spin-patch-skip` leaves every site
-// linked; on a CPU with any probed extension this test alone goes not ok.
+// Canary: `canary=spin-patch-skip` leaves every site linked; a probed extension makes this test fail.
 #[cfg(feature = "ktest")]
 azos_ktest::ktest! {
     fn spin_sites_patched() {
