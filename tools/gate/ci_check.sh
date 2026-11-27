@@ -15993,6 +15993,7 @@ host_job host_canary_row "lazy start: call does not wake canary" compmgr-tests c
 host_job host_canary_row "compmgr up: fixed budget canary" topology-tests compmgr-budget-canary compmgr_budget
 host_job host_canary_row "lazy start: clean end is final canary" compmgr-tests compmgr-lazy-final-canary clean_end_goes_dormant
 host_job host_canary_row "lazy start: started at load canary" compmgr-tests compmgr-lazy-eager-canary lazy_starts_on_first_call
+host_job host_canary_row "compmgr: scratch skip canary" compmgr-tests compmgr-scratch-skip-canary a_name_the_listing_cuts_refuses_the_scratch
 host_job lazy_host_canary_row "lazy start: class checked late canary" y lazy-unchecked-canary lazy_class_checked_in_admission
 host_job subdir_host_canary_row "fs: root reaches another scratch canary" y scratch-reach-canary root_misses_other_scratch
 host_job host_canary_row "topology: receives_dir skipped canary" topology-tests receives-dir-skipped-canary receives_dir_is_per_row

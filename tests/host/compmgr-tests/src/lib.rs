@@ -1,10 +1,151 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The tree and the failure contracts `COMPMGR.ELF` is built from, driven over a [`World`].
+//! The tree, the plan reader, the scratch and the failure contracts `COMPMGR.ELF`
+//! is built from, driven over a [`World`], a written view and an in-memory tree of files.
 
 #[allow(dead_code)]
 #[path = "../../../../userspace/services/compmgr/src/tree.rs"]
 pub mod tree;
+
+#[path = "../../../../userspace/services/compmgr/src/plan.rs"]
+pub mod plan;
+
+#[path = "../../../../userspace/services/compmgr/src/scratch.rs"]
+pub mod scratch;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../../../../crates/core/libsys/src/pure.rs"]
+mod libsys_pure;
+
+/// The part of `azos_libsys` the scratch calls: its pure name helper as
+/// shipped, and the directory calls over an in-memory tree of files.
+pub mod sys {
+    pub use crate::libsys_pure::name_beneath;
+    pub use azos_abi::syscall_nr::READDIR_NAME_BYTES;
+
+    pub mod targets {
+        pub struct Dir;
+    }
+
+    pub struct CapRef<'a, T>(core::marker::PhantomData<&'a T>);
+    impl<T> Clone for CapRef<'_, T> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+    impl<T> Copy for CapRef<'_, T> {}
+
+    pub mod fs {
+        use super::{targets::Dir, CapRef, READDIR_NAME_BYTES};
+        use azos_abi::call_error::FsError;
+        use std::cell::RefCell;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        /// The files beneath the manager's directory, by name (`true`: a
+        /// directory), and the faults a test injects.
+        #[derive(Default)]
+        pub struct Files {
+            pub nodes: BTreeMap<Vec<u8>, bool>,
+            pub no_own_dir: bool,
+            /// Names the listing cuts.
+            pub cut: BTreeSet<Vec<u8>>,
+            /// Names whose unlink or rmdir fails.
+            pub stuck: BTreeSet<Vec<u8>>,
+            pub reads: u32,
+        }
+
+        thread_local! {
+            pub static FILES: RefCell<Files> = RefCell::new(Files::default());
+        }
+
+        pub struct DirEntry {
+            pub is_dir: bool,
+            pub cut: bool,
+        }
+
+        fn key(name: &[u8]) -> Vec<u8> {
+            name[..name.iter().position(|&b| b == 0).expect("NUL-terminated")].to_vec()
+        }
+
+        fn parent(k: &[u8]) -> &[u8] {
+            k.iter().rposition(|&b| b == b'/').map_or(&[][..], |i| &k[..i])
+        }
+
+        pub fn own_dir() -> Result<CapRef<'static, Dir>, FsError> {
+            FILES.with(|f| if f.borrow().no_own_dir { Err(FsError::Denied) } else { Ok(CapRef(core::marker::PhantomData)) })
+        }
+
+        pub fn mkdir_at(_: CapRef<'_, Dir>, name: &[u8]) -> Result<(), FsError> {
+            let k = key(name);
+            FILES.with(|f| {
+                let mut f = f.borrow_mut();
+                let up = parent(&k);
+                if !up.is_empty() && f.nodes.get(up) != Some(&true) {
+                    return Err(FsError::NotFound);
+                }
+                if f.nodes.contains_key(&k) {
+                    return Err(FsError::Exists);
+                }
+                f.nodes.insert(k, true);
+                Ok(())
+            })
+        }
+
+        /// `.` and `..` first, then the children in name order.
+        pub fn readdir_at(
+            _: CapRef<'_, Dir>,
+            name: &[u8],
+            index: u32,
+            out: &mut [u8; READDIR_NAME_BYTES],
+        ) -> Result<Option<DirEntry>, FsError> {
+            let k = key(name);
+            FILES.with(|f| {
+                let mut f = f.borrow_mut();
+                f.reads += 1;
+                if f.nodes.get(&k) != Some(&true) {
+                    return Err(FsError::NotFound);
+                }
+                let mut list: Vec<(Vec<u8>, bool, bool)> = vec![(b".".to_vec(), true, false), (b"..".to_vec(), true, false)];
+                for (n, &d) in f.nodes.iter().filter(|(n, _)| parent(n) == k.as_slice()) {
+                    list.push((n[k.len() + 1..].to_vec(), d, f.cut.contains(n)));
+                }
+                let Some((leaf, is_dir, cut)) = list.into_iter().nth(index as usize) else { return Ok(None) };
+                let shown = if cut { &leaf[..leaf.len() / 2] } else { &leaf[..] };
+                out.fill(0);
+                out[..shown.len()].copy_from_slice(shown);
+                Ok(Some(DirEntry { is_dir, cut }))
+            })
+        }
+
+        fn remove(name: &[u8], dir: bool) -> Result<(), FsError> {
+            let k = key(name);
+            FILES.with(|f| {
+                let mut f = f.borrow_mut();
+                match f.nodes.get(&k) {
+                    None => return Err(FsError::NotFound),
+                    Some(&d) if d != dir => return Err(if d { FsError::IsDir } else { FsError::NotDir }),
+                    _ => {}
+                }
+                if f.stuck.contains(&k) {
+                    return Err(FsError::Busy);
+                }
+                if dir && f.nodes.keys().any(|n| parent(n) == k.as_slice()) {
+                    return Err(FsError::NotEmpty);
+                }
+                f.nodes.remove(&k);
+                Ok(())
+            })
+        }
+
+        pub fn rmdir_at(_: CapRef<'_, Dir>, name: &[u8]) -> Result<(), FsError> {
+            remove(name, true)
+        }
+
+        pub fn unlink_at(_: CapRef<'_, Dir>, name: &[u8]) -> Result<(), FsError> {
+            remove(name, false)
+        }
+    }
+}
 
 #[allow(dead_code)]
 #[path = "../../../../userspace/services/compmgr/src/contracts.rs"]
@@ -119,31 +260,37 @@ mod tests {
         load_plan(view, true, burst, w)
     }
 
+    /// One row a line; a trailing `unstartable` puts it among the rows the
+    /// kernel will not start.
     fn load_plan(view: &str, whole: bool, burst: u8, w: &mut World) -> Tree {
-        let rows: Vec<Row<'_>> = view
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| {
-                let f: Vec<&str> = l.split(' ').filter(|x| !x.is_empty()).collect();
-                let lazy = f.last() == Some(&"lazy");
-                let f = if lazy { &f[..f.len() - 1] } else { &f[..] };
-                if f.len() < 4 || f.len() > 5 {
-                    return Row { image: f.first().copied().unwrap_or("").as_bytes(), restart: b"", serves: b"", needs: b"", dir: b"", args: b"", lazy: false };
-                }
-                Row {
-                    image: f[0].as_bytes(),
-                    restart: f[1].as_bytes(),
-                    serves: f[2].as_bytes(),
-                    needs: f[3].as_bytes(),
-                    dir: f.get(4).copied().unwrap_or("").as_bytes(),
-                    args: b"",
-                    lazy,
-                }
-            })
-            .collect();
+        let (mut rows, mut unstartable) = (Vec::new(), Vec::new());
+        for l in view.lines().filter(|l| !l.trim().is_empty()) {
+            let f: Vec<&str> = l.split(' ').filter(|x| !x.is_empty()).collect();
+            match f.split_last() {
+                Some((&"unstartable", rest)) => unstartable.push(line_row(rest)),
+                _ => rows.push(line_row(&f)),
+            }
+        }
         let mut t = Tree::new(intensity(burst));
-        t.load(&rows, whole, w);
+        t.load_with(&rows, &unstartable, whole, w);
         t
+    }
+
+    fn line_row<'a>(f: &[&'a str]) -> Row<'a> {
+        let lazy = f.last() == Some(&"lazy");
+        let f = if lazy { &f[..f.len() - 1] } else { f };
+        if f.len() < 4 || f.len() > 5 {
+            return Row { image: f.first().copied().unwrap_or("").as_bytes(), restart: b"", serves: b"", needs: b"", dir: b"", args: b"", lazy: false };
+        }
+        Row {
+            image: f[0].as_bytes(),
+            restart: f[1].as_bytes(),
+            serves: f[2].as_bytes(),
+            needs: f[3].as_bytes(),
+            dir: f.get(4).copied().unwrap_or("").as_bytes(),
+            args: b"",
+            lazy,
+        }
     }
 
     fn order(t: &Tree) -> Vec<String> {
@@ -982,5 +1129,408 @@ mod tests {
         t.exit(tid, 7, &mut w);
         assert_eq!(t.state_of(b"LAZY.ELF"), Some(State::Down));
         assert_eq!(t.state_of(b"SH.ELF"), Some(State::Blocked));
+    }
+
+    // ── what the tree cannot start ──────────────────────────────────────────
+
+    /// A row the kernel cannot start (its image is not on the volume) is
+    /// recorded, and what needs it, directly or behind another row, is blocked.
+    ///
+    /// **Canary.** Treat an unstartable row as a row nobody listed: CLI and
+    /// DEEP start without their server.
+    #[test]
+    fn an_unstartable_server_blocks_what_needs_it() {
+        let mut w = World::new();
+        let mut t = load(
+            "SRV.ELF on-failure es - unstartable\nCLI.ELF on-failure ec es\nDEEP.ELF on-failure - ec\nOK.ELF on-failure - -\n",
+            3,
+            &mut w,
+        );
+        assert_eq!(t.len(), 3);
+        assert_eq!(w.count(EventKind::Unstartable, "SRV.ELF"), 1);
+        assert_eq!((w.count(EventKind::Blocked, "CLI.ELF"), w.count(EventKind::Blocked, "DEEP.ELF")), (1, 1));
+        t.start_all(&mut w);
+        assert_eq!(w.spawned_names(), ["OK.ELF"]);
+        assert_eq!(t.state_of(b"DEEP.ELF"), Some(State::Blocked));
+    }
+
+    /// A need only a refused row serves is never met: the dependent is
+    /// blocked, not started as if the endpoint were the kernel's.
+    #[test]
+    fn a_need_only_a_refused_row_serves_blocks_the_dependent() {
+        let mut w = World::new();
+        let mut t = load("SRV.ELF sometimes es -\nCLI.ELF on-failure - es,entropy\n", 3, &mut w);
+        assert_eq!(w.count(EventKind::ViewRejected, "SRV.ELF"), 1);
+        assert_eq!(w.count(EventKind::Blocked, "CLI.ELF"), 1);
+        t.start_all(&mut w);
+        assert!(w.spawned.is_empty());
+    }
+
+    #[test]
+    fn a_need_served_past_the_table_blocks_the_dependent() {
+        let mut w = World::new();
+        let mut view = String::from("CLI.ELF on-failure - elast\n");
+        for i in 0..MAX_COMPONENTS - 1 {
+            view.push_str(&format!("C{i}.ELF on-failure e{i} -\n"));
+        }
+        view.push_str("LAST.ELF on-failure elast -\n");
+        let mut t = load(&view, 3, &mut w);
+        assert_eq!(w.count(EventKind::ViewRejected, "LAST.ELF"), 1);
+        assert_eq!(w.count(EventKind::Blocked, "CLI.ELF"), 1);
+        t.start_all(&mut w);
+        assert_eq!(w.spawned.len(), MAX_COMPONENTS - 1);
+    }
+
+    /// The spawn path holds a 16-byte directory and a 12-byte image: a longer
+    /// image there is refused once at load, not at every spawn.
+    #[test]
+    fn an_image_too_long_for_its_directory_is_refused_at_load() {
+        let mut w = World::new();
+        let mut t = load(
+            "LONGIMAG1.ELF on-failure - - /pkg/ABCDEFGHIJK\nLONGIMAG.ELF on-failure - - /pkg/ABCDEFGHIJK\nLONGIMAG2.ELF on-failure - -\n",
+            3,
+            &mut w,
+        );
+        assert_eq!(w.count(EventKind::ViewRejected, "LONGIMAG1.ELF"), 1);
+        t.start_all(&mut w);
+        assert_eq!(w.spawned_names(), ["LONGIMAG.ELF", "LONGIMAG2.ELF"]);
+    }
+
+    /// A lazy row that ends for good is down, not exited: nothing wakes it, and
+    /// what calls it is stopped and blocked.
+    #[test]
+    fn a_lazy_row_that_ends_for_good_blocks_its_dependents() {
+        let mut w = World::new();
+        let mut t = load("LAZY.ELF no endpoint.lazy - lazy\nSH.ELF on-failure - endpoint.lazy\n", 3, &mut w);
+        t.start_all(&mut w);
+        assert!(t.wake(b"LAZY.ELF", &mut w));
+        t.tick(&mut w);
+        let (lazy, sh) = (w.tid_of("LAZY.ELF"), w.tid_of("SH.ELF"));
+        t.exit(lazy, 1, &mut w);
+        assert_eq!(t.state_of(b"LAZY.ELF"), Some(State::Down));
+        assert_eq!(t.state_of(b"SH.ELF"), Some(State::Blocked));
+        assert_eq!(w.stopped, [sh]);
+        assert!(!t.wake(b"LAZY.ELF", &mut w));
+    }
+
+    // ── the plan as the view gives it (`plan.rs`) ───────────────────────────
+
+    use crate::plan::{self, Plan};
+    use crate::scratch::List;
+    use azos_inspect::{Builder, Class, NodeId, Reader, Region, Writer};
+    use std::sync::atomic::AtomicU64;
+
+    struct ViewRow {
+        image: &'static str,
+        serves: &'static str,
+        needs: &'static str,
+        start: u64,
+        modules: Vec<String>,
+        row: Option<u64>,
+    }
+
+    fn view_row(image: &'static str, serves: &'static str, needs: &'static str, start: u64) -> ViewRow {
+        ViewRow { image, serves, needs, start, modules: Vec::new(), row: Some(7) }
+    }
+
+    fn text(b: &mut Builder<'_, '_>, d: NodeId, name: &str, s: &str) -> Result<NodeId, azos_inspect::Error> {
+        b.string(d, name, s.len().max(1), s)
+    }
+
+    /// The view `kernel/src/boot/inspect_views.rs` publishes: `components/`
+    /// with `rows` = `listed`, then `scratch/`.
+    fn write_view(rows: &[ViewRow], listed: u64, scratch: &[(&str, Option<&str>)]) -> Vec<AtomicU64> {
+        let v: Vec<AtomicU64> = (0..16384).map(|_| AtomicU64::new(0)).collect();
+        let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
+        w.rebuild(|b| {
+            let dir = b.dir(NodeId::ROOT, "components")?;
+            for (i, r) in rows.iter().enumerate() {
+                let d = b.dir(dir, &i.to_string())?;
+                text(b, d, "image", r.image)?;
+                text(b, d, "restart", "on-failure")?;
+                text(b, d, "serves", r.serves)?;
+                text(b, d, "needs", r.needs)?;
+                text(b, d, "dir", "")?;
+                if !r.modules.is_empty() {
+                    let m = b.dir(d, "modules")?;
+                    for (k, name) in r.modules.iter().enumerate() {
+                        text(b, m, &k.to_string(), name)?;
+                    }
+                }
+                b.u64(d, "start", r.start)?;
+                b.u64(d, "lazy", 0)?;
+                if let Some(n) = r.row {
+                    b.u64(d, "row", n)?;
+                }
+            }
+            let sd = b.dir(NodeId::ROOT, "scratch")?;
+            for (i, (image, path)) in scratch.iter().enumerate() {
+                let d = b.dir(sd, &i.to_string())?;
+                text(b, d, "image", image)?;
+                if let Some(p) = path {
+                    text(b, d, "path", p)?;
+                }
+            }
+            b.u64(sd, "rows", scratch.len() as u64)?;
+            b.u64(dir, "rows", listed)?;
+            Ok(())
+        })
+        .unwrap();
+        v
+    }
+
+    struct Read {
+        got: Result<(), azos_inspect::Error>,
+        plan: Box<Plan>,
+        notes: Vec<String>,
+    }
+
+    fn read_view(v: &[AtomicU64]) -> Read {
+        let r = Reader::open(Region::from_atomics(v), Class::Public).unwrap();
+        let (mut plan, mut scratch, mut notes) = (Box::new(Plan::EMPTY), Box::new(List::EMPTY), Vec::new());
+        let got = plan::read(&r, &mut plan, &mut scratch, &mut |image, why| {
+            notes.push(format!("{}: {}", String::from_utf8_lossy(image), String::from_utf8_lossy(why)))
+        });
+        Read { got, plan, notes }
+    }
+
+    /// The rows the kernel starts, and those it will not.
+    fn rows_of(plan: &Plan) -> (Vec<Row<'_>>, Vec<Row<'_>>) {
+        let (start, not): (Vec<_>, Vec<_>) = plan.rows[..plan.n].iter().flatten().partition(|p| p.start);
+        (start.into_iter().map(plan_row).collect(), not.into_iter().map(plan_row).collect())
+    }
+
+    fn plan_row(p: &crate::plan::PlanRow) -> Row<'_> {
+        Row {
+            image: p.image.as_bytes(),
+            restart: p.restart.as_bytes(),
+            serves: p.serves.as_bytes(),
+            needs: p.needs.as_bytes(),
+            dir: p.dir.as_bytes(),
+            args: p.modules.as_bytes(),
+            lazy: p.lazy,
+        }
+    }
+
+    /// The kernel marks a row whose image is not on the volume `start = 0`: the
+    /// plan keeps it, is whole, and the tree over it blocks what needs it.
+    ///
+    /// **Canary.** Drop a `start = 0` row in `plan::read`: the plan still reads
+    /// whole and CLI.ELF starts without its server.
+    #[test]
+    fn an_unstartable_row_stays_in_a_whole_plan() {
+        let v = write_view(&[view_row("SRV.ELF", "es", "-", 0), view_row("CLI.ELF", "-", "es", 1)], 2, &[]);
+        let r = read_view(&v);
+        assert_eq!(r.got, Ok(()));
+        assert!(r.plan.whole);
+        let starts: Vec<bool> = r.plan.rows[..r.plan.n].iter().flatten().map(|p| p.start).collect();
+        assert_eq!(starts, [false, true]);
+        let mut w = World::new();
+        let mut t = Tree::new(intensity(3));
+        let (rows, unstartable) = rows_of(&r.plan);
+        t.load_with(&rows, &unstartable, r.plan.whole, &mut w);
+        t.start_all(&mut w);
+        assert!(w.spawned.is_empty(), "{:?}", w.spawned);
+        assert_eq!((w.count(EventKind::Unstartable, "SRV.ELF"), w.count(EventKind::Blocked, "CLI.ELF")), (1, 1));
+        assert!(w.kinds(EventKind::ViewRejected).is_empty(), "the plan was whole");
+    }
+
+    /// A module list the server cannot be handed keeps the row, not started,
+    /// and says why; a list that fits is joined with spaces.
+    #[test]
+    fn a_module_list_too_long_is_kept_but_not_started() {
+        let over = azos_limits::LX_MODULES_PER_SERVER + 1;
+        let mut long = view_row("LX.ELF", "elx", "-", 1);
+        long.modules = (0..over).map(|i| format!("M{i}.KO")).collect();
+        let mut two = view_row("LX2.ELF", "-", "-", 1);
+        two.modules = vec!["A.KO".into(), "B.KO".into()];
+        let rows = if azos_limits::LX_MODULES_PER_SERVER >= 2 { vec![long, two] } else { vec![long] };
+        let v = write_view(&rows, rows.len() as u64, &[]);
+        let r = read_view(&v);
+        assert_eq!(r.got, Ok(()));
+        assert!(r.plan.whole);
+        let lx = r.plan.rows[0].unwrap();
+        assert!(!lx.start);
+        assert_eq!(r.notes, ["LX.ELF: module list longer than LX_MODULES_PER_SERVER: not started"]);
+        if r.plan.n == 2 {
+            assert_eq!(r.plan.rows[1].unwrap().modules.as_bytes(), b"A.KO B.KO");
+        }
+    }
+
+    /// The row index names the row a lazy wake is for: a row without one is no
+    /// plan, not row 0.
+    #[test]
+    fn a_row_without_its_index_is_no_plan() {
+        let mut row = view_row("A.ELF", "-", "-", 1);
+        row.row = None;
+        assert_eq!(read_view(&write_view(&[row], 1, &[])).got, Err(azos_inspect::Error::Corrupt));
+        let mut row = view_row("A.ELF", "-", "-", 1);
+        row.row = Some(u64::from(u32::MAX) + 1);
+        assert_eq!(read_view(&write_view(&[row], 1, &[])).got, Err(azos_inspect::Error::Corrupt));
+    }
+
+    /// A scratch the manager cannot keep is one it never empties: the plan is
+    /// cut and the row named.
+    #[test]
+    fn a_scratch_not_kept_cuts_the_plan() {
+        let rows = [view_row("A.ELF", "-", "-", 1), view_row("B.ELF", "-", "-", 1)];
+        let r = read_view(&write_view(&rows, 2, &[("A.ELF", Some("/tmp/a")), ("B.ELF", None)]));
+        assert_eq!(r.got, Ok(()));
+        assert!(!r.plan.whole);
+        assert_eq!(r.notes, ["B.ELF: scratch not kept: it is never emptied"]);
+        let r = read_view(&write_view(&rows, 2, &[("A.ELF", Some("/tmp/a")), ("B.ELF", Some("/tmp/b"))]));
+        assert!(r.plan.whole && r.notes.is_empty());
+    }
+
+    #[test]
+    fn a_plan_with_fewer_rows_than_listed_is_not_whole() {
+        let r = read_view(&write_view(&[view_row("A.ELF", "-", "-", 1)], 2, &[]));
+        assert_eq!(r.got, Ok(()));
+        assert!(!r.plan.whole);
+    }
+
+    // ── each row's scratch (`scratch.rs`) ───────────────────────────────────
+
+    use crate::scratch::Scratch;
+    use crate::sys::fs::{Files, FILES};
+    use azos_abi::call_error::FsError;
+
+    /// The manager's directory holds `paths` (a trailing `/` is a directory).
+    fn files(paths: &[&str], set: impl FnOnce(&mut Files)) {
+        FILES.with(|f| {
+            let mut f = f.borrow_mut();
+            *f = Files::default();
+            for p in paths {
+                f.nodes.insert(p.trim_end_matches('/').as_bytes().to_vec(), p.ends_with('/'));
+            }
+            set(&mut f);
+        });
+    }
+
+    fn left() -> Vec<String> {
+        FILES.with(|f| f.borrow().nodes.keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect())
+    }
+
+    fn list(rows: &[(&str, &str)]) -> List {
+        let mut l = List::EMPTY;
+        for (i, (image, path)) in rows.iter().enumerate() {
+            l.rows[i] = Scratch::new(image.as_bytes(), path.as_bytes());
+        }
+        l
+    }
+
+    /// Every level is emptied, however deep, and the directory stays.
+    ///
+    /// **Canary.** Give `empty` back a depth bound of 6: `x` below eight
+    /// levels survives.
+    #[test]
+    fn fresh_empties_every_level() {
+        files(&["c/", "c/top", "c/a/", "c/a/b/", "c/a/b/c/", "c/a/b/c/d/", "c/a/b/c/d/e/", "c/a/b/c/d/e/f/", "c/a/b/c/d/e/f/g/", "c/a/b/c/d/e/f/g/x", "c/z/", "c/z/y"], |_| {});
+        assert_eq!(list(&[("C.ELF", "/tmp/c")]).fresh(b"C.ELF"), Ok(()));
+        assert_eq!(left(), ["c"]);
+    }
+
+    /// Names as long as tmpfs takes, three deep, are removed: only the
+    /// tree's path limit bounds a name, not a smaller one of the manager's.
+    #[test]
+    fn long_names_at_every_level_are_emptied() {
+        let n = "n".repeat(63);
+        let (one, two) = (format!("c/{n}"), format!("c/{n}/{n}"));
+        let (three, file) = (format!("{two}/{n}"), format!("{two}/{n}/f"));
+        let dirs = [format!("{one}/"), format!("{two}/"), format!("{three}/")];
+        let mut paths = vec!["c/"];
+        paths.extend(dirs.iter().map(String::as_str));
+        paths.push(&file);
+        files(&paths, |_| {});
+        assert_eq!(list(&[("SH.ELF", "/tmp/c")]).fresh(b"SH.ELF"), Ok(()));
+        assert_eq!(left(), ["c"]);
+    }
+
+    /// A scratch as full as tmpfs can hold, in the costliest shape (only
+    /// directories, part of them a chain), is emptied in one start.
+    #[test]
+    fn a_full_tmpfs_is_emptied_in_one_start() {
+        let total = azos_limits::TMPFS_MAX_FILES - 1;
+        let chain = total.min(100) / 2;
+        let mut owned = Vec::new();
+        let mut at = String::from("c");
+        for _ in 0..chain {
+            at.push_str("/d");
+            owned.push(format!("{at}/"));
+        }
+        for i in 0..total - chain {
+            owned.push(format!("c/e{i}/"));
+        }
+        let mut paths = vec!["c/"];
+        paths.extend(owned.iter().map(String::as_str));
+        files(&paths, |_| {});
+        assert_eq!(list(&[("C.ELF", "/tmp/c")]).fresh(b"C.ELF"), Ok(()));
+        assert_eq!(left(), ["c"]);
+    }
+
+    #[test]
+    fn fresh_makes_a_missing_scratch_and_leaves_other_rows_alone() {
+        files(&["d/", "d/keep"], |_| {});
+        let l = list(&[("C.ELF", "/tmp/c"), ("D.ELF", "/tmp/d")]);
+        assert_eq!(l.fresh(b"C.ELF"), Ok(()));
+        assert_eq!(l.fresh(b"NONE.ELF"), Ok(()), "a row with no scratch");
+        assert_eq!(left(), ["c", "d", "d/keep"]);
+    }
+
+    /// An entry the listing cuts cannot be named, so cannot be removed: the
+    /// scratch is refused, not handed over with it inside.
+    ///
+    /// **Canary** `compmgr-scratch-skip-canary`: the entry is passed over and
+    /// the start goes ahead.
+    #[test]
+    fn a_name_the_listing_cuts_refuses_the_scratch() {
+        files(&["c/", "c/a/", "c/a/planted"], |f| {
+            f.cut.insert(b"c/a/planted".to_vec());
+        });
+        assert_eq!(list(&[("C.ELF", "/tmp/c")]).fresh(b"C.ELF"), Err(FsError::NameTooLong));
+        assert!(left().contains(&"c/a/planted".to_string()));
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_removed_refuses_the_scratch() {
+        files(&["c/", "c/a/", "c/a/f"], |f| {
+            f.stuck.insert(b"c/a/f".to_vec());
+        });
+        assert_eq!(list(&[("C.ELF", "/tmp/c")]).fresh(b"C.ELF"), Err(FsError::Busy));
+        files(&["c/", "c/a/", "c/a/f"], |f| {
+            f.stuck.insert(b"c/a".to_vec());
+        });
+        assert_eq!(list(&[("C.ELF", "/tmp/c")]).fresh(b"C.ELF"), Err(FsError::Busy));
+    }
+
+    /// A scratch too big to empty in the work one start may take is refused.
+    #[test]
+    fn the_work_of_one_emptying_is_bounded() {
+        let names: Vec<String> = (0..5000).map(|i| format!("c/f{i}")).collect();
+        let mut paths = vec!["c/"];
+        paths.extend(names.iter().map(String::as_str));
+        files(&paths, |_| {});
+        assert_eq!(list(&[("C.ELF", "/tmp/c")]).fresh(b"C.ELF"), Err(FsError::NotEmpty));
+        assert!(FILES.with(|f| f.borrow().reads) < 5000);
+    }
+
+    #[test]
+    fn a_scratch_not_beneath_the_managers_directory_is_refused() {
+        files(&[], |_| {});
+        for path in ["/etc/c", "/tmp", "/tmpc"] {
+            assert_eq!(list(&[("C.ELF", path)]).fresh(b"C.ELF"), Err(FsError::Denied), "{path}");
+        }
+        files(&[], |f| f.no_own_dir = true);
+        assert_eq!(list(&[("C.ELF", "/tmp/c")]).fresh(b"C.ELF"), Err(FsError::Denied));
+    }
+
+    #[test]
+    fn make_all_names_each_scratch_it_could_not_make() {
+        files(&["b/"], |_| {});
+        let mut refused = Vec::new();
+        list(&[("A.ELF", "/tmp/q/a"), ("B.ELF", "/tmp/b"), ("C.ELF", "/tmp/c")])
+            .make_all(|image, e| refused.push((String::from_utf8_lossy(image).into_owned(), e)));
+        assert_eq!(refused, [("A.ELF".to_string(), FsError::NotFound)]);
+        assert_eq!(left(), ["b", "c"]);
     }
 }

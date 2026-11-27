@@ -20,6 +20,8 @@ azos_login = { path = "../../../userspace/lib/login" }
 azos_decisions = { path = "../../../userspace/lib/decisions" }
 azos_packages = { path = "../../../userspace/lib/packages" }
 azos_compositor = { path = "../../../userspace/lib/compositor" }
+azos_inspect = { path = "../../../crates/core/inspect" }
+azos_inspect_lib = { path = "../../../userspace/lib/inspect" }
 
 [features]
 # Host canary, never in a real build: the manager drops the arguments a row
@@ -30,6 +32,9 @@ compmgr-args-canary = []
 compmgr-lazy-nowake-canary = []
 compmgr-lazy-final-canary = []
 compmgr-lazy-eager-canary = []
+# Host canary (`a_name_the_listing_cuts_refuses_the_scratch`): an entry the
+# scratch cannot name is passed over, so a start finds what the run before left.
+compmgr-scratch-skip-canary = []
 
 [profile.release]
 overflow-checks = true

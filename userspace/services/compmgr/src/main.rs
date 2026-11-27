@@ -7,6 +7,7 @@
 #![no_main]
 
 mod contracts;
+mod plan;
 mod request;
 mod scratch;
 mod tree;
@@ -14,8 +15,9 @@ mod tree;
 use azos_idl::OnFailure;
 use azos_libsys as sys;
 use core::fmt::Write as _;
-use azos_inspect_lib::{str_in, u64_in, Error, Inspector, NodeId, Reader, Source, Str, Value};
-use tree::{Event, EventKind, Host, Intensity, Row, Tree, ARGS_MAX, DIR_MAX, MAX_COMPONENTS, NAME_MAX};
+use azos_inspect_lib::{Error, Inspector, Source};
+use plan::Plan;
+use tree::{Event, EventKind, Host, Intensity, Row, Tree, ARGS_MAX, DIR_MAX, FAT_DIR, MAX_COMPONENTS, NAME_MAX, PATH_MAX};
 
 /// How long the loop sleeps when no restart is due: the latency of noticing
 /// a child's end.
@@ -25,8 +27,6 @@ const COOLDOWN_NS: u64 = 1_000_000_000;
 /// The exit code when the plan cannot be read (sysexits `EX_NOINPUT`); a
 /// panic exits with 70.
 const NO_VIEW_EXIT: i32 = 66;
-/// A directory, "/", an 8.3 name and the NUL.
-const PATH_MAX: usize = tree::DIR_MAX + 1 + 12 + 1;
 
 /// A child the manager started: the tree's name for it, the handle to its
 /// Domain, whether the port reports its end, its component's image name, and
@@ -139,147 +139,30 @@ impl Kernel {
     }
 }
 
-/// One row of the plan, copied out of the tree.
-#[derive(Clone, Copy)]
-struct PlanRow {
-    image: Str,
-    restart: Str,
-    serves: Str,
-    needs: Str,
-    dir: Str,
-    modules: Args,
-    /// The row's number in the topology: what a wake event names.
-    row: u32,
-    lazy: bool,
-}
-
-/// A row's arguments as the manager passes them: the `modules/<n>` strings of
-/// its component, space separated.
-#[derive(Clone, Copy)]
-struct Args {
-    b: [u8; ARGS_MAX],
-    n: usize,
-}
-
-impl Args {
-    const EMPTY: Args = Args { b: [0; ARGS_MAX], n: 0 };
-
-    fn as_bytes(&self) -> &[u8] {
-        &self.b[..self.n]
-    }
-}
-
-/// The module list of the component at `dir`, or `None` when it is longer than
-/// a server is handed (Kconfig `LX_MODULES_PER_SERVER`): such a row is not
-/// started, rather than started with part of its list.
-fn read_modules(r: &Reader<'_>, dir: NodeId) -> Result<Option<Args>, Error> {
-    let mut a = Args::EMPTY;
-    for i in 0..=azos_limits::LX_MODULES_PER_SERVER {
-        let mut path = Line::new();
-        path.put(b"modules/");
-        path.num(i as i64);
-        let Some(m) = str_in(r, dir, core::str::from_utf8(path.bytes()).unwrap_or(""))? else { return Ok(Some(a)) };
-        let m = m.as_bytes();
-        let sep = usize::from(a.n != 0);
-        if i == azos_limits::LX_MODULES_PER_SERVER || a.n + sep + m.len() > ARGS_MAX {
-            return Ok(None);
-        }
-        if sep == 1 {
-            a.b[a.n] = b' ';
-        }
-        a.b[a.n + sep..a.n + sep + m.len()].copy_from_slice(m);
-        a.n += sep + m.len();
-    }
-    Ok(Some(a))
-}
-
-/// The plan as read: its rows, and whether it was whole.
-struct Plan {
-    rows: [Option<PlanRow>; MAX_COMPONENTS],
-    n: usize,
-    whole: bool,
-}
-
-impl Plan {
-    fn any_lazy(&self) -> bool {
-        self.rows[..self.n].iter().flatten().any(|r| r.lazy)
-    }
-}
-
-/// The startable components of the plan (`components/` of the view its row
-/// grants, `MemObj inspect.components`), in order; `whole`
-/// when `rows` says every component is there; and every row's private
-/// scratch (`scratch/`). A view that cannot be mapped or read is no plan, not
-/// an empty one: the error.
+/// The plan of the view its row grants, and every row's private scratch. A
+/// view that cannot be mapped or read is no plan, not an empty one: the error.
 fn read_plan(plan: &mut Plan, scratch: &mut scratch::List) -> Result<(), NoPlan> {
     let public = sys::inspect_map(azos_abi::cap::SHM_INSPECT_COMPONENTS).map_err(NoPlan::Map)?;
     // SAFETY: the mapping lives as long as the task, read-only, and the kernel
     // writes the region only with aligned 64-bit stores.
     let mut view = unsafe { Inspector::from_mapped(public, None) }.map_err(NoPlan::Tree)?;
-    view.with(Source::Public, |r| {
-        plan.n = 0;
-        plan.whole = false;
-        if let Some(sd) = r.lookup("scratch")? {
-            let mut k = 0usize;
-            let mut err = None;
-            r.children(sd, &mut |info, v| {
-                if !matches!(v, Value::Dir) || err.is_some() || k == scratch.rows.len() {
-                    return;
-                }
-                match (str_in(r, info.id, "image"), str_in(r, info.id, "path")) {
-                    (Ok(Some(image)), Ok(Some(path))) => {
-                        scratch.rows[k] = scratch::Scratch::new(image.as_bytes(), path.as_bytes());
-                        k += usize::from(scratch.rows[k].is_some());
-                    }
-                    (Err(e), _) | (_, Err(e)) => err = Some(e),
-                    _ => {}
-                }
-            })?;
-            if let Some(e) = err {
-                return Err(e);
-            }
-        }
-        let Some(dir) = r.lookup("components")? else { return Ok(()) };
-        let (mut listed, mut over, mut err) = (0u64, false, None);
-        r.children(dir, &mut |info, v| {
-            if !matches!(v, Value::Dir) || err.is_some() {
-                return;
-            }
-            listed += 1;
-            let row = (|| {
-                if u64_in(r, info.id, "start")? != Some(1) {
-                    return Ok(None);
-                }
-                let s = |p| str_in(r, info.id, p).map(|v| v.unwrap_or(Str::EMPTY));
-                let Some(modules) = read_modules(r, info.id)? else {
-                    let mut l = Line::new();
-                    l.put(b"[compmgr] ");
-                    l.put(s("image")?.as_bytes());
-                    l.put(b": module list longer than LX_MODULES_PER_SERVER: not started\n");
-                    let _ = sys::console_write(sys::STDOUT, l.bytes());
-                    return Ok(None);
-                };
-                let lazy = u64_in(r, info.id, "lazy")? == Some(1);
-                Ok(Some(PlanRow { image: s("image")?, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, modules, row: u64_in(r, info.id, "row")?.unwrap_or(0) as u32, lazy }))
-            })();
-            match row {
-                Ok(Some(row)) if plan.n < MAX_COMPONENTS => {
-                    plan.rows[plan.n] = Some(row);
-                    plan.n += 1;
-                }
-                // Past the table: the tree records it as a row it skipped.
-                Ok(Some(_)) => over = true,
-                Ok(None) => {}
-                Err(e) => err = Some(e),
-            }
-        })?;
-        if let Some(e) = err {
-            return Err(e);
-        }
-        plan.whole = !over && u64_in(r, dir, "rows")? == Some(listed);
-        Ok(())
-    })
-    .map_err(NoPlan::Tree)
+    view.with(Source::Public, |r| plan::read(r, plan, scratch, &mut |image, why| note(image, why, None)))
+        .map_err(NoPlan::Tree)
+}
+
+/// `[compmgr] <image>: <why>`, with the error code when there is one.
+fn note(image: &[u8], why: &[u8], code: Option<i64>) {
+    let mut l = Line::new();
+    l.put(b"[compmgr] ");
+    l.put(image);
+    l.put(b": ");
+    l.put(why);
+    if let Some(c) = code {
+        l.put(b" code=");
+        l.num(c);
+    }
+    l.put(b"\n");
+    let _ = sys::console_write(sys::STDOUT, l.bytes());
 }
 
 /// Why there is no plan: the view region was not mapped (the errno), or its
@@ -299,7 +182,7 @@ const _: () = assert!(
 impl Host for Kernel {
     fn spawn(&mut self, dir: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
         let mut path = [0u8; PATH_MAX];
-        let dir: &[u8] = if dir.is_empty() { b"/fat" } else { dir };
+        let dir: &[u8] = if dir.is_empty() { FAT_DIR } else { dir };
         let n = dir.len() + 1 + image.len();
         if n + 1 > PATH_MAX {
             return Err(-(sys::Status::Invalid as i32));
@@ -315,7 +198,7 @@ impl Host for Kernel {
             (req.argv_ptr, req.argv_bytes, req.argc) = (argv.as_ptr() as u64, bytes, argc);
         }
         let launch = sys::domain::launch_for(image).map_err(|e| -i32::from(e.code()))?;
-        self.scratch.fresh(image);
+        self.scratch.fresh(image).map_err(|e| -i32::from(e.code()))?;
         match sys::domain::spawn(launch, &path[..n + 1], Some(&mut req)) {
             Ok(child) => {
                 self.hold(child.id, image, child.task);
@@ -351,6 +234,7 @@ impl Host for Kernel {
             EventKind::ViewRejected => b"view-rejected",
             EventKind::Wake => b"wake",
             EventKind::Dormant => b"dormant",
+            EventKind::Unstartable => b"unstartable",
         };
         let mut line = Line::new();
         line.put(b"[compmgr] ");
@@ -443,7 +327,7 @@ static TREE: sys::Lock<Tree> = sys::Lock::new(Tree::new(Intensity {
 
 /// The plan as read: a static, as the tree is (its rows are 24 copies of five
 /// strings, more than a ring-3 stack holds).
-static PLAN: sys::Lock<Plan> = sys::Lock::new(Plan { rows: [None; MAX_COMPONENTS], n: 0, whole: false });
+static PLAN: sys::Lock<Plan> = sys::Lock::new(Plan::EMPTY);
 
 /// The manager's handles: a static, as the tree is (two per component).
 static HOST: sys::Lock<Kernel> = sys::Lock::new(Kernel::new());
@@ -469,9 +353,13 @@ fn main() -> ! {
         let _ = sys::console_write(sys::STDOUT, line.bytes());
         sys::exit(NO_VIEW_EXIT);
     }
-    host.scratch.make_all();
+    host.scratch.make_all(|image, e| note(image, b"scratch not made", Some(-i64::from(e.code()))));
+    // The rows the kernel starts first, then the ones it will not.
     let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", args: b"", lazy: false }; MAX_COMPONENTS];
-    for (r, p) in rows.iter_mut().zip(plan.rows.iter().flatten()) {
+    let listed = || plan.rows[..plan.n].iter().flatten();
+    let startable = listed().filter(|p| p.start).count();
+    let ordered = listed().filter(|p| p.start).chain(listed().filter(|p| !p.start));
+    for (r, p) in rows.iter_mut().zip(ordered) {
         *r = Row {
             image: p.image.as_bytes(),
             restart: p.restart.as_bytes(),
@@ -487,7 +375,8 @@ fn main() -> ! {
     if plan.any_lazy() {
         host.bind_lazy();
     }
-    tree.load(&rows[..plan.n], plan.whole, host);
+    let (rows, unstartable) = rows[..plan.n].split_at(startable);
+    tree.load_with(rows, unstartable, plan.whole, host);
     tree.start_all(host);
     let mut woke = None;
     loop {

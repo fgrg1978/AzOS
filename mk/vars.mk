@@ -156,7 +156,7 @@ NAMESD_SRC     := $(NAMESD_DIR)/src/main.rs $(NAMESD_DIR)/src/service.rs $(NAMES
 COMPMGR_DIR   := userspace/services/compmgr
 COMPMGR_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/compmgr
 COMPMGR_ELF   := $(OUT_BUILD)/compmgr.elf
-COMPMGR_SRC   := $(COMPMGR_DIR)/src/main.rs $(COMPMGR_DIR)/src/tree.rs $(COMPMGR_DIR)/src/contracts.rs $(COMPMGR_DIR)/Cargo.toml \
+COMPMGR_SRC   := $(wildcard $(COMPMGR_DIR)/src/*.rs) $(COMPMGR_DIR)/Cargo.toml \
                  $(NAMES_LIB_SRC) $(TERM_LIB_SRC) $(LOGIN_LIB_SRC) $(DECISIONS_LIB_SRC) $(PACKAGES_LIB_SRC)
 TOOLBOX_DIR   := userspace/services/toolbox
 TOOLBOX_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/toolbox
