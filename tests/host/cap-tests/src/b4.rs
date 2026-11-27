@@ -138,3 +138,36 @@ fn a_declassify_warrant_cannot_be_copied_or_derived() {
     assert!(r.is_err(), "a self-issued declassify warrant was minted");
     assert_eq!(t.free_caveat_blocks(), held, "and nothing leaked");
 }
+
+/// A warrant whose parent is revoked, before the sweep frees it, or past its
+/// deadline lowers nothing, while one under a live parent still does.
+/// **Canary.** Drop the `usable` test in `take_declassify`: `Some`, red.
+#[test]
+fn a_revoked_or_expired_declassify_warrant_lowers_nothing() {
+    let _g = wguard();
+    let (a, b, c) = (wtask(44), wtask(45), wtask(46));
+    let (gone, kept) = (root(&a, CapPerms::RW_DELEGATE, 5), root(&a, CapPerms::RW_DELEGATE, 6));
+    let parent_of = |r| warrant(&b, dup(&a, &b, r).unwrap()).parent;
+    let ticket = |parent, expiry_ns| {
+        let w = Warrant { parent, expiry_ns, caveats: cav(&[(caveat::DECLASSIFY, LABEL_AGENT as u64)]), ..Warrant::ROOT };
+        root_with(&c, CapPerms::RW_DELEGATE, 7, w)
+    };
+    let (orphan, live) = (ticket(parent_of(gone), 0), ticket(parent_of(kept), 0));
+    let take = |h| cap_store::with_table(c.tid, |t| t.take_declassify(h, LABEL_AGENT)).unwrap();
+
+    cap_store::with_table(a.tid, |t| {
+        assert!(t.revoke_raw(gone));
+        assert!(crate::cap::sweep_take());
+    })
+    .unwrap();
+    assert_eq!(take(orphan), None, "the parent is revoked");
+    assert_eq!(take(live), Some(LABEL_AGENT), "a live parent refuses nothing");
+    crate::cap::sweep_owed();
+    cap_store::sweep();
+
+    let (late, early) = (ticket(0, 1000), ticket(0, 1000));
+    NOW.store(999, Ordering::SeqCst);
+    assert_eq!(take(early), Some(LABEL_AGENT), "before the deadline");
+    NOW.store(1000, Ordering::SeqCst);
+    assert_eq!(take(late), None, "at the deadline");
+}

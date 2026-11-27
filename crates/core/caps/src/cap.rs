@@ -2582,16 +2582,19 @@ impl CapTable {
     /// Everything `khost::admit` reads of the endpoint capability `handle`
     /// names, from one load of its slot word: the rights, the extension word,
     /// the op mask ([`hosted_op_mask`](Self::hosted_op_mask)) and whether the
-    /// warrant has a gate. `None` for a handle that is not live. The slot is
-    /// looked up once, where the three reads it replaces looked it up three
-    /// times.
+    /// warrant has a gate. `None` for a handle that is not live or whose
+    /// delegation chain is revoked, as [`resolve`](Self::resolve) refuses it.
     #[inline(always)]
     pub fn hosted_view(&self, handle: CapHandle) -> Option<HostedView> {
         use core::sync::atomic::{fence, Ordering};
         let i = handle.slot() as usize;
         let cell = azos_limits::nospec::get(&self.slots, i)?;
+        let revoking = revocation_in_flight();
         let w = cell.word();
         if !CapSlotCell::w_occupied(w) || CapSlotCell::w_generation(w) != handle.generation() {
+            return None;
+        }
+        if revoking && !self.chain_alive(i, w) {
             return None;
         }
         let gated = CapSlotCell::w_expires(w);
@@ -3599,17 +3602,20 @@ impl CapTable {
     /// is `from` (`from & !bits` is the label it goes out with). Recorded as
     /// `Rule::Declassify`, verdict Admit, subject the table's domain (as the
     /// rule's table row says), numbers `[from, to, handle]`.
-    /// `None`: no such warrant, it was spent already, or the message has none
-    /// of the bits it names (then it is not spent); the message keeps its
-    /// label. One load and a flag test for a slot with no caveat.
+    /// `None`: no such warrant, it was spent already, it expired, its chain is
+    /// revoked, or the message has none of the bits it names (then it is not
+    /// spent); the message keeps its label. One load and a flag test for a
+    /// slot with no caveat.
     pub fn take_declassify(&self, handle: CapHandle, from: u32) -> Option<u32> {
         use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
         let i = handle.slot() as usize;
         let cell = azos_limits::nospec::get(&self.slots, i)?;
+        let revoking = revocation_in_flight();
         let w = cell.word();
         if !CapSlotCell::w_occupied(w)
             || CapSlotCell::w_generation(w) != handle.generation()
             || !CapSlotCell::w_expires(w)
+            || !self.usable(i, w, revoking)
         {
             return None;
         }

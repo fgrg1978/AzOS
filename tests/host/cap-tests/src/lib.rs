@@ -309,7 +309,6 @@ mod cap_store_tests {
     }
 
     // REQ-002
-
     #[test]
     fn revoking_a_capability_revokes_what_was_derived_from_it_and_keeps_it() {
         let _g = guard();
@@ -1229,6 +1228,33 @@ mod cap_store_tests {
         assert!(cap_store::get(c.tid, ch(c1), CapPerms::READ).is_err());
         let wd = cap_store::slot_word(tb(&d), live_child);
         assert_eq!(crate::cap::CapTable::word_grants(wd, live_child, ty::PORT, CapPerms::READ), Some(6));
+    }
+
+    /// A hosted call refuses an ungated capability whose parent is revoked, before the sweep frees it.
+    #[test]
+    fn a_hosted_view_of_a_revoked_chain_is_refused_before_the_sweep() {
+        let _g = wguard();
+        let (a, b, d) = (wtask(44), wtask(45), wtask(47));
+        let r = root(&a, CapPerms::RW_DELEGATE, 5);
+        let other = root(&a, CapPerms::RW_DELEGATE, 6);
+        let b1 = dup(&a, &b, r).unwrap();
+        let live_child = dup(&a, &d, other).unwrap();
+        let view = |t: &Task, h| cap_store::with_table(t.tid, |tb| tb.hosted_view(h).map(|v| v.gated)).unwrap();
+        assert_eq!(view(&b, b1), Some(false), "an ungated child is visible before the revoke");
+
+        cap_store::with_table(a.tid, |t| {
+            assert!(t.revoke_raw(r));
+            assert!(crate::cap::sweep_take());
+        })
+        .unwrap();
+        assert_eq!(cap_store::occupied(b.tid), 1, "nothing swept yet");
+        assert_eq!(view(&b, b1), None, "the child of a revoked parent is refused");
+        assert_eq!(view(&d, live_child), Some(false), "a live ancestor refuses nothing");
+
+        crate::cap::sweep_owed();
+        cap_store::sweep();
+        assert!(!crate::cap::revocation_in_flight());
+        assert_eq!(view(&b, b1), None);
     }
 
     /// `WARRANT_DEPTH_MAX` links is walked to its root while another revocation is in flight.
