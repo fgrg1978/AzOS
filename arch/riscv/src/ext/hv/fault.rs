@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A guest page fault (cause 20, 21 or 23) is a G-stage refusal: GPA is `htval << 2` plus the low two bits of `stval`.
-//! `htinst` is the faulting load or store already decoded, so MMIO emulation does not fetch the guest instruction.
+//! `htinst` is the faulting load or store already decoded. A hart that writes 0 there is read for the instruction by the vCPU entry, which hands it back here as [`htinst_of`].
 
 use super::csr::{self, SCAUSE_INTERRUPT};
 use super::gstage::Access;
@@ -31,7 +31,7 @@ pub enum MemKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultInsn {
-    /// `htinst` is 0: the hardware gave nothing. Fetch the instruction.
+    /// `htinst` is 0 and the entry could not supply the instruction either: unreadable, or not an integer load or store.
     NoInfo,
     Mem(MemOp),
     /// VS-stage page-walk read, or its A/D update (`write`): the guest page table sits in unmapped guest memory.
@@ -92,6 +92,69 @@ pub const fn decode_htinst(htinst: u64) -> FaultInsn {
         _ => return FaultInsn::Other(htinst),
     };
     FaultInsn::Mem(MemOp { kind, width, signed, fp, rd, rs2, insn_len, addr_offset })
+}
+
+const fn rvc_reg(c: u32, lo: u32) -> u32 {
+    8 + ((c >> lo) & 7)
+}
+
+const fn load_word(imm: u32, rs1: u32, funct3: u32, rd: u32) -> u32 {
+    imm << 20 | rs1 << 15 | funct3 << 12 | rd << 7 | 0x03
+}
+
+const fn store_word(imm: u32, rs2: u32, rs1: u32, funct3: u32) -> u32 {
+    (imm >> 5) << 25 | rs2 << 20 | rs1 << 15 | funct3 << 12 | (imm & 0x1F) << 7 | 0x23
+}
+
+/// The 32-bit instruction a compressed integer load or store (`c.lw`, `c.ld`, `c.sw`, `c.sd` and their `sp` forms) stands for.
+pub const fn expand_compressed(half: u16) -> Option<u32> {
+    let c = half as u32;
+    let (quadrant, funct3) = (c & 3, c >> 13);
+    let wide = funct3 & 1 != 0;
+    let f3 = if wide { 3 } else { 2 };
+    match (quadrant, funct3) {
+        (0, 2 | 3) => {
+            let imm = if wide { (c >> 5 & 3) << 6 } else { (c >> 6 & 1) << 2 | (c >> 5 & 1) << 6 };
+            Some(load_word((c >> 10 & 7) << 3 | imm, rvc_reg(c, 7), f3, rvc_reg(c, 2)))
+        }
+        (0, 6 | 7) => {
+            let imm = if wide { (c >> 5 & 3) << 6 } else { (c >> 6 & 1) << 2 | (c >> 5 & 1) << 6 };
+            Some(store_word((c >> 10 & 7) << 3 | imm, rvc_reg(c, 2), rvc_reg(c, 7), f3))
+        }
+        (2, 2 | 3) => {
+            let rd = c >> 7 & 31;
+            if rd == 0 {
+                return None;
+            }
+            let imm = (c >> 12 & 1) << 5
+                | if wide { (c >> 5 & 3) << 3 | (c >> 2 & 7) << 6 } else { (c >> 4 & 7) << 2 | (c >> 2 & 3) << 6 };
+            Some(load_word(imm, 2, f3, rd))
+        }
+        (2, 6 | 7) => {
+            let imm = if wide { (c >> 10 & 7) << 3 | (c >> 7 & 7) << 6 } else { (c >> 9 & 15) << 2 | (c >> 7 & 3) << 6 };
+            Some(store_word(imm, c >> 2 & 31, 2, f3))
+        }
+        _ => None,
+    }
+}
+
+/// What a hart that fills `htinst` would have written for the guest instruction `insn` (a compressed one has its upper half 0): the instruction with its immediate and address-offset fields cleared and, if it was compressed, its expansion with bit 1 clear. 0 for anything but an integer load or store.
+pub const fn htinst_of(insn: u32) -> u64 {
+    let (word, compressed) = if insn & 3 == 3 {
+        (insn, false)
+    } else {
+        match expand_compressed(insn as u16) {
+            Some(w) => (w, true),
+            None => return 0,
+        }
+    };
+    let blank = match word & 0x7F {
+        0x03 => 0xFFF << 20 | 0x1F << 15,
+        0x23 => 0x7F << 25 | 0x1F << 15 | 0x1F << 7,
+        _ => return 0,
+    };
+    let t = (word & !blank) as u64;
+    if compressed { t & !2 } else { t }
 }
 
 pub const fn decode(scause: u64, stval: u64, htval: u64, htinst: u64, hstatus: u64) -> Exit {

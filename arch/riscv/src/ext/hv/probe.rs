@@ -13,6 +13,10 @@ static H_ON: AtomicBool = AtomicBool::new(false);
 pub fn select(policy_allows: bool, dt_declares_h: bool, probe: impl FnOnce() -> bool) -> bool {
     let on = policy_allows && dt_declares_h && probe();
     H_ON.store(on, Ordering::Release);
+    #[cfg(target_arch = "riscv64")]
+    if on {
+        vmid_bits_cached();
+    }
     on
 }
 
@@ -80,7 +84,7 @@ pub fn smstateen_probe() -> bool {
     unsafe { azos_hstateen_probe() == 1 }
 }
 
-/// `hgatp.VMID` bits (0..=14): write ones, read back. `hgatp` is written back unchanged. Call only when [`available`].
+/// `hgatp.VMID` bits (0..=14): write ones with a valid MODE (a Bare MODE asks software for zero elsewhere), read back, restore `hgatp`, fence. Call only when [`available`].
 #[cfg(target_arch = "riscv64")]
 pub fn vmid_bits() -> u32 {
     let old: u64;
@@ -93,9 +97,10 @@ pub fn vmid_bits() -> u32 {
             "csrw {hgatp}, {w}",
             "csrr {b}, {hgatp}",
             "csrw {hgatp}, {o}",
-            w = in(reg) old | csr::HGATP_VMID_MASK, b = out(reg) back, o = in(reg) old,
-            hgatp = const csr::HGATP, options(nomem, nostack));
+            w = in(reg) csr::HGATP_MODE_SV39X4 << csr::HGATP_MODE_SHIFT | csr::HGATP_VMID_MASK,
+            b = out(reg) back, o = in(reg) old, hgatp = const csr::HGATP, options(nomem, nostack));
     }
+    super::gstage::hfence_gvma_all();
     vmid_bits_from_readback(back)
 }
 
@@ -105,7 +110,7 @@ pub const fn vmid_bits_from_readback(hgatp: u64) -> u32 {
     u64::BITS - v.leading_zeros()
 }
 
-/// [`vmid_bits`] of this boot, read once: the harts of one machine are uniform. Call only when [`available`].
+/// [`vmid_bits`] of the hart that wired H, read once and taken for every hart's. Call only when [`available`].
 #[cfg(target_arch = "riscv64")]
 pub fn vmid_bits_cached() -> u32 {
     static BITS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
