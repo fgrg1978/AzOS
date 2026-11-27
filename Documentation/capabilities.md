@@ -281,8 +281,11 @@ resolve walks the parent chain of the slot it is about to trust
 (`CapTable::chain_alive`, one `cap_store::warrant_step` per link, at most
 `WARRANT_DEPTH_MAX` links) and answers `Revoked` if any ancestor is gone. A walk
 that has not reached a root within the bound is a corrupt chain and fails
-closed. While the window is open the resolve cache (`CapTable::word_grants`)
-grants nothing, so the full resolve decides. With no revocation in flight a
+closed. The same walk guards the presence scans (`holds_*`, `is_void`) and the
+admission of a call to a kernel-hosted endpoint (`CapTable::hosted_view`),
+which then sees no capability. While the window is open the resolve cache
+(`CapTable::word_grants`) grants nothing, so the full resolve decides. With no
+revocation in flight a
 resolve is unchanged.
 
 Source: `crates/core/caps/src/cap.rs` (`revocation_in_flight`,
