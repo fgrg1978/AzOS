@@ -225,6 +225,36 @@ mod gstage_pte {
         assert_eq!(hfence_gvma_word(0, 11), 0x62B0_0073);
         assert_eq!(HFENCE_VVMA, 0x2200_0073);
     }
+
+    /// With 3 bits, VMs 1 and 9 share tag 1: whichever ran last, its entries may meet the other.
+    #[test]
+    fn vmids_that_share_a_tag_fence_everything_wanted_or_not() {
+        for vmid in 1..=16 {
+            for wanted in [true, false] {
+                assert_eq!(fence_for(wanted, vmid, 3, 16), Fence::All, "vmid {vmid} wanted {wanted}");
+                assert_eq!(fence_for(wanted, vmid, 0, 16), Fence::All, "no VMID bits: vmid {vmid}");
+            }
+        }
+        assert_eq!(fence_for(false, 1, 15, u16::MAX), Fence::All);
+        assert_eq!(fence_for(false, 1, 4, 16), Fence::All);
+        assert_eq!(fence_for(true, 16, 4, 15), Fence::All, "a VMID past the widest that does not fit");
+    }
+
+    #[test]
+    fn vmids_that_all_fit_fence_only_their_own_tag_when_asked() {
+        for (bits, max) in [(5, 16), (14, 255), (4, 15), (16, u16::MAX), (32, u16::MAX), (u32::MAX, u16::MAX)] {
+            for vmid in [1, max / 2 + 1, max] {
+                assert_eq!(fence_for(true, vmid, bits, max), Fence::Vmid(vmid), "bits {bits} vmid {vmid}");
+                assert_eq!(fence_for(false, vmid, bits, max), Fence::Skip, "bits {bits} vmid {vmid}");
+            }
+        }
+        assert_eq!(fence_for(false, 16, 5, 15), Fence::Skip, "past the widest but still fits");
+    }
+
+    #[test]
+    fn the_widest_vmid_is_the_guest_table_size() {
+        assert_eq!(MAX_VMID, azos_limits::TOPOLOGY_MAX_GUESTS as u16);
+    }
 }
 
 #[cfg(test)]
@@ -587,6 +617,192 @@ mod exits {
                 assert!(matches!(g.insn, FaultInsn::Mem(m) if m.kind == MemKind::Store && m.rs2 == 4));
             }
             e => panic!("{e:?}"),
+        }
+    }
+}
+
+/// Encoders built from the C-extension field tables, a second oracle beside the llvm-mc vectors.
+#[cfg(test)]
+mod rvc {
+    use super::hv::fault::*;
+
+    pub(super) const fn i_type(imm: u32, rs1: u32, f3: u32, rd: u32) -> u32 {
+        (imm & 0xFFF) << 20 | rs1 << 15 | f3 << 12 | rd << 7 | 0x03
+    }
+
+    pub(super) const fn s_type(imm: u32, rs2: u32, rs1: u32, f3: u32) -> u32 {
+        (imm >> 5 & 0x7F) << 25 | rs2 << 20 | rs1 << 15 | f3 << 12 | (imm & 0x1F) << 7 | 0x23
+    }
+
+    const fn f(v: u32, hi: u32, lo: u32) -> u32 {
+        v >> lo & ((1 << (hi - lo + 1)) - 1)
+    }
+
+    const fn h(v: u32) -> u16 {
+        v as u16
+    }
+
+    pub(super) const fn c_lw(rd: u32, rs1: u32, off: u32) -> u16 {
+        h(2 << 13 | f(off, 5, 3) << 10 | (rs1 - 8) << 7 | f(off, 2, 2) << 6 | f(off, 6, 6) << 5 | (rd - 8) << 2)
+    }
+    const fn c_ld(rd: u32, rs1: u32, off: u32) -> u16 {
+        h(3 << 13 | f(off, 5, 3) << 10 | (rs1 - 8) << 7 | f(off, 7, 6) << 5 | (rd - 8) << 2)
+    }
+    const fn c_sw(rs2: u32, rs1: u32, off: u32) -> u16 {
+        h(6 << 13 | f(off, 5, 3) << 10 | (rs1 - 8) << 7 | f(off, 2, 2) << 6 | f(off, 6, 6) << 5 | (rs2 - 8) << 2)
+    }
+    const fn c_sd(rs2: u32, rs1: u32, off: u32) -> u16 {
+        h(7 << 13 | f(off, 5, 3) << 10 | (rs1 - 8) << 7 | f(off, 7, 6) << 5 | (rs2 - 8) << 2)
+    }
+    const fn c_lwsp(rd: u32, off: u32) -> u16 {
+        h(2 << 13 | f(off, 5, 5) << 12 | rd << 7 | f(off, 4, 2) << 4 | f(off, 7, 6) << 2 | 2)
+    }
+    const fn c_ldsp(rd: u32, off: u32) -> u16 {
+        h(3 << 13 | f(off, 5, 5) << 12 | rd << 7 | f(off, 4, 3) << 5 | f(off, 8, 6) << 2 | 2)
+    }
+    const fn c_swsp(rs2: u32, off: u32) -> u16 {
+        h(6 << 13 | f(off, 5, 2) << 9 | f(off, 7, 6) << 7 | rs2 << 2 | 2)
+    }
+    const fn c_sdsp(rs2: u32, off: u32) -> u16 {
+        h(7 << 13 | f(off, 5, 3) << 10 | f(off, 8, 6) << 7 | rs2 << 2 | 2)
+    }
+
+    /// (llvm-mc halfword, the same from the field tables, llvm-mc expansion).
+    const VECTORS: [(u16, u16, u32); 16] = [
+        (0x4798, c_lw(14, 15, 8), 0x0087_a703),
+        (0x6798, c_ld(14, 15, 8), 0x0087_b703),
+        (0xc798, c_sw(14, 15, 8), 0x00e7_a423),
+        (0xeb98, c_sd(14, 15, 16), 0x00e7_b823),
+        (0x45b2, c_lwsp(11, 12), 0x00c1_2583),
+        (0x75a2, c_ldsp(11, 40), 0x0281_3583),
+        (0xca2e, c_swsp(11, 20), 0x00b1_2a23),
+        (0xfc2e, c_sdsp(11, 56), 0x02b1_3c23),
+        (0x5d64, c_lw(9, 10, 124), 0x07c5_2483),
+        (0x7d64, c_ld(9, 10, 248), 0x0f85_3483),
+        (0xc1c0, c_sw(8, 11, 4), 0x0085_a223),
+        (0xe1e0, c_sd(8, 11, 192), 0x0c85_b023),
+        (0x5ffe, c_lwsp(31, 252), 0x0fc1_2f83),
+        (0x7ffe, c_ldsp(31, 504), 0x1f81_3f83),
+        (0xdffe, c_swsp(31, 252), 0x0ff1_2e23),
+        (0xfffe, c_sdsp(31, 504), 0x1ff1_3c23),
+    ];
+
+    #[test]
+    fn the_compressed_integer_loads_and_stores_expand_as_llvm_mc_does() {
+        for (half, fields, word) in VECTORS {
+            assert_eq!(half, fields, "field encoder vs llvm-mc for {word:#010x}");
+            assert_eq!(expand_compressed(half), Some(word), "{half:#06x}");
+        }
+    }
+
+    #[test]
+    fn every_compressed_integer_load_and_store_expands_to_its_32_bit_twin() {
+        let check = |half: u16, word: u32| {
+            assert_eq!(expand_compressed(half), Some(word), "{half:#06x}");
+            assert_eq!(htinst_of(u32::from(half)), spec_htinst(word, true), "{half:#06x}");
+        };
+        for a in 8..16 {
+            for b in 8..16 {
+                for off in (0..128).step_by(4) {
+                    check(c_lw(a, b, off), i_type(off, b, 2, a));
+                    check(c_sw(a, b, off), s_type(off, a, b, 2));
+                }
+                for off in (0..256).step_by(8) {
+                    check(c_ld(a, b, off), i_type(off, b, 3, a));
+                    check(c_sd(a, b, off), s_type(off, a, b, 3));
+                }
+            }
+        }
+        for r in 0..32 {
+            for off in (0..256).step_by(4) {
+                if r != 0 {
+                    check(c_lwsp(r, off), i_type(off, 2, 2, r));
+                }
+                check(c_swsp(r, off), s_type(off, r, 2, 2));
+            }
+            for off in (0..512).step_by(8) {
+                if r != 0 {
+                    check(c_ldsp(r, off), i_type(off, 2, 3, r));
+                }
+                check(c_sdsp(r, off), s_type(off, r, 2, 3));
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_floating_point_and_other_compressed_forms_do_not_expand() {
+        for (half, what) in [
+            (0x0000u16, "all zero"),
+            (0x4002, "c.lwsp x0"),
+            (c_lwsp(0, 252), "c.lwsp x0, 252(sp)"),
+            (0x6002, "c.ldsp x0"),
+            (c_ldsp(0, 504), "c.ldsp x0, 504(sp)"),
+            (0x2798, "c.fld"),
+            (0xa798, "c.fsd"),
+            (0x2582, "c.fldsp"),
+            (0xa02e, "c.fsdsp"),
+            (0x8000, "quadrant 0 funct3 4"),
+            (0x0505, "c.addi a0, 1"),
+            (0x4501, "c.li a0, 0"),
+            (0x852e, "c.mv a0, a1"),
+            (0x8082, "c.ret"),
+        ] {
+            assert_eq!(expand_compressed(half), None, "{what}");
+        }
+    }
+
+    /// The transformed form of the spec: imm fields and rs1 zero, bit 1 clear for a 16-bit original.
+    fn spec_htinst(word: u32, compressed: bool) -> u64 {
+        let keep = if word & 0x7F == 0x03 { 0x0000_7FFF } else { 0x01F0_707F };
+        let t = u64::from(word & keep);
+        if compressed { t & !2 } else { t }
+    }
+
+    fn op(htinst: u64) -> MemOp {
+        match decode_htinst(htinst) {
+            FaultInsn::Mem(m) => m,
+            other => panic!("{htinst:#x}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_read_back_load_or_store_becomes_the_transformed_instruction() {
+        for (half, _, word) in VECTORS {
+            let long = htinst_of(word);
+            assert_eq!(long, spec_htinst(word, false), "{word:#010x}");
+            let m = op(long);
+            assert_eq!((m.insn_len, m.addr_offset), (4, 0));
+
+            let short = htinst_of(u32::from(half));
+            assert_eq!(short & 3, 1, "{half:#06x}: a 16-bit original");
+            assert_eq!(short, spec_htinst(word, true), "{half:#06x}");
+            assert_eq!(op(short), MemOp { insn_len: 2, ..m }, "{half:#06x} decodes as its 32-bit twin");
+        }
+        for (word, htinst) in [
+            (i_type(0xFFF, 15, 2, 14), 2 << 12 | 14 << 7 | 0x03),
+            (i_type(0x7FF, 31, 4, 1), 4 << 12 | 1 << 7 | 0x03),
+            (s_type(0xFFF, 14, 15, 2), 14 << 20 | 2 << 12 | 0x23),
+            (s_type(0x821, 31, 1, 3), 31 << 20 | 3 << 12 | 0x23),
+        ] {
+            assert_eq!(htinst_of(word), htinst, "{word:#010x}: the immediate and rs1 are cleared");
+        }
+    }
+
+    #[test]
+    fn an_instruction_that_is_not_an_integer_load_or_store_gives_no_htinst() {
+        for (insn, what) in [
+            (0x00b5_0533u32, "add a0, a0, a1"),
+            (0x00b5_252f, "amoadd.w a0, a1, (a0)"),
+            (0x0087_b707, "fld fa4, 8(a5)"),
+            (0x00e7_b427, "fsd fa4, 8(a5)"),
+            (0x1050_0073, "wfi"),
+            (0x0505, "c.addi a0, 1"),
+            (0x2798, "c.fld"),
+            (0x4002, "c.lwsp x0"),
+            (0, "nothing"),
+        ] {
+            assert_eq!(htinst_of(insn), 0, "{what}");
+            assert_eq!(decode_htinst(htinst_of(insn)), FaultInsn::NoInfo, "{what}");
         }
     }
 }
@@ -1124,6 +1340,17 @@ mod aia_enter {
         assert_eq!((s.vsfile, s.vs.vstimecmp), (0, inject::VSTIMECMP_NEVER));
         let _ = GuestFrame::default();
     }
+
+    #[test]
+    fn a_hart_that_cannot_read_guest_memory_keeps_the_trap_as_it_came() {
+        let mut h = Fake::new(21, 2, &[(csr::EXC_STORE_GUEST_PAGE_FAULT, 0)]);
+        let mut c = ctx(0x10B0_0000, 0);
+        assert_eq!(enter(&mut h, &mut c), Exit::Fault { gpa: 0, access: azos_arch_api::StageAccess::Write });
+        let mut h = Fake::new(21, 2, &[(VIRT_INSN, 0), (ECALL_VS, 0)]);
+        let mut c = ctx(0x10C0_0000, 0);
+        assert_eq!(enter(&mut h, &mut c), Exit::Hypercall, "stval 0 still gets the one retry");
+        assert_eq!(h.ran, 2);
+    }
 }
 
 /// The boot's facts, and the SBI timer on an Sstc guest. The only test that
@@ -1244,5 +1471,233 @@ mod aia_wired {
 
         wire(Wiring::default());
         assert_eq!(caps(true), Caps { guest_file: true, ..Caps::default() });
+    }
+}
+
+/// A hart that leaves `htinst` or `stval` at 0: the entry reads the instruction from scripted guest memory.
+#[cfg(test)]
+mod guest_fetch {
+    use super::hv::csr::{self, EXC_ECALL_VS, EXC_INST_GUEST_PAGE_FAULT, EXC_LOAD_GUEST_PAGE_FAULT};
+    use super::hv::csr::{EXC_STORE_GUEST_PAGE_FAULT, EXC_VIRTUAL_INSTRUCTION};
+    use super::hv::guest::{self, VcpuState};
+    use super::hv::inject::FILES;
+    use super::rvc::{c_lw, i_type, s_type};
+    use azos_arch_api::{Exit, GuestCtx, MmioAccess, MmioDone, Stage2Root, StageAccess};
+    use std::collections::HashMap;
+    use std::vec::Vec;
+
+    const PC: u64 = 0x8020_0000;
+    const GPA: u64 = 0x1000_0008;
+    const GVA: u64 = 0x4000_0008;
+    const EXIT_HSTATUS: u64 = csr::HSTATUS_SPV | csr::HSTATUS_SPVP | csr::HSTATUS_GVA;
+    const SW_A4_8_A5: u32 = 0x00e7_a423;
+    const C_SW_A4_8_A5: u32 = 0xc798;
+    const WFI: u32 = 0x1050_0073;
+    const CSRR_SIREG: u32 = 0x1510_2573;
+    const CSRR_SSTATUS: u32 = 0x1000_2573;
+
+    #[derive(Clone, Copy)]
+    struct Trap {
+        scause: u64,
+        stval: u64,
+        htinst: u64,
+    }
+
+    const fn trap(scause: u64, stval: u64, htinst: u64) -> Trap {
+        Trap { scause, stval, htinst }
+    }
+
+    struct Guest {
+        hart: u64,
+        files: u32,
+        script: Vec<Trap>,
+        ran: usize,
+        code: HashMap<u64, u16>,
+        exit_hstatus: Vec<u64>,
+        fetched: Vec<(u64, u64)>,
+    }
+
+    impl Guest {
+        fn new(hart: u64, files: u32, script: &[Trap]) -> Guest {
+            assert!((hart as usize) < azos_limits::NR_CPUS, "the test build has too few CPUs for hart {hart}");
+            let (script, code) = (script.to_vec(), HashMap::new());
+            Guest { hart, files, script, ran: 0, code, exit_hstatus: Vec::new(), fetched: Vec::new() }
+        }
+        fn at(mut self, pc: u64, insn: u32) -> Guest {
+            self.code.insert(pc, insn as u16);
+            if insn & 3 == 3 {
+                self.code.insert(pc + 2, (insn >> 16) as u16);
+            }
+            self
+        }
+        fn fetches_at_pc(&self, halves: usize) -> Vec<(u64, u64)> {
+            let hs = self.exit_hstatus[0];
+            (0..halves as u64).map(|i| (PC + 2 * i, hs)).collect()
+        }
+    }
+
+    impl guest::Hart for Guest {
+        fn irqs_off(&mut self) -> bool {
+            true
+        }
+        fn irqs_restore(&mut self, _were_on: bool) {}
+        fn hart_id(&mut self) -> u64 {
+            self.hart
+        }
+        fn guest_files(&mut self) -> u32 {
+            if self.files != 0 {
+                FILES.set_geilen(self.hart as usize, self.files);
+            }
+            self.files
+        }
+        unsafe fn run(&mut self, st: &mut VcpuState, _hgatp: u64, _vmid: u16, _flush: bool) {
+            let t = self.script[self.ran];
+            self.ran += 1;
+            let f = &mut st.frame;
+            (f.scause, f.stval, f.htval, f.htinst) = (t.scause, t.stval, GPA >> 2, t.htinst);
+            f.hstatus |= EXIT_HSTATUS;
+            self.exit_hstatus.push(f.hstatus);
+        }
+        unsafe fn fetch16(&mut self, gva: u64, hstatus: u64) -> Option<u16> {
+            self.fetched.push((gva, hstatus));
+            self.code.get(&gva).copied()
+        }
+    }
+
+    fn ctx(root: u64) -> GuestCtx {
+        GuestCtx::new(Stage2Root { root, aux: 0 }, 1, 0, PC, 0)
+    }
+
+    fn enter(g: &mut Guest, c: &mut GuestCtx) -> Exit {
+        // SAFETY: the fake hart runs nothing.
+        let e = unsafe { guest::enter_vcpu(g, c, 0) };
+        c.started = true;
+        e
+    }
+
+    const fn mmio(write: bool, size: u8, reg: u8, insn_len: u8) -> MmioAccess {
+        MmioAccess { gpa: GPA, size, write, reg, insn_len }
+    }
+
+    #[test]
+    fn a_store_fault_without_htinst_reads_the_32_bit_store_from_the_guest() {
+        assert_eq!(s_type(8, 14, 15, 2), SW_A4_8_A5);
+        let mut g = Guest::new(40, 0, &[trap(EXC_STORE_GUEST_PAGE_FAULT, GVA, 0)]).at(PC, SW_A4_8_A5);
+        let mut c = ctx(0x2000_0000);
+        assert_eq!(enter(&mut g, &mut c), Exit::Mmio(mmio(true, 4, 14, 4)));
+        assert_eq!(g.fetched, g.fetches_at_pc(2), "both halves, with the exit hstatus");
+        assert_eq!(g.exit_hstatus[0] & EXIT_HSTATUS, EXIT_HSTATUS);
+    }
+
+    #[test]
+    fn a_compressed_store_is_read_with_one_fetch_and_skips_two_bytes() {
+        let script = [trap(EXC_STORE_GUEST_PAGE_FAULT, GVA, 0), trap(EXC_ECALL_VS, 0, 0)];
+        let mut g = Guest::new(40, 0, &script).at(PC, C_SW_A4_8_A5);
+        let mut c = ctx(0x2010_0000);
+        let access = mmio(true, 4, 14, 2);
+        assert_eq!(enter(&mut g, &mut c), Exit::Mmio(access));
+        assert_eq!(g.fetched, g.fetches_at_pc(1));
+        c.completed = Some(MmioDone { access, value: 0 });
+        assert_eq!(enter(&mut g, &mut c), Exit::Hypercall);
+        assert_eq!(guest::load(&c).frame.sepc, PC + 2);
+        assert_eq!(g.fetched.len(), 1, "an ecall is not read back");
+    }
+
+    #[test]
+    fn a_load_read_back_from_the_guest_completes_with_its_sign() {
+        let lw = i_type(0, 10, 2, 9);
+        for (insn, size, len, value, reg_after) in [
+            (lw, 4, 4, 0x8000_0000, 0xFFFF_FFFF_8000_0000),
+            (i_type(0, 10, 6, 9), 4, 4, 0x8000_0000, 0x8000_0000),
+            (i_type(0, 10, 0, 9), 1, 4, 0x80, 0xFFFF_FFFF_FFFF_FF80),
+            (i_type(0, 10, 4, 9), 1, 4, 0x80, 0x80),
+            (i_type(0, 10, 1, 9), 2, 4, 0x8000, 0xFFFF_FFFF_FFFF_8000),
+            (i_type(0, 10, 3, 9), 8, 4, 0x8000_0000_0000_0001, 0x8000_0000_0000_0001),
+            (u32::from(c_lw(9, 10, 0)), 4, 2, 0x8000_0000, 0xFFFF_FFFF_8000_0000),
+        ] {
+            let script = [trap(EXC_LOAD_GUEST_PAGE_FAULT, GVA, 0), trap(EXC_ECALL_VS, 0, 0)];
+            let mut g = Guest::new(40, 0, &script).at(PC, insn);
+            let mut c = ctx(0x2020_0000);
+            let access = mmio(false, size, 9, len);
+            assert_eq!(enter(&mut g, &mut c), Exit::Mmio(access), "{insn:#010x}");
+            c.completed = Some(MmioDone { access, value });
+            assert_eq!(enter(&mut g, &mut c), Exit::Hypercall);
+            let f = guest::load(&c).frame;
+            assert_eq!(f.gpr[9], reg_after, "{insn:#010x}");
+            assert_eq!(f.sepc, PC + u64::from(len), "{insn:#010x}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_or_non_memory_instruction_stays_a_fault() {
+        let lw = i_type(0, 10, 2, 9);
+        for (scause, code, halves, access) in [
+            (EXC_STORE_GUEST_PAGE_FAULT, None, 1, StageAccess::Write),
+            (EXC_LOAD_GUEST_PAGE_FAULT, Some(0x00b5_0533), 2, StageAccess::Read),
+            (EXC_STORE_GUEST_PAGE_FAULT, Some(0x00b5_252f), 2, StageAccess::Write),
+            (EXC_LOAD_GUEST_PAGE_FAULT, Some(0x0087_b707), 2, StageAccess::Read),
+            (EXC_LOAD_GUEST_PAGE_FAULT, Some(0x2798), 1, StageAccess::Read),
+        ] {
+            let mut g = Guest::new(40, 0, &[trap(scause, GVA, 0)]);
+            if let Some(w) = code {
+                g = g.at(PC, w);
+            }
+            let mut c = ctx(0x2030_0000);
+            assert_eq!(enter(&mut g, &mut c), Exit::Fault { gpa: GPA, access }, "{code:x?}");
+            assert_eq!(g.fetched, g.fetches_at_pc(halves), "{code:x?}");
+        }
+        let mut g = Guest::new(40, 0, &[trap(EXC_LOAD_GUEST_PAGE_FAULT, GVA, 0)]);
+        g.code.insert(PC, lw as u16);
+        let mut c = ctx(0x2030_0000);
+        assert_eq!(enter(&mut g, &mut c), Exit::Fault { gpa: GPA, access: StageAccess::Read }, "upper half unreadable");
+        assert_eq!(g.fetched, g.fetches_at_pc(2));
+    }
+
+    #[test]
+    fn a_wfi_read_back_from_the_guest_waits_and_skips_it() {
+        let mut g = Guest::new(40, 0, &[trap(EXC_VIRTUAL_INSTRUCTION, 0, 0)]).at(PC, WFI);
+        let mut c = ctx(0x2040_0000);
+        assert_eq!(enter(&mut g, &mut c), Exit::Wait);
+        assert_eq!(guest::load(&c).frame.sepc, PC + 4);
+        assert_eq!(g.fetched, g.fetches_at_pc(2));
+    }
+
+    #[test]
+    fn an_aia_access_read_back_from_the_guest_gets_its_file_and_is_retried() {
+        let script = [trap(EXC_VIRTUAL_INSTRUCTION, 0, 0), trap(EXC_ECALL_VS, 0, 0)];
+        let mut g = Guest::new(41, 2, &script).at(PC, CSRR_SIREG);
+        let mut c = ctx(0x2050_0000);
+        assert_eq!(enter(&mut g, &mut c), Exit::Hypercall);
+        assert_eq!(g.ran, 2);
+        let s = guest::load(&c);
+        assert!(s.vsfile >= 1);
+        assert_eq!(s.frame.sepc, PC);
+    }
+
+    #[test]
+    fn another_csr_read_back_from_the_guest_is_a_fault_without_a_file() {
+        let script = [trap(EXC_VIRTUAL_INSTRUCTION, 0, 0), trap(EXC_ECALL_VS, 0, 0)];
+        let mut g = Guest::new(42, 2, &script).at(PC, CSRR_SSTATUS);
+        let mut c = ctx(0x2060_0000);
+        assert_eq!(enter(&mut g, &mut c), Exit::Other(EXC_VIRTUAL_INSTRUCTION));
+        assert_eq!((g.ran, guest::load(&c).vsfile), (1, 0));
+    }
+
+    #[test]
+    fn a_trap_that_names_its_instruction_or_is_not_a_data_access_is_never_read_back() {
+        let given_sw = u64::from(SW_A4_8_A5 & !(0x1F << 15));
+        for (t, exit) in [
+            (trap(EXC_STORE_GUEST_PAGE_FAULT, GVA, given_sw), Exit::Mmio(mmio(true, 4, 14, 4))),
+            (trap(EXC_LOAD_GUEST_PAGE_FAULT, GVA, 0x2000), Exit::Fault { gpa: GPA, access: StageAccess::Read }),
+            (trap(EXC_VIRTUAL_INSTRUCTION, u64::from(WFI), 0), Exit::Wait),
+            (trap(EXC_INST_GUEST_PAGE_FAULT, GVA, 0), Exit::Fault { gpa: GPA, access: StageAccess::Exec }),
+            (trap(EXC_ECALL_VS, 0, 0), Exit::Hypercall),
+            (trap(csr::EXC_LOAD_PAGE_FAULT, 0, 0), Exit::Other(csr::EXC_LOAD_PAGE_FAULT)),
+        ] {
+            let mut g = Guest::new(40, 0, &[t]).at(PC, CSRR_SIREG);
+            let mut c = ctx(0x2070_0000);
+            assert_eq!(enter(&mut g, &mut c), exit, "scause {}", t.scause);
+            assert!(g.fetched.is_empty(), "scause {}: {:x?}", t.scause, g.fetched);
+        }
     }
 }

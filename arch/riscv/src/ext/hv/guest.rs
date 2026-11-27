@@ -146,6 +146,42 @@ pub trait Hart {
     /// # Safety
     /// As [`run`].
     unsafe fn run(&mut self, st: &mut VcpuState, hgatp: u64, vmid: u16, flush: bool);
+
+    /// The 16 bits at guest virtual address `gva`, read as the guest's execute access in the privilege `hstatus.SPVP` names. `None` when the guest cannot read them.
+    ///
+    /// # Safety
+    /// As [`run`], right after it returned: the guest's `hgatp` and `vsatp` are still loaded, and `hstatus` is the guest's exit value.
+    unsafe fn fetch16(&mut self, gva: u64, hstatus: u64) -> Option<u16> {
+        let _ = (gva, hstatus);
+        None
+    }
+}
+
+/// The guest instruction at `pc`: 16 bits, or 32 when the low two say so.
+fn fetch_insn<H: Hart>(h: &mut H, pc: u64, hstatus: u64) -> Option<u32> {
+    // SAFETY: the guest has just exited, so its translation is still loaded.
+    let lo = u32::from(unsafe { h.fetch16(pc, hstatus) }?);
+    if lo & 3 != 3 {
+        return Some(lo);
+    }
+    // SAFETY: as above.
+    let hi = u32::from(unsafe { h.fetch16(pc.checked_add(2)?, hstatus) }?);
+    Some(lo | hi << 16)
+}
+
+/// A hart may leave `htinst` (load or store faults) or `stval` (virtual-instruction traps) at 0: the instruction is read back from the guest.
+fn fill_trap_info<H: Hart>(h: &mut H, f: &mut GuestFrame) {
+    let mem = matches!(f.scause, csr::EXC_LOAD_GUEST_PAGE_FAULT | csr::EXC_STORE_GUEST_PAGE_FAULT) && f.htinst == 0;
+    let virt = f.scause == csr::EXC_VIRTUAL_INSTRUCTION && f.stval == 0;
+    if !mem && !virt {
+        return;
+    }
+    let Some(insn) = fetch_insn(h, f.sepc, f.hstatus) else { return };
+    if mem {
+        f.htinst = fault::htinst_of(insn);
+    } else {
+        f.stval = u64::from(insn);
+    }
 }
 
 /// The hart id is read with interrupts off, so `last_hart` is the hart the guest ran on.
@@ -195,6 +231,7 @@ fn enter_loop<H: Hart>(
         // SAFETY: the caller's contract.
         unsafe { h.run(st, hgatp, ctx.vmid, flush) };
         flush = false;
+        fill_trap_info(h, &mut st.frame);
         let exit = finish(st, ctx);
         if gei != 0 {
             h.file_exit(gei, matches!(exit, CommonExit::Wait));
@@ -276,6 +313,47 @@ impl Hart for Csr {
         // SAFETY: the caller's contract.
         unsafe { run(st, hgatp, vmid, flush) }
     }
+    unsafe fn fetch16(&mut self, gva: u64, hstatus: u64) -> Option<u16> {
+        // SAFETY: the caller's contract: the guest's `hgatp` and `vsatp` are loaded.
+        u16::try_from(unsafe { azos_hv_fetch16(gva, hstatus) }).ok()
+    }
+}
+
+/// `hlvx.hu a0, (a0)`.
+#[cfg(target_arch = "riscv64")]
+const HLVX_HU_A0: u32 = 0x6430_4073 | 10 << 15 | 10 << 7;
+
+// A trap during the load comes back as -1, with `stvec`, `hstatus` and `sstatus` as found. Interrupts are off (`run`'s contract).
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".pushsection .text.azos_hv_fetch16, \"ax\"",
+    ".globl azos_hv_fetch16",
+    ".p2align 2",
+    "azos_hv_fetch16:",
+    "    csrr   t3, sstatus",
+    "    csrr   t1, stvec",
+    "    la     t0, 1f",
+    "    csrw   stvec, t0",
+    "    csrrw  t4, hstatus, a1",
+    "    .word  {hlvx}",
+    "2:",
+    "    csrw   hstatus, t4",
+    "    csrw   stvec, t1",
+    "    csrw   sstatus, t3",
+    "    ret",
+    ".p2align 2",
+    "1:",
+    "    li     a0, -1",
+    "    la     t0, 2b",
+    "    csrw   sepc, t0",
+    "    sret",
+    ".popsection",
+    hlvx = const HLVX_HU_A0,
+);
+
+#[cfg(target_arch = "riscv64")]
+unsafe extern "C" {
+    fn azos_hv_fetch16(gva: u64, hstatus: u64) -> u64;
 }
 
 /// # Safety
@@ -284,6 +362,7 @@ impl Hart for Csr {
 #[cfg(target_arch = "riscv64")]
 unsafe fn run(st: &mut VcpuState, hgatp: u64, vmid: u16, flush: bool) {
     use super::{enter, gstage, probe, vscsr::VmCtl};
+    use gstage::Fence;
 
     let caps = inject::caps(st.vsfile != 0);
 
@@ -292,9 +371,11 @@ unsafe fn run(st: &mut VcpuState, hgatp: u64, vmid: u16, flush: bool) {
     // SAFETY: the caller's contract; the hart is H-capable, `ctl` names its VM.
     unsafe {
         VmCtl::new(hgatp, st.htimedelta, caps).load();
-        // A hart without VMID bits has one tag for every VM.
-        if flush || probe::vmid_bits_cached() == 0 {
-            gstage::hfence_gvma_vmid(vmid);
+        let fence = gstage::fence_for(flush, vmid, probe::vmid_bits_cached(), gstage::MAX_VMID);
+        gstage::issue(fence);
+        // The guest's own tables may have changed under the VMID on the hart it ran on last.
+        if fence != Fence::Skip {
+            gstage::hfence_vvma_all();
         }
         st.vs.restore(caps);
         enter::enter(&mut st.frame);

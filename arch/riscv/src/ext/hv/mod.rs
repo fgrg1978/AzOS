@@ -141,7 +141,7 @@ impl Hypervisor for HvImpl {
 
     fn stage2_flush(&self, vmid: u16) {
         #[cfg(target_arch = "riscv64")]
-        gstage::hfence_gvma_vmid(vmid);
+        gstage::hfence_gvma_tag(vmid);
         #[cfg(not(target_arch = "riscv64"))]
         let _ = vmid;
     }

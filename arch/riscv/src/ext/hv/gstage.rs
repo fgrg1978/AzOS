@@ -399,6 +399,13 @@ pub fn hfence_gvma_all() {
 }
 
 
+/// `hfence.vvma x0, x0`: the VS-stage entries of the VMID in `hgatp`.
+#[cfg(target_arch = "riscv64")]
+pub fn hfence_vvma_all() {
+    // SAFETY: a fence; no memory or register operand. H is usable when a guest runs.
+    unsafe { core::arch::asm!(".word {w}", w = const HFENCE_VVMA, options(nostack)) };
+}
+
 #[cfg(target_arch = "riscv64")]
 pub fn hfence_gvma_vmid(vmid: u16) {
     // SAFETY: a fence on a1 = VMID.
@@ -408,6 +415,44 @@ pub fn hfence_gvma_vmid(vmid: u16) {
     }
 }
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fence {
+    Skip,
+    Vmid(u16),
+    All,
+}
+
+/// The largest VMID a VM holds: `index + 1` of the last guest row.
+pub const MAX_VMID: u16 = azos_limits::TOPOLOGY_MAX_GUESTS as u16;
+const _: () = assert!(azos_limits::TOPOLOGY_MAX_GUESTS <= u16::MAX as usize);
+
+/// The `hfence.gvma` a hart with `bits` VMID bits needs for VM `vmid`, when `wanted`. VMIDs that do not all fit share a tag, so a fence of one tag misses the other VM's entries and any entry may meet them: everything is fenced, wanted or not.
+pub const fn fence_for(wanted: bool, vmid: u16, bits: u32, max_vmid: u16) -> Fence {
+    let widest = if vmid > max_vmid { vmid } else { max_vmid };
+    if bits < u16::BITS && widest >> bits != 0 {
+        Fence::All
+    } else if wanted {
+        Fence::Vmid(vmid)
+    } else {
+        Fence::Skip
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+pub fn issue(f: Fence) {
+    match f {
+        Fence::Skip => {}
+        Fence::Vmid(v) => hfence_gvma_vmid(v),
+        Fence::All => hfence_gvma_all(),
+    }
+}
+
+/// An unconditional [`fence_for`] with this hart's VMID width, issued.
+#[cfg(target_arch = "riscv64")]
+pub fn hfence_gvma_tag(vmid: u16) {
+    issue(fence_for(true, vmid, super::probe::vmid_bits_cached(), MAX_VMID));
+}
 
 #[cfg(target_arch = "riscv64")]
 pub fn hfence_gvma_page(gpa: u64, vmid: u16) {
