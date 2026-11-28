@@ -73,7 +73,15 @@ restore_new_task:
     movq %rcx, %r8
     btrq $63, %r8                    // A CR3 read never returns the no-flush bit.
     cmpq %rdx, %r8
-    je ctx_skip_pt_switch
+    jne ctx_pt_switch
+    // Same root: only a pending flush (word 2: rollover, skipped shootdown, untracked space) reloads it. Bit 63 stays clear.
+    movq %gs:0, %r9
+    leaq AZOS_TLB_SWITCH_FLUSH(%rip), %r10
+    cmpq $2, (%r10,%r9,8)
+    jne ctx_skip_pt_switch
+    movq %rdx, %cr3
+    jmp ctx_skip_pt_switch
+ctx_pt_switch:
     // Publish before the write. The CPU id is %gs:0.
     movq %gs:0, %r9
     leaq AZOS_HART_CR3(%rip), %r10

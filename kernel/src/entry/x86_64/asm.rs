@@ -55,6 +55,7 @@ global_asm!(
     pc_fp_live     = const azos_arch::cpu::PERCPU_FP_LIVE,
     pc_tss_rsp0    = const azos_arch::cpu::PERCPU_TSS_RSP0,
     syscall_vector = const azos_arch::trap::idt::SYSCALL_VECTOR,
+    gp_vector      = const azos_arch::trap::idt::GP,
     first_interrupt = const azos_arch::trap::idt::FIRST_INTERRUPT,
     user_cs        = const azos_arch::trap::gdt::USER_CS,
     user_ds        = const azos_arch::trap::gdt::USER_DS,
@@ -64,6 +65,7 @@ global_asm!(
     smap_clac      = const azos_arch_api::isa::x86_64::SMAP.allowed() as u32,
     mit_verw       = const (azos_arch_api::isa::x86_64::MIT_MDS_TAA.allowed()
                             || azos_arch_api::isa::x86_64::MIT_RFDS.allowed()) as u32,
+    mit_bhb        = const azos_arch_api::isa::x86_64::MIT_BHI.allowed() as u32,
     kernel_ds      = const azos_arch::trap::gdt::KERNEL_DS,
     // The `swapgs` fence.
     mit_swapgs     = const azos_limits::MITIGATION_SPECTRE_V1_INDEX as u32,

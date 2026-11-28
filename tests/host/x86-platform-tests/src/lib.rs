@@ -53,6 +53,9 @@ mod acpi_tests;
 mod power_tests;
 
 #[cfg(test)]
+mod ring3_return_tests;
+
+#[cfg(test)]
 mod tests {
     use super::acpi::{self, AcpiError, AcpiInfo, Madt, PhysMem};
     use super::bootinfo::{self, MemEntry, VirtioMmio};

@@ -16055,6 +16055,10 @@ host_job host_canary_row "sshd: sealed refusals canary" sshd-tests sshd-seal-can
 # x86-region-round-canary: a DMAR/IVRS region whose page rounding overflows is kept.
 host_job host_canary_row "x86: region page rounding canary" x86-platform-tests x86-region-round-canary \
     a_region_the_page_rounding_overflows_is_refused
+# The BHB-clearing loop no QEMU row runs (TCG has no eIBRS): a guest takes the
+# short loop; the lean syscall entry skips the loop.
+host_job mutant_row "x86: bhb guest loop canary" x86-bhb-guest-short
+host_job mutant_row "x86: bhb syscall entry canary" x86-bhb-lean-entry
 # memobj-resolve-one-answer-canary: the cache keeps one answer a process, so a shm
 # word and a private word in turn evict each other's.
 host_job host_canary_row "memobj: one resolve answer a process canary" ipc-tests memobj-resolve-one-answer-canary \
@@ -23680,18 +23684,14 @@ CPU 5 lacks hwcap bits"
     # The x86 PC on QEMU q35, under OVMF and Limine (Kconfig X86_BOOT_LIMINE,
     # `make run-x86-pc`), once per CPU model: the speculation mitigations
     # (Kconfig X86_MIT_*, arch/x86_64/src/mitigations.rs) are chosen
-    # by probe, so the path each model takes is the assertion. The `[MITIGATE]`
-    # lines name the identity the probe read (the model's family and model
-    # from CPUID.1) and the verdicts; <want> lines must be in the log and
-    # <deny> lines must not (the other path: a model that takes retpoline
-    # must not print eibrs, and the reverse, so a probe that always answered
-    # one way fails a row). The models are pinned to `-v1`, the original
-    # definition QEMU keeps stable across versions, with the capability bits
-    # a model gained later named by hand (`+spec-ctrl,+arch-capabilities` and
-    # the ARCH_CAPABILITIES bits `+rdcl-no,+ibrs-all,...`): which bits a
-    # model has is QEMU's, not this tree's, and the expectations below were
-    # written from the architecture and QEMU's model tables, not from a boot
-    # (first boot: check each against its log). Image: the same
+    # by probe, so each row asserts the choice for the CPUID the guest sees:
+    # the identity the probe read, the verdicts and the ring-3 boundary line
+    # (<want> lines must be in the log, <deny> lines, the other path, must
+    # not). The models are pinned to `-v1`. TCG drops spec-ctrl,
+    # arch-capabilities and auto-ibrs (QEMU's warning, in the log, is a
+    # <want>), so every model boots the retpoline with no BHB loop; the
+    # eIBRS, AutoIBRS, BHI_DIS_S and loop choices are the arch-tests and
+    # x86-platform-tests rows and their canaries. Image: the same
     # `make x86_64-limine` kernel for every model, booted from a per-row ESP.
     # SKIPPED, not failed, without Limine or the UEFI firmware (Limine is the
     # gitlink third_party/limine, `tools/build/third_party_fetch.sh limine`, or
@@ -23742,32 +23742,33 @@ CPU 5 lacks hwcap bits"
         if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
         bad; echo "      $why"; echo "      log kept: $log"
     }
-    # Intel without eIBRS: the retpoline (the thunk keeps its assembled body);
-    # no IA32_ARCH_CAPABILITIES, so Meltdown is not ruled out.
-    X86_PC_RETPOLINE="spectre_v2=retpoline|meltdown=vulnerable"
+    # No IA32_ARCH_CAPABILITIES under TCG, so no eIBRS and Meltdown is not
+    # ruled out: the thunk keeps its retpoline body and SPEC_CTRL stays 0.
+    X86_PC_RETPOLINE="spectre_v2=retpoline|meltdown=vulnerable|bhi=retpoline"
     X86_PC_NOT_EIBRS="spectre_v2=eibrs|spectre_v2=autoibrs"
+    X86_PC_NO_LOOP="[MITIGATE] indirect branches: retpoline (thunk built), verw on exit false, bhb loop on syscall entry 0x0, SPEC_CTRL 0x0, AIBRS false"
+    X86_PC_TCG_DROP="qemu-system-x86_64: warning: TCG doesn't support requested feature: CPUID"
+    X86_PC_NO_ARCH_CAPS="${X86_PC_TCG_DROP}[eax=07h,ecx=00h].EDX.spec-ctrl [bit 26]|${X86_PC_TCG_DROP}[eax=07h,ecx=00h].EDX.arch-capabilities [bit 29]"
     par "x86_pc: Nehalem" x86_pc_row "x86_pc: Nehalem" Nehalem-v1 \
-        "[MITIGATE] cpu Intel family 6 model 0x1a stepping|$X86_PC_RETPOLINE" "$X86_PC_NOT_EIBRS"
+        "[MITIGATE] cpu Intel family 6 model 0x1a stepping 3, no ARCH_CAPABILITIES|$X86_PC_RETPOLINE|$X86_PC_NO_LOOP" "$X86_PC_NOT_EIBRS"
     par "x86_pc: Haswell" x86_pc_row "x86_pc: Haswell" Haswell-v1 \
-        "[MITIGATE] cpu Intel family 6 model 0x3c stepping|$X86_PC_RETPOLINE" "$X86_PC_NOT_EIBRS"
+        "[MITIGATE] cpu Intel family 6 model 0x3c stepping 4, no ARCH_CAPABILITIES|$X86_PC_RETPOLINE|$X86_PC_NO_LOOP" "$X86_PC_NOT_EIBRS"
     par "x86_pc: Skylake-Client" x86_pc_row "x86_pc: Skylake-Client" Skylake-Client-v1 \
-        "[MITIGATE] cpu Intel family 6 model 0x5e stepping|$X86_PC_RETPOLINE|retbleed=vulnerable" "$X86_PC_NOT_EIBRS"
-    # Intel with eIBRS: IA32_SPEC_CTRL.IBRS, the thunk patched to a plain jmp,
-    # RDCL_NO makes Meltdown not-affected. Ice Lake's -v1 predates
-    # ARCH_CAPABILITIES in QEMU, so its bits are named.
+        "[MITIGATE] cpu Intel family 6 model 0x5e stepping 3, no ARCH_CAPABILITIES|$X86_PC_RETPOLINE|retbleed=vulnerable|$X86_PC_NO_LOOP" "$X86_PC_NOT_EIBRS"
+    # The eIBRS models, with the bits Ice Lake's -v1 predates named by hand.
     par "x86_pc: Icelake-Server" x86_pc_row "x86_pc: Icelake-Server" \
-        "Icelake-Server-v1,+spec-ctrl,+arch-capabilities,+rdcl-no,+ibrs-all,+mds-no,+taa-no" \
-        "[MITIGATE] cpu Intel family 6 model 0x86 stepping|spectre_v2=eibrs|meltdown=not-affected" "spectre_v2=retpoline"
+        "Icelake-Server-v1,+spec-ctrl,+arch-capabilities,+rdctl-no,+ibrs-all,+mds-no,+taa-no" \
+        "$X86_PC_NO_ARCH_CAPS|[MITIGATE] cpu Intel family 6 model 0x86 stepping 0, no ARCH_CAPABILITIES|$X86_PC_RETPOLINE|$X86_PC_NO_LOOP" "$X86_PC_NOT_EIBRS"
     par "x86_pc: SapphireRapids" x86_pc_row "x86_pc: SapphireRapids" SapphireRapids-v1 \
-        "[MITIGATE] cpu Intel family 6 model 0x8f stepping|spectre_v2=eibrs|meltdown=not-affected" "spectre_v2=retpoline"
-    # AMD: Zen 2 has no AutoIBRS (retpoline) and Zenbleed's DE_CFG bit; Zen 3
-    # is not Retbleed- or Zenbleed-affected; Zen 4 has AutoIBRS.
+        "$X86_PC_NO_ARCH_CAPS|[MITIGATE] cpu Intel family 6 model 0x8f stepping 4, no ARCH_CAPABILITIES|$X86_PC_RETPOLINE|$X86_PC_NO_LOOP" "$X86_PC_NOT_EIBRS"
+    # AMD: Zen 2 needs Zenbleed's DE_CFG bit; Zen 3 is not Retbleed- or
+    # Zenbleed-affected; Zen 4's AutoIBRS is dropped by TCG.
     par "x86_pc: EPYC-Rome" x86_pc_row "x86_pc: EPYC-Rome" EPYC-Rome-v1 \
-        "[MITIGATE] cpu AMD family 23 model 0x31 stepping|spectre_v2=retpoline|meltdown=not-affected|zenbleed=de-cfg" "$X86_PC_NOT_EIBRS"
+        "[MITIGATE] cpu AMD family 23 model 0x31 stepping 0, no ARCH_CAPABILITIES|spectre_v2=retpoline bhi=not-affected|meltdown=not-affected|zenbleed=de-cfg|$X86_PC_NO_LOOP" "$X86_PC_NOT_EIBRS"
     par "x86_pc: EPYC-Milan" x86_pc_row "x86_pc: EPYC-Milan" EPYC-Milan-v1 \
-        "[MITIGATE] cpu AMD family 25 model 0x1 stepping|spectre_v2=retpoline|zenbleed=not-affected|retbleed=not-affected" "$X86_PC_NOT_EIBRS"
+        "[MITIGATE] cpu AMD family 25 model 0x1 stepping 1, no ARCH_CAPABILITIES|spectre_v2=retpoline bhi=not-affected|zenbleed=not-affected|retbleed=not-affected|$X86_PC_NO_LOOP" "$X86_PC_NOT_EIBRS"
     par "x86_pc: EPYC-Genoa" x86_pc_row "x86_pc: EPYC-Genoa" EPYC-Genoa-v1 \
-        "[MITIGATE] cpu AMD family 25 model 0x11 stepping|spectre_v2=autoibrs|retbleed=not-affected" "spectre_v2=retpoline|spectre_v2=eibrs"
+        "${X86_PC_TCG_DROP}[eax=80000021h].EAX.auto-ibrs [bit 8]|[MITIGATE] cpu AMD family 25 model 0x11 stepping 0, no ARCH_CAPABILITIES|spectre_v2=retpoline bhi=not-affected|retbleed=not-affected|$X86_PC_NO_LOOP" "$X86_PC_NOT_EIBRS"
     # Network boot, nothing on a disk (tools/gate/netboot/row.sh, Documentation/
     # building.md "Network boot"): the firmware fetches AzOS over the network and
     # the console is judged. x86_64 on q35 + OVMF: UEFI PXE (TFTP) and UEFI HTTP

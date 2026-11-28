@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Mitigations from architectural bits first. The family/model table is only for a bug with no published bit.
-//! In the tree: eIBRS or AutoIBRS else retpoline, `BHI_DIS_S` (bit 10), `verw` for MDS/TAA/RFDS, GDS left enabled, the Zenbleed `DE_CFG` bit.
-//! L1TF is PTE inversion: a not-present PTE holds no frame address, and frame 0 is never allocated. KPTI, the return thunk, safe-RET and the BHB loop are not in the tree.
+//! In the tree: eIBRS or AutoIBRS else retpoline, `BHI_DIS_S` (bit 10) else the BHB-clearing loop on syscall entry, `verw` for MDS/TAA/RFDS, GDS left enabled, the Zenbleed `DE_CFG` bit.
+//! L1TF is PTE inversion: a not-present PTE holds no frame address, and frame 0 is never allocated. KPTI, the return thunk and safe-RET are not in the tree.
 
 use azos_arch_api::isa::ExtPolicy;
 
@@ -194,6 +194,14 @@ const INTEL_GDS: &[u16] = &[
 const INTEL_RFDS: &[u16] = &[
     0x97, 0x9A, 0xB7, 0xBA, 0xBF, 0xBE, 0x96, 0x86, 0x9C, 0x5C, 0x5F, 0x7A,
 ];
+/// Alder Lake and newer cores (larger branch history buffer): the BHB-clearing loop needs the long counts there.
+const INTEL_BHB_LONG: &[u16] = &[
+    0x97, 0x9A, 0xBE, 0xB7, 0xBA, 0xBF, 0xAC, 0xAA, 0xC6, 0xC5, 0xB5, 0xBD, 0xCC, 0x8F, 0xCF, 0xAD, 0xAE, 0xAF, 0xB6,
+];
+/// BHB-clearing loop counts (outer, inner): before Alder Lake, and Alder Lake and newer.
+pub const BHB_SHORT: (u8, u8) = (5, 5);
+pub const BHB_LONG: (u8, u8) = (12, 7);
+
 /// Parts affected by Retbleed (Skylake through Rocket Lake without eIBRS
 /// protection of returns, Cannon Lake, Lakefield).
 const INTEL_RETBLEED: &[u16] = &[0x55, 0x4E, 0x5E, 0x8E, 0x9E, 0x66, 0x7E, 0xA5, 0xA6, 0x8A, 0xA7];
@@ -250,6 +258,8 @@ pub enum Method {
     Retpoline,
     /// IA32_SPEC_CTRL.BHI_DIS_S.
     BhiDisS,
+    /// The BHB-clearing loop on every syscall entry (a CPU with eIBRS, no BHI_NO and no BHI_DIS_S).
+    BhbClear,
     /// `verw` before ring 3 (clears the CPU's buffers).
     Verw,
     /// The microcode mitigation, kept enabled.
@@ -267,6 +277,7 @@ impl Method {
             Method::AutoIbrs => "autoibrs",
             Method::Retpoline => "retpoline",
             Method::BhiDisS => "bhi-dis-s",
+            Method::BhbClear => "bhb-clear",
             Method::Verw => "verw",
             Method::Microcode => "microcode",
             Method::DeCfg => "de-cfg",
@@ -360,6 +371,10 @@ pub struct Plan {
     pub thunk: ThunkMode,
     /// Execute `verw` on every return to ring 3.
     pub verw_on_exit: bool,
+    /// Run the BHB-clearing loop on every syscall entry.
+    pub bhb_clear: bool,
+    /// The loop's (outer, inner) counts.
+    pub bhb_loops: (u8, u8),
     /// Set DE_CFG bit 9.
     pub de_cfg_zenbleed: bool,
     /// Clear IA32_MCU_OPT_CTRL.GDS_MITG_DIS.
@@ -373,9 +388,17 @@ impl Plan {
         efer_aibrs: false,
         thunk: ThunkMode::Retpoline,
         verw_on_exit: false,
+        bhb_clear: false,
+        bhb_loops: BHB_SHORT,
         de_cfg_zenbleed: false,
         gds_enable: false,
     };
+
+    /// The `X86_USER_MIT` word: bit 0 `verw` on exit; bytes 1 and 2 the loop's inner and outer counts, 0 without the loop.
+    pub const fn user_mit(&self) -> u32 {
+        let bhb = if self.bhb_clear { (self.bhb_loops.0 as u32) << 16 | (self.bhb_loops.1 as u32) << 8 } else { 0 };
+        bhb | self.verw_on_exit as u32
+    }
 }
 
 /// The first `require`d choice whose verdict is `Vulnerable`.
@@ -462,6 +485,11 @@ pub fn decide(pr: &Probe, pol: &Policies) -> (Report, Plan) {
     }
     if bhi == Verdict::Mitigated(Method::BhiDisS) {
         plan.spec_ctrl |= SPEC_CTRL_BHI_DIS_S;
+    }
+    plan.bhb_clear = bhi == Verdict::Mitigated(Method::BhbClear);
+    // BHI_DIS_S is not there to use: a core that has it natively but hides it, or any guest (the host's core is unknown), needs the long loop.
+    if plan.bhb_clear && (pr.hypervisor || pr.intel_model_in(INTEL_BHB_LONG)) {
+        plan.bhb_loops = BHB_LONG;
     }
     plan.verw_on_exit = [mds, taa, rfds].contains(&Verdict::Mitigated(Method::Verw));
     plan.de_cfg_zenbleed = zenbleed == Verdict::Mitigated(Method::DeCfg);
@@ -619,7 +647,7 @@ fn bhi(pr: &Probe, v2: Verdict) -> Verdict {
             if pr.bhi_ctrl {
                 Verdict::Mitigated(Method::BhiDisS)
             } else {
-                Verdict::Vulnerable("no BHI_DIS_S, and the BHB clearing loop is not in the tree")
+                Verdict::Mitigated(Method::BhbClear)
             }
         }
         // Retpoline takes every indirect branch off the predictor.
@@ -683,7 +711,7 @@ fn zenbleed(pr: &Probe) -> Verdict {
 // Every MSR here is read or written only behind the bit that says it exists, so a CPU without one never sees a #GP.
 
 #[cfg(target_arch = "x86_64")]
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(target_arch = "x86_64")]
 use crate::cpu::features::read_cpuid;
 #[cfg(target_arch = "x86_64")]
@@ -694,10 +722,9 @@ use crate::cpu::{rdmsr, wrmsr};
 const MSR_EFER: u32 = 0xC000_0080;
 
 #[cfg(target_arch = "x86_64")]
-/// 1 while ring-3 returns execute `verw` (read by `trap_entry.S`, which
-/// tests it on every return to ring 3).
+/// `Plan::user_mit` of the boot's plan, read by `trap_entry.S` on every syscall entry and return to ring 3.
 #[unsafe(no_mangle)]
-pub static X86_VERW_ON_EXIT: AtomicU8 = AtomicU8::new(0);
+pub static X86_USER_MIT: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(target_arch = "x86_64")]
 static SPEC_CTRL_BITS: AtomicU64 = AtomicU64::new(0);
@@ -733,7 +760,7 @@ pub fn select(pol: &Policies) -> (Probe, Report, Plan) {
     EFER_AIBRS_ON.store(plan.efer_aibrs, Ordering::Relaxed);
     DE_CFG_ZENBLEED_ON.store(plan.de_cfg_zenbleed, Ordering::Relaxed);
     GDS_ENABLE.store(plan.gds_enable, Ordering::Relaxed);
-    X86_VERW_ON_EXIT.store(plan.verw_on_exit as u8, Ordering::Release);
+    X86_USER_MIT.store(plan.user_mit(), Ordering::Release);
     (pr, report, plan)
 }
 
@@ -950,12 +977,29 @@ mod tests {
         assert_eq!(r.mds.label(), "not-affected");
         assert_eq!(r.taa.label(), "not-affected", "TAA_NO, whatever RTM says");
         assert!(!plan.verw_on_exit);
-        // No BHI_NO and no BHI_CTRL: eIBRS alone leaves BHI open.
-        assert_eq!(r.bhi.label(), "vulnerable");
+        // No BHI_NO and no BHI_CTRL: eIBRS alone leaves BHI open, so the syscall entry clears the BHB.
+        assert_eq!(r.bhi, Verdict::Mitigated(Method::BhbClear));
+        assert!(plan.bhb_clear);
+        assert_eq!(plan.spec_ctrl & SPEC_CTRL_BHI_DIS_S, 0);
+        // Pre-Alder Lake bare metal: the short loop. Under a hypervisor the host core is unknown: the long one.
+        assert_eq!(decide(&Probe { hypervisor: false, ..icelake_server() }, &PROBE).1.bhb_loops, BHB_SHORT);
+        assert_eq!(plan.bhb_loops, BHB_LONG);
+        assert_eq!(plan.user_mit(), 12 << 16 | 7 << 8);
+        assert_eq!(Plan { verw_on_exit: true, bhb_loops: BHB_SHORT, ..plan }.user_mit(), 5 << 16 | 5 << 8 | 1);
+        // An Alder Lake class core whose BHI_CTRL is hidden: the long loop even on bare metal.
+        let adl = Probe { hypervisor: false, ident: CpuIdent { model: 0x9A, ..icelake_server().ident }, ..icelake_server() };
+        let (r, plan) = decide(&adl, &PROBE);
+        assert_eq!((r.bhi, plan.bhb_loops), (Verdict::Mitigated(Method::BhbClear), BHB_LONG));
+        // Every listed model is an Intel family 6 part and none is a pre-Alder Lake one.
+        for m in INTEL_BHB_LONG {
+            assert!(![0x6A, 0x6C, 0x7E, 0x8C, 0x8D, 0xA7, 0x55, 0x5E].contains(m), "{m:#x}");
+        }
         let (r, plan) = decide(&sapphire_rapids(), &PROBE);
         assert_eq!(r.spectre_v2, Verdict::Mitigated(Method::Eibrs));
         assert_eq!(r.bhi, Verdict::Mitigated(Method::BhiDisS));
         assert_eq!(plan.spec_ctrl, SPEC_CTRL_IBRS | SPEC_CTRL_BHI_DIS_S);
+        assert!(!plan.bhb_clear, "BHI_DIS_S replaces the loop");
+        assert_eq!(plan.user_mit() >> 8, 0, "no loop: the word's BHB bytes are 0");
         assert_eq!(r.gds.label(), "not-affected");
         assert_eq!(r.rfds.label(), "not-affected");
         // eIBRS also covers Retbleed on a part that would be listed.
@@ -1135,7 +1179,7 @@ mod tests {
         let names: Vec<&str> = r.rows().iter().map(|(n, _)| *n).collect();
         assert_eq!(names, ["meltdown", "l1tf", "mds", "taa", "rfds", "gds", "spectre_v2", "bhi", "retbleed",
                            "srso", "zenbleed"]);
-        for m in [Method::Eibrs, Method::AutoIbrs, Method::Retpoline, Method::BhiDisS, Method::Verw,
+        for m in [Method::Eibrs, Method::AutoIbrs, Method::Retpoline, Method::BhiDisS, Method::BhbClear, Method::Verw,
                   Method::Microcode, Method::DeCfg, Method::NoStaleFrame] {
             assert!(!m.label().is_empty() && !m.label().contains(' '));
         }

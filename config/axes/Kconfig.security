@@ -415,11 +415,15 @@ choice
       Intel cores with eIBRS but no BHI_NO let history from another context
       steer an indirect branch (CVE-2022-0001/0002). The mitigation is
       IA32_SPEC_CTRL.BHI_DIS_S (CPUID.(7,2):EDX[4]); a CPU without eIBRS is
-      covered by the retpoline. The software BHB-clearing loop is not in the
-      tree: an eIBRS CPU with neither BHI_NO nor BHI_DIS_S is `vulnerable`.
+      covered by the retpoline. An eIBRS CPU with neither BHI_NO nor BHI_DIS_S
+      gets the software BHB-clearing loop on syscall entry only (not on
+      interrupts, exceptions, NMI or VM exit): 5x5, or 12x7 on Alder Lake and later or under any
+      hypervisor.
       Depends on the Spectre v2 choice (n there leaves indirect branches open).
-      Cost: the CPU's own, a few percent on indirect-branch-heavy code.
-      n: not looked at.
+      Cost: BHI_DIS_S is the CPU's own, a few percent on indirect-branch-heavy
+      code; the loop is about 110 (5x5) or 320 (12x7) instructions per
+      syscall, counted from the asm.
+      n: not looked at, and the loop compiles out.
 
     config X86_MIT_BHI_NEVER
         bool "n: do not look at it, do nothing"
