@@ -1756,6 +1756,12 @@ pub mod label {
         send_label(label | slot(tid).map_or(0, |i| SCOPE[i].load(Ordering::Acquire)), principal_of(tid))
     }
 
+    /// `label` sent through `h` of `t`, less what a declassify warrant on `h` lowers (spending it).
+    #[inline]
+    pub fn declassified(t: &crate::cap::CapTable, h: azos_abi::cap::CapHandle, label: u32) -> u32 {
+        if label == 0 { 0 } else { t.take_declassify(h, label).map_or(label, |lowered| label & !lowered) }
+    }
+
     /// `tid` accepted `label`. Its scope is exactly that until it replies.
     pub fn enter(tid: u32, label: u32) {
         if let Some(i) = slot(tid) {

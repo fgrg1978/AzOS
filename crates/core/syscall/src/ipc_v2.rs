@@ -26,7 +26,7 @@ use azos_abi::ipc_msg::{
 };
 use azos_abi::version::{check, Header};
 use azos_caps::cap_store::{self, CapXfer};
-use azos_ipc::fastcall::{self, Collected, Held, Payload, V2_CAPS, V2_WORDS, WORDS};
+use azos_ipc::fastcall::{self, Collected, Payload, V2_CAPS, V2_WORDS, WORDS};
 use crate::ipc_deadline::Chain;
 
 /// One code for every refusal that would otherwise report on a table the
@@ -281,12 +281,12 @@ fn call_v2_after(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc, waited: bool) -> i
     // task that holds none pays one load.
     // A kernel-hosted destination is never refused by the chain: the deadline it
     // is held to travels to the effect gate, which refuses what no longer fits and
-    // lands a stop (`chain_deadline_hosted`).
+    // lands a stop (`ipc_deadline::held_chain_soft`).
     let hosted = azos_ipc::endpoint::host_key(dest.owner).is_some();
     let chained = if hosted {
-        chain_deadline_soft(now, d.deadline, caller_idx, caller_tid, dest.owner, true)
+        crate::ipc_deadline::held_chain_soft(now, d.deadline, caller_idx, caller_tid, dest.owner, true)
     } else {
-        chain_deadline(now, d.deadline, caller_idx, caller_tid, dest.owner)
+        crate::ipc_deadline::held_chain(now, d.deadline, caller_idx, caller_tid, dest.owner)
     };
     let eff = match chained {
         Ok(e) => e,
@@ -306,7 +306,7 @@ fn call_v2_after(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc, waited: bool) -> i
     let (badge, label) = cap_store::with_table(caller_tid, |t| {
         let h = CapHandle(ep_raw as u32);
         let badge = t.ext_of(h).map_or(0, |e| e.badge);
-        (badge, if label == 0 { 0 } else { t.take_declassify(h, label).map_or(label, |lowered| label & !lowered) })
+        (badge, azos_ipc::endpoint::label::declassified(t, h, label))
     })
     .unwrap_or((0, label));
     // An interface the kernel hosts is served here, on the caller's own
@@ -354,7 +354,7 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
     }
     // The kernel's own call is never refused by the chain (a stop, a sensor read):
     // it takes the ceiling if one is live, and none past it.
-    let eff = match chain_deadline_soft(now, d.deadline, caller_idx, caller_tid, owner, false) {
+    let eff = match crate::ipc_deadline::held_chain_soft(now, d.deadline, caller_idx, caller_tid, owner, false) {
         Ok(e) => e,
         Err(Chain::Expired) => return Status::Deadline.to_syscall_ret(),
         Err(Chain::Over(r)) => {
@@ -400,7 +400,7 @@ pub fn canary_timeout_strands() {
 /// [`call_v2`] past the resolution: queue the call on the task serving
 /// `dest`, moving `xs`, and wait for the answer. `eff` is the deadline the
 /// call carries: the caller's own, or the ceiling it inherits
-/// ([`chain_deadline`]).
+/// (`ipc_deadline::held_chain`).
 #[allow(clippy::too_many_arguments)]
 fn call_task_served(
     caller_idx: usize, caller_tid: u32, dest: azos_ipc::endpoint::Dest, xs: &[CapXfer], badge: u32, label: u32,
@@ -583,44 +583,6 @@ fn timed_expired(until: u64) -> bool {
     azos_devif::call_slot::timed_wait_step(azos_time::now(), until) == azos_devif::call_slot::TimedWait::Settle
 }
 
-/// The deadline the call `caller_tid` (slot `caller_idx`) makes at `now` to the
-/// task `server` carries, asking `asked`: its own, or, when the caller works on a
-/// call that carries a deadline, held to that call's ceiling
-/// (`ipc_deadline::chain`). A caller that holds no live warrant, or holds
-/// several (which one it works under is not known), is a root: its own deadline,
-/// as before. One load for a task that never accepted a deadline call.
-/// Runtime canary `ipc-chain-canary`: no call is held to a ceiling.
-#[inline(always)]
-fn chain_deadline(now: u64, asked: u64, caller_idx: usize, caller_tid: u32, server: u32) -> Result<u64, Chain> {
-    match fastcall::held(caller_idx, caller_tid) {
-        Held::Live { ceiling, .. } if !CANARY_CHAIN_OFF.load(core::sync::atomic::Ordering::Relaxed) => {
-            crate::ipc_deadline::chain(now, asked, ceiling, caller_tid, server)
-        }
-        _ => Ok(asked),
-    }
-}
-
-/// [`chain_deadline`] for a call to a kernel-hosted interface
-/// (`ipc_deadline::for_hosted`) or the kernel's own call by name (`for_kernel`):
-/// never refused by the chain.
-#[inline(always)]
-fn chain_deadline_soft(
-    now: u64, asked: u64, caller_idx: usize, caller_tid: u32, server: u32, hosted: bool,
-) -> Result<u64, Chain> {
-    match fastcall::held(caller_idx, caller_tid) {
-        Held::Live { ceiling, .. } if !CANARY_CHAIN_OFF.load(core::sync::atomic::Ordering::Relaxed) => {
-            if crate::ipc_deadline::hosted_refuse() {
-                crate::ipc_deadline::chain(now, asked, ceiling, caller_tid, server)
-            } else if hosted {
-                crate::ipc_deadline::for_hosted(now, asked, ceiling, caller_tid, server)
-            } else {
-                crate::ipc_deadline::for_kernel(now, asked, ceiling, caller_tid, server)
-            }
-        }
-        _ => Ok(asked),
-    }
-}
-
 /// Runtime canary `ipc-reg-reply-canary`: the register-form reply answers a call that
 /// carries a ceiling instead of refusing it.
 static CANARY_REG_REPLY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -633,13 +595,6 @@ pub fn canary_reg_reply() {
 /// May the register-form reply answer a call with a ceiling (canary only)?
 pub(crate) fn reg_reply_allowed() -> bool {
     CANARY_REG_REPLY.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-static CANARY_CHAIN_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// Arm the `ipc-chain-canary` canary (boot only).
-pub fn canary_chain_off() {
-    CANARY_CHAIN_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// A proxy in slot `server_slot` used up the per-call budget of its server on
@@ -700,7 +655,7 @@ fn call_kernel_hosted(key: u16, caller_tid: u32, ep_raw: u64, d: &MsgDesc, eff: 
         return einval();
     }
     // The interface reads the deadline the call is held to: its own, or the
-    // ceiling it inherits (`chain_deadline`).
+    // ceiling it inherits (`ipc_deadline::held_chain_soft`).
     let held;
     let d = if eff != d.deadline {
         held = MsgDesc { deadline: eff, ..*d };

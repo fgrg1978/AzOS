@@ -406,3 +406,41 @@ pub fn for_kernel(now: u64, asked: u64, ceiling: u64, caller_tid: u32, server_ti
     }
     Ok(effective(asked, ceiling).unwrap_or(ceiling))
 }
+
+static CANARY_CHAIN_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the `ipc-chain-canary` canary (boot only).
+pub fn canary_chain_off() {
+    CANARY_CHAIN_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The earliest ceiling `caller_tid` (slot `caller_idx`) works under, 0 for none.
+#[inline(always)]
+fn held_ceiling(caller_idx: usize, caller_tid: u32) -> u64 {
+    match azos_ipc::fastcall::held(caller_idx, caller_tid) {
+        azos_ipc::fastcall::Held::Live { ceiling, .. } if !CANARY_CHAIN_OFF.load(core::sync::atomic::Ordering::Relaxed) => ceiling,
+        _ => 0,
+    }
+}
+
+/// The deadline a call of `caller_tid` to `server` carries, asking `asked`: held to
+/// the ceiling of the call it works on ([`chain`]), its own when it works on none.
+#[inline(always)]
+pub fn held_chain(now: u64, asked: u64, caller_idx: usize, caller_tid: u32, server: u32) -> Result<u64, Chain> {
+    match held_ceiling(caller_idx, caller_tid) {
+        0 => Ok(asked),
+        ceiling => chain(now, asked, ceiling, caller_tid, server),
+    }
+}
+
+/// [`held_chain`] for a call to a kernel-hosted interface ([`for_hosted`]) or the
+/// kernel's own call by name ([`for_kernel`]): never refused by the chain.
+#[inline(always)]
+pub fn held_chain_soft(now: u64, asked: u64, caller_idx: usize, caller_tid: u32, server: u32, hosted: bool) -> Result<u64, Chain> {
+    match held_ceiling(caller_idx, caller_tid) {
+        0 => Ok(asked),
+        ceiling if hosted_refuse() => chain(now, asked, ceiling, caller_tid, server),
+        ceiling if hosted => for_hosted(now, asked, ceiling, caller_tid, server),
+        ceiling => for_kernel(now, asked, ceiling, caller_tid, server),
+    }
+}

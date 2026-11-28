@@ -96,7 +96,7 @@ pub(in crate::boot) fn install_ipc_runtime() {
     // Runtime canary: a nested call is not held to the ceiling of the call it
     // works on.
     if canary!("ipc-chain-canary") {
-        azos_syscall::ipc_v2::canary_chain_off();
+        azos_syscall::ipc_deadline::canary_chain_off();
     }
     // Runtime canaries: a hosted call or ring entry under an expired deadline is refused
     // before the gate; the register reply answers a deadline call.
