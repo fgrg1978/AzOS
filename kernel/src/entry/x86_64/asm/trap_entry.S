@@ -34,6 +34,7 @@
 .equ PC_FP_LIVE,    {pc_fp_live}
 .equ PC_TSS_RSP0,   {pc_tss_rsp0}
 .equ SYSCALL_VEC,   {syscall_vector}
+.equ GP_VEC,        {gp_vector}
 .equ FIRST_IRQ_VEC, {first_interrupt}
 .equ USER_CS,       {user_cs}
 .equ USER_DS,       {user_ds}
@@ -42,6 +43,7 @@
 .equ USE_SYSRET,    {use_sysret}
 .equ SMAP_CLAC,     {smap_clac}
 .equ MIT_VERW,      {mit_verw}
+.equ MIT_BHB,       {mit_bhb}
 .equ MIT_SWAPGS,    {mit_swapgs}
 .equ KERNEL_DS,     {kernel_ds}
 // canary (`syscall-abi-canary`: the exit flips bit 0 of rbx when the call's rsi was SYSCALL_ABI_CANARY_A1).
@@ -66,14 +68,44 @@
 .endif
 .endm
 
-// `verw` last before ring 3, when the boot set X86_VERW_ON_EXIT. A memory operand clears the buffers. Only flags change.
+// `verw` last before ring 3, when bit 0 of X86_USER_MIT is set. A memory operand clears the buffers. Only flags change.
 .macro VERW_ON_EXIT
 .if MIT_VERW
-    cmpb $0, X86_VERW_ON_EXIT(%rip)
+    testb $1, X86_USER_MIT(%rip)
     je 78f
     verw x86_verw_sel(%rip)
 78:
 .endif
+.endm
+
+// The BHB-clearing loop, when bytes 1-2 of X86_USER_MIT hold its counts. rax waits in r11: both are in the frame already (rax by SAVE_REGS*, r11 as the pushed RFLAGS).
+.macro BHB_CLEAR
+.if MIT_BHB
+    cmpw $0, X86_USER_MIT+1(%rip)
+    je 79f
+    movq %rax, %r11
+    call x86_bhb_clear_loop
+    movq %r11, %rax
+79:
+.endif
+.endm
+
+// Every GPR is in the frame: no ring-3 value stays in a register the kernel's speculation can use. rdi holds the frame.
+.macro CLEAR_REGS
+    xorl %eax, %eax
+    xorl %ebx, %ebx
+    xorl %ecx, %ecx
+    xorl %edx, %edx
+    xorl %esi, %esi
+    xorl %ebp, %ebp
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    xorl %r10d, %r10d
+    xorl %r11d, %r11d
+    xorl %r12d, %r12d
+    xorl %r13d, %r13d
+    xorl %r14d, %r14d
+    xorl %r15d, %r15d
 .endm
 
 .macro SAVE_REGS
@@ -185,17 +217,29 @@ x86_64_vector_entry:
 trap_common:
     CLAC_IF_SMAP
     testb $3, 24(%rsp)               // the pushed CS: from ring 3?
-    jz 1f
-    swapgs
+    jnz 2f
+    cmpq $GP_VEC, (%rsp)
+    jne 1f
+    pushq %rax
+    leaq iret_user_site(%rip), %rax
+    cmpq %rax, 24(%rsp)              // the #GP's RIP, one push down
+    popq %rax
+    jne 1f
+    // The user `iretq` faulted in ring 0 with the user GS live. Its five-word frame is still above this one: it becomes the frame of a ring-3 #GP.
+    movq 40(%rsp), %rsp
+    pushq $0
+    pushq $GP_VEC
+2:  swapgs
 1:
 .if MIT_SWAPGS
-    // CVE-2019-1125: a mispredicted `jz` would issue the `%gs:` loads below on the wrong GS. `lfence` where the arms meet.
+    // CVE-2019-1125: a mispredicted branch would issue the `%gs:` loads below on the wrong GS. `lfence` where the arms meet.
     lfence
 .endif
     subq $TF_VECTOR, %rsp
     SAVE_REGS
     cld                              // the C ABI's DF = 0
     movq %rsp, %rdi
+    CLEAR_REGS
     cmpq $FIRST_IRQ_VEC, TF_VECTOR(%rsp)
     jb trap_call_here                // an exception: stay on this stack
 
@@ -270,8 +314,10 @@ trap_return:
 iret_user:
     RESTORE_REGS
     addq $TF_RIP, %rsp
+iret_user_tail:
     VERW_ON_EXIT
     swapgs
+iret_user_site:
     iretq
 
 ret_kernel:
@@ -294,6 +340,7 @@ ist_common:
     shrq $32, %rdx
     wrmsr
     movq %rsp, %rdi
+    CLEAR_REGS
     call x86_64_trap_entry
     movl $IA32_GS_BASE, %ecx
     movq TF_GS_SAVED(%rsp), %rax
@@ -302,6 +349,12 @@ ist_common:
     wrmsr
     RESTORE_REGS
     addq $TF_RIP, %rsp
+.if MIT_VERW
+    testb $3, 8(%rsp)                // the frame's CS: back to ring 3?
+    jz 1f
+    VERW_ON_EXIT
+1:
+.endif
     iretq
 
 // `syscall` left RIP in RCX and RFLAGS in R11, cleared IF via FMASK, and did not switch stacks.
@@ -320,6 +373,7 @@ syscall_entry:
     subq $TF_VECTOR, %rsp
 .if SYSCALL_LEAN
     SAVE_REGS_SYSCALL
+    BHB_CLEAR
     movq %rsp, %rdi
     // Only a `syscall` reaches here, so there is no `x86_64_trap_entry` decode.
 .if IPC_FAST_ENTRY
@@ -328,12 +382,15 @@ syscall_entry:
     testq $-5, %rcx
     jz .Lsyscall_fast_ipc
 .endif
+    CLEAR_REGS
     call x86_64_native_syscall
     movq %rax, %rbx
     // fall through to syscall_return
 .else
     SAVE_REGS
+    BHB_CLEAR
     movq %rsp, %rdi
+    CLEAR_REGS
     call x86_64_trap_entry
     movq %rax, %rbx
     jmp trap_return
@@ -376,12 +433,11 @@ syscall_return:
     // `iretq`: rcx/r11 keep the RIP/RFLAGS just loaded, not a kernel value.
     RESTORE_REGS_SYSCALL
     addq $TF_RIP, %rsp
-    VERW_ON_EXIT
-    swapgs
-    iretq
+    jmp iret_user_tail
 
 .if IPC_FAST_ENTRY
 .Lsyscall_fast_ipc:
+    CLEAR_REGS
     call x86_64_fast_ipc_syscall
     movq %rax, %rbx
     jmp syscall_return
@@ -407,6 +463,39 @@ x86_64_ipc_resume_stub:
     jmp trap_return
 .endif
 .size x86_64_ipc_resume_stub, . - x86_64_ipc_resume_stub
+
+.if MIT_BHB
+// Intel's BHB-clearing sequence as Linux's clear_bhb_loop, with the boot's counts: 5 outer and 5 inner before Alder Lake, 12 and 7 from Alder Lake on and under a hypervisor. Clobbers eax and ecx; the calls and returns match.
+// The RETs sit in the upper half of a 64-byte line and the loop is calls and returns so the loop stream detector does not take it over.
+.balign 64, 0xcc
+x86_bhb_clear_loop:
+    movzbl X86_USER_MIT+2(%rip), %ecx
+    call .Lbhb_outer
+    jmp .Lbhb_done
+    .balign 64, 0xcc
+    .skip 32 - 5, 0xcc
+.Lbhb_outer:
+    call .Lbhb_inner
+.Lbhb_ret1:
+    ret
+    .balign 64, 0xcc
+    .skip 32 - 20, 0xcc
+.Lbhb_inner:
+    movzbl X86_USER_MIT+1(%rip), %eax
+.Lbhb_spin:
+    jmp .Lbhb_next
+    nop
+.Lbhb_next:
+    subl $1, %eax
+    jnz .Lbhb_spin
+    subl $1, %ecx
+    jnz .Lbhb_outer
+.Lbhb_ret2:
+    ret
+.Lbhb_done:
+    lfence
+    ret
+.endif
 
 x86_64_ret_to_user:
     endbr64                          // CFI landing pad (Kconfig X86_CET_IBT)

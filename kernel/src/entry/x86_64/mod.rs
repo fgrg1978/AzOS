@@ -50,6 +50,11 @@ const _: () = assert!(core::mem::offset_of!(TrapFrame, vector) + 8 == core::mem:
 const _: () = assert!(
     core::mem::offset_of!(TrapFrame, regs) + 8 * gpr::COUNT == core::mem::offset_of!(TrapFrame, vector));
 
+// The asm indexes these per-CPU tables by `%gs:0`, which `init_cpu` bounds by `MAX_HARTS`.
+const _: () = assert!(
+    crate::MAX_HARTS == azos_arch::tlb::TLB_MAX_HARTS && crate::MAX_HARTS == azos_arch_api::tlb_gen::HARTS,
+    "AZOS_IRQ_STACK_BASE, AZOS_HART_CR3 and AZOS_TLB_SWITCH_FLUSH must have one length");
+
 pub const fn tf_reg(r: usize) -> usize {
     core::mem::offset_of!(TrapFrame, regs) + 8 * r
 }
@@ -59,9 +64,9 @@ const SYSCALL_ARGS: [usize; 6] = [gpr::RDI, gpr::RSI, gpr::RDX, gpr::R10, gpr::R
 /// What `syscall` preserves besides rax, rdx first (the SysV second return).
 const SYSCALL_OUT: [usize; 6] = [gpr::RDX, gpr::RSI, gpr::RDI, gpr::R8, gpr::R9, gpr::R10];
 
-/// Not [`idt::SYSCALL_VECTOR`], so the return takes `iretq` and restores rcx and r11.
-pub(crate) const REBUILT_VECTOR: u64 = 0;
-const _: () = assert!(REBUILT_VECTOR != idt::SYSCALL_VECTOR);
+/// Not [`idt::SYSCALL_VECTOR`], so the return takes `iretq` and restores rcx and r11. Above 255: no hardware vector.
+pub(crate) const REBUILT_VECTOR: u64 = idt::SYSCALL_VECTOR + 1;
+const _: () = assert!(REBUILT_VECTOR > 255 && REBUILT_VECTOR != idt::SYSCALL_VECTOR);
 
 impl TrapFrame {
     /// Every general register is zero. No kernel value reaches ring 3.

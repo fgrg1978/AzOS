@@ -161,6 +161,11 @@ impl ArchFrame for TrapFrame {
         }
         let mut r = azos_sched::UserRegs::default();
         r.gpr = self.regs;
+        if self.vector == idt::SYSCALL_VECTOR {
+            // A lean syscall frame never stores rcx and r11: they are the return RIP and RFLAGS.
+            r.gpr[gpr::RCX] = self.rip;
+            r.gpr[gpr::R11] = self.rflags;
+        }
         r.rsp = self.rsp;
         r.rflags = self.rflags;
         r.fs_base = azos_arch::cpu::rdmsr(cpu::IA32_FS_BASE);

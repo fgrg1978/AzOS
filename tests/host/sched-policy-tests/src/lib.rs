@@ -1897,6 +1897,16 @@ mod thread_birth_order {
         assert!(create < info && info < ctx, "queue, then page table, then hand-off: {b}");
     }
 
+    /// x86_64: a non-canonical entry would make the first `iretq` fault in ring 0.
+    #[test]
+    fn non_canonical_entry_refused_early() {
+        let c = code();
+        let b = super::tid_lookup::body(&c, "pub fn thread_create_impl(");
+        let check = b.find("!azos_arch::cpu::is_canonical_user(entry)").expect("the entry is not checked");
+        let create = b.find("try_task_create_init(").expect("thread creation moved");
+        assert!(check < create, "the entry is checked after the thread exists: {b}");
+    }
+
     #[test]
     fn a_new_thread_leaves_its_wait_loop_only_through_the_hand_off() {
         let c = code();

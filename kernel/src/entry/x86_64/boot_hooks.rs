@@ -374,10 +374,11 @@ fn mitigations() {
         }
     }
     let (sc, efer) = azos_arch::ext::mitigations::readback_this_cpu();
-    kprintln!("[MITIGATE] indirect branches: {} (thunk {}), verw on exit {}, SPEC_CTRL {:#x}, AIBRS {}",
+    let user = azos_arch::ext::mitigations::X86_USER_MIT.load(core::sync::atomic::Ordering::Relaxed);
+    kprintln!("[MITIGATE] indirect branches: {} (thunk {}), verw on exit {}, bhb loop on syscall entry {}x{}, SPEC_CTRL {:#x}, AIBRS {}",
         r.spectre_v2.label(),
         if p::MIT_SPECTRE_V2 == azos_arch_api::isa::ExtPolicy::Probe { "built" } else { "not built" },
-        plan.verw_on_exit, sc, efer & azos_arch::ext::mitigations::EFER_AIBRS != 0);
+        plan.verw_on_exit, user >> 16 & 0xff, user >> 8 & 0xff, sc, efer & azos_arch::ext::mitigations::EFER_AIBRS != 0);
 }
 
 /// RAM above this is left out: the direct map

@@ -2492,7 +2492,7 @@ fn fork_hooked_inner(
 ///
 /// Returns the new TID, `Again` when the group, the group table or the
 /// task pool is full or the group is ending, `-1` for a caller with no user
-/// address space.
+/// address space or a zero `stack` (x86_64: also a non-canonical entry or tls).
 pub fn thread_create_impl(
     entry: u64,
     stack: u64,
@@ -2508,12 +2508,12 @@ pub fn thread_create_impl(
     if space.is_none() || stack == 0 {
         return -1;
     }
-    // x86_64: the thread pointer is written to IA32_FS_BASE at the thread's
-    // first entry, and `wrmsr` of a non-canonical value is a #GP in the kernel.
-    // arch-only: a non-canonical FS base faults on `wrmsr`; no other ISA has
-    // a thread-pointer write that can fault in the kernel.
+    // arch-only: a non-canonical FS base (`wrmsr`) or RIP (`iretq`) faults in
+    // ring 0; elsewhere a bad thread pointer or pc faults in user mode.
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    if tls.is_some_and(|t| !azos_arch::cpu::is_user_tls_base(t)) {
+    if tls.is_some_and(|t| !azos_arch::cpu::is_user_tls_base(t))
+        || !azos_arch::cpu::is_canonical_user(entry)
+    {
         return -1;
     }
     let Some(me_idx) = crate::scheduler::current_slot() else { return -1 };
