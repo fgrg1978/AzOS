@@ -4,6 +4,8 @@
 //! The index width is the smallest that holds `0..MAX`, not `MAX` itself. `Shm` and `IoRing` stay at 8 index bits because their 16-slot pools are source literals this file does not mount. Every legal `MAX_PORTS` (`range 4 65536`) leaves at least [`MIN_GEN_BITS`].
 //! A wrap revokes one free slot's stale capabilities only (`sweep_index`). Still O(`MAX_TASKS`) cap-table locks, once per `gen_max` reuses of that slot, rather than widening `CapSlot::resource` to 64 bits. No pool lock is held across the walk.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use super::{ty, Cap, CapPerms, CapTarget, CapType};
 
 pub use azos_common::slot_ref::{take_slot_gen, Layout, SlotGen, MIN_GEN_BITS, SHM};
@@ -92,6 +94,41 @@ pub fn grant_packed<T: CapTarget>(tid: u32, perms: CapPerms, r: u32) -> Option<C
 /// The slot is free, so a match is stale. No pool lock: destroy holds a table lock, then a pool lock.
 pub fn sweep_index(kind: CapType, idx: u32) -> usize {
     crate::cap_store::revoke_index_in_every_table(kind, idx)
+}
+
+/// First bit of each packed kind's indexes in [`SWEEPING`] (by `CapType::raw`; `u32::MAX` if unpacked), and the bit count.
+const fn sweep_layout() -> ([u32; 256], usize) {
+    let (mut base, mut raw, mut bits) = ([u32::MAX; 256], 0, 0usize);
+    while raw < 256 {
+        let packed = match CapType::from_raw(raw as u8) {
+            Some(k) => layout(k),
+            None => None,
+        };
+        if let Some(l) = packed {
+            base[raw] = bits as u32;
+            bits += 1 << l.idx_bits();
+        }
+        raw += 1;
+    }
+    (base, bits)
+}
+
+static SWEEP_BASE: [u32; 256] = sweep_layout().0;
+const SWEEP_WORDS: usize = sweep_layout().1.div_ceil(32);
+
+/// Indexes a wrap sweep is walking. Marked before the first table lock, so a move under a table the
+/// sweep has released sees the mark: no capability lands behind the sweep.
+static SWEEPING: [AtomicU32; SWEEP_WORDS] = [const { AtomicU32::new(0) }; SWEEP_WORDS];
+
+/// The word and bit that mark `idx` of `kind` as swept; `None` for an unpacked kind.
+pub(crate) fn sweep_mark(kind: CapType, idx: u32) -> Option<(&'static AtomicU32, u32)> {
+    let b = SWEEP_BASE[kind.raw() as usize].checked_add(idx)? as usize;
+    Some((SWEEPING.get(b / 32)?, 1 << (b % 32)))
+}
+
+/// A move or copy of this capability would outlive the sweep of its index. The caller holds the receiving table lock.
+pub(crate) fn being_swept(kind: CapType, resource: u32) -> bool {
+    sweep_mark(kind, idx(kind, resource)).is_some_and(|(w, bit)| w.load(Ordering::Relaxed) & bit != 0)
 }
 
 #[cfg(kani)]
