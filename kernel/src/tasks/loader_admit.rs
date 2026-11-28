@@ -26,6 +26,13 @@ pub fn admit(bytes: u64, frame_bytes: u64, limit: u32, max_run: u32) -> Result<u
     Ok(frames)
 }
 
+/// The frames that stage an image whose row budget is `row` (pages): the
+/// ring-3 default when no row is known, never unbounded.
+pub fn staging_frames(row: Option<u32>, frame_bytes: u64) -> u32 {
+    let units = row.unwrap_or(azos_topology::RING3_DEFAULT_PAGES);
+    azos_topology::frames_for(units as u64, frame_bytes).min(u32::MAX as u64) as u32
+}
+
 impl Refusal {
 
     pub fn frames(self) -> u32 {

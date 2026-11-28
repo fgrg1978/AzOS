@@ -40,6 +40,15 @@ extern crate topology_seed_test_drivers as azos_drv_irqchip;
 const AUTORUN_DRIVETRAIN: bool =
     azos_topology::builder::DRIVETRAIN && !cfg!(feature = "flight-tool-drivetrain");
 
+/// The drivetrain's commander also calls `authority`, reads `behavior` and,
+/// with the inference service, calls `endpoint.infer`.
+#[cfg(test)]
+const AUTORUN_COMMANDER: &[&str] = match (AUTORUN_DRIVETRAIN, azos_limits::USERSPACE_MLSRV) {
+    (true, true) => &["authority", "behavior", "endpoint.infer"],
+    (true, false) => &["authority", "behavior"],
+    (false, _) => &[],
+};
+
 /// How many rows the built-in topology declares, from the facts the builder
 /// reads: 26 with every optional row of a robot build (28 with the IPC
 /// canary's `VSSRV.ELF`/`EPSRV.ELF`), less each row this configuration leaves
@@ -74,6 +83,7 @@ fn default_tasks_len() -> usize {
         + azos_limits::USERSPACE_RG as usize
         + azos_limits::USERSPACE_FD as usize
         + azos_limits::USERSPACE_KIBI as usize
+        + azos_limits::USERSPACE_ACCEL as usize
 }
 
 // The component manager's tree and failure-contract table
@@ -419,7 +429,7 @@ policy = \"fair\"
 mod caps_tests {
     #[allow(unused_imports)] // profile-gated tests (M40) use these
     use azos_abi::cap::{CapKind, CapPerms};
-    use azos_topology::{parse_caps, parse_sched, AdmissionError, ParseError, Topology};
+    use azos_topology::{parse_caps, parse_sched, AdmissionError, CapSpec, MaybeStr, ParseError, Topology};
 
     const SCHED_PRIMER: &[u8] = b"\
 [class.safety_critical]
@@ -616,6 +626,22 @@ caps = []
             r,
             Err(ParseError::Admission(AdmissionError::DuplicateTask))
         ));
+    }
+
+    /// A full task table or grant pool is refused for that reason, not as a
+    /// duplicate name.
+    #[test]
+    fn a_full_table_is_not_a_duplicate_task() {
+        let names: Vec<String> = (0..=azos_topology::MAX_TASKS).map(|i| format!("T{i}")).collect();
+        let mut topo = Box::new(Topology::empty());
+        for n in &names[..azos_topology::MAX_TASKS] {
+            topo.push_task(MaybeStr::from_bytes(n.as_bytes()), MaybeStr::from_bytes(b"c"), 0, &[]).unwrap();
+        }
+        let last = MaybeStr::from_bytes(names[azos_topology::MAX_TASKS].as_bytes());
+        assert_eq!(topo.push_task(last, MaybeStr::from_bytes(b"c"), 0, &[]), Err(AdmissionError::TooManyTasks));
+        let grants = vec![CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE, target: MaybeStr::from_bytes(b"endpoint.x"), transfer: false, ops: 0 }; azos_topology::MAX_CAPS_TOTAL + 1];
+        let mut topo = Box::new(Topology::empty());
+        assert_eq!(topo.push_task(MaybeStr::from_bytes(b"T"), MaybeStr::from_bytes(b"c"), 0, &grants), Err(AdmissionError::TooManyCaps));
     }
 
     #[test]
@@ -1072,7 +1098,7 @@ mod compmgr_view {
 #[cfg(test)]
 mod manager_authority {
     use azos_abi::cap::{CapKind, CapPerms};
-    use azos_topology::builder::{manager_starts, MANAGER_CAPS_MAX, TASK_COMPMGR_IMAGE};
+    use azos_topology::builder::{manager_caps, manager_starts, MANAGER_CAPS_MAX, TASK_COMPMGR_IMAGE};
 
     /// The built-in topology has the manager's row exactly when the build has
     /// its image (Kconfig `USERSPACE_COMPMGR`): a row for an image the volume
@@ -1184,6 +1210,27 @@ mod manager_authority {
     #[test]
     fn the_caps_slots_follow_the_managers_table() {
         assert_eq!(MANAGER_CAPS_MAX, 1 + crate::tree::MAX_COMPONENTS);
+    }
+
+    /// A row the manager would start past its table is refused, not left
+    /// without its launch grant.
+    ///
+    /// **Canary.** Delete the `TooManyComponents` return in `manager_caps`: the
+    /// last assertion fails (the row past the table has no slot).
+    #[test]
+    fn the_manager_refuses_rows_past_its_table() {
+        let rows = |n: usize| {
+            let mut t = Box::new(azos_topology::Topology::empty());
+            let body: String = (0..n).map(|i| format!("[task.R{i}.ELF]\nstart = true\ncaps = []\n")).collect();
+            azos_topology::parse_caps(crate::topo_rows::leak(format!("format = 1\n{body}")).as_bytes(), &mut t).unwrap();
+            t
+        };
+        let full = rows(crate::tree::MAX_COMPONENTS);
+        let (caps, n) = manager_caps(&full).expect("a full table");
+        assert_eq!(n, 1 + azos_topology::builder::PRIVATE_SCRATCH as usize + crate::tree::MAX_COMPONENTS);
+        let last = format!("R{}.ELF", crate::tree::MAX_COMPONENTS - 1);
+        assert!(caps[..n].iter().any(|c| c.target.as_bytes() == last.as_bytes() && c.perms == CapPerms::EXEC));
+        assert_eq!(manager_caps(&rows(crate::tree::MAX_COMPONENTS + 1)).err(), Some(azos_topology::AdmissionError::TooManyComponents));
     }
 
     /// Every distinct image any row may launch is interned in the kernel's
@@ -1510,8 +1557,9 @@ mod restart_tests {
     }
 
     /// The built-in topology: every row restarts on failure, the user shell
-    /// included (its "exit gives the console back" depends on it), unless the
-    /// gate's `restart-smoke` topology sets the buzzer's ring-3 row.
+    /// included (its "exit gives the console back" depends on it), but the
+    /// one-shot accelerator example and memory-pressure tool, and the buzzer's
+    /// ring-3 row under the gate's `restart-smoke` topology.
     #[test]
     fn built_in_rows_restart_on_failure() {
         let topo = default_minimal();
@@ -1519,6 +1567,7 @@ mod restart_tests {
             let want = match t.name.as_bytes() {
                 #[cfg(feature = "restart-smoke")]
                 b"BUZZDRV.ELF" => RestartPolicy::No,
+                b"ACCEL.ELF" | b"MEMPRESS.ELF" => RestartPolicy::No,
                 _ => RestartPolicy::OnFailure,
             };
             assert_eq!(t.restart, want, "{}", t.name.as_str());
@@ -2030,9 +2079,14 @@ mod builder_tests {
         // half is `READ` on the `EPSRV.ELF` row.
         // Under `ipc-endpoint-canary` only: a board topology declares no
         // endpoint it does not serve, so these rows compile out entirely.
+        let calls: Vec<&str> = caps.iter()
+            .filter(|c| c.kind == CapKind::Endpoint && c.perms == CapPerms::WRITE)
+            .map(|c| c.target.as_str())
+            .filter(|t| !crate::AUTORUN_COMMANDER.contains(t))
+            .collect();
         assert_eq!(
-            caps.iter().any(|c| c.kind == CapKind::Endpoint && c.perms == CapPerms::WRITE),
-            cfg!(feature = "ipc-endpoint-canary"),
+            calls,
+            if cfg!(feature = "ipc-endpoint-canary") { vec!["endpoint.demo", "endpoint.bench"] } else { vec![] },
             "the demo endpoint's CALLER half must exist under the canary and only there",
         );
         // **The ordering is load-bearing, so it is asserted rather than
@@ -2068,24 +2122,16 @@ mod builder_tests {
             .filter(|c| c.kind == CapKind::Endpoint && azos_devif::parse_target(c.target.as_str()).is_none())
             .map(|c| c.target.as_bytes())
             .collect();
-        let want: Vec<&[u8]> = if cfg!(feature = "ipc-endpoint-canary") {
+        let mut want: Vec<&[u8]> = if cfg!(feature = "ipc-endpoint-canary") {
             vec![&b"endpoint.demo"[..], &b"endpoint.bench"[..]]
         } else {
             Vec::new()
         };
+        want.extend(crate::AUTORUN_COMMANDER.iter().filter(|t| t.starts_with("endpoint.")).map(|t| t.as_bytes()));
         assert_eq!(
             eps, want,
             "endpoint order changed: `endpoint.demo` must be seeded first, and a \
-             board topology must declare none at all",
-        );
-        // The drivetrain, and ONLY under `profile-actuation`. This is the
-        // half of the generic-deployment rule that a count alone would not catch: a
-        // generic deployment must hold no `Motor` capability whatsoever, not
-        // merely a different number of capabilities.
-        assert_eq!(
-            caps.iter().any(|c| c.kind == CapKind::Endpoint && c.target.as_str().starts_with("motor.")),
-            crate::AUTORUN_DRIVETRAIN,
-            "a drivetrain belongs to a deployment profile, not to the default topology",
+             board topology must declare none but the drivetrain commander's",
         );
         // Shutdown/reboot authority is NOT in the default topology (the power
         // endpoint is minted from the SIGNED
@@ -2135,7 +2181,7 @@ mod builder_tests {
         let disk = if cfg!(feature = "disk-part-row") { 2 } else { 0 };
         assert_eq!(
             caps.len(),
-            motors + disk
+            motors + disk + crate::AUTORUN_COMMANDER.len()
                 + match (cfg!(feature = "cap-refusal-canary"), cfg!(feature = "ipc-endpoint-canary")) {
                     // `ipc-endpoint-canary`: the demo and bench endpoints,
                     // and `Cap<Launch>` on TOOLBOX.ELF for
@@ -2149,7 +2195,7 @@ mod builder_tests {
             "sensor.0-9 READ + frame.0 READ + pwm.4 RW + gpio.20 RW + i2c.0.0x68 READ + linkkey READ \
              + entropy READ, \
              plus pwm.0/gpio.0/mmio.dt:sifive,test1 and the /fat and /tmp trees under the canary, plus \
-             motor.0/1 RW only under the actuation profile"
+             motor.0/1 RW and the commander's grants only under the actuation profile"
         );
         // The MMIO grant: READ on a device nothing drives, named by what it is
         // (the MMIO region index), and only in the canary build. A READ-only grant carries
@@ -2383,21 +2429,10 @@ mod cap_seed_bridge_tests {
     use crate::cap::{targets, Cap, CapError};
     use crate::cap_store;
 
-    /// First TID this counter hands out. Below it is the range of the OTHER
-    /// counter in this binary: `crates/core/ipc/src/cap_seed.rs`'s own test module
-    /// (`tests_support::fresh_tid`, from 1), compiled in by the `#[path]`
-    /// mount above. Both started at 1, so a bridge test and a `cap_seed` test
-    /// running in parallel could share a slot's table — seen as a one-in-twenty
-    /// failure of `a_motor_id_outside_the_drivetrain_is_not_minted`, whose
-    /// "nothing was written" check read the other test's mints.
-    /// 32, not the 8 it was: `cap_seed` grew to 12 TIDs and the ranges met
-    /// again (4 in 30 under `cap-refusal-canary`). `cap_seed`'s counter now
-    /// asserts it stays below this.
-    /// 22, not 32: with the canary features on (`cap-refusal-canary` and the
-    /// profile ones) the bridge suite mints more TIDs than the 32 slots left
-    /// of `MAX_TASKS` = 64 (the sensor-endpoint tests ran out of pool, and at
-    /// 24 again once the NIC-queue, I/O-port and volume rows added theirs);
-    /// `cap_seed` uses 5..22, so 22 splits the pool without the two meeting.
+    /// First TID this counter hands out. Below it are the TIDs of
+    /// `cap_seed.rs`'s own test counter (compiled in by the `#[path]` mount
+    /// above, 5..22, asserted there), so a bridge test and a `cap_seed` test
+    /// never share a slot's table.
     const FIRST_TID: u32 = 22;
 
     static NEXT_ID: AtomicU32 = AtomicU32::new(FIRST_TID);
@@ -2651,7 +2686,7 @@ mod cap_seed_bridge_tests {
         let motors = if crate::AUTORUN_DRIVETRAIN { 2 } else { 0 };
         assert_eq!(
             minted,
-            motors
+            motors + crate::AUTORUN_COMMANDER.len()
                 + match (cfg!(feature = "cap-refusal-canary"), cfg!(feature = "ipc-endpoint-canary")) {
                     // `ipc-endpoint-canary`: the demo and bench endpoints,
                     // and `Cap<Launch>` on TOOLBOX.ELF for
@@ -2664,7 +2699,7 @@ mod cap_seed_bridge_tests {
                 + azos_limits::INSPECT as usize,
             "driver-registry + 10 sensor types + 1 camera frame + 1 pwm + 1 gpio + 1 i2c + linkkey + entropy, \
              plus pwm.0/gpio.0/mmio.dt:sifive,test1 and the /fat and /tmp trees under the canary, plus the \
-             2 motors only under the actuation profile"
+             2 motors and the commander's grants only under the actuation profile"
         );
 
         // The primitive the pair rule uses -- proves the seed is locatable by
@@ -2735,6 +2770,10 @@ mod pm_endpoint_tests;
 
 #[cfg(test)]
 mod boot_admission_tests;
+#[cfg(test)]
+mod crate_cases;
+#[cfg(test)]
+mod loader_cases;
 #[cfg(test)]
 mod lazy_rows;
 
@@ -3759,9 +3798,8 @@ mod row_sched_tests {
                 assert_eq!(t.row_sched(n), RowSched::NoRow, "{:?} is not this domain's", core::str::from_utf8(n));
             }
         }
-        // The ML service: soft_rt at the default 16; it runs at the behavior
-        // task's 14 only by donation, while the loop waits on it.
-        assert_eq!(applied(&t, b"MLSRV.ELF"), ("soft_rt".into(), 16, 16));
+        // The ML service: one above `autorun`, its client.
+        assert_eq!(applied(&t, b"MLSRV.ELF"), ("hard_rt".into(), 15, 15));
         // The buzzer's ring-3 host: best_effort 24, like GPIODRV.ELF
         // (it was soft_rt 16), above the shell.
         if azos_topology::builder::BUZZDRV_ROW {
@@ -6401,11 +6439,13 @@ mod neverallow_tests {
     }
 
     /// `endpoint-grant-transfer-server-only`: a row that does not serve a
-    /// task-hosted endpoint may not hold `DELEGATE` on it (a `DUP` holder of an
-    /// unbadged endpoint capability mints any badge); the serving row, a grant
-    /// that cannot be handed on, and a kernel-hosted interface are not it.
+    /// task-hosted endpoint may not hold `DUP` or `TRANSFER` on it (a `DUP` holder
+    /// of an unbadged endpoint capability mints any badge); the serving row, a
+    /// grant that cannot be handed on, and a kernel-hosted interface are not it.
     ///
-    /// **Canary** `endpoint-transfer-canary`: the rule finds nothing.
+    /// **Canary** `endpoint-transfer-canary`: the rule finds nothing and the first
+    /// assertion fails. Requiring both halves again in `hands_on`
+    /// (`contains(CapPerms::DELEGATE)`): the `alone` assertion fails.
     #[test]
     fn only_the_server_of_an_endpoint_holds_it_with_delegate() {
         let r = rule("endpoint-grant-transfer-server-only");
@@ -6421,6 +6461,10 @@ mod neverallow_tests {
         let mut also_calls = cap(CapKind::Endpoint, CapPerms::WRITE, b"endpoint.svc");
         also_calls.transfer = true;
         assert_eq!(refusal(&one_row(b"SVC.ELF", &[served, also_calls]), &SERVER), None, "a server's own calling right");
+        for half in [CapPerms::DUP, CapPerms::TRANSFER] {
+            let letter = cap(CapKind::Endpoint, CapPerms::WRITE.union(half), b"endpoint.svc");
+            assert_eq!(refusal(&one_row(b"CLIENT.ELF", &[letter]), &SERVER).map(|x| x.rule), Some(r), "{half:?} alone");
+        }
         let plain = cap(CapKind::Endpoint, CapPerms::WRITE, b"endpoint.svc");
         assert_eq!(refusal(&one_row(b"CLIENT.ELF", &[plain]), &SERVER), None, "not handed on");
         assert_eq!(refusal(&one_row(b"kernel_task", &[lent]), &SERVER), None, "a kernel task derives nothing through the syscall");
@@ -8397,7 +8441,7 @@ mod auditor_tests {
     /// unsupported when AUDIT is off; on, it survives the emitter and the
     /// parser, for a row and for a signer.
     #[test]
-    fn the_auditor_keys_need_the_option() {
+    fn auditor_keys_need_the_option() {
         let row = b"format = 1\n[task.VENDOR.ELF]\nclass = \"best_effort\"\npriority = 20\nauditor = true\ncaps = []\n";
         let mut t = Box::new(Topology::empty());
         let r = parse_caps(row, &mut t);
@@ -8423,7 +8467,7 @@ mod auditor_tests {
     /// read-only root, started at boot; nothing of the record region else,
     /// no endpoint. Off: no row.
     #[test]
-    fn the_reference_auditor_row_is_the_role_and_its_grant() {
+    fn reference_auditor_row_and_grant() {
         let t = default_minimal();
         let r = t.tasks().iter().find(|r| r.name.as_bytes() == azos_topology::builder::TASK_AUDREF_IMAGE);
         assert_eq!(r.is_some(), azos_limits::USERSPACE_AUDREF, "the row exists exactly with its image");
@@ -8444,4 +8488,4 @@ const _: () = assert!(azos_drv_api::API_LEVEL == 1);
 const _: () = assert!(azos_devif::API_LEVEL == 3);
 const _: () = assert!(azos_hwbus::API_LEVEL == 2);
 const _: () = assert!(azos_idl::API_LEVEL == 1);
-const _: () = assert!(azos_topology::API_LEVEL == 5);
+const _: () = assert!(azos_topology::API_LEVEL == 6);

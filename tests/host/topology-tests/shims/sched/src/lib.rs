@@ -4,10 +4,11 @@
 
 use std::sync::Mutex;
 
-/// `cap_store.rs` uses `azos_sched::task::MAX_TASKS`. Taken from the
-/// real generated constant so the shim cannot drift from `.config`.
+/// `cap_store.rs` uses `azos_sched::task::MAX_TASKS`: the `.config` value, or
+/// more when the suites' never-reused TIDs (one slot each) need more.
 pub mod task {
-    pub use azos_limits::MAX_TASKS;
+    const SUITE_TIDS: usize = 128;
+    pub const MAX_TASKS: usize = if azos_limits::MAX_TASKS > SUITE_TIDS { azos_limits::MAX_TASKS } else { SUITE_TIDS };
 }
 
 /// `channel.rs` (mounted since the typed port calls: `cap_seed`'s Channel arm reads

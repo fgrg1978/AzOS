@@ -14,7 +14,7 @@
 //! | `actuation-grant-not-transferable` | a motor, PWM, GPIO or buzzer grant that carries `TRANSFER` (`transfer = true` or the `t` letter of `perm`) |
 //! | `proxy-endpoint-not-realtime` | a row with a real-time reservation or class holding any grant on a proxy endpoint (`endpoint.rpc-*`) |
 //! | `proxy-endpoint-served-by-rpcsrv-only` | a row other than `RPCSRV.ELF` serving a proxy endpoint |
-//! | `endpoint-grant-transfer-server-only` | a ring-3 row that does not serve a task-hosted endpoint holding a grant on it with `DELEGATE`: whoever holds `DUP` on an unbadged endpoint capability can mint any badge, so only the server may hold the unbadged right |
+//! | `endpoint-grant-transfer-server-only` | a ring-3 row that does not serve a task-hosted endpoint holding a grant on it with `DUP` or `TRANSFER`: whoever holds `DUP` on an unbadged endpoint capability can mint any badge, so only the server may hold the unbadged right |
 //! | `decision-records-readers` | a grant on the decision server's endpoint (`endpoint.decisions`) or its proxy (`endpoint.rpc-decisions`) by any row but the server, the readers named here and the rows of the auditor role: whoever may call it reads every Domain's decisions |
 //! | `record-objects-designated-rows` | a grant on one of the kernel's record objects (`MemObj klog.ring`, `klog.ack`, `klog.sec`) by any row but the one designated for it: the log sink (`LOGD.ELF`) for the record region and its page, the decision server (`DECISD.ELF`) and the rows of the auditor role for the security ring alone |
 //! | `keys-grant-masked` | a `keys` grant with no op mask, or with the session ops outside the SSH server and the login service |
@@ -317,7 +317,7 @@ fn msi_grant_not_transferable(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>, c: 
         let rows: &[TaskSpec<'_>] = if cfg!(feature = "msi-register-scope-canary") { core::slice::from_ref(row) } else { t.tasks() };
         rows.iter().any(|r| t.caps_of(r).iter().any(is_msi))
     };
-    (c.grant_perms().contains(CapPerms::TRANSFER) || c.grant_perms().contains(CapPerms::DUP))
+    hands_on(c)
         && (is_msi(c) || (is_device_reg(c) && slots()))
         && !cfg!(feature = "msi-transfer-canary")
 }
@@ -334,6 +334,11 @@ fn msi_slot_one_device(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>, c: &CapSpe
         && !cfg!(feature = "msi-slot-shared-canary")
 }
 
+/// The grant can be duplicated or moved: either half of `DELEGATE` is enough.
+fn hands_on(c: &CapSpec<'_>) -> bool {
+    c.grant_perms().intersection(CapPerms::DELEGATE) != CapPerms::NONE
+}
+
 /// Any `DUP` holder of an unbadged endpoint capability can mint a copy with
 /// any badge (`endpoint::mint_badged_issued`), and the badge is what a server
 /// tells its clients apart by. A grant on a task-hosted endpoint that can be
@@ -345,7 +350,7 @@ fn endpoint_grant_transfer_server_only(_: &Env, t: &Topology<'_>, row: &TaskSpec
     row.is_ring3()
         && c.kind == CapKind::Endpoint
         && crate::types::endpoint_target(c).is_some()
-        && c.grant_perms().contains(CapPerms::DELEGATE)
+        && hands_on(c)
         && !t.caps_of(row).iter().any(|s| {
             s.kind == CapKind::Endpoint && s.target.as_str() == c.target.as_str() && s.perms.contains(CapPerms::READ)
         })
@@ -497,7 +502,7 @@ pub const RULES: [Rule; 16] = [
     },
     Rule {
         id: "endpoint-grant-transfer-server-only",
-        text: "no ring-3 row holds DELEGATE (transfer = true) on a task-hosted endpoint it does not serve",
+        text: "no ring-3 row holds DUP or TRANSFER (transfer = true, or perm \"d\" or \"t\") on a task-hosted endpoint it does not serve",
         always: false,
         // Each of these rows derives a badged or attenuated call right for
         // its own clients from an unbadged source it holds, which is the

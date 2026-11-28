@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 5
+# api_level 6
 apply::enum RowSched	enum RowSched<'a>
 apply::enum RowSched/Apply { class_name: MaybeStr<'a>, declared: u8, priority: u8}	
 apply::enum RowSched/NoRow	
@@ -174,6 +174,7 @@ builder::fn decisd_caps	const fn decisd_caps(admin: bool, seal: bool) -> &'stati
 builder::fn default_minimal	fn default_minimal() -> Topology<'static>
 builder::fn fill_default_minimal	fn fill_default_minimal(topo: &mut Topology<'static>)
 builder::fn login_call_withheld	fn login_call_withheld(spec: &CapSpec<'_>, logins: usize) -> bool
+builder::fn manager_caps	fn manager_caps<'a>(topo: &Topology<'a>) -> Result<([CapSpec<'a>; MANAGER_CAPS_MAX + 1], usize), AdmissionError>
 builder::fn manager_starts	fn manager_starts(r: &crate::types::TaskSpec<'_>) -> bool
 builder::fn manager_view_endpoints	fn manager_view_endpoints(topo: &Topology<'_>, row: &crate::types::TaskSpec<'_>, w: &mut impl core::fmt::Write) -> core::fmt::Result
 builder::fn moves_at_run_time	fn moves_at_run_time(r: &crate::types::TaskSpec<'_>) -> bool
@@ -182,7 +183,7 @@ builder::fn sh_launch_kept	const fn sh_launch_kept(image: &[u8], carried: &[(&[u
 builder::fn sshd_caps	const fn sshd_caps(coreutil_exec: bool) -> &'static [CapSpec<'static>]
 builder::fn term_input_ring	const fn term_input_ring(virtio_input: bool, ps2: bool, usb_hid: bool) -> bool
 builder::fn vmmd_pages	fn vmmd_pages(guests: &[crate::types::GuestSpec<'_>]) -> u64
-crate::const API_LEVEL	const API_LEVEL: u16 = 5
+crate::const API_LEVEL	const API_LEVEL: u16 = 6
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	
@@ -207,10 +208,14 @@ crate::enum AdmissionError/LinuxServerRowHoldsEffect
 crate::enum AdmissionError/Memory(MemoryRefusal)	
 crate::enum AdmissionError/MotorWriteConflict	
 crate::enum AdmissionError/Neverallow(neverallow::NeverallowRefusal)	
+crate::enum AdmissionError/TooManyCaps	
+crate::enum AdmissionError/TooManyClasses	
+crate::enum AdmissionError/TooManyComponents	
 crate::enum AdmissionError/TooManyExports	
 crate::enum AdmissionError/TooManyImports	
 crate::enum AdmissionError/TooManyMsiSlots	
 crate::enum AdmissionError/TooManySigners	
+crate::enum AdmissionError/TooManyTasks	
 crate::enum AdmissionError/UnknownCapKind	
 crate::enum AdmissionError/UnknownClass	
 crate::enum AdmissionError/UnknownExport	
@@ -414,7 +419,7 @@ memory::fn units_for	const fn units_for(frames: u64, page_size: u64) -> u64
 memory::struct MemReport	struct MemReport
 memory::struct RowMem	struct RowMem<'a>
 neverallow::const Env::BUILD	const BUILD: Self = Self { desktop: azos_limits::USE_DESKTOP }
-neverallow::const RULES	const RULES: [Rule; 16] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#145a8e5cf6
+neverallow::const RULES	const RULES: [Rule; 16] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#54c4ddf6e9
 neverallow::enum Holder	enum Holder
 neverallow::enum Holder/Role(Role)	
 neverallow::enum Holder/Row(&'static str)	

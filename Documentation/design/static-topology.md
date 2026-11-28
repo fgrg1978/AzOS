@@ -866,7 +866,7 @@ known.
 | Every `receives` name is an endpoint some row serves (`READ` on `endpoint.<name>`), and not one the same row imports. | `UnknownReceive` |
 | Every wake source names rows that exist, and every `wake_closure` holds its root and is closed over the calls of its rows ([Wake sources](#wake-sources)). | `BadRow(Wake)`, `WakeSetOpen` |
 | Every `export` names an endpoint the row may lend and a declared peer class. | `UnknownExport` |
-| No `neverallow` rule is broken (when `TOPOLOGY_NEVERALLOW` is set). | `Neverallow` |
+| No `neverallow` rule is broken (with `TOPOLOGY_NEVERALLOW` off, only the rules marked "always"). | `Neverallow` |
 | The real-time profiles are feasible (below). | `Deadline` |
 | `isolated` rows name the one CPU of `isolcpus` they own; other rows avoid it. | `BadRow(Task)`, `Deadline(IsolatedWithoutCpu)` (no `cpu_mask`) |
 | Every `[policy.NAME]` names an existing row. | `BadRow(Policy)` |
@@ -879,7 +879,12 @@ topology get them from the same `push_*` and `set_last_task_*` methods):
 
 | Rule | Refusal |
 |------|---------|
-| Class and task names are unique; the class and task tables are not full. | `DuplicateClass`, `DuplicateTask` |
+| Class names are unique. | `DuplicateClass` |
+| Task names are unique. | `DuplicateTask` |
+| The class table (`MAX_CLASSES`, Kconfig `TOPOLOGY_MAX_CLASSES`) is not full. | `TooManyClasses` |
+| The task table (`MAX_TASKS`) is not full. | `TooManyTasks` |
+| The grant pool (`MAX_CAPS_TOTAL`) holds the row's grants. | `TooManyCaps` |
+| The built-in topology's component manager row (`builder::manager_caps`) starts no more rows than its table holds (`builder::MANAGER_CAPS_MAX`). | `TooManyComponents` |
 | A class's `priority_range` is not inverted. | `InvalidPriorityRange` |
 | A row of a non-native personality holds only `node` grants (`Topology::set_last_task_abi`). | `ForeignRowHoldsHardware` |
 | A row with `lx_class` holds only directory trees and read-only entropy, sensor, clock and time endpoints (`Topology::set_last_task_lx_class`). | `LinuxServerRowHoldsEffect` |
@@ -925,20 +930,30 @@ Source: `crates/core/topology/src/deadline.rs` (`admit`, `SchedProfile`),
 
 The rules in `neverallow::RULES` state grants that no topology may make,
 whatever its file says, in a kernel built with `TOPOLOGY_NEVERALLOW` (default
-`y`; with `n` only the safety rules, `msi-slot-one-device` and `msi-grant-not-transferable`, are checked, and with the canary feature `neverallow-canary` nothing is). The rules look at the task rows' grants only. A rule's exceptions
+`y`; with `n` only the rules marked "always" in the table below are checked,
+and with the canary feature `neverallow-canary` nothing is). The rules look at
+the task rows: their grants, and for `linux-row-native-only` their attributes. A rule's exceptions
 live in the kernel image (in the rule table), not in the topology, so a row
 cannot excuse itself.
 
-| Rule | Forbids |
-|------|---------|
-| `actuation-outside-actuation-row` | A ring-3 row holding a motor, a PWM or GPIO write, or the buzzer, unless the table lists the row as an actuation row. |
-| `desktop-grants-no-motor` | Any row holding a motor in a desktop image. |
-| `names-import-and-service-export` | A row that imports names and also serves an endpoint or registers a driver. |
-| `actuation-grant-not-transferable` | A motor, PWM, GPIO or buzzer grant that carries `TRANSFER`. |
-| `proxy-endpoint-not-realtime` | A row with a real-time reservation or class holding any grant on a proxy endpoint (`endpoint.rpc-*`). |
-| `proxy-endpoint-served-by-rpcsrv-only` | A row other than `RPCSRV.ELF` serving a proxy endpoint. |
-| `msi-slot-one-device` | Two rows holding one `msi.<k>` slot while driving different devices (`mmio.<selector>` and `ioport.*` grants): a vector a holder gave back is kept for its slot, so the slot's holders must share a device. Later design: `msi.<selector>`, with the unbind masking MSI/MSI-X at the device. Admission also refuses a topology that names more distinct `msi.<k>` slots than Kconfig `IRQ_MSI_SLOTS` (`TooManyMsiSlots`). |
-| `msi-grant-not-transferable` | An `msi.<k>` grant carrying TRANSFER or DUP, or any `mmio.*`/`ioport.*` grant doing so while a row holds an `msi.<k>`: the slot's kept vector would reach a holder of another device. The kernel refuses the arrival of such a capability in a task that holds a slot as well (`cap_store`, recorded as `msi-vector` why 3). |
+| Rule | Always | Forbids |
+|------|--------|---------|
+| `actuation-outside-actuation-row` | | A ring-3 row holding a motor, a PWM or GPIO write, or the buzzer, unless the table lists the row as an actuation row. |
+| `desktop-grants-no-motor` | | Any row holding a motor in a `USE_DESKTOP` image. |
+| `names-import-and-service-export` | | A row that imports names from the name server and also serves an endpoint or registers a driver. |
+| `actuation-grant-not-transferable` | | A motor, PWM, GPIO or buzzer grant that carries `TRANSFER` (`transfer = true`, or perm `"t"`). |
+| `proxy-endpoint-not-realtime` | | A row with a real-time reservation or class holding any grant on a proxy endpoint (`endpoint.rpc-*`). |
+| `proxy-endpoint-served-by-rpcsrv-only` | | A row other than `RPCSRV.ELF` serving a proxy endpoint. |
+| `msi-slot-one-device` | yes | Two rows holding one `msi.<k>` slot while driving different devices (`mmio.<selector>` and `ioport.*` grants): a vector a holder gave back is kept for its slot, so the slot's holders must share a device. Admission also refuses a topology that names more distinct `msi.<k>` slots than Kconfig `IRQ_MSI_SLOTS` (`TooManyMsiSlots`). |
+| `msi-grant-not-transferable` | yes | An `msi.<k>` grant carrying TRANSFER or DUP, or any `mmio.*`/`ioport.*` grant doing so while a row holds an `msi.<k>`: the slot's kept vector would reach a holder of another device. The kernel refuses the arrival of such a capability in a task that holds a slot as well (`cap_store`, recorded as `msi-vector` why 3). |
+| `endpoint-grant-transfer-server-only` | | A ring-3 row holding `DUP` or `TRANSFER` (`transfer = true`, or perm `"d"` or `"t"`) on a task-hosted endpoint it does not serve. The table excuses the rows that derive badged or attenuated copies: `NAMESD.ELF` (`endpoint.term`, `endpoint.vmctl`), `RPCSRV.ELF`, `ZENOHD.ELF` and `MCPD.ELF` (`endpoint.decisions`), `TOOLBOX.ELF` (`endpoint.audio`). |
+| `keys-grant-masked` | | A `keys` grant with every op (no ops mask); one with `login_report` or `login_grant` (which start a session as any listed user) on any row but the SSH server's; one with `login_drop` on any row but the SSH server's and the login service's. |
+| `safety-read-device-not-ring3` | yes | A ring-3 row holding the registers or the line (`mmio.<selector>`, `irq.<selector>`) of a device whose driver a safety decision reads (`# safety-read:` in `config/subsys/Kconfig.drivers`). |
+| `record-objects-designated-rows` | yes | A grant on `klog.ring`, `klog.ack` or `klog.sec` held by any row but the one designated for it: `LOGD.ELF` (`klog.ring`, `klog.ack`), `DECISD.ELF` and the rows of the auditor role (`klog.sec`). |
+| `decision-records-readers` | yes | A grant on `endpoint.decisions` or `endpoint.rpc-decisions` held by any row but the decision server, the record readers the table names (`WHY.ELF`, `COMPSRV.ELF`, `RPCSRV.ELF`, `ZENOHD.ELF`, `MCPD.ELF`) and the rows of the auditor role. |
+| `ssh-row-needs-login` | yes | A signed topology that starts the row of `SSHD.ELF` with no `[login.NAME]` row. |
+| `linux-row-native-only` | yes | A row of a non-native class (a personality process, a foreign driver server) acting as an agent or holding a mobility, replay or label attribute (the parser reserves their keys). |
+| `projection-endpoint-reserved` | yes | Any grant on a projection endpoint (`endpoint.proj-*`): the name is reserved. |
 
 A refusal writes a decision record naming the rule and the row.
 `make check-neverallow` runs the rules over the topology of every preset and

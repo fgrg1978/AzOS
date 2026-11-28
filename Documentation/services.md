@@ -1097,7 +1097,7 @@ real-time reader polls it with no call (`infsrv::verdict::LogReader`).
 **Started by its own row** (`start`, Kconfig `USERSPACE_MLSRV`), by the component manager. Its client is the behaviour engine (`COMPCLI.ELF`): the autorun row's `WRITE` grant on `endpoint.infer` carries a badge the kernel stamps (`azos_devif::infer::CALLER_BADGE`), is withheld from every image whose seccomp profile does not list `azos_devif::key::INFER`, and only the engine's does.
 The start-up self-test classifies the policy file
 `/fat/POLICY.GGF` once its signature `/fat/POLICY.SIG` (a `DSIG`) verifies (Kconfig
-`INFER_MODEL_SIG_REQUIRED`, default y; with it off the file is classified unchecked). Its row is `soft_rt` at priority 16 and grants `READ` on
+`INFER_MODEL_SIG_REQUIRED`, default y; with it off the file is classified unchecked). Its row is `hard_rt` at priority 15, one above the `autorun` row, and grants `READ` on
 `endpoint.infer`, `WRITE` on `memctl` and `READ` on `/fat`, its own directory; it serves on its main thread. It runs
 hard-float on aarch64.
 

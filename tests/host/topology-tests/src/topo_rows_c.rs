@@ -583,13 +583,13 @@ fn tables_are_bounded_by_their_kconfig_limits() {
 #[test]
 fn clearing_a_topology_forgets_the_rows() {
     let mut t = ok(&everything());
-    assert!(!t.tsns().is_empty() && t.mission().is_some() && t.rtc().is_some());
+    assert!(!t.tsns().is_empty() && t.mission().is_some() && t.rtc().is_some() && t.geofence().is_some());
     t.clear();
-    assert!(t.tsns().is_empty() && t.usb_rules().is_empty() && t.boot_chain().is_empty() && t.keys().is_empty());
-    assert!(t.mission().is_none() && t.rtc().is_none() && t.numa_nodes().is_empty());
+    assert_eq!(first_difference(&t, &Box::new(Topology::empty())), None);
     // The singletons can be declared again.
     let mut s = String::new();
     s.push_str("format = 1\n[mission]\nreserve_mj = 5\n[rtc]\ndev = \"r\"\n");
+    s.push_str(GEOFENCE);
     let s: &'static str = leak(s);
     assert_eq!(parse_caps(s.as_bytes(), &mut t), Ok(()));
 }
@@ -670,7 +670,7 @@ fn the_format_8_rows_are_inside_the_signature() {
 fn the_kinds_have_distinct_words() {
     // `EffectKind` and `KeySource` words are the row values; a typo in one
     // would make a row unwritable.
-    for k in ["config", "ota", "egress", "delete", "rt_time", "mic"] {
+    for k in ["config", "ota", "egress", "delete", "rt_time", "cam", "mic"] {
         assert_eq!(EffectKind::from_bytes(k.as_bytes()).map(|k| k.as_str()), Some(k));
     }
     for s in ["dice", "keystore", "hardware"] {
@@ -679,28 +679,17 @@ fn the_kinds_have_distinct_words() {
     assert_eq!(EffectKind::from_bytes(b"motor"), None);
 }
 
-/// The built-in (development) topology says, in rows, what every image did
-/// before the effect gate held deletes, first packets, configuration writes,
-/// update steps and real-time reservations to an envelope: the classes its
-/// tasks run in may do all five (`full`). The rows fit the table (17 of
-/// `TOPOLOGY_MAX_ENVELOPES`, 20 by default on every profile), and a class they
-/// do not name is `full` too. The two privacy effects are the exception, default-deny:
-/// `cam` is granted to the autorun class and `mic` to the best-effort class, and to
-/// no other.
+/// The built-in topology of a development build (Kconfig BUILD_TYPE_DEV) lets
+/// the classes its tasks run in do the five held effects (`full`, 15 rows), the
+/// camera to the autorun class alone and the microphone to the best-effort class
+/// alone. A release built-in topology has no envelope row: `cam` and `mic` are
+/// refused to every class, the held kinds stay `full` by default.
+///
+/// **Canary.** Drop the `BUILD_TYPE_DEV` condition in the builder: a release build
+/// (KCONFIG_CONFIG of a release defconfig) fails the first assertion.
 #[test]
-fn the_development_topology_allows_every_gated_effect_in_rows() {
+fn only_a_development_topology_carries_the_dev_envelopes() {
     let t = azos_topology::default_minimal();
-    assert_eq!(t.envelopes().len(), 17);
-    assert!(t.envelopes().len() <= azos_limits::TOPOLOGY_MAX_ENVELOPES as usize);
-    for class in [&b"soft_rt"[..], b"best_effort", b"session"] {
-        for kind in [EffectKind::Delete, EffectKind::Egress, EffectKind::Config, EffectKind::Ota, EffectKind::RtTime] {
-            let row = t.envelopes().iter().find(|r| r.kind == kind && r.class.as_bytes() == class);
-            assert_eq!(row.map(|r| r.level), Some(Envelope::Full), "{} {}", String::from_utf8_lossy(class), kind.as_str());
-        }
-    }
-    for kind in [EffectKind::Egress, EffectKind::Config, EffectKind::Ota, EffectKind::RtTime] {
-        assert_eq!(t.effect_ceiling(b"safety_critical", kind), Envelope::Full);
-    }
     let granted = |kind: EffectKind| -> Vec<String> {
         let mut v: Vec<String> = t.envelopes().iter()
             .filter(|r| r.kind == kind && r.level != Envelope::Contained)
@@ -709,7 +698,22 @@ fn the_development_topology_allows_every_gated_effect_in_rows() {
         v.sort();
         v
     };
-    assert_eq!(granted(EffectKind::Cam), ["soft_rt"], "the camera is the autorun class's alone");
-    assert_eq!(granted(EffectKind::Mic), ["best_effort"], "the microphone is the best-effort class's alone");
+    assert_eq!(t.envelopes().len(), if azos_limits::BUILD_TYPE_DEV { 17 } else { 0 });
+    assert!(t.envelopes().len() <= azos_limits::TOPOLOGY_MAX_ENVELOPES as usize);
+    for class in [&b"soft_rt"[..], b"best_effort", b"session"] {
+        for kind in [EffectKind::Delete, EffectKind::Egress, EffectKind::Config, EffectKind::Ota, EffectKind::RtTime] {
+            assert_eq!(t.effect_ceiling(class, kind), Envelope::Full, "{} {}", String::from_utf8_lossy(class), kind.as_str());
+        }
+    }
+    for kind in [EffectKind::Egress, EffectKind::Config, EffectKind::Ota, EffectKind::RtTime] {
+        assert_eq!(t.effect_ceiling(b"safety_critical", kind), Envelope::Full);
+    }
+    if azos_limits::BUILD_TYPE_DEV {
+        assert_eq!(granted(EffectKind::Delete), ["best_effort", "session", "soft_rt"]);
+        assert_eq!(granted(EffectKind::Cam), ["soft_rt"], "the camera is the autorun class's alone");
+        assert_eq!(granted(EffectKind::Mic), ["best_effort"], "the microphone is the best-effort class's alone");
+    } else {
+        assert!(granted(EffectKind::Cam).is_empty() && granted(EffectKind::Mic).is_empty());
+    }
     assert_eq!(t.admission_check(), Ok(()));
 }

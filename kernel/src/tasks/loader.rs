@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Autorun and the ELF loader: `autorun_task` and `load_and_exec_image`.
 
-use super::loader_admit::{admit, Refusal};
+use super::loader_admit::{admit, staging_frames, Refusal};
 use crate::*;
 
 /// Phase U4: autorun task — loads and exec's an ELF from the filesystem.
@@ -88,19 +88,14 @@ impl Drop for Staging {
 
 const PAGE_SHIFT: usize = azos_limits::PAGE_SHIFT as usize;
 
-/// The frame budget that bounds the staging of `path`: the row
-/// named after the file, else the generic `autorun` row (the order the image's
-/// own row is looked up in once it is identified by its digest, which needs
-/// the bytes). A renamed file is bounded by its name's row, not its own; the
-/// exec that follows checks the image against the row its digest names. 0 =
-/// none (no topology installed yet).
+/// The frame budget that stages `path` before its digest names its row: the
+/// row named after the file, else `autorun`. A renamed file is bounded by its
+/// name's row; the exec checks the row its digest names.
 fn staging_limit(path: &[u8]) -> u32 {
-    let Some(topo) = azos_topology::get() else { return 0 };
     let name = path.rsplit(|&c| c == b'/').next().unwrap_or(path);
-    let units = topo
-        .row_mem(name, Some(azos_topology::AUTORUN_ROW), azos_topology::RING3_DEFAULT_PAGES)
-        .map_or(azos_topology::RING3_DEFAULT_PAGES, |m| m.limit);
-    azos_topology::frames_for(units as u64, 1 << PAGE_SHIFT).min(u32::MAX as u64) as u32
+    let row = azos_topology::get()
+        .and_then(|topo| topo.row_mem(name, Some(azos_topology::AUTORUN_ROW), azos_topology::RING3_DEFAULT_PAGES));
+    staging_frames(row.map(|m| m.limit), 1 << PAGE_SHIFT)
 }
 
 /// Say, and record durably, that an image was not staged: a robot whose
@@ -245,6 +240,18 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     };
     kprintln!("[AUTORUN] {} ({} bytes) is {} by its SHA-256",
         core::str::from_utf8(path_slice).unwrap_or("?"), n, profile.image);
+    // Confined before anything is granted: an image never runs under a filter
+    // already in force instead of its own profile (the install keeps that one).
+    // A refusal below leaves the filter on a task that then exits.
+    if azos_caps::seccomp::install_image_profile(profile) != 0 {
+        azos_records::kwarn!("[AUTORUN] REFUSED: {} -- a syscall filter is already in force, not its profile -- not exec'd",
+            profile.image);
+        let _ = azos_actuation::logger::log_safety_violation_durable(
+            azos_actuation::logger::SAFETY_EXEC_REFUSED, 0, 0);
+        #[cfg(feature = "ktest")]
+        FILTER_REFUSALS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        return;
+    }
     // DICE-ID: the digest just matched is the measurement of this Domain's
     // image; the `linkkey` endpoint derives the node's identity from it.
     if let Some(idx) = azos_sched::idx_for_tid(azos_sched::current_task_tid()) {
@@ -450,21 +457,14 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         let (used, limit) = azos_sched::current_user_pages();
         kprintln!("[AUTORUN][MEM] exec charged {} pages (image+stack+tables) of {}", used, limit);
     }
-    // Confine the program before its first instruction, with the profile its
-    // bytes are bound to (checked above, before the grants). After a successful
-    // `exec_user`, so a failed one leaves nothing behind; before the SRET
-    // below. The filter is on this task's slot, which `exec_user` keeps, and
-    // every child the program forks copies it.
-    // An audit-mode profile enforces nothing, and a filter already in force
-    // is not this image's: both are warnings. tools/bench/vsbench_compare.sh reads
-    // their absence on a warn-level kernel as "ran under its own profile".
-    match azos_caps::seccomp::install_image_profile(profile) {
-        0 if profile.audit => azos_records::kwarn!("[AUTORUN] seccomp: {} runs under the {} profile (audit mode)",
-            core::str::from_utf8(path_slice).unwrap_or("?"), profile.image),
-        0 => kprintln!("[AUTORUN] seccomp: {} runs under the {} profile",
-            core::str::from_utf8(path_slice).unwrap_or("?"), profile.image),
-        other => azos_records::kwarn!("[AUTORUN] seccomp: a filter was already in force (rc={}); kept",
-            other),
+    // An audit-mode profile enforces nothing: a warning. tools/bench/vsbench_compare.sh
+    // reads its absence on a warn-level kernel as "ran under its own profile".
+    if profile.audit {
+        azos_records::kwarn!("[AUTORUN] seccomp: {} runs under the {} profile (audit mode)",
+            core::str::from_utf8(path_slice).unwrap_or("?"), profile.image);
+    } else {
+        kprintln!("[AUTORUN] seccomp: {} runs under the {} profile",
+            core::str::from_utf8(path_slice).unwrap_or("?"), profile.image);
     }
     // The program's scheduling class and priority, from the signed
     // topology: the row named after its IMAGE (the key `SYS_SPAWN_EX` uses), else
@@ -578,3 +578,40 @@ const _: () = assert!(
 /// Static buffer for autorun ELF path (set during boot, read by autorun_task).
 #[cfg(feature = "autorun")]
 pub(crate) static mut AUTORUN_PATH: [u8; AUTORUN_PATH_MAX] = [0u8; AUTORUN_PATH_MAX];
+
+#[cfg(feature = "ktest")]
+static FILTER_REFUSALS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(feature = "ktest")]
+const KTEST_IMAGE: &[u8] = b"/fat/HELLO.ELF";
+
+#[cfg(feature = "ktest")]
+fn exec_under_a_filter(_: usize) {
+    if let Some(p) = azos_caps::seccomp::profile_named(b"HELLO.ELF") {
+        let _ = azos_caps::seccomp::install_image_profile(p);
+    }
+    load_and_exec_image(KTEST_IMAGE);
+}
+
+#[cfg(feature = "ktest")]
+azos_ktest::ktest_late! {
+    // Canary: drop the filter refusal in `load_and_exec_image`: the probe execs
+    // the image and never returns.
+    fn autorun_refuses_exec_under_a_filter() {
+        use core::sync::atomic::Ordering::Acquire;
+        if azos_fs::vfs_stat(KTEST_IMAGE).is_none() {
+            return azos_ktest::skip!("no /fat/HELLO.ELF on this boot");
+        }
+        if azos_caps::seccomp::profile_named(b"HELLO.ELF").is_none() {
+            return Err("HELLO.ELF has no image profile in this build");
+        }
+        let before = FILTER_REFUSALS.load(Acquire);
+        crate::ktest::probe("ktest-exec-filter", exec_under_a_filter, 0, azos_limits::KTEST_LATE_PRIORITY as u32, -1)
+            .map_err(|_| "an image was exec'd under a filter already in force")?;
+        if FILTER_REFUSALS.load(Acquire) != before + 1 {
+            return Err("the loader returned before its filter refusal");
+        }
+        crate::kprintln!("[KTEST] loader: HELLO.ELF refused under a filter already in force");
+        Ok(())
+    }
+}
