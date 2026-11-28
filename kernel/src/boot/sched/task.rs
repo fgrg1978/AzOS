@@ -42,6 +42,13 @@ pub(in crate::boot) fn install_task_hooks() {
     if azos_decision::OWN_IDS {
         azos_sched::domain::set_receipt_page_hook(receipt_page);
     }
+    azos_sched::domain::set_sweep_hook(sweep_domain_handles);
+}
+
+const _: () = assert!(azos_caps::cap::objref::DOMAIN.idx_bits() == azos_sched::domain::LAYOUT.idx_bits());
+
+fn sweep_domain_handles(slot: u32) {
+    azos_caps::cap::objref::sweep_index(azos_abi::cap::ty::DOMAIN, slot);
 }
 
 fn receipt_page(tid: u32, id: u64) {

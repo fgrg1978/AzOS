@@ -105,6 +105,11 @@ domain-last-member-snapshot-canary = []
 domain-exit-code-through-get-canary = []
 # Gate canary (sched-wake-tests `domain_narrow`): a Domain created beneath a narrowed one starts without its page limit (`create_child`).
 narrow-cap-not-inherited-canary = []
+# Gate canaries (sched-wake-tests `domain_tests`): a slot's generation wraps without revoking its handles;
+# a Domain nests past WALK_MAX (`create_child`).
+domain-wrap-no-sweep-canary = []
+domain-nest-past-walk-canary = []
+domain-orphan-root-canary = []
 # `timer_heap.rs` (pulled by path): every slot gets one rank.
 timer-rank-canary = []
 # `domain::leave` gives a dead Domain's growth back to the pool (`PageBudget::release_growth`); the canary keeps it.

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A slot's generation moves on when its last member leaves, so a stale key does not name the next domain. The generation is 16 bits and can collide after 65535 reuses.
-//! The ancestor walk stops at [`WALK_MAX`]. A child past that hangs off the grandparent, and the skipped subtree limits fold into `floor`.
+//! A slot's generation moves on when it is taken again, so a stale key does not name the next domain. Before a slot's
+//! generation wraps, every `Cap<Domain>` at that slot is revoked ([`SWEEP_HOOK`]), so a kept handle never names a later domain.
+//! Nesting stops at [`WALK_MAX`]: the ancestor walk then sees every ancestor.
 //! [`pledge_narrow`] only clears bits. Charge kernel memory before taking a spinlock: a durable refusal record can block. A discharge is two atomic subtracts and may run under any lock.
 
-use core::cell::UnsafeCell;
 use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use azos_abi::invoke::{PLEDGE_ALL, PLEDGE_ALWAYS};
 use azos_abi::syscall_nr::CASES;
+use azos_common::slot_ref::{take_slot_gen, Layout, SlotGen, MIN_GEN_BITS};
 use azos_decision::{Rule, Verdict};
 pub use azos_mm::budget::KmemClass;
 use azos_mm::budget::{KmemBudget, PageBudget};
@@ -19,14 +20,18 @@ use crate::task::MAX_TASKS;
 /// A task that got a slot always finds a domain: one domain slot per task slot.
 pub const DOMAINS_MAX: usize = MAX_TASKS;
 
-/// Index in the low 16 bits, generation in the high 16. `0` is no domain.
+/// Slot index and generation packed by [`LAYOUT`]. `0` is no domain.
 pub type Key = u32;
 
 pub const NONE: Key = 0;
 
-const INDEX_BITS: u32 = 16;
-const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
-const _: () = assert!(DOMAINS_MAX <= (INDEX_MASK as usize) + 1);
+/// The index takes the fewest bits that hold every slot; the generation takes the rest.
+pub const LAYOUT: Layout = Layout::for_slots(DOMAINS_MAX);
+const _: () = assert!(LAYOUT.gen_bits() >= MIN_GEN_BITS);
+
+/// The generation of a free slot whose old handles are being revoked: no key carries it.
+const SWEEPING: u32 = u32::MAX;
+const _: () = assert!(LAYOUT.gen_max() < SWEEPING);
 
 /// `mem = "locked"`. Refuses `SYS_FOREIGN_FORK` and the demand reservation.
 pub const MEM_LOCKED: u8 = 1;
@@ -127,26 +132,6 @@ pub struct PressureBind {
     pub key: u64,
 }
 
-/// Written only by the domain's own members.
-struct State {
-    mem_policy: u8,
-    /// User root warrant id. 0 is the system.
-    owner_root: u32,
-    vm: Option<u32>,
-    measurement: [u8; 32],
-}
-
-impl State {
-    const fn new() -> Self {
-        Self {
-            mem_policy: 0,
-            owner_root: 0,
-            vm: None,
-            measurement: [0; 32],
-        }
-    }
-}
-
 struct Domain {
     gen: AtomicU32,
     live: AtomicU32,
@@ -158,7 +143,7 @@ struct Domain {
     kids: AtomicU32,
     own: AtomicU64,
     down: AtomicU64,
-    /// Folded limits from ancestors the walk skipped. [`set_policy`] does not clear it.
+    /// Limits of [`narrow`] and of ended ancestors ([`detach`]). [`set_policy`] does not clear it.
     floor: AtomicU64,
     entries: [AtomicU64; ENTRY_SLOTS],
     written: AtomicU64,
@@ -177,11 +162,12 @@ struct Domain {
     page_cap: AtomicU32,
     exit: AtomicI32,
     ended: AtomicBool,
-    state: UnsafeCell<State>,
+    mem_policy: AtomicU8,
+    /// User root warrant id. 0 is the system.
+    owner_root: AtomicU32,
+    /// Written at exec while other members may read it, so a reader never sees half of it.
+    measurement: SpinLock<[u8; 32]>,
 }
-
-// SAFETY: `state` is not race-free against two members charging at once (the budget's pre-existing behaviour). The rest is atomic.
-unsafe impl Sync for Domain {}
 
 impl Domain {
     const fn new() -> Self {
@@ -210,7 +196,9 @@ impl Domain {
             page_cap: AtomicU32::new(0),
             exit: AtomicI32::new(0),
             ended: AtomicBool::new(false),
-            state: UnsafeCell::new(State::new()),
+            mem_policy: AtomicU8::new(0),
+            owner_root: AtomicU32::new(0),
+            measurement: SpinLock::new([0; 32]),
         }
     }
 
@@ -248,7 +236,7 @@ static WRITTEN_UNOWNED: AtomicU64 = AtomicU64::new(0);
 /// their own, a power of two long, so the hand-off's count is a mask, an address
 /// and an atomic add. Reset when the slot is taken again ([`create_child`]).
 const WAKES_LEN: usize = DOMAINS_MAX.next_power_of_two();
-const _: () = assert!(WAKES_LEN <= (INDEX_MASK as usize) + 1);
+const _: () = assert!(WAKES_LEN - 1 == LAYOUT.idx_mask() as usize);
 static WAKES: [AtomicU64; WAKES_LEN] = [const { AtomicU64::new(0) }; WAKES_LEN];
 
 /// Kernel wakes, plus the counters of domains whose slots were reused.
@@ -267,12 +255,16 @@ const FLAG_EXPORT_DECISIONS: u32 = 16;
 
 #[inline(always)]
 pub const fn index(key: Key) -> usize {
-    (key & INDEX_MASK) as usize
+    LAYOUT.idx(key) as usize
 }
 
 #[inline(always)]
 const fn gen_of(key: Key) -> u32 {
-    key >> INDEX_BITS
+    LAYOUT.gen(key)
+}
+
+fn key_of(slot: usize, d: &Domain) -> Key {
+    LAYOUT.pack(slot as u32, d.gen.load(Ordering::Acquire))
 }
 
 #[inline(always)]
@@ -280,13 +272,6 @@ fn get(key: Key) -> Option<&'static Domain> {
     let d = DOMAINS.get(index(key))?;
     (key != NONE && d.gen.load(Ordering::Acquire) == gen_of(key) && d.live.load(Ordering::Acquire) != 0)
         .then_some(d)
-}
-
-#[inline(always)]
-fn with<R>(key: Key, f: impl FnOnce(&Domain, &mut State) -> R) -> Option<R> {
-    let d = get(key)?;
-    // SAFETY: single writer, the domain's own members.
-    Some(f(d, unsafe { &mut *d.state.get() }))
 }
 
 pub fn root_of(key: Key) -> Key {
@@ -307,24 +292,60 @@ pub fn create() -> Option<Key> {
     create_child(NONE)
 }
 
-/// A dead `parent` makes a root. Past [`WALK_MAX`], the new domain hangs off the grandparent.
+azos_common::ro_hook! {
+    /// Revokes every `Cap<Domain>` at a slot, in every table. Set once at boot; called with no lock of this module held.
+    pub static SWEEP_HOOK: fn(u32);
+}
+
+/// Register the [`SWEEP_HOOK`]. Call once, during boot.
+pub fn set_sweep_hook(f: fn(u32)) {
+    SWEEP_HOOK.set(f);
+}
+
+/// `None` when every slot is in use, `parent` is dead, or `parent` is already [`WALK_MAX`] deep.
+/// With no [`SWEEP_HOOK`] a wrapping slot is retired, never reused unswept.
 pub fn create_child(parent: Key) -> Option<Key> {
+    loop {
+        let slot = match take_slot(parent)? {
+            Ok(key) => return Some(key),
+            Err(slot) => slot,
+        };
+        let Some(sweep) = SWEEP_HOOK.get() else { continue };
+        if !cfg!(feature = "domain-wrap-no-sweep-canary") {
+            sweep(slot as u32);
+        }
+        let _g = LIFECYCLE.lock();
+        DOMAINS[slot].gen.store(0, Ordering::Relaxed);
+    }
+}
+
+/// `Err(slot)`: the first free slot's generation would wrap; it is marked [`SWEEPING`] for the caller to sweep.
+fn take_slot(parent: Key) -> Option<Result<Key, usize>> {
     let _g = LIFECYCLE.lock();
+    let p = get(parent);
+    if parent != NONE && p.is_none() && !cfg!(feature = "domain-orphan-root-canary") {
+        return None;
+    }
+    let depth = p.map_or(0, |p| p.depth.load(Ordering::Relaxed) + 1);
+    if usize::from(depth) > WALK_MAX && !cfg!(feature = "domain-nest-past-walk-canary") {
+        return None;
+    }
     for (i, d) in DOMAINS.iter().enumerate() {
-        if d.live.load(Ordering::Relaxed) != 0 {
+        let old = d.gen.load(Ordering::Relaxed);
+        if d.live.load(Ordering::Relaxed) != 0 || old == SWEEPING {
             continue;
         }
-        let mut gen = (d.gen.load(Ordering::Relaxed) + 1) & INDEX_MASK;
-        if gen == 0 {
-            gen = 1;
-        }
-        // SAFETY: a free domain has no member, so nobody else touches its state.
-        unsafe { *d.state.get() = State::new() };
-        // Inherited here, before the domain is visible. Only login writes a non-zero root.
-        if let Some(root) = with(parent, |_, s| s.owner_root) {
-            // SAFETY: as above.
-            unsafe { (*d.state.get()).owner_root = root };
-        }
+        let gen = match take_slot_gen(old + 1, LAYOUT) {
+            SlotGen::Gen(g) => g,
+            SlotGen::Wrap => {
+                d.gen.store(SWEEPING, Ordering::Relaxed);
+                return Some(Err(i));
+            }
+        };
+        d.mem_policy.store(0, Ordering::Relaxed);
+        // Only login writes a non-zero root.
+        d.owner_root.store(p.map_or(0, |p| p.owner_root.load(Ordering::Relaxed)), Ordering::Relaxed);
+        *d.measurement.lock() = [0; 32];
         d.budget.reset();
         d.budget.set_limit(0);
         d.kmem.reset();
@@ -338,46 +359,47 @@ pub fn create_child(parent: Key) -> Option<Key> {
         // The previous occupant's bytes stay in the machine total.
         WRITTEN_UNOWNED.fetch_add(d.written.swap(0, Ordering::Relaxed), Ordering::Relaxed);
         WAKES_ENDED.fetch_add(WAKES[i].swap(0, Ordering::Relaxed), Ordering::Relaxed);
-        d.pledge.store(get(parent).map_or(PLEDGE_ALL, |p| p.pledge.load(Ordering::Acquire)), Ordering::Relaxed);
+        d.pledge.store(p.map_or(PLEDGE_ALL, |p| p.pledge.load(Ordering::Acquire)), Ordering::Relaxed);
         d.refused.store(0, Ordering::Relaxed);
         d.receipts.store(0, Ordering::Relaxed);
-        d.partition.store(get(parent).map_or(0, |p| p.partition.load(Ordering::Relaxed)), Ordering::Relaxed);
+        d.partition.store(p.map_or(0, |p| p.partition.load(Ordering::Relaxed)), Ordering::Relaxed);
         *d.pressure_port.lock() = None;
         *d.login_grant.lock() = None;
         let kept = if cfg!(feature = "tp-group-not-inherited-canary") { FLAG_ISOLATED } else { FLAG_ISOLATED | FLAG_TIME_PROTECT };
-        d.flags.store(get(parent).map_or(0, |p| p.flags.load(Ordering::Relaxed) & kept), Ordering::Relaxed);
+        d.flags.store(p.map_or(0, |p| p.flags.load(Ordering::Relaxed) & kept), Ordering::Relaxed);
         d.tp_noted.store(0, Ordering::Relaxed);
         // Each child gets the cap itself, not a share of it. Canary `narrow-cap-not-inherited-canary`: a child starts without it.
         let cap = if cfg!(feature = "narrow-cap-not-inherited-canary") {
             0
         } else {
-            get(parent).map_or(0, |p| p.page_cap.load(Ordering::Relaxed))
+            p.map_or(0, |p| p.page_cap.load(Ordering::Relaxed))
         };
         d.page_cap.store(cap, Ordering::Relaxed);
         d.exit.store(0, Ordering::Relaxed);
         d.ended.store(false, Ordering::Relaxed);
         d.departing.store(0, Ordering::Relaxed);
-        d.parent.store(NONE, Ordering::Relaxed);
-        d.depth.store(0, Ordering::Relaxed);
-        if let Some(p) = get(parent) {
-            let (mut up, mut depth) = (parent, p.depth.load(Ordering::Relaxed) + 1);
-            if depth as usize > WALK_MAX {
-                // Drop the parent out of the chain and fold what it imposed into `floor`.
-                d.floor.store(p.reach().pack(), Ordering::Relaxed);
-                up = p.parent.load(Ordering::Relaxed);
-                depth = WALK_MAX as u8;
-            }
-            d.parent.store(up, Ordering::Relaxed);
-            d.depth.store(depth, Ordering::Relaxed);
-            if let Some(u) = get(up) {
-                u.kids.fetch_add(1, Ordering::Relaxed);
-            }
+        d.parent.store(if p.is_some() { parent } else { NONE }, Ordering::Relaxed);
+        d.depth.store(depth, Ordering::Relaxed);
+        if let Some(p) = p {
+            p.kids.fetch_add(1, Ordering::Relaxed);
         }
         d.gen.store(gen, Ordering::Release);
         d.live.store(1, Ordering::Release);
-        return Some((gen << INDEX_BITS) | i as u32);
+        return Some(Ok(LAYOUT.pack(i as u32, gen)));
     }
     None
+}
+
+/// Test aid: the free `slot` was last taken under generation `gen`. False when the slot is in use.
+#[cfg(any(test, feature = "ktest"))]
+pub fn seed_gen(slot: usize, gen: u32) -> bool {
+    let _g = LIFECYCLE.lock();
+    let d = &DOMAINS[slot];
+    let free = d.live.load(Ordering::Relaxed) == 0;
+    if free {
+        d.gen.store(gen, Ordering::Relaxed);
+    }
+    free
 }
 
 /// False when the key is dead, or every member is already exiting.
@@ -429,6 +451,12 @@ fn detach(key: Key, d: &Domain) {
     let kids = d.kids.load(Ordering::Relaxed);
     if kids != 0 {
         let reach = d.reach();
+        let top = d.depth.load(Ordering::Relaxed);
+        for c in DOMAINS.iter() {
+            if c.live.load(Ordering::Relaxed) != 0 && c.depth.load(Ordering::Relaxed) > top && descends(c, key) {
+                c.depth.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
         for c in DOMAINS.iter() {
             if c.live.load(Ordering::Relaxed) != 0 && c.parent.load(Ordering::Relaxed) == key {
                 let floor = Limits::unpack(c.floor.load(Ordering::Relaxed)).narrow(reach);
@@ -442,6 +470,18 @@ fn detach(key: Key, d: &Domain) {
         u.kids.fetch_add(kids, Ordering::Relaxed);
         u.kids.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+fn descends(c: &Domain, key: Key) -> bool {
+    let mut up = c.parent.load(Ordering::Relaxed);
+    for _ in 0..WALK_MAX {
+        if up == key {
+            return true;
+        }
+        let Some(a) = get(up) else { return false };
+        up = a.parent.load(Ordering::Relaxed);
+    }
+    false
 }
 
 azos_common::ro_hook! {
@@ -869,14 +909,18 @@ pub fn kmem_used_limit(key: Key, class: KmemClass) -> (u64, u64, u64) {
 
 /// Set or clear [`MEM_LOCKED`].
 pub fn set_mem_locked(key: Key, locked: bool) {
-    let _ = with(key, |_, s| {
-        s.mem_policy = if locked { s.mem_policy | MEM_LOCKED } else { s.mem_policy & !MEM_LOCKED };
-    });
+    if let Some(d) = get(key) {
+        if locked {
+            d.mem_policy.fetch_or(MEM_LOCKED, Ordering::AcqRel);
+        } else {
+            d.mem_policy.fetch_and(!MEM_LOCKED, Ordering::AcqRel);
+        }
+    }
 }
 
 /// Is the domain `mem = "locked"`?
 pub fn mem_locked(key: Key) -> bool {
-    with(key, |_, s| s.mem_policy & MEM_LOCKED != 0).unwrap_or(false)
+    get(key).is_some_and(|d| d.mem_policy.load(Ordering::Acquire) & MEM_LOCKED != 0)
 }
 
 /// Is the domain in table slot `slot` alive and `mem = "locked"`? For a holder
@@ -885,8 +929,7 @@ pub fn mem_locked(key: Key) -> bool {
 /// pinned. Reads the flag the way [`mem_locked`] does.
 pub fn slot_mem_locked(slot: usize) -> bool {
     DOMAINS.get(slot).is_some_and(|d| {
-        // SAFETY: as `with`: the single-writer discipline of the module doc.
-        d.live.load(Ordering::Acquire) != 0 && unsafe { &*d.state.get() }.mem_policy & MEM_LOCKED != 0
+        d.live.load(Ordering::Acquire) != 0 && d.mem_policy.load(Ordering::Acquire) & MEM_LOCKED != 0
     })
 }
 
@@ -1169,7 +1212,7 @@ pub fn entries(key: Key) -> [u64; ENTRY_SLOTS] {
 /// walk of the table rather than a holder of a key (the introspection tree).
 pub fn slot_entries(slot: usize) -> Option<(Key, [u64; ENTRY_SLOTS])> {
     let d = DOMAINS.get(slot).filter(|d| d.live.load(Ordering::Acquire) != 0)?;
-    let key = (d.gen.load(Ordering::Acquire) << INDEX_BITS) | slot as u32;
+    let key = key_of(slot, d);
     Some((key, core::array::from_fn(|i| d.entries[i].load(Ordering::Relaxed))))
 }
 
@@ -1211,7 +1254,7 @@ pub fn wakes(key: Key) -> Option<u64> {
 /// For a walk of the table (the introspection tree), like [`slot_entries`].
 pub fn slot_wakes(slot: usize) -> Option<(Key, [u64; 1])> {
     let d = DOMAINS.get(slot).filter(|d| d.live.load(Ordering::Acquire) != 0)?;
-    let key = (d.gen.load(Ordering::Acquire) << INDEX_BITS) | slot as u32;
+    let key = key_of(slot, d);
     Some((key, [WAKES[slot].load(Ordering::Relaxed)]))
 }
 
@@ -1253,7 +1296,7 @@ pub fn written_totals() -> (u64, u64) {
 /// [`slot_entries`].
 pub fn slot_written(slot: usize) -> Option<(Key, [u64; 1])> {
     let d = DOMAINS.get(slot).filter(|d| d.live.load(Ordering::Acquire) != 0)?;
-    let key = (d.gen.load(Ordering::Acquire) << INDEX_BITS) | slot as u32;
+    let key = key_of(slot, d);
     Some((key, [d.written.load(Ordering::Relaxed)]))
 }
 
@@ -1269,21 +1312,19 @@ pub struct Info {
     pub owner_root: u32,
     pub partition_id: u16,
     pub security_boundary: bool,
-    pub vm: Option<u32>,
     pub measurement: [u8; 32],
 }
 
 /// The hook fields of the domain `key` names.
 pub fn info(key: Key) -> Option<Info> {
-    with(key, |d, s| Info {
+    get(key).map(|d| Info {
         live: d.live.load(Ordering::Acquire),
         parent: d.parent.load(Ordering::Acquire),
         depth: d.depth.load(Ordering::Acquire),
-        owner_root: s.owner_root,
+        owner_root: d.owner_root.load(Ordering::Acquire),
         partition_id: d.partition.load(Ordering::Relaxed),
         security_boundary: d.flags.load(Ordering::Relaxed) & FLAG_SECURITY_BOUNDARY != 0,
-        vm: s.vm,
-        measurement: s.measurement,
+        measurement: *d.measurement.lock(),
     })
 }
 
@@ -1293,7 +1334,7 @@ pub fn info(key: Key) -> Option<Info> {
 /// grant admits (`SPAWN_F_USER`), on the child before it runs. `false`, nothing
 /// changed, when `key` names no live domain.
 pub fn set_owner_root(key: Key, owner_root: u32) -> bool {
-    with(key, |_, s| s.owner_root = owner_root).is_some()
+    get(key).map(|d| d.owner_root.store(owner_root, Ordering::Release)).is_some()
 }
 
 /// Arm the one-shot login grant of the domain `key` names: its next
@@ -1470,19 +1511,21 @@ pub fn held(key: Key) -> bool {
 #[cfg(feature = "domain-cap-no-gen-check-canary")]
 pub fn key_at(index: usize) -> Key {
     DOMAINS.get(index).filter(|d| d.live.load(Ordering::Acquire) != 0).map_or(NONE, |d| {
-        (d.gen.load(Ordering::Acquire) << INDEX_BITS) | index as u32
+        key_of(index, d)
     })
 }
 
 /// Record the DICE measurement of the image a domain started from.
 pub fn set_measurement(key: Key, measurement: [u8; 32]) {
-    let _ = with(key, |_, s| s.measurement = measurement);
+    if let Some(d) = get(key) {
+        *d.measurement.lock() = measurement;
+    }
 }
 
 /// The DICE measurement of the image the domain `key` names started from;
 /// `None` for a key that names no domain. All zeros: none was recorded.
 pub fn measurement(key: Key) -> Option<[u8; 32]> {
-    with(key, |_, s| s.measurement)
+    get(key).map(|d| *d.measurement.lock())
 }
 
 /// Domains alive right now.

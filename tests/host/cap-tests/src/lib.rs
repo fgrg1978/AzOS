@@ -108,6 +108,28 @@ mod cap_store_tests {
         kmem_fake::forget(key);
     }
 
+    /// Canary: drop the `ty::DOMAIN` arm of `objref::layout`; the sweep revokes nothing.
+    #[test]
+    fn domain_wrap_revokes_every_table() {
+        use crate::cap::objref::{self, DOMAIN};
+        use crate::cap::{targets::Domain, ty};
+        let _g = wguard();
+        let (a, b) = (wtask(WARRANT_SLOT0), wtask(WARRANT_SLOT0 + 1));
+        let last = DOMAIN.pack(5, DOMAIN.gen_max());
+        let beside = DOMAIN.pack(6, 1);
+        let mine: Cap<Domain> = cap_store::grant(a.tid, CapPerms::RW, last).unwrap();
+        let theirs: Cap<Domain> = cap_store::grant(b.tid, CapPerms::READ, last).unwrap();
+        let other: Cap<Domain> = cap_store::grant(a.tid, CapPerms::RW, beside).unwrap();
+        let port: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW, 5).unwrap();
+        assert_eq!(objref::sweep_index(ty::DOMAIN, 5), 2, "one handle per table at the wrapped slot");
+        assert_eq!(cap_store::get(a.tid, mine, CapPerms::READ), Err(CapError::Stale));
+        assert_eq!(cap_store::get(b.tid, theirs, CapPerms::READ), Err(CapError::Stale), "another table");
+        assert_eq!(cap_store::read_table(a.tid, |t| t.lookup(ty::DOMAIN, 5)).flatten(), None, "nothing resolves at the slot");
+        assert_eq!(cap_store::get(a.tid, other, CapPerms::READ), Ok(beside), "another slot");
+        assert_eq!(cap_store::get(a.tid, port, CapPerms::READ), Ok(5), "another kind");
+        assert_eq!(objref::sweep_index(ty::DOMAIN, 5), 0, "a second pass");
+    }
+
     #[test]
     fn a_domain_whose_kernel_memory_limit_cannot_hold_a_table_gets_no_capabilities() {
         use crate::cap_store::{kmem_fake, KMEM_CAP_TABLE};

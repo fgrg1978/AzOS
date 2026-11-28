@@ -100,8 +100,8 @@ fn a_new_domain_starts_from_nothing() {
     assert!(!domain::mem_locked(b), "no memory policy inherited");
     let i = domain::info(b).unwrap();
     assert_eq!(
-        (i.live, i.owner_root, i.partition_id, i.vm, i.measurement),
-        (1, 0, 0, None, [0; 32]),
+        (i.live, i.owner_root, i.partition_id, i.measurement),
+        (1, 0, 0, [0; 32]),
         "no identity inherited"
     );
     assert_eq!(domain::charge(b, 1), Some(1), "nothing of the old domain is carried into the new one");
@@ -118,7 +118,6 @@ fn the_hook_fields_are_kept() {
     let i = domain::info(k).unwrap();
     assert_eq!((i.owner_root, i.partition_id), (0xD10, 9));
     assert_eq!(i.measurement, [7; 32]);
-    assert_eq!(i.vm, None);
     free_all(k);
 }
 
@@ -139,6 +138,106 @@ fn a_subtree_names_its_root() {
     assert_eq!((domain::root_of(app), domain::root_of(child), domain::root_of(grandchild)), (app, app, app));
     assert_eq!(domain::root_of(other), other);
     assert_eq!(domain::root_of(NONE), NONE);
+    for k in [grandchild, child, app, other] {
+        free_all(k);
+    }
+}
+
+/// A sibling reads the measurement while exec writes it: never half of each.
+#[test]
+fn a_measurement_is_never_torn() {
+    let _s = serial();
+    let k = domain::create().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut b = 0u8;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                b = b.wrapping_add(1);
+                domain::set_measurement(k, [b; 32]);
+            }
+        })
+    };
+    for _ in 0..200_000 {
+        let m = domain::measurement(k).unwrap();
+        assert!(m.iter().all(|&x| x == m[0]), "a torn measurement: {m:?}");
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+    free_all(k);
+}
+
+static SWEPT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn note_sweep(slot: u32) {
+    SWEPT.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
+}
+
+fn swept() -> Vec<u32> {
+    std::mem::take(&mut *SWEPT.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// A slot's last generation, then the wrap: the old handles are revoked before the
+/// first generation is handed out again, and only for that slot.
+#[test]
+fn the_wrap_sweeps_the_slot() {
+    let _s = serial();
+    domain::set_sweep_hook(note_sweep);
+    let first = domain::create().unwrap();
+    let slot = domain::index(first);
+    assert!(domain::leave(first));
+    assert!(domain::seed_gen(slot, domain::LAYOUT.gen_max() - 1));
+    swept();
+
+    let last = domain::create().unwrap();
+    assert_eq!((domain::index(last), domain::LAYOUT.gen(last)), (slot, domain::LAYOUT.gen_max()), "the last generation");
+    assert_eq!(swept(), Vec::<u32>::new(), "nothing to sweep before the wrap");
+    assert!(domain::leave(last));
+
+    let again = domain::create().unwrap();
+    assert_eq!(swept(), vec![slot as u32], "the wrap sweeps the slot once");
+    assert_eq!((domain::index(again), domain::LAYOUT.gen(again)), (slot, 1), "and starts it again");
+    assert_ne!(again, last);
+    assert_eq!(domain::live(last), 0, "the last key stays dead");
+    free_all(again);
+}
+
+/// Canary: reuse the slot when no sweep is installed (`create_child`); the last key comes back.
+#[test]
+fn unswept_wraps_retire_the_slot() {
+    let _s = serial();
+    domain::SWEEP_HOOK.clear_for_tests();
+    let first = domain::create().unwrap();
+    let slot = domain::index(first);
+    assert!(domain::leave(first));
+    assert!(domain::seed_gen(slot, domain::LAYOUT.gen_max()));
+    let next = domain::create().unwrap();
+    let again = domain::create().unwrap();
+    assert!(domain::index(next) != slot && domain::index(again) != slot, "the unswept slot is never handed out");
+    assert!(domain::seed_gen(slot, 0), "a retired slot holds no member");
+    free_all(next);
+    free_all(again);
+    domain::set_sweep_hook(note_sweep);
+}
+
+/// Canary `domain-orphan-root-canary`: the child of a dead Domain becomes an unbound root.
+#[test]
+fn dead_parents_have_no_children() {
+    let _s = serial();
+    let parent = domain::create().unwrap();
+    free_all(parent);
+    let base = domain::count();
+    assert_eq!(domain::create_child(parent), None, "no unbound root in its place");
+    assert_eq!(domain::count(), base, "and no slot taken");
+}
+
+#[test]
+fn the_generation_fills_spare_bits() {
+    let l = domain::LAYOUT;
+    assert!(DOMAINS_MAX <= 1 << l.idx_bits() && DOMAINS_MAX > 1 << (l.idx_bits() - 1));
+    assert_eq!(l.idx_bits() + l.gen_bits(), 32);
+    assert!(l.gen_bits() >= 16);
 }
 
 /// **Canary.** Delete the inheritance in `create_child`: the child reads 0 and

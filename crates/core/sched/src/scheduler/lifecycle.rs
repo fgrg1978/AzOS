@@ -431,7 +431,7 @@ pub fn try_task_create_init(
     // D2: every task has a domain. A thread joins its creator's, any other
     // task gets a fresh one: a task made by another task (a spawn, a fork) is
     // a child of its creator's Domain, so the subtree policy follows it; a
-    // kernel task has no creator and is a root. Taken before interrupts go
+    // kernel task has no creator and is a root; a creator already gone gets none. Taken before interrupts go
     // off, under the Domain table's own lock only: a fresh Domain is a scan
     // of the table and a reset of its entries, 2.3 us of the 9.7 us this
     // function held interrupts masked (riscv64 `-icount`, lat smoke).
@@ -439,8 +439,14 @@ pub fn try_task_create_init(
     // are on again (`refused_dom`).
     let dom = if let Some(k) = init.domain {
         crate::domain::join(k).then_some(k)
+    } else if init.parent == 0 {
+        crate::domain::create()
     } else {
-        crate::domain::create_child(idx_for_tid(init.parent).map_or(crate::domain::NONE, task_domain))
+        match idx_for_tid(init.parent) {
+            Some(i) => crate::domain::create_child(task_domain(i)),
+            None if cfg!(feature = "domain-orphan-root-canary") => crate::domain::create(),
+            None => None,
+        }
     };
     let mut refused_dom = None;
 

@@ -64,3 +64,7 @@ sysimage = []
 # Pulled in by #[path] from crates/core/sched/src/domain.rs.
 tp-group-not-inherited-canary = []
 receipt-global-id-canary = []
+domain-wrap-no-sweep-canary = []
+domain-nest-past-walk-canary = []
+domain-orphan-root-canary = []
+ktest = []
