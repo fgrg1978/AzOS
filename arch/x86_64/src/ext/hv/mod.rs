@@ -88,16 +88,29 @@ fn access(p: StagePerms) -> npt::GuestAccess {
     npt::GuestAccess { write: p.write, exec: p.exec }
 }
 
-fn free_tree(mem: &mut dyn StageTableMem, table: u64, level: usize) {
+fn free_tree(mem: &mut dyn StageTableMem, f: Format, table: u64, level: usize) {
     if level > 0 {
         for i in 0..512u64 {
             let w = mem.read(table + i * 8);
-            if mmu::is_table(w, level) {
-                free_tree(mem, mmu::phys_addr(w) as u64, level - 1);
+            let next = match f {
+                Format::Npt => mmu::is_table(w, level).then(|| mmu::phys_addr(w) as u64),
+                Format::Ept => ept::is_table(w, level).then_some(w & ept::ADDR_MASK),
+            };
+            if let Some(next) = next {
+                free_tree(mem, f, next, level - 1);
             }
         }
     }
     mem.free(table, 1);
+}
+
+/// Leaves SVM or VMX operation on this CPU, interrupts off, before it parks or restarts: VMX root blocks INIT.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn leave_this_cpu() {
+    vmx_hw::disable_this_cpu();
+    if hw::svm_enabled_this_cpu() {
+        hw::svm_disable_this_cpu();
+    }
 }
 
 impl Format {
@@ -236,7 +249,7 @@ impl Hypervisor for HvImpl {
         if let Some(h) = vcpu::host() {
             vcpu::slots_release(h, s2.root);
         }
-        free_tree(mem, s2.root, (s2.aux as usize).saturating_sub(1));
+        free_tree(mem, Self::format(), s2.root, (s2.aux as usize).saturating_sub(1));
     }
 
     /// Both backends hand SVM exit words. VMX translates first ([`vmx::to_svm`]).

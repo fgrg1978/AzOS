@@ -23901,19 +23901,18 @@ CPU 5 lacks hwcap bits"
         echo "      kernel kept: $([ -f "$kimg.elf" ] && echo "$kimg.elf" || echo "$kimg")"
         stall_report
     }
-    par "ktest (x86)" x86_ktest_row "ktest (x86)" "" ""
-    # S6: the same ktests on an AMD model with SVM on (TCG runs VMRUN). Under `-cpu max`
-    # the two hv ktests (`hv_svm_guest_exits`, `hv_enter_guest`) report SKIP (no SVM, no
-    # guest); here they run one, and the row requires their plain `ok` lines and the
-    # kernel's `[HV] svm rev` line, so a CPU that stops offering SVM fails it: the first the VMCB and the exits one VMRUN at a time,
-    # the second the entry `Hypervisor::enter` is (CPUID, an empty port, two device
-    # stores, HLT; the faulting instruction read through the nested tables).
+    # TCG offers SVM under `-cpu max` and on the EPYC model below, so both rows require every
+    # hv ktest's plain `ok` line; the trailing `$` refuses `ok N - name # SKIP`.
+    x86_hv_ok_lines=$'\\[HV\\] svm rev\n^ok [0-9]+ - hv_svm_guest_exits$\n^ok [0-9]+ - hv_svm_privileged_intercepts$
+^ok [0-9]+ - hv_enter_guest$\n^ok [0-9]+ - hv_debug_registers_follow_the_vcpu$\n^ok [0-9]+ - hv_guest_cr4_pke_is_refused$
+^ok [0-9]+ - hv_tss_limit_reloaded_before_the_io_bitmap$'
+    par "ktest (x86)" x86_ktest_row "ktest (x86)" "" "" "" "" "$x86_hv_ok_lines"
+    # EPYC-Rome has no PKU; `pku=on` lets the CR4.PKE ktest run.
     x86_ktest_row_svm() {
-        local X86_CPU="EPYC-Rome,svm=on"
+        local X86_CPU="EPYC-Rome,svm=on,pku=on"
         x86_ktest_row "$@"
     }
-    par "ktest hv enter (x86 svm)" x86_ktest_row_svm "ktest hv enter (x86 svm)" "" "" "" "" \
-        $'\\[HV\\] svm rev\n^ok [0-9]+ - hv_svm_guest_exits$\n^ok [0-9]+ - hv_enter_guest$'
+    par "ktest hv enter (x86 svm)" x86_ktest_row_svm "ktest hv enter (x86 svm)" "" "" "" "" "$x86_hv_ok_lines"
     par "ktest fair late unlink canary (x86)" x86_ktest_row "ktest fair late unlink canary (x86)" ",eevdf-late-unlink-canary" "fair_unlink_keeps_the_claim zz_no_tree_refusal_since_boot"
     par "ktest fair enqueue priority canary (x86)" x86_ktest_row "ktest fair enqueue priority canary (x86)" ",eevdf-place-reread-canary" "fair_enqueue_reads_one_priority"
     par "ktest fair take unchecked canary (x86)" x86_ktest_row "ktest fair take unchecked canary (x86)" ",eevdf-take-unchecked-canary" "fair_take_leaves_a_reservation fair_take_recovers_a_stale_node"

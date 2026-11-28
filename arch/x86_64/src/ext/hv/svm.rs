@@ -97,6 +97,10 @@ pub mod icpt {
     /// The exit comes before IRET runs.
     pub const IRET: u32 = 1 << 20;
     pub const INVD: u32 = 1 << 22;
+    pub const RDPMC: u32 = 1 << 15;
+    pub const INVLPGA: u32 = 1 << 26;
+    /// In `INTERCEPT_CR`.
+    pub const CR4_WRITE: u32 = 1 << (16 + 4);
     pub const CPUID: u32 = 1 << 18;
     pub const HLT: u32 = 1 << 24;
     /// IN/OUT, per the I/O permission map.
@@ -159,7 +163,10 @@ pub mod code {
     pub const VINTR: u64 = 0x64;
     pub const CPUID: u64 = 0x72;
     pub const PAUSE: u64 = 0x77;
-    pub const IRET: u64 = 0x7A;
+    pub const CR4_WRITE: u64 = 0x14;
+    pub const RDPMC: u64 = 0x6F;
+    pub const IRET: u64 = 0x74;
+    pub const INVLPGA: u64 = 0x7A;
     pub const HLT: u64 = 0x78;
     pub const IOIO: u64 = 0x7B;
     pub const MSR: u64 = 0x7C;
@@ -194,6 +201,7 @@ pub mod efer {
 
 pub mod cr0 {
     pub const PE: u64 = 1 << 0;
+    pub const WP: u64 = 1 << 16;
     /// Not write-through.
     pub const NW: u64 = 1 << 29;
     pub const CD: u64 = 1 << 30;
@@ -202,6 +210,12 @@ pub mod cr0 {
 
 pub mod cr4 {
     pub const PAE: u64 = 1 << 5;
+    pub const PCE: u64 = 1 << 8;
+    pub const LA57: u64 = 1 << 12;
+    pub const PCIDE: u64 = 1 << 17;
+    pub const OSXSAVE: u64 = 1 << 18;
+    /// Protection keys: never offered, so a guest that sets it gets the #GP of a CPU without them.
+    pub const PKE: u64 = 1 << 22;
 }
 
 /// `RFLAGS` bit 1 is always set.
@@ -336,14 +350,14 @@ impl Vmcb {
         (self.rd16(at), self.rd16(at + 2), self.rd32(at + 4), self.rd64(at + 8))
     }
 
-    /// `VMRUN` plus the SVM state instructions. `IOIO_PROT` and `MSR_PROT` or the guest reaches host ports and MSRs. `INVD`, `WBINVD`, `SMI` and `INIT` would touch host caches or the firmware. `HLT` must sleep the vCPU thread. `XSETBV` would write the host `XCR0` (not in the VMCB). `MONITOR`, `MWAIT`, `RDTSCP` and `SKINIT` are not offered by CPUID (`RDTSCP` also reads `TSC_AUX`, which the VMCB does not hold).
+    /// `VMRUN` plus the SVM state instructions. `IOIO_PROT` and `MSR_PROT` or the guest reaches host ports and MSRs. `INVD`, `WBINVD`, `SMI` and `INIT` would touch host caches or the firmware. `HLT` must sleep the vCPU thread. `XSETBV` would write the host `XCR0` (not in the VMCB). `MONITOR`, `MWAIT`, `RDTSCP` and `SKINIT` are not offered by CPUID (`RDTSCP` also reads `TSC_AUX`, which the VMCB does not hold). `RDPMC` would read the host's counters; `INVLPGA` (live under the forced `EFER.SVME`) would drop TLB entries of any ASID.
     pub fn intercept_minimum(&mut self) {
         self.or32(off::INTERCEPT_W4,
             icpt::W4_FLOOR | icpt::VMMCALL | icpt::WBINVD | icpt::XSETBV | icpt::MONITOR | icpt::MWAIT | icpt::RDTSCP);
         self.or32(off::INTERCEPT_EXCEPTIONS, icpt::EXCEPTION_FLOOR);
         self.or32(off::INTERCEPT_W3,
             icpt::SHUTDOWN | icpt::INTR | icpt::IOIO_PROT | icpt::MSR_PROT | icpt::INVD | icpt::SMI | icpt::INIT
-                | icpt::HLT);
+                | icpt::HLT | icpt::RDPMC | icpt::INVLPGA);
     }
 
     pub fn enable_nested_paging(&mut self, n_cr3: u64) {
@@ -375,7 +389,7 @@ impl Vmcb {
         self.wr64(off::CR0, 1 << 4);
         self.wr64(off::RFLAGS, RFLAGS_RESERVED1);
         self.wr64(off::RIP, rip as u64);
-        self.wr64(off::DR6, 0xFFFF_0FF0);
+        self.wr64(off::DR6, super::vcpu::DR_RESET[4]);
         self.wr64(off::DR7, 0x400);
         // The architectural PAT reset value.
         self.wr64(off::G_PAT, 0x0007_0406_0007_0406);

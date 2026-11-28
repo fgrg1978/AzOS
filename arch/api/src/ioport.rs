@@ -173,6 +173,7 @@ pub fn reserved(first: u16, last: u16) -> Option<u16> {
 
 /// Default is a no-op: riscv64 and aarch64 have no port space to load.
 pub trait IoPorts: Send + Sync {
+    /// `cpu` is the calling CPU, with interrupts off: the x86_64 body may run `ltr` on it.
     #[inline(always)]
     fn io_ports_load(&self, cpu: usize, grant: &PortGrant) {
         let _ = (cpu, grant);

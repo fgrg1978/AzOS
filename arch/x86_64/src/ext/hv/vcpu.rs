@@ -15,7 +15,7 @@ use super::mmio::GuestMem;
 use super::msr;
 use super::probe::SvmCaps;
 use super::serve::{Entry, Env, Served, VcpuState};
-use super::svm::{ctl, icpt, off, GuestRegs, Vmcb, IOPM_BYTES, MSRPM_BYTES};
+use super::svm::{code, ctl, icpt, off, GuestRegs, Vmcb, IOPM_BYTES, MSRPM_BYTES};
 use crate::mmu;
 
 /// The page the hardware and the permission maps are measured in.
@@ -138,6 +138,10 @@ pub struct Run {
     /// The VM's table epoch the nested TLB is flushed for.
     pub epoch: u32,
     pub vmid: u16,
+    /// `DR0`-`DR3` and `DR6`: neither VMCB nor VMCS holds all of them, so they leave the CPU with the guest.
+    pub dr: [u64; 5],
+    /// The CPU of the last entry; `usize::MAX` before the first.
+    pub cpu: usize,
 }
 
 /// The pages of a vCPU: the VMCB, the page `VMRUN` parks the host in, and
@@ -268,6 +272,10 @@ pub fn slots_release(host: &dyn VmHost, root: u64) {
         n
     });
     for s in &gone[..n] {
+        // A CPU whose last guest was this frame would skip the flush when a new VM gets the same frame and ASID.
+        for last in &LAST {
+            let _ = last.compare_exchange(s.pa, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
         host.free_pages(s.pa, s.pages as usize);
     }
     if let Some(s) = gone[..n].first() {
@@ -312,6 +320,38 @@ static RUNNING: [AtomicU32; CPUS] = [const { AtomicU32::new(0) }; CPUS];
 static ENTRIES: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
 /// Per CPU: the VMCB whose guest ran on it last.
 static LAST: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
+
+/// `DR0`-`DR3` and `DR6` at reset.
+pub(super) const DR_RESET: [u64; 5] = [0, 0, 0, 0, 0xFFFF_0FF0];
+
+/// The host never uses the debug registers, so whatever they hold belongs to the last guest on the CPU.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod debug_regs {
+    pub fn save(d: &mut [u64; 5]) {
+        // SAFETY: CPL 0 reads of the debug registers.
+        unsafe {
+            core::arch::asm!("mov {}, dr0", "mov {}, dr1", "mov {}, dr2", "mov {}, dr3", "mov {}, dr6",
+                out(reg) d[0], out(reg) d[1], out(reg) d[2], out(reg) d[3], out(reg) d[4],
+                options(nomem, nostack, preserves_flags));
+        }
+    }
+
+    pub fn load(d: &[u64; 5]) {
+        // SAFETY: CPL 0; `d` holds `DR_RESET` or values `save` read, so DR6's bits 63:32 are zero. The host's DR7 (0x400 after every exit) arms none of them.
+        unsafe {
+            core::arch::asm!("mov dr0, {}", "mov dr1, {}", "mov dr2, {}", "mov dr3, {}", "mov dr6, {}",
+                in(reg) d[0], in(reg) d[1], in(reg) d[2], in(reg) d[3], in(reg) d[4],
+                options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+mod debug_regs {
+    pub fn save(_: &mut [u64; 5]) {}
+
+    pub fn load(_: &[u64; 5]) {}
+}
 
 /// Invalidate VM `vmid`'s nested translations everywhere: the epoch moves, so
 /// every vCPU flushes its ASID before it next enters, and each CPU that has a
@@ -362,18 +402,22 @@ impl Claim {
     /// VM's table epoch moved since this vCPU last ran ([`flush`]) or another
     /// vCPU's guest ran here since (ASID is per VM, but the guest's own
     /// translations are per vCPU). A flush a start or an INIT asked for is
-    /// already in `TLB_CTL` and is only strengthened.
+    /// already in `TLB_CTL` and is only strengthened. A vCPU new to the CPU
+    /// also gets its debug registers back.
     pub fn enter(&self, v: &mut VcpuMem, cpu: usize) {
-        RUNNING[cpu % CPUS].store(self.vmid as u32, Ordering::SeqCst);
-        ENTRIES[cpu % CPUS].fetch_add(1, Ordering::SeqCst);
+        RUNNING[cpu].store(self.vmid as u32, Ordering::SeqCst);
+        ENTRIES[cpu].fetch_add(1, Ordering::SeqCst);
         let mut tlb = v.vmcb.rd8(off::TLB_CTL);
         let epoch = EPOCH[self.vmid as usize].load(Ordering::SeqCst);
         if v.run.epoch != epoch {
             v.run.epoch = epoch;
             tlb = stronger(tlb, self.flush_kind);
         }
-        if LAST[cpu % CPUS].swap(self.pa, Ordering::SeqCst) != self.pa {
+        // A vCPU back on a CPU it left meets the TLB and debug registers it had there, not the ones it has now.
+        let moved = core::mem::replace(&mut v.run.cpu, cpu) != cpu;
+        if LAST[cpu].swap(self.pa, Ordering::SeqCst) != self.pa || moved {
             tlb = stronger(tlb, self.flush_kind);
+            debug_regs::load(&v.run.dr);
         }
         v.vmcb.wr32(off::TLB_CTL, tlb as u32);
     }
@@ -381,7 +425,13 @@ impl Claim {
     /// The guest is out: `cpu` no longer runs one. Before interrupts are on
     /// again, so a preemption cannot leave it published.
     pub fn leave(&self, cpu: usize) {
-        RUNNING[cpu % CPUS].store(0, Ordering::SeqCst);
+        RUNNING[cpu].store(0, Ordering::SeqCst);
+    }
+
+    /// [`Claim::leave`] after a real entry: the guest's debug registers go to `dr` (its `Run::dr`) first.
+    pub fn leave_saving(&self, dr: &mut [u64; 5], cpu: usize) {
+        debug_regs::save(dr);
+        self.leave(cpu);
     }
 }
 
@@ -475,11 +525,16 @@ fn build(m: &mut dyn Machine, host: &dyn VmHost, ctx: &mut GuestCtx) -> Result<(
     // What `Vmcb::intercept_minimum` leaves to the caller: CPUID is served
     // here, and a physical NMI must end the entry, not be taken by the guest.
     v.vmcb.or32(off::INTERCEPT_W3, icpt::CPUID | icpt::NMI);
+    // A CPU with protection keys would let the guest set `CR4.PKE` and keep its `PKRU` on the CPU.
+    if m.host_cpuid(7, 0).ecx >> crate::cpu::features::bit::PKU & 1 != 0 {
+        v.vmcb.or32(off::INTERCEPT_CR, icpt::CR4_WRITE);
+    }
     v.vmcb.enable_nested_paging(ctx.s2.root);
     v.vmcb.set_iopm(iopm);
     v.vmcb.set_msrpm(msrpm);
     let mut st = VcpuState::new(ctx.vcpu as u32, info.vcpus as u32, asid);
     st.nrips = caps.nrips;
+    st.flush_by_asid = caps.flush_by_asid;
     st.signature = signature(m);
     st.tsc_khz = info.tsc_khz;
     st.apic_khz = info.apic_khz;
@@ -490,6 +545,8 @@ fn build(m: &mut dyn Machine, host: &dyn VmHost, ctx: &mut GuestCtx) -> Result<(
         asid,
         epoch: EPOCH[ctx.vmid as usize].load(Ordering::SeqCst),
         vmid: ctx.vmid,
+        dr: DR_RESET,
+        cpu: usize::MAX,
     };
     ctx.frame[0] = pa;
     Ok(())
@@ -608,11 +665,16 @@ pub fn enter(m: &mut dyn Machine, host: &dyn VmHost, ctx: &mut GuestCtx) -> Exit
             return Exit::InvalidState;
         }
         let cpu = m.cpu();
+        if cpu >= CPUS {
+            return Exit::InvalidState;
+        }
         let claim = Claim { vmid, pa, flush_kind: if caps.flush_by_asid { ctl::TLB_FLUSH_ASID } else { ctl::TLB_FLUSH_ALL } };
 
         let xcr0 = v.run.st.xcr0();
         let ran = m.vmrun(v, fp, xcr0, cpu, &claim);
         match ran {
+            // A refused entry (`VMEXIT_INVALID`, a failed `INVEPT`) did not flush: the request stays.
+            Ran::Done if v.vmcb.rd64(off::EXIT_CODE) == code::INVALID => {}
             Ran::Done => v.vmcb.wr32(off::TLB_CTL, ctl::TLB_DO_NOTHING as u32),
             // The flush asked for stays in the VMCB for the next try.
             Ran::Moved => continue,

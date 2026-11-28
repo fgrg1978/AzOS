@@ -3,13 +3,14 @@
 //! The VMCS is opaque, so the VMCB image stays the vCPU's state and is copied in at each entry.
 //! Unrestricted guest is required: the PVH boot CPU starts with paging off.
 
+use super::cpuid::Leaf;
 use super::ept;
 use super::exit::{self, Exit};
 use super::inject::{vector, EXITINTINFO_VALID, RFLAGS_IF};
 use super::mmio::{self, Mode, OFF_INSN_BYTES, OFF_INSN_LEN};
 use super::msr;
 use super::probe::SvmCaps;
-use super::svm::{code, ctl, efer, icpt, off, GuestRegs, Vmcb};
+use super::svm::{code, cr4, ctl, efer, icpt, off, GuestRegs, Vmcb};
 use super::vcpu::{Claim, VcpuMem, PAGE};
 
 /// Bits 14:13 are the width (0 = 16, 1 = 64, 2 = 32, 3 = natural), bits 11:10 the type.
@@ -150,6 +151,7 @@ pub mod reason {
     pub const CPUID: u32 = 10;
     pub const HLT: u32 = 12;
     pub const INVD: u32 = 13;
+    pub const RDPMC: u32 = 15;
     pub const VMCALL: u32 = 18;
     /// Every VMX instruction from here through `VMX_INSN_LAST` exits unconditionally.
     pub const VMX_INSN_FIRST: u32 = 19;
@@ -165,8 +167,11 @@ pub mod reason {
     pub const MACHINE_CHECK_ENTRY: u32 = 41;
     pub const EPT_VIOLATION: u32 = 48;
     pub const EPT_MISCONFIG: u32 = 49;
+    pub const INVEPT: u32 = 50;
+    pub const INVVPID: u32 = 53;
     pub const WBINVD: u32 = 54;
     pub const XSETBV: u32 = 55;
+    pub const VMFUNC: u32 = 59;
     /// `VM_EXIT_REASON` bit 31: the entry failed (the guest state or the MSR list).
     pub const ENTRY_FAILURE: u32 = 1 << 31;
 }
@@ -181,6 +186,7 @@ pub mod bits {
     pub const PROC_TSC_OFFSET: u32 = 1 << 3;
     pub const PROC_HLT: u32 = 1 << 7;
     pub const PROC_MWAIT: u32 = 1 << 10;
+    pub const PROC_RDPMC: u32 = 1 << 11;
     pub const PROC_CR8_LOAD: u32 = 1 << 19;
     pub const PROC_CR8_STORE: u32 = 1 << 20;
     pub const PROC_NMI_WINDOW: u32 = 1 << 22;
@@ -324,7 +330,7 @@ impl Controls {
         let pin = adjust(c.pin, PIN_EXTERNAL_INTERRUPT | PIN_NMI | PIN_VIRTUAL_NMI, 0).map_err(Missing::Pin)?;
         let proc = adjust(
             c.proc,
-            PROC_HLT | PROC_MWAIT | PROC_MONITOR | PROC_TSC_OFFSET | PROC_CR8_LOAD | PROC_CR8_STORE | PROC_UNCOND_IO
+            PROC_HLT | PROC_MWAIT | PROC_RDPMC | PROC_MONITOR | PROC_TSC_OFFSET | PROC_CR8_LOAD | PROC_CR8_STORE | PROC_UNCOND_IO
                 | PROC_MSR_BITMAPS | PROC_SECONDARY,
             0,
         )
@@ -419,10 +425,12 @@ pub trait VmxCpu: VmcsIo {
     fn set_dr6(&mut self, v: u64);
     fn vmclear(&mut self, pa: u64) -> bool;
     fn vmptrld(&mut self, pa: u64) -> bool;
-    fn invept(&mut self, single: bool, eptp: u64);
-    fn invvpid(&mut self, single: bool, vpid: u16);
+    /// `false`: VMfail, the translations were not dropped.
+    fn invept(&mut self, single: bool, eptp: u64) -> bool;
+    /// `false`: VMfail, the translations were not dropped.
+    fn invvpid(&mut self, single: bool, vpid: u16) -> bool;
     fn enter(&mut self, regs: &mut VmxRegs, launched: bool) -> bool;
-    /// The exit sets `GDTR`/`IDTR` limits to `0xFFFF`.
+    /// The exit sets `GDTR`/`IDTR` limits to `0xFFFF` and `TR`'s to `0x67`, below the TSS I/O bitmap.
     fn after_exit(&mut self);
     fn take_nmi(&mut self);
     fn take_machine_check(&mut self);
@@ -634,15 +642,15 @@ pub fn load<I: VmcsIo + ?Sized>(io: &mut I, k: &Controls, site: &Site, host: &Ho
 
     let cr0 = img.rd64(off::CR0);
     let cr4 = img.rd64(off::CR4);
-    let (real0, real4) = ((cr0 | k.cr0_forced) & k.cr0_fixed1, (cr4 | k.cr4_forced) & k.cr4_fixed1);
+    let (real0, real4) = ((cr0 | k.cr0_forced) & k.cr0_fixed1, (cr4 | k.cr4_forced) & k.cr4_fixed1 & !cr4::PKE);
     w(io, GUEST_CR0, real0);
     w(io, GUEST_CR3, img.rd64(off::CR3));
     w(io, GUEST_CR4, real4);
     w(io, CR0_GUEST_HOST_MASK, k.cr0_forced);
-    w(io, CR4_GUEST_HOST_MASK, k.cr4_forced);
+    w(io, CR4_GUEST_HOST_MASK, cr4_owned(k));
     // A write that clears a forced CR0 bit exits. Forced CR4 (`VMXE`) reads as the guest set it.
     w(io, CR0_READ_SHADOW, real0 & k.cr0_forced);
-    w(io, CR4_READ_SHADOW, cr4 & k.cr4_forced);
+    w(io, CR4_READ_SHADOW, cr4 & cr4_owned(k));
     w(io, GUEST_DR7, img.rd64(off::DR7));
     w(io, GUEST_RSP, img.rd64(off::RSP));
     w(io, GUEST_RIP, img.rd64(off::RIP));
@@ -723,6 +731,9 @@ pub struct RawExit {
 /// Far from every SVM code, so the service's table never mistakes one for a real exit.
 pub const OTHER_BASE: u64 = 0x10_0000;
 
+/// VMX only: virtual-NMI blocking ended, after the handler's `IRET` (SVM's `IRET` intercept exits before it).
+pub const NMI_WINDOW: u64 = OTHER_BASE + reason::NMI_WINDOW as u64;
+
 
 pub fn to_svm(e: &RawExit) -> (u64, u64, u64) {
     let q = e.qualification;
@@ -738,14 +749,15 @@ pub fn to_svm(e: &RawExit) -> (u64, u64, u64) {
         reason::TRIPLE_FAULT => (code::SHUTDOWN, 0, 0),
         reason::INIT_SIGNAL | reason::STARTUP_IPI => (code::INIT, 0, 0),
         reason::INTERRUPT_WINDOW => (code::VINTR, 0, 0),
-        // The end of NMI blocking: the SVM service's "the handler's IRET".
-        reason::NMI_WINDOW => (code::IRET, 0, 0),
+        reason::NMI_WINDOW => (NMI_WINDOW, 0, 0),
+        reason::RDPMC => (code::RDPMC, 0, 0),
         reason::CPUID => (code::CPUID, 0, 0),
         reason::HLT => (code::HLT, 0, 0),
         reason::INVD => (code::INVD, 0, 0),
         reason::VMCALL => (code::VMMCALL, 0, 0),
         // A VMX instruction is `#UD`, the same answer SVM gives `VMRUN`.
         r if (reason::VMX_INSN_FIRST..=reason::VMX_INSN_LAST).contains(&r) => (code::VMRUN, 0, 0),
+        reason::INVEPT | reason::INVVPID | reason::VMFUNC => (code::VMRUN, 0, 0),
         reason::IO_INSTRUCTION => {
             // Size 1 / 2 / 4 bytes in bits 2:0 as 0 / 1 / 3; direction 3 (1 = IN);
             // string 4; rep 5; port 31:16. SVM: IN in bit 0, string 2, rep 3,
@@ -822,7 +834,7 @@ pub fn store<I: VmcsIo + ?Sized>(io: &mut I, img: &mut Vmcb, regs: &VmxRegs, k: 
     img.wr64(off::CR0, real0);
     img.wr64(off::CR3, io.read(GUEST_CR3));
     // The guest sees VMXE as it wrote it (never set), the rest as it is.
-    img.wr64(off::CR4, real4 & !k.cr4_forced | io.read(CR4_READ_SHADOW) & k.cr4_forced);
+    img.wr64(off::CR4, real4 & !cr4_owned(k) | io.read(CR4_READ_SHADOW) & cr4_owned(k));
     img.wr64(off::DR7, io.read(GUEST_DR7));
     img.wr64(off::RSP, io.read(GUEST_RSP));
     // `ICEBP` exits before it runs; the `#DB` it raises is a trap, after it.
@@ -893,17 +905,39 @@ fn gpr(regs: &mut VmxRegs, n: u32) -> Option<&mut u64> {
 /// A guest that only touches `CR8` must still let the thread see a stop request.
 const MAX_INLINE: u32 = 64;
 
-/// Qualification: CR 3:0, access 5:4 (0 to CR, 1 from CR), register 11:8. `false`: not this access.
-fn emulate_cr8<I: VmcsIo + ?Sized>(io: &mut I, img: &mut Vmcb, regs: &mut VmxRegs) -> bool {
+/// `CR4` bits the host owns: the forced ones, and `PKE`, which no guest gets ([`cr4::PKE`]).
+const fn cr4_owned(k: &Controls) -> u64 {
+    k.cr4_forced | cr4::PKE
+}
+
+/// The #GP(0) goes in with the next entry and `RIP` stays on the `MOV`.
+fn gp_inline<I: VmcsIo + ?Sized>(io: &mut I) {
+    let gp = super::inject::vector::GP as u64 | ctl::EVENT_EXCEPTION as u64 | ctl::EVENT_ERR as u64 | ctl::EVENT_VALID as u64;
+    io.write(field::ENTRY_INT_INFO, gp);
+    io.write(field::ENTRY_ERROR_CODE, 0);
+}
+
+/// `MOV` to or from `CR8`, and a `MOV` to `CR4` that sets `PKE`. Qualification: CR 3:0, access 5:4 (0 to CR, 1
+/// from CR), register 11:8. `false`: not one of them.
+fn emulate_cr<I: VmcsIo + ?Sized>(io: &mut I, img: &mut Vmcb, regs: &mut VmxRegs) -> bool {
     let q = io.read(field::EXIT_QUALIFICATION);
     let (cr, ty, reg) = ((q & 0xF) as u32, (q >> 4 & 3) as u32, (q >> 8 & 0xF) as u32);
+    let mut value = |io: &mut I| if reg == 4 { io.read(field::GUEST_RSP) } else { gpr(regs, reg).map_or(0, |r| *r) };
+    if cr == 4 && ty == 0 && value(io) & cr4::PKE != 0 {
+        gp_inline(io);
+        return true;
+    }
     if cr != 8 || ty > 1 {
         return false;
     }
     let tpr = img.rd32(off::INT_CTL);
     if ty == 0 {
-        let v = if reg == 4 { io.read(field::GUEST_RSP) } else { gpr(regs, reg).map_or(0, |r| *r) };
-        img.wr32(off::INT_CTL, tpr & !TPR_MASK | (v as u32 & 0xF));
+        let v = value(io);
+        if v >> 4 != 0 {
+            gp_inline(io);
+            return true;
+        }
+        img.wr32(off::INT_CTL, tpr & !TPR_MASK | v as u32);
     } else if reg == 4 {
         io.write(field::GUEST_RSP, (tpr & 0xF) as u64);
     } else if let Some(r) = gpr(regs, reg) {
@@ -971,16 +1005,13 @@ pub fn run(
     if c.vmclear(site.vmcs_pa) && c.vmptrld(site.vmcs_pa) {
         load(c, k, site, &host, img, x);
         if !c.io_failed() {
-            if flush {
-                c.invept(k.invept_single, ept::eptp(img.rd64(off::NESTED_CR3), k.ept_ad));
-                if k.vpid {
-                    c.invvpid(k.invvpid_single, img.rd32(off::GUEST_ASID) as u16);
-                }
-            }
-            outcome = enter_loop(c, img, &mut regs);
+            let fresh = !flush
+                || (c.invept(k.invept_single, ept::eptp(img.rd64(off::NESTED_CR3), k.ept_ad))
+                    && (!k.vpid || c.invvpid(k.invvpid_single, img.rd32(off::GUEST_ASID) as u16)));
+            outcome = if fresh { enter_loop(c, img, &mut regs) } else { Outcome::Refused(REFUSED_FLUSH) };
         }
     }
-    claim.leave(cpu);
+    claim.leave_saving(&mut run.dr, cpu);
 
     img.wr64(off::CR2, c.cr2());
     c.set_cr2(host_cr2);
@@ -996,6 +1027,7 @@ pub fn run(
                     // VMX leaves `DR6` alone and reports the cause in the qualification; SVM writes the VMCB's.
                     let dr6 = dr6_after_db(c.dr6(), c.read(field::EXIT_QUALIFICATION));
                     c.set_dr6(dr6);
+                    run.dr[4] = dr6;
                 }
                 record_insn(img, &ept::GuestRam { root: img.rd64(off::NESTED_CR3), read_phys });
                 if yielded {
@@ -1023,6 +1055,8 @@ pub const fn dr6_after_db(dr6: u64, qualification: u64) -> u64 {
 pub const REFUSED_SETUP: u64 = 0xFFFF_0000;
 /// The VMCS could not be read back after the exit.
 pub const REFUSED_READ: u64 = 0xFFFF_0001;
+/// `INVEPT` or `INVVPID` failed: entering would run on stale translations.
+pub const REFUSED_FLUSH: u64 = 0xFFFF_0002;
 
 enum Outcome {
     /// `yielded`: the cap on inline exits was reached.
@@ -1045,14 +1079,16 @@ fn enter_loop(c: &mut dyn VmxCpu, img: &mut Vmcb, regs: &mut VmxRegs) -> Outcome
             let info = c.read(field::EXIT_INT_INFO) as u32;
             if info & ctl::EVENT_VALID != 0 && info & EVENT_TYPE_MASK == EVENT_TYPE_NMI {
                 c.take_nmi();
-            } else if info & ctl::EVENT_VALID != 0 && info & 0xFF == vector::MC as u32 {
+            } else if info & ctl::EVENT_VALID != 0 && info & EVENT_TYPE_MASK == ctl::EVENT_EXCEPTION
+                && info & 0xFF == vector::MC as u32
+            {
                 c.take_machine_check();
             }
         }
         if r & 0xFFFF == reason::MACHINE_CHECK_ENTRY {
             c.take_machine_check();
         }
-        if r == reason::CR_ACCESS && emulate_cr8(c, img, regs) {
+        if r == reason::CR_ACCESS && emulate_cr(c, img, regs) {
             if n + 1 == MAX_INLINE {
                 return Outcome::Exited { yielded: true };
             }
@@ -1061,6 +1097,14 @@ fn enter_loop(c: &mut dyn VmxCpu, img: &mut Vmcb, regs: &mut VmxRegs) -> Outcome
         return Outcome::Exited { yielded: false };
     }
     Outcome::Exited { yielded: true }
+}
+
+/// The host leaf as a guest may see it: without the enable-INVPCID control, `INVPCID` (leaf 7 `EBX` bit 10) is #UD in VMX non-root.
+pub fn guest_leaf(k: &Controls, leaf: u32, sub: u32, mut l: Leaf) -> Leaf {
+    if leaf == 7 && sub == 0 && k.proc2 & bits::PROC2_INVPCID == 0 {
+        l.ebx &= !(1 << crate::cpu::features::bit::INVPCID);
+    }
+    l
 }
 
 /// VPIDs stand in for ASIDs. NRIP is always on. Flush is by VPID.

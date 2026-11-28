@@ -5,6 +5,13 @@
 use azos_arch::hv::probe::{self, Choice, Kind, Status};
 use azos_arch::mmu::TableMem;
 use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+
+/// The probe record is one static: the tests that set it take turns and leave it as the boot found it.
+pub(crate) fn record_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Table memory for the walker tests: frames numbered from 0x1000 up.
 #[derive(Default)]
@@ -195,8 +202,8 @@ mod svm {
         assert_eq!(v.segment(off::CS), (0, 0x9B, 0xFFFF, 0));
         assert_eq!(v.segment(off::DS), (0, 0x93, 0xFFFF, 0));
         // APM vol. 2 table B-1: word 3 at 0x0C, word 4 at 0x10, exceptions at 0x08.
-        let w3 = 1 | 1 << 2 | 1 << 3 | 1 << 22 | 1 << 24 | 1 << 27 | 1 << 28 | 1 << 31;
-        assert_eq!(v.rd32(off::INTERCEPT_W3), w3, "INTR SMI INIT INVD HLT IOIO_PROT MSR_PROT SHUTDOWN");
+        let w3 = 1 | 1 << 2 | 1 << 3 | 1 << 15 | 1 << 22 | 1 << 24 | 1 << 26 | 1 << 27 | 1 << 28 | 1 << 31;
+        assert_eq!(v.rd32(off::INTERCEPT_W3), w3, "INTR SMI INIT RDPMC INVD HLT INVLPGA IOIO_PROT MSR_PROT SHUTDOWN");
         let w4 = 1 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13;
         assert_eq!(v.rd32(off::INTERCEPT_W4), w4, "VMRUN VMMCALL VMLOAD VMSAVE STGI CLGI SKINIT RDTSCP WBINVD MONITOR MWAIT XSETBV");
         assert_eq!(v.rd32(off::INTERCEPT_EXCEPTIONS), 1 << 1 | 1 << 17 | 1 << 18, "#DB, #AC and #MC exit by default");
@@ -364,6 +371,26 @@ mod svm {
         v.reflect_exception(17, None);
         assert_eq!(v.rd32(off::EVENT_INJ), ctl::EVENT_VALID | ctl::EVENT_EXCEPTION | 17, "the queued exception is replaced, no error code");
         assert!(v.event_queued());
+    }
+
+    #[test]
+    fn rdpmc_iret_invlpga_match_apm() {
+        // APM vol. 2 table B-1 (word 3) and appendix C; Linux uapi asm/svm.h has the same codes.
+        assert_eq!((icpt::RDPMC, icpt::IRET, icpt::INVLPGA), (1 << 15, 1 << 20, 1 << 26));
+        assert_eq!((code::RDPMC, code::IRET, code::INVLPGA), (0x6F, 0x74, 0x7A));
+        let w3 = good().rd32(off::INTERCEPT_W3);
+        assert_ne!(w3 & 1 << 15, 0, "RDPMC would read the host's counters");
+        assert_ne!(w3 & 1 << 26, 0, "INVLPGA would drop the TLB entries of any ASID");
+        assert_eq!(w3 & 1 << 20, 0, "IRET exits only while an NMI is in");
+    }
+
+    #[test]
+    fn cr4_write_intercept_matches_manual() {
+        // APM vol. 2 table B-1: INTERCEPT_CR at 0x00, writes of CRn in bit 16 + n; appendix C: VMEXIT_CR4_WRITE.
+        assert_eq!((off::INTERCEPT_CR, icpt::CR4_WRITE, code::CR4_WRITE), (0, 1 << 20, 0x14));
+        // SDM vol. 3 2.5: CR4.PKE is bit 22.
+        assert_eq!(cr4::PKE, 1 << 22);
+        assert_eq!(good().rd32(off::INTERCEPT_CR), 0, "armed by the entry only on a host with PKU");
     }
 }
 
@@ -631,6 +658,7 @@ mod probe_tests {
 
     #[test]
     fn the_record_round_trips_every_verdict() {
+        let _g = super::record_lock();
         assert_eq!(record(), Choice { kind: Kind::None, why: Status::Off }, "before the probe ran");
         for c in [
             Choice { kind: Kind::Svm, why: Status::Usable },

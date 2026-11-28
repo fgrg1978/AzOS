@@ -224,6 +224,20 @@ fn enable_this_cpu(k: &Controls, region_pa: u64) -> bool {
     vmxon(region_pa)
 }
 
+/// Leaves VMX operation on this CPU, whose interrupts are off: VMX root blocks INIT, so a CPU parked or restarted
+/// with INIT-SIPI must not stay in it. The next entry runs `VMXON` again.
+pub fn disable_this_cpu() {
+    // percpu-hint: interrupts off, the callers' contract
+    let Some(on) = ON.get(cpu::percpu_id()) else { return };
+    if !on.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: `ON` says this CPU executed VMXON; `vmx::run` leaves no VMCS current that needs it.
+    unsafe { asm!("vmxoff", options(nostack)) };
+    write_cr4(read_cr4() & !CR4_VMXE);
+    on.store(false, Ordering::Release);
+}
+
 /// The CPU the shared entry runs on, for VMX: the same host plumbing as
 /// `hw::Hw` (delegated), the VMX run in place of `VMRUN`.
 pub struct VmxHw<'a>(pub super::hw::Hw<'a>);
@@ -239,7 +253,13 @@ impl VmxHw<'_> {
         for _ in 0..4 {
             let flags = cpu::rflags();
             cpu::cli();
-            let me = cpu::percpu_id() % REGION.len();
+            let me = cpu::percpu_id();
+            if me >= REGION.len() {
+                if flags & RFLAGS_IF != 0 {
+                    cpu::sti();
+                }
+                return None;
+            }
             if ON[me].load(Ordering::Acquire) {
                 return Some(flags);
             }
@@ -303,7 +323,8 @@ impl Machine for VmxHw<'_> {
     }
 
     fn host_cpuid(&self, leaf: u32, sub: u32) -> Leaf {
-        self.0.host_cpuid(leaf, sub)
+        let l = self.0.host_cpuid(leaf, sub);
+        controls().map_or(l, |k| vmx::guest_leaf(&k, leaf, sub, l))
     }
 
     fn svm_caps(&self) -> super::probe::SvmCaps {
@@ -492,20 +513,28 @@ impl VmxCpu for Cpu {
         vmptrld(pa)
     }
 
-    fn invept(&mut self, single: bool, eptp: u64) {
+    fn invept(&mut self, single: bool, eptp: u64) -> bool {
         let desc = [eptp, 0u64];
         let ty: u64 = if single { 1 } else { 2 };
-        // SAFETY: VMX root operation; the descriptor is a 128-bit local. A
-        // VMfail (unsupported type) leaves the tables as stale as they were,
-        // which `Controls::resolve` has ruled out.
-        unsafe { asm!("invept {t}, [{d}]", t = in(reg) ty, d = in(reg) desc.as_ptr(), options(nostack)) };
+        let failed: u8;
+        // SAFETY: VMX root operation; the descriptor is a 128-bit local.
+        unsafe {
+            asm!("invept {t}, [{d}]", "setna {f}", t = in(reg) ty, d = in(reg) desc.as_ptr(), f = out(reg_byte) failed,
+                options(nostack))
+        };
+        failed == 0
     }
 
-    fn invvpid(&mut self, single: bool, vpid: u16) {
+    fn invvpid(&mut self, single: bool, vpid: u16) -> bool {
         let desc = [vpid as u64, 0u64];
         let ty: u64 = if single { 1 } else { 2 };
+        let failed: u8;
         // SAFETY: as `invept`.
-        unsafe { asm!("invvpid {t}, [{d}]", t = in(reg) ty, d = in(reg) desc.as_ptr(), options(nostack)) };
+        unsafe {
+            asm!("invvpid {t}, [{d}]", "setna {f}", t = in(reg) ty, d = in(reg) desc.as_ptr(), f = out(reg_byte) failed,
+                options(nostack))
+        };
+        failed == 0
     }
 
     fn enter(&mut self, regs: &mut VmxRegs, launched: bool) -> bool {
@@ -521,6 +550,7 @@ impl VmxCpu for Cpu {
             asm!("lgdt [{}]", in(reg) self.gdt.as_ptr(), options(readonly, nostack, preserves_flags));
             asm!("lidt [{}]", in(reg) self.idt.as_ptr(), options(readonly, nostack, preserves_flags));
         }
+        crate::trap::iomap::tss_limit_lost();
     }
 
     fn take_nmi(&mut self) {

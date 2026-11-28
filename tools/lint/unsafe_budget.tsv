@@ -15,7 +15,7 @@ arch/aarch64	238	53	1	10	0	76
 arch/api	48	22	1	1	0	50
 arch/facade	0	0	0	0	1	0
 arch/riscv	200	46	0	6	0	91
-arch/x86_64	177	22	5	14	0	57
+arch/x86_64	182	23	5	14	0	57
 crates/core/abi	3	2	0	0	0	16
 crates/core/accel	1	0	0	0	0	-
 crates/core/actuation	0	0	0	0	1	0
@@ -144,7 +144,7 @@ crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
 crates/net/stack	17	0	2	0	0	50
 crates/net/tftp	0	0	0	0	1	-
-kernel	448	15	10	56	0	55
+kernel	449	15	10	56	0	56
 micro	21	4	0	3	0	67
 tools/bench/linux_seccomp_launch	11	2	0	2	0	-
 tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-

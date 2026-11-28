@@ -53,6 +53,7 @@ struct Resident {
     key: core::sync::atomic::AtomicU64,
     dirty: core::sync::atomic::AtomicUsize,
     on: core::sync::atomic::AtomicBool,
+    tr_short: core::sync::atomic::AtomicBool,
 }
 
 /// Indexed by CPU id; each CPU reads and writes only its own, interrupts off.
@@ -62,8 +63,29 @@ static RESIDENT: [Resident; azos_limits::NR_CPUS] = [const {
         key: core::sync::atomic::AtomicU64::new(0),
         dirty: core::sync::atomic::AtomicUsize::new(0),
         on: core::sync::atomic::AtomicBool::new(false),
+        tr_short: core::sync::atomic::AtomicBool::new(false),
     }
 }; azos_limits::NR_CPUS];
+
+/// A VM exit on the calling CPU cut `TR.limit` to `0x67`, below the bitmap: `TR` is reloaded now if the bitmap is
+/// in use, else by the next load that turns it on. Interrupts off (the callers' contract): `ltr` acts on this CPU.
+#[cfg(target_arch = "x86_64")]
+pub fn tss_limit_lost() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let cpu = crate::cpu::percpu_id();
+    let Some(r) = RESIDENT.get(cpu) else { return };
+    if r.on.load(Relaxed) {
+        reload_tr(cpu);
+    } else {
+        r.tr_short.store(true, Relaxed);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn reload_tr(cpu: usize) {
+    // SAFETY: `cpu` is the calling CPU with interrupts off (the callers' contract); its GDT is the one `TR` came from.
+    unsafe { crate::cpu::reload_tr(&raw mut (*crate::cpu::percpu_area(cpu)).gdt) };
+}
 
 #[cfg(target_arch = "x86_64")]
 fn set_base(cpu: usize, base: u16) {
@@ -77,6 +99,10 @@ fn set_base(cpu: usize, base: u16) {
 #[inline(never)]
 fn apply(cpu: usize, r: &Resident, grant: &PortGrant, next: u64, on: bool) {
     use core::sync::atomic::Ordering::Relaxed;
+    if next != 0 && r.tr_short.load(Relaxed) {
+        r.tr_short.store(false, Relaxed);
+        reload_tr(cpu);
+    }
     match step(r.key.load(Relaxed), on, next) {
         Step::Keep => return,
         Step::Off => {

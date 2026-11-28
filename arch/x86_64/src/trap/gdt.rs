@@ -29,6 +29,8 @@ const FLAG_DB: u64 = 1 << 2;
 const FLAG_GRAN: u64 = 1 << 3;
 
 const TYPE_TSS_AVAILABLE: u64 = 0x9;
+/// Set by `ltr` (type 0xB); `ltr` refuses a descriptor that has it.
+pub const TSS_BUSY: u64 = 1 << 41;
 
 /// Flat 0..4 GiB so a debugger reads a real limit. Same bits as Linux `GDT_ENTRY_INIT`.
 pub const fn segment(exec: bool, dpl: u8) -> u64 {

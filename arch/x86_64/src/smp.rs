@@ -398,6 +398,9 @@ pub unsafe fn stop_current() -> isize {
     let Some(area) = slot(cpu) else { return -1 };
     let flags = crate::cpu::rflags();
     crate::cpu::cli();
+    // Before the save: VMX root would block the INIT that parks the CPU, and CR4.VMXE would come back on resume.
+    #[cfg(target_os = "none")]
+    crate::hv::leave_this_cpu();
     // SAFETY: `slot` returned this CPU's own area.
     unsafe { (*area).cpu.store(cpu as u64, Ordering::Relaxed) };
     // SAFETY: as above.
