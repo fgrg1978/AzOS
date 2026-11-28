@@ -78,11 +78,9 @@ fn a_warrant_without_write_or_while_contained_is_refused() {
 }
 
 /// **A warrant derived from a revoked one is refused before the sweep frees
-/// it.** `time_warrant_recording` reads the slot kind-erased, so it asks the
-/// table whether the slot is void as `get` does.
+/// it.** `time_warrant_recording` resolves the warrant with `get`.
 ///
-/// **Canary.** Drop the `is_void` test in `time_warrant_recording`: the
-/// descendant line reads `Ok`.
+/// **Canary.** Resolve it with `peek_raw` alone: the descendant line reads `Ok`.
 #[test]
 fn a_warrant_derived_from_a_revoked_one_is_refused_before_the_sweep() {
     use azos_abi::cap::CapHandle;
@@ -117,4 +115,51 @@ fn a_warrant_derived_from_a_revoked_one_is_refused_before_the_sweep() {
     azos_caps::cap::sweep_owed();
     cap_store::sweep();
     assert_eq!(crate::handlers::time_warrant_recording(child, derived), Err(CapError::Stale));
+}
+
+/// **Each grant is a use of the warrant**: a one-use `QUOTA` lets one call
+/// through, and an `OP_MASK` warrant grants nothing (the call names no op).
+///
+/// **Canary.** Resolve the warrant with the presence probe (`is_void`) again:
+/// the spent-quota and the masked lines read `Ok`.
+#[test]
+fn each_grant_uses_the_warrant() {
+    use azos_caps::cap::{caveat, quota};
+    let _g = serial();
+    let tid = scene();
+    let plain = grant(tid, key::TIME, CapPerms::WRITE);
+    let once = super::harness::caveated(tid, plain as u64, caveat::QUOTA, quota::count(1).unwrap()) as u32;
+    assert_eq!(crate::handlers::time_warrant_recording(tid, once), Ok(()));
+    assert_eq!(crate::handlers::time_warrant_recording(tid, once), Err(CapError::Revoked), "the one use is spent");
+    let masked = super::harness::op_masked(tid, plain as u64, u64::MAX) as u32;
+    assert_eq!(crate::handlers::time_warrant_recording(tid, masked), Err(CapError::MissingPerms));
+    assert_eq!(crate::handlers::time_warrant_recording(tid, plain), Ok(()), "positive control");
+}
+
+/// **A fair priority more favoured than the caller's needs the warrant**; a
+/// less favoured one is free, and a warrant word past 32 bits names nothing.
+///
+/// **Canary.** Drop the warrant step of the fair arm in `sys_schedctl`: the
+/// unwarranted raise reads 0. Truncate the word again (`as u32`): the wide
+/// word reads 0.
+#[test]
+fn fair_raise_needs_the_warrant() {
+    use azos_abi::error::Status;
+    use azos_abi::syscall_nr::{SCHEDCTL_CLASS_FAIR, SCHEDCTL_CLASS_RT};
+    let _g = serial();
+    let tid = scene();
+    azos_sched::shim_bind_domain(tid, 1);
+    azos_sched::rt::set_base_priority(tid as usize, 20);
+    let sc = |class, prio, w| crate::schedctl::sys_schedctl(0, class, prio, 0, 0, w);
+    assert_eq!(sc(SCHEDCTL_CLASS_FAIR, 12, 0), Status::CapStale.to_syscall_ret(), "no warrant, no raise");
+    assert_eq!(azos_sched::shim_base_priority(tid), 20);
+    assert_eq!(sc(SCHEDCTL_CLASS_FAIR, 25, 0), 0, "a less favoured priority is free");
+    let w = u64::from(grant(tid, key::TIME, CapPerms::WRITE));
+    assert_eq!(sc(SCHEDCTL_CLASS_FAIR, 12, 1 << 32 | w), Status::Invalid.to_syscall_ret(), "a word past 32 bits");
+    assert_eq!(sc(SCHEDCTL_CLASS_RT, 5, 1 << 32 | w), Status::Invalid.to_syscall_ret());
+    assert_eq!(azos_sched::shim_base_priority(tid), 25);
+    assert_eq!(sc(SCHEDCTL_CLASS_FAIR, 12, w), 0, "the warrant raises");
+    assert_eq!(azos_sched::shim_base_priority(tid), 12);
+    azos_sched::shim_unbind_domains();
+    azos_sched::shim_pin_task_memory(tid, false);
 }

@@ -12,6 +12,8 @@ description = "Host-side tests for crates/core/syscall/src/handlers.rs. Excluded
 # Mirrors azos_syscall's: an op's descriptor may carry capability entries
 # (`the_seeds_split_refused_descriptors_from_served_ones` goes red).
 invoke-desc-caps-canary = []
+# The kernel's runtime-canary build (`exec_grant::SKIP_CHECK` is read only in it).
+canary-runtime = []
 # Gate canary (syscall-tests `socket_move`): a moved socket keeps its sender's owner stamp.
 socket-move-no-restamp-canary = []
 # Gate canary (syscall-tests `socket_move`): a socket moves to a receiver that is exiting.

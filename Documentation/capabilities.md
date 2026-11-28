@@ -295,7 +295,7 @@ resolve walks the parent chain of the slot it is about to trust
 that has not reached a root within the bound is a corrupt chain and fails
 closed. The same walk guards the presence scans (`holds_*`, `is_void`) and the
 admission of a call to a kernel-hosted endpoint (`CapTable::hosted_view`),
-which then sees no capability. While the window is open the resolve cache
+which answers `Revoked` too. While the window is open the resolve cache
 (`CapTable::word_grants`) grants nothing, so the full resolve decides. With no
 revocation in flight a
 resolve is unchanged.
@@ -417,7 +417,11 @@ Rules for the interaction of caveats:
   earlier time. Two `OP_MASK` caveats give the intersection of their masks.
 - A `QUOTA` is charged last: only a use that every other check passed takes a
   count. Presence tests (a scan for a held capability) charge nothing and name
-  no op. A copy starts with what its source has left and counts on its own.
+  no op. A call that names a resource rather than a handle (the MMIO map, a
+  held launch grant) and the `time` warrant of `SYS_SCHEDCTL` resolve as a
+  use instead: only the first matching capability whose caveats pass is
+  charged. Quotas are taken all or none: a
+  spent one gives back those already taken. A copy starts with what its source has left and counts on its own.
   The take is one compare-and-swap of the caveat's word, so concurrent users
   never spend more than is left, and a window quota refills in the same swap
   when the window's index changes. A spent count is `Revoked` (`-ECAPSTALE`,

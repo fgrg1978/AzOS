@@ -216,6 +216,61 @@ fn a_use_that_loses_the_last_count_to_another_is_refused() {
     assert_eq!(first, Err(CapError::Revoked), "the other user's take came first");
 }
 
+/// **Two quotas are taken all or none**: a use that loses the last count of
+/// one to another user gives back what it took from the other.
+///
+/// **Canary.** Drop the give-back in `take_quotas`: the first quota reads 3.
+#[test]
+fn quotas_taken_all_or_none() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::QUOTA, quota::count(5).unwrap()), (caveat::QUOTA, quota::count(1).unwrap())]);
+    let t: &'static crate::cap::CapTable = Box::leak(t);
+    crate::cap::between_loads::set(move || {
+        assert_eq!(t.charge_use(h), Ok(()), "the other user takes one of each");
+    });
+    let first = t.charge_use(h);
+    assert!(crate::cap::between_loads::ran());
+    assert_eq!(first, Err(CapError::Revoked), "the second quota is spent");
+    let left = t.warrant_of(h).expect("live").caveats.as_slice()[0].arg;
+    assert_eq!(quota::left(left, 0), 4, "only the other user's use is gone from the first");
+}
+
+/// **A use by resource charges the capability that passed, and only it**; the
+/// presence probe beside it charges nothing.
+///
+/// **Canary.** Let `use_kind_resource_uncontained` ask `Probe::Held`: the
+/// third use reads `true`.
+#[test]
+fn resource_use_charges_one_cap() {
+    let _g = wguard();
+    crate::cap::set_clock(clock);
+    let t = crate::cap::CapTable::empty();
+    let w = Warrant { caveats: cav(&[(caveat::QUOTA, quota::count(1).unwrap())]), ..Warrant::ROOT };
+    for _ in 0..2 {
+        t.grant_warranted(ty::LAUNCH, CapPerms::EXEC, 9, CapExt::NONE, w).expect("a free slot and block");
+    }
+    let held = || t.holds_kind_resource_uncontained(ty::LAUNCH, 9, CapPerms::EXEC);
+    let used = || t.use_kind_resource_uncontained(ty::LAUNCH, 9, CapPerms::EXEC, None);
+    assert!(held() && held(), "presence takes no count");
+    assert!(used(), "the first capability's use");
+    assert!(used(), "the second's: the first is spent");
+    assert!(!used(), "both are spent");
+    assert!(!held());
+}
+
+/// **`hosted_view` holds a gated warrant to the resolve's checks at its own
+/// load**, not only at the resolve before it.
+///
+/// **Canary.** Drop the gate from `hosted_view`: the lapsed line reads `Ok`.
+#[test]
+fn hosted_view_refuses_lapsed_warrant() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::EXPIRY, 0)]);
+    assert_eq!(t.hosted_view(h).map(|v| v.gated), Err(CapError::Revoked));
+    let (u, uh) = table_with(&[(caveat::QUOTA, quota::count(1).unwrap())]);
+    assert_eq!(u.hosted_view(uh).map(|v| v.gated), Ok(true), "a live warrant is viewed");
+}
+
 /// With the record skipped, a refusal leaves none: a test that passes with it
 /// armed checks nothing.
 #[test]
@@ -304,7 +359,7 @@ fn a_call_through_a_capability_with_no_gate_asks_nothing() {
     let g = gated.hosted_view(gh).expect("live");
     assert_eq!((g.gated, g.ops), (true, gated.hosted_op_mask(gh)));
     assert_eq!(g.ops, 0b110);
-    assert_eq!(gated.hosted_view(CapHandle::pack(ty::PORT, 9, 200)).map(|v| v.gated), None, "not live");
+    assert_eq!(gated.hosted_view(CapHandle::pack(ty::PORT, 9, 200)).map(|v| v.gated), Err(CapError::Stale), "not live");
 }
 
 /// A window's index is 25 bits and wraps: past 2^25 windows the budget is still

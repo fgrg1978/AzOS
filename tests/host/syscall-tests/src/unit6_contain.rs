@@ -487,11 +487,21 @@ fn another_tasks_denials_are_not_suppressed_by_a_flood() {
     assert_eq!(records_of(a), 4, "task B's denials refilled task A's budget");
 }
 
+/// The window counts written as decisions since `before`, as (kind, count).
+fn held_decisions(before: u64) -> Vec<(u32, u64)> {
+    (before + 1..=azos_decision::total())
+        .filter_map(azos_decision::lookup)
+        .filter(|r| r.rule == azos_decision::Rule::RefusalLimited as u8)
+        .map(|r| (r.subject, r.n[1]))
+        .collect()
+}
+
 /// **A flood that stops.** Its count comes out through the periodic flush once
-/// its window is over — not before, and not twice.
+/// its window is over — not before, and not twice — as a flight record and a
+/// decision.
 ///
 /// **Canary.** Empty `cap_denial_flush_pending`: the second flush yields
-/// nothing.
+/// nothing. Write only the flight record there: no decision.
 #[test]
 fn a_flood_that_stops_yields_its_summary_through_the_flush() {
     let _g = serial();
@@ -510,8 +520,10 @@ fn a_flood_that_stops_yields_its_summary_through_the_flush() {
     assert!(summaries().is_empty(), "the flush wrote a count whose window was still open");
 
     set_now(WINDOW);
+    let before = azos_decision::total();
     cap_denial_flush_pending();
     assert_eq!(summaries(), vec![(GPIO, 6)]);
+    assert_eq!(held_decisions(before), vec![(GPIO as u32, 6)], "the flushed count is a decision too");
 
     set_now(3 * WINDOW);
     cap_denial_flush_pending();
@@ -523,7 +535,7 @@ fn a_flood_that_stops_yields_its_summary_through_the_flush() {
 /// the same one here) starts a fresh budget.
 ///
 /// **Canary.** Drop the summary call from `cap_denial_task_exit`: nothing comes
-/// out.
+/// out. Write only the flight record there: no decision.
 #[test]
 fn task_exit_writes_the_pending_summary() {
     let _g = serial();
@@ -536,8 +548,10 @@ fn task_exit_writes_the_pending_summary() {
         gpio_denial(7);
     }
     azos_sched::set_current_task_tid(0);
+    let before = azos_decision::total();
     cap_denial_task_exit(a);
     assert_eq!(summaries(), vec![(GPIO, 3)]);
+    assert_eq!(held_decisions(before), vec![(GPIO as u32, 3)], "the exit's count is a decision too");
     cap_denial_task_exit(a);
     assert_eq!(summaries(), vec![(GPIO, 3)], "exit wrote the same count twice");
 

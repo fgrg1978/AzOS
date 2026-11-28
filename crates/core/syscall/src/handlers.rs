@@ -20,12 +20,13 @@ use azos_net::{
 
 // ── The capability check of the untyped calls ────────────────────────────────
 //
-// An untyped call names its object by id, so the check is a presence test over
-// the caller's own capability table. Kernel tasks (user_pt == 0) bypass it.
+// An untyped call names its object by id, so the check is a use of a matching
+// capability in the caller's own table. Kernel tasks (user_pt == 0) bypass it.
 
-/// Does the calling task hold a capability of `kind` for `resource`, with
-/// `WRITE` when `need_write` and `READ` otherwise? Kernel tasks always pass. A
-/// refusal writes one `SAFETY_CAP_DENIED` record.
+/// May the calling task use a capability of `kind` for `resource`, with
+/// `WRITE` when `need_write` and `READ` otherwise? The call names no op, so its
+/// caveats are discharged as by `get`. Kernel tasks always pass. A refusal
+/// writes one `SAFETY_CAP_DENIED` record.
 ///
 /// # The one authority
 ///
@@ -36,12 +37,10 @@ use azos_net::{
 ///
 /// # No containment here
 ///
-/// `holds_kind_resource_uncontained`, not `holds_kind_resource_with`. Each
-/// untyped write that containment refuses asks `untyped_write_contained` after
-/// this check, so a caller that does not hold the object keeps `E_PERM` and a
-/// holder gets `Again` without a denial record. The bus scan and the motor
-/// binding are not contained here at all. Asking containment in this function
-/// would turn each of those into a refusal and a spurious record.
+/// `use_kind_resource_uncontained`. Each untyped write that containment
+/// refuses asks `untyped_write_contained` after this check, so a caller that
+/// does not hold the object keeps `E_PERM` and a holder gets `Again` without a
+/// denial record.
 ///
 /// # `resource`
 ///
@@ -59,7 +58,7 @@ pub fn cap_check(kind: azos_abi::cap::CapType, resource: u32, need_write: bool) 
     let tid = azos_sched::current_task_tid();
     // `None`: the TID names no live task, which holds nothing.
     let allowed = azos_caps::cap_store::with_table(tid, |t| {
-        t.holds_kind_resource_uncontained(kind, resource, need)
+        t.use_kind_resource_uncontained(kind, resource, need, None)
     })
     .unwrap_or(false);
     if !allowed {
@@ -521,14 +520,18 @@ fn admit_denial_record_for(tid: u32, kind_code: u8) -> bool {
         (admit, owed)
     };
     for &(kind, count) in owed.as_slice() {
-        (lim.summary)(kind, count);
-        // The same count as a decision: what the bound held back is in the
-        // decision log and the security chain, not only in a flight record.
-        if !cfg!(feature = "cap-window-summary-unrecorded-canary") {
-            azos_decision::report_window_suppressed(kind, count);
-        }
+        write_out(&lim, kind, count);
     }
     admit
+}
+
+/// One count a closed window held back, to the flight record and, as the same
+/// count, to the decision log and the security chain.
+fn write_out(lim: &DenialLimiter, kind: u8, count: u32) {
+    (lim.summary)(kind, count);
+    if !cfg!(feature = "cap-window-summary-unrecorded-canary") {
+        azos_decision::report_window_suppressed(kind, count);
+    }
 }
 
 /// Write out every count a closed window is still holding, and free the entries
@@ -563,7 +566,7 @@ pub fn cap_denial_flush_pending() {
         }
     }
     for &(kind, count) in &owed[..n] {
-        (lim.summary)(kind, count);
+        write_out(&lim, kind, count);
     }
 }
 
@@ -587,7 +590,7 @@ pub fn cap_denial_task_exit(tid: u32) {
         }
     };
     for &(kind, count) in owed.as_slice() {
-        (lim.summary)(kind, count);
+        write_out(&lim, kind, count);
     }
 }
 
@@ -1388,31 +1391,20 @@ pub fn mint_badged_recording(
 /// `SYS_SCHEDCTL`'s capability step: `cap_raw` names, in `tid`'s own
 /// table, a live capability to the kernel-hosted `time` endpoint with `WRITE`.
 /// A refusal is recorded under `ty::ENDPOINT`, here, where the capability
-/// is resolved (the arm in `crate::schedctl` only maps codes).
+/// is resolved (the arm in `crate::schedctl` only maps codes). Each grant is a
+/// use: the warrant's caveats are discharged as by `get` (a `QUOTA` is charged).
 pub fn time_warrant_recording(tid: u32, cap_raw: u32) -> Result<(), azos_caps::cap::CapError> {
     use azos_abi::cap::{CapHandle, CapPerms};
-    use azos_caps::cap::CapError;
+    use azos_caps::cap::{targets, Cap, CapError};
     let h = CapHandle::from_raw(cap_raw);
     let r = azos_caps::cap_store::read_table(tid, |t| {
-        let Some((kind, rights, res)) = t.peek_raw(h) else { return Err(CapError::Stale) };
+        let Some((kind, _, res)) = t.peek_raw(h) else { return Err(CapError::Stale) };
         if kind != ty::ENDPOINT
             || azos_ipc::endpoint::host_key_of_ref(res) != Some(azos_devif::key::TIME)
         {
             return Err(CapError::WrongKind);
         }
-        if !rights.contains(CapPerms::WRITE) {
-            return Err(CapError::MissingPerms);
-        }
-        // `peek_raw` reads the slot as it is stored; a warrant past its
-        // deadline, or derived from one revoked and not yet swept, fails as
-        // `get` fails it.
-        if t.is_void(h) {
-            return Err(CapError::Revoked);
-        }
-        if azos_caps::cap::degraded_active() {
-            return Err(CapError::Contained);
-        }
-        Ok(())
+        t.get(Cap::<targets::Endpoint>::from_raw(h), CapPerms::WRITE).map(|_| ())
     })
     .unwrap_or(Err(CapError::Stale));
     if let Err(e) = r {
@@ -1675,7 +1667,7 @@ fn dir_root_for(
 /// Open `rel` beneath `root` and mint the `Cap<File>` for it: the one place a
 /// ring-3 file open reaches the filesystem.
 fn open_beneath(root: &[u8], rel: &[u8], flags: OpenFlags, perms: azos_abi::cap::CapPerms) -> i64 {
-    let ops = match file_ops() { Some(o) => o, None => return -1 };
+    let ops = match file_ops() { Some(o) => o, None => return fs_absent() };
     let fd = ops.open_at(root, rel, flags);
     if fd < 0 {
         return fd;
@@ -1884,7 +1876,7 @@ pub(crate) fn file_write_typed_kbuf(cap_raw: u64, src: &[u8]) -> i64 {
     match file_fd_for(cap_raw, azos_abi::cap::CapPerms::WRITE, azos_abi::invoke::NODE_WRITE) {
         Ok(fd) => {
             if untyped_write_contained() { return E_CONTAINED; }
-            match file_ops() { Some(o) => o.write(fd as i32, src), None => -1 }
+            match file_ops() { Some(o) => o.write(fd as i32, src), None => fs_absent() }
         }
         Err(e) => e,
     }
@@ -1895,7 +1887,7 @@ pub(crate) fn file_write_typed_kbuf(cap_raw: u64, src: &[u8]) -> i64 {
 #[cfg(feature = "personality-linux")]
 pub(crate) fn file_read_typed_kbuf(cap_raw: u64, dst: &mut [u8]) -> i64 {
     match file_fd_for(cap_raw, azos_abi::cap::CapPerms::READ, azos_abi::invoke::NODE_READ) {
-        Ok(fd) => match file_ops() { Some(o) => o.read(fd as i32, dst), None => -1 },
+        Ok(fd) => match file_ops() { Some(o) => o.read(fd as i32, dst), None => fs_absent() },
         Err(e) => e,
     }
 }
@@ -1943,7 +1935,7 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
             if azos_caps::file_cap::is_tree_resource(fd) {
                 return 0;
             }
-            match file_ops() { Some(o) => o.close(fd as i32), None => -1 }
+            match file_ops() { Some(o) => o.close(fd as i32), None => fs_absent() }
         }
         Some(ty::SOCKET) => {
             let cap: Cap<Socket> = Cap::from_raw(raw);
@@ -2081,7 +2073,7 @@ pub(crate) fn bounce_from_user<const N: usize>(
 
 pub fn sys_read(fd: u64, buf: u64, count: u64) -> i64 {
     let count = count as usize;
-    let ops = match file_ops() { Some(o) => o, None => return -1 };
+    let ops = match file_ops() { Some(o) => o, None => return fs_absent() };
     if azos_sched::current_user_pt() != 0 {
         // Read into a kernel temp buffer, then copy_to_user.
         const MAX: usize = azos_abi::syscall_nr::IO_MAX_BYTES;
@@ -2181,11 +2173,11 @@ pub fn sys_write(fd: u64, buf: u64, count: u64) -> i64 {
         // A write that reaches `file_ops` is the WRITE `NODE_WRITE` refuses
         // while contained — see `untyped_write_contained`.
         if untyped_write_contained() { return E_CONTAINED; }
-        match file_ops() { Some(o) => o.write(fd as i32, tmp), None => -1 }
+        match file_ops() { Some(o) => o.write(fd as i32, tmp), None => fs_absent() }
     } else {
         // Kernel context, as in `sys_read`.
         let src = unsafe { core::slice::from_raw_parts(buf as *const u8, count) };
-        match file_ops() { Some(o) => o.write(fd as i32, src), None => -1 }
+        match file_ops() { Some(o) => o.write(fd as i32, src), None => fs_absent() }
     }
 }
 
@@ -2194,7 +2186,7 @@ pub fn sys_lseek(fd: u64, offset: u64, whence: u64) -> i64 {
         // The whole register: offsets are 64-bit (a
         // negative one is the two's complement the caller passed).
         Some(o) => o.lseek(fd as i32, offset as i64, whence as i32),
-        None => -1,
+        None => fs_absent(),
     }
 }
 
@@ -2345,7 +2337,12 @@ fn scratch_reach(root: &[u8], path: &[u8]) -> Result<(), i64> {
 
 /// The filesystem behind the seam, or `Unsupported` when none is installed.
 fn fs_or_nosys() -> Result<&'static dyn crate::file_ops::FileOps, i64> {
-    file_ops().ok_or_else(|| azos_abi::error::Status::Unsupported.to_syscall_ret())
+    file_ops().ok_or_else(fs_absent)
+}
+
+/// The answer of a file call made with no filesystem installed.
+fn fs_absent() -> i64 {
+    azos_abi::error::Status::Unsupported.to_syscall_ret()
 }
 
 /// A `*at` op that changes the tree: the name beneath the directory, the
@@ -2513,7 +2510,7 @@ pub fn sys_fsync_typed(cap_raw: u64) -> i64 {
         Ok(fd) => {
             // The file's mapped pages first: they are part of what it holds.
             if let Err(e) = crate::file_map::flush_fd(fd as i32) { return e; }
-            match file_ops() { Some(o) => o.fsync(fd as i32), None => -1 }
+            match file_ops() { Some(o) => o.fsync(fd as i32), None => fs_absent() }
         }
         Err(e) => e,
     }
@@ -2529,7 +2526,7 @@ pub fn sys_file_seek_typed(cap_raw: u64, offset: i64, whence: u64) -> i64 {
     match file_fd_for(cap_raw, azos_abi::cap::CapPerms::NONE, azos_abi::invoke::NODE_SEEK) {
         Ok(fd) => match file_ops() {
             Some(o) => o.lseek(fd as i32, offset, whence as i32),
-            None => -1,
+            None => fs_absent(),
         },
         Err(e) => e,
     }
