@@ -139,6 +139,23 @@ fn a_handle_does_not_outlive_its_domain_or_name_the_next() {
     done(&[me, other], &[pd, next]);
 }
 
+/// The sweep the scheduler runs before a domain slot wraps finds the handle by the key's slot.
+#[test]
+fn wrap_sweep_revokes_the_handle() {
+    assert_eq!(azos_caps::cap::objref::DOMAIN, domain::LAYOUT, "one packing on both sides");
+    if !azos_limits::DOMAIN_CAP {
+        return;
+    }
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let h = crate::domain_cap::mint(me, child_in(cd)).unwrap();
+    assert_eq!(info(h).0, 0);
+    assert_eq!(azos_caps::cap::objref::sweep_index(ty::DOMAIN, domain::index(cd) as u32), 1);
+    assert_eq!(info(h).0, errno(Status::CapStale), "revoked while its Domain lives");
+    done(&[me], &[pd, cd]);
+}
+
 /// **The rights are the authority:** a handle without `READ` cannot describe
 /// the Domain, and closing a handle leaves the Domain alone.
 #[test]

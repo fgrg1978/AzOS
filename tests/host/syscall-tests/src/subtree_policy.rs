@@ -219,8 +219,8 @@ fn install_policy_binds_the_rows_of_a_task_row_with_their_reach() {
 /// floor stay.
 ///
 /// **Canary.** Make `set_policy` keep the old words: the replaced `self` row
-/// still refuses ports. Make it clear the floor too: the deep Domain is allowed
-/// endpoints after the second install.
+/// still refuses ports. Make it clear the floor too: the orphaned Domain is
+/// allowed endpoints after the second install.
 #[test]
 fn a_second_install_replaces_its_own_rows_but_not_an_ancestors_or_the_floor() {
     let _g = serial();
@@ -240,17 +240,15 @@ fn a_second_install_replaces_its_own_rows_but_not_an_ancestors_or_the_floor() {
     assert_eq!(refused(c, Create::MemObj(5)), None, "a row-less image is bound by its ancestors only");
     assert_eq!(refused(c, Create::Endpoint), Some((1, jobs)));
 
-    // Past `WALK_MAX` levels the ancestor's words live in the floor, which a
-    // new image does not shed.
+    // A parent that ends folds its words into its children's floor.
     let top = doms.root();
     crate::families::install_policy(top, "JOBS.ELF");
-    let mut deep = top;
-    for _ in 0..domain::WALK_MAX + 2 {
-        deep = doms.child(deep);
-    }
-    assert!(refused(deep, Create::Endpoint).is_some(), "the subtree row holds {} levels down", domain::WALK_MAX + 2);
-    crate::families::install_policy(deep, "PLAIN.ELF");
-    assert!(refused(deep, Create::Endpoint).is_some(), "a new image does not shed the floor");
+    let orphan = doms.child(top);
+    assert!(domain::leave(top), "the parent ends");
+    assert_eq!(domain::info(orphan).unwrap().parent, domain::NONE, "precondition: the floor is all that binds");
+    assert!(refused(orphan, Create::Endpoint).is_some(), "the floor holds the ended parent's row");
+    crate::families::install_policy(orphan, "PLAIN.ELF");
+    assert!(refused(orphan, Create::Endpoint).is_some(), "a new image does not shed the floor");
 }
 
 /// **The three creation handlers answer `Denied` when the calling task's

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A subtree policy binds a Domain and every Domain beneath it. The walk stops at `WALK_MAX` ancestors without leaving a hole.
+//! A subtree policy binds a Domain and every Domain beneath it. Nesting stops at `WALK_MAX`, so the walk reaches every ancestor.
 //! The domain table is one process-wide static. Every test takes `domain_tests`'s lock and frees what it made.
 
 use crate::domain::{self, Create, Key, Limits, Refusal, NONE, WALK_MAX};
@@ -46,6 +46,7 @@ fn limits_narrow_and_have_an_identity() {
     assert_eq!(ceiling(0).narrow(ceiling(8)), ceiling(8), "0 is no ceiling");
     assert_eq!(ceiling(64).narrow(ceiling(8)), ceiling(8), "the smaller ceiling holds");
     assert_eq!(ceiling(8).narrow(ceiling(64)), ceiling(8));
+    let _s = serial();
     // The Domain words round-trip: a fresh Domain's zero words are NONE.
     let k = domain::create().unwrap();
     assert_eq!(domain::refusal(k, Create::Port), None);
@@ -148,47 +149,51 @@ fn a_key_that_names_no_domain_is_not_limited() {
 }
 
 #[test]
-fn the_walk_bound_is_eight_and_the_chain_stays_within_it() {
+fn nesting_stops_at_walk_max() {
     assert_eq!(WALK_MAX, 8);
     let _s = serial();
     let root = domain::create().unwrap();
     domain::set_policy(root, Limits::NONE, NO_PORTS);
-    // Twelve levels: past the bound.
-    let v = chain(root, WALK_MAX + 4);
+    let v = chain(root, WALK_MAX);
     for (level, &k) in v.iter().enumerate() {
-        let i = domain::info(k).unwrap();
-        assert!(usize::from(i.depth) <= WALK_MAX, "level {level} sits at depth {}", i.depth);
-        let r = refused(k, Create::Port).unwrap_or_else(|| panic!("level {level} escaped the root's row"));
-        assert_eq!(r.0, root, "level {level}");
-        assert!(usize::from(r.1) <= WALK_MAX, "level {level}: the root is {} up", r.1);
+        assert_eq!(usize::from(domain::info(k).unwrap().depth), level);
+        assert_eq!(refused(k, Create::Port), Some((root, level as u8)), "level {level}");
     }
-    // The ninth level and beyond are attached higher up, not dropped.
-    assert_eq!(domain::info(v[WALK_MAX]).unwrap().parent, v[WALK_MAX - 1]);
-    assert_eq!(domain::info(v[WALK_MAX + 1]).unwrap().parent, v[WALK_MAX - 1], "left out of the chain");
-    assert_eq!(domain::info(v[WALK_MAX + 4]).unwrap().parent, v[WALK_MAX - 1]);
+    let base = domain::count();
+    assert_eq!(domain::create_child(v[WALK_MAX]), None, "a Domain past the bound is refused");
+    assert_eq!(domain::count(), base, "and takes no slot");
     free_all(&v);
 }
 
 #[test]
-fn a_limit_bound_on_a_domain_left_out_of_the_chain_still_holds() {
+fn any_ancestor_narrow_binds_deepest() {
     let _s = serial();
     let root = domain::create().unwrap();
-    let mut v = chain(root, WALK_MAX);
-    // The Domain at depth 8 binds a ceiling, then a Domain is made beneath it:
-    // the new one is attached to its parent and takes the ceiling as its own.
-    domain::set_policy(v[WALK_MAX], Limits::NONE, ceiling(16));
-    let deep = domain::create_child(v[WALK_MAX]).unwrap();
-    v.push(deep);
-    let grandchild = domain::create_child(deep).unwrap();
-    v.push(grandchild);
-    assert_eq!(refused(deep, Create::MemObj(17)), Some((deep, 0)), "the bound is part of the Domain");
-    // `deep` is at the bound too, so the Domain beneath it is attached higher
-    // and takes the ceiling the same way.
-    assert_eq!(refused(grandchild, Create::MemObj(17)), Some((grandchild, 0)), "and of what is beneath it");
-    assert_eq!(refused(grandchild, Create::MemObj(16)), None);
-    // A new image in the Domain keeps what its ancestors imposed.
-    domain::set_policy(deep, Limits::NONE, Limits::NONE);
-    assert_eq!(refused(deep, Create::MemObj(17)), Some((deep, 0)));
+    let v = chain(root, WALK_MAX);
+    let deepest = v[WALK_MAX];
+    for (up, &a) in v[..WALK_MAX].iter().enumerate().rev() {
+        assert_eq!(refused(deepest, Create::MemObj(17)), None);
+        domain::set_policy(a, Limits::NONE, ceiling(16));
+        assert_eq!(refused(deepest, Create::MemObj(17)), Some((a, (WALK_MAX - up) as u8)), "ancestor {up}");
+        domain::set_policy(a, Limits::NONE, Limits::NONE);
+    }
+    free_all(&v);
+}
+
+#[test]
+fn a_reparented_subtree_moves_up() {
+    let _s = serial();
+    let root = domain::create().unwrap();
+    let v = chain(root, WALK_MAX);
+    free(v[2]);
+    for (level, &k) in v.iter().enumerate().skip(3) {
+        assert_eq!(usize::from(domain::info(k).unwrap().depth), level - 1, "level {level}");
+    }
+    assert_eq!(domain::info(v[3]).unwrap().parent, v[1]);
+    let deeper = domain::create_child(v[WALK_MAX]).expect("the freed level is free again");
+    assert_eq!(usize::from(domain::info(deeper).unwrap().depth), WALK_MAX);
+    assert_eq!(domain::create_child(deeper), None);
+    free(deeper);
     free_all(&v);
 }
 
@@ -252,8 +257,9 @@ fn a_reused_slot_carries_nothing_over() {
     let kid = domain::create_child(a).unwrap();
     free(kid);
     free(a);
-    // A creator that is gone makes a root; a slot reused starts clean.
-    let r = domain::create_child(a).unwrap();
+    assert_eq!(domain::create_child(a), None, "a creator that is gone makes nothing");
+    let r = domain::create().unwrap();
+    assert_eq!(domain::index(r), domain::index(a), "the slot is reused");
     assert_eq!(domain::info(r).unwrap().parent, NONE);
     assert_eq!(domain::refusal(r, Create::Port), None);
     free(r);

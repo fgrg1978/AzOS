@@ -82,3 +82,63 @@ azos_ktest::ktest_late! {
         verdict
     }
 }
+
+fn leave_all(key: azos_sched::domain::Key) {
+    while azos_sched::domain::live(key) != 0 {
+        azos_sched::domain::leave(key);
+    }
+}
+
+azos_ktest::ktest_late! {
+    // Canary: drop `set_sweep_hook` at boot; the slot is retired and the handle never revoked.
+    fn a_domain_wrap_revokes_the_handles_to_its_slot() {
+        use azos_caps::cap::{targets::Domain, CapPerms};
+        use azos_sched::domain;
+        let me = azos_sched::current_task_tid();
+        let first = domain::create().ok_or("no free Domain")?;
+        let slot = domain::index(first);
+        leave_all(first);
+        if !domain::seed_gen(slot, domain::LAYOUT.gen_max() - 1) {
+            return skip!("another task took the slot");
+        }
+        let last = domain::create().ok_or("no free Domain")?;
+        if domain::index(last) != slot {
+            leave_all(last);
+            return skip!("another task took the slot");
+        }
+        let h = azos_caps::objref::grant_packed::<Domain>(me, CapPerms::READ, last).ok_or("no handle")?;
+        leave_all(last);
+        let mut held = [domain::NONE; 16];
+        let mut n = 0;
+        while azos_caps::cap_store::get(me, h, CapPerms::READ).is_ok() && n < held.len() {
+            let Some(k) = domain::create() else { break };
+            held[n] = k;
+            n += 1;
+        }
+        let revoked = azos_caps::cap_store::get(me, h, CapPerms::READ).is_err();
+        if !revoked {
+            azos_caps::cap_store::revoke(me, h);
+        }
+        held[..n].iter().for_each(|&k| leave_all(k));
+        if revoked { Ok(()) } else { Err("the wrap left a handle to the old Domain") }
+    }
+}
+
+fn exits(_: usize) {
+    azos_sched::task_exit();
+}
+
+azos_ktest::ktest_late! {
+    // Canary `domain-orphan-root-canary`: the task starts in a root Domain.
+    fn a_task_whose_parent_is_gone_is_refused() {
+        let gone = u32::MAX;
+        if azos_sched::idx_for_tid(gone).is_some() {
+            return Err("the test tid names a task");
+        }
+        let init = azos_sched::filter::TaskInit { parent: gone, ..Default::default() };
+        match azos_sched::try_task_create_init("orphan", exits, 0, FAIR_PRIO, -1, init) {
+            None => Ok(()),
+            Some(_) => Err("a task whose parent is gone started in an unbound root Domain"),
+        }
+    }
+}

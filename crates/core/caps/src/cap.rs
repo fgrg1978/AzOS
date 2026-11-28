@@ -321,7 +321,7 @@ pub struct CapSlot {
     pub generation: u16,
     /// Resource-specific value; the resource subsystem owns interpreting it.
     /// For the kinds [`objref::is_packed_kind`] names (Port, Shm,
-    /// IoRing) it is a packed `(pool index, object generation)`. For every
+    /// IoRing, Endpoint, Domain) it is a packed `(pool index, object generation)`. For every
     /// other kind it is the bare id (motor, pin, sensor type, ...).
     pub resource: u32,
 }
@@ -4095,7 +4095,7 @@ impl CapTable {
     /// O(`MAX_CAPS_PER_TASK`), same shape as `holds_kind_with`.
     ///
     /// **Refuses the packed kinds** ([`objref::is_packed_kind`]: Port,
-    /// Shm, IoRing). Their capabilities store a packed `(index, generation)`
+    /// Shm, IoRing, Endpoint, Domain). Their capabilities store a packed `(index, generation)`
     /// that a bare id cannot match, and answering on the index half would call
     /// a capability to a freed object "held". No caller asks about those kinds:
     /// the callers are File and Socket.

@@ -68,7 +68,7 @@ crates/core/recovery	5	0	0	0	0	55
 crates/core/relobj	0	0	0	0	1	0
 crates/core/rings	48	15	10	0	0	94
 crates/core/safety-list	0	0	0	0	1	0
-crates/core/sched	414	151	15	4	0	68
+crates/core/sched	410	151	14	4	0	63
 crates/core/sched-core	0	0	0	0	1	0
 crates/core/seclog	0	0	0	0	1	0
 crates/core/stdrt	52	1	5	1	0	-
@@ -222,4 +222,4 @@ userspace/tests/ipctest	33	0	0	1	0	-
 userspace/tests/mempress	13	2	0	1	0	-
 userspace/tests/syscall_test	9	5	0	1	0	-
 userspace/tests/uhello	1	0	0	1	0	-
-@unsafe-share	478
+@unsafe-share	475

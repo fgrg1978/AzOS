@@ -103,7 +103,6 @@ crates/core/sched/src/asid.rs	2
 crates/core/sched/src/classes.rs	21
 crates/core/sched/src/cpuid_probe.rs	5
 crates/core/sched/src/ctx_probe.rs	12
-crates/core/sched/src/domain.rs	5
 crates/core/sched/src/driver.rs	3
 crates/core/sched/src/energy.rs	27
 crates/core/sched/src/fairq.rs	64

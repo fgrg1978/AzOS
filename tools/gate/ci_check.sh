@@ -16427,6 +16427,12 @@ host_job domain_host_canary_row "domain narrow: widens canary" sched-wake-tests 
     a_widening_is_refused_and_changes_nothing
 host_job domain_host_canary_row "domain narrow: cap not inherited canary" sched-wake-tests narrow-cap-not-inherited-canary \
     the_page_limit_binds_each_domain_created_beneath
+host_job domain_host_canary_row "domain slot: wrap without a sweep canary" sched-wake-tests domain-wrap-no-sweep-canary \
+    the_wrap_sweeps_the_slot
+host_job domain_host_canary_row "domain nest: past the walk bound canary" sched-wake-tests domain-nest-past-walk-canary \
+    nesting_stops_at_walk_max
+host_job domain_host_canary_row "domain parent: dead parent makes a root canary" sched-wake-tests domain-orphan-root-canary \
+    dead_parents_have_no_children
 host_job domain_host_canary_row "domain narrow: op widens canary" syscall-tests narrow-widens-canary \
     a_parent_narrows_a_child_and_never_widens_it
 # The death notice: the hook, the slot, the handle's revoke and the bind, each with its option on and off.

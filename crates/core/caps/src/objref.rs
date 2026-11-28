@@ -16,11 +16,14 @@ pub const PORT: Layout = Layout::for_slots(azos_limits::MAX_PORTS);
 pub const IO_RING: Layout = Layout::fixed(8);
 /// `Cap<Endpoint>`: 8 index bits. The pool is a fixed 32 slots. A `MAX_ENDPOINTS` knob would change nothing.
 pub const ENDPOINT: Layout = Layout::fixed(8);
+/// `Cap<Domain>`: the domain key, one slot per task (`azos_sched::domain::LAYOUT`, which this crate cannot name under the host shims).
+pub const DOMAIN: Layout = Layout::for_slots(azos_limits::MAX_TASKS);
 
 const _: () = assert!(PORT.gen_bits() >= MIN_GEN_BITS, "Port: fewer than 16 generation bits");
 const _: () = assert!(SHM.gen_bits() >= MIN_GEN_BITS, "Shm: fewer than 16 generation bits");
 const _: () = assert!(IO_RING.gen_bits() >= MIN_GEN_BITS, "IoRing: fewer than 16 generation bits");
 const _: () = assert!(ENDPOINT.gen_bits() >= MIN_GEN_BITS, "Endpoint: fewer than 16 generation bits");
+const _: () = assert!(DOMAIN.gen_bits() >= MIN_GEN_BITS, "Domain: fewer than 16 generation bits");
 
 const _: () = assert!(
     azos_limits::MAX_PORTS as u64 <= 1u64 << PORT.idx_bits(),
@@ -39,6 +42,7 @@ pub const fn layout(kind: CapType) -> Option<Layout> {
         ty::SHM => Some(SHM),
         ty::IORING => Some(IO_RING),
         ty::ENDPOINT => Some(ENDPOINT),
+        ty::DOMAIN => Some(DOMAIN),
         _ => None,
     }
 }
@@ -135,7 +139,7 @@ pub(crate) fn being_swept(kind: CapType, resource: u32) -> bool {
 mod kani_proofs {
     use super::*;
 
-    const KINDS: [Layout; 3] = [PORT, SHM, IO_RING];
+    const KINDS: [Layout; 4] = [PORT, SHM, IO_RING, DOMAIN];
 
     // REQ-018
     #[kani::proof]
@@ -182,16 +186,18 @@ mod kani_proofs {
 mod tests {
     use super::*;
 
-    const PACKED: [(CapType, Layout); 3] = [
+    const PACKED: [(CapType, Layout); 4] = [
         (ty::PORT, PORT),
         (ty::SHM, SHM),
         (ty::IORING, IO_RING),
+        (ty::DOMAIN, DOMAIN),
     ];
 
     /// `Shm` and `IoRing` are checked over their whole 8-bit index range.
     fn slots(kind: CapType) -> usize {
         match kind {
             ty::PORT => azos_limits::MAX_PORTS,
+            ty::DOMAIN => azos_limits::MAX_TASKS,
             _ => 1 << 8,
         }
     }
@@ -262,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn port_shm_and_io_ring_are_packed() {
+    fn the_pool_kinds_are_packed() {
         for (kind, l) in PACKED {
             assert!(is_packed_kind(kind), "{kind:?}");
             assert_eq!(layout(kind), Some(l));

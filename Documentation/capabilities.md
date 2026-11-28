@@ -47,11 +47,15 @@ server sees on a call made through an endpoint capability, and eight reserved
 bits (`rights_hi`) that nothing reads. With `CAP_SLOT_EXT` off, slots are one
 word, every capability is unbadged and minting a badged copy is refused.
 
-For Port, Shm and IoRing capabilities the resource word packs the object's
-pool index with the object's own generation (`objref` in
+For Port, Shm, IoRing, Endpoint and Domain capabilities the resource word
+packs the object's pool index with the object's own generation (`objref` in
 `crates/core/caps/src/objref.rs`), so a handle also goes stale when the object
-it named is freed and its pool slot reused. For every other type the resource
-is the bare id.
+it named is freed and its pool slot reused. Before a slot's generation wraps,
+every capability at that index is revoked in every table (`objref::sweep_index`;
+for a Domain, the scheduler calls it when a domain slot wraps). With no sweep
+installed, a domain slot whose generation would wrap is retired and never handed
+out again, so a wrap fails closed. For every other type the resource is the
+bare id.
 
 Source: `crates/core/abi/src/cap.rs` (`slot_word`, `CapHandle`),
 `crates/core/caps/src/cap.rs` (`CapSlot`, `CapExt`, `CapTable`),
@@ -500,10 +504,13 @@ Source: `crates/core/caps/src/cap.rs` (`caveat`, `Caveat`, `Caveats`,
 ## Domain-subtree policies
 
 A Domain created by a task of another Domain is that Domain's child (a spawn
-and a fork are; a kernel task is a root). A topology `[policy.NAME]` row binds
-limits to the Domain of the task row it names (`domain = "..."`). With
-`scope = "self"` the limits bind that Domain; with `scope = "subtree"` they bind
-it and every Domain created beneath it, however deep. The limits are checked at
+and a fork are; a kernel task is a root). A creator whose Domain has ended
+creates nothing: a task whose parent task or parent Domain is gone is refused,
+never started in a new root Domain with none of its creator's limits. A
+topology `[policy.NAME]` row binds limits to the Domain of the task row it
+names (`domain = "..."`). With `scope = "self"` the limits bind that Domain;
+with `scope = "subtree"` they bind it and every Domain created beneath it,
+however deep. The limits are checked at
 creation time, whatever capabilities the creating task holds.
 
 | Limit               | Default | Meaning                                                  |
@@ -520,12 +527,11 @@ smaller non-zero memory-object ceiling.
 rows and its floor), then the `subtree` words of its ancestors, nearest first,
 at most `WALK_MAX` (8) of them, and returns the first limit that refuses.
 Because a bound must not become a hole, the chain is kept within `WALK_MAX` by
-construction rather than by failing a deep process tree: a Domain created under
-one already `WALK_MAX` levels deep is attached to that Domain's parent, and the
-subtree limits that parent carried are folded into the new Domain's `floor`,
-which the walk applies as part of the Domain itself. The same fold runs when a
-Domain with children ends: the children are re-attached to its parent and take
-its subtree limits with them, so a limit outlives the Domain that carried it.
+construction: creating a Domain under one already `WALK_MAX` levels deep is
+refused, so the walk always reaches every ancestor. When a Domain with children
+ends, the children are re-attached to its parent and its subtree limits are
+folded into their `floor`, which the walk applies as part of the Domain itself,
+so a limit outlives the Domain that carried it.
 
 A refusal answers `EACCES` and writes a `Rule::SubtreePolicy` record (verdict
 `Refuse`; the numbers are the Domain whose limit refused, how many levels above
