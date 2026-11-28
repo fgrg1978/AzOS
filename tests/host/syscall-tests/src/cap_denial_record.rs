@@ -107,6 +107,28 @@ fn a_granted_capability_records_nothing() {
     assert_eq!(seen(), Vec::new());
 }
 
+/// **The untyped check is a use**: a one-use `QUOTA` admits one call, and an
+/// `OP_MASK` admits none (the call names no op), each refusal recorded.
+///
+/// **Canary.** Let `cap_check` ask the presence probe
+/// (`holds_kind_resource_uncontained`): the second quota call and the masked
+/// call read `true`.
+#[test]
+fn untyped_check_meets_the_caveats() {
+    use azos_caps::cap::{caveat, quota};
+    let _g = serial();
+    let tid = fresh_tid();
+    as_user_with_recorder(tid);
+    let plain = azos_caps::cap_store::with_table(tid, |t| t.grant_raw(ty::MMIO, CapPerms::RW, 3)).flatten().unwrap();
+    let plain = u64::from(plain.as_raw());
+    super::harness::caveated(tid, plain, caveat::QUOTA, quota::count(1).unwrap());
+    super::harness::op_masked(tid, plain, u64::MAX);
+    assert!(azos_caps::cap_store::with_table(tid, |t| t.delete_raw(azos_abi::cap::CapHandle::from_raw(plain as u32))).unwrap());
+    assert!(cap_check(ty::MMIO, 3, true), "the one use");
+    assert!(!cap_check(ty::MMIO, 3, true), "spent, and the masked one names no op");
+    assert_eq!(seen(), vec![(ty::MMIO.denial_code(), 3 | 0x8000_0000)]);
+}
+
 #[test]
 fn a_kernel_caller_records_nothing_because_it_is_never_denied() {
     let _g = serial();

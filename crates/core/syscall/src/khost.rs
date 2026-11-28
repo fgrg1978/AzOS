@@ -29,7 +29,10 @@ pub fn admit(key: u16, tid: u32, ep_raw: u32, header: u64) -> Result<Caller, azo
     let op = azos_idl::header_op(header);
     // One read of the table for the mask, the charge and the caller.
     let who = azos_caps::cap_store::read_table(tid, |t| {
-        let v = t.hosted_view(h)?;
+        let v = match t.hosted_view(h) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
         if v.ops != u64::MAX && (op == 0 || op >= 64 || v.ops >> op & 1 == 0) {
             return Some(Err(azos_caps::cap::CapError::MissingPerms));
         }

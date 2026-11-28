@@ -115,10 +115,9 @@ fn the_file_syscalls_route_through_the_seam() {
     // ── Nothing installed ──────────────────────────────────────────────────
     //
     // A kernel built without a filesystem must have file syscalls that are
-    // genuinely absent, not ones that fall through to something. -1 is what
-    // ring 3 already gets for a missing file, so no caller learns a new
-    // failure mode. This is the property roadmap step 3 is after, and it is a
-    // property of the linked binary rather than of `tcb_check.sh`.
+    // genuinely absent, not ones that fall through to something: every one
+    // answers `Unsupported`. This is a property of the linked binary rather
+    // than of `tcb_check.sh`.
     // The names are beneath a directory handle on `/fat` (a tree with
     // `WRITE`, so it is also the write authority for the changing ops).
     ipc_task_pool::shim_bind(1, 58);
@@ -133,9 +132,9 @@ fn the_file_syscalls_route_through_the_seam() {
     let mut buf = [0u8; 32];
     let enosys = azos_abi::error::Status::Unsupported.to_syscall_ret();
 
-    assert_eq!(super::sys_read(3, buf.as_mut_ptr() as u64, 8), -1, "read answered");
-    assert_eq!(super::sys_write(3, buf.as_ptr() as u64, 8), -1, "write answered");
-    assert_eq!(super::sys_lseek(3, 0, 0), -1, "lseek answered");
+    assert_eq!(super::sys_read(3, buf.as_mut_ptr() as u64, 8), enosys, "read answered");
+    assert_eq!(super::sys_write(3, buf.as_ptr() as u64, 8), enosys, "write answered");
+    assert_eq!(super::sys_lseek(3, 0, 0), enosys, "lseek answered");
     assert_eq!(super::sys_mkdirat(dir, p), enosys, "mkdirat answered");
     assert_eq!(super::sys_unlinkat(dir, p, 0), enosys, "unlinkat answered");
     assert!(drain().is_empty(), "something was called with nothing installed");

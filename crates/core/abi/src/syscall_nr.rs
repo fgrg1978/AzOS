@@ -505,14 +505,16 @@ pub const SYS_SLEEP_UNTIL: u64 = 12;
 /// period), `a5` = a `time` endpoint capability (`endpoint = "time"`). RT and DL need
 /// the warrant with `WRITE`, checked FIRST; a refusal is recorded
 /// (`SAFETY_CAP_DENIED_TYPED`), so a task cannot promote itself. Fair needs
-/// none, but cannot leave the band or a reservation (`Busy`). Returns 0,
+/// it only for a priority more favoured than the caller's base priority, and
+/// cannot leave the band or a reservation (`Busy`). Returns 0,
 /// `Invalid` (unknown class, a priority outside the class's range, zero
-/// or malformed DL times), `Refused`, `CapKind` (a word that is no Thread or
-/// Domain handle), `Busy` (DL on a task that already
-/// holds a reservation, or fair from RT/DL), `Unsupported` (the class is
-/// compiled out), admission's refusal (`Refusal::errno`: `Busy` no room,
-/// `Denied` the Domain's `rt_time` envelope row holds it), or the
-/// capability's `CapStale` / `CapKind` / `CapPerms`.
+/// or malformed DL times, a needed warrant word wider than 32 bits), `Refused`,
+/// `CapKind` (a word that is no Thread or Domain handle), `Busy` (DL on a
+/// task that already holds a reservation, or fair from RT/DL), `Unsupported`
+/// (the class is compiled out), admission's refusal (`Refusal::errno`: `Busy`
+/// no room, `Denied` the Domain's `rt_time` envelope row holds it), the
+/// capability's `CapStale` / `CapKind` / `CapPerms`, or `Again`
+/// (`E_CONTAINED`: containment holds the warrant's `WRITE`).
 ///
 /// Foundational case 1 (authority: priority, class and affinity of a task).
 pub const SYS_SCHEDCTL: u64 = 13;

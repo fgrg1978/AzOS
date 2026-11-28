@@ -79,12 +79,15 @@ impl Basis {
 }
 
 /// Runtime canary `exec-grant-skip` (set by the kernel at boot): the check
-/// finds a grant on every image.
+/// finds a grant on every image. Read only in a `canary-runtime` build.
 pub static SKIP_CHECK: AtomicBool = AtomicBool::new(false);
 
+/// A use of a held grant, discharged as [`launch_grant`] discharges a named one.
 fn holds(tid: u32, resource: u32) -> bool {
-    azos_caps::cap_store::with_table(tid, |t| t.holds_kind_resource_uncontained(ty::LAUNCH, resource, CapPerms::EXEC))
-        .unwrap_or(false)
+    azos_caps::cap_store::with_table(tid, |t| {
+        t.use_kind_resource_uncontained(ty::LAUNCH, resource, CapPerms::EXEC, Some(class_op(ty::LAUNCH, CLASS_CTL)))
+    })
+    .unwrap_or(false)
 }
 
 /// The launch grant `raw` names in task `tid`'s table: its resource, or the
@@ -259,7 +262,7 @@ pub fn floor_check(tid: u32, site: Site, digest: &[u8; 32]) -> Result<(), Refuse
 /// the refusal.
 pub fn decide(tid: u32, site: Site, grant: Option<u32>, image: &str, digest: &[u8; 32]) -> Result<Basis, Refused> {
     floor_check(tid, site, digest)?;
-    let basis = if SKIP_CHECK.load(Ordering::Relaxed) { Some(Basis::Image) } else { grant.and_then(|g| covers(g, image, digest)) };
+    let basis = if cfg!(feature = "canary-runtime") && SKIP_CHECK.load(Ordering::Relaxed) { Some(Basis::Image) } else { grant.and_then(|g| covers(g, image, digest)) };
     match basis {
         Some(basis) => {
             record(tid, site, basis, digest);

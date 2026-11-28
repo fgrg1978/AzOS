@@ -255,8 +255,11 @@ fn a_caller_records_its_own_refusals() {
 }
 
 /// **The canary switch finds a grant on every image** (what the runtime
-/// canary `exec-grant-skip` arms); with it off the check is what the tests
-/// above say. The last assertion is the half that discriminates.
+/// canary `exec-grant-skip` arms), and only in a `canary-runtime` build; with
+/// it off the check is what the tests above say.
+///
+/// **Canary.** Read `SKIP_CHECK` in every build: the default build's
+/// `skipped` line reads `Ok`.
 #[test]
 fn the_skip_switch_is_the_only_way_past_the_check() {
     let _g = serial();
@@ -266,8 +269,51 @@ fn the_skip_switch_is_the_only_way_past_the_check() {
     SKIP_CHECK.store(true, Ordering::Relaxed);
     let skipped = execve(tid, "XGRANT04.ELF", &[0x66; 32]);
     SKIP_CHECK.store(false, Ordering::Relaxed);
-    assert_eq!(skipped, Ok(Basis::Image));
+    if cfg!(feature = "canary-runtime") {
+        assert_eq!(skipped, Ok(Basis::Image));
+    } else {
+        assert!(skipped.is_err(), "outside a canary-runtime build the switch admits nothing");
+    }
     assert!(execve(tid, "XGRANT04.ELF", &[0x66; 32]).is_err());
+}
+
+/// A launch grant on `target` whose warrant carries one `kind` caveat, the
+/// only grant on it `tid` holds.
+fn caveated_grant(tid: u32, target: &str, kind: u8, arg: u64) -> u64 {
+    let plain = mint(tid, target);
+    let h = super::harness::caveated(tid, plain, kind, arg);
+    let gone = azos_caps::cap_store::with_table(tid, |t| t.delete_raw(azos_abi::cap::CapHandle::from_raw(plain as u32)));
+    assert_eq!(gone, Some(true));
+    h
+}
+
+/// **A caveat on a held grant binds the `execve` as it binds the spawn**: an
+/// `OP_MASK` without the launch's class refuses both sites, and a one-use
+/// `QUOTA` admits one `execve`.
+///
+/// **Canary.** Let `holds` ask the presence probe
+/// (`holds_kind_resource_uncontained`): the masked `execve` and the second
+/// quota `execve` read `Ok`.
+#[test]
+fn held_grant_caveats_bind_execve() {
+    use azos_abi::invoke::{CLASS_READ, CLASS_CTL};
+    use azos_caps::cap::{caveat, quota};
+    let _g = serial();
+    let digest = [0x5A; 32];
+    let tid = caller();
+    let masked = caveated_grant(tid, "XGRANT05.ELF", caveat::OP_MASK, super::harness::classes(&[CLASS_READ]));
+    assert!(launch_grant(tid, masked).is_err(), "the spawn refuses a mask without the launch class");
+    assert!(execve(tid, "XGRANT05.ELF", &digest).is_err(), "and so does the execve");
+
+    let tid = caller();
+    let allowed = caveated_grant(tid, "XGRANT05.ELF", caveat::OP_MASK, super::harness::classes(&[CLASS_CTL]));
+    assert!(launch_grant(tid, allowed).is_ok(), "positive control: the launch class passes");
+    assert_eq!(execve(tid, "XGRANT05.ELF", &digest), Ok(Basis::Image));
+
+    let tid = caller();
+    caveated_grant(tid, "XGRANT06.ELF", caveat::QUOTA, quota::count(1).unwrap());
+    assert_eq!(execve(tid, "XGRANT06.ELF", &digest), Ok(Basis::Image), "the one use");
+    assert!(execve(tid, "XGRANT06.ELF", &digest).is_err(), "is spent by the first execve");
 }
 
 /// **A program of a package below its security floor is refused whatever the

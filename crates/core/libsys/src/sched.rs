@@ -12,12 +12,12 @@ use azos_abi::syscall_nr::{
 
 use super::syscall6;
 
-/// A dispatch class. Real time and deadline need the row's `time` endpoint
-/// capability, the warrant, with `WRITE`.
+/// A dispatch class. Real time, deadline and a fair priority more favoured than
+/// the caller's need the row's `time` endpoint capability, the warrant, with `WRITE`.
 #[derive(Clone, Copy, Debug)]
 pub enum Class<'w> {
     /// Time-shared, at base priority `prio`.
-    Fair { prio: u32 },
+    Fair { prio: u32, warrant: Option<CapRef<'w, Endpoint>> },
     /// Fixed priority `prio`, above every fair task.
     RealTime { prio: u32, warrant: CapRef<'w, Endpoint> },
     /// A reservation of `runtime_us` every `period_us`, at level `prio`.
@@ -40,7 +40,9 @@ pub enum Qos {
 #[inline(always)]
 pub fn schedule(class: Class<'_>) -> Result<(), SchedError> {
     let (c, prio, runtime_us, period_us, warrant) = match class {
-        Class::Fair { prio } => (SCHEDCTL_CLASS_FAIR, prio, 0, 0, 0),
+        Class::Fair { prio, warrant } => {
+            (SCHEDCTL_CLASS_FAIR, prio, 0, 0, warrant.map_or(0, |w| w.raw()))
+        }
         Class::RealTime { prio, warrant } => (SCHEDCTL_CLASS_RT, prio, 0, 0, warrant.raw()),
         Class::Deadline { prio, runtime_us, period_us, warrant } => {
             (SCHEDCTL_CLASS_DL, prio, runtime_us, period_us, warrant.raw())

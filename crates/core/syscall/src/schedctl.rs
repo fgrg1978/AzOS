@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Fair is free. RT and DL need a `time` endpoint with `WRITE`, checked first. A handle that names another task is `Refused`, so the word is a handle from the first ABI and never a task id. Leaving a band or a reservation is `Busy`.
+//! A fair priority no more favoured than the caller's is free. RT, DL and a more favoured fair priority need a `time` endpoint with `WRITE`, checked first. A handle that names another task is `Refused`, so the word is a handle from the first ABI and never a task id. Leaving a band or a reservation is `Busy`.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use azos_abi::error::Status;
 use azos_abi::syscall_nr::{SCHEDCTL_CLASS_DL, SCHEDCTL_CLASS_FAIR, SCHEDCTL_CLASS_RT, SCHEDCTL_HINT_QOS};
-use azos_caps::cap::CapError;
 use azos_sched::sc::Class;
 use azos_sched::{IDLE_PRIORITY, RT_PRIORITY_THRESHOLD};
 
@@ -19,16 +18,6 @@ pub fn canary_no_warrant() {
     CANARY_NO_WARRANT.store(true, Ordering::Relaxed);
 }
 
-fn errno_for(e: CapError) -> i64 {
-    match e {
-        CapError::Stale | CapError::Revoked => Status::CapStale.to_syscall_ret(),
-        CapError::WrongKind => Status::CapKind.to_syscall_ret(),
-        CapError::MissingPerms => Status::CapPerms.to_syscall_ret(),
-        CapError::Contained => crate::handlers::E_CONTAINED,
-        CapError::NoSpace => Status::TableFull.to_syscall_ret(),
-    }
-}
-
 /// The caller's time warrant: `Ok` when `warrant` names a live
 /// capability to the `time` endpoint with `WRITE` in the caller's table (a refusal is
 /// recorded by `handlers::time_warrant_recording`).
@@ -36,7 +25,8 @@ fn check_warrant(tid: u32, warrant: u64) -> Result<(), i64> {
     if CANARY_NO_WARRANT.load(Ordering::Relaxed) {
         return Ok(());
     }
-    crate::handlers::time_warrant_recording(tid, warrant as u32).map_err(errno_for)
+    let Ok(raw) = u32::try_from(warrant) else { return Err(Status::Invalid.to_syscall_ret()) };
+    crate::handlers::time_warrant_recording(tid, raw).map_err(crate::invoke::errno_cap)
 }
 
 /// `SYS_SCHEDCTL`'s target `a0`: `Ok` when it is the caller, 0 or a Thread
@@ -94,6 +84,11 @@ pub fn sys_schedctl(target: u64, class: u64, prio: u64, runtime_us: u64, period_
             }
             if matches!(cur, Some(Class::Rt | Class::Dl | Class::Stop)) {
                 return Status::Busy.to_syscall_ret();
+            }
+            if prio < u64::from(azos_sched::current_sched_params().0) {
+                if let Err(e) = check_warrant(tid, warrant) {
+                    return e;
+                }
             }
             azos_sched::rt::set_base_priority(idx, prio as u32);
             0

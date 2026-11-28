@@ -1285,7 +1285,7 @@ mod cap_store_tests {
         let b1 = dup(&a, &b, r).unwrap();
         let live_child = dup(&a, &d, other).unwrap();
         let view = |t: &Task, h| cap_store::with_table(t.tid, |tb| tb.hosted_view(h).map(|v| v.gated)).unwrap();
-        assert_eq!(view(&b, b1), Some(false), "an ungated child is visible before the revoke");
+        assert_eq!(view(&b, b1), Ok(false), "an ungated child is visible before the revoke");
 
         cap_store::with_table(a.tid, |t| {
             assert!(t.revoke_raw(r));
@@ -1293,13 +1293,13 @@ mod cap_store_tests {
         })
         .unwrap();
         assert_eq!(cap_store::occupied(b.tid), 1, "nothing swept yet");
-        assert_eq!(view(&b, b1), None, "the child of a revoked parent is refused");
-        assert_eq!(view(&d, live_child), Some(false), "a live ancestor refuses nothing");
+        assert_eq!(view(&b, b1), Err(crate::cap::CapError::Revoked), "the child of a revoked parent is refused");
+        assert_eq!(view(&d, live_child), Ok(false), "a live ancestor refuses nothing");
 
         crate::cap::sweep_owed();
         cap_store::sweep();
         assert!(!crate::cap::revocation_in_flight());
-        assert_eq!(view(&b, b1), None);
+        assert_eq!(view(&b, b1), Err(crate::cap::CapError::Stale));
     }
 
     /// `WARRANT_DEPTH_MAX` links is walked to its root while another revocation is in flight.

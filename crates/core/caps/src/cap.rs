@@ -57,7 +57,7 @@
 
 use azos_abi::invoke::op_class;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU16, Ordering};
 
 pub use azos_abi::cap::{slot_word, targets, ty, CapHandle, CapKind, CapPerms, CapTarget, CapType, CAP_NULL};
 use wcet_macro::wcet;
@@ -103,38 +103,67 @@ pub const DEGRADE_LEVEL_CONTAINED: u8 = 3;
 /// Maximum valid level; anything above is clamped to it (fail-closed).
 pub const DEGRADE_LEVEL_MAX: u8 = DEGRADE_LEVEL_CONTAINED;
 
-static DEGRADE_LEVEL: AtomicU8 = AtomicU8::new(DEGRADE_LEVEL_FULL);
+/// The level (low byte) and the level containment was entered from (high
+/// byte), in one word so a clear never pairs one level with another's origin.
+static DEGRADE: AtomicU16 = AtomicU16::new(DEGRADE_LEVEL_FULL as u16);
+
+const fn degrade_word(level: u8, before: u8) -> u16 {
+    (before as u16) << 8 | level as u16
+}
+
+fn degrade_update(f: impl Fn(u8, u8) -> Option<(u8, u8)>) {
+    let _ = DEGRADE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| {
+        // Another hart's update lands here, for the unit tests.
+        #[cfg(test)]
+        between_loads::run();
+        f(w as u8, (w >> 8) as u8).map(|(level, before)| degrade_word(level, before))
+    });
+}
 
 /// Set the graded degrade level. Any value greater than
 /// `DEGRADE_LEVEL_MAX` is clamped to `DEGRADE_LEVEL_CONTAINED` (fail-closed on
 /// out-of-range wire input — never panic).
 pub fn degrade_level_set(level: u8) {
     let clamped = level.min(DEGRADE_LEVEL_MAX);
-    DEGRADE_LEVEL.store(clamped, Ordering::Release);
+    degrade_update(|cur, before| {
+        let entering = clamped == DEGRADE_LEVEL_CONTAINED && cur != DEGRADE_LEVEL_CONTAINED;
+        Some((clamped, if entering { cur } else { before }))
+    });
 }
 
 /// Current graded degrade level. `DEGRADE_LEVEL_FULL` (0) means normal
 /// operation; higher values impose progressively tighter constraints.
 #[inline]
 pub fn degrade_level() -> u8 {
-    DEGRADE_LEVEL.load(Ordering::Acquire)
+    DEGRADE.load(Ordering::Acquire) as u8
 }
 
-// ── Back-compat shim ──────────────────────────────────────────────────────
-//
-// All existing callers (`PKT_DEGRADE` handler, `MODE_CMD` handler, Kani proofs,
-// unit tests) continue to use `degraded_set` / `degraded_active` unchanged.
-// Internally they now delegate to the graded level so the two APIs stay
-// consistent — `degraded_active() == true` iff `degrade_level() == CONTAINED`.
-
-/// Arm or clear degraded mode (back-compat). `true` → CONTAINED;
-/// `false` → FULL. Use `degrade_level_set` for graded control.
+/// Arm or clear degraded mode. `true` → CONTAINED; `false` leaves CONTAINED
+/// for the level it was entered from (never a jump to FULL) and changes no
+/// other level. Use `degrade_level_set` for graded control.
 pub fn degraded_set(on: bool) {
     if on {
         degrade_level_set(DEGRADE_LEVEL_CONTAINED);
     } else {
-        degrade_level_set(DEGRADE_LEVEL_FULL);
+        let full = clear_to_full_canary();
+        degrade_update(|cur, before| {
+            (cur == DEGRADE_LEVEL_CONTAINED).then_some((if full { DEGRADE_LEVEL_FULL } else { before }, before))
+        });
     }
+}
+
+/// Canary (containment, unit tests only): leaving containment jumps to FULL.
+#[cfg(test)]
+static CANARY_CLEAR_TO_FULL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn clear_to_full_canary() -> bool {
+    CANARY_CLEAR_TO_FULL.load(Ordering::Relaxed)
+}
+
+#[cfg(not(test))]
+const fn clear_to_full_canary() -> bool {
+    false
 }
 
 // REQ-017
@@ -1649,7 +1678,7 @@ const _: () = assert!(
 /// The cache entry for a lookup of (`kind`, `resource`).
 #[inline(always)]
 const fn cache_index(kind: u8, resource: u32) -> usize {
-    ((resource ^ ((kind as u32) << 24)).wrapping_mul(0x9E37_79B1) >> 16) as usize & (LOOKUP_CACHE - 1)
+    ((resource ^ ((kind as u32) << 24)).wrapping_mul(0x9E37_79B1) >> 16) as usize & LOOKUP_CACHE.saturating_sub(1)
 }
 
 /// For each raw kind byte (a handle's kind field is 6 bits), the mask of a
@@ -2006,11 +2035,6 @@ impl CapTable {
             self.senders.store(n.wrapping_add(d as u16), core::sync::atomic::Ordering::Relaxed);
             senders::delta(CapSlotCell::w_resource(w), d);
         }
-    }
-
-    /// Send capabilities this table holds ([`senders`]).
-    pub fn senders_held(&self) -> usize {
-        self.senders.load(core::sync::atomic::Ordering::Relaxed) as usize
     }
 
     /// A slot holding word `w` was just written (`d = 1`) or cleared
@@ -2563,8 +2587,8 @@ impl CapTable {
     /// `khost::admit`, where the op is known.
     #[inline]
     pub fn get_call<T: CapTarget>(&self, cap: Cap<T>, need: CapPerms) -> Result<(u32, bool), CapError> {
-        let r = self.resolve(cap, need, Probe::Call, true)?;
-        Ok((r, CapSlotCell::w_expires(self.slot_word(cap.raw()))))
+        let w = self.resolve_word(cap, need, Probe::Call, true)?;
+        Ok((CapSlotCell::w_resource(w), CapSlotCell::w_expires(w)))
     }
 
     /// [`get_uncontained`](Self::get_uncontained) for a call to an endpoint the
@@ -2582,35 +2606,40 @@ impl CapTable {
     /// Everything `khost::admit` reads of the endpoint capability `handle`
     /// names, from one load of its slot word: the rights, the extension word,
     /// the op mask ([`hosted_op_mask`](Self::hosted_op_mask)) and whether the
-    /// warrant has a gate. `None` for a handle that is not live or whose
-    /// delegation chain is revoked, as [`resolve`](Self::resolve) refuses it.
+    /// warrant has a gate. `Stale` for a handle that is not live, `Revoked`
+    /// for one whose delegation chain is revoked, as [`resolve`](Self::resolve)
+    /// refuses it; a gated warrant is held to the checks of
+    /// [`get_hosted_uncontained`](Self::get_hosted_uncontained) at this load.
     #[inline(always)]
-    pub fn hosted_view(&self, handle: CapHandle) -> Option<HostedView> {
+    pub fn hosted_view(&self, handle: CapHandle) -> Result<HostedView, CapError> {
         use core::sync::atomic::{fence, Ordering};
         let i = handle.slot() as usize;
-        let cell = azos_limits::nospec::get(&self.slots, i)?;
+        let cell = azos_limits::nospec::get(&self.slots, i).ok_or(CapError::Stale)?;
         let revoking = revocation_in_flight();
         let w = cell.word();
         if !CapSlotCell::w_occupied(w) || CapSlotCell::w_generation(w) != handle.generation() {
-            return None;
+            return Err(CapError::Stale);
         }
         if revoking && !self.chain_alive(i, w) {
-            return None;
+            return Err(CapError::Revoked);
         }
         let gated = CapSlotCell::w_expires(w);
+        if gated {
+            self.gate(i, w, Probe::Hosted)?;
+        }
         let ext = match self.ext.get(i) {
             None => CapExt::NONE,
             Some(e) => {
                 let x = e.load(Ordering::Relaxed);
                 fence(Ordering::Acquire);
                 if cell.word() != w {
-                    return None;
+                    return Err(CapError::Stale);
                 }
                 CapExt::decode(x)
             }
         };
         let ops = if gated { self.hosted_op_mask(handle) } else { u64::MAX };
-        Some(HostedView { rights: CapSlotCell::w_perms(w), ext, ops, gated })
+        Ok(HostedView { rights: CapSlotCell::w_perms(w), ext, ops, gated })
     }
 
     /// The IDL ops (bit n = op n of the interface, counted from 1) a call
@@ -2635,6 +2664,12 @@ impl CapTable {
     /// `WRITE` (the step `get` has over `get_uncontained`).
     #[inline(always)]
     fn resolve<T: CapTarget>(&self, cap: Cap<T>, need: CapPerms, probe: Probe, contain: bool) -> Result<u32, CapError> {
+        self.resolve_word(cap, need, probe, contain).map(CapSlotCell::w_resource)
+    }
+
+    /// [`resolve`](Self::resolve), answering the slot word the checks passed.
+    #[inline(always)]
+    fn resolve_word<T: CapTarget>(&self, cap: Cap<T>, need: CapPerms, probe: Probe, contain: bool) -> Result<u64, CapError> {
         if cap.is_null() {
             return Err(CapError::Stale);
         }
@@ -2680,7 +2715,7 @@ impl CapTable {
         if CapSlotCell::w_expires(w) {
             self.gate(slot_idx, w, probe)?;
         }
-        Ok(CapSlotCell::w_resource(w))
+        Ok(w)
     }
 
     // REQ-002
@@ -2787,7 +2822,13 @@ impl CapTable {
     /// revoked is not held. Presence charges nothing and names no op.
     #[inline(always)]
     fn usable(&self, i: usize, w: u64, revoking: bool) -> bool {
-        (!CapSlotCell::w_expires(w) || self.gate(i, w, Probe::Held).is_ok()) && (!revoking || self.chain_alive(i, w))
+        self.usable_as(i, w, revoking, Probe::Held)
+    }
+
+    /// The chain is asked before the gate, so a use is not charged on a revoked capability.
+    #[inline(always)]
+    fn usable_as(&self, i: usize, w: u64, revoking: bool, probe: Probe) -> bool {
+        (!revoking || self.chain_alive(i, w)) && (!CapSlotCell::w_expires(w) || self.gate(i, w, probe).is_ok())
     }
 
     /// Does the warrant of slot `i`, whose hot word `w` carries the gate flag,
@@ -2807,18 +2848,14 @@ impl CapTable {
     #[cold]
     #[inline(never)]
     fn gate(&self, i: usize, w: u64, probe: Probe) -> Result<(), CapError> {
-        use core::sync::atomic::Ordering::{Acquire, Relaxed};
-        let wc = &self.warrant[i];
-        let e = wc.expiry.load(Relaxed);
+        use core::sync::atomic::Ordering::Relaxed;
+        let e = self.warrant[i].expiry.load(Relaxed);
         if e != 0 && now_ns() >= e {
             return Err(CapError::Revoked);
         }
-        let Some(blk) = self.caveats.get(WarrantCell::block_of(wc.meta.load(Relaxed)).wrapping_sub(1)) else {
+        let Some(blk) = self.owned_block(i, w)? else {
             return Ok(());
         };
-        if blk.owner.load(Acquire) != CaveatBlock::tag(i, CapSlotCell::w_generation(w)) {
-            return Err(CapError::Revoked);
-        }
         if CANARY_SKIP_CAVEATS.load(Relaxed) {
             return Ok(());
         }
@@ -2859,23 +2896,50 @@ impl CapTable {
                 _ => {}
             }
         }
+        self.take_quotas(blk, charge, |_, c| c.fetch_update(Relaxed, Relaxed, |a| quota::take(a, now_ms())).map(|_| ()))
+    }
+
+    /// Takes one use from each `QUOTA` caveat of `mask`, all or none: a spent
+    /// one gives back the uses already taken.
+    fn take_quotas(
+        &self,
+        blk: &CaveatBlock,
+        mask: u8,
+        take: impl Fn(usize, &core::sync::atomic::AtomicU64) -> Result<(), u64>,
+    ) -> Result<(), CapError> {
+        use core::sync::atomic::Ordering::Relaxed;
         for j in 0..CAVEATS_MAX {
-            if charge >> j & 1 != 0 {
-                if let Err(a) = blk.arg[j].fetch_update(Relaxed, Relaxed, |a| quota::take(a, now_ms())) {
-                    self.quota_event(j, a, QUOTA_SPENT);
-                    return Err(quota::spent_error(a));
+            if mask >> j & 1 == 0 {
+                continue;
+            }
+            if let Err(a) = take(j, &blk.arg[j]) {
+                for k in (0..j).filter(|k| mask >> k & 1 != 0) {
+                    let _ = blk.arg[k].fetch_update(Relaxed, Relaxed, quota::give_back);
                 }
+                self.quota_event(j, a, QUOTA_SPENT);
+                return Err(quota::spent_error(a));
             }
         }
         Ok(())
     }
 
+    /// The caveat block of the occupant `w` of slot `i`: `None` without
+    /// caveats, `Revoked` for a block that is no longer the slot's.
+    fn owned_block(&self, i: usize, w: u64) -> Result<Option<&CaveatBlock>, CapError> {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+        let Some(blk) = self.caveats.get(WarrantCell::block_of(self.warrant[i].meta.load(Relaxed)).wrapping_sub(1)) else {
+            return Ok(None);
+        };
+        if blk.owner.load(Acquire) != CaveatBlock::tag(i, CapSlotCell::w_generation(w)) {
+            return Err(CapError::Revoked);
+        }
+        Ok(Some(blk))
+    }
+
     /// The block of the occupant `w` of slot `i` if it carries caveats and is
     /// the slot's own, for the charges that happen after the resolve.
     fn caveat_block(&self, i: usize, w: u64) -> Option<&CaveatBlock> {
-        use core::sync::atomic::Ordering::{Acquire, Relaxed};
-        let blk = self.caveats.get(WarrantCell::block_of(self.warrant[i].meta.load(Relaxed)).wrapping_sub(1))?;
-        (blk.owner.load(Acquire) == CaveatBlock::tag(i, CapSlotCell::w_generation(w))).then_some(blk)
+        self.owned_block(i, w).ok().flatten()
     }
 
     /// Take one use from every `QUOTA` caveat of the live slot `handle` names
@@ -2883,7 +2947,7 @@ impl CapTable {
     /// has no quota; `Revoked` and a `Rule::CapQuota` record naming the caveat
     /// for a spent one (the others were looked at first: a refused use takes
     /// nothing from the quotas beside it); `Stale` for a handle that is not
-    /// live. **Receipt before effect, not after:** the count is of attempts
+    /// live, `Revoked` for one whose caveats were freed under it. **Receipt before effect, not after:** the count is of attempts
     /// that passed the quota, not of effects that landed.
     pub fn charge_use(&self, handle: CapHandle) -> Result<(), CapError> {
         use core::sync::atomic::Ordering::Relaxed;
@@ -2896,15 +2960,16 @@ impl CapTable {
         if !CapSlotCell::w_expires(w) || CANARY_SKIP_CAVEATS.load(Relaxed) {
             return Ok(());
         }
-        let Some(blk) = self.caveat_block(i, w) else { return Ok(()) };
+        let Some(blk) = self.owned_block(i, w)? else { return Ok(()) };
         let m = blk.meta.load(Relaxed);
         let now = now_ms();
-        let n = CaveatBlock::count(m);
         let mut seen = [0u64; CAVEATS_MAX];
-        for j in 0..n {
+        let mut mask = 0u8;
+        for j in 0..CaveatBlock::count(m) {
             if CaveatBlock::kind(m, j) == caveat::QUOTA {
                 let a = blk.arg[j].load(Relaxed);
                 seen[j] = a;
+                mask |= 1 << j;
                 if quota::left(a, now) == 0 {
                     self.quota_event(j, a, QUOTA_SPENT);
                     return Err(quota::spent_error(a));
@@ -2914,23 +2979,16 @@ impl CapTable {
         // Another hart's use lands here, for the host tests.
         #[cfg(test)]
         between_loads::run();
-        for j in 0..n {
-            if CaveatBlock::kind(m, j) == caveat::QUOTA {
-                // Canary `quota-racy-canary`: the take is a load and a store, so
-                // two users that both saw the last count both pass.
-                let taken = if cfg!(feature = "quota-racy-canary") {
-                    let a = seen[j];
-                    quota::take(a, now_ms()).map(|n| blk.arg[j].store(n, Relaxed)).ok_or(a)
-                } else {
-                    blk.arg[j].fetch_update(Relaxed, Relaxed, |a| quota::take(a, now_ms())).map(|_| ())
-                };
-                if let Err(a) = taken {
-                    self.quota_event(j, a, QUOTA_SPENT);
-                    return Err(quota::spent_error(a));
-                }
+        self.take_quotas(blk, mask, |j, c| {
+            // Canary `quota-racy-canary`: the take is a load and a store, so
+            // two users that both saw the last count both pass.
+            if cfg!(feature = "quota-racy-canary") {
+                let a = seen[j];
+                quota::take(a, now_ms()).map(|n| c.store(n, Relaxed)).ok_or(a)
+            } else {
+                c.fetch_update(Relaxed, Relaxed, |a| quota::take(a, now_ms())).map(|_| ())
             }
-        }
-        Ok(())
+        })
     }
 
     /// Give back one use to every `QUOTA` caveat of the live slot `handle`
@@ -4058,6 +4116,18 @@ impl CapTable {
     /// ring's submit is contained where the submit is authorized: the typed
     /// call resolves its `Cap<IoRing>` through `get`.
     pub fn holds_kind_resource_uncontained(&self, kind: CapType, resource: u32, need: CapPerms) -> bool {
+        self.kind_resource(kind, resource, need, Probe::Held)
+    }
+
+    /// [`holds_kind_resource_uncontained`](Self::holds_kind_resource_uncontained) as a use, for a
+    /// call that names a resource, not a handle: every caveat is discharged as by
+    /// [`get_op`](Self::get_op) (`op: None`: as by [`get`](Self::get)), and only the first
+    /// capability that passes is charged.
+    pub fn use_kind_resource_uncontained(&self, kind: CapType, resource: u32, need: CapPerms, op: Option<u16>) -> bool {
+        self.kind_resource(kind, resource, need, Probe::Use(op))
+    }
+
+    fn kind_resource(&self, kind: CapType, resource: u32, need: CapPerms, probe: Probe) -> bool {
         if kind == CapType::NULL || objref::is_packed_kind(kind) {
             return false;
         }
@@ -4067,7 +4137,7 @@ impl CapTable {
             CapSlotCell::w_ty_is(w, kind)
                 && CapSlotCell::w_resource(w) == resource
                 && CapSlotCell::w_perms(w).contains(need)
-                && self.usable(i, w, revoking)
+                && self.usable_as(i, w, revoking, probe)
         }) || self.refused_by_mask(need, |w| CapSlotCell::w_ty_is(w, kind) && CapSlotCell::w_resource(w) == resource)
     }
 
@@ -4401,23 +4471,8 @@ mod tests {
         assert!(small.iter().all(|&x| x == 0));
     }
 
-    /// Serialises every test that touches the process-global degrade level.
-    ///
-    /// `DEGRADE_LEVEL` is one static and `cargo test` runs test functions in
-    /// parallel, so the six tests below were racing each other: e.g.
-    /// `degraded_set_false_maps_to_full` sets FULL and asserts FULL, while
-    /// `degrade_level_roundtrip` is free to store CAUTIOUS in between. The
-    /// old comment on `degraded_mode_contains_writes` claimed it was "the
-    /// only test touching the global DEGRADED flag" — that stopped being
-    /// true when the graded-level tests were added, and the suite
-    /// has been latently flaky since. Held for the whole body, poison
-    /// recovered so one failure does not cascade into five.
-    ///
-    /// **A test that asserts a WRITE answer succeeds takes it too**, even if
-    /// it never sets the level: `get` and `holds_kind_resource_with` refuse
-    /// WRITE while a sibling holds the level at CONTAINED.
-    /// `holds_kind_resource_with_is_resource_specific` did not, and read red
-    /// once in 1000 full-binary runs at 32 threads.
+    /// Serialises every test that touches the process-global degrade level,
+    /// and every test that asserts a WRITE answer (containment refuses WRITE).
     static DEGRADE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn degrade_guard() -> std::sync::MutexGuard<'static, ()> {
@@ -4682,14 +4737,51 @@ mod tests {
         degraded_set(false);
     }
 
+    /// Leaving containment restores the level it was entered from; a clear
+    /// outside containment changes nothing.
+    fn clears_back_to_the_earlier_level() -> bool {
+        [DEGRADE_LEVEL_FULL, DEGRADE_LEVEL_CAUTIOUS, DEGRADE_LEVEL_SLOW].iter().all(|&level| {
+            degrade_level_set(level);
+            degraded_set(true);
+            degraded_set(true);
+            let contained = degraded_active();
+            degraded_set(false);
+            let back = degrade_level() == level;
+            degraded_set(false);
+            contained && back && degrade_level() == level
+        })
+    }
+
+    /// **Canary.** `CANARY_CLEAR_TO_FULL` makes the clear jump to FULL: the
+    /// check goes red, so it discriminates.
     #[test]
-    fn degraded_set_false_maps_to_full() {
+    fn degraded_set_false_restores_the_level_before_containment() {
         let _serial = degrade_guard();
-        // Arm first, then clear via bool shim.
-        degrade_level_set(DEGRADE_LEVEL_CONTAINED);
+        assert!(clears_back_to_the_earlier_level());
+        CANARY_CLEAR_TO_FULL.store(true, Ordering::Relaxed);
+        let caught = !clears_back_to_the_earlier_level();
+        CANARY_CLEAR_TO_FULL.store(false, Ordering::Relaxed);
+        assert!(caught, "the canary did not turn the check red");
+        assert!(!a_racing_clear_reaches_full(), "an entry racing a clear restored FULL where SLOW was right");
+        degrade_level_set(DEGRADE_LEVEL_FULL);
+    }
+
+    /// A whole contain-and-clear cycle lands inside an entry from SLOW whose
+    /// stored origin is still FULL: the entry retries on the new word, so the
+    /// clear after it lands on SLOW, not on the stale origin.
+    fn a_racing_clear_reaches_full() -> bool {
+        degrade_level_set(DEGRADE_LEVEL_FULL);
+        degraded_set(true);
         degraded_set(false);
-        assert!(!degraded_active());
-        assert_eq!(degrade_level(), DEGRADE_LEVEL_FULL);
+        degrade_level_set(DEGRADE_LEVEL_SLOW);
+        between_loads::set(|| {
+            degraded_set(true);
+            degraded_set(false);
+        });
+        degraded_set(true);
+        let ran = between_loads::ran();
+        degraded_set(false);
+        !ran || degrade_level() != DEGRADE_LEVEL_SLOW
     }
 
     #[test]

@@ -470,15 +470,17 @@ mod tests {
     #[test]
     fn a_class_is_set_on_the_caller_with_its_warrant() {
         let warrant = Cap::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(9)).unwrap();
-        kernel(&[0, -(Status::Busy as isize), 0]);
+        kernel(&[0, -(Status::Busy as isize), 0, 0]);
         let dl = sched::Class::Deadline { prio: 2, runtime_us: 500, period_us: 2000, warrant: warrant.as_ref() };
         assert_eq!(sched::schedule(dl), Ok(()));
-        assert_eq!(sched::schedule(sched::Class::Fair { prio: 1 }), Err(SchedError::Busy));
+        assert_eq!(sched::schedule(sched::Class::Fair { prio: 1, warrant: None }), Err(SchedError::Busy));
         assert_eq!(sched::qos(sched::Qos::Background), Ok(()));
+        assert_eq!(sched::schedule(sched::Class::Fair { prio: 1, warrant: Some(warrant.as_ref()) }), Ok(()));
         let c = calls();
         assert_eq!(c[0], (SYS_SCHEDCTL, [0, SCHEDCTL_CLASS_DL, 2, 500, 2000, warrant.raw() as u64]));
         assert_eq!(c[1], (SYS_SCHEDCTL, [0, SCHEDCTL_CLASS_FAIR, 1, 0, 0, 0]));
         assert_eq!(c[2], (SYS_SCHEDCTL, [0, SCHEDCTL_HINT_QOS, QOS_BACKGROUND as u64, 0, 0, 0]));
+        assert_eq!(c[3], (SYS_SCHEDCTL, [0, SCHEDCTL_CLASS_FAIR, 1, 0, 0, warrant.raw() as u64]));
         let _ = warrant.into_raw();
     }
 
