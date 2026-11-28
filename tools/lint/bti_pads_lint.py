@@ -15,7 +15,9 @@ so the assembly must carry its own. Three rules:
   listed   tools/lint/bti_pads.tsv names the labels something outside the
            assembly branches to (firmware, a function pointer, `ret`-less
            resumes): each must start with a pad, and the row must still find
-           its label
+           its label. A row whose reason starts with `exception` names a
+           VBAR_EL1 vector table: it is entered by an exception, never by a
+           branch, so BTI does not check it and it needs no pad, only its label
   addressed  a `.globl` code label of the scanned assembly whose address Rust
            takes (`NAME as ...`) is listed or starts with a pad: a pointer
            to it can be branched to. An `eret` target (`elr... = NAME as`)
@@ -37,6 +39,7 @@ ROOT = azos_tools.ROOT
 LIST = "tools/lint/bti_pads.tsv"
 SCAN = ("kernel/src/entry/aarch64/**/*.S", "kernel/src/entry/aarch64/**/*.rs", "arch/aarch64/src/**/*.rs",
         "crates/drivers/lx/emul/src/switch/aarch64.rs")
+NO_PAD = re.compile(r"^exception\b")
 PAD_J = re.compile(r"^(hint\s+#(36|38)\b|bti\s+(j|jc)\b)")
 PAD_C = re.compile(r"^(hint\s+#(34|38|25)\b|bti\s+(c|jc)\b|paciasp\b)")
 PAD_ANY = re.compile(r"^(hint\s+#(34|36|38|25)\b|bti\b|paciasp\b)")
@@ -206,7 +209,7 @@ def check_listed(root, problems):
             problems.append(f"{LIST}:{ln}: no label `{label}` in {rel}")
             continue
         n, insn = first_insn(lines, i)
-        if not PAD_ANY.match(insn):
+        if not NO_PAD.match(why) and not PAD_ANY.match(insn):
             problems.append(f"{rel}:{lines[i][0]}: `{label}` is entered by an indirect branch ({why}) but starts with `{insn}`")
 
 
@@ -271,6 +274,12 @@ def self_test():
             bad += 1
         if go(".section .hyp, \"a\"\n" + entry, rust="let p = ent as *const () as usize;\n"):
             print("self-test: a data label was held to a pad")
+            bad += 1
+        if go(entry, "kernel/src/entry/aarch64/asm/x.S\tent\texception: VBAR_EL1\n", rust="let p = &raw const ent as usize;\n"):
+            print("self-test: a listed vector table was held to a pad")
+            bad += 1
+        if not go(entry, "kernel/src/entry/aarch64/asm/x.S\tgone\texception: VBAR_EL1\n"):
+            print("self-test: a listed vector table that is gone was accepted")
             bad += 1
         if go(entry, rust="ent();\n"):
             print("self-test: a direct call was held to a pad")
