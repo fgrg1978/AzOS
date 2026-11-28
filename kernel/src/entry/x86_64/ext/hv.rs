@@ -338,18 +338,24 @@ mod guest_test {
         }
     }
 
-    fn body() -> Result<(), &'static str> {
-        let rec = probe::record();
-        if rec.kind != Kind::Svm {
-            return azos_ktest::skip!("this CPU has no SVM: no guest is run");
-        }
+    struct Guest {
+        fr: Frames,
+        vmcb_pa: usize,
+        host_pa: usize,
+        data_pa: usize,
+        npt_root: usize,
+        levels: usize,
+        nasid: u32,
+    }
+
+    /// A real-mode guest that runs `program` from `CODE_GPA`, every port and MSR intercepted, `CPUID` and `HLT` too.
+    fn guest(program: &[u8]) -> Result<Guest, &'static str> {
         let mut fr = Frames { list: [0; 24], n: 0 };
         let (vmcb_pa, host_pa) = (fr.page()?, fr.page()?);
         let (code_pa, data_pa) = (fr.page()?, fr.page()?);
         let npt_root = fr.page()?;
         // SAFETY: a page this test owns.
-        unsafe { core::ptr::copy_nonoverlapping(PROGRAM.as_ptr(), phys_to_virt(code_pa) as *mut u8, PROGRAM.len()) };
-        // The permission maps: every port and every MSR intercepted.
+        unsafe { core::ptr::copy_nonoverlapping(program.as_ptr(), phys_to_virt(code_pa) as *mut u8, program.len()) };
         let iopm = pmm::alloc_contiguous(IOPM_BYTES / 4096).map_err(|_| "no IOPM")?.as_usize();
         for i in 0..IOPM_BYTES / 4096 {
             fr.push(iopm + i * 4096)?;
@@ -375,9 +381,17 @@ mod guest_test {
         v.set_msrpm(msrpm as u64);
         v.or32(off::INTERCEPT_W3, svm::icpt::CPUID | svm::icpt::HLT);
         v.wr32(off::TLB_CTL, ctl::TLB_FLUSH_ALL as u32);
+        Ok(Guest { fr, vmcb_pa, host_pa, data_pa, npt_root, levels, nasid })
+    }
 
-        azos_arch::hv::hw::svm_enable_this_cpu(host_pa as u64);
-        let r = steps(vmcb_pa, host_pa, data_pa, npt_root, levels, nasid, &mut fr);
+    fn body() -> Result<(), &'static str> {
+        let rec = probe::record();
+        if rec.kind != Kind::Svm {
+            return azos_ktest::skip!("this CPU has no SVM: no guest is run");
+        }
+        let mut g = guest(&PROGRAM)?;
+        azos_arch::hv::hw::svm_enable_this_cpu(g.host_pa as u64);
+        let r = steps(g.vmcb_pa, g.host_pa, g.data_pa, g.npt_root, g.levels, g.nasid, &mut g.fr);
         azos_arch::hv::hw::svm_disable_this_cpu();
         r
     }
@@ -448,6 +462,54 @@ mod guest_test {
     azos_ktest::ktest! {
         fn hv_svm_guest_exits() {
             body()
+        }
+    }
+
+    /// `INVLPGA` is #UD in real mode before its intercept is looked at, so only the host tests cover its bit.
+    const PRIVILEGED: [u8; 3] = [
+        0x0F, 0x33, // rdpmc
+        0xCF, // iret
+    ];
+
+    fn intercept_steps(g: &Guest) -> Result<(), &'static str> {
+        let mut regs = GuestRegs::default();
+        let at = |n: usize| (CODE_GPA + n) as u64;
+        match run(g.vmcb_pa, g.host_pa, g.nasid, &mut regs)? {
+            Exit::Other(c) if c == code::RDPMC && vmcb(g.vmcb_pa).rd64(off::RIP) == at(0) => {}
+            _ => return Err("step 1: expected an RDPMC exit before it runs"),
+        }
+        vmcb(g.vmcb_pa).wr64(off::RIP, at(2));
+        vmcb(g.vmcb_pa).set_iret_intercept(true);
+        match run(g.vmcb_pa, g.host_pa, g.nasid, &mut regs)? {
+            Exit::Other(c) if c == code::IRET && vmcb(g.vmcb_pa).rd64(off::RIP) == at(2) => Ok(()),
+            _ => Err("step 2: expected the IRET intercept's exit before it runs"),
+        }
+    }
+
+    /// The intercept floor stops `RDPMC`, the NMI handler's `IRET` exits with the code the service serves, and
+    /// `leave_this_cpu` (the CPU park path) clears `EFER.SVME`.
+    fn intercepts() -> Result<(), &'static str> {
+        use azos_arch_api::Interrupts;
+        if probe::record().kind != Kind::Svm {
+            return azos_ktest::skip!("this CPU has no SVM: no guest is run");
+        }
+        let g = guest(&PRIVILEGED)?;
+        azos_arch::hv::hw::svm_enable_this_cpu(g.host_pa as u64);
+        let r = intercept_steps(&g);
+        let irq = azos_arch::ARCH.disable_all();
+        azos_arch::hv::leave_this_cpu();
+        let left = !azos_arch::hv::hw::svm_enabled_this_cpu();
+        azos_arch::ARCH.restore(irq);
+        r?;
+        if !left {
+            return Err("leave_this_cpu left EFER.SVME set");
+        }
+        Ok(())
+    }
+
+    azos_ktest::ktest! {
+        fn hv_svm_privileged_intercepts() {
+            intercepts()
         }
     }
 }
@@ -628,47 +690,229 @@ mod enter_test {
         fn mmio_write(&mut self, _: u64, _: u8, _: u32, _: u64) {}
     }
 
+    struct Vm {
+        s2: azos_arch_api::Stage2Root,
+        code: u64,
+        ctx: GuestCtx,
+    }
+
+    /// One vCPU whose `program` runs at `CODE_GPA`.
+    fn vm(vmid: u16, program: &[u8], mem: &mut Frames) -> Result<Vm, &'static str> {
+        let s2 = HvImpl.stage2_create(mem).map_err(|_| "stage2_create")?;
+        let code = mem.alloc(1).ok_or("no code frame")?;
+        // SAFETY: a page this test owns.
+        unsafe { core::ptr::copy_nonoverlapping(program.as_ptr(), phys_to_virt(code as usize) as *mut u8, program.len()) };
+        HvImpl.stage2_map(&s2, mem, CODE_GPA, code, StagePerms::RX).map_err(|_| "stage2_map")?;
+        Ok(Vm { s2, code, ctx: GuestCtx::new(s2, vmid, 0, CODE_GPA, 0) })
+    }
+
+    fn release(v: Vm, mem: &mut Frames) {
+        vcpu::slots_release(&KernelPages, v.s2.root);
+        HvImpl.stage2_destroy(v.s2, mem);
+        mem.free(v.code, 1);
+    }
+
+    /// The next exit that is not a host interrupt.
+    fn run(vm: &mut Vm) -> Exit {
+        let host = KernelPages;
+        let mut cpu = azos_arch::hv::hw::Hw(&host);
+        loop {
+            match vcpu::enter(&mut cpu, &host, &mut vm.ctx) {
+                Exit::HostInterrupt => continue,
+                e => return e,
+            }
+        }
+    }
+
     fn body() -> Result<(), &'static str> {
         if probe::record().kind != Kind::Svm {
             return azos_ktest::skip!("this CPU has no SVM: no guest is run");
         }
-        let hv = HvImpl;
         let mut mem = Frames;
-        let s2 = hv.stage2_create(&mut mem).map_err(|_| "stage2_create")?;
-        let code = mem.alloc(1).ok_or("no code frame")?;
-        // SAFETY: a page this test owns.
-        unsafe { core::ptr::copy_nonoverlapping(PROGRAM.as_ptr(), phys_to_virt(code as usize) as *mut u8, PROGRAM.len()) };
-        hv.stage2_map(&s2, &mut mem, CODE_GPA, code, StagePerms::RX).map_err(|_| "stage2_map")?;
-
-        let host = KernelPages;
-        let mut ctx = GuestCtx::new(s2, 1, 0, CODE_GPA, 0);
-        let mut cpu = azos_arch::hv::hw::Hw(&host);
-        let mut run = |ctx: &mut GuestCtx| vcpu::enter(&mut cpu, &host, ctx);
-
+        let mut g = vm(1, &PROGRAM, &mut mem)?;
         let r = (|| {
-            let Exit::Mmio(a) = run(&mut ctx) else { return Err("step 1: expected a device store") };
-            if a.gpa != DEVICE || !a.write || a.size != 4 || ctx.mmio_value != 0x534F_7A41 {
+            let Exit::Mmio(a) = run(&mut g) else { return Err("step 1: expected a device store") };
+            if a.gpa != DEVICE || !a.write || a.size != 4 || g.ctx.mmio_value != 0x534F_7A41 {
                 return Err("step 1: the store is not [0xD0000000] <- \"AzOS\" (CPUID leaf 0x40000000, EBX)");
             }
-            ctx.completed = Some(MmioDone { access: a, value: 0 });
-            let Exit::Mmio(a) = run(&mut ctx) else { return Err("step 2: expected a device store") };
-            if a.gpa != DEVICE + 4 || !a.write || ctx.mmio_value != 0xFF {
+            g.ctx.completed = Some(MmioDone { access: a, value: 0 });
+            let Exit::Mmio(a) = run(&mut g) else { return Err("step 2: expected a device store") };
+            if a.gpa != DEVICE + 4 || !a.write || g.ctx.mmio_value != 0xFF {
                 return Err("step 2: the store is not [0xD0000004] <- 0xFF (an IN on an empty bus)");
             }
-            ctx.completed = Some(MmioDone { access: a, value: 0 });
-            if run(&mut ctx) != Exit::Wait {
+            g.ctx.completed = Some(MmioDone { access: a, value: 0 });
+            if run(&mut g) != Exit::Wait {
                 return Err("step 3: expected HLT to be a wait");
             }
             Ok(())
         })();
-        vcpu::slots_release(&host, s2.root);
-        hv.stage2_destroy(s2, &mut mem);
-        mem.free(code, 1);
+        release(g, &mut mem);
         r
     }
 
     azos_ktest::ktest! {
         fn hv_enter_guest() {
+            body()
+        }
+    }
+
+    /// Reads `DR0` to the device, adds 0x1111 to it, halts, and loops.
+    const DEBUG_PROGRAM: [u8; 21] = [
+        0x0F, 0x21, 0xC0, // mov eax, dr0
+        0xBF, 0x00, 0x00, 0x00, 0xD0, // mov edi, 0xD0000000
+        0x89, 0x07, // mov [edi], eax
+        0x05, 0x11, 0x11, 0x00, 0x00, // add eax, 0x1111
+        0x0F, 0x23, 0xC0, // mov dr0, eax
+        0xF4, // hlt
+        0xEB, 0xEB, // jmp 0
+    ];
+
+    /// One pass of the program: the `DR0` it read, then its `HLT`.
+    fn pass(vm: &mut Vm) -> Result<u64, &'static str> {
+        let Exit::Mmio(a) = run(vm) else { return Err("expected the DR0 store") };
+        if a.gpa != DEVICE || !a.write {
+            return Err("the store is not to the device");
+        }
+        let seen = vm.ctx.mmio_value;
+        vm.ctx.completed = Some(MmioDone { access: a, value: 0 });
+        if run(vm) != Exit::Wait {
+            return Err("expected HLT to be a wait");
+        }
+        Ok(seen)
+    }
+
+    const PASSES: u64 = 64;
+
+    /// Two VMs on one CPU: each sees only the `DR0` it wrote, as if alone.
+    fn debug_body() -> Result<(), &'static str> {
+        if probe::record().kind != Kind::Svm {
+            return azos_ktest::skip!("this CPU has no SVM: no guest is run");
+        }
+        let mut mem = Frames;
+        let (mut a, mut b) = (vm(1, &DEBUG_PROGRAM, &mut mem)?, vm(2, &DEBUG_PROGRAM, &mut mem)?);
+        let r = (|| {
+            let t0 = azos_arch::cpu::rdtsc();
+            for _ in 0..PASSES {
+                pass(&mut b)?;
+            }
+            azos_records::kprintln!("# hv: {} TSC cycles per pass of two exits, one vCPU", (azos_arch::cpu::rdtsc() - t0) / PASSES);
+            if pass(&mut a)? != 0 {
+                return Err("VM 1 started with the DR0 VM 2 left on the CPU");
+            }
+            if pass(&mut b)? != PASSES * 0x1111 {
+                return Err("VM 2 did not get its own DR0 back");
+            }
+            if pass(&mut a)? != 0x1111 {
+                return Err("VM 1 did not get its own DR0 back");
+            }
+            Ok(())
+        })();
+        for v in [a, b] {
+            release(v, &mut mem);
+        }
+        r
+    }
+
+    azos_ktest::ktest! {
+        fn hv_debug_registers_follow_the_vcpu() {
+            debug_body()
+        }
+    }
+
+    /// Sets `CR4.OSFXSR` and stores `CR4`, then tries `CR4.PKE`.
+    const CR4_PROGRAM: [u8; 35] = [
+        0xBF, 0x00, 0x00, 0x00, 0xD0, // mov edi, 0xD0000000
+        0x0F, 0x20, 0xE0, // mov eax, cr4
+        0x0D, 0x00, 0x02, 0x00, 0x00, // or eax, 1 << 9
+        0x0F, 0x22, 0xE0, // mov cr4, eax
+        0x0F, 0x20, 0xE0, // mov eax, cr4
+        0x89, 0x07, // mov [edi], eax
+        0x0D, 0x00, 0x00, 0x40, 0x00, // or eax, 1 << 22
+        0x0F, 0x22, 0xE0, // mov cr4, eax
+        0x0F, 0x20, 0xE0, // mov eax, cr4
+        0x89, 0x07, // mov [edi], eax
+        0xF4, // hlt
+    ];
+
+    /// On a CPU with protection keys, `CR4` writes are intercepted: a plain one is done, one that sets `PKE` is
+    /// the #GP of a CPU without them (delivered through the guest's empty IDT, so it faults on the #GP gate).
+    fn cr4_body() -> Result<(), &'static str> {
+        if probe::record().kind != Kind::Svm {
+            return azos_ktest::skip!("this CPU has no SVM: no guest is run");
+        }
+        if azos_arch::firmware::platform::cpuid(7, 0).2 >> azos_arch::cpu::features::bit::PKU & 1 == 0 {
+            return azos_ktest::skip!("this CPU has no protection keys: CR4 writes are not intercepted");
+        }
+        let mut mem = Frames;
+        let mut g = vm(1, &CR4_PROGRAM, &mut mem)?;
+        let r = (|| {
+            let Exit::Mmio(a) = run(&mut g) else { return Err("step 1: expected the CR4 store") };
+            if g.ctx.mmio_value & (1 << 9) == 0 {
+                return Err("step 1: the emulated CR4 write lost OSFXSR");
+            }
+            g.ctx.completed = Some(MmioDone { access: a, value: 0 });
+            match run(&mut g) {
+                Exit::Fault { gpa: 0x68, .. } => Ok(()),
+                Exit::Mmio(_) if g.ctx.mmio_value & (1 << 22) != 0 => Err("step 2: the guest set CR4.PKE"),
+                _ => Err("step 2: expected the #GP to fault on the guest's IDT gate 13"),
+            }
+        })();
+        release(g, &mut mem);
+        r
+    }
+
+    azos_ktest::ktest! {
+        fn hv_guest_cr4_pke_is_refused() {
+            cr4_body()
+        }
+    }
+}
+
+/// A VMX exit leaves `TR.limit` at `0x67`, below the I/O bitmap: `TR` is reloaded at once when the bitmap is on,
+/// else by the next port grant. The reload marks the TSS descriptor busy again.
+#[cfg(feature = "ktest")]
+mod tr_test {
+    use azos_arch::trap::gdt::{IO_BITMAP_BYTES, TSS_BUSY, TSS_SEL};
+    use azos_arch_api::ioport::PortGrant;
+    use azos_arch_api::{Interrupts, IoPorts};
+
+    fn body() -> Result<(), &'static str> {
+        if IO_BITMAP_BYTES == 0 {
+            return azos_ktest::skip!("this build has no I/O bitmap");
+        }
+        let grant = PortGrant::new();
+        grant.add(0x80, 0x80, 0).map_err(|_| "the grant is full")?;
+        let none = PortGrant::new();
+        let irq = azos_arch::ARCH.disable_all();
+        let cpu = azos_arch::cpu::percpu_id();
+        // SAFETY: this CPU's live GDT, interrupts off; only the busy bit changes, which `ltr` alone reads, and the
+        // word is put back as it was.
+        let (deferred, at_once) = unsafe {
+            let d = (&raw mut (*azos_arch::cpu::percpu_area(cpu)).gdt).cast::<u64>().add(TSS_SEL as usize / 8);
+            let before = *d;
+            *d = before & !TSS_BUSY;
+            azos_arch::trap::iomap::tss_limit_lost();
+            azos_arch::ARCH.io_ports_load(cpu, &grant);
+            let deferred = *d & TSS_BUSY != 0;
+            *d &= !TSS_BUSY;
+            azos_arch::trap::iomap::tss_limit_lost();
+            let at_once = *d & TSS_BUSY != 0;
+            azos_arch::ARCH.io_ports_load(cpu, &none);
+            *d = before;
+            (deferred, at_once)
+        };
+        azos_arch::ARCH.restore(irq);
+        if !deferred {
+            return Err("a port grant after a lost TSS limit did not reload TR");
+        }
+        if !at_once {
+            return Err("a lost TSS limit with the I/O bitmap on did not reload TR at once");
+        }
+        Ok(())
+    }
+
+    azos_ktest::ktest! {
+        fn hv_tss_limit_reloaded_before_the_io_bitmap() {
             body()
         }
     }

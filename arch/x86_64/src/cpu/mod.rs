@@ -160,6 +160,20 @@ pub unsafe fn load_gdt_and_tss(gdt: *const [u64; GDT_ENTRIES]) {
     }
 }
 
+/// `TR` again from `gdt`, with the descriptor's full limit. `ltr` refuses a busy descriptor, so the busy bit is cleared first.
+///
+/// # Safety
+/// `gdt` is the calling CPU's live GDT, loaded by [`load_gdt_and_tss`]; interrupts are off.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn reload_tr(gdt: *mut [u64; GDT_ENTRIES]) {
+    use crate::trap::gdt::{TSS_BUSY, TSS_SEL};
+    // SAFETY: per the caller; the slot is the TSS descriptor `load_gdt_and_tss` loaded.
+    unsafe {
+        *(gdt as *mut u64).add(TSS_SEL as usize / 8) &= !TSS_BUSY;
+        core::arch::asm!("ltr {0:x}", in(reg) TSS_SEL as u64, options(nostack, preserves_flags));
+    }
+}
+
 /// # Safety
 /// `idt` must stay mapped and valid for as long as the CPU runs.
 #[cfg(target_arch = "x86_64")]

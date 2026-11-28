@@ -180,7 +180,13 @@ impl Hw<'_> {
         for _ in 0..4 {
             let flags = cpu::rflags();
             cpu::cli();
-            let me = cpu::percpu_id() % HSAVE.len();
+            let me = cpu::percpu_id();
+            if me >= HSAVE.len() {
+                if flags & RFLAGS_IF != 0 {
+                    cpu::sti();
+                }
+                return None;
+            }
             if svm_enabled_this_cpu() {
                 return Some(flags);
             }
@@ -272,7 +278,7 @@ impl Machine for Hw<'_> {
             with_guest_fp(fp, guest_xcr0, cpu, || {
                 claim.enter(v, cpu);
                 svm_run(vmcb_pa, save_pa, &mut v.run.regs);
-                claim.leave(cpu);
+                claim.leave_saving(&mut v.run.dr, cpu);
             });
         }
         if flags & RFLAGS_IF != 0 {

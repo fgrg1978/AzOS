@@ -70,7 +70,7 @@ pub const fn access_of(word: u64) -> GuestAccess {
     GuestAccess { write: word & WRITE != 0, exec: word & EXEC != 0 }
 }
 
-const fn is_table(word: u64, level: usize) -> bool {
+pub const fn is_table(word: u64, level: usize) -> bool {
     level > 0 && present(word) && word & LARGE == 0
 }
 

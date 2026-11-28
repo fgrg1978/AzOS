@@ -40,7 +40,7 @@ impl CpuidLeaves {
 }
 
 // CPUID bit positions (Intel SDM Vol. 2A, CPUID; Linux cpufeatures.h).
-mod bit {
+pub mod bit {
     // CPUID.1:ECX
     pub const SSE3: u32 = 0;
     pub const PCLMULQDQ: u32 = 1;

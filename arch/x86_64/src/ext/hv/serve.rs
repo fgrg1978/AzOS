@@ -13,10 +13,8 @@ use super::exit::{Exit, NestedFault};
 use super::inject::vector;
 use super::mmio::{self, GuestMem, Insn, Mode};
 use super::msr;
-use super::svm::{code, off, GuestRegs, Vmcb};
-
-/// `CR4.OSXSAVE`.
-const CR4_OSXSAVE: u64 = 1 << 18;
+use super::svm::{code, cr0, cr4, ctl, efer, off, GuestRegs, Vmcb};
+use super::vmx;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Served {
@@ -59,6 +57,8 @@ pub struct VcpuState {
     pub asid: u32,
     /// `SvmCaps::nrips`. Otherwise the lengths below are used.
     pub nrips: bool,
+    /// `SvmCaps::flush_by_asid`: an emulated `CR4` write drops this ASID's translations only.
+    pub flush_by_asid: bool,
     /// `CPUID.1:EAX`. An INIT-started AP finds it in `EDX`.
     pub signature: u32,
     xcr0: u64,
@@ -82,6 +82,7 @@ impl VcpuState {
             apic_khz: 0,
             asid,
             nrips: false,
+            flush_by_asid: false,
             signature: 0,
             xcr0: 1,
             power: if id == 0 { Power::Running } else { Power::WaitSipi },
@@ -108,7 +109,7 @@ impl VcpuState {
             tsc_khz: self.tsc_khz,
             apic_khz: self.apic_khz,
             xcr0: self.xcr0,
-            osxsave: vmcb.rd64(off::CR4) & CR4_OSXSAVE != 0,
+            osxsave: vmcb.rd64(off::CR4) & cr4::OSXSAVE != 0,
         }
     }
 
@@ -171,12 +172,25 @@ impl VcpuState {
                     self.iret_at = Some(vmcb.rd64(off::RIP));
                     Served::Resume
                 }
+                vmx::NMI_WINDOW => {
+                    // VMX exits once virtual-NMI blocking has ended: the handler's `IRET` already ran.
+                    vmcb.set_iret_intercept(false);
+                    self.nmi_blocked = false;
+                    self.iret_at = None;
+                    Served::Resume
+                }
+                code::CR4_WRITE => self.cr4_write(e, vmcb, regs, env),
+                code::RDPMC => {
+                    // No counters are offered: the #GP of an index the CPU does not have.
+                    vmcb.inject_exception(vector::GP, Some(0));
+                    Served::Resume
+                }
                 code::WBINVD | code::INVD => {
                     self.skip(vmcb, 2);
                     Served::Resume
                 }
                 code::RDTSCP | code::MONITOR | code::MWAIT | code::SKINIT | code::VMRUN | code::VMLOAD
-                | code::VMSAVE | code::STGI | code::CLGI => {
+                | code::VMSAVE | code::STGI | code::CLGI | code::INVLPGA => {
                     vmcb.inject_exception(vector::UD, None);
                     Served::Resume
                 }
@@ -193,6 +207,33 @@ impl VcpuState {
             Exit::NestedFault(f) => self.mmio_fault(e, f, vmcb, regs, env),
             Exit::Io(_) | Exit::Hypercall => Served::Unserved(e),
         }
+    }
+
+    /// `MOV CR4` under the `CR4_WRITE` intercept: the register from the decode assist or the instruction bytes.
+    fn cr4_write(&mut self, e: Exit, vmcb: &mut Vmcb, regs: &GuestRegs, env: &mut Env<'_>) -> Served {
+        let mode = Mode::of(vmcb);
+        let i1 = vmcb.rd64(off::EXIT_INFO_1);
+        // Without NRIPS the length comes from the bytes even when the decode assist names the register.
+        let (gpr, len) = if i1 & 1 << 63 != 0 && self.nrips {
+            ((i1 & 0xF) as u8, 0)
+        } else {
+            let m = mode.unwrap_or(Mode::Prot32);
+            let Some((code, n)) = mmio::fetch(vmcb, env.mem, m, self.vcpus == 1) else { return Served::Unserved(e) };
+            let Some(x) = mov_to_cr4(&code[..n], m) else { return Served::Unserved(e) };
+            x
+        };
+        let v = mmio::gpr(vmcb, regs, gpr);
+        let v = if mode == Some(Mode::Long) { v } else { v & 0xFFFF_FFFF };
+        let leaf = |l| cpuid::answer(env.host_cpuid, &self.guest(vmcb), l, 0);
+        if cr4_refused(vmcb.rd64(off::CR4), v, vmcb, leaf(1), leaf(7)) {
+            vmcb.inject_exception(vector::GP, Some(0));
+            return Served::Resume;
+        }
+        vmcb.wr64(off::CR4, v);
+        // The intercepted `MOV` did not flush the guest's TLB as a real one does (`PGE`, `PCIDE`, paging mode).
+        vmcb.wr32(off::TLB_CTL, if self.flush_by_asid { ctl::TLB_FLUSH_ASID } else { ctl::TLB_FLUSH_ALL } as u32);
+        self.skip(vmcb, len as u64);
+        Served::Resume
     }
 
     /// No RAM at the guest-physical address. Interrupt-controller registers are answered here. The rest go to the device model.
@@ -240,7 +281,7 @@ impl VcpuState {
 
     fn xsetbv(&mut self, vmcb: &mut Vmcb, regs: &GuestRegs, env: &Env<'_>) {
         // `XSETBV` outside ring 0 is #GP; with `CR4.OSXSAVE` clear it is #UD.
-        if vmcb.rd64(off::CR4) & CR4_OSXSAVE == 0 {
+        if vmcb.rd64(off::CR4) & cr4::OSXSAVE == 0 {
             return vmcb.inject_exception(vector::UD, None);
         }
         let val = (regs.rdx & 0xFFFF_FFFF) << 32 | (vmcb.rd64(off::RAX) & 0xFFFF_FFFF);
@@ -325,4 +366,41 @@ impl VcpuState {
             vmcb.set_iret_intercept(false);
         }
     }
+}
+
+/// `MOV CR4, r` (`[REX] 0F 22 /r`, a register operand whatever `mod` says): the register and the length.
+pub fn mov_to_cr4(code: &[u8], mode: Mode) -> Option<(u8, u8)> {
+    let rex = match code.first() {
+        Some(&b @ 0x40..=0x4F) if mode == Mode::Long => b,
+        _ => 0,
+    };
+    let i = (rex != 0) as usize;
+    let &[0x0F, 0x22, modrm] = code.get(i..i + 3)? else { return None };
+    (modrm >> 3 & 7 == 4 && rex & 4 == 0).then_some(((modrm & 7) | (rex & 1) << 3, i as u8 + 3))
+}
+
+/// `CR4` bits and the guest `CPUID` bits (leaf, register: 0 `EBX`, 1 `ECX`, 2 `EDX`, bit) that offer them: `CET` by shadow stacks or IBT.
+const CR4_OFFERED: [(u32, u32, u8, u32); 23] = [
+    (0, 1, 2, 1), (1, 1, 2, 1), (2, 1, 2, 4), (3, 1, 2, 2), (4, 1, 2, 3), (5, 1, 2, 6), (6, 1, 2, 7),
+    (7, 1, 2, 13), (9, 1, 2, 24), (10, 1, 2, 25), (11, 7, 1, 2), (12, 7, 1, 16), (13, 1, 1, 5), (14, 1, 1, 6),
+    (16, 7, 0, 0), (17, 1, 1, 17), (18, 1, 1, 26), (20, 7, 0, 7), (21, 7, 0, 20), (22, 7, 1, 3), (23, 7, 1, 7),
+    (23, 7, 2, 20), (24, 7, 1, 31),
+];
+
+/// The #GP a `MOV CR4` raises on the CPU the guest sees (SDM vol. 2B, `MOV`—Move to/from Control Registers):
+/// a bit its `CPUID` does not offer, `PCIDE` set outside IA-32e mode or with `CR3[11:0]` non-zero, `LA57` changed
+/// or `PAE` cleared in IA-32e mode, `CET` with `CR0.WP` clear.
+pub fn cr4_refused(old: u64, new: u64, vmcb: &Vmcb, l1: Leaf, l7: Leaf) -> bool {
+    const CET: u64 = crate::cpu::cfi::CR4_CET;
+    let offered = CR4_OFFERED.iter().fold(cr4::PCE, |m, &(bit, leaf, reg, from)| {
+        let l = if leaf == 1 { l1 } else { l7 };
+        let r = [l.ebx, l.ecx, l.edx][reg as usize];
+        if r >> from & 1 != 0 { m | 1 << bit } else { m }
+    });
+    let long = vmcb.rd64(off::EFER) & efer::LMA != 0;
+    let changed = old ^ new;
+    new & !(offered & !cr4::PKE) != 0
+        || (new & cr4::PCIDE != 0 && old & cr4::PCIDE == 0 && (!long || vmcb.rd64(off::CR3) & 0xFFF != 0))
+        || (long && (changed & cr4::LA57 != 0 || new & cr4::PAE == 0))
+        || (new & CET != 0 && vmcb.rd64(off::CR0) & cr0::WP == 0)
 }
