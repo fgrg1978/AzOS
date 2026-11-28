@@ -941,7 +941,7 @@ cannot excuse itself.
 | `actuation-outside-actuation-row` | | A ring-3 row holding a motor, a PWM or GPIO write, or the buzzer, unless the table lists the row as an actuation row. |
 | `desktop-grants-no-motor` | | Any row holding a motor in a `USE_DESKTOP` image. |
 | `names-import-and-service-export` | | A row that imports names from the name server and also serves an endpoint or registers a driver. |
-| `actuation-grant-not-transferable` | | A motor, PWM, GPIO or buzzer grant that carries `TRANSFER` (`transfer = true`, or perm `"t"`). |
+| `actuation-grant-not-transferable` | | A motor, PWM, GPIO or buzzer grant that carries `DUP` or `TRANSFER` (`transfer = true`, or perm `"d"` or `"t"`). |
 | `proxy-endpoint-not-realtime` | | A row with a real-time reservation or class holding any grant on a proxy endpoint (`endpoint.rpc-*`). |
 | `proxy-endpoint-served-by-rpcsrv-only` | | A row other than `RPCSRV.ELF` serving a proxy endpoint. |
 | `msi-slot-one-device` | yes | Two rows holding one `msi.<k>` slot while driving different devices (`mmio.<selector>` and `ioport.*` grants): a vector a holder gave back is kept for its slot, so the slot's holders must share a device. Admission also refuses a topology that names more distinct `msi.<k>` slots than Kconfig `IRQ_MSI_SLOTS` (`TooManyMsiSlots`). |

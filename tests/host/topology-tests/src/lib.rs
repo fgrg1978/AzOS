@@ -6422,11 +6422,11 @@ mod neverallow_tests {
         let mut sensor = cap(CapKind::Endpoint, CapPerms::READ, b"sensor.0");
         sensor.transfer = true;
         assert_eq!(refusal(&one_row(b"kernel_task", &[sensor]), &SERVER), None);
-        // The `t` letter of `perm` is the same right as `transfer = true`; `d` alone (a
-        // copy that cannot leave the table) and `m` are not TRANSFER.
+        // Either half of `transfer = true` alone is refused: `d` mints badged copies.
         for (perms, refused) in [
+            (CapPerms::RW.union(CapPerms::DUP), true),
             (CapPerms::RW.union(CapPerms::TRANSFER), true),
-            (CapPerms::RW.union(CapPerms::DUP), false),
+            (CapPerms::RW.union(CapPerms::MAP), false),
             (CapPerms::RW, false),
         ] {
             let t = one_row(b"kernel_task", &[cap(CapKind::Endpoint, perms, b"motor.2")]);
@@ -8488,4 +8488,4 @@ const _: () = assert!(azos_drv_api::API_LEVEL == 1);
 const _: () = assert!(azos_devif::API_LEVEL == 3);
 const _: () = assert!(azos_hwbus::API_LEVEL == 2);
 const _: () = assert!(azos_idl::API_LEVEL == 1);
-const _: () = assert!(azos_topology::API_LEVEL == 6);
+const _: () = assert!(azos_topology::API_LEVEL == 7);

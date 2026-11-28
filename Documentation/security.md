@@ -176,7 +176,7 @@ than allow rules:
 | `actuation-outside-actuation-row` | A ring-3 row holding a motor, PWM or GPIO write, or the buzzer, unless it is a listed actuation row |
 | `desktop-grants-no-motor` | Any row holding a motor in a desktop image |
 | `names-import-and-service-export` | A row that imports names and also serves an endpoint or registers a driver |
-| `actuation-grant-not-transferable` | An actuator grant that carries `TRANSFER` |
+| `actuation-grant-not-transferable` | An actuator grant that carries `DUP` or `TRANSFER` |
 | `proxy-endpoint-not-realtime` | A real-time row holding a grant on a proxy endpoint (`endpoint.rpc-*`) |
 | `proxy-endpoint-served-by-rpcsrv-only` | A row other than `RPCSRV.ELF` serving a proxy endpoint |
 | `msi-slot-one-device` | Two rows holding one `msi.<k>` slot while driving different devices (`mmio.<selector>` and `ioport.*` grants): a vector a holder gave back is kept for its slot, so the slot's holders must share a device. |
