@@ -155,11 +155,14 @@ fn write_contained() -> bool {
 
 /// Not a task-hosted endpoint, and not a driver that may sleep. Neither goes to the worker: a nap there holds every ring's file entries.
 /// An expired deadline does not refuse the entry. A stop must land. The effect gate holds the effect to what is left.
+/// Deadline and label are the owner's, as `SYS_IPC_CALL` gives them; from the poller the deadline only.
 fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadline: u64, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32> {
     use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
-    let dest = match azos_sched::current_task_slot() {
-        Some((idx, tid)) if tid == owner_tid => crate::handlers::endpoint_dest_at(idx, owner_tid, ep),
-        _ => owner_dest(owner_tid, ep),
+    use crate::ipc_deadline::Chain;
+    let me = azos_sched::current_task_slot().filter(|&(_, tid)| tid == owner_tid).map(|(idx, _)| idx);
+    let dest = match me {
+        Some(idx) => crate::handlers::endpoint_dest_at(idx, owner_tid, ep),
+        None => owner_dest(owner_tid, ep),
     };
     let Some(dest) = dest else { return Err(errno(Status::CapPerms)) };
     let Some(key) = azos_ipc::endpoint::host_key(dest.owner) else { return Err(errno(Status::Unsupported)) };
@@ -176,15 +179,33 @@ fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadline
         return Err(errno(Status::Refused));
     }
 
-    let deadline = if azos_limits::IPC_DEADLINE_CHAIN { deadline } else { 0 };
-    if deadline != 0 && crate::ipc_deadline::hosted_refuse() {
-        let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
-        if deadline <= now {
-            return Err(errno(Status::Deadline));
-        }
+    let asked = if azos_limits::IPC_DEADLINE_CHAIN { deadline } else { 0 };
+    let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
+    if asked != 0 && crate::ipc_deadline::hosted_refuse() && asked <= now {
+        return Err(errno(Status::Deadline));
     }
-    let mut d = MsgDesc { version: MSG_VERSION, n_words: n as u8, deadline, ..MsgDesc::default() };
+    let mut d = MsgDesc { version: MSG_VERSION, n_words: n as u8, deadline: asked, ..MsgDesc::default() };
     d.words[..n].copy_from_slice(&req[..n]);
+    let slot = me.or_else(|| azos_sched::idx_for_tid(owner_tid)).unwrap_or(usize::MAX);
+    d.deadline = match crate::ipc_deadline::held_chain_soft(now, asked, slot, owner_tid, dest.owner, true) {
+        Ok(eff) => eff,
+        Err(Chain::Expired) => return Err(errno(Status::Deadline)),
+        Err(Chain::Over(r)) => {
+            *rep = crate::ipc_deadline::refused_desc(&d, r).words;
+            return Err(errno(Status::Admission));
+        }
+    };
+    // From the poller the owner runs elsewhere: its scope slot is not ours to swap.
+    let _scope = me.map(|_| {
+        let label = match azos_ipc::endpoint::label::outgoing(owner_tid, 0) {
+            0 => 0,
+            l => azos_caps::cap_store::with_table(owner_tid, |t| {
+                azos_ipc::endpoint::label::declassified(t, azos_abi::cap::CapHandle(ep), l)
+            })
+            .unwrap_or(l),
+        };
+        azos_ipc::endpoint::label::scope(owner_tid, label)
+    });
     let mut out = MsgDesc::default();
     crate::khost::serve_admitted(key, &who, &d, &mut out);
     for (o, w) in rep.iter_mut().zip(out.words.iter()).take(out.n_words as usize) {
@@ -221,8 +242,9 @@ fn net_send(owner_tid: u32, cap_raw: u32, data: *const u8, len: usize) -> OpResu
         crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_caps::cap::CapError::MissingPerms);
         return Err(crate::handlers::E_PERM as i32);
     }
+    // The stack bounds the send: a stream takes up to its MSS and says how much, a datagram the link cannot carry is refused.
     // SAFETY: `dispatch_sqe` bounded the window inside the ring's buffer.
-    let src = unsafe { core::slice::from_raw_parts(data, len.min(1460)) };
+    let src = unsafe { core::slice::from_raw_parts(data, len) };
     Ok(azos_net::socket::socket_send(fd, src))
 }
 
@@ -230,6 +252,9 @@ fn net_send(owner_tid: u32, cap_raw: u32, data: *const u8, len: usize) -> OpResu
 fn net_recv(owner_tid: u32, cap_raw: u32, buf: *mut u8, len: usize) -> OpResult {
     use azos_abi::cap::{CapHandle, CapPerms};
     use azos_caps::cap::{targets::Socket, Cap};
+    if len == 0 {
+        return Err(IO_ERR_INVALID_PARAM);
+    }
     let cap: Cap<Socket> = Cap::from_raw(CapHandle::from_raw(cap_raw));
     let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::READ, azos_abi::invoke::NODE_RECV)) {
         Some(Ok(fd)) => fd as i32,
@@ -239,9 +264,6 @@ fn net_recv(owner_tid: u32, cap_raw: u32, buf: *mut u8, len: usize) -> OpResult 
     if azos_net::socket_owner(fd) != Some(owner_tid) {
         crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_caps::cap::CapError::MissingPerms);
         return Err(crate::handlers::E_PERM as i32);
-    }
-    if len == 0 {
-        return Ok(-1);
     }
     // Only when no net-poll task runs, as the typed call does.
     if !azos_net::poller_running() {
@@ -358,6 +380,7 @@ fn file_io(owner_tid: u32, cap_raw: u32, write: bool, buf: *mut u8, len: usize) 
     } else {
         (CapPerms::READ, azos_abi::invoke::NODE_READ)
     };
+    let Some(ops) = crate::file_ops::file_ops() else { return Err(errno(Status::Unsupported)) };
     let cap: Cap<File> = Cap::from_raw(CapHandle::from_raw(cap_raw));
     let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, need, op)) {
 
@@ -368,7 +391,6 @@ fn file_io(owner_tid: u32, cap_raw: u32, write: bool, buf: *mut u8, len: usize) 
         Some(Err(e)) => return refuse(owner_tid, ty::FILE, e),
         None => return Err(errno(Status::Invalid)),
     };
-    let Some(ops) = crate::file_ops::file_ops() else { return Ok(-1) };
     // The owner's descriptor. `read`/`write` ask about the runner, and the poller admits every descriptor.
     let n = if write {
         // SAFETY: `dispatch_sqe` bounded `[buf, buf + len)` inside the ring's
@@ -388,6 +410,7 @@ fn file_io(owner_tid: u32, cap_raw: u32, write: bool, buf: *mut u8, len: usize) 
 fn file_fsync(owner_tid: u32, cap_raw: u32) -> azos_ipc::io_ring::OpResult64 {
     use azos_abi::cap::{CapHandle, CapPerms};
     use azos_caps::cap::{targets::File, Cap};
+    let Some(ops) = crate::file_ops::file_ops() else { return Err(errno(Status::Unsupported)) };
     let cap: Cap<File> = Cap::from_raw(CapHandle::from_raw(cap_raw));
     let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, CapPerms::NONE, azos_abi::invoke::NODE_FSYNC)) {
         Some(Ok(fd)) if azos_caps::file_cap::is_tree_resource(fd) => {
@@ -397,7 +420,6 @@ fn file_fsync(owner_tid: u32, cap_raw: u32) -> azos_ipc::io_ring::OpResult64 {
         Some(Err(e)) => return refuse(owner_tid, ty::FILE, e).map(|_| 0),
         None => return Err(errno(Status::Invalid)),
     };
-    let Some(ops) = crate::file_ops::file_ops() else { return Err(-1) };
     ops.fsync_request_as(owner_tid, fd).map_err(|e| e.clamp(i32::MIN as i64, -1) as i32)
 }
 
@@ -405,7 +427,7 @@ fn file_fsync(owner_tid: u32, cap_raw: u32) -> azos_ipc::io_ring::OpResult64 {
 fn fsync_done(ticket: u64) -> Option<i32> {
     match crate::file_ops::file_ops() {
         Some(ops) => ops.fsync_done(ticket).map(|r| r.clamp(i32::MIN as i64, 0) as i32),
-        None => Some(-1),
+        None => Some(errno(Status::Unsupported)),
     }
 }
 
@@ -519,7 +541,6 @@ fn buf_usable(owner_tid: u32, r: u32, sink: bool) -> bool {
 
 // The table keeps the bounce buffer. The ring holds a token. Orphan free runs under the ring lock, where nothing may be freed.
 
-use alloc::vec::Vec;
 use azos_drv_block::blkdev::{self, RawTicket};
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -742,7 +763,7 @@ fn block_service() -> bool {
     let (garbage, more) = {
         let mut t = PENDING.lock_irqsave();
         let p = &mut t[idx];
-        let mut garbage = Vec::new();
+        let mut garbage = crate::block_host::BilledBounce::EMPTY;
         if p.gen == gen {
             if p.orphan {
                 p.state = PState::Free;

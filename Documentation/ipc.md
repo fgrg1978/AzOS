@@ -258,8 +258,11 @@ longer does.
 **A deadline over a batch of entries.** An `OP_CALL` entry cannot carry a deadline
 of its own (the entry has no free 8 bytes), so the page does: `DEADLINE` is
 written before `sq_tail` and read once per pass, and every `OP_CALL` entry of the
-pass carries it in the descriptor its interface reads. The kernel never refuses an
-entry for it: an interface that is an effect holds it to what is left of the
+pass carries it in the descriptor its interface reads, held to the ceiling its
+owner works under as a `SYS_IPC_CALL` is (`DEADLINE` 0 takes the ceiling), also
+when the poller runs the pass; a pass the owner submits also carries its label and
+spends a declassify warrant on the endpoint, one the poller runs neither. The
+kernel never refuses an entry for it: an interface that is an effect holds it to what is left of the
 deadline (below), so the effect gate refuses what no longer fits and a stop lands.
 A refusal that has a receipt leaves it in the entry's window (word 0 the record
 id, word 1 its kind, word 2 its value, `CALL_REFUSED_WORDS`); one with none leaves
@@ -698,8 +701,8 @@ submission), `result` i32 at 8 (bytes, or a negative code), `flags` u32 at 12:
 | Opcode | Value | Meaning |
 |---|---:|---|
 | `OP_NOP` | 0 | completes with 0 |
-| `OP_NET_SEND` | 8 | queue a send on a socket handle (`WRITE`); completes `CQE_F_QUEUED` |
-| `OP_NET_RECV` | 9 | receive from a socket handle (`READ`) without waiting: the byte count, `Again` with nothing queued on a datagram socket (`0` there is an empty datagram; on a stream `0` is nothing queued), `-1` for a socket that cannot receive, `Eof` once a stream has ended |
+| `OP_NET_SEND` | 8 | queue a send on a socket handle (`WRITE`); completes `CQE_F_QUEUED` with the bytes taken: a stream takes up to the connection's MSS, a datagram longer than the link carries is refused (`-1`), never cut |
+| `OP_NET_RECV` | 9 | receive from a socket handle (`READ`) without waiting: the byte count, `Again` with nothing queued on a datagram socket (`0` there is an empty datagram; on a stream `0` is nothing queued), `-1` for a socket that cannot receive, `Invalid` for a zero-length window, `Eof` once a stream has ended |
 | `OP_BUF_REGISTER` | 10 | pin a range of a `MemObj` this task maps as registered buffer `reg`: `param0` a `Cap<Shm>` handle (`READ | WRITE | MAP`), `param1` the byte offset, `param2` the length |
 | `OP_BUF_UNREGISTER` | 11 | give back the pin of registered buffer `reg` |
 | `OP_FILE_READ` | 12 | `NODE_READ` on a file handle into a data buffer window; completes from the io_ring worker, never in the submit (Kconfig `IORING_ASYNC`) |
@@ -768,12 +771,14 @@ seccomp profile for the call the opcode stands for, the owner's Domain pledge
 mask for the same call, the capability the owner must hold, and, for a write,
 containment; it then runs through the same function its typed call runs. A
 refused entry completes with `CQE_F_REFUSED` and one of, in the order checked:
-`Unsupported` (an opcode this kernel does not execute, or an `OP_CALL` on a
-task-hosted endpoint), `Refused` (seccomp, for the call or, of an `OP_CALL`, the
-interface), `Denied` (the pledge mask), `Invalid` (an argument rejected before
-the capability check reads it), `CapPerms` (a capability the owner does not
-hold, or an op its mask omits), `Again` (a write refused by containment), or
-the typed call's own code. At most `RING_SQ_SIZE` entries run per
+`Unsupported` (an opcode this kernel does not execute), `Refused` (seccomp, for
+the call), `Denied` (the pledge mask), `Unsupported` (a file entry on a kernel
+without a file service) or `Invalid` (an argument rejected before the capability
+check reads it), `CapPerms` (a capability the owner does not hold, or an op its
+mask omits), `Again` (a write refused by containment), or the typed call's own
+code. An `OP_CALL` learns its server only from the endpoint capability, so its
+`Unsupported` (a task-hosted endpoint) and its `Refused` (seccomp for the
+interface) come after that check. At most `RING_SQ_SIZE` entries run per
 submit, and never one whose completion the CQ has no room for: `SYS_RING_ENTER`
 returns `Busy` when an entry is pending and the CQ is full, with nothing run
 and `sq_head` still naming that entry. Without a poller a pass is a submit; a

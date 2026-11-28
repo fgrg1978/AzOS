@@ -135,12 +135,43 @@ pub mod fastcall {
     }
 
     /// Stand-in for the deadline hold's move (`ep_queue::move_hold`, tested in
-    /// `tests/host/ipc-fast-tests`): the shim keeps no ceilings.
+    /// `tests/host/ipc-fast-tests`): a move carries no [`shim_hold`] ceiling.
     pub fn move_hold(_from: usize, _to: usize, _to_tid: u32, _handle: u64) {}
 
     /// Test-only: every call is answered.
     pub fn shim_answer_all() {
         SERVING.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// What [`held`] found (`azos_ipc::ep_queue::Held`).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Held {
+        None,
+        Live { handle: u64, ceiling: u64 },
+    }
+
+    /// `(slot, holder, ceiling)` of every deadline warrant a test set as held.
+    static HOLDS: std::sync::Mutex<Vec<(usize, u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Stand-in for `ep_queue::held` (tested in `tests/host/ipc-fast-tests`): the
+    /// earliest ceiling a test set for `holder` in `slot`; the handle is its row.
+    pub fn held(slot: usize, holder: u32) -> Held {
+        let v = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        v.iter()
+            .enumerate()
+            .filter(|(_, &(s, h, _))| s == slot && h == holder)
+            .min_by_key(|(_, &(_, _, c))| c)
+            .map_or(Held::None, |(i, &(_, _, ceiling))| Held::Live { handle: i as u64 + 1, ceiling })
+    }
+
+    /// Test-only: `holder` in `slot` works under a deadline warrant of `ceiling`.
+    pub fn shim_hold(slot: usize, holder: u32, ceiling: u64) {
+        HOLDS.lock().unwrap_or_else(|e| e.into_inner()).push((slot, holder, ceiling));
+    }
+
+    /// Test-only: no task holds a deadline warrant.
+    pub fn shim_unhold_all() {
+        HOLDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 

@@ -81,7 +81,10 @@ impl Drop for Scene {
 }
 
 fn ring3() -> (Scene, usize) {
-    let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
+    ring3_as(NEXT_TID.fetch_add(1, Ordering::SeqCst))
+}
+
+fn ring3_as(tid: u32) -> (Scene, usize) {
     ipc_task_pool::shim_bind(tid, SLOT);
     azos_caps::cap_store::reset(tid);
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
@@ -766,6 +769,42 @@ fn a_net_send_entry_resolves_the_owners_socket_cap_and_never_waits() {
 }
 
 
+/// The send names its own address, so the datagram comes back through loopback: what reached the wire is what the socket receives.
+#[test]
+fn net_send_never_cuts_datagrams() {
+    use azos_caps::cap::targets::Socket;
+    const UDP_HDR: usize = 8;
+    let _g = serial();
+    let (s, pt) = ring3();
+    let _f = file_scene();
+    let (cap, _va, ring) = create(pt);
+    let me = [10, 0, 2, 15];
+    azos_net::shim_fwd::arm(azos_net::shim_fwd::Fwd { ip: me, mask: [255, 255, 255, 0], ..Default::default() });
+    let mine = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, s.tid);
+    assert!(mine >= 0);
+    assert_eq!(azos_net::socket_bind(mine, &azos_net::SockAddr::v4([0; 4], 7773)), 0);
+    assert_eq!(azos_net::socket::socket_connect(mine, &azos_net::SockAddr::v4(me, 7773), 0), 0);
+    let wo = grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32) as u32;
+    let data = unsafe { &mut (*ring).data_buf };
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let mut got = vec![0u8; data.len()];
+    let empty = -(Status::Again as i32);
+
+    let (n, c) = unsafe { submit(cap, ring, sqe(OP_NET_SEND, wo, 0, 1600)) };
+    assert_eq!((n, done(c)), (1, (-1, 0)), "a datagram the link cannot carry was not refused");
+    assert_eq!(azos_net::socket_recv(mine, &mut got), empty, "a cut datagram reached the wire");
+
+    let fits = azos_net::ip::ETH_MTU - azos_net::ip::IP_HDR_MIN - UDP_HDR;
+    let (n, c) = unsafe { submit(cap, ring, sqe(OP_NET_SEND, wo, 0, fits as u32)) };
+    assert_eq!((n, done(c)), (1, (fits as i32, CQE_F_QUEUED)), "a datagram that fits was not sent whole");
+    assert_eq!(azos_net::socket_recv(mine, &mut got), fits as i32, "the datagram was cut on the way");
+    assert_eq!(got[..fits], unsafe { &(*ring).data_buf }[..fits], "the datagram's bytes changed on the way");
+    azos_net::socket_close(mine);
+}
+
+
 #[test]
 fn a_net_accept_entry_resolves_the_owners_listener_and_parks_until_a_connection() {
     use azos_caps::cap::targets::Socket;
@@ -861,11 +900,34 @@ fn a_net_recv_entry_resolves_the_owners_socket_cap_and_never_waits() {
     azos_net::shim_arm_net_poll(false);
 
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_RECV, ro, 0, 0)) };
-    assert_eq!(done(c), (-1, 0));
+    assert_eq!(done(c), (Status::Invalid.to_syscall_ret() as i32, CQE_F_REFUSED), "a receive of no bytes is a bad parameter");
     azos_net::socket_close(mine);
     azos_net::socket_close(theirs);
 }
 
+#[test]
+fn capless_refusal_precedes_lookup() {
+    use azos_caps::cap::targets::Socket;
+    let _g = serial();
+    let (s, pt) = ring3();
+    let _f = file_scene();
+    crate::file_ops::__file_ops_clear_for_tests();
+    let (cap, _va, ring) = create(pt);
+    let mine = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, s.tid);
+    assert!(mine >= 0);
+    let wo = grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32) as u32;
+
+    for h in [0xDEAD_0000, wo] {
+        let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_RECV, h, 0, 0)) };
+        assert_eq!(done(c), (Status::Invalid.to_syscall_ret() as i32, CQE_F_REFUSED), "handle {h:#x}");
+    }
+    for (op, len) in [(OP_FILE_READ, 16), (OP_FSYNC, 0)] {
+        let (_, c) = unsafe { submit(cap, ring, sqe(op, 0xDEAD_0000, 0, len)) };
+        assert_eq!(done(c), (Status::Unsupported.to_syscall_ret() as i32, CQE_F_REFUSED), "opcode {op}");
+    }
+    assert_eq!(typed_seen(), vec![], "a refusal before the lookup recorded a denial");
+    azos_net::socket_close(mine);
+}
 
 fn shm_refs(tid: u32, shm: u32) -> (u32, u32) {
     use azos_caps::cap::{targets::Shm, Cap};
@@ -1075,12 +1137,17 @@ fn polled_ring() -> (Scene, PollerScene, FileScene, u32, *mut IoRing, u32) {
 
 
 unsafe fn poll_one(ring: *mut IoRing, r: u32, e: SqEntry) -> CqEntry {
+    poll_one_as(POLLER_TID, ring, r, e)
+}
+
+/// The pass run as the task `poller`.
+unsafe fn poll_one_as(poller: u32, ring: *mut IoRing, r: u32, e: SqEntry) -> CqEntry {
     let tail = (*ring).sq_tail.load(Ordering::Acquire);
     (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = e;
     (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
     let cq = (*ring).cq_tail.load(Ordering::Acquire);
     let owner = azos_sched::current_task_tid();
-    azos_sched::set_current_task_tid(POLLER_TID);
+    azos_sched::set_current_task_tid(poller);
     let p = azos_ipc::io_ring::io_ring_sqpoll_pass(r);
     // Under `IORING_ASYNC` the poller hands a file entry to the worker, which runs it with the owner's authority.
     if azos_limits::IORING_ASYNC {
@@ -1493,6 +1560,68 @@ mod queued_blocks {
         assert_eq!((KERNEL_IORING_OPS.block_poll)(t, buf.as_ptr() as *mut u8, 512), Some(EIO), "the slot was left held");
 
         assert!(!(KERNEL_IORING_OPS.block_service)());
+        done();
+    }
+
+    /// Bounce bytes billed and not yet given back.
+    static BILLED: Mutex<u64> = Mutex::new(0);
+    /// The request whose ring goes away while the device runs it.
+    static ORPHAN_IN_WAIT: AtomicU32 = AtomicU32::new(0);
+
+    fn orphaning_probe(write: bool, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
+        (KERNEL_IORING_OPS.block_orphan)(ORPHAN_IN_WAIT.load(Ordering::SeqCst));
+        probe(write, sector, count, buf)
+    }
+
+    fn bill(_key: u32, class: u8, bytes: u64) -> bool {
+        if class == azos_caps::cap_store::KMEM_BOUNCE {
+            *BILLED.lock().unwrap_or_else(|e| e.into_inner()) += bytes;
+        }
+        true
+    }
+
+    fn unbill(_key: u32, class: u8, bytes: u64) {
+        if class == azos_caps::cap_store::KMEM_BOUNCE {
+            let mut b = BILLED.lock().unwrap_or_else(|e| e.into_inner());
+            *b = b.saturating_sub(bytes);
+        }
+    }
+
+    fn billed() -> u64 {
+        *BILLED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The hooks are process-wide: dropped, they charge nothing.
+    struct Ledger;
+    impl Drop for Ledger {
+        fn drop(&mut self) {
+            azos_caps::cap_store::set_kmem_hooks(|_, _, _| true, |_, _, _| {});
+            azos_caps::cap_store::set_kmem_atomic_hook(|_, _, _| true);
+            *BILLED.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+            ipc_task_pool::shim_kill(OWNER);
+        }
+    }
+
+    #[test]
+    fn orphaned_read_returns_bounce_bill() {
+        if !azos_limits::IORING_ASYNC { return; }
+        let _g = serial();
+        scene();
+        // A live owner, so the buffer is billed to its Domain's key, not to none.
+        ipc_task_pool::shim_bind(OWNER, 59);
+        let _l = Ledger;
+        *BILLED.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        azos_caps::cap_store::set_kmem_hooks(bill, unbill);
+        azos_caps::cap_store::set_kmem_atomic_hook(bill);
+        let buf = vec![0u8; 512];
+        let t = token(start(false, 1, &buf));
+        assert_eq!(billed(), 512, "the queued read's bounce buffer was not billed");
+        ORPHAN_IN_WAIT.store(t, Ordering::SeqCst);
+        set_blk_probe(Some(orphaning_probe));
+        drain_layer();
+        assert_eq!(device().len(), 1, "the read did not run");
+        assert_eq!(billed(), 0, "the read orphaned while it ran left its bounce buffer billed");
+        assert_eq!((KERNEL_IORING_OPS.block_poll)(t, buf.as_ptr() as *mut u8, 512), Some(EIO), "the slot was left held");
         done();
     }
 
@@ -2042,4 +2171,252 @@ fn a_poller_set_dir_on_the_kill_switch_line_is_refused_and_recorded_for_the_owne
     });
     assert!(subjects.contains(&owner), "no safety-line record names the owner: {subjects:?}");
     assert!(!subjects.contains(&POLLER_TID), "a safety-line record names the poller");
+}
+
+// A ring `OP_CALL` carries the deadline and label `SYS_IPC_CALL` would. Time stands at 0, so the time left is the deadline.
+
+const MS: u64 = 1_000_000;
+const CEILING: u64 = 50 * MS;
+
+/// `(time left of the hosted call, the commander's outgoing label)` at each effect.
+static CALL_SEEN: Mutex<Vec<(Option<u64>, u32)>> = Mutex::new(Vec::new());
+
+fn call_gate(e: &crate::motor_host::MotorEffect, op: &mut dyn FnMut() -> bool) -> bool {
+    let left = azos_sched::current_task_slot().and_then(|(slot, _)| crate::ipc_deadline::hosted_left(slot, 0));
+    CALL_SEEN.lock().unwrap_or_else(|x| x.into_inner()).push((left, azos_ipc::endpoint::label::outgoing(e.tid, 0)));
+    op();
+    true
+}
+
+fn left_seen() -> Vec<Option<u64>> {
+    core::mem::take(&mut *CALL_SEEN.lock().unwrap_or_else(|x| x.into_inner())).into_iter().map(|s| s.0).collect()
+}
+
+fn labels_seen() -> Vec<u32> {
+    core::mem::take(&mut *CALL_SEEN.lock().unwrap_or_else(|x| x.into_inner())).into_iter().map(|s| s.1).collect()
+}
+
+struct CallScene;
+impl Drop for CallScene {
+    fn drop(&mut self) {
+        azos_ipc::fastcall::shim_unhold_all();
+        azos_ipc::endpoint::label::__reset_for_tests();
+        azos_sched::shim_unbind_domains();
+        CALL_SEEN.lock().unwrap_or_else(|x| x.into_inner()).clear();
+    }
+}
+
+/// The gate is `call_gate` until both guards drop.
+fn call_scene() -> (RingGate, CallScene) {
+    CALL_SEEN.lock().unwrap_or_else(|x| x.into_inner()).clear();
+    crate::motor_host::set_effect_gate(call_gate);
+    (RingGate, CallScene)
+}
+
+/// A page without a deadline takes the ceiling of the warrant its owner works under, a later one is cut to it, an earlier one stays.
+#[test]
+fn ring_call_holds_owner_ceiling() {
+    const OWNER: u32 = 41;
+    let _g = serial();
+    let (_s, pt) = ring3_as(OWNER);
+    azos_sched::shim_bind_domain(OWNER, 7);
+    wheels();
+    let ep = grant_ep(OWNER, azos_devif::key::MOTOR, 0, CapPerms::RW, 0);
+    let (cap, _va, ring) = create(pt);
+    let _scene = call_scene();
+    let call = |deadline: u64| unsafe {
+        (*ring).deadline.store(deadline, Ordering::Release);
+        queue_call(ring, ep, 0, &[motor_speed_hdr(), 30], 1);
+        assert_eq!(done(submit_queued(cap, ring)[0]), (0, 0));
+        left_seen()
+    };
+
+    assert_eq!(call(0), vec![None], "a call with no deadline and no warrant carried one");
+    azos_ipc::fastcall::shim_hold(OWNER as usize, OWNER, CEILING);
+    assert_eq!(call(0), vec![Some(CEILING)], "the owner's ceiling did not travel with the ring call");
+    assert_eq!(call(CEILING + 30 * MS), vec![Some(CEILING)], "a deadline past the ceiling was not cut to it");
+    assert_eq!(call(CEILING - 30 * MS), vec![Some(CEILING - 30 * MS)], "a deadline before the ceiling was not kept");
+}
+
+/// The poller runs the call for the owner: the owner's warrant binds it, the poller's own does not.
+#[test]
+fn polled_call_uses_owner_ceiling() {
+    const POLLER: u32 = 42;
+    let _g = serial();
+    let (_s, _p, _f, owner, ring, r) = polled_ring();
+    azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
+    azos_sched::shim_bind_domain(owner, 7);
+    azos_sched::shim_bind_domain(POLLER, 8);
+    wheels();
+    let ep = grant_ep(owner, azos_devif::key::MOTOR, 0, CapPerms::RW, 0);
+    let _scene = call_scene();
+    let call = |deadline: u64| unsafe {
+        (*ring).deadline.store(deadline, Ordering::Release);
+        put_window(ring, 0, &[motor_speed_hdr(), 30]);
+        assert_eq!(done(poll_one_as(POLLER, ring, r, sqe(azos_ipc::io_ring::OP_CALL, ep, 0, 2))), (0, 0));
+        left_seen()
+    };
+
+    azos_ipc::fastcall::shim_hold(POLLER as usize, POLLER, CEILING / 2);
+    assert_eq!(call(0), vec![None], "the poller's warrant bound the owner's call");
+    azos_ipc::fastcall::shim_hold(owner as usize, owner, CEILING);
+    assert_eq!(call(0), vec![Some(CEILING)], "the owner's ceiling did not travel with the polled call");
+    assert_eq!(call(CEILING + 30 * MS), vec![Some(CEILING)], "a deadline past the ceiling was not cut to it");
+    assert_eq!(call(CEILING - 30 * MS), vec![Some(CEILING - 30 * MS)], "a deadline before the ceiling was not kept");
+}
+
+/// The task whose outgoing label `label_probe` records.
+static LABEL_WATCHED: AtomicU32 = AtomicU32::new(0);
+
+fn label_probe(_op: GpioOp, _pin: u32, _arg: u32) -> i32 {
+    let l = azos_ipc::endpoint::label::outgoing(LABEL_WATCHED.load(Ordering::SeqCst), 0);
+    CALL_SEEN.lock().unwrap_or_else(|x| x.into_inner()).push((None, l));
+    0
+}
+
+/// `owner` in scope AGENT as a USER principal, holding a GPIO handle that may lower AGENT once.
+fn declassify_warrant(owner: u32) -> azos_abi::cap::CapHandle {
+    use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_USER};
+    use azos_ipc::endpoint::label;
+    LABEL_WATCHED.store(owner, Ordering::SeqCst);
+    set_gpio_probe(Some(label_probe));
+    let src = grant_ep(owner, azos_devif::key::GPIO, 0, CapPerms::RW.union(CapPerms::DUP), 0);
+    let w = azos_caps::cap_store::mint_badged_issued(
+        owner,
+        azos_abi::cap::CapHandle::from_raw(src),
+        azos_devif::gpio::badge(0, 5),
+        CapPerms::READ,
+        0,
+        &azos_caps::cap::Caveats::NONE,
+        LABEL_AGENT,
+    )
+    .expect("a declassify warrant");
+    label::enter(owner, LABEL_AGENT);
+    assert!(label::set_principal(owner, 2));
+    assert_eq!(label::outgoing(owner, 0), LABEL_AGENT | LABEL_USER);
+    w
+}
+
+/// The interface runs under the owner's label less what a declassify warrant on the handle lowers; the call spends the warrant.
+#[test]
+fn ring_call_spends_declassify_warrant() {
+    use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_USER};
+    use azos_ipc::endpoint::label;
+    const OWNER: u32 = 43;
+    if !label::ENABLED || !azos_caps::cap::SLOT_EXT {
+        return;
+    }
+    let _g = serial();
+    let (_s, pt) = ring3_as(OWNER);
+    azos_sched::shim_bind_domain(OWNER, 7);
+    let _scene = call_scene();
+    let w = declassify_warrant(OWNER);
+    let (cap, _va, ring) = create(pt);
+
+    unsafe {
+        queue_call(ring, w.as_raw(), 0, &[gpio_hdr(azos_devif::GpioIdl::OP_READ)], 1);
+        assert_eq!(done(submit_queued(cap, ring)[0]), (0, 0));
+    }
+    assert_eq!(labels_seen(), vec![LABEL_USER], "the read did not run under the label the warrant lowers");
+    assert_eq!(label::outgoing(OWNER, 0), LABEL_AGENT | LABEL_USER, "the owner's scope did not come back");
+    let left = azos_caps::cap_store::with_table(OWNER, |t| t.take_declassify(w, LABEL_AGENT));
+    assert_eq!(left, Some(None), "the ring call did not spend the warrant");
+}
+
+/// From the poller the owner runs elsewhere: its scope is not swapped and its warrant is not spent.
+#[test]
+fn polled_call_keeps_owner_warrant() {
+    use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_USER};
+    use azos_ipc::endpoint::label;
+    if !label::ENABLED || !azos_caps::cap::SLOT_EXT {
+        return;
+    }
+    let _g = serial();
+    let (_s, _p, _f, owner, ring, r) = polled_ring();
+    azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
+    azos_sched::shim_bind_domain(owner, 7);
+    let _scene = call_scene();
+    let w = declassify_warrant(owner);
+
+    unsafe {
+        put_window(ring, 0, &[gpio_hdr(azos_devif::GpioIdl::OP_READ)]);
+        assert_eq!(done(poll_one(ring, r, sqe(azos_ipc::io_ring::OP_CALL, w.as_raw(), 0, 1))), (0, 0));
+    }
+    assert_eq!(labels_seen(), vec![LABEL_AGENT | LABEL_USER], "the poller swapped the owner's scope");
+    assert_eq!(label::outgoing(owner, 0), LABEL_AGENT | LABEL_USER, "the owner's scope changed");
+    let left = azos_caps::cap_store::with_table(owner, |t| t.take_declassify(w, LABEL_AGENT));
+    assert_eq!(left, Some(Some(LABEL_AGENT)), "the poller spent the owner's warrant");
+}
+
+/// A spent warrant does not stop the effect it was spent for: the drive lands under
+/// the lowered label and the warrant is spent once. The capability keeps its device's
+/// generation, as `kernel_endpoint_cap` stamps it.
+#[test]
+fn declassified_drive_spends_once() {
+    use azos_abi::ipc_msg::LABEL_AGENT;
+    use azos_caps::cap::{caveat, ty, Caveat, Caveats, Warrant};
+    use azos_ipc::endpoint::label;
+    const OWNER: u32 = 44;
+    if !label::ENABLED || !azos_caps::cap::SLOT_EXT {
+        return;
+    }
+    let _g = serial();
+    let (_s, pt) = ring3_as(OWNER);
+    azos_sched::shim_bind_domain(OWNER, 7);
+    wheels();
+    let _scene = call_scene();
+    let wheel = azos_ipc::endpoint::kernel_endpoint_cap(OWNER, CapPerms::RW, azos_devif::key::MOTOR, 1).expect("grant").raw();
+    let w = azos_caps::cap_store::with_table(OWNER, |t| {
+        let (_, perms, res) = t.peek_raw(wheel).expect("live");
+        let ext = t.ext_of(wheel).expect("live");
+        let caveats = Caveats::NONE.with(Caveat::new(caveat::DECLASSIFY, LABEL_AGENT as u64)).expect("a known kind");
+        t.grant_warranted(ty::ENDPOINT, perms, res, ext, Warrant { caveats, ..Warrant::ROOT }).expect("a slot")
+    })
+    .expect("a table");
+    let (cap, _va, ring) = create(pt);
+    label::enter(OWNER, LABEL_AGENT);
+    let before = azos_decision::total();
+
+    unsafe {
+        queue_call(ring, w.as_raw(), 0, &[motor_speed_hdr(), 30], 1);
+        assert_eq!(done(submit_queued(cap, ring)[0]), (0, 0));
+        assert_eq!(window(ring, 0)[1], azos_devif::outcome::OK as u64, "the drive was refused");
+    }
+    assert_eq!(pwm_calls(), vec![(PwmOp::SetDutyPct, CH[1], 30)], "the drive did not reach the wheel");
+    assert_eq!(labels_seen(), vec![0], "the drive did not run under the lowered label");
+    let left = azos_caps::cap_store::with_table(OWNER, |t| t.take_declassify(w, LABEL_AGENT));
+    assert_eq!(left, Some(None), "the drive did not spend the warrant");
+    let spends = (before + 1..=azos_decision::total())
+        .filter_map(azos_decision::get)
+        .filter(|r| r.rule == azos_decision::Rule::Declassify as u8 && r.n[2] == w.0 as u64)
+        .count();
+    assert_eq!(spends, 1, "the warrant was not spent exactly once");
+}
+
+/// An image without a file service: a file entry is `Unsupported`, as is an fsync whose service went away.
+#[test]
+fn file_entry_without_service_unsupported() {
+    use azos_caps::cap::targets::File;
+    let _g = serial();
+    let (s, pt) = ring3();
+    let f = file_scene();
+    let (cap, _va, ring) = create(pt);
+    let rw = grant::<File>(s.tid, CapPerms::RW, 3) as u32;
+    let enosys = (Status::Unsupported.to_syscall_ret() as i32, CQE_F_REFUSED);
+
+    let (n, _) = unsafe { submit(cap, ring, sqe(OP_FSYNC, rw, 0, 0)) };
+    assert_eq!(n, 0, "the fsync completed before its flush");
+    let cq = unsafe { (*ring).cq_tail.load(Ordering::Acquire) };
+    drop(f);
+    azos_ipc::io_ring::io_ring_flush_posted();
+    let c = unsafe { (*ring).cq_entries[cq as usize % RING_CQ_SIZE] };
+    assert_eq!(unsafe { (*ring).cq_tail.load(Ordering::Acquire) }, cq.wrapping_add(1), "the flush posted nothing");
+    assert_eq!(c.result, Status::Unsupported.to_syscall_ret() as i32, "an fsync whose service went away");
+
+    for op in [OP_FILE_READ, OP_FILE_WRITE] {
+        let (_, c) = unsafe { submit(cap, ring, sqe(op, rw, 0, 8)) };
+        assert_eq!(done(c), enosys, "op {op} with no file service");
+    }
+    let (n, c) = unsafe { submit(cap, ring, sqe(OP_FSYNC, rw, 0, 0)) };
+    assert_eq!((n, done(c)), (1, enosys), "an fsync with no file service");
 }
