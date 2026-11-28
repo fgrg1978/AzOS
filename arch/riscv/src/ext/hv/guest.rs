@@ -160,13 +160,14 @@ pub trait Hart {
 /// The guest instruction at `pc`: 16 bits, or 32 when the low two say so.
 fn fetch_insn<H: Hart>(h: &mut H, pc: u64, hstatus: u64) -> Option<u32> {
     // SAFETY: the guest has just exited, so its translation is still loaded.
-    let lo = u32::from(unsafe { h.fetch16(pc, hstatus) }?);
-    if lo & 3 != 3 {
-        return Some(lo);
+    unsafe {
+        let lo = u32::from(h.fetch16(pc, hstatus)?);
+        if lo & 3 != 3 {
+            return Some(lo);
+        }
+        let hi = u32::from(h.fetch16(pc.checked_add(2)?, hstatus)?);
+        Some(lo | hi << 16)
     }
-    // SAFETY: as above.
-    let hi = u32::from(unsafe { h.fetch16(pc.checked_add(2)?, hstatus) }?);
-    Some(lo | hi << 16)
 }
 
 /// A hart may leave `htinst` (load or store faults) or `stval` (virtual-instruction traps) at 0: the instruction is read back from the guest.

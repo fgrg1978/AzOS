@@ -14,7 +14,7 @@
 arch/aarch64	238	53	1	10	0	76
 arch/api	48	22	1	1	0	50
 arch/facade	0	0	0	0	1	0
-arch/riscv	204	50	0	6	0	91
+arch/riscv	200	46	0	6	0	91
 arch/x86_64	177	22	5	14	0	57
 crates/core/abi	3	2	0	0	0	16
 crates/core/accel	1	0	0	0	0	-

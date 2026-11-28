@@ -14,6 +14,7 @@ const UNIT_FIELDS: usize = SSTATUS_VS_MASK | crate::user_fp::SSTATUS_FS_MASK as 
 #[inline(always)]
 pub fn rdcycle() -> u64 {
     let c: u64;
+    // SAFETY: reads a counter CSR; touches no memory.
     unsafe { asm!("rdcycle {0}", out(reg) c, options(nomem, nostack)) }
     c
 }
@@ -57,6 +58,7 @@ fn dot(_: &VectorFpAccess, a: &[f32], b: &[f32]) -> f32 {
     let bp  = b.as_ptr() as usize;
     let rem = n;
 
+    // SAFETY: `VectorFpAccess` turned V and F on; the loads stay inside `a` and `b` (`n` elements), the store writes `result_bits`.
     unsafe {
         asm!(
             ".option arch, +v, +f, +d",
@@ -168,6 +170,7 @@ impl VectorAccess {
         // Initial is the low bit of each field.
         let initial = fields & (fields >> 1);
         let prev: usize;
+        // SAFETY: only moves Off VS/FS fields to Initial; the guard turns them Off again.
         unsafe {
             asm!("csrrs {0}, sstatus, {1}", out(reg) prev, in(reg) initial, options(nostack));
         }
@@ -180,6 +183,7 @@ impl VectorAccess {
     #[inline(always)]
     fn hand_over(self, state: usize) {
         core::mem::forget(self);
+        // SAFETY: sets VS/FS to the incoming task's saved fields, or Off when nothing was restored.
         unsafe {
             asm!("csrc sstatus, {0}", "csrs sstatus, {1}", in(reg) UNIT_FIELDS, in(reg) state, options(nostack));
         }
@@ -188,15 +192,19 @@ impl VectorAccess {
     #[inline(always)]
     fn vlenb(&self) -> usize {
         let v: usize;
+        // SAFETY: `self` proves VS is on; vlenb is a read-only CSR.
         unsafe {
             asm!(".option arch, +v", "csrr {0}, vlenb", out(reg) v, options(nomem, nostack));
         }
         v
     }
 
-    /// Whole-register moves ignore `vl`/`vtype` and honour `vstart`.
+    /// Whole-register moves ignore `vl`/`vtype` and honour `vstart`. No-op while the width is unchecked.
     #[inline(always)]
-    unsafe fn store_vregs(&self, base: *mut u8, stride: usize) {
+    fn store_vregs(&self, buf: &mut [u8; VREGS_BYTES]) {
+        let stride = vlen_bytes() * 8;
+        if stride == 0 { return; }
+        // SAFETY: VS is on; vlen_bytes <= MAX_VLEN_BYTES and a hart of another vlenb stays offline (vlen_commitment), so 4 * stride bytes fit in `buf`.
         unsafe {
             asm!(
                 ".option arch, +v",
@@ -207,7 +215,7 @@ impl VectorAccess {
                 "vs8r.v v16, ({t})",
                 "add    {t}, {t}, {stride}",
                 "vs8r.v v24, ({t})",
-                b      = in(reg)  base,
+                b      = in(reg)  buf.as_mut_ptr(),
                 t      = out(reg) _,
                 stride = in(reg)  stride,
             );
@@ -215,7 +223,10 @@ impl VectorAccess {
     }
 
     #[inline(always)]
-    unsafe fn load_vregs(&self, base: *const u8, stride: usize) {
+    fn load_vregs(&self, buf: &[u8; VREGS_BYTES]) {
+        let stride = vlen_bytes() * 8;
+        if stride == 0 { return; }
+        // SAFETY: as `store_vregs`; the loads only read `buf`.
         unsafe {
             asm!(
                 ".option arch, +v",
@@ -226,7 +237,7 @@ impl VectorAccess {
                 "vl8r.v v16, ({t})",
                 "add    {t}, {t}, {stride}",
                 "vl8r.v v24, ({t})",
-                b      = in(reg) base,
+                b      = in(reg) buf.as_ptr(),
                 t      = out(reg) _,
                 stride = in(reg) stride,
             );
@@ -238,6 +249,7 @@ impl VectorAccess {
 impl Drop for VectorAccess {
     #[inline(always)]
     fn drop(&mut self) {
+        // SAFETY: clears only the fields `with` found Off.
         unsafe {
             asm!("csrc sstatus, {0}", in(reg) self.off, options(nostack));
         }
@@ -259,6 +271,7 @@ impl VectorFpAccess {
             return None;
         }
         let on = VectorAccess::with(UNIT_FIELDS).0;
+        // SAFETY: FS is on and no task's F state is live on this hart (checked above).
         unsafe {
             asm!(".option arch, +f", "csrw fcsr, zero", options(nostack));
         }
@@ -322,8 +335,7 @@ fn vlen_bytes() -> usize {
 /// The context switch's vector half. The first switch on a hart passes `usize::MAX` as `old_slot`.
 ///
 /// # Safety
-/// `Task.stack_idx` and `Task.tid` of each, from `context_switch_rvv.S`
-/// (`offset_of!`, not a literal).
+/// Only from `context_switch_rvv.S`, with each task's `stack_idx` and `tid`; no other hart touches either slot meanwhile.
 #[cfg(feature = "rvv")]
 #[no_mangle]
 pub unsafe extern "C" fn rvv_ctx_switch(old_slot: usize, old_tid: u32, new_slot: usize, new_tid: u32) {
@@ -331,18 +343,19 @@ pub unsafe extern "C" fn rvv_ctx_switch(old_slot: usize, old_tid: u32, new_slot:
     if vlenb == 0 { return; }
     let (on, prev) = VectorAccess::with(SSTATUS_VS_MASK);
     let mut next = 0;
+    // SAFETY: `vec_state` bounds the slot and the caller owns both slots, so each `&mut` is unique.
     unsafe {
-        if let Some(s) = vec_state(old_slot) {
-            (*s).tid = old_tid as u64;
-            (*s).sstatus = (prev & UNIT_FIELDS) as u64;
+        if let Some(s) = vec_state(old_slot).map(|s| &mut *s) {
+            s.tid = old_tid as u64;
+            s.sstatus = (prev & UNIT_FIELDS) as u64;
             if prev & SSTATUS_VS_MASK == SSTATUS_VS_MASK {
-                rvv_ctx_save(&on, s, vlenb);
+                rvv_ctx_save(&on, s);
             }
         }
-        if let Some(s) = vec_state(new_slot).filter(|&s| (*s).tid == new_tid as u64) {
-            next = (*s).sstatus as usize;
+        if let Some(s) = vec_state(new_slot).map(|s| &*s).filter(|s| s.tid == new_tid as u64) {
+            next = s.sstatus as usize;
             if next & SSTATUS_VS_CLEAN != 0 {
-                rvv_ctx_restore(&on, s, vlenb);
+                rvv_ctx_restore(&on, s);
                 next = next & !SSTATUS_VS_MASK | SSTATUS_VS_CLEAN;
             }
         }
@@ -352,14 +365,15 @@ pub unsafe extern "C" fn rvv_ctx_switch(old_slot: usize, old_tid: u32, new_slot:
 
 #[cfg(feature = "rvv")]
 fn vec_state(slot: usize) -> Option<*mut VecState> {
-    (slot < azos_limits::MAX_TASKS).then(|| unsafe { &raw mut VEC_STATES[slot] })
+    (slot < azos_limits::MAX_TASKS).then(|| (&raw mut VEC_STATES).cast::<VecState>().wrapping_add(slot))
 }
 
 /// `vstart` is read and zeroed first: the stores would skip the elements
 /// below it and then reset it.
 #[cfg(feature = "rvv")]
-unsafe fn rvv_ctx_save(on: &VectorAccess, s: *mut VecState, vlenb: usize) {
+fn rvv_ctx_save(on: &VectorAccess, s: &mut VecState) {
     let (vl, vtype, vstart, vcsr): (u64, u64, u64, u64);
+    // SAFETY: `on` proves VS is on; reads vector CSRs and zeroes vstart, no memory.
     unsafe {
         asm!(
             ".option arch, +v",
@@ -374,24 +388,23 @@ unsafe fn rvv_ctx_save(on: &VectorAccess, s: *mut VecState, vlenb: usize) {
             vcsr   = out(reg) vcsr,
             options(nostack),
         );
-        on.store_vregs((&raw mut (*s).vregs).cast(), vlenb * 8);
-        (*s).vl = vl;
-        (*s).vtype = vtype;
-        (*s).vstart = vstart;
-        (*s).vcsr = vcsr;
     }
+    on.store_vregs(&mut s.vregs);
+    s.vl = vl;
+    s.vtype = vtype;
+    s.vstart = vstart;
+    s.vcsr = vcsr;
 }
 
 /// `vstart` last: every vector instruction, `vsetvl` included, resets it.
 #[cfg(feature = "rvv")]
-unsafe fn rvv_ctx_restore(on: &VectorAccess, s: *mut VecState, vlenb: usize) {
+fn rvv_ctx_restore(on: &VectorAccess, s: &VecState) {
+    // SAFETY: `on` proves VS is on; the asm writes vector CSRs only, rd = x0 writes no GPR.
     unsafe {
-        let (vl, vtype, vstart, vcsr) = ((*s).vl, (*s).vtype, (*s).vstart, (*s).vcsr);
-        // rd = x0: set vl/vtype, write no GPR.
         asm!(".option arch, +v", "vsetvl zero, {vl}, {vtype}", "csrw vcsr, {vcsr}",
-             vl = in(reg) vl, vtype = in(reg) vtype, vcsr = in(reg) vcsr, options(nostack));
-        on.load_vregs((&raw const (*s).vregs).cast(), vlenb * 8);
-        asm!(".option arch, +v", "csrw vstart, {0}", in(reg) vstart, options(nostack));
+             vl = in(reg) s.vl, vtype = in(reg) s.vtype, vcsr = in(reg) s.vcsr, options(nostack));
+        on.load_vregs(&s.vregs);
+        asm!(".option arch, +v", "csrw vstart, {0}", in(reg) s.vstart, options(nostack));
     }
 }
 
@@ -400,10 +413,13 @@ unsafe fn rvv_ctx_restore(on: &VectorAccess, s: *mut VecState, vlenb: usize) {
 
 #[cfg(feature = "rvv")]
 pub fn probe_fill_pattern(on: &VectorAccess, pattern: u8) {
-    let vlenb = vlen_bytes();
-    if vlenb == 0 { return; }
-    let buf = [pattern; VREGS_BYTES];
-    unsafe { on.load_vregs(buf.as_ptr(), vlenb * 8) };
+    on.load_vregs(&probe_bytes(pattern, vlen_bytes()));
+}
+
+/// Each register gets its own byte, so a wrong stride or order shows too.
+#[cfg(feature = "rvv")]
+fn probe_bytes(pattern: u8, vlenb: usize) -> [u8; VREGS_BYTES] {
+    core::array::from_fn(|i| pattern ^ (i / vlenb.max(1)) as u8)
 }
 
 #[cfg(feature = "rvv")]
@@ -411,9 +427,9 @@ pub fn probe_check_pattern(on: &VectorAccess, pattern: u8) -> bool {
     let vlenb = vlen_bytes();
     if vlenb == 0 { return true; }
     let mut buf = [0u8; VREGS_BYTES];
-    unsafe { on.store_vregs(buf.as_mut_ptr(), vlenb * 8) };
+    on.store_vregs(&mut buf);
     // The tail out to MAX_VLEN_BYTES was not written.
-    buf[..32 * vlenb].iter().all(|&byte| byte == pattern)
+    buf[..32 * vlenb] == probe_bytes(pattern, vlenb)[..32 * vlenb]
 }
 
 #[cfg(feature = "rvv")]
