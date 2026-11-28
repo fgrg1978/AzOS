@@ -57,7 +57,8 @@ fn lean_sysret_shares_checked_iretq() {
     assert_eq!(ret[ret.len() - 1], "jmp iret_user_tail", "{ret:?}");
 }
 
-/// NMI and #MC return through `ist_common`: a return to ring 3 clears the CPU buffers like the other exits.
+/// NMI and #MC return through `ist_common`: every return clears the CPU buffers, whatever it interrupted
+/// (an NMI between a normal exit's clear and its `sysret` returns to the kernel, then to ring 3 with refilled buffers).
 #[test]
 fn ist_return_ring3_runs_verw() {
     let asm = code(TRAP, "//");
@@ -65,7 +66,7 @@ fn ist_return_ring3_runs_verw() {
     let end = ist.iter().rposition(|l| l == "iretq").expect("ist_common's iretq");
     let verw = at(&ist, "VERW_ON_EXIT");
     assert!(verw < end, "VERW after the last step before iretq: {ist:?}");
-    assert!(at(&ist, "testb $3, 8(%rsp)") < verw, "VERW must be limited to a ring-3 frame: {ist:?}");
+    assert!(!ist.iter().any(|l| l.starts_with("testb")), "VERW must not be limited to a ring-3 frame: {ist:?}");
     assert!(at(&ist, "addq $TF_RIP, %rsp") < verw, "{ist:?}");
 }
 

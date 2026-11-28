@@ -349,12 +349,7 @@ ist_common:
     wrmsr
     RESTORE_REGS
     addq $TF_RIP, %rsp
-.if MIT_VERW
-    testb $3, 8(%rsp)                // the frame's CS: back to ring 3?
-    jz 1f
     VERW_ON_EXIT
-1:
-.endif
     iretq
 
 // `syscall` left RIP in RCX and RFLAGS in R11, cleared IF via FMASK, and did not switch stacks.

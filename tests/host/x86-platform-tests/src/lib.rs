@@ -41,6 +41,9 @@ mod mce;
 mod mce_tests;
 
 #[cfg(test)]
+mod entry_exit_tests;
+
+#[cfg(test)]
 mod limine_tests;
 
 #[cfg(test)]
