@@ -575,6 +575,14 @@ if [ "$lints" = 1 ]; then
         echo FAIL; fail=1
         printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'
     fi
+    printf "  %-26s" "unsafe location..."
+    if out="$(python3 tools/lint/unsafe_location.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/unsafe_location.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,10p | sed 's/^/      /'
+    fi
 fi
 
 # Every preset expands on every ISA (tools/lint/check_presets.py, about 3 s).

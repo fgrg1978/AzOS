@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Unsafe core (tools/lint/unsafe_location.py): the only modules that may carry
+# unsafe code, each behind a safe API. MAINTAINERS.tsv glob syntax; every
+# matched file with unsafe must be owned by AREA.
+# glob	area	reason
+arch/aarch64/src/**	arch-aarch64	ISA layer: asm, system registers, MMU, interrupt controller MMIO
+arch/riscv/src/**	arch-riscv64	ISA layer: asm, CSRs, SBI, MMU, interrupt controller MMIO
+arch/x86_64/src/**	arch-x86_64	ISA layer: asm, MSRs, port I/O, MMU, APIC
+arch/api/src/mmio.rs	arch-hal	volatile MMIO accessors
+kernel/src/entry/aarch64/**	arch-aarch64	trap, boot and secondary-CPU entry
+kernel/src/entry/riscv64/**	arch-riscv64	trap, boot and secondary-CPU entry
+kernel/src/entry/x86_64/**	arch-x86_64	trap, boot and secondary-CPU entry
+crates/core/mm/src/{pt,vmm_walk,vmm_boot}.rs	mm	page-table entries, walks and boot mappings
+crates/core/mm/src/{frame,pmm}.rs	mm	physical frames and the physical window
+crates/core/mm/src/{kheap,slab}.rs	mm	kernel allocators behind GlobalAlloc
+crates/core/mm/src/uaccess.rs	mm	fault-guarded copies across the user boundary
+crates/core/mm/src/text_poke.rs	mm	kernel text patching
+crates/core/mm/src/kasan.rs	mm	shadow memory and the compiler sanitizer hooks
+crates/core/sync/src/{spinlock,qspinlock,kmutex,once_obj,claim,scope,qsbr}.rs	sched	lock, once, claim and RCU primitives
+crates/drivers/dma/src/{cache,order}.rs	pci-virtio	DMA cache maintenance and ordering
+crates/drivers/virtio/src/virtio/{mod,pci,kit_dma}.rs	pci-virtio	virtqueue, transport MMIO and DMA buffers
+crates/core/libsys/src/rv32.rs	userspace	syscall instructions
+crates/core/stdrt/src/{sys,start}.rs	userspace	syscall instructions and process entry
+crates/core/ktest/src/lib.rs	records	ktest harness

@@ -103,7 +103,7 @@ userspace/tests/mempress/**	mm
 tools/gate/reclaim_row.py	mm
 userspace/lib/ualloc/**	mm
 tests/host/ualloc-tests/**	mm
-tools/lint/unsafe_budget.*	mm
+tools/lint/unsafe_{budget,core,debt,location}.*	mm
 # sched
 crates/core/{sched,sched-core,sync,percpu}/**	sched
 kernel/src/boot/{sched_init,smp,sched_ktests,freezer_ktests,percpu,sysimage}.rs	sched

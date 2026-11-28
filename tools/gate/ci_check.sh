@@ -2962,20 +2962,6 @@ else
     bad; printf '%s\n' "$na_out" | sed -n 1,12p | sed 's/^/      /'
 fi
 
-# Unsafe budget (tools/lint/unsafe_budget.py): unsafe blocks, fns, impls and
-# attributes per crate, tests excluded, whether the crate forbids unsafe code,
-# and each kernel crate's share of code lines in files with unsafe, against
-# tools/lint/unsafe_budget.tsv. A crate that grows, or shrinks, or loses its forbid,
-# or a share that rises, without the baseline moving in the same commit fails.
-# The row also runs the tool's own canaries (`--self-test`).
-printf "  %-26s" "unsafe budget..."
-if ub_out="$(python3 "${REPO_ROOT}/tools/lint/unsafe_budget.py" --self-test 2>&1)" \
-   && ub_out="$(python3 "${REPO_ROOT}/tools/lint/unsafe_budget.py" 2>&1)"; then
-    ok
-else
-    bad; printf '%s\n' "$ub_out" | sed -n 1,10p | sed 's/^/      /'
-fi
-
 # Every row's key has a line in tools/gate/gate_rows.tsv (its tier and the paths it
 # depends on, for `make check1`), and no line names a row that is gone. A
 # row's deps cover what it demonstrably reads (gate_rows.py --check-deps: its
@@ -17774,9 +17760,9 @@ fi; ci_row_end
 # The n0 tier's lints (tools/gate/gate_tier.sh lints: output dir, boot sequence,
 # facade, trap layer, arch layout, docs, tools layout, OTA sender, requirement
 # trace, config index, kernel consts export, Zbc CRC constants, claims
-# scanner, gate rows manifest, board manifest, Kconfig, unsafe budget, presets,
-# conflict markers, SPDX, feature matrix, `make help`, cargo deny), from the one
-# list `make check0` runs, so the full gate cannot pass a tree n0 refuses.
+# scanner, gate rows manifest, board manifest, Kconfig, unsafe budget and
+# location, presets, conflict markers, SPDX, feature matrix, `make help`, cargo
+# deny), from the one list `make check0` runs, so the full gate cannot pass a tree n0 refuses.
 if ci_row_begin "n0 lints"; then
 printf "  %-26s" "n0 lints..."
 if n0l_out="$(bash "${REPO_ROOT}/tools/gate/gate_tier.sh" lints 2>&1)"; then ok
