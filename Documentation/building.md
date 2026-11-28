@@ -278,7 +278,7 @@ same registry serves ring 3 through `#[azos::test]` ([sdk.md](sdk.md)).
 ## Check tiers
 
 Source: `mk/lints.mk`, `tools/gate/gate_tier.sh`, `tools/gate/ci_check.sh`, `tools/gate/check_fast.sh`,
-`tools/gate/gate_rows.tsv`, `tools/gate/rows_for_diff.py`.
+`tools/gate/gate_rows.tsv`, `tools/gate/rows_for_diff.py`, `tools/test/main_baseline.sh`.
 
 | Tier | Command | What it runs |
 |---|---|---|
@@ -288,6 +288,7 @@ Source: `mk/lints.mk`, `tools/gate/gate_tier.sh`, `tools/gate/ci_check.sh`, `too
 | Fronts' check | `make check-fast` | Per ISA: one ktest boot, one boot of the same kernel with every composable runtime canary armed, and one userspace boot (the ABI conformance checks) |
 | Full | `make ci` | `tools/gate/ci_check.sh`: every feature combination built with zero warnings, every host suite, every lint, and every QEMU scenario |
 | Full, with the companion | `make ci-full` | The kernel builds, then the optional companion peer's tests and the protocol sync check (`tools/gate/ci_full.sh`). The companion repo is an optional client: those two steps run when it is found (`AZOS_COMPANION_DIR`, else the sibling of the checkout) and print one skip line otherwise; `COMPANION=1` makes its absence a failure, `COMPANION=0` leaves it out. `make ci` skips the rows that boot against a companion peer the same way |
+| Host baseline | `make host-baseline [REV=<rev>] [OTHER=<rev>] [CELL=tier]` (`tools/test/main_baseline.sh`) | Every host suite, with default features and with each feature set the full gate runs whole, in a scratch worktree of `REV` (default `main`): the status of each test in `results.tsv` and the tests that failed or did not build, by owning area, in `reds.txt`; an existing `results.tsv` is reused. `OTHER` lists those that are new or gone against `REV` and fails on a new one; `CELL=tier` builds with the configuration of `tools/gate/gate_tier.sh` |
 | Presets | `make check-presets` | Every preset expands on every ISA ([config.md](config.md)) |
 | Topology rules | `make check-neverallow` | No preset's, defconfig's or the MCU kernel's topology breaks a `neverallow` rule |
 
