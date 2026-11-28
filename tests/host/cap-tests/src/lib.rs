@@ -297,6 +297,51 @@ mod cap_store_tests {
         assert!(cap_store::move_cap(a.tid, b.tid, src2.raw(), None).is_ok(), "TRANSFER held: the move succeeds");
     }
 
+    /// Canary: the old sweep (no `SWEEPING` mark), or no source re-check in `grant_like_between`; a copy survives the wrap.
+    #[test]
+    fn a_capability_moved_behind_a_wrap_sweep_does_not_survive_it() {
+        use crate::cap::{objref::PORT, ty};
+        let _g = guard();
+        let (a, b) = (fresh_task(), fresh_task());
+        let wrapped = PORT.pack(3, PORT.gen_max());
+        let beside = PORT.pack(4, 1);
+        let _made: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW, beside).unwrap();
+        let moved: Cap<Port> = cap_store::grant(b.tid, CapPerms::RW_DELEGATE, wrapped).unwrap();
+        let sent: Cap<Port> = cap_store::grant(b.tid, CapPerms::RW_DELEGATE, wrapped).unwrap();
+        let forked: Cap<Port> = cap_store::grant(b.tid, CapPerms::RW_DELEGATE, wrapped).unwrap();
+        let live: Cap<Port> = cap_store::grant(b.tid, CapPerms::RW_DELEGATE, beside).unwrap();
+        let swept_first = cap_store::table_slot(a.tid).unwrap();
+        assert!(swept_first < cap_store::table_slot(b.tid).unwrap(), "the sweep reaches the receiver first");
+        let mut during = None;
+        cap_store::revoke_index_between(ty::PORT, 3, |i| {
+            if i == swept_first {
+                let mut out = [CapHandle(0); 1];
+                during = Some((
+                    cap_store::move_cap(b.tid, a.tid, moved.raw(), None),
+                    cap_store::move_caps(b.tid, a.tid, &[CapXfer::new(sent.raw(), false)], true, &mut out),
+                    cap_store::move_cap(b.tid, a.tid, live.raw(), None),
+                    cap_store::grant_like(b.tid, forked.raw(), a.tid, wrapped),
+                ));
+            }
+        });
+        let at_wrapped = |tid| cap_store::read_table(tid, |t| t.lookup(ty::PORT, 3)).flatten();
+        assert_eq!(at_wrapped(a.tid), None, "a capability landed in a table the sweep had passed");
+        assert_eq!(at_wrapped(b.tid), None);
+        let (mv, msg, other, fork) = during.expect("the sweep visited the receiver");
+        assert_eq!(mv, Err(CapError::Stale), "a move of a swept index");
+        assert_eq!(msg, Err(CapError::Stale), "an IPC message move of a swept index");
+        assert_eq!(fork, None, "a fork copy of a swept index");
+        let other = Cap::<Port>::from_raw(other.expect("another index moves during the sweep"));
+        assert_eq!(cap_store::get(a.tid, other, CapPerms::READ), Ok(beside));
+
+        let forked: Cap<Port> = cap_store::grant(b.tid, CapPerms::RW_DELEGATE, wrapped).unwrap();
+        let copy = cap_store::grant_like_between(b.tid, forked.raw(), a.tid, wrapped, || {
+            cap_store::revoke_index_in_every_table(ty::PORT, 3);
+        });
+        assert_eq!(at_wrapped(a.tid), None, "a fork copy read before a whole sweep landed after it");
+        assert_eq!(copy, None);
+    }
+
 
 
     use crate::cap::targets::Endpoint;

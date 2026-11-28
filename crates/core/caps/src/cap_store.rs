@@ -1062,7 +1062,8 @@ pub fn grant_op_masked<T: CapTarget>(
 /// copy whose parent was revoked while it was being made, or a full table. The
 /// two locks are never held together, so the parent is looked at again once
 /// the copy is installed: a revoke that finished before the install has swept
-/// every table without the copy in it, and one that starts after finds it.
+/// every table without the copy in it, and one that starts after finds it. A
+/// copy naming an index a wrap sweep is walking, or whose packed source is gone once it is installed, is refused.
 pub fn grant_like(from: u32, handle: CapHandle, to: u32, resource: u32) -> Option<CapHandle> {
     grant_like_between(from, handle, to, resource, || {})
 }
@@ -1072,12 +1073,12 @@ pub fn grant_like(from: u32, handle: CapHandle, to: u32, resource: u32) -> Optio
 /// (host test `a_fork_copy_made_across_a_revoke_is_not_kept`).
 #[doc(hidden)]
 pub fn grant_like_between(from: u32, handle: CapHandle, to: u32, resource: u32, between: impl FnOnce()) -> Option<CapHandle> {
-    let (kind, perms, warrant, ext) = with_table(from, |t| {
+    let (kind, perms, held, warrant, ext) = with_table(from, |t| {
         if t.is_void(handle) {
             return None;
         }
-        let (kind, perms, _) = t.peek_raw(handle)?;
-        Some((kind, perms, t.warrant_of(handle)?, t.ext_of(handle)?))
+        let (kind, perms, held) = t.peek_raw(handle)?;
+        Some((kind, perms, held, t.warrant_of(handle)?, t.ext_of(handle)?))
     })
     .flatten()?;
     // A quota is not inherited across a fork: the copy would count on its own
@@ -1096,8 +1097,19 @@ pub fn grant_like_between(from: u32, handle: CapHandle, to: u32, resource: u32, 
         return None;
     }
     between();
-    let copy = with_table(to, |t| t.grant_warranted(kind, perms, resource, ext, warrant)).flatten()?;
-    if !cfg!(feature = "fork-revoke-canary") && warrant.parent != 0 && warrant_step(warrant.parent).is_none() {
+    // Under the receiver's lock, as a move: a wrap sweep that passed `to` already marked the index.
+    let copy = with_table(to, |t| {
+        if crate::cap::objref::being_swept(kind, resource) {
+            return None;
+        }
+        t.grant_warranted(kind, perms, resource, ext, warrant)
+    })
+    .flatten()?;
+    let revoked = !cfg!(feature = "fork-revoke-canary") && warrant.parent != 0 && warrant_step(warrant.parent).is_none();
+    // A whole wrap sweep can run between the read and the insert: then the source is gone.
+    let swept = crate::cap::objref::is_packed_kind(kind)
+        && with_table(from, |t| t.peek_raw(handle).map(|(k, _, r)| (k, r))).flatten() != Some((kind, held));
+    if revoked || swept {
         with_table(to, |t| t.delete_raw(copy));
         return None;
     }
@@ -1323,6 +1335,9 @@ fn move_locked(
     rights: Option<CapPerms>,
 ) -> Result<(CapHandle, Option<(crate::cap::CapType, u32)>), CapError> {
     let (kind, perms, resource) = sender.peek_raw(handle).ok_or(CapError::Stale)?;
+    if crate::cap::objref::being_swept(kind, resource) {
+        return Err(CapError::Stale);
+    }
     // A capability past its deadline, or whose ancestor was revoked, moves no further.
     if sender.is_void(handle) {
         return Err(CapError::Revoked);
@@ -1470,9 +1485,23 @@ pub fn close(tid: u32, handle: CapHandle, kind: crate::cap::CapType) -> Option<C
 /// this touches no [`OWNER`] claim. One table lock at a time; the caller
 /// holds no pool lock. Once per generation wrap of one pool slot.
 pub fn revoke_index_in_every_table(kind: crate::cap::CapType, idx: u32) -> usize {
+    revoke_index_between(kind, idx, |_| {})
+}
+
+/// [`revoke_index_in_every_table`], calling `between` after each table with no lock held.
+#[doc(hidden)]
+pub fn revoke_index_between(kind: crate::cap::CapType, idx: u32, mut between: impl FnMut(usize)) -> usize {
+    let mark = crate::cap::objref::sweep_mark(kind, idx);
+    if let Some((w, bit)) = mark {
+        w.fetch_or(bit, Ordering::Relaxed);
+    }
     let mut revoked = 0;
-    for (_, table) in CAP_TABLES.made() {
+    for (i, table) in CAP_TABLES.made() {
         revoked += table.lock().revoke_kind_at_index(kind, idx);
+        between(i);
+    }
+    if let Some((w, bit)) = mark {
+        w.fetch_and(!bit, Ordering::Release);
     }
     notices();
     revoked
@@ -1768,6 +1797,9 @@ fn xfer_plan(
     need_transfer: bool,
 ) -> Result<(crate::cap::CapType, CapPerms, u32, CapExt, CapPerms, Warrant), CapError> {
     let (kind, perms, resource) = sender.peek_raw(x.handle).ok_or(CapError::Stale)?;
+    if crate::cap::objref::being_swept(kind, resource) {
+        return Err(CapError::Stale);
+    }
     if sender.is_void(x.handle) {
         return Err(CapError::Revoked);
     }

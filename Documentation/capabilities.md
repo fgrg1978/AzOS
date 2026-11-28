@@ -75,6 +75,18 @@ Domain key (slot plus generation) owns it, and every accessor wipes a table it
 finds owned by a different key, so a new Domain cannot inherit the previous
 one's capabilities. A table is also wiped when its Domain's last member exits.
 
+An object generation of a packed kind wraps per pool slot. The wrap sweep
+(`cap_store::revoke_index_in_every_table`) takes one table lock at a time, so
+while it runs the index is marked and every move, IPC message move or
+duplicate, and fork copy (`cap_store::grant_like`) of a capability at that
+index is refused (a move answers `CapError::Stale`, a fork copy `None`): no copy can land in a table the
+sweep has already passed. Capabilities at other indexes and of other kinds move
+as before. The check is a table read and, for a packed kind, one relaxed load of
+a word only sweeps write; it adds no lock and no atomic write to a move. A fork
+copy reads its source and installs the copy under separate locks, so a whole
+sweep can run in between: for a packed kind it takes the source table lock once
+more after the install and deletes the copy if the source is gone.
+
 Source: `crates/core/caps/src/cap.rs` (`CapSlot::generation`,
 `CapTable::grant_warranted`, `CapTable::unpark`),
 `crates/core/caps/src/cap_store.rs`.
