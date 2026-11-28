@@ -4,17 +4,18 @@
 """Unsafe budget: how much `unsafe` each crate carries, and a gate that stops it growing.
 
 The count is per crate (the directory of the nearest Cargo.toml above a .rs
-file), over every .rs file except tests (a `tests/` directory, an item or
+file), over every .rs file except tests (the top-level `tests/` tree, a crate's `tests/`, an item or
 module under `#[cfg(test)]` or `#[test]`, a file behind `#[cfg(test)] mod x;`,
-a file with `#![cfg(test)]`), `target/` and `third_party/`. Comments, strings
+a file with a leading `#![cfg(test)]`), `target/` and `third_party/`. Comments, strings
 and char literals are skipped by a small lexer, so `// unsafe {` and "unsafe"
 do not count. Four columns:
 
-  blocks   `unsafe { .. }` and `unsafe extern "C" { .. }`
+  blocks   `unsafe { .. }`, `unsafe extern "C" { .. }` and `global_asm!`
   fns      `unsafe fn name` and `unsafe extern "C" fn name` (definitions; a
            function-pointer TYPE `unsafe fn(..)` is not unsafe code)
   impls    `unsafe impl` and `unsafe trait`
-  attrs    `#[unsafe(no_mangle)]`, `#[unsafe(link_section = ..)]`, ...
+  attrs    `#[unsafe(..)]`, and `no_mangle`, `export_name`, `link_section`
+           bare or in a `cfg_attr` (edition 2021 needs no wrapper)
 
 The count is of source text: a macro body counts once, where it is written,
 and every `#[cfg(..)]` arm counts, so a per-ISA function is one per ISA.
@@ -48,8 +49,8 @@ import azos_tools  # noqa: E402
 ROOT = azos_tools.ROOT
 BASELINE = "tools/lint/unsafe_budget.tsv"
 FIELDS = ("blocks", "fns", "impls", "attrs")
-# Directory names never walked, anywhere.
-PRUNE = {"target", "tests", "third_party"}
+# Directory names never walked, anywhere; `tests` only at the top or in a crate.
+PRUNE = {"target", "third_party"}
 # Source trees that are a crate's modules without being a crate: the files
 # overlaid on relibc (userspace/lib/relibc-azos) are compiled inside upstream's
 # Cargo package, so they have no Cargo.toml of their own. Each counts as a crate.
@@ -88,7 +89,7 @@ def lex(src, pos=None):
             toks.append(("str", ""))
         elif c == "'":
             if i + 1 < n and src[i + 1] == "\\":
-                j = src.find("'", i + 2)
+                j = src.find("'", i + 3)
                 i = n if j < 0 else j + 1
                 toks.append(("chr", ""))
             elif i + 2 < n and src[i + 2] == "'":
@@ -191,6 +192,10 @@ def _skip_item(toks, i, test_mods):
     return i
 
 
+# Attributes the unsafe_code lint flags without an `unsafe(..)` wrapper (edition 2021), bare or in a cfg_attr.
+_UNSAFE_ATTR = re.compile(r"(?:^|[(,])(?:no_mangle(?=$|[,)])|export_name=|link_section=)")
+
+
 def _is_test_attr(body):
     """body: the attribute's tokens as text, no spaces (`cfg(test)`, `test`)."""
     return body in ("test", "cfg(test)") or body.startswith("cfg(all(test,")
@@ -205,6 +210,8 @@ def count(src):
     c = dict.fromkeys(FIELDS, 0)
     test_mods = set()
     skipped = []  # [from, to) token ranges of test items
+    plain_mods = set()
+    file_level = True  # still in the file's leading inner attributes
     i, n = 0, len(toks)
     while i < n:
         t = toks[i]
@@ -216,9 +223,10 @@ def count(src):
             if j < n and toks[j] == ("p", "["):
                 end = _match(toks, j, "[", "]")
                 body = "".join(x[1] for x in toks[j + 1:end - 1])
-                if _is_test_attr(body):
-                    if inner:
+                if _is_test_attr(body) and inner:
+                    if file_level:
                         return c, test_mods, True, 0
+                elif _is_test_attr(body):
                     # the attributes that follow belong to the same item
                     first, i = i, end
                     while i + 1 < n and toks[i] == ("p", "#") and toks[i + 1] == ("p", "["):
@@ -226,10 +234,17 @@ def count(src):
                     i = _skip_item(toks, i, test_mods)
                     skipped.append((first, i))
                     continue
-                if body.startswith("unsafe("):
+                if body.startswith("unsafe(") or _UNSAFE_ATTR.search(body):
                     c["attrs"] += 1
+                file_level = file_level and inner
                 i = end
                 continue
+        file_level = False
+        if t == ("id", "global_asm") and i + 1 < n and toks[i + 1] == ("p", "!"):
+            c["blocks"] += 1
+        elif (t == ("id", "mod") and i + 2 < n and toks[i + 1][0] == "id"
+                and toks[i + 2] == ("p", ";")):
+            plain_mods.add(toks[i + 1][1])
         if t == ("id", "unsafe"):
             a = toks[i + 1] if i + 1 < n else ("", "")
             b = toks[i + 2] if i + 2 < n else ("", "")
@@ -250,7 +265,7 @@ def count(src):
                 elif nxt == ("id", "fn") and after[0] == "id":
                     c["fns"] += 1
         i += 1
-    return c, test_mods, False, _code_lines(src, pos, skipped)
+    return c, test_mods - plain_mods, False, _code_lines(src, pos, skipped)
 
 
 def _code_lines(src, pos, skipped):
@@ -289,7 +304,9 @@ def tracked_rs(root):
         if not rel.endswith(".rs") or not os.path.isfile(os.path.join(root, rel)):
             continue
         dirs = rel.split("/")[:-1]
-        if any(d in PRUNE or d.startswith(".") for d in dirs):
+        if any(d in PRUNE or d.startswith(".") for d in dirs) or any(
+                d == "tests" and (k == 0 or os.path.isfile(os.path.join(root, *dirs[:k], "Cargo.toml")))
+                for k, d in enumerate(dirs)):
             continue
         files.append(os.path.normpath(rel))
     return files
@@ -304,6 +321,23 @@ def scan(root, kernel=None):
     unsafe, no forbid and outside the kernel are dropped."""
     if kernel is None:
         kernel = kernel_crates(root)
+    out = {}
+    for rel, (counts, lines) in file_counts(root).items():
+        cr = out.setdefault(crate_of(root, rel), dict.fromkeys(FIELDS + ("lines", "unsafe_lines"), 0))
+        for k in FIELDS:
+            cr[k] += counts[k]
+        cr["lines"] += lines
+        if sum(counts.values()):
+            cr["unsafe_lines"] += lines
+    for name, cr in out.items():
+        cr["forbid"] = forbids_unsafe(root, name)
+        cr["kernel"] = name in kernel
+        cr["proc_macro"] = _proc_macro(root, name)
+    return {k: v for k, v in sorted(out.items()) if _total(v) or v["forbid"] or v["kernel"]}
+
+
+def file_counts(root):
+    """-> {path: (FIELDS counts, code lines)} for every tracked non-test .rs file."""
     files = tracked_rs(root)
     per_file, excluded = {}, set()
     for rel in files:
@@ -319,20 +353,17 @@ def scan(root, kernel=None):
         for m in test_mods:
             excluded.add(os.path.join(home, m + ".rs"))
             excluded.add(os.path.join(home, m, "mod.rs"))
-    out = {}
-    for rel, (counts, lines) in per_file.items():
-        if rel in excluded or _under_excluded_mod(rel, excluded):
-            continue
-        cr = out.setdefault(crate_of(root, rel), dict.fromkeys(FIELDS + ("lines", "unsafe_lines"), 0))
-        for k in FIELDS:
-            cr[k] += counts[k]
-        cr["lines"] += lines
-        if sum(counts.values()):
-            cr["unsafe_lines"] += lines
-    for name, cr in out.items():
-        cr["forbid"] = forbids_unsafe(root, name)
-        cr["kernel"] = name in kernel
-    return {k: v for k, v in sorted(out.items()) if _total(v) or v["forbid"] or v["kernel"]}
+    return {rel: v for rel, v in per_file.items()
+            if rel not in excluded and not _under_excluded_mod(rel, excluded)}
+
+
+def _proc_macro(root, crate):
+    """A proc-macro crate's sites are in the code it emits (quote!), not in its own."""
+    try:
+        with open(os.path.join(root, crate, "Cargo.toml"), encoding="utf-8") as f:
+            return re.search(r"(?m)^\s*proc-macro\s*=\s*true", f.read()) is not None
+    except OSError:
+        return False
 
 
 def _total(row):
@@ -441,7 +472,7 @@ def kernel_crates(root):
             p = pk[i]
             rel = os.path.relpath(os.path.dirname(os.path.realpath(p["manifest_path"])), real)
             if p["source"] is None and not rel.startswith("..") \
-                    and not any(d in PRUNE for d in rel.split(os.sep)):
+                    and not any(d in PRUNE or d == "tests" for d in rel.split(os.sep)):
                 out.add(os.path.normpath(rel))
     return out
 
@@ -550,7 +581,7 @@ def compare(base, cur, base_tot=None):
             grew.append(f"{cr}: lost #![forbid(unsafe_code)]")
         elif cf and not bf:
             stale.append(f"{cr}: now forbids unsafe code")
-        if cf and sum(cc.values()):
+        if cf and sum(cc.values()) and not c["proc_macro"]:
             grew.append(f"{cr}: forbids unsafe code but carries {sum(cc.values())}")
         bs, cs = b["share"] if b else None, share(c) if c else None
         if bs is None and cs is not None:
@@ -669,6 +700,17 @@ def self_test():
     eq("cfg(all(test, ..))", tot("#[cfg(all(test, feature = \"x\"))]\nmod m { unsafe fn f() {} }"), (0, 0, 0, 0))
     eq("cfg(test) use group", tot("#[cfg(test)]\nuse a::{b, c};\nfn f() { unsafe { x() } }"), (1, 0, 0, 0))
     eq("inner cfg(test)", count("#![cfg(test)]\nunsafe fn f() {}")[2], True)
+    eq("inner cfg(test) after attrs", count("#![allow(x)]\n#![cfg(test)]\nunsafe fn f() {}")[2], True)
+    eq("inner cfg(test) in a mod keeps the file", tot("mod m {\n#![cfg(test)]\n}\nfn f() { unsafe { g() } }"),
+       (1, 0, 0, 0))
+    eq("paired cfg mod decl", count("#[cfg(test)]\nmod x;\n#[cfg(not(test))]\nmod x;\n#[cfg(test)]\nmod y;")[1], {"y"})
+    eq("escaped quote char", tot("fn p(c: char) -> bool { matches!(c, '\\''|'\"') }\nfn f() { unsafe { g() } }\n"
+                                 "const S: &str = \"x\";"), (1, 0, 0, 0))
+    eq("global_asm", tot('core::arch::global_asm!("nop");\nglobal_asm!("nop");'), (2, 0, 0, 0))
+    eq("bare unsafe attrs", tot('#[no_mangle] extern "C" fn f() {} #[export_name = "g"] fn g() {}\n'
+                                '#[link_section = ".x"] static S: u8 = 0;\n'
+                                '#[cfg_attr(target_os = "none", link_section = ".y")] static T: u8 = 0;\n'
+                                '#[allow(no_mangle_generic_items)] fn h() {}'), (0, 0, 0, 4))
     eq("cfg(test) mod decl", sorted(count("#[cfg(test)]\nmod tests;\nmod real;")[1]), ["tests"])
     # code lines: blank, comment and test lines do not count
     eq("code lines", count("fn f() {\n\n    // c\n    unsafe { g() }\n}\n/* a\nb */\n#[cfg(test)]\nmod t {\n    fn x() {}\n}\n"
@@ -707,6 +749,10 @@ def self_test():
         _put(root, "c/src/main.rs", "fn main() {}\n")
         _put(root, "s/Cargo.toml", "")
         _put(root, "s/src/lib.rs", "fn f() {}\n")
+        _put(root, "m/Cargo.toml", "[lib]\nproc-macro = true\n")
+        _put(root, "m/src/lib.rs", "#![forbid(unsafe_code)]\nfn e() -> T { quote! { #[no_mangle] fn f() {} } }\n")
+        _put(root, "s/src/tests/k.rs", "fn k() {}\n")
+        _put(root, "s/tests/it.rs", "unsafe fn z() {}\n")
         _put(root, EXTRA_CRATES[0] + "/src/m.rs", "unsafe fn o() {}\n")
         subprocess.run(["git", "-C", root, "init", "-q"], check=True)
         subprocess.run(["git", "-C", root, "add", "-A"], check=True)
@@ -717,10 +763,12 @@ def self_test():
         kernel = {"a", "b"}
         cur = scan(root, kernel)
         eq("scan", {k: tuple(v[f] for f in FIELDS) for k, v in cur.items()},
-           {"a": (1, 1, 0, 0), "a/inner": (0, 0, 2, 0), "b": (0, 0, 0, 0), EXTRA_CRATES[0]: (0, 1, 0, 0)})
+           {"a": (1, 1, 0, 0), "a/inner": (0, 0, 2, 0), "b": (0, 0, 0, 0), "m": (0, 0, 0, 1), EXTRA_CRATES[0]: (0, 1, 0, 0)})
         eq("lines", {k: (v["lines"], v["unsafe_lines"]) for k, v in cur.items() if v["kernel"]},
            {"a": (4, 3), "b": (2, 0)})
-        eq("forbid", sorted(k for k, v in cur.items() if v["forbid"]), ["b"])
+        eq("forbid", sorted(k for k, v in cur.items() if v["forbid"]), ["b", "m"])
+        eq("tests dirs", [f in tracked_rs(root) for f in ("s/src/tests/k.rs", "s/tests/it.rs", "tests/host/t/src/lib.rs")],
+           [True, False, False])
         eq("roots", crate_roots(root, "c"), ["c/src/main.rs", "c/tool/t.rs", "c/x.rs"])
         eq("one root without forbid", forbids_unsafe(root, "c"), False)
         _put(root, "c/src/main.rs", "#![forbid(unsafe_code)]\nfn main() {}\n")
