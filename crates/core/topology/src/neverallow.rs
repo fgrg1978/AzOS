@@ -204,7 +204,7 @@ fn names_import_and_service_export(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_
 }
 
 fn actuation_grant_not_transferable(_: &Env, _t: &Topology<'_>, _: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
-    c.grant_perms().contains(CapPerms::TRANSFER) && actuates(c)
+    hands_on(c) && actuates(c)
 }
 
 /// `login_report` and `login_grant` (ops 12 and 13 of `keys`, bit n = op n:
@@ -462,7 +462,7 @@ pub const RULES: [Rule; 16] = [
     },
     Rule {
         id: "actuation-grant-not-transferable",
-        text: "no motor, PWM, GPIO or buzzer grant carries TRANSFER (transfer = true, or perm \"t\")",
+        text: "no motor, PWM, GPIO or buzzer grant carries DUP or TRANSFER (transfer = true, or perm \"d\" or \"t\")",
         always: false,
         exceptions: &[],
         breaks: actuation_grant_not_transferable,
