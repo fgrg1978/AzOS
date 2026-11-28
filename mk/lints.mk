@@ -291,6 +291,12 @@ advisories-update:
 check-fast:
 	@env -u CARGO_TARGET_DIR bash tools/gate/check_fast.sh
 
+# The host-suite reds of REV (default main); OTHER=<rev> lists those new or gone against REV, CELL=tier
+# builds with gate_tier.sh's configuration (tools/test/main_baseline.sh).
+.PHONY: host-baseline
+host-baseline:
+	@bash tools/test/main_baseline.sh $(if $(OTHER),--diff $(OTHER)) $(if $(CELL),--cell $(CELL)) $(REV)
+
 # Full CI: azos builds, then the optional companion repo's tests and protocol sync (skipped when it is absent).
 ci-full:
 	@bash tools/gate/ci_full.sh
