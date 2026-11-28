@@ -72,6 +72,15 @@ fn no_server_only_equals_its_client() {
     assert!(equal.is_empty(), "servers that only equal their clients: {equal:?}");
 }
 
+/// In every configuration, not only where the autorun row holds `endpoint.infer`.
+#[test]
+fn mlsrv_outranks_the_autorun_row() {
+    let t = default_minimal();
+    if azos_limits::USERSPACE_MLSRV {
+        assert!(prio(&t, b"MLSRV.ELF") < prio(&t, b"autorun"));
+    }
+}
+
 #[test]
 fn the_session_s_servers_outrank_it() {
     let t = default_minimal();

@@ -58,7 +58,7 @@
 #![deny(missing_docs)]
 
 /// The contract's API level: bumped with a removed or changed public item (tools/lint/api_surface.py).
-pub const API_LEVEL: u16 = 5;
+pub const API_LEVEL: u16 = 6;
 
 pub mod apply;
 pub mod boot_admission;
@@ -215,6 +215,15 @@ pub enum AdmissionError {
     /// A `wake_closure` lists a row that calls a row outside it: a partial
     /// wake of its root would wait on a frozen server.
     WakeSetOpen,
+    /// The class table (`MAX_CLASSES`) is full.
+    TooManyClasses,
+    /// The task table (`MAX_TASKS`) is full.
+    TooManyTasks,
+    /// The grant pool (`MAX_CAPS_TOTAL`) cannot hold the row's grants.
+    TooManyCaps,
+    /// The component manager starts more rows than its table holds
+    /// (`builder::MANAGER_CAPS_MAX`).
+    TooManyComponents,
 }
 
 /// The kinds of row [`AdmissionError::BadRow`] and

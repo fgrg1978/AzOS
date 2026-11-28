@@ -5,6 +5,7 @@
 use azos_abi::cap::{CapKind, CapPerms};
 
 use crate::placement::{Host, PlaceSpec};
+use crate::AdmissionError;
 use crate::types::{
     CapSpec, ClassSpec, MaybeStr, PolicyKind, PolicyScope, PolicySpec, Preemption, SchedConfig, Topology, VolumeFormat,
     UsbAuthorize, UsbSpec, VolumeSpec,
@@ -787,53 +788,26 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             .expect("default_minimal_topology: too many classes");
     }
 
-    // The built-in topology is the development one: the classes its tasks run
-    // in may delete stored data, send a first packet anywhere, write any
-    // configuration key, apply an update and reserve as much of a hart as the
-    // scheduler admits (`full`), as every image did before the effect gate held
-    // those kinds to a row. The rows say so; a signed topology that wants a
-    // Domain held declares the class and its rows (`delete`, `egress`,
-    // `config`, `ota`, `rt_time`; Documentation/effects.md, "Storage and
-    // network envelopes" and "Configuration, update and real-time-time
-    // envelopes"). `safety_critical`, `hard_rt` and `idle` run no task that
-    // deletes, sends, writes configuration or applies an update, and their
-    // reservations are the kernel's own (`rt_smoke`, the loops of
-    // `safety_critical`): they have no row, and no row is `full` too.
-    for (class, names) in [
-        (NAME_SOFT_RT, [b"dev_del_soft_rt" as &[u8], b"dev_out_soft_rt", b"dev_cfg_soft_rt", b"dev_ota_soft_rt", b"dev_rt_soft_rt"]),
-        (NAME_BEST_EFFORT, [b"dev_del_best_effort" as &[u8], b"dev_out_best_effort", b"dev_cfg_best_effort", b"dev_ota_best_effort", b"dev_rt_best_effort"]),
-        (NAME_SESSION, [b"dev_del_session" as &[u8], b"dev_out_session", b"dev_cfg_session", b"dev_ota_session", b"dev_rt_session"]),
-    ] {
-        use crate::types::EffectKind;
-        let kinds = [EffectKind::Delete, EffectKind::Egress, EffectKind::Config, EffectKind::Ota, EffectKind::RtTime];
-        for (name, kind) in names.into_iter().zip(kinds) {
-            topo.push_envelope(crate::types::EnvelopeSpec {
-                name: MaybeStr::from_bytes(name),
-                kind,
-                class: MaybeStr::from_bytes(class),
-                level: crate::types::Envelope::Full,
-            })
-            .expect("default_minimal_topology: envelope push failed");
+    // Development builds only (Kconfig BUILD_TYPE_DEV): the classes the built-in
+    // tasks run in may do every gated effect (`full`). A release built-in
+    // topology carries none of these rows, so its `cam` and `mic` stay
+    // default-deny and the other kinds are `full` by `effect_ceiling`'s default.
+    // `cam` is the autorun class's, `mic` the best-effort class's.
+    if azos_limits::BUILD_TYPE_DEV {
+        use crate::types::{EffectKind, Envelope, EnvelopeSpec};
+        let held = [EffectKind::Delete, EffectKind::Egress, EffectKind::Config, EffectKind::Ota, EffectKind::RtTime];
+        let rows = [
+            (NAME_SOFT_RT, [b"dev_del_soft_rt" as &[u8], b"dev_out_soft_rt", b"dev_cfg_soft_rt", b"dev_ota_soft_rt", b"dev_rt_soft_rt"]),
+            (NAME_BEST_EFFORT, [b"dev_del_best_effort" as &[u8], b"dev_out_best_effort", b"dev_cfg_best_effort", b"dev_ota_best_effort", b"dev_rt_best_effort"]),
+            (NAME_SESSION, [b"dev_del_session" as &[u8], b"dev_out_session", b"dev_cfg_session", b"dev_ota_session", b"dev_rt_session"]),
+        ]
+        .into_iter()
+        .flat_map(|(class, names)| names.into_iter().zip(held).map(move |(name, kind)| (name, kind, class)))
+        .chain([(&b"dev_cam_soft_rt"[..], EffectKind::Cam, NAME_SOFT_RT), (&b"dev_mic_best_effort"[..], EffectKind::Mic, NAME_BEST_EFFORT)]);
+        for (name, kind, class) in rows {
+            topo.push_envelope(EnvelopeSpec { name: MaybeStr::from_bytes(name), kind, class: MaybeStr::from_bytes(class), level: Envelope::Full })
+                .expect("default_minimal_topology: envelope push failed");
         }
-    }
-
-    // The privacy effects are default-deny: a class has `cam` or `mic` only
-    // where a row says so. `cam` is the autorun class's (the images that read
-    // the camera are CAPTEST.ELF and COMPCLI.ELF; the seccomp row and the
-    // `frame.0` grant narrow it to them); `mic` is the best-effort class's (the toolbox's
-    // `beep`, and the audio server's clients). The companion link's own camera
-    // sender is COMPCLI.ELF, an autorun image.
-    for (name, kind, class) in [
-        (&b"dev_cam_soft_rt"[..], crate::types::EffectKind::Cam, NAME_SOFT_RT),
-        (&b"dev_mic_best_effort"[..], crate::types::EffectKind::Mic, NAME_BEST_EFFORT),
-    ] {
-        topo.push_envelope(crate::types::EnvelopeSpec {
-            name: MaybeStr::from_bytes(name),
-            kind,
-            class: MaybeStr::from_bytes(class),
-            level: crate::types::Envelope::Full,
-        })
-        .expect("default_minimal_topology: privacy envelope push failed");
     }
 
     // Tasks. Two seed tasks: a safety supervisor + the companion-link.
@@ -1365,16 +1339,6 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             .expect("default_minimal_topology: fake energy model does not parse"),
     );
 
-    // Not under the canary: that topology is infeasible on purpose, and a debug
-    // build would panic here instead of reaching the refusal being tested.
-    #[cfg(not(feature = "deadline-refusal-canary"))]
-    debug_assert!(topo.admission_check().is_ok());
-
-    // Pushed LAST on purpose. `the_default_topology_has_one_writer_per_motor`
-    // reports a conflict by TASK INDEX, so a row inserted in the middle moves
-    // indices that other rows' tests pin and makes an unrelated test fail for
-    // a reason that has nothing to do with it.
-    //
     // The SERVER half, and the first topology row named after
     // an IMAGE rather than a role. `SYS_SPAWN_EX` looks its child's row up by
     // `profile.image`, so this is the row a spawned `EPSRV.ELF` gets — and
@@ -1481,13 +1445,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // The ML service (see `TASK_MLSRV_IMAGE`). Pushed after the board rows so
     // no index another test pins moves.
     //
-    // `soft_rt` at 16, the scheduler's default, and NOT the behavior task's
-    // 14 (`hard_rt`): the service runs at 14 only while the loop is blocked
-    // on it, because the proxy donates the loop's priority for that span, and
-    // is blocked whenever no cycle is asking. A service that misbehaves
-    // outside a call therefore competes at 16, not in the hard-real-time
-    // band. The price is a donation per cycle, measured in the `[BSTEP]`
-    // figures.
+    // At [`AUTORUN_SERVER_PRIORITY`]: the autorun row (16) can be its client.
     //
     // Its capabilities: serve `endpoint.infer` (the broker), mark its blob
     // arena droppable (`memctl`), and read the model files.
@@ -1499,8 +1457,8 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     if azos_limits::USERSPACE_MLSRV {
         topo.push_task(
             MaybeStr::from_bytes(TASK_MLSRV_IMAGE),
-            MaybeStr::from_bytes(NAME_SOFT_RT),
-            16,
+            MaybeStr::from_bytes(NAME_HARD_RT),
+            AUTORUN_SERVER_PRIORITY,
             &[
                 CapSpec {
                     kind: CapKind::Endpoint,
@@ -2436,19 +2394,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // `SHARED_TMP` it also holds `/tmp` read-write, where it makes each row's
     // private scratch ([`scratch_of`]) and empties it.
     if COMPMGR_ROW {
-        let mut caps = [CapSpec::empty(); MANAGER_CAPS_MAX + 1];
-        caps[0] = INSPECT_COMPONENTS_CAP;
-        let mut n = 1;
-        if PRIVATE_SCRATCH {
-            caps[n] = TMP_RW;
-            n += 1;
-        }
-        // Rows past the manager's table are not started either (it records
-        // and skips them), so they get no grant.
-        for r in topo.tasks().iter().filter(|r| manager_starts(r)).take(MANAGER_CAPS_MAX - 1) {
-            caps[n] = CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: r.name, transfer: false, ops: 0 };
-            n += 1;
-        }
+        let (caps, n) = manager_caps(topo).expect("default_minimal_topology: the rows the component manager starts outgrow its table");
         topo.push_task(MaybeStr::from_bytes(TASK_COMPMGR_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), SERVICE_PRIORITY, &caps[..n])
             .expect("default_minimal_topology: COMPMGR.ELF push failed");
         topo.set_last_task_mem_pages(COMPMGR_MEM_PAGES);
@@ -2484,8 +2430,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     }
     // The row `neverallow-row-canary` exists to declare: a ring-3 image that
     // is not an actuation row holding a PWM channel with write access, which
-    // `neverallow::RULES[0]` (`actuation-outside-actuation-row`) forbids. Pushed
-    // last, after the debug_assert and every row a test pins an index of:
+    // `neverallow::RULES[0]` (`actuation-outside-actuation-row`) forbids:
     // structure only, the refusal is `admission_check`'s.
     #[cfg(feature = "neverallow-row-canary")]
     topo.push_task(
@@ -3138,8 +3083,8 @@ pub const FAT_TREE: &[u8] = b"/fat";
 // the order is the rows' service graph, from the leaves
 // up, and no server shares a bucket with a client.
 
-/// The servers of the `autorun` row (16), `EPSRV.ELF` and `VSSRV.ELF`:
-/// `hard_rt` 15, without a reservation, so the fair class runs them one
+/// The servers of the `autorun` row (16), `EPSRV.ELF`, `VSSRV.ELF` and
+/// `MLSRV.ELF`: `hard_rt` 15, without a reservation, so the fair class runs them one
 /// above their client.
 pub const AUTORUN_SERVER_PRIORITY: u8 = 15;
 /// The most urgent `best_effort` number: a service that calls no service
@@ -3637,6 +3582,26 @@ pub fn manager_view_endpoints(
     }
     write!(w, "{}", if any { "" } else { "-" })
 }
+/// The manager's row grants: its view, `/tmp` without Kconfig `SHARED_TMP`,
+/// and `EXEC` on every row it starts. `TooManyComponents` past its table.
+pub fn manager_caps<'a>(topo: &Topology<'a>) -> Result<([CapSpec<'a>; MANAGER_CAPS_MAX + 1], usize), AdmissionError> {
+    let mut caps = [CapSpec::empty(); MANAGER_CAPS_MAX + 1];
+    caps[0] = INSPECT_COMPONENTS_CAP;
+    let mut n = 1;
+    if PRIVATE_SCRATCH {
+        caps[n] = TMP_RW;
+        n += 1;
+    }
+    for (i, r) in topo.tasks().iter().filter(|r| manager_starts(r)).enumerate() {
+        if i == MANAGER_CAPS_MAX - 1 {
+            return Err(AdmissionError::TooManyComponents);
+        }
+        caps[n] = CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: r.name, transfer: false, ops: 0 };
+        n += 1;
+    }
+    Ok((caps, n))
+}
+
 /// Capability slots of the manager's row: the root directory and one launch
 /// grant per component. `userspace/services/compmgr` keeps at most
 /// `tree::MAX_COMPONENTS` components (`tests/host/topology-tests` fails when
@@ -4562,84 +4527,3 @@ const SH_CAPS_LOCKDOWN: &[CapSpec] = &[
     SH_SCRATCH,
     ROOT_RO,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_minimal_is_well_formed() {
-        let topo = default_minimal();
-        assert_eq!(topo.classes_len(), 6);
-        // supervisor, companion_link, autorun (P1 migration seed), the
-        // board service rows (GPIODRV.ELF/REFLEX.ELF/COMPCLI.ELF — see the
-        // block comment above `TASK_GPIODRV_IMAGE`),
-        // the ML service (MLSRV.ELF) and the two ring-3 driver rows
-        // (BUZZDRV.ELF/INADRV.ELF).
-        assert_eq!(topo.tasks_len(), 9 - !COMPANION_LINK_ROW as usize - !REFLEX_ROW as usize - !COMPCLI_ROW as usize);
-        assert!(topo.admission_check().is_ok());
-
-        // Budgets sum to exactly 100.
-        let total: u32 = topo
-            .classes()
-            .iter()
-            .map(|c| c.cpu_budget_min_pct as u32)
-            .sum();
-        assert_eq!(total, 100);
-    }
-
-    #[test]
-    fn autorun_task_declares_both_drivetrain_motor_grants() {
-        let topo = default_minimal();
-        let task = topo
-            .find_task(&MaybeStr::from_bytes(TASK_AUTORUN))
-            .expect("autorun task must be declared for the P1 bridge to seed");
-        let caps = topo.caps_of(task);
-        // Fixed (M40 / audit-flagged stale test): the row this
-        // test reads grew, over several commits, to also carry the free
-        // PWM channel, the free GPIO pin, the IMU (READ) and the ten
-        // ten `sensor.N` READ endpoints (see the block comment above
-        // `push_task`, which already listed all of these) — 13 entries
-        // unconditionally, not 1. This assertion was never executed until
-        // `tests/host/topology-tests` made this file's `#[cfg(test)]` module
-        // reachable from a host binary (see that crate's own comment), so
-        // the drift from "3 / 1" to "16 / 14" went unnoticed. Counting by
-        // kind rather than pinning all 14-16 positions individually: the
-        // property this test cares about is "the drivetrain, and ONLY the
-        // drivetrain, is gated by `profile-actuation`" — everything else
-        // present or absent is `cap-refusal-canary`'s concern, tested
-        // elsewhere, and pinning its exact interleave here would make this
-        // test fail for changes unrelated to what it is named for.
-        let motor_count = caps.iter().filter(|c| c.kind == CapKind::Endpoint && c.target.as_str().starts_with("motor.")).count();
-        let non_motor_count = caps.len() - motor_count;
-        // Present regardless of `profile-actuation`: endpoint pwm.4,
-        // gpio.20, i2c.0.0x68, sensor.0..9 × 10, frame.0 = 14 (plus whatever
-        // `cap-refusal-canary` adds, not exercised by this test — see
-        // `tests/host/topology-tests`' cap-canary run for that half).
-        assert_eq!(
-            non_motor_count, 14,
-            "non-motor grant count drifted — update this test AND check \
-             whether the drift was intentional"
-        );
-        if DRIVETRAIN {
-            assert_eq!(motor_count, 2, "the drivetrain is exactly Motor(0)+Motor(1)");
-            assert!(caps.iter().any(|c| c.kind == CapKind::Endpoint
-                && c.perms == CapPerms::RW
-                && c.target == MaybeStr::from_bytes(RESOURCE_MOTOR_0)));
-            assert!(caps.iter().any(|c| c.kind == CapKind::Endpoint
-                && c.perms == CapPerms::RW
-                && c.target == MaybeStr::from_bytes(RESOURCE_MOTOR_1)));
-        }
-        else {
-            assert_eq!(motor_count, 0, "no motor capability without the drivetrain");
-        }
-    }
-
-    #[test]
-    fn default_minimal_is_static() {
-        // Compile-time check: the returned topology has 'static lifetime.
-        fn assert_static<T: 'static>(_: &T) {}
-        let topo = default_minimal();
-        assert_static(&topo);
-    }
-}

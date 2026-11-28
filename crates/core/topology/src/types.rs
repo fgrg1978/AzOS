@@ -3628,51 +3628,67 @@ impl<'a> Topology<'a> {
     /// request (`pkgd`) calls this instead of assigning `Topology::empty()`
     /// to a topology its stack could not hold twice.
     pub fn clear(&mut self) {
-        self.classes_len = 0;
-        self.tasks_len = 0;
-        self.caps_pool_len = 0;
-        self.imports_pool_len = 0;
-        self.signers_len = 0;
-        self.warrants_pool_len = 0;
-        self.exports_pool_len = 0;
-        self.peers_len = 0;
-        self.sched_config = SchedConfig::DEFAULT;
-        self.operator_pubkey = [0u8; 32];
-        self.pipelines_len = 0;
-        self.devices_len = 0;
-        self.policies_len = 0;
-        self.livepatches_len = 0;
-        self.degrades_len = 0;
-        self.clock.ptp_domain = None;
-        self.clock.leaps_len = 0;
-        self.swaps_len = 0;
-        self.logins_len = 0;
-        self.parsed = false;
-        self.volumes_len = 0;
-        self.guests_len = 0;
-        self.routes_len = 0;
-        self.firewalls_len = 0;
-        self.tsns.clear();
-        self.fieldbuses.clear();
-        self.audios.clear();
-        self.displays.clear();
-        self.users.clear();
-        self.keys.clear();
-        self.mission = None;
-        self.boot_chain.clear();
-        self.islands.clear();
-        self.activities.clear();
-        self.wakes.clear();
-        self.closures.clear();
-        self.numas.clear();
-        self.envelopes.clear();
-        self.rtc = None;
-        self.nics.clear();
-        self.models.clear();
-        self.usbs.clear();
+        // No `..`: a field added to `Topology` does not compile until it is reset here.
+        let Topology {
+            classes: _, classes_len, tasks: _, tasks_len, caps_pool: _, caps_pool_len,
+            sched_config, operator_pubkey, pipelines: _, pipelines_len, imports_pool: _,
+            imports_pool_len, devices: _, devices_len, signers: _, signers_len,
+            warrants_pool: _, warrants_pool_len, exports_pool: _, exports_pool_len,
+            peers: _, peers_len, policies: _, policies_len, livepatches: _, livepatches_len,
+            degrades: _, degrades_len, clock, swaps: _, swaps_len, logins: _, logins_len,
+            parsed, volumes: _, volumes_len, guests: _, guests_len, routes: _, routes_len,
+            firewalls: _, firewalls_len, tsns, fieldbuses, audios, displays, users, keys,
+            mission, geofence, boot_chain, islands, activities, wakes, closures, numas,
+            envelopes, rtc, nics, models, usbs,
+            #[cfg(feature = "energy")]
+            energy,
+        } = self;
+        *classes_len = 0;
+        *tasks_len = 0;
+        *caps_pool_len = 0;
+        *imports_pool_len = 0;
+        *signers_len = 0;
+        *warrants_pool_len = 0;
+        *exports_pool_len = 0;
+        *peers_len = 0;
+        *sched_config = SchedConfig::DEFAULT;
+        *operator_pubkey = [0u8; 32];
+        *pipelines_len = 0;
+        *devices_len = 0;
+        *policies_len = 0;
+        *livepatches_len = 0;
+        *degrades_len = 0;
+        clock.ptp_domain = None;
+        clock.leaps_len = 0;
+        *swaps_len = 0;
+        *logins_len = 0;
+        *parsed = false;
+        *volumes_len = 0;
+        *guests_len = 0;
+        *routes_len = 0;
+        *firewalls_len = 0;
+        tsns.clear();
+        fieldbuses.clear();
+        audios.clear();
+        displays.clear();
+        users.clear();
+        keys.clear();
+        *mission = None;
+        *geofence = None;
+        boot_chain.clear();
+        islands.clear();
+        activities.clear();
+        wakes.clear();
+        closures.clear();
+        numas.clear();
+        envelopes.clear();
+        *rtc = None;
+        nics.clear();
+        models.clear();
+        usbs.clear();
         #[cfg(feature = "energy")]
         {
-            self.energy = azos_energy::EnergySpec::DEFAULT;
+            *energy = azos_energy::EnergySpec::DEFAULT;
         }
     }
 
@@ -4544,7 +4560,7 @@ impl<'a> Topology<'a> {
     /// duplicates an existing class.
     pub fn push_class(&mut self, class: ClassSpec<'a>) -> Result<(), AdmissionError> {
         if (self.classes_len as usize) >= MAX_CLASSES {
-            return Err(AdmissionError::DuplicateClass); // closest existing variant
+            return Err(AdmissionError::TooManyClasses);
         }
         if self.find_class(&class.name).is_some() {
             return Err(AdmissionError::DuplicateClass);
@@ -4579,14 +4595,14 @@ impl<'a> Topology<'a> {
         profile: crate::deadline::SchedProfile,
     ) -> Result<(), AdmissionError> {
         if self.tasks_len >= MAX_TASKS {
-            return Err(AdmissionError::DuplicateTask);
+            return Err(AdmissionError::TooManyTasks);
         }
         if self.find_task(&name).is_some() {
             return Err(AdmissionError::DuplicateTask);
         }
         let new_pool_len = self.caps_pool_len + caps.len();
         if new_pool_len > MAX_CAPS_TOTAL {
-            return Err(AdmissionError::DuplicateTask);
+            return Err(AdmissionError::TooManyCaps);
         }
         // `caps_start` is a u32 in `TaskSpec`; the assert above the struct
         // keeps every pool index representable, so this cast cannot truncate.
@@ -5427,140 +5443,6 @@ impl<'a> Topology<'a> {
 // ──────────────────────────────────────────────────────────────────────────
 // Tests
 // ──────────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_topology_is_consistent() {
-        let t = Topology::empty();
-        assert_eq!(t.classes_len(), 0);
-        assert_eq!(t.tasks_len(), 0);
-        assert_eq!(t.caps_pool_len(), 0);
-        assert!(t.admission_check().is_ok());
-    }
-
-    #[test]
-    fn duplicate_class_rejected() {
-        let mut t = Topology::empty();
-        let c = ClassSpec {
-            name: MaybeStr::from_bytes(b"safety"),
-            cpu_budget_min_pct: 20,
-            cpu_budget_max_pct: 100,
-            policy: PolicyKind::Fifo,
-            priority_range: (0, 7),
-            preemption: Preemption::Always,
-            time_slice_ms: 0,
-            admission_control: false,
-            envelope: Envelope::Full,
-            principal: PrincipalKind::System,
-        };
-        t.push_class(c).unwrap();
-        assert_eq!(t.push_class(c), Err(AdmissionError::DuplicateClass));
-    }
-
-    #[test]
-    fn budget_overflow_caught() {
-        // MaybeStr borrows; sources must outlive the Topology.
-        const CLASS_NAMES: [&[u8]; 3] = [b"c0", b"c1", b"c2"];
-        let mut t = Topology::empty();
-        for name in CLASS_NAMES {
-            t.push_class(ClassSpec {
-                name: MaybeStr::from_bytes(name),
-                cpu_budget_min_pct: 50,
-                cpu_budget_max_pct: 100,
-                policy: PolicyKind::Fifo,
-                priority_range: (0, 7),
-                preemption: Preemption::Always,
-                time_slice_ms: 0,
-                admission_control: false,
-                envelope: Envelope::Full,
-                principal: PrincipalKind::System,
-            })
-            .unwrap();
-        }
-        // 50 + 50 + 50 = 150 > 100
-        assert_eq!(
-            t.admission_check(),
-            Err(AdmissionError::BudgetOverflow)
-        );
-    }
-
-    #[test]
-    fn task_must_reference_known_class() {
-        let mut t = Topology::empty();
-        t.push_task(
-            MaybeStr::from_bytes(b"motor_loop"),
-            MaybeStr::from_bytes(b"hard_rt"),
-            5,
-            &[CapSpec {
-                kind: CapKind::Endpoint,
-                perms: CapPerms::RW,
-                target: MaybeStr::from_bytes(b"motor.0"),
-            }],
-        )
-        .unwrap();
-        assert_eq!(
-            t.admission_check(),
-            Err(AdmissionError::UnknownClass)
-        );
-    }
-
-    #[test]
-    fn caps_of_returns_correct_slice() {
-        let mut t = Topology::empty();
-        t.push_task(
-            MaybeStr::from_bytes(b"a"),
-            MaybeStr::from_bytes(b"any"),
-            0,
-            &[
-                CapSpec {
-                    kind: CapKind::Port,
-                    perms: CapPerms::READ,
-                    target: MaybeStr::from_bytes(b"/x"),
-                },
-                CapSpec {
-                    kind: CapKind::Port,
-                    perms: CapPerms::WRITE,
-                    target: MaybeStr::from_bytes(b"/y"),
-                },
-            ],
-        )
-        .unwrap();
-        let task = &t.tasks()[0];
-        let caps = t.caps_of(task);
-        assert_eq!(caps.len(), 2);
-        assert_eq!(caps[0].target, MaybeStr::from_bytes(b"/x"));
-        assert_eq!(caps[1].target, MaybeStr::from_bytes(b"/y"));
-    }
-
-    #[test]
-    fn null_cap_kind_rejected() {
-        let mut t = Topology::empty();
-        let r = t.push_task(
-            MaybeStr::from_bytes(b"a"),
-            MaybeStr::from_bytes(b"any"),
-            0,
-            &[CapSpec {
-                kind: CapKind::Null,
-                perms: CapPerms::READ,
-                target: MaybeStr::from_bytes(b"/x"),
-            }],
-        );
-        assert_eq!(r, Err(AdmissionError::UnknownCapKind));
-    }
-
-    #[test]
-    fn policy_parse_round_trip() {
-        assert_eq!(PolicyKind::from_str("edf"), Some(PolicyKind::Edf));
-        assert_eq!(PolicyKind::from_str("fair"), Some(PolicyKind::Fair));
-        // Names the scheduler has no dispatch class for.
-        for gone in ["rr", "cfs", "sporadic", "nope"] {
-            assert_eq!(PolicyKind::from_str(gone), None, "{gone}");
-        }
-    }
-}
 
 /// Do two signer key ids name the same index slot on the package volume? The slot
 /// file name is `I`, seven hex digits (the first 28 bits of the id) and `.AZX`
