@@ -274,12 +274,33 @@ pub fn add_user_leaf_perms(pt_phys: usize, vaddr: usize, add: PagePerms) -> KRes
 
 /// A megapage that holds the page is split first. The frame may be freed once this returns.
 pub fn unmap(pt_phys: usize, vaddr: usize) {
-    unmap_inner(pt_phys, vaddr, true);
+    unmap_inner(pt_phys, vaddr, PAGE_SIZE, Flush::Shoot);
 }
 
-/// [`unmap`] for the kernel table, local invalidation only. The shootdown's hart mask cannot name a kernel mapping every user table shares, and the only caller runs once at boot.
+/// [`unmap`] for the kernel table, local invalidation only: the shootdown's hart mask cannot name a kernel mapping every user table shares.
 pub fn unmap_kernel(pt_phys: usize, vaddr: usize) {
-    unmap_inner(pt_phys, vaddr, false);
+    unmap_inner(pt_phys, vaddr, PAGE_SIZE, Flush::Page);
+}
+
+/// Unmaps the page-aligned `[start, end)` of a kernel table and flushes the local TLB once at the end:
+/// run it before other CPUs use the table, or follow it with a shootdown.
+pub fn unmap_kernel_range(pt_phys: usize, start: usize, end: usize) {
+    let mut va = start;
+    while va < end {
+        va += unmap_inner(pt_phys, va, end - va, Flush::Deferred);
+    }
+    ARCH.flush_tlb_all();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flush { Shoot, Page, Deferred }
+
+fn flush(pt_phys: usize, va: usize, len: usize, how: Flush) {
+    match how {
+        Flush::Shoot => { user_shootdown(pt_phys, va, len); }
+        Flush::Page => ARCH.flush_tlb_page(va),
+        Flush::Deferred => {}
+    }
 }
 
 /// Then wait out kernel user-copies still walking the old leaf. Those copies use the kernel's map, which the shootdown does not reach.
@@ -289,17 +310,18 @@ pub(crate) fn user_shootdown(root: usize, va: usize, len: usize) -> usize {
     r
 }
 
-fn unmap_inner(pt_phys: usize, vaddr: usize, shoot: bool) {
+/// Unmaps the page at `vaddr`, or its whole megapage when the `left` bytes from `vaddr` cover it; returns the bytes done.
+fn unmap_inner(pt_phys: usize, vaddr: usize, left: usize, how: Flush) -> usize {
     // A no-op, not an error: clearing a slot in a kernel-owned table stores into the kernel's page.
     if write_would_enter_kernel_table(pt_phys, vaddr) {
-        return;
+        return PAGE_SIZE;
     }
     let l2t = l2_table(pt_phys, vaddr);
-    if no_l2(l2t) { return; }
+    if no_l2(l2t) { return PAGE_SIZE; }
     let vpn2 = ARCH.vpn(vaddr, 2);
     let l2_pte = unsafe { core::ptr::read_volatile((crate::addr::phys_to_virt(l2t + vpn2 * 8)) as *const u64) };
     if !ARCH.pte_is_valid(l2_pte) || ARCH.pte_is_leaf(l2_pte, 2) {
-        return;
+        return PAGE_SIZE;
     }
     let l1_pt = ARCH.pte_phys(l2_pte);
     let vpn1 = ARCH.vpn(vaddr, 1);
@@ -307,12 +329,18 @@ fn unmap_inner(pt_phys: usize, vaddr: usize, shoot: bool) {
     let l1_pte = l1_read(l1_pte_ptr);
 
     if !ARCH.pte_is_valid(l1_pte) {
-        return;
+        return PAGE_SIZE;
     }
     // On a user root, never a copy of the kernel's translation: the kernel resolves that device through this table while the task is current.
     let user_root = writer_shadow_root(pt_phys) != 0;
     if user_root && ARCH.pte_is_leaf(l1_pte, 1) && !user_may_modify(l1_pte, vaddr, 1) {
-        return;
+        return PAGE_SIZE;
+    }
+
+    if ARCH.pte_is_leaf(l1_pte, 1) && vaddr & (MEGA_SIZE - 1) == 0 && left >= MEGA_SIZE {
+        unsafe { crate::pt::pt_set(l1_pte_ptr, ARCH.pte_empty()) };
+        flush(pt_phys, vaddr, MEGA_SIZE, how);
+        return MEGA_SIZE;
     }
 
     if ARCH.pte_is_leaf(l1_pte, 1) {
@@ -326,7 +354,7 @@ fn unmap_inner(pt_phys: usize, vaddr: usize, shoot: bool) {
             Err(_) if pt_phys == KERNEL_ROOT.load(Ordering::Relaxed) => {
                 panic!("unmap of {:#x}: no table page to split the block it lies in", vaddr)
             }
-            Err(_) => return, // OOM — cannot split, bail out.
+            Err(_) => return PAGE_SIZE, // OOM — cannot split, bail out.
         };
 
         for i in 0..entries_per_table() {
@@ -341,7 +369,7 @@ fn unmap_inner(pt_phys: usize, vaddr: usize, shoot: bool) {
         unsafe { crate::pt::pt_set(l1_pte_ptr, new_l1_pte) };
 
         // The megapage's TLB entry covers the whole block.
-        if shoot {
+        if how == Flush::Shoot {
             user_shootdown(pt_phys, 0, azos_arch_api::TLB_ALL);
         } else {
             ARCH.flush_tlb_all();
@@ -349,20 +377,17 @@ fn unmap_inner(pt_phys: usize, vaddr: usize, shoot: bool) {
     }
 
     if let Ok(pte_ptr) = walk(pt_phys, vaddr, false) {
-        if shoot {
+        if how == Flush::Shoot {
             // One page of a contiguous run: the run goes back to plain leaves first.
             let _ = break_contig_run(pt_phys, vaddr, pte_ptr, false);
         }
         if user_root && !user_may_modify(unsafe { core::ptr::read_volatile(pte_ptr) }, vaddr, 0) {
-            return;
+            return PAGE_SIZE;
         }
         unsafe { crate::pt::pt_set(pte_ptr, ARCH.pte_empty()) };
-        if shoot {
-            user_shootdown(pt_phys, vaddr, PAGE_SIZE);
-        } else {
-            ARCH.flush_tlb_page(vaddr);
-        }
+        flush(pt_phys, vaddr, PAGE_SIZE, how);
     }
+    PAGE_SIZE
 }
 
 /// 0 for a page, 1 for a 2 MiB leaf at 4 KiB, 2 for a 1 GiB one. `None` when nothing maps it.

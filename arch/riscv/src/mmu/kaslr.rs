@@ -27,7 +27,7 @@ pub const BOOT_GIGAPAGES: usize = 256;
 #[unsafe(no_mangle)]
 pub static AZOS_RV64_IMAGE_BIAS: AtomicU64 = AtomicU64::new(0);
 
-/// `boot.S` installs this on every hart before the jump to the slid address.
+/// `boot.S` installs this on every hart for the jump to the slid address. The boot hart leaves it at paging-on, a secondary right after the jump.
 #[unsafe(no_mangle)]
 pub static AZOS_RV64_BOOT_SATP: AtomicU64 = AtomicU64::new(0);
 

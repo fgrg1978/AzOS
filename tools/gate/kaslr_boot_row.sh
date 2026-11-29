@@ -11,8 +11,9 @@
 # slid:  an image built with CONFIG_KASLR_PROBE=y on a development build.
 #        Every boot must print `[KASLR] image slid to 0x<base>, <N> bits`,
 #        map the image at that base (`[MM] Kernel image mapped at 0x<base>`),
-#        make the RAM map's alias of it read-only and not executable, reach the
-#        end of the early boot with no `FAILED:` or exception, and the bases
+#        make the RAM map's alias of its text and read-only data read-only and
+#        not executable, unmap that map's alias of its writable sections, reach
+#        the end of the early boot with no `FAILED:` or exception, and the bases
 #        of the runs must not all be equal (a fixed base is a slide that does
 #        nothing; with 8 bits of entropy at worst, 4 runs agree by chance with
 #        probability 2^-24).
@@ -104,6 +105,8 @@ while [ "$n" -le "$runs" ]; do
                 why="the image is not mapped at the reported base $base"
             elif ! grep -aqE '\[MM\] Image alias in the RAM map: [0-9]+ pages read-only, not executable' "$log"; then
                 why="the RAM map's alias of the image was not made read-only and not executable"
+            elif ! grep -aqE '\[MM\] Image data alias in the RAM map: [0-9]+ pages unmapped' "$log"; then
+                why="the RAM map's alias of the image's writable sections was not unmapped"
             else
                 bases="$bases $base"
             fi

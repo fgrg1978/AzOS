@@ -339,6 +339,7 @@ fn isa_report(zicboz_on: bool, zicbom_on: bool, sstc_on: bool, svpbmt_on: bool, 
 #[inline(always)]
 pub fn mmu_enabled() {
     kprintln!("[MM] Sv39 paging ENABLED");
+    crate::entry::riscv64::smp::publish_kernel_satp();
 }
 
 /// User tables copy only the kernel half. RAM is not mapped in the user range.

@@ -1,8 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use azos_records::kprintln;
+
+/// The `satp` `_secondary_start` installs before its stack or any Rust: the kernel root. 0 parks the hart.
+#[unsafe(no_mangle)]
+pub static AZOS_RV64_KERNEL_SATP: AtomicUsize = AtomicUsize::new(0);
+
+// boot.S indexes `AZOS_HART_SATP` by a CPU id it checked against `MAX_HARTS`.
+const _: () = assert!(crate::MAX_HARTS <= azos_arch::tlb::TLB_MAX_HARTS);
+
+/// Boot hart, right after paging on, before any `hart_start`. Canary
+/// `secondary-boot-root`: a slid boot hands out the boot root instead.
+pub(crate) fn publish_kernel_satp() {
+    let satp = if canary!("secondary-boot-root") && azos_arch::mmu::kaslr::image_slid() {
+        azos_arch::mmu::kaslr::AZOS_RV64_BOOT_SATP.load(Ordering::Relaxed) as usize
+    } else {
+        azos_arch::cpu::read_satp()
+    };
+    AZOS_RV64_KERNEL_SATP.store(satp, Ordering::Relaxed);
+}
+
+#[cfg(feature = "ktest")]
+static ENTRY_SATP: [AtomicUsize; crate::MAX_HARTS] = [const { AtomicUsize::new(usize::MAX) }; crate::MAX_HARTS];
+
+/// A CPU's first Rust step in `_secondary_start`: the root its entry left it on.
+#[inline(always)]
+pub(crate) fn note_entry_satp(cpu: usize) {
+    #[cfg(feature = "ktest")]
+    if let Some(slot) = ENTRY_SATP.get(cpu) {
+        slot.store(azos_arch::cpu::read_satp(), Ordering::Release);
+    }
+    let _ = cpu;
+}
 
 pub(crate) fn wake_secondaries(num_cpus: usize) {
 
@@ -25,5 +56,32 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
         if online < azos_sched::MAX_CPUS {
             azos_sched::rebalance_from_offline_cpus(online, num_cpus);
         }
+    }
+}
+
+// Every online secondary reached Rust on the kernel root, never on the boot
+// root or Bare, and at least one did. The boot CPU's slot is skipped: its
+// resume also enters `_secondary_start`. Canary: `canary=secondary-boot-root`
+// (a slid boot); this test alone goes not ok.
+#[cfg(feature = "ktest")]
+azos_ktest::ktest_late! {
+    fn rv_secondary_leaves_boot_root() {
+        if azos_percpu::possible().weight() < 2 {
+            return azos_ktest::skip!("one CPU: no secondary to check");
+        }
+        let kernel = azos_arch::mmu::make_satp(azos_mm::vmm::kernel_pagetable(), 0);
+        let mut seen = 0;
+        for (cpu, slot) in ENTRY_SATP.iter().enumerate().filter(|&(cpu, _)| cpu != crate::boot::BOOT_CPU) {
+            match slot.load(Ordering::Acquire) {
+                usize::MAX if azos_percpu::cpu_online(cpu) => return Err("an online secondary never reached Rust"),
+                usize::MAX => {}
+                satp if satp == kernel => seen += 1,
+                _ => return Err("a secondary reached Rust on a root other than the kernel root"),
+            }
+        }
+        if seen == 0 {
+            return Err("no secondary reached Rust");
+        }
+        Ok(())
     }
 }

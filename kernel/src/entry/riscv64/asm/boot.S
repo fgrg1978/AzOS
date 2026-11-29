@@ -228,8 +228,8 @@ _secondary_start:
     # A slid image (Kconfig KASLR): this hart starts at the physical address
     # SBI was given with satp = 0. Install the boot root (AZOS_RV64_BOOT_SATP, built
     # by the boot hart; it maps this PC 1:1 and the image at its slid base) and
-    # jump to the slid address of the next instruction, then go on as if
-    # started there. The boot hart's write of both words is ordered before this
+    # jump to the slid address of the next instruction, the only use of the
+    # boot root here. The boot hart's write of both words is ordered before this
     # hart's start by the SBI call that started it. Not slid (AZOS_RV64_IMAGE_BIAS
     # = 0): nothing to do.
     lla     t0, AZOS_RV64_IMAGE_BIAS
@@ -246,6 +246,21 @@ _secondary_start:
     fence.i                          # the walk wrote data inside the image: no stale instruction view
 2:
 .endif
+
+    # The kernel root the boot hart runs on, before the stack or any Rust
+    # (AZOS_RV64_KERNEL_SATP, published at paging-on, ordered as the words
+    # above): it maps this PC and the boot stack with the boot hart's
+    # permissions. Published first, fenced (tlb.rs). 0 = never published: park.
+    lla     t0, AZOS_RV64_KERNEL_SATP
+    ld      t1, 0(t0)
+    beqz    t1, secondary_halt
+    lla     t0, AZOS_HART_SATP
+    slli    t2, s0, 3
+    add     t0, t0, t2
+    sd      t1, 0(t0)
+    fence   rw, rw
+    csrw    satp, t1
+    sfence.vma zero, zero
 
     # Stack = AZOS_SECONDARY_SP[hart_id]: the top of this CPU's boot stack
     # in its per-CPU area (kernel/src/main.rs), written by the boot hart
@@ -341,6 +356,8 @@ early_trap_msg:
 .extern __rela_end
 .endif
 .extern AZOS_SECONDARY_SP
+.extern AZOS_RV64_KERNEL_SATP
+.extern AZOS_HART_SATP
 .extern azos_cpu_resume_check
 .extern azos_cpu_resume_restore
 .extern trap_hart_vectors

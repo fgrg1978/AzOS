@@ -913,16 +913,16 @@ azos_ktest::ktest! {
 }
 
 // Virtual KASLR (Kconfig `KASLR`, every ISA): a separate image is one set of frames
-// at two addresses. A static read through its image address and through the
-// linear-map alias of its frame (`phys_to_virt(virt_to_phys(..))`) is the same
-// word, the image address is in the image window when the boot slid, and
-// `virt_to_phys` of an image address is the frame the loader put it in (the
-// image's first byte, `_text_start`, is `image_phys` of its own address).
-// Elsewhere, and where the boot did not slide, the two addresses are equal.
+// at two addresses. A read-only static read through its image address and through
+// the linear-map alias of its frame (`phys_to_virt(virt_to_phys(..))`) is the same
+// word, and the image address is in the image window. The probe is read-only data
+// because the alias of the writable sections is unmapped (ktest
+// `mm_image_data_alias_unmapped`, boot/early.rs). Elsewhere the two addresses are equal.
 azos_ktest::ktest! {
     fn mm_kaslr_image_alias() {
-        static PROBE: AtomicUsize = AtomicUsize::new(0x4B41_534C_5231);
-        let va = &PROBE as *const AtomicUsize as usize;
+        const WORD: usize = 0x4B41_534C_5231;
+        static PROBE: usize = WORD;
+        let va = &PROBE as *const usize as usize;
         let pa = azos_mm::addr::virt_to_phys(va);
         let alias = azos_mm::addr::phys_to_virt(pa);
         if azos_mm::addr::image_is_separate() {
@@ -933,10 +933,14 @@ azos_ktest::ktest! {
                 return Err("a separate image is outside the image region");
             }
         }
-        // SAFETY: the alias maps the frame of a live static, readable.
+        let direct = *core::hint::black_box(&PROBE);
+        // SAFETY: the alias maps the .rodata frame of a live static, read-only.
         let seen = unsafe { core::ptr::read_volatile(alias as *const usize) };
-        if seen != 0x4B41_534C_5231 {
-            return Err("the linear-map alias of a static does not read the static");
+        if direct != WORD {
+            return Err("a read-only static does not read its value through its image address");
+        }
+        if seen != WORD {
+            return Err("the linear-map alias of a read-only static does not read the static");
         }
         Ok(())
     }
