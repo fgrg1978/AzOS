@@ -507,7 +507,7 @@ impl<'a, M: TableMem> Stage2<'a, M> {
     }
 
     /// Break-before-make: the block is cleared and `broke` runs before the replacement table is published.
-    pub fn split_to_page(&mut self, ipa: u64, broke: &mut dyn FnMut(u64)) -> Result<(), S2Error> {
+    pub fn split_to_page(&mut self, ipa: u64, broke: &mut impl FnMut(u64)) -> Result<(), S2Error> {
         self.check_ipa(ipa)?;
         let mut table = self.root;
         let mut lvl = self.cfg.start_level();

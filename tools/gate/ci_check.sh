@@ -15198,6 +15198,28 @@ hyp_device_mask_row() {
 host_job hyp_device_mask_row "hyp: L-3 device gigabytes reach the identity map (build)"
 host_job host_canary_row "hyp: L-3 device map canary" hv-tests canary-device-map-open \
     the_device_gigabytes_come_from_the_boards_mask_not_from_the_monitor
+# Spectre-BHB at EL2: hyp_mon.sh refuses an image with an indirect branch. The
+# plain monitor builds; hyp-bhb-br-canary (a `br x0` in _hyp_sync_lower) is refused on that line.
+hyp_bhb_row() {
+    local label="$1" d t out
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    d="$AZOS_OUT/build/hyp-bhb"; t="$AZOS_OUT/target/hyp-bhb"; mkdir -p "$d"
+    if ! out="$(KCONFIG_CONFIG='' HYP_MON_TARGET_DIR="$t" \
+            bash "$REPO_ROOT/tools/build/hyp_mon.sh" aarch64 "$d/plain.bin" 2>&1)"; then
+        bad; echo "      the plain monitor was refused:"
+        grep -E 'FAIL|error|^ +[0-9a-f]+:' <<<"$out" | sed -n '1,8s/^/      /p'; return
+    fi
+    if out="$(KCONFIG_CONFIG='' HYP_MON_TARGET_DIR="$t" \
+            bash "$REPO_ROOT/tools/build/hyp_mon.sh" aarch64 "$d/canary.bin" hyp-bhb-br-canary 2>&1)"; then
+        bad; echo "      the monitor with a br x0 in _hyp_sync_lower was accepted"; return
+    fi
+    if grep -q 'hyp_mon BHB FAIL: indirect branch' <<<"$out" \
+            && grep -qE '^ +[0-9a-f]+:[[:space:]]+br[[:space:]]+x0([[:space:]]|$)' <<<"$out"; then ok
+    else bad; echo "      the canary variant did not build:"
+        grep -E 'FAIL|error' <<<"$out" | sed -n '1,8s/^/      /p'; fi
+}
+host_job hyp_bhb_row "hyp: BHB no indirect branch at EL2 (build)"
 host_job host_canary_row "hyp: L-4 VLPI frame pointers canary" hv-tests canary-rd-vlpi-open \
     the_vlpi_frame_of_a_gicv4_redistributor_has_no_table_pointer_the_host_may_write
 host_job host_canary_row "perm: vdso mprotect canary (host)" syscall-tests vdso-write-canary \

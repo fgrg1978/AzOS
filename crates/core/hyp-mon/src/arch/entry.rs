@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! EL2 entry stub and vector table, in asm.
-//!
-//! `_azos_monitor_enter` is the boot trampoline's `bl` on the primary PE, so
-//! LR is the EL1 return. It turns on the PA-independent stage-1 identity map,
-//! claims this PE's stack (exclusives work only after the MMU is on), saves
-//! the caller's GPRs, runs `hyp_el2_init`, restores them, and `eret`s. The
-//! kernel's boot registers, including the FDT pointer, survive.
-//!
-//! `_hyp_vectors` sends a synchronous trap from EL1 (HVC, SMC once
-//! `HCR_EL2.TSC` is set, or a stage-2 fault) through `hyp_sync_from_el1`.
+//! EL2 entry of the primary and of a PSCI-started secondary, and the vector table, in asm.
 
 use super::{MAX_PES, STACK_SIZE};
 
@@ -46,7 +37,6 @@ _azos_monitor_enter:
     HYP_MMU_ON
     mov     x0, #0                       // the primary holds slot 0
     bl      _hyp_claim_and_stack         // sp set
-    // Save the caller's GPRs so the EL1 continuation sees them unchanged.
     sub     sp, sp, #256
     stp     x0, x1,   [sp, #0]
     stp     x2, x3,   [sp, #16]
@@ -147,7 +137,6 @@ _hyp_park:
     wfe
     b       _hyp_park
 
-// ── EL2 vector table ────────────────────────────────────────────────────
 .balign 2048
 .globl _hyp_vectors
 _hyp_vectors:
@@ -184,92 +173,9 @@ _hyp_vectors:
     .balign 0x80
     b _hyp_el2_fault
 
-// A trapped `MSR TTBR0_EL1, Xt` (every context switch when `HCR_EL2.TVM` is
-// the pin) is carried out here, with two scratch registers on the stack, before
-// the frame of the general path is built; anything else falls through to it.
+// A trapped `MSR TTBR0_EL1, Xt` (the `HCR_EL2.TVM` pin) reads Xt from the frame by index:
+// no indirect branch runs with the lower EL's branch history (Spectre-BHB).
 _hyp_sync_lower:
-    stp     x0, x1, [sp, #-16]!
-    mrs     x0, ESR_EL2
-    bic     x1, x0, #{rt_mask}
-    movz    x0, #{ttbr0_lo}
-    movk    x0, #{ttbr0_hi}, lsl #16
-    cmp     x1, x0
-    b.ne    9f
-    mrs     x0, ESR_EL2
-    ubfx    x0, x0, #5, #5               // Rt
-    adr     x1, 1f
-    add     x1, x1, x0, lsl #3           // 8 bytes an entry
-    br      x1
-1:  ldr     x0, [sp]
-    b       2f
-    ldr     x0, [sp, #8]
-    b       2f
-    mov     x0, x2
-    b       2f
-    mov     x0, x3
-    b       2f
-    mov     x0, x4
-    b       2f
-    mov     x0, x5
-    b       2f
-    mov     x0, x6
-    b       2f
-    mov     x0, x7
-    b       2f
-    mov     x0, x8
-    b       2f
-    mov     x0, x9
-    b       2f
-    mov     x0, x10
-    b       2f
-    mov     x0, x11
-    b       2f
-    mov     x0, x12
-    b       2f
-    mov     x0, x13
-    b       2f
-    mov     x0, x14
-    b       2f
-    mov     x0, x15
-    b       2f
-    mov     x0, x16
-    b       2f
-    mov     x0, x17
-    b       2f
-    mov     x0, x18
-    b       2f
-    mov     x0, x19
-    b       2f
-    mov     x0, x20
-    b       2f
-    mov     x0, x21
-    b       2f
-    mov     x0, x22
-    b       2f
-    mov     x0, x23
-    b       2f
-    mov     x0, x24
-    b       2f
-    mov     x0, x25
-    b       2f
-    mov     x0, x26
-    b       2f
-    mov     x0, x27
-    b       2f
-    mov     x0, x28
-    b       2f
-    mov     x0, x29
-    b       2f
-    mov     x0, x30
-    b       2f
-    mov     x0, xzr
-2:  msr     TTBR0_EL1, x0
-    mrs     x1, ELR_EL2
-    add     x1, x1, #4
-    msr     ELR_EL2, x1
-    ldp     x0, x1, [sp], #16
-    eret
-9:  ldp     x0, x1, [sp], #16
     sub     sp, sp, #256
     stp     x0, x1,   [sp, #0]
     stp     x2, x3,   [sp, #16]
@@ -286,8 +192,29 @@ _hyp_sync_lower:
     stp     x24, x25, [sp, #192]
     stp     x26, x27, [sp, #208]
     stp     x28, x29, [sp, #224]
-    str     x30,      [sp, #240]
-    mov     x0, sp
+    stp     x30, xzr, [sp, #240]
+.if {br_canary}
+    adr     x0, 8f
+    br      x0
+8:
+.endif
+    mrs     x0, ESR_EL2
+    bic     x1, x0, #{rt_mask}
+    movz    x2, #{ttbr0_lo}
+    movk    x2, #{ttbr0_hi}, lsl #16
+    cmp     x1, x2
+    b.ne    9f
+    ubfx    x0, x0, #5, #5               // Rt
+    ldr     x0, [sp, x0, lsl #3]
+    msr     TTBR0_EL1, x0
+    mrs     x1, ELR_EL2
+    add     x1, x1, #4
+    msr     ELR_EL2, x1
+    ldp     x0, x1, [sp, #0]
+    ldr     x2, [sp, #16]
+    add     sp, sp, #256
+    eret
+9:  mov     x0, sp
     bl      hyp_sync_from_el1
     ldp     x0, x1,   [sp, #0]
     ldp     x2, x3,   [sp, #16]
@@ -321,4 +248,5 @@ _hyp_el2_fault:
     rt_mask = const super::sysreg::RT_MASK,
     ttbr0_lo = const super::sysreg::TTBR0_WRITE_ESR & 0xffff,
     ttbr0_hi = const super::sysreg::TTBR0_WRITE_ESR >> 16,
+    br_canary = const cfg!(feature = "hyp-bhb-br-canary") as u32,
 );
