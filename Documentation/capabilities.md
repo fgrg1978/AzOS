@@ -588,7 +588,8 @@ signed topology, and the grant is as narrow as the action.
   the `keys` interface's `login` op arms for the caller's Domain when a
   credential matches a `[login.NAME]` row of the signed topology. The grant
   lapses after Kconfig `LOGIN_GRANT_TTL_S` (default 20 s); without it the
-  spawn is refused with `EACCES`.
+  spawn is refused with `EACCES` and one `exec-grant` refusal record (basis 4,
+  digest prefix 0).
 
 Source: `crates/core/topology/src/builder.rs` (`TASK_VIEW_CAP`,
 `INSPECT_ADMIN_CAP`), `crates/core/ipc/src/inspect_region.rs` (`seed_mint`),

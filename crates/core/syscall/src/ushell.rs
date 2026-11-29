@@ -295,9 +295,9 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
     // loaded. A spawn that fails later has still spent it: a credential starts
     // at most one attempt at a session.
     let session_root = if flags & SPAWN_F_USER != 0 {
-        match crate::keys::take_login_grant(me) {
-            Some(root) => Some(root),
-            None => {
+        match crate::exec_grant::take_session_root(me) {
+            Ok(root) => Some(root),
+            Err(_) => {
                 azos_records::kwarn!("[SPAWN] REFUSED: tid={} asked for a user session and holds no login grant", me);
                 return err(Status::Denied);
             }

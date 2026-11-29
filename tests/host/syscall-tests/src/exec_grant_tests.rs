@@ -7,7 +7,7 @@
 // sites are not compiled here; what they ask is `decide`.
 
 use super::harness::serial;
-use crate::exec_grant::{decide, floor_check, held_grant, launch_grant, record, Basis, Refused, Site, SKIP_CHECK};
+use crate::exec_grant::{decide, floor_check, held_grant, launch_grant, record, take_session_root, Basis, Refused, Site, SKIP_CHECK};
 use azos_abi::error::Status;
 use azos_caps::cap::targets;
 use azos_abi::cap::CapPerms;
@@ -252,6 +252,20 @@ fn a_caller_records_its_own_refusals() {
         (Verdict::Refuse as u8, Basis::NotLinuxRow as u64),
         (Verdict::Admit as u8, Basis::OwnRow as u64),
     ]);
+}
+
+/// **A user-session spawn without a login grant is a sealed-log refusal**:
+/// one `exec-grant` Refuse naming the caller, nothing loaded yet.
+///
+/// **Canary.** Drop the `record` call in `take_session_root`: zero records.
+#[test]
+fn ungranted_session_spawn_is_recorded() {
+    let _g = serial();
+    let tid = caller();
+    let since = azos_decision::total();
+    let refused = take_session_root(tid).expect_err("no login grant was armed");
+    assert_eq!(refused.basis, Basis::NoGrant);
+    assert_eq!(records(since), vec![(Verdict::Refuse as u8, tid, [0, Basis::NoGrant as u64, Site::SpawnEx as u64])]);
 }
 
 /// **The canary switch finds a grant on every image** (what the runtime
