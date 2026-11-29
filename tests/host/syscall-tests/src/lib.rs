@@ -736,6 +736,12 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod kernel_range_unmap {
+        use super::*;
+        include!("kernel_range_unmap.rs");
+    }
+
+    #[cfg(test)]
     mod connect_guards {
         use super::*;
         include!("connect_guards.rs");

@@ -520,11 +520,21 @@ Source: `crates/core/mm/src/wx.rs`, `crates/core/mm/src/vmm.rs`,
 - **Kernel W^X.** On every build with an MMU the boot remaps the image by
   section (text read-execute, read-only data read-only, data read-write;
   `.data.ro_after_init` is made read-only once the boot hooks are installed),
-  takes execute off all RAM outside the image, and makes the RAM map's alias of
-  the image (x86_64's direct map, aarch64's linear map once KASLR slid it)
-  read-only and not executable. Each step is read back from the page table
-  (`vmm::verify_wx`, `verify_no_exec_outside_image`); a failed readback prints a
-  `FAILED` line and the boot goes on. Kernel text is written only through
+  and takes execute off all RAM outside the image. Where the image is mapped apart
+  from the RAM map (x86_64 always, riscv64 and aarch64 once KASLR slid it), the
+  RAM map's alias of text and read-only data is read-only and not executable,
+  and the alias of the writable sections (`_rodata_end` to `_kernel_end`) is
+  unmapped in the kernel page table on the boot CPU before the other CPUs
+  start, so once each CPU has switched to that table kernel data has one
+  address, the slid one. On slid aarch64 a CPU that starts, resumes or is
+  hot-plugged first runs Rust (`aarch64_early_mmu_init`,
+  `aarch64_secondary_ttbr1_attach`) on the boot identity map, where RAM (the first
+  `BOOT_WINDOW`, extended over all RAM when the boot tables fit), image
+  included, is writable and executable at EL1 by physical address, until `aarch64_secondary_mmu_init` switches it to the kernel page
+  table. Each step is read back from the page table
+  (`vmm::verify_wx`, `verify_no_exec_outside_image`, a walk of every data-alias
+  page); a failed readback prints a `FAILED` line, writes a `BootChain` refusal
+  record and halts the boot. Kernel text is written only through
   `text_poke` (static keys, livepatch): a one-word write through a read-write,
   non-executable alias that is unmapped again after it.
 - **Ring-3 W^X.** The ELF loader maps a segment with `PF_W` read-write and

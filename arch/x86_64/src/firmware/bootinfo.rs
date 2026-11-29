@@ -97,7 +97,7 @@ pub fn for_each_hole(map: &[MemEntry], end: u64, mut f: impl FnMut(u64, u64)) {
     }
 }
 
-/// The kernel image stays in the direct map, so those reserved ranges are cut out of the holes. A split comes out as two.
+/// The holes with the `keep` ranges cut out. A split comes out as two.
 pub fn for_each_hole_except(map: &[MemEntry], end: u64, keep: &[(u64, u64)], mut f: impl FnMut(u64, u64)) {
     for_each_hole(map, end, |s, l| cut(s, s + l, keep, &mut f));
 }

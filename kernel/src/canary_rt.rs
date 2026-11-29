@@ -682,6 +682,13 @@ pub(crate) const NAMES: &[&str] = &[
     // image stays executable): ktests `mm_wx_image`, `mm_nx_outside_image`.
     "wx-skip",
     "nx-skip",
+    // boot/early.rs: the boot leaves the RAM map's alias of the image's writable
+    // sections mapped (ktest `mm_image_data_alias_unmapped`).
+    "data-alias-keep",
+    // entry/riscv64/smp.rs `publish_kernel_satp`: on a slid boot the secondaries
+    // are handed the boot root and run on it until their first switch
+    // (ktest `rv_secondary_leaves_boot_root`).
+    "secondary-boot-root",
     // boot/early.rs `mm_readback_failed`: a failed page-table read-back does
     // not stop the boot (gate row `mm: failed read-back halts`; the ktest
     // canary rows set it so their tests can read the broken mapping).

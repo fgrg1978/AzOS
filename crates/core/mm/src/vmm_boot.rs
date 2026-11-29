@@ -657,20 +657,10 @@ pub fn verify_pt_pool() -> (usize, usize) {
     (pages, bad)
 }
 
-/// The span in the image's VAs, and its alias where the image is mapped twice.
-fn ro_after_init_spans() -> [(usize, usize); 2] {
+/// `.data.ro_after_init` in whole pages. Its only mapping: the boot unmaps the RAM map's alias of the image's writable sections.
+fn ro_after_init_span() -> (usize, usize) {
     let ro = ro_after_init();
-    let s = ro.start & !(PAGE_SIZE - 1);
-    let e = (ro.end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-    if s >= e {
-        return [(0, 0); 2];
-    }
-    if crate::addr::KERNEL_IMAGE_OFFSET != crate::addr::KERNEL_PHYS_TO_VIRT_OFFSET {
-        let a = crate::addr::phys_to_virt(crate::addr::virt_to_phys(s));
-        [(s, e), (a, a + (e - s))]
-    } else {
-        [(s, e), (0, 0)]
-    }
+    (ro.start & !(PAGE_SIZE - 1), (ro.end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1))
 }
 
 /// After the W^X pass. Returns `(guarded, skipped)`. An unmapped page or a block is skipped: the range is not fully guarded. The caller flushes the TLB.
@@ -714,32 +704,23 @@ pub fn verify_guarded(start: usize, end: usize) -> (usize, usize) {
     (checked, open)
 }
 
-/// Including the x86_64 direct-map alias: a writable alias would defeat it. The caller seals `azos_common::hook` first, while the page is still writable.
+/// The caller seals `azos_common::hook` first, while the page is still writable.
 pub fn seal_ro_after_init() -> usize {
-    let spans = ro_after_init_spans();
+    let (s, e) = ro_after_init_span();
     RO_SEALED.store(true, Ordering::Release);
-    let mut pages = 0;
-    for &(s, e) in &spans {
-        if s >= e { continue; }
-        // The alias sits in the RAM map's megapages. A failed split shows in the readback.
-        let _ = split_mega_range(s, e);
-        let kpt = *KERNEL_PT.lock();
-        remap_range(kpt, s, e, PagePerms::KERNEL_RO);
-        pages += (e - s) / PAGE_SIZE;
+    if s >= e {
+        return 0;
     }
+    let kpt = *KERNEL_PT.lock();
+    remap_range(kpt, s, e, PagePerms::KERNEL_RO);
     ARCH.flush_tlb_all();
-    pages
+    (e - s) / PAGE_SIZE
 }
 
-/// Read `.data.ro_after_init` back, every mapping of it, expecting read-only.
+/// Read `.data.ro_after_init` back, expecting read-only.
 pub fn verify_ro_after_init() -> wx::WxReport {
-    let mut ranges = [wx::WxRange { start: 0, end: 0, flags: PagePerms::KERNEL_RO,
-                                    name: ".data.ro_after_init" }; 2];
-    for (r, (s, e)) in ranges.iter_mut().zip(ro_after_init_spans()) {
-        r.start = s;
-        r.end = e;
-    }
-    verify_ranges(&ranges)
+    let (start, end) = ro_after_init_span();
+    verify_ranges(&[wx::WxRange { start, end, flags: PagePerms::KERNEL_RO, name: ".data.ro_after_init" }])
 }
 
 /// Same plan as [`enforce_wx`]. A skipped non-leaf or an unsplit megapage is silent. Outside the image is [`strip_exec_outside_image`].

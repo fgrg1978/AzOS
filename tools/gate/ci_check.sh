@@ -3737,8 +3737,9 @@ par "aarch64 pac: per-process keys" aarch64_kernel_row "aarch64 pac: per-process
 # `plain`, a private config and target directory; the `plain` rows set n by
 # hand, as no defconfig does) and boot each four times with
 # tools/gate/kaslr_boot_row.sh, which wants a `[KASLR] image slid to 0x..` line, the
-# image mapped at that base, the RAM-map alias read-only, the early boot run to
-# its end, and the bases of the boots not all equal. The `plain` row is the
+# image mapped at that base, the RAM-map alias of its text read-only and of
+# its data unmapped, the early boot run to its end, and the bases of the boots
+# not all equal. The `plain` row is the
 # canary: an image built with KASLR n must read as unslid, AND the slid judge
 # must REJECT it (a judge that passes an image that does nothing is a row that
 # passes without looking). Canary by hand (reverted): `shared::relocate_image`
@@ -21151,10 +21152,14 @@ PY
     # `-append canary=...` (ktest_row's 5th argument) and builds nothing.
     #   mm_wx_image                   canary=wx-skip (boot skips enforce_wx)
     #   mm_nx_outside_image           canary=nx-skip (boot strips nothing)
+    #   mm_image_data_alias_unmapped  canary=data-alias-keep (boot keeps the
+    #                                 RAM map's alias of the image's data)
     #   mm_ro_after_init_sealed       canary=ro-seal-skip (boot never seals the hooks)
     #   percpu_areas_and_oor_refusal  percpu-oor-canary (area past nr_cpu_ids)
     #   sched_stack_guards_unmapped   canary=stack-guard-skip (no guard pages)
     #   mm_zicboz_zero_fill (rv)      canary=zicboz-skip (DTB Zicboz ignored)
+    #   rv_secondary_leaves_boot_root (rv)  canary=secondary-boot-root (slid
+    #                                 boot: secondaries keep the boot root)
     #   kheap_slab_selftest           slab-freelist-canary (panics in slab.rs)
     #   mm_zone_no_cross_type_reuse   zone-share-canary (a freed table frame keeps no zone)
     #   motor_commander_exit_stops_its_wheels  commander-exit-nostop-canary
@@ -21502,14 +21507,15 @@ PY
     # machine cannot isolate is recorded isolated.
     KTEST_CANARIES=",percpu-oor-canary,commander-exit-nostop-canary,tmpfs-bound-canary,tp-no-record-canary,partition-claims-isolation-canary"
     # F6: the boot-time ones are runtime canaries, armed in the same boot.
-    KTEST_BOOT_CANARIES="canary=wx-skip,nx-skip,mm-fail-continue,ro-seal-skip"
-    KTEST_CANARIED="mm_wx_image mm_nx_outside_image mm_ro_after_init_sealed percpu_areas_and_oor_refusal motor_commander_exit_stops_its_wheels a_dead_engines_drivetrain_command_is_stopped_and_the_loop_runs ram_fs_bound_refuses tp_switch_runs_cpu_flushes qos_partition_not_isolated_here"
+    KTEST_BOOT_CANARIES="canary=wx-skip,nx-skip,data-alias-keep,mm-fail-continue,ro-seal-skip"
+    KTEST_CANARIED="mm_wx_image mm_nx_outside_image mm_image_data_alias_unmapped mm_ro_after_init_sealed percpu_areas_and_oor_refusal motor_commander_exit_stops_its_wheels a_dead_engines_drivetrain_command_is_stopped_and_the_loop_runs ram_fs_bound_refuses tp_switch_runs_cpu_flushes qos_partition_not_isolated_here"
     # Both ISAs: `wx-skip` leaves the kernel text writable, so
     # the one text-write path (`text_poke`, W^X kept) refuses NotRx and the
     # SpinWait probe sites stay linked to their fallback
     # (`spin_sites_patched`; rv64 Zawrs/Zihintpause, `-cpu max` LSE).
     par "ktest canaries (rv)" ktest_row "ktest canaries (rv)" rv "$KTEST_CANARIES" \
-        "$KTEST_CANARIED mm_zicboz_zero_fill spin_sites_patched" "$KTEST_BOOT_CANARIES,zicboz-skip"
+        "$KTEST_CANARIED mm_zicboz_zero_fill rv_secondary_leaves_boot_root spin_sites_patched" \
+        "$KTEST_BOOT_CANARIES,zicboz-skip,secondary-boot-root"
     # aarch64 also: the same refusal leaves the A64_PAN=probe sites the
     # slow-path branch (`a64_pan_sites_patched`).
     par "ktest canaries (arm)" ktest_row "ktest canaries (arm)" arm "$KTEST_CANARIES" \
@@ -23983,6 +23989,7 @@ CPU 5 lacks hwcap bits"
     par "ktest fair charge queued canary (x86)" x86_ktest_row "ktest fair charge queued canary (x86)" ",eevdf-charge-queued-canary" "fair_tree_follows_the_lists"
     par "ktest fair tree augmentation canary (x86)" x86_ktest_row "ktest fair tree augmentation canary (x86)" ",eevdf-tree-canary" "fair_tree_follows_the_lists fair_tree_pick_is_the_scan"
     par "ktest inspect guard canary (x86)" x86_ktest_row "ktest inspect guard canary (x86)" "" "inspect_refresh_leaves_interrupts_as_they_were" "canary=usb-refresh-tail-guard"
+    par "ktest data alias canary (x86)" x86_ktest_row "ktest data alias canary (x86)" "" "mm_image_data_alias_unmapped" "canary=data-alias-keep,mm-fail-continue"
     par "ktest blk reap once (x86)" x86_ktest_row "ktest blk reap once (x86)" "" "" "" "" '^ok [0-9]+ - blk_reap_reports_once$'
     par "ktest kheap irq token (x86)" x86_ktest_row "ktest kheap irq token (x86)" "" "" "" "" '^ok [0-9]+ - kheap_irq_token_follows_the_interrupt_state$'
     par "ktest masked exit canary (x86)" x86_ktest_row "ktest masked exit canary (x86)" ",exit-irq-masked-canary" "a_task_that_exits_with_interrupts_masked_runs_the_exit_hook_unmasked"
@@ -33952,9 +33959,10 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
     a64_kbuild "qemu" >/dev/null 2>&1 || true
 
     # A failed read-back of the page table stops the boot: the kernel text
-    # left writable (`wx-skip`) or RAM left executable (`nx-skip`) halts after
-    # the record. The canary `mm-fail-continue` lets the boot go on, so the
-    # row that expects the halt must turn red.
+    # left writable (`wx-skip`), RAM left executable (`nx-skip`) or the slid
+    # image's data alias left mapped (`data-alias-keep`) halts after the
+    # record. The canary `mm-fail-continue` lets the boot go on, so the row
+    # that expects the halt must turn red.
     mm_halt_row() { # mm_halt_row <label> <rv|arm> <canaries> <PASS|FAIL>
         local label="$1" isa="$2" can="$3" expect="$4" log kimg pid i=0
         printf "  %-26s" "${label}..."
@@ -33987,6 +33995,7 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
     for mm_isa in rv arm; do
         par_row mm_halt_row "mm: failed W^X read-back halts ($mm_isa)" "$mm_isa" "wx-skip" PASS
         par_row mm_halt_row "mm: failed NX read-back halts ($mm_isa)" "$mm_isa" "nx-skip" PASS
+        par_row mm_halt_row "mm: failed data-alias read-back halts ($mm_isa)" "$mm_isa" "data-alias-keep" PASS
         par_row mm_halt_row "mm: read-back halt canary ($mm_isa)" "$mm_isa" "wx-skip,mm-fail-continue" FAIL
     done
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A hart that loses its context comes back through `_secondary_start`.
-//! Publish the saved root before `csrw satp`. Until then the hart runs at `satp = 0`, and the stack it restores must be in that root.
+//! It arrives on the kernel root (boot.S). Publish the saved root before `csrw satp`; the stack it restores must be mapped in that root.
 
 use azos_arch::firmware::SaveArea;
 use core::mem::offset_of;
@@ -56,7 +56,7 @@ azos_cpu_save_run:                       # a0 = area, a1 = finisher, a2 = arg
     ret
 
 .globl azos_cpu_resume_restore
-azos_cpu_resume_restore:                 # a0 = area; satp = 0, on the boot stack
+azos_cpu_resume_restore:                 # a0 = area; on the kernel root and the boot stack
     ld   tp, {tp}(a0)
     ld   t0, {satp}(a0)
     li   t1, {max_harts}
@@ -113,6 +113,7 @@ const _: () = assert!(azos_arch::firmware::RESUMED == isize::MAX);
 /// boot.S's question: the slot `hart` must restore, or null.
 #[unsafe(no_mangle)]
 pub extern "C" fn azos_cpu_resume_check(hart: usize) -> *mut SaveArea {
+    super::smp::note_entry_satp(hart);
     if WANTED { azos_arch::firmware::resume_area(hart) } else { core::ptr::null_mut() }
 }
 

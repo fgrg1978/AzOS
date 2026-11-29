@@ -43,11 +43,21 @@ pub mod cpu {
     pub fn write_satp(val: usize) {
         SATP.store(val, Ordering::SeqCst);
     }
-    /// No-op: see the module doc for why a skipped TLB flush is unobservable
-    /// on a host.
-    pub fn sfence_vma() {}
-    /// No-op: see the module doc.
-    pub fn sfence_vma_addr(_vaddr: usize) {}
+    static FLUSH_ALL: AtomicUsize = AtomicUsize::new(0);
+    static FLUSH_PAGE: AtomicUsize = AtomicUsize::new(0);
+
+    /// Counts the call; flushes nothing (see the module doc).
+    pub fn sfence_vma() {
+        FLUSH_ALL.fetch_add(1, Ordering::SeqCst);
+    }
+    /// Counts the call; flushes nothing (see the module doc).
+    pub fn sfence_vma_addr(_vaddr: usize) {
+        FLUSH_PAGE.fetch_add(1, Ordering::SeqCst);
+    }
+    /// (whole-TLB flushes, single-page flushes) so far.
+    pub fn tlb_flushes() -> (usize, usize) {
+        (FLUSH_ALL.load(Ordering::SeqCst), FLUSH_PAGE.load(Ordering::SeqCst))
+    }
 
     pub fn read_sstatus() -> usize {
         todo!("CSR stand-in: not reached by any test in this crate")

@@ -29,10 +29,11 @@ pub(crate) fn halt() -> ! {
 }
 
 /// The read-back of the image's own page-table protection failed (`stage`:
-/// 1 W^X, 2 NX outside the image, 3 the image's alias): the kernel is not
-/// what the boot planned, so the boot stops after a sealed record. Runtime
-/// gate canary `canary=mm-fail-continue` lets the boot go on, for the rows
-/// whose test reads the broken mapping back (`wx-skip`, `nx-skip`).
+/// 1 W^X, 2 NX outside the image, 3 the image's read-only alias, 4 its
+/// unmapped data alias): the kernel is not what the boot planned, so the boot
+/// stops after a sealed record. Runtime gate canary `canary=mm-fail-continue`
+/// lets the boot go on, for the rows whose test reads the broken mapping back
+/// (`wx-skip`, `nx-skip`, `data-alias-keep`).
 fn mm_readback_failed(stage: u64, first: usize, bad: usize) {
     azos_decision::record(
         azos_decision::Rule::BootChain,
@@ -50,11 +51,26 @@ fn mm_readback_failed(stage: u64, first: usize, bad: usize) {
 /// The subject of the boot-chain record of a failed page-table read-back.
 const MM_READBACK_STAGE: u32 = 0x4d4d_0001;
 
-/// The `[KASLR]` line (Kconfig `KASLR`, every ISA): whether the image was
-/// slid, the entropy bits of the slide and which seed sources fed it. The base
-/// address is printed only on a `BUILD_TYPE_DEV` image: the line is on the
-/// console and in the crash log, and a release image keeps its layout out of
-/// both.
+/// The image's alias in the RAM map, `[text, read-only end, end)` in whole
+/// pages: `_text_start`, `_rodata_end` and `_kernel_end` there. `None` where
+/// the image has no second address.
+fn image_alias() -> Option<[usize; 3]> {
+    if !azos_mm::addr::image_is_separate() {
+        return None;
+    }
+    let (text, ro_end, end) =
+        (&raw const crate::_text_start as usize, &raw const crate::_rodata_end as usize, &raw const crate::_kernel_end as usize);
+    let base = azos_mm::addr::phys_to_virt(azos_mm::addr::virt_to_phys(text));
+    let up = |va: usize| (base + (va - text) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    Some([up(text), up(ro_end), up(end)])
+}
+
+/// The pages of `[start, end)` the kernel's table still translates, and the first.
+fn mapped_pages(kpt: usize, start: usize, end: usize) -> (usize, usize) {
+    (start..end).step_by(PAGE_SIZE).filter(|&va| azos_mm::vmm::translate(kpt, va).is_some())
+        .fold((0, 0), |(n, first), va| (n + 1, if n == 0 { va } else { first }))
+}
+
 /// `tid`'s creator and Domain key, `(0, 0)` for a task that is gone.
 fn task_lineage(tid: u32) -> (u32, u32) {
     let domain = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
@@ -64,6 +80,11 @@ fn task_lineage(tid: u32) -> (u32, u32) {
     (azos_sched::scheduler::parent_of_tid(tid), domain)
 }
 
+/// The `[KASLR]` line (Kconfig `KASLR`, every ISA): whether the image was
+/// slid, the entropy bits of the slide and which seed sources fed it. The base
+/// address is printed only on a `BUILD_TYPE_DEV` image: the line is on the
+/// console and in the crash log, and a release image keeps its layout out of
+/// both.
 fn kaslr_report() {
     use azos_arch::mmu::kaslr;
     if !kaslr::ENABLED {
@@ -532,18 +553,12 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
                 mm_readback_failed(2, left.first, left.megapages + left.pages);
             }
 
-            // Where the image is mapped twice (x86_64: its link address and
-            // its frames in the direct map; aarch64 with KASLR: its window
-            // and its frames in the linear map), the alias of its text and
-            // read-only data is made read-only too: the NX sweep took X off
-            // it (RAM outside the image's VAs) but left it writable, and a
-            // writable alias of the text is the write W^X denies. The same
-            // planner and readback, with an empty text range. Constant-folded
-            // away where the image and RAM share one map (riscv64).
-            if azos_mm::addr::image_is_separate() {
-                use azos_mm::addr::{phys_to_virt, virt_to_phys};
-                let a0 = phys_to_virt(virt_to_phys(text_start)) & !(PAGE_SIZE - 1);
-                let e0 = (phys_to_virt(virt_to_phys(ro_end)) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            // An image mapped apart from the RAM map (x86_64 always, riscv64
+            // and aarch64 once KASLR slid it) has a second address there. The
+            // alias of its text and read-only data is read-only and not
+            // executable; the alias of its writable sections is unmapped, as
+            // a write through its fixed address would skip the slide.
+            if let Some([a0, e0, d1]) = image_alias() {
                 let unsplit = azos_mm::vmm::split_mega_range(a0, e0);
                 azos_mm::vmm::enforce_wx(a0, a0, a0, e0, e0, e0);
                 let rep = azos_mm::vmm::verify_wx(a0, a0, a0, e0, e0, e0);
@@ -560,6 +575,20 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
                         3, rep.first_bad,
                         rep.write_exec + rep.wrong_flags + rep.unmapped + rep.unsplit_megapage + unsplit,
                     );
+                }
+                let kpt = azos_mm::vmm::kernel_pagetable();
+                if !canary!("data-alias-keep") {
+                    azos_mm::vmm::unmap_kernel_range(kpt, e0, d1);
+                }
+                let (left, first) = mapped_pages(kpt, e0, d1);
+                if left == 0 {
+                    kprintln!("[MM] Image data alias in the RAM map: {} pages unmapped", (d1 - e0) / PAGE_SIZE);
+                } else {
+                    azos_records::kerr!(
+                        "[MM] FAILED: image data alias in the RAM map: {} of {} pages still mapped, first {:#x}",
+                        left, (d1 - e0) / PAGE_SIZE, first,
+                    );
+                    mm_readback_failed(4, first, left);
                 }
             }
         }
@@ -670,4 +699,30 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
 
     let ram = (mem_start as u64, crate::mem_range_end(mem_start, mem_size) as u64);
     EarlyBoot { num_cpus, pci_host, ram }
+}
+
+// Where the image has a second address in the RAM map, no page of the alias of
+// its writable sections translates and a static's alias lies in that range;
+// elsewhere a static has one address. Canary `canary=data-alias-keep`.
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn mm_image_data_alias_unmapped() {
+        static PROBE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0x4441_5441);
+        let va = &PROBE as *const core::sync::atomic::AtomicUsize as usize;
+        let alias = azos_mm::addr::phys_to_virt(azos_mm::addr::virt_to_phys(va));
+        let Some([_, d0, d1]) = image_alias() else {
+            return if alias == va { Ok(()) } else { Err("an image the RAM map holds has a second address") };
+        };
+        if !(d0..d1).contains(&alias) {
+            return Err("a static's RAM-map alias lies outside the range the boot unmaps");
+        }
+        let kpt = azos_mm::vmm::kernel_pagetable();
+        if mapped_pages(kpt, d0, d1).0 != 0 {
+            return Err("the RAM map still maps the alias of the image's writable sections");
+        }
+        if azos_mm::vmm::translate(kpt, va).is_none() {
+            return Err("the static's own image address does not translate");
+        }
+        Ok(())
+    }
 }

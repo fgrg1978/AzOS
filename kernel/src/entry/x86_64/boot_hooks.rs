@@ -593,7 +593,8 @@ fn direct_map_keep() -> [(u64, u64); 2] {
 
 /// The kernel image's frames `(start, len)`, page-aligned: reserved memory in
 /// the loader's map under Limine, but RAM the kernel owns, so the direct map
-/// keeps them (the image's alias there is made read-only by `early_main`).
+/// keeps them (`early_main` then makes the text and read-only data alias
+/// read-only and unmaps the alias of the writable sections).
 fn image_frames() -> (u64, u64) {
     // SAFETY: linker symbols' addresses, not dereferenced.
     let (s, e) = unsafe { (&crate::_text_start as *const u8 as usize, &crate::_kernel_end as *const u8 as usize) };

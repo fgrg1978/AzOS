@@ -4,7 +4,6 @@
 
 use azos_arch::{ArchImpl, ArchPlatform, ARCH, PAGE_SIZE, PAGE_SHIFT};
 pub const KERNEL_PHYS_TO_VIRT_OFFSET: usize = <ArchImpl as ArchPlatform>::KERNEL_PHYS_TO_VIRT_OFFSET;
-pub const KERNEL_IMAGE_OFFSET: usize = <ArchImpl as ArchPlatform>::KERNEL_IMAGE_OFFSET;
 
 /// Where the kernel dereferences RAM. Identity on riscv64 and host builds. An offset on an aarch64 or x86_64 kernel.
 #[inline(always)]

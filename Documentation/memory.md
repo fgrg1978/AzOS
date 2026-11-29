@@ -672,17 +672,30 @@ section's last page. The ranges are computed once (`wx::plan_with_ro`) and the
 same output is applied and then read back from the page table
 (`vmm::verify_wx`): the boot prints `[MM] W^X ok: N pages checked` only when
 the readback is clean, and `[MM] W^X FAILED` with the count of W+X, wrongly
-flagged, unmapped and unsplit pages otherwise. A failed read-back (W^X, the NX
-sweep outside the image, or the image's alias in the RAM map) stops the boot:
-it writes a `BootChain` refusal record and halts. Only the gate's runtime
-canary `mm-fail-continue` lets the boot go on.
+flagged, unmapped and unsplit pages otherwise.
+
+Where the image is mapped apart from the RAM map (x86_64, and riscv64 and
+aarch64 once KASLR slid it), the RAM map also holds the image's frames. Its
+alias of `.text` and `.rodata` is remapped read-only and not executable. Its
+alias of the writable sections (`_rodata_end` to `_kernel_end`:
+`.data.ro_after_init`, `.data`, `.bss`, the boot stack) is unmapped, so in the
+kernel page table kernel data has one address, the image's, once each CPU has
+switched to it. On slid aarch64 every CPU that starts, resumes or is hot-plugged
+enters `_aarch64_secondary_entry` and runs Rust with the boot identity tables in
+`TTBR0_EL1`, which map RAM (the first `BOOT_WINDOW`, extended over all RAM
+when the boot tables fit) at its physical address, read-write and executable
+at EL1 (no `PXN`), until `aarch64_secondary_mmu_init` installs the kernel's
+`TTBR0_EL1`. Both aliases are read back from the page
+table. A failed read-back (W^X, the NX sweep outside the image, the read-only
+alias, or a data-alias page still mapped) stops the boot: it writes a
+`BootChain` refusal record and halts. Only the gate's runtime canary
+`mm-fail-continue` lets the boot go on.
 
 `.data.ro_after_init` holds every function-pointer hook (`ro_hook!`) and, on
 x86_64, the IDT. It is mapped read-write with the rest of `.data` while the
 boot installs them; once every installer has run, before any other CPU or user
 task, `kernel/src/boot/seal.rs` seals the hooks (a later set panics) and
-remaps the section read-only, in the direct-map alias of the image too where
-there is one (x86_64).
+remaps the section read-only. The image mapping is its only one.
 
 User mappings follow the same rule: a region is never executable, and nothing
 adds WRITE to an executable user leaf.
