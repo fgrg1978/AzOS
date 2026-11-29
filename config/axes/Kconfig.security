@@ -398,7 +398,12 @@ choice
         retpoline sequence (an unpredicted return, about 20-30 cycles) without.
       require: the kernel is built WITHOUT the thunk (no cost at all) and the
         boot refuses a CPU with neither eIBRS nor AutoIBRS.
-      n: no thunk, nothing written: indirect branches are unprotected.
+      probe and require also fill the return stack after every VM exit:
+        all 32 entries on the retpoline path (81 instructions), one round
+        on an eIBRS core with post-barrier RSB predictions (PBRSB_NO clear,
+        6), none with AutoIBRS or another eIBRS core (a 3-instruction guard).
+      n: no thunk, no VM-exit fill, nothing written: indirect branches are
+        unprotected.
 
     config X86_MIT_SPECTRE_V2_NEVER
         bool "n: do not look at it, do nothing"

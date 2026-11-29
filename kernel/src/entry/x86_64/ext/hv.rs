@@ -918,16 +918,27 @@ mod tr_test {
     }
 }
 
-/// Both exit stubs, as built, run the BHB-clearing loop after the guest and before the stub returns to Rust:
-/// the guard on `X86_USER_MIT`'s loop bytes, then a call whose target loads the outer count from `X86_USER_MIT + 2`.
+/// The exit stubs as built, from the guest's exit to the stub's `pop rbp; ret`: the GPR clear, then the RSB fill
+/// guarded by `X86_USER_MIT + 3`, then the BHB loop guarded by `X86_USER_MIT + 1` whose target reads `X86_USER_MIT + 2`.
 #[cfg(feature = "ktest")]
-mod bhb_exit_test {
+mod exit_stub_test {
     use azos_arch::hv::svm::GuestRegs;
+    use azos_arch_api::isa::x86_64 as p;
 
     unsafe extern "C" {
         fn azos_svm_run(guest_vmcb_pa: u64, host_save_pa: u64, regs: *mut GuestRegs);
         fn azos_vmx_exit();
     }
+
+    const CLEAR: [u8; 38] = [
+        0x31, 0xC0, 0x31, 0xDB, 0x31, 0xC9, 0x31, 0xD2, 0x31, 0xF6, 0x31, 0xFF, 0x31, 0xED, 0x45, 0x31, 0xC0, 0x45, 0x31,
+        0xC9, 0x45, 0x31, 0xD2, 0x45, 0x31, 0xDB, 0x45, 0x31, 0xE4, 0x45, 0x31, 0xED, 0x45, 0x31, 0xF6, 0x45, 0x31, 0xFF,
+    ];
+    /// After `movzx ecx, byte ptr [rip + X86_USER_MIT + 3]`: `test; jz`, two `call; int3`, `add rsp, 16; dec; jnz; lfence`.
+    const FILL: [u8; 27] = [
+        0x85, 0xC9, 0x74, 0x17, 0xE8, 1, 0, 0, 0, 0xCC, 0xE8, 1, 0, 0, 0, 0xCC, 0x48, 0x83, 0xC4, 0x10, 0xFF, 0xC9, 0x75,
+        0xEC, 0x0F, 0xAE, 0xE8,
+    ];
 
     fn byte(a: usize) -> u8 {
         // SAFETY: every address read lies in a stub, up to its closing `pop rbp; ret`, or in a call target the guard vouches for.
@@ -943,42 +954,102 @@ mod bhb_exit_test {
         end.wrapping_add_signed(i32::from_le_bytes([byte(a), byte(a + 1), byte(a + 2), byte(a + 3)]) as isize)
     }
 
-    /// The loop calls from `a` to the stub's `pop rbp; ret`: `cmp word ptr [rip + X86_USER_MIT + 1], 0; je; call`.
-    fn loop_calls(mut a: usize) -> usize {
-        let mit = &azos_arch::ext::mitigations::X86_USER_MIT as *const _ as usize;
-        let mut n = 0;
-        while !has(a, &[0x5D, 0xC3]) {
-            if has(a, &[0x66, 0x83, 0x3D]) && rel(a + 3, a + 8) == mit + 1 && has(a + 7, &[0x00, 0x74, 0x05, 0xE8]) {
-                let t = rel(a + 11, a + 15);
-                if has(t, &[0x0F, 0xB6, 0x0D]) && rel(t + 3, t + 7) == mit + 2 {
-                    n += 1;
-                }
-                a += 15;
-                continue;
-            }
-            a += 1;
-        }
-        n
+    #[derive(Clone, Copy)]
+    struct Seen {
+        n: usize,
+        at: usize,
     }
 
-    fn body() -> Result<(), &'static str> {
-        let want = azos_arch_api::isa::x86_64::MIT_BHI.allowed() as usize;
+    /// How often, and first where, the GPR clear, the RSB fill and the BHB loop call appear from `a` to `pop rbp; ret`.
+    fn scan(mut a: usize) -> [Seen; 3] {
+        let mit = &azos_arch::ext::mitigations::X86_USER_MIT as *const _ as usize;
+        let mut seen = [Seen { n: 0, at: usize::MAX }; 3];
+        let mut hit = |k: usize, at: usize| {
+            seen[k].n += 1;
+            seen[k].at = seen[k].at.min(at);
+        };
+        while !has(a, &[0x5D, 0xC3]) {
+            if has(a, &CLEAR) {
+                hit(0, a);
+                a += CLEAR.len();
+            } else if has(a, &[0x0F, 0xB6, 0x0D]) && rel(a + 3, a + 7) == mit + 3 && has(a + 7, &FILL) {
+                hit(1, a);
+                a += 7 + FILL.len();
+            } else if has(a, &[0x66, 0x83, 0x3D]) && rel(a + 3, a + 8) == mit + 1 && has(a + 7, &[0x00, 0x74, 0x05, 0xE8]) {
+                let t = rel(a + 11, a + 15);
+                if has(t, &[0x0F, 0xB6, 0x0D]) && rel(t + 3, t + 7) == mit + 2 {
+                    hit(2, a);
+                }
+                a += 15;
+            } else {
+                a += 1;
+            }
+        }
+        seen
+    }
+
+    /// The SVM stub from its `vmrun`, and the VMX exit entry.
+    fn stubs() -> [[Seen; 3]; 2] {
         let mut svm = azos_svm_run as *const () as usize;
         while !has(svm, &[0x0F, 0x01, 0xD8]) {
             svm += 1;
         }
-        if loop_calls(svm) != want {
+        [scan(svm), scan(azos_vmx_exit as *const () as usize)]
+    }
+
+    fn clears_guest_registers() -> Result<(), &'static str> {
+        let [svm, vmx] = stubs();
+        if svm[0].n != 1 || vmx[0].n != 1 {
+            return Err("an exit stub does not zero every guest GPR once");
+        }
+        if [svm, vmx].iter().any(|s| s[0].at > s[1].at.min(s[2].at)) {
+            return Err("an exit stub runs the RSB fill or the BHB loop before the GPR clear");
+        }
+        Ok(())
+    }
+
+    fn fills_the_return_stack() -> Result<(), &'static str> {
+        let [svm, vmx] = stubs();
+        let want = p::MIT_SPECTRE_V2.allowed() as usize;
+        if svm[1].n != want {
+            return Err("the SVM exit does not run the RSB fill once (X86_MIT_SPECTRE_V2 allows it)");
+        }
+        if vmx[1].n != want {
+            return Err("the VMX exit does not run the RSB fill once (X86_MIT_SPECTRE_V2 allows it)");
+        }
+        if [svm, vmx].iter().any(|s| s[2].n != 0 && s[1].at > s[2].at) {
+            return Err("an exit stub calls the BHB loop before the RSB fill");
+        }
+        Ok(())
+    }
+
+    fn clears_branch_history() -> Result<(), &'static str> {
+        let [svm, vmx] = stubs();
+        let want = p::MIT_BHI.allowed() as usize;
+        if svm[2].n != want {
             return Err("the SVM exit does not run the BHB-clearing loop once (X86_MIT_BHI allows it)");
         }
-        if loop_calls(azos_vmx_exit as *const () as usize) != want {
+        if vmx[2].n != want {
             return Err("the VMX exit does not run the BHB-clearing loop once (X86_MIT_BHI allows it)");
         }
         Ok(())
     }
 
     azos_ktest::ktest! {
+        fn hv_exit_clears_guest_registers() {
+            clears_guest_registers()
+        }
+    }
+
+    azos_ktest::ktest! {
+        fn hv_exit_fills_the_return_stack() {
+            fills_the_return_stack()
+        }
+    }
+
+    azos_ktest::ktest! {
         fn hv_exit_clears_branch_history() {
-            body()
+            clears_branch_history()
         }
     }
 }

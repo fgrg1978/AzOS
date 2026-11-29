@@ -23935,7 +23935,8 @@ CPU 5 lacks hwcap bits"
     # hv ktest's plain `ok` line; the trailing `$` refuses `ok N - name # SKIP`.
     x86_hv_ok_lines=$'\\[HV\\] svm rev\n^ok [0-9]+ - hv_svm_guest_exits$\n^ok [0-9]+ - hv_svm_privileged_intercepts$
 ^ok [0-9]+ - hv_enter_guest$\n^ok [0-9]+ - hv_debug_registers_follow_the_vcpu$\n^ok [0-9]+ - hv_guest_cr4_pke_is_refused$
-^ok [0-9]+ - hv_tss_limit_reloaded_before_the_io_bitmap$\n^ok [0-9]+ - hv_exit_clears_branch_history$'
+^ok [0-9]+ - hv_tss_limit_reloaded_before_the_io_bitmap$\n^ok [0-9]+ - hv_exit_clears_guest_registers$
+^ok [0-9]+ - hv_exit_fills_the_return_stack$\n^ok [0-9]+ - hv_exit_clears_branch_history$'
     par "ktest (x86)" x86_ktest_row "ktest (x86)" "" "" "" "" "$x86_hv_ok_lines"
     # EPYC-Rome has no PKU; `pku=on` lets the CR4.PKE ktest run.
     x86_ktest_row_svm() {
@@ -23959,6 +23960,10 @@ CPU 5 lacks hwcap bits"
     par "ktest kstack reuse canary (x86)" x86_ktest_row "ktest kstack reuse canary (x86)" ",kstack-reuse-no-shootdown-canary" "kstack_reused_slot_is_seen_fresh_on_every_cpu"
     # The VM-exit stubs are built without the BHB-clearing loop.
     par "ktest bhb vmexit canary (x86)" x86_ktest_row "ktest bhb vmexit canary (x86)" ",x86-bhb-vmexit-canary" "hv_exit_clears_branch_history"
+    # The VM-exit stubs are built without the RSB fill.
+    par "ktest rsb vmexit canary (x86)" x86_ktest_row "ktest rsb vmexit canary (x86)" ",x86-rsb-vmexit-canary" "hv_exit_fills_the_return_stack"
+    # The VM-exit stubs are built without the guest GPR clear.
+    par "ktest gpr vmexit canary (x86)" x86_ktest_row "ktest gpr vmexit canary (x86)" ",x86-gpr-vmexit-canary" "hv_exit_clears_guest_registers"
     # The overflow probe (see `kstack_overflow_row`): #DF on its IST stack.
     x86_kstack_overflow_row() {
         local label="x86_64 kstack: overflow is reported"

@@ -374,7 +374,8 @@ entry 0.
 | L1 terminal fault | PTE inversion by construction: a not-present entry the kernel writes names no frame, and frame 0 is never allocated | |
 | MDS, TAA, RFDS | `verw` on every return to ring 3 (guarded by one byte), effective when the microcode provides buffer clearing | `vulnerable` without it |
 | Gather data sampling | Microcode mitigation kept enabled (`IA32_MCU_OPT_CTRL`) | `vulnerable` if missing or locked off |
-| Spectre v2 | eIBRS (`IA32_SPEC_CTRL.IBRS`), else AutoIBRS (`EFER.AIBRS`), else retpoline: the kernel is built with the external indirect-branch thunk and the boot patches it once to a plain `jmp` when hardware protects indirect branches. Under `require` the kernel is built without the thunk. | |
+| Spectre v2 | eIBRS (`IA32_SPEC_CTRL.IBRS`), else AutoIBRS (`EFER.AIBRS`), else retpoline: the kernel is built with the external indirect-branch thunk and the boot patches it once to a plain `jmp` when hardware protects indirect branches. Under `require` the kernel is built without the thunk. Every VM exit (SVM and VMX) fills the return stack before the first host return: all 32 entries on the retpoline path, one round on an eIBRS core with post-barrier RSB predictions (`ARCH_CAPABILITIES.PBRSB_NO` clear and not one of the unaffected Atom models), none with AutoIBRS, which clears the return stack on VM exit, or on another eIBRS core. | |
+| Guest registers after a VM exit | Every VM exit zeroes all general-purpose registers except `rsp` right after saving the guest's, so no guest value reaches host code, even speculatively | |
 | Branch history injection | `BHI_DIS_S`, else the BHB-clearing loop on syscall entry and every VM exit (`bhb-clear`); retpoline covers a CPU with no eIBRS | |
 | Retbleed | Covered by eIBRS where present | Other affected CPUs `vulnerable` |
 | Speculative return stack overflow (AMD) | Reported only | `vulnerable` unless the CPU is not affected |
