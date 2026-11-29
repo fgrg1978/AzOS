@@ -20,6 +20,62 @@ macro_rules! bhb_clear_after_exit {
 const BHB_ON_EXIT: u32 =
     (azos_arch_api::isa::x86_64::MIT_BHI.allowed() && !cfg!(feature = "x86-bhb-vmexit-canary")) as u32;
 
+/// Zeroes every GPR but rsp once the guest's values are saved, so no host path can consume them, even speculatively.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+macro_rules! clear_guest_gprs_after_exit {
+    () => {
+        ".if {clear_gprs}
+        xor eax, eax
+        xor ebx, ebx
+        xor ecx, ecx
+        xor edx, edx
+        xor esi, esi
+        xor edi, edi
+        xor ebp, ebp
+        xor r8d, r8d
+        xor r9d, r9d
+        xor r10d, r10d
+        xor r11d, r11d
+        xor r12d, r12d
+        xor r13d, r13d
+        xor r14d, r14d
+        xor r15d, r15d
+        .endif"
+    };
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+const CLEAR_GPRS_ON_EXIT: u32 = !cfg!(feature = "x86-gpr-vmexit-canary") as u32;
+
+/// Overwrites the guest's return stack entries before the host's first unbalanced RET: byte 3 of `X86_USER_MIT`
+/// rounds of two calls whose return addresses are dropped. The lfence stops a mispredicted loop exit. Clobbers ecx.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+macro_rules! rsb_fill_after_exit {
+    () => {
+        ".if {mit_rsb}
+        movzx ecx, byte ptr [rip + {user_mit} + 3]
+        test ecx, ecx
+        jz 4f
+        3:
+        call 5f
+        int3
+        5:
+        call 6f
+        int3
+        6:
+        add rsp, 16
+        dec ecx
+        jnz 3b
+        lfence
+        4:
+        .endif"
+    };
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+const RSB_ON_EXIT: u32 =
+    (azos_arch_api::isa::x86_64::MIT_SPECTRE_V2.allowed() && !cfg!(feature = "x86-rsb-vmexit-canary")) as u32;
+
 pub mod apic;
 pub mod cpuid;
 pub mod entry;

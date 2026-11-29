@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Mitigations from architectural bits first. The family/model table is only for a bug with no published bit.
-//! In the tree: eIBRS or AutoIBRS else retpoline, `BHI_DIS_S` (bit 10) else the BHB-clearing loop on syscall entry and VM exit, `verw` for MDS/TAA/RFDS, GDS left enabled, the Zenbleed `DE_CFG` bit.
+//! In the tree: eIBRS or AutoIBRS else retpoline, `BHI_DIS_S` (bit 10) else the BHB-clearing loop on syscall entry and VM exit, the RSB fill on VM exit (retpoline, or PBRSB on eIBRS), `verw` for MDS/TAA/RFDS, GDS left enabled, the Zenbleed `DE_CFG` bit.
 //! L1TF is PTE inversion: a not-present PTE holds no frame address, and frame 0 is never allocated. KPTI, the return thunk and safe-RET are not in the tree.
 
 use azos_arch_api::isa::ExtPolicy;
@@ -42,6 +42,7 @@ pub mod arch_cap {
     pub const TAA_NO: u64 = 1 << 8;
     pub const RRSBA: u64 = 1 << 19;
     pub const BHI_NO: u64 = 1 << 20;
+    pub const PBRSB_NO: u64 = 1 << 24;
     pub const GDS_CTRL: u64 = 1 << 25;
     pub const GDS_NO: u64 = 1 << 26;
     pub const RFDS_NO: u64 = 1 << 27;
@@ -160,6 +161,11 @@ impl Probe {
     pub fn eibrs(&self) -> bool {
         self.intel() && self.spec_ctrl && self.cap(arch_cap::IBRS_ALL)
     }
+
+    /// eIBRS lets the last guest CALL predict the host's first unbalanced RET (post-barrier RSB predictions).
+    fn pbrsb(&self) -> bool {
+        !self.cap(arch_cap::PBRSB_NO) && !self.intel_model_in(INTEL_NO_PBRSB)
+    }
 }
 
 /// Is IA32_ARCH_CAPABILITIES readable (CPUID.(7,0):EDX[29])?
@@ -199,8 +205,16 @@ const INTEL_BHB_LONG: &[u16] = &[
     0x97, 0x9A, 0xBE, 0xB7, 0xBA, 0xBF, 0xAC, 0xAA, 0xC6, 0xC5, 0xB5, 0xBD, 0xCC, 0x8F, 0xCF, 0xAD, 0xAE, 0xAF, 0xB6,
 ];
 /// BHB-clearing loop counts (outer, inner): before Alder Lake, and Alder Lake and newer.
+/// Goldmont Plus and Tremont: eIBRS without post-barrier RSB predictions.
+const INTEL_NO_PBRSB: &[u16] = &[0x7A, 0x86, 0x96, 0x9C];
+
 pub const BHB_SHORT: (u8, u8) = (5, 5);
 pub const BHB_LONG: (u8, u8) = (12, 7);
+
+/// VM-exit RSB fill iterations, two calls each: all 32 entries without eIBRS or AutoIBRS (AutoIBRS clears it on
+/// VM exit), or one round that retires a call before the first unbalanced RET on a PBRSB-affected eIBRS core.
+pub const RSB_FILL_ALL: u8 = 16;
+pub const RSB_FILL_PBRSB: u8 = 1;
 
 /// Parts affected by Retbleed (Skylake through Rocket Lake without eIBRS
 /// protection of returns, Cannon Lake, Lakefield).
@@ -375,6 +389,8 @@ pub struct Plan {
     pub bhb_clear: bool,
     /// The loop's (outer, inner) counts.
     pub bhb_loops: (u8, u8),
+    /// RSB fill iterations after every VM exit (0: none).
+    pub rsb_fill_on_exit: u8,
     /// Set DE_CFG bit 9.
     pub de_cfg_zenbleed: bool,
     /// Clear IA32_MCU_OPT_CTRL.GDS_MITG_DIS.
@@ -390,14 +406,16 @@ impl Plan {
         verw_on_exit: false,
         bhb_clear: false,
         bhb_loops: BHB_SHORT,
+        rsb_fill_on_exit: 0,
         de_cfg_zenbleed: false,
         gds_enable: false,
     };
 
-    /// The `X86_USER_MIT` word: bit 0 `verw` on exit; bytes 1 and 2 the loop's inner and outer counts, 0 without the loop.
+    /// The `X86_USER_MIT` word: bit 0 `verw` on exit; bytes 1 and 2 the loop's inner and outer counts, 0 without the loop;
+    /// byte 3 the VM-exit RSB fill iterations.
     pub const fn user_mit(&self) -> u32 {
         let bhb = if self.bhb_clear { (self.bhb_loops.0 as u32) << 16 | (self.bhb_loops.1 as u32) << 8 } else { 0 };
-        bhb | self.verw_on_exit as u32
+        (self.rsb_fill_on_exit as u32) << 24 | bhb | self.verw_on_exit as u32
     }
 }
 
@@ -491,6 +509,11 @@ pub fn decide(pr: &Probe, pol: &Policies) -> (Report, Plan) {
     if plan.bhb_clear && (pr.hypervisor || pr.intel_model_in(INTEL_BHB_LONG)) {
         plan.bhb_loops = BHB_LONG;
     }
+    plan.rsb_fill_on_exit = match spectre_v2 {
+        Verdict::Mitigated(Method::Retpoline) => RSB_FILL_ALL,
+        Verdict::Mitigated(Method::Eibrs) if pr.pbrsb() => RSB_FILL_PBRSB,
+        _ => 0,
+    };
     plan.verw_on_exit = [mds, taa, rfds].contains(&Verdict::Mitigated(Method::Verw));
     plan.de_cfg_zenbleed = zenbleed == Verdict::Mitigated(Method::DeCfg);
     plan.gds_enable = gds == Verdict::Mitigated(Method::Microcode) && pr.mcu_opt_ctrl & MCU_OPT_GDS_MITG_DIS != 0;
@@ -925,6 +948,7 @@ mod tests {
         assert_eq!(arch_cap::TAA_NO, 1 << 8);
         assert_eq!(arch_cap::RRSBA, 1 << 19);
         assert_eq!(arch_cap::BHI_NO, 1 << 20);
+        assert_eq!(arch_cap::PBRSB_NO, 1 << 24);
         assert_eq!(arch_cap::GDS_CTRL, 1 << 25);
         assert_eq!(arch_cap::GDS_NO, 1 << 26);
         assert_eq!(arch_cap::RFDS_NO, 1 << 27);
@@ -984,7 +1008,8 @@ mod tests {
         // Pre-Alder Lake bare metal: the short loop. Under a hypervisor the host core is unknown: the long one.
         assert_eq!(decide(&Probe { hypervisor: false, ..icelake_server() }, &PROBE).1.bhb_loops, BHB_SHORT);
         assert_eq!(plan.bhb_loops, BHB_LONG);
-        assert_eq!(plan.user_mit(), 12 << 16 | 7 << 8);
+        assert_eq!(plan.user_mit(), (RSB_FILL_PBRSB as u32) << 24 | 12 << 16 | 7 << 8);
+        let plan = Plan { rsb_fill_on_exit: 0, ..plan };
         assert_eq!(Plan { verw_on_exit: true, bhb_loops: BHB_SHORT, ..plan }.user_mit(), 5 << 16 | 5 << 8 | 1);
         // An Alder Lake class core whose BHI_CTRL is hidden: the long loop even on bare metal.
         let adl = Probe { hypervisor: false, ident: CpuIdent { model: 0x9A, ..icelake_server().ident }, ..icelake_server() };
@@ -999,7 +1024,7 @@ mod tests {
         assert_eq!(r.bhi, Verdict::Mitigated(Method::BhiDisS));
         assert_eq!(plan.spec_ctrl, SPEC_CTRL_IBRS | SPEC_CTRL_BHI_DIS_S);
         assert!(!plan.bhb_clear, "BHI_DIS_S replaces the loop");
-        assert_eq!(plan.user_mit() >> 8, 0, "no loop: the word's BHB bytes are 0");
+        assert_eq!(plan.user_mit() >> 8 & 0xFFFF, 0, "no loop: the word's BHB bytes are 0");
         assert_eq!(r.gds.label(), "not-affected");
         assert_eq!(r.rfds.label(), "not-affected");
         // eIBRS also covers Retbleed on a part that would be listed.
@@ -1136,6 +1161,26 @@ mod tests {
         // MDS and TAA share one choice.
         let req = Policies { mds_taa: ExtPolicy::Require, ..PROBE };
         assert_eq!(decide(&nehalem(), &req).0.refusal(&req).map(|f| f.name), Some("mds"));
+    }
+
+    #[test]
+    fn rsb_fill_per_cpu() {
+        let fill = |p: Probe| decide(&p, &PROBE).1.rsb_fill_on_exit;
+        assert_eq!(fill(skylake()), RSB_FILL_ALL, "retpoline: every entry");
+        assert_eq!(fill(rome()), RSB_FILL_ALL, "AMD without AutoIBRS: every entry");
+        assert_eq!(fill(genoa()), 0, "AutoIBRS clears the return stack on VM exit");
+        assert_eq!(fill(icelake_server()), RSB_FILL_PBRSB, "eIBRS without PBRSB_NO");
+        let no_pbrsb = Probe { arch_caps: icelake_server().arch_caps | arch_cap::PBRSB_NO, ..icelake_server() };
+        assert_eq!(fill(no_pbrsb), 0);
+        for m in INTEL_NO_PBRSB {
+            let atom = Probe { ident: CpuIdent { model: *m, ..icelake_server().ident }, ..icelake_server() };
+            assert_eq!(fill(atom), 0, "{m:#x}");
+        }
+        assert_eq!(fill(intel(0x1C)), 0, "in-order core");
+        assert_eq!(decide(&skylake(), &Policies { spectre_v2: ExtPolicy::Never, ..PROBE }).1.rsb_fill_on_exit, 0);
+        let plan = decide(&skylake(), &PROBE).1;
+        assert_eq!(plan.user_mit() >> 24, RSB_FILL_ALL as u32);
+        assert_eq!(Plan { rsb_fill_on_exit: 0, ..plan }.user_mit() >> 24, 0);
     }
 
     #[test]

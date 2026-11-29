@@ -87,6 +87,8 @@ global_asm!(
     "pop rax",
     "mov [rdi + 40], rax",
     "add rsp, 8",
+    clear_guest_gprs_after_exit!(),
+    rsb_fill_after_exit!(),
     bhb_clear_after_exit!(),
     "xor eax, eax",
     ".Lvmx_done:",
@@ -98,6 +100,8 @@ global_asm!(
     "pop rbp",
     "ret",
     ".size azos_vmx_run, . - azos_vmx_run",
+    clear_gprs = const super::CLEAR_GPRS_ON_EXIT,
+    mit_rsb = const super::RSB_ON_EXIT,
     mit_bhb = const super::BHB_ON_EXIT,
     user_mit = sym crate::ext::mitigations::X86_USER_MIT,
 );
