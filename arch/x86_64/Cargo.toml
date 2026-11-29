@@ -26,6 +26,8 @@ x86-cpuid-canary = []
 # Host-test canary (tests/host/x86-platform-tests): cpu/ucode.rs does not
 # compute an Intel update's checksum, so `a_corrupted_update_is_refused` fails.
 x86-ucode-canary = []
+# Gate canary (ktest `hv_exit_clears_branch_history`): the SVM and VMX exit stubs drop the BHB-clearing loop.
+x86-bhb-vmexit-canary = []
 # Gate canary (ktest `tlb_shootdown_cross_cpu`): the shootdown computes its
 # remote mask and sends no IPI, so a CPU keeps a stale translation.
 tlb-local-only = []

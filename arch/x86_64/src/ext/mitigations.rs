@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Mitigations from architectural bits first. The family/model table is only for a bug with no published bit.
-//! In the tree: eIBRS or AutoIBRS else retpoline, `BHI_DIS_S` (bit 10) else the BHB-clearing loop on syscall entry, `verw` for MDS/TAA/RFDS, GDS left enabled, the Zenbleed `DE_CFG` bit.
+//! In the tree: eIBRS or AutoIBRS else retpoline, `BHI_DIS_S` (bit 10) else the BHB-clearing loop on syscall entry and VM exit, `verw` for MDS/TAA/RFDS, GDS left enabled, the Zenbleed `DE_CFG` bit.
 //! L1TF is PTE inversion: a not-present PTE holds no frame address, and frame 0 is never allocated. KPTI, the return thunk and safe-RET are not in the tree.
 
 use azos_arch_api::isa::ExtPolicy;
@@ -258,7 +258,7 @@ pub enum Method {
     Retpoline,
     /// IA32_SPEC_CTRL.BHI_DIS_S.
     BhiDisS,
-    /// The BHB-clearing loop on every syscall entry (a CPU with eIBRS, no BHI_NO and no BHI_DIS_S).
+    /// The BHB-clearing loop on every syscall entry and VM exit (a CPU with eIBRS, no BHI_NO and no BHI_DIS_S).
     BhbClear,
     /// `verw` before ring 3 (clears the CPU's buffers).
     Verw,
@@ -371,7 +371,7 @@ pub struct Plan {
     pub thunk: ThunkMode,
     /// Execute `verw` on every return to ring 3.
     pub verw_on_exit: bool,
-    /// Run the BHB-clearing loop on every syscall entry.
+    /// Run the BHB-clearing loop on every syscall entry and VM exit.
     pub bhb_clear: bool,
     /// The loop's (outer, inner) counts.
     pub bhb_loops: (u8, u8),
@@ -722,7 +722,7 @@ use crate::cpu::{rdmsr, wrmsr};
 const MSR_EFER: u32 = 0xC000_0080;
 
 #[cfg(target_arch = "x86_64")]
-/// `Plan::user_mit` of the boot's plan, read by `trap_entry.S` on every syscall entry and return to ring 3.
+/// `Plan::user_mit` of the boot's plan, read by `trap_entry.S` on every syscall entry and return to ring 3, and by the VM-exit stubs.
 #[unsafe(no_mangle)]
 pub static X86_USER_MIT: AtomicU32 = AtomicU32::new(0);
 

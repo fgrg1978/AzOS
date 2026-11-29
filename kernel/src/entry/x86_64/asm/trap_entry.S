@@ -463,6 +463,8 @@ x86_64_ipc_resume_stub:
 // Intel's BHB-clearing sequence as Linux's clear_bhb_loop, with the boot's counts: 5 outer and 5 inner before Alder Lake, 12 and 7 from Alder Lake on and under a hypervisor. Clobbers eax and ecx; the calls and returns match.
 // The RETs sit in the upper half of a 64-byte line and the loop is calls and returns so the loop stream detector does not take it over.
 .balign 64, 0xcc
+.global x86_bhb_clear_loop
+.type x86_bhb_clear_loop, @function
 x86_bhb_clear_loop:
     movzbl X86_USER_MIT+2(%rip), %ecx
     call .Lbhb_outer
@@ -490,6 +492,7 @@ x86_bhb_clear_loop:
 .Lbhb_done:
     lfence
     ret
+.size x86_bhb_clear_loop, . - x86_bhb_clear_loop
 .endif
 
 x86_64_ret_to_user:

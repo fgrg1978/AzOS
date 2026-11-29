@@ -917,3 +917,68 @@ mod tr_test {
         }
     }
 }
+
+/// Both exit stubs, as built, run the BHB-clearing loop after the guest and before the stub returns to Rust:
+/// the guard on `X86_USER_MIT`'s loop bytes, then a call whose target loads the outer count from `X86_USER_MIT + 2`.
+#[cfg(feature = "ktest")]
+mod bhb_exit_test {
+    use azos_arch::hv::svm::GuestRegs;
+
+    unsafe extern "C" {
+        fn azos_svm_run(guest_vmcb_pa: u64, host_save_pa: u64, regs: *mut GuestRegs);
+        fn azos_vmx_exit();
+    }
+
+    fn byte(a: usize) -> u8 {
+        // SAFETY: every address read lies in a stub, up to its closing `pop rbp; ret`, or in a call target the guard vouches for.
+        unsafe { *(a as *const u8) }
+    }
+
+    fn has(a: usize, b: &[u8]) -> bool {
+        b.iter().enumerate().all(|(i, &x)| byte(a + i) == x)
+    }
+
+    /// The rip-relative target of the 32-bit displacement at `a`, whose instruction ends at `end`.
+    fn rel(a: usize, end: usize) -> usize {
+        end.wrapping_add_signed(i32::from_le_bytes([byte(a), byte(a + 1), byte(a + 2), byte(a + 3)]) as isize)
+    }
+
+    /// The loop calls from `a` to the stub's `pop rbp; ret`: `cmp word ptr [rip + X86_USER_MIT + 1], 0; je; call`.
+    fn loop_calls(mut a: usize) -> usize {
+        let mit = &azos_arch::ext::mitigations::X86_USER_MIT as *const _ as usize;
+        let mut n = 0;
+        while !has(a, &[0x5D, 0xC3]) {
+            if has(a, &[0x66, 0x83, 0x3D]) && rel(a + 3, a + 8) == mit + 1 && has(a + 7, &[0x00, 0x74, 0x05, 0xE8]) {
+                let t = rel(a + 11, a + 15);
+                if has(t, &[0x0F, 0xB6, 0x0D]) && rel(t + 3, t + 7) == mit + 2 {
+                    n += 1;
+                }
+                a += 15;
+                continue;
+            }
+            a += 1;
+        }
+        n
+    }
+
+    fn body() -> Result<(), &'static str> {
+        let want = azos_arch_api::isa::x86_64::MIT_BHI.allowed() as usize;
+        let mut svm = azos_svm_run as *const () as usize;
+        while !has(svm, &[0x0F, 0x01, 0xD8]) {
+            svm += 1;
+        }
+        if loop_calls(svm) != want {
+            return Err("the SVM exit does not run the BHB-clearing loop once (X86_MIT_BHI allows it)");
+        }
+        if loop_calls(azos_vmx_exit as *const () as usize) != want {
+            return Err("the VMX exit does not run the BHB-clearing loop once (X86_MIT_BHI allows it)");
+        }
+        Ok(())
+    }
+
+    azos_ktest::ktest! {
+        fn hv_exit_clears_branch_history() {
+            body()
+        }
+    }
+}

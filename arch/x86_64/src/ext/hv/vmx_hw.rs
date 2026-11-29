@@ -87,6 +87,7 @@ global_asm!(
     "pop rax",
     "mov [rdi + 40], rax",
     "add rsp, 8",
+    bhb_clear_after_exit!(),
     "xor eax, eax",
     ".Lvmx_done:",
     "pop r15",
@@ -97,6 +98,8 @@ global_asm!(
     "pop rbp",
     "ret",
     ".size azos_vmx_run, . - azos_vmx_run",
+    mit_bhb = const super::BHB_ON_EXIT,
+    user_mit = sym crate::ext::mitigations::X86_USER_MIT,
 );
 
 unsafe extern "C" {

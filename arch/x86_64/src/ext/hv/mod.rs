@@ -3,6 +3,23 @@
 //! Probe is a pure decision over CPUID and the lock MSRs (`VM_CR.SVMDIS`, `IA32_FEATURE_CONTROL`). Firmware off is no hypervisor, with a record, unless Kconfig is `require`.
 //! SVM when it is usable, otherwise VMX with EPT, unrestricted guest and `INVEPT` when [`vmx::Controls::resolve`] accepts every control. Nothing here runs a guest until the monitor asks.
 
+/// The syscall entry's BHB-clearing loop after a VM exit, before any host indirect branch. Clobbers eax and ecx.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+macro_rules! bhb_clear_after_exit {
+    () => {
+        ".if {mit_bhb}
+        cmp word ptr [rip + {user_mit} + 1], 0
+        je 2f
+        call x86_bhb_clear_loop
+        2:
+        .endif"
+    };
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+const BHB_ON_EXIT: u32 =
+    (azos_arch_api::isa::x86_64::MIT_BHI.allowed() && !cfg!(feature = "x86-bhb-vmexit-canary")) as u32;
+
 pub mod apic;
 pub mod cpuid;
 pub mod entry;

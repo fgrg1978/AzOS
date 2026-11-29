@@ -375,7 +375,7 @@ entry 0.
 | MDS, TAA, RFDS | `verw` on every return to ring 3 (guarded by one byte), effective when the microcode provides buffer clearing | `vulnerable` without it |
 | Gather data sampling | Microcode mitigation kept enabled (`IA32_MCU_OPT_CTRL`) | `vulnerable` if missing or locked off |
 | Spectre v2 | eIBRS (`IA32_SPEC_CTRL.IBRS`), else AutoIBRS (`EFER.AIBRS`), else retpoline: the kernel is built with the external indirect-branch thunk and the boot patches it once to a plain `jmp` when hardware protects indirect branches. Under `require` the kernel is built without the thunk. | |
-| Branch history injection | `BHI_DIS_S`; retpoline covers a CPU with no eIBRS | An eIBRS CPU with neither `BHI_NO` nor `BHI_DIS_S` is `vulnerable` |
+| Branch history injection | `BHI_DIS_S`, else the BHB-clearing loop on syscall entry and every VM exit (`bhb-clear`); retpoline covers a CPU with no eIBRS | |
 | Retbleed | Covered by eIBRS where present | Other affected CPUs `vulnerable` |
 | Speculative return stack overflow (AMD) | Reported only | `vulnerable` unless the CPU is not affected |
 | Zenbleed | `DE_CFG` chicken bit unless the microcode is the fixed one | |
