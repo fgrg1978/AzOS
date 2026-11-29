@@ -613,9 +613,11 @@ choice
         bool "RT for every non-idle task (static RT appliances only)"
         depends on SCHED_CLASS_RT
         help
-          Every task is labelled RT (the class decides its wake placement and
-          wake preemption). What is charged against the band budget is still
-          decided by the priority number: a task above the band is not charged.
+          Every task is labelled RT: the label decides its wake placement and
+          the class it wakes in. A running task competes in the class of its
+          priority level, in the pick and at a wake alike. What is charged
+          against the band budget is still decided by the priority number: a
+          task above the band is not charged.
           For a static profile whose every task is a periodic control loop.
 
 endchoice

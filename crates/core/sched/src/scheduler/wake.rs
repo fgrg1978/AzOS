@@ -100,13 +100,19 @@ pub(super) unsafe fn wake_enqueue_preempting(cpu: usize, idx: usize, check: bool
 /// The facts of task `idx` for [`preempt::must_preempt`]. A DL task's
 /// deadline is the owner hart's state, readable here because `cpu` is the
 /// calling hart (a reservation is pinned to the hart that admitted it).
+/// The running task competes as the pick sees it (`classes::level_class`), the woken one by its label.
 #[inline]
-unsafe fn preempt_facts(cpu: usize, idx: usize) -> preempt::Running {
+unsafe fn preempt_facts(cpu: usize, idx: usize, running: bool) -> preempt::Running {
     use crate::sc::Class;
-    let class = classes::class_of(idx).unwrap_or(Class::Fair);
+    let p = task_ref(idx).priority.load(Ordering::Relaxed);
+    let class = match classes::class_of(idx) {
+        Some(c @ (Class::Dl | Class::Stop)) => c,
+        _ if running => classes::level_class(p),
+        c => c.unwrap_or(Class::Fair),
+    };
     preempt::Running {
         class,
-        prio: prio_bucket(task_ref(idx).priority.load(Ordering::Relaxed)) as u32,
+        prio: prio_bucket(p) as u32,
         deadline: if class == Class::Dl { rt::dl_deadline(cpu, idx) } else { None },
     }
 }
@@ -123,11 +129,11 @@ unsafe fn wake_preempt_check(cpu: usize, idx: usize) {
         && cur_idx != idx
         && task_ref(cur_idx).state() == TaskState::Running
     {
-        Some(preempt_facts(cpu, cur_idx))
+        Some(preempt_facts(cpu, cur_idx, true))
     } else {
         None
     };
-    if preempt::local_resched(cur, preempt_facts(cpu, idx)) {
+    if preempt::local_resched(cur, preempt_facts(cpu, idx, false)) {
         azos_sync::preempt::set_need_resched();
     }
 }

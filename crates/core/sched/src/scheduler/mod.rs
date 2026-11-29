@@ -375,9 +375,10 @@ static TID_HAS_WRAPPED: core::sync::atomic::AtomicBool =
 /// Candidate search for [`alloc_tid`].
 #[path = "../tid_alloc.rs"]
 pub mod tid_alloc;
+const _: () = assert!(tid_alloc::TID_LAST < azos_sync::kmutex::word::BOOT_OWNER);
 
 /// Next TID. Skips 0. After the first wrap, skips any candidate `idx_for_tid` still resolves. At most `MAX_TASKS` TIDs are live, so `MAX_TASKS + 1` candidates always include a free one.
-/// With `overflow-checks = true` a bare `+= 1` would panic at the 2^32nd creation.
+/// With `overflow-checks = true` a bare `+= 1` would panic at the wrap.
 ///
 /// # Safety
 /// Caller holds `POOL_LOCK` with interrupts disabled.
@@ -388,8 +389,7 @@ unsafe fn alloc_tid() -> u32 {
         NEXT_TID
     };
     let next = tid_alloc::next_after(candidate);
-    if next == 1 && candidate == u32::MAX {
-        // `next_after` folded `u32::MAX + 1` back to 1. This is the wrap.
+    if next == 1 {
         TID_HAS_WRAPPED.store(true, Ordering::Relaxed);
     }
     NEXT_TID = next;
@@ -1237,6 +1237,8 @@ unsafe fn alloc_slot() -> Option<usize> {
     None
 }
 
+/// # Safety
+/// `idx < MAX_TASKS`, and the caller owns every non-atomic field it writes: it runs as the slot's task, or holds `POOL_LOCK` or the slot's CPU lock. Atomic-only users take [`task_ref`].
 unsafe fn task_mut(idx: usize) -> &'static mut Task {
     unsafe { &mut *TASKS.get_mut(idx) }
 }
@@ -2104,7 +2106,7 @@ static DONATION_LOCKS: [AtomicBool; MAX_TASKS] = {
 /// Remove a specific task `idx` from its current ready bucket, if present.
 /// Returns `true` if it was found and removed.
 unsafe fn cpu_remove(cpu: usize, idx: usize) -> bool {
-    cpu_remove_at(cpu, idx, prio_bucket(task_mut(idx).priority.load(Ordering::Relaxed)))
+    cpu_remove_at(cpu, idx, prio_bucket(task_ref(idx).priority.load(Ordering::Relaxed)))
 }
 
 /// [`cpu_remove`] from the list of bucket `prio`, whatever `priority` says now.

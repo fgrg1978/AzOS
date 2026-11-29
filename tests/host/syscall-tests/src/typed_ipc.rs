@@ -2826,8 +2826,21 @@ mod swap_rows {
         azos_sched::shim_pin_task_memory(b, true);
         let hb = held::<Shm>(b, CapPerms::RW.union(CapPerms::MAP), r);
         become_task(b, pt_b);
+        pg::set_restore_wait_hook(note_restore_depth);
+        *RESTORE_DEPTH.lock().unwrap() = None;
         assert!(sys_shm_map_typed(hb, 0) > 0, "the map waits for the page");
         assert_eq!(mo::memobj_describe_ref(r).unwrap().out, 0, "a pinned mapper has no page out");
+        let seen = *RESTORE_DEPTH.lock().unwrap();
+        assert_eq!(seen, Some(0), "the restore waits with no mm_lock held");
+    }
+
+    static RESTORE_DEPTH: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+    /// Where a kernel restore sleeps: the deepest `mm_lock` nesting seen there.
+    fn note_restore_depth(_owner: usize) {
+        let depth = azos_sched::group::shim_mm_depth();
+        let mut seen = RESTORE_DEPTH.lock().unwrap_or_else(|e| e.into_inner());
+        *seen = Some(seen.map_or(depth, |d| d.max(depth)));
     }
 
     /// **A real-time process is refused a map of an object with a page out, and

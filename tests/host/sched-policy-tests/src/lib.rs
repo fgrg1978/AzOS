@@ -209,8 +209,12 @@ mod tid_lookup {
         include_str!("../../../../crates/core/sched/src/scheduler/donation.rs"),
     );
 
+    pub(super) fn strip(src: &str) -> String {
+        src.lines().map(|l| l.split("//").next().unwrap()).collect::<Vec<_>>().join("\n")
+    }
+
     pub(super) fn code() -> String {
-        SRC.lines().map(|l| l.split("//").next().unwrap()).collect::<Vec<_>>().join("\n")
+        strip(SRC)
     }
 
     pub(super) fn body<'a>(code: &'a str, sig: &str) -> &'a str {
@@ -268,6 +272,24 @@ mod tid_lookup {
         let repair = body(&c, "pub fn idx_for_tid(");
         assert!(repair.contains("TID_SLOT[tid as usize & (TID_SLOT_LEN - 1)].store(i as u16"),
                 "the repair writes the scanned slot for the looked-up TID");
+    }
+}
+
+/// Under `SCHED_DEFAULT_RT` the label and the priority level disagree; the scheduler cannot run on the host, so the one
+/// rule both the pick and the wake use for the running task is pinned in the source.
+#[cfg(test)]
+mod running_class {
+    use super::tid_lookup::{body, strip as code};
+
+    #[test]
+    fn pick_and_wake_share_class() {
+        let classes = code(include_str!("../../../../crates/core/sched/src/classes.rs"));
+        let wake = code(include_str!("../../../../crates/core/sched/src/scheduler/wake.rs"));
+        assert!(body(&classes, "unsafe fn prev_class(").contains("level_class("), "the pick no longer uses level_class");
+        assert!(body(&wake, "unsafe fn preempt_facts(").contains("_ if running => classes::level_class(p)"),
+                "the wake reads the running task's class from somewhere else than the pick");
+        let check = body(&wake, "unsafe fn wake_preempt_check(");
+        assert!(check.contains("preempt_facts(cpu, cur_idx, true)") && check.contains("preempt_facts(cpu, idx, false)"));
     }
 }
 
@@ -1884,7 +1906,7 @@ mod thread_birth_order {
     const PROCESS: &str = include_str!("../../../../crates/core/sched/src/process.rs");
 
     fn code() -> String {
-        PROCESS.lines().map(|l| l.split("//").next().unwrap()).collect::<Vec<_>>().join("\n")
+        super::tid_lookup::strip(PROCESS)
     }
 
     #[test]
@@ -2051,9 +2073,7 @@ mod call_budget_tests {
 /// `exec_commit` calls the exec hook before the old space goes, and the kernel registers `memobj_exec` there. A missed call leaves a record naming a destroyed root.
 #[cfg(test)]
 mod exec_hook {
-    fn code(src: &str) -> String {
-        src.lines().map(|l| l.split("//").next().unwrap()).collect::<Vec<_>>().join("\n")
-    }
+    use super::tid_lookup::strip as code;
 
     #[test]
     fn the_exec_commit_calls_the_hook_and_the_kernel_registers_the_object_tables_forget() {

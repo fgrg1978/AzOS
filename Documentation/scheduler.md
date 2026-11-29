@@ -67,14 +67,11 @@ Source: `crates/core/sched-core/src/sc.rs`, `crates/core/sched/src/timer_heap.rs
 
 ## Stop class
 
-The stop class has two sources of tasks:
-
-* a per-CPU slot, installed with `classes::set_stop_task(cpu, idx)` and read by `StopClass::pick`;
-* the kernel safety loops marked with `rt::exempt_from_band_cap(idx)`. They are never skipped when the band budget is exhausted and are not charged to it, and their SC is `Class::Stop`.
+The stop class holds the kernel safety loops marked with `rt::exempt_from_band_cap(idx)`. They are never skipped when the band budget is exhausted and are not charged to it, and their SC is `Class::Stop`.
 
 In the dispatch the exempt loops are the stop class: `rt_core::stop_pick` keeps a running exempt loop, or takes a queued one past any running task, ahead of every reservation and band task; between two exempt loops the more urgent level wins. Stop work runs to completion: a running exempt loop is displaced only by a more urgent queued one (`rt_core::stop_preempts`).
 
-Source: `crates/core/sched/src/classes.rs` (`StopClass`, `set_stop_task`), `crates/core/sched/src/rt.rs` (`exempt_from_band_cap`), `crates/core/sched-core/src/rt_core.rs` (`stop_pick`, `stop_preempts`).
+Source: `crates/core/sched/src/classes.rs` (`StopClass`, `class_for`), `crates/core/sched/src/rt.rs` (`exempt_from_band_cap`), `crates/core/sched-core/src/rt_core.rs` (`stop_pick`, `stop_preempts`).
 
 ## Deadline class: EDF with CBS
 
@@ -150,7 +147,7 @@ Source: `crates/core/sched/src/classes.rs` (`IdleClass`), `kernel/src/tasks/syst
 
 **Doorbell.** An enqueue on another CPU rings that CPU's scheduler doorbell (a software IPI); the target runs `schedule()` on its own state.
 
-**Wake preemption.** A task made ready on the calling CPU is compared with the task that CPU runs, so it does not wait for the next tick. `wake_enqueue_preempting` queues and then calls `wake_preempt_check`, which asks `preempt::local_resched`; a positive answer sets the CPU's need-resched. `preempt::must_preempt` is the rule:
+**Wake preemption.** A task made ready on the calling CPU is compared with the task that CPU runs, so it does not wait for the next tick. `wake_enqueue_preempting` queues and then calls `wake_preempt_check`, which asks `preempt::local_resched`; a positive answer sets the CPU's need-resched. The candidate competes in the class of its SC label; the running task in the class the pick gives it, its label when that is DL or stop and otherwise the class of its priority level (`classes::level_class`). `preempt::must_preempt` is the rule:
 
 | Candidate vs running | Preempts when |
 |---|---|
@@ -183,13 +180,15 @@ Two priority-inheritance mechanisms coexist. The wait graph is always built in; 
 | `IpcCall` | a fast-IPC call blocked on its server (`azos_ipc::fastcall`) |
 | `Claim` | a FAT32 claim held by its owner during device I/O |
 
+A thread group's address-space lock (`group::mm_lock`) is one kernel mutex per group slot, taken by the outermost guard and re-entrant for its holder, so a waiter sleeps and lends its priority instead of yielding. When the outermost guard drops it runs the file unpins that `pager::release_range` left due (`memobj_paged_unpins_due`), because a file's last unpin can sleep and no mm lock may be held across it.
+
 **Walk.** A block, unblock, release or attribute change walks the chain from the affected owner: recompute its effective attribute; if it changed and the owner is itself blocked, re-sort it in that object's waiters and continue at that object's owner. The walk stops when nothing changes, at a task that is not blocked, or after `PI_MAX_DEPTH` steps (Kconfig, default 16).
 
 **Deadlock refusal.** If the walk reaches the task that started it, or an object it already visited, the block is undone and returns `WaitError::Deadlock` (`EDEADLK`). A `wait-cycle` decision record (`Rule::WaitCycle`) is written after the undo. A recursive acquire returns `WaitError::SelfOwned`.
 
 **Depth refusal.** The same check, before any boost, counts the owners ahead of the waiter. More than `PI_MAX_DEPTH` (a cycle that long included): a PI futex lock or an IPC call is undone and returns `WaitError::Deadlock`, with a `wait-depth` refusal record (`Rule::WaitDepth`). A kernel mutex or a claim cannot fail: it waits on, boosting stops at the bound, the walk counts the cut (`WalkStats::depth_capped`) and a `wait-depth` admit record is written. A chain that grows from its top after a wait was admitted is only counted, by the next walk that runs out of steps.
 
-**Scheduler side.** `classes::ClassPi` implements `SchedPi` over the classes and is registered at boot (`waitgraph::register_sched`). `base_attr` reads the SC class and the task's base priority (a DL task's deadline is read on the reservation's own hart). `pi_prio` turns the effective attribute into a priority number: `Stop` and `Dl` run at level 0, `Rt` at its own level, fair and idle do not boost. The boost is installed as a floor (`PI_PRIO[slot]`), and the live priority becomes `min(base, floor)`. A ring-3 owner's boost is held at `RT_PRIORITY_THRESHOLD` or less urgent (`graph_floored`). `ClassPiInline` serves the lock-free fast-IPC path, which uses a per-slot quiet key (`quiet_key`) to skip the walk when the call boosts nothing. Exit clears the task's graph state (`classes::on_task_exit`).
+**Scheduler side.** `classes::ClassPi` implements `SchedPi` over the classes and is registered at boot (`waitgraph::register_sched`). `base_attr` reads the SC class and the task's base priority (a DL task's deadline is read on the reservation's own hart). `pi_prio` turns the effective attribute into a priority number: `Stop` and `Dl` run at level 0, `Rt` at its own level, fair and idle do not boost. The boost is installed as a floor (`PI_PRIO[slot]`), and the live priority becomes `min(base, lent, floor)`. A ring-3 owner's boost is held at `RT_PRIORITY_THRESHOLD` or less urgent (`graph_floored`). `ClassPiInline` serves the lock-free fast-IPC path, which uses a per-slot quiet key (`quiet_key`) to skip the walk when the call boosts nothing. Exit clears the task's graph state (`classes::on_task_exit`).
 
 ### Proxy execution and the budget per call
 
@@ -200,6 +199,8 @@ A server that declares a budget per call (`call_budget_us` of its topology row) 
 ### Counted donation
 
 Counted donation (`boost_step`, `return_step`, `boost_locked` in `crates/core/sched/src/donation.rs`; `boost_ready_task`, `restore_ready_task` in `scheduler/donation.rs`) gives a waiting donor's live priority to its target, once, and undoes it once when the wait ends; the target's priority moves only towards more urgent (`boost_step`), and the count rises on every donation so several donors can share one target. It is not transitive: nothing follows the target's own waits. A target already as urgent as the donation is not boosted, which is what stops an A-waits-on-B-waits-on-A loop. A ring-3 target is held at `RT_PRIORITY_THRESHOLD` at the most urgent (`floored`).
+
+A lend (`lend_ready_task`, `unlend_ready_task`: a client waiting on a kernel call task) is a counted donation whose priority is also kept in the target's lent set (`donation::Lenders`, a count per priority level, written under the donation lock that masks interrupts). The lent set is part of the target's base, so while every counted donation is a lend, each return settles the target on the most urgent lend that remains (`settle_locked`). A boost of unknown priority (`boost_ready_task`) keeps the target at least that urgent until its own return.
 
 | Client | Mechanism |
 |---|---|

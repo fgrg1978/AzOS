@@ -675,6 +675,8 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     }
     // No sibling thread maps or unmaps while the range is checked and flipped
     // (`set_user_range_exec` holds the space's records as well).
+    // Paused first, so the freeze never waits for a reclaim under the lock.
+    let _reclaim_off = azos_sched::current_aspace().and_then(azos_mm::pager::reclaim_pause);
     let _mm = azos_sched::group::mm_lock();
     // Phase one: read-only and not executable. Nothing can write the text or
     // run it from here to the commit, so the digest is taken of bytes that no
@@ -723,6 +725,7 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
         if outcome == Outcome::Terminate {
             azos_records::kerr!("[LX] module map_x TERMINATED the server: tid {} {} (exit {})", tid, module, module_postreloc::TAMPER_EXIT_STATUS);
             drop(_mm);
+            drop(_reclaim_off);
             azos_sched::task_exit_with_code(module_postreloc::TAMPER_EXIT_STATUS);
         }
         return err(Status::Refused);
@@ -751,6 +754,7 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     // A native module that is now executable raises its name's rollback
     // floor; the store is written outside the address-space lock.
     drop(_mm);
+    drop(_reclaim_off);
     #[cfg(feature = "az-modules")]
     if let (Some((b, epoch)), Some(t)) = (az_granted, AZ_TRUST.get()) {
         if !(t.raise_floor)(b.name(), epoch) {

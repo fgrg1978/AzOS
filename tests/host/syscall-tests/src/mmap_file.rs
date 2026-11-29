@@ -655,6 +655,24 @@ fn a_mapping_pins_its_file_through_map_munmap_fork_and_exit() {
     clean();
 }
 
+/// Canary: pager_ops release_pass back to memobj_paged_region_drop_ref turns the first assert red.
+#[test]
+fn release_range_defers_last_unpin() {
+    let _g = serial();
+    clean();
+    fill_file(0, 2 * PAGE_SIZE);
+    let t = task(7140, 62);
+    let fp = open_as(&t, b'A', READ_WRITE);
+    let va = mmap_ok(&t, fp, 2 * PAGE_SIZE, 0, RW, SHARED);
+    assert_eq!(pinned(0), 1);
+    azos_mm::pager::release_range(azos_sched::shim_space(t.pt), va, va + 2 * PAGE_SIZE).expect("release");
+    assert_eq!(pinned(0), 1, "release_range unpinned the file without the drain");
+    azos_mm::memobj::memobj_paged_unpins_due();
+    assert_eq!(pinned(0), 0, "the drain lets the file go");
+    drop(t);
+    clean();
+}
+
 #[test]
 fn a_fork_child_gets_the_private_regions_only() {
     let _g = serial();

@@ -1095,6 +1095,8 @@ pub fn sys_fork(sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs) -> i64 {
     // A fork from a thread group copies its shared address space
     // with no other member changing its layout meanwhile, and the
     // descriptors it duplicates are owned by the process, not the thread.
+    // Paused first, so the copy's own reclaim hold never waits under the lock.
+    let _reclaim_off = azos_sched::current_aspace().and_then(azos_mm::pager::reclaim_pause);
     let _mm = azos_sched::group::mm_lock();
     let parent = azos_sched::current_proc_tid();
     azos_sched::process::sys_fork_impl_hooked(sepc, user_sp, regs, &mut |child| {
@@ -3871,12 +3873,17 @@ fn mmap_unwind(user_pt: usize, base: usize, end: usize) {
 /// mapping, a locked region). Nothing changes on a refusal.
 pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
     use azos_abi::error::Status;
-    let _mm = azos_sched::group::mm_lock();
     let page_size = azos_arch::PAGE_SIZE;
     if Prot::from_bits(prot).is_none() || addr as usize & (page_size - 1) != 0 || length == 0 {
         return Status::Invalid.to_syscall_ret();
     }
     let Some(space) = azos_sched::current_aspace() else { return -1 };
+    // The reclaimer takes no page of the space meanwhile: a leaf it swapped
+    // out under the rewrite would be written back as a valid leaf on a frame
+    // it is about to free, and a store that fails restores the old permission.
+    // Waiting for a running reclaim happens before the address-space lock.
+    let _reclaim_off = azos_mm::pager::reclaim_pause(space);
+    let _mm = azos_sched::group::mm_lock();
     let user_pt = space.root();
     let start = addr as usize;
     let rounded = (length as usize).saturating_add(page_size - 1) & !(page_size - 1);
@@ -3939,10 +3946,6 @@ pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
         return 0;
     }
     // Pass 2: back what has nothing behind it, then set the permission.
-    // The reclaimer takes no page of the space meanwhile: a leaf it swapped
-    // out under the rewrite would be written back as a valid leaf on a frame
-    // it is about to free, and a store that fails restores the old permission.
-    let _reclaim_off = azos_mm::pager::reclaim_pause(space);
     // Regions first. It is the step that can refuse for want of a
     // record, and a refusal here leaves everything as it was.
     if azos_mm::pager::protect_range(space, start, end, write).is_err() {
@@ -4111,13 +4114,15 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
     };
     let freed: u32 = azos_mm::vmm::unmap_user_range_and_free(user_pt, start, end)
         .saturating_add(reserved);
-    crate::file_map::unmap_finish(&files[..nfiles]);
     // Canary `budget-munmap-keeps-charge-canary`: the pages are freed and the
     // charge is kept, which ratchets a long-lived task to its limit.
     if !cfg!(feature = "budget-munmap-keeps-charge-canary") {
         azos_sched::mm_discharge(freed);
     }
     mmap_unmapped(start, end);
+    // Write-back waits on the device; the mapping records keep each object alive.
+    drop(_mm);
+    crate::file_map::unmap_finish(&files[..nfiles]);
     0
 }
 

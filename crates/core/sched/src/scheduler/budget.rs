@@ -901,7 +901,7 @@ pub fn ready_unqueued_ids(out: &mut [(u32, u32, u32, [u8; 8], crate::task::ready
 }
 
 pub fn task_priority(tid: u32) -> Option<u32> {
-    unsafe { idx_for_tid(tid).map(|i| task_mut(i).priority.load(Ordering::Relaxed)) }
+    idx_for_tid(tid).map(|i| unsafe { task_ref(i) }.priority.load(Ordering::Relaxed))
 }
 
 pub fn task_base_priority(tid: u32) -> Option<u32> {

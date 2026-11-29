@@ -22014,7 +22014,10 @@ CPU 5 lacks hwcap bits"
     }
     ktest_lend_rows pi-donation-base-key "a_power_read_of_a_hung_host_is_bounded a_lent_priority_reaches_the_host_in_its_own_class a_lent_priority_follows_the_lenders_that_remain"
     ktest_lend_rows pi-lent-keeps-class "a_lent_priority_reaches_the_host_in_its_own_class"
-    ktest_lend_rows pi-lent-sticky "a_power_read_of_a_hung_host_is_bounded a_lent_priority_follows_the_lenders_that_remain"
+    ktest_lend_rows pi-lent-sticky "a_power_read_of_a_hung_host_is_bounded a_lent_priority_follows_the_lenders_that_remain a_returned_lend_leaves_the_target_at_the_lenders_that_remain"
+    # mm-lock-yield: a group mm_lock waiter yields instead of sleeping on the PI mutex.
+    par "ktest group mm_lock PI canary (rv)" ktest_row "ktest group mm_lock PI canary (rv)" rv ",mm-lock-yield-canary" "an_rt_waiter_for_the_group_mm_lock_lets_its_holder_run"
+    par "ktest group mm_lock PI canary (arm)" ktest_row "ktest group mm_lock PI canary (arm)" arm ",mm-lock-yield-canary" "an_rt_waiter_for_the_group_mm_lock_lets_its_holder_run"
     # wake-no-ipi: a wake of an idle hart rings no doorbell, so its task does not
     # run. Judged under -icount (canary=wake-ipi-virtual-time), where the delay is
     # virtual time; the plain sweeps skip the test.
@@ -23969,6 +23972,7 @@ CPU 5 lacks hwcap bits"
     }
     par "ktest hv enter (x86 svm)" x86_ktest_row_svm "ktest hv enter (x86 svm)" "" "" "" "" "$x86_hv_ok_lines"
     par "ktest fair late unlink canary (x86)" x86_ktest_row "ktest fair late unlink canary (x86)" ",eevdf-late-unlink-canary" "fair_unlink_keeps_the_claim zz_no_tree_refusal_since_boot"
+    par "ktest group mm_lock PI canary (x86)" x86_ktest_row "ktest group mm_lock PI canary (x86)" ",mm-lock-yield-canary" "an_rt_waiter_for_the_group_mm_lock_lets_its_holder_run"
     par "ktest fair enqueue priority canary (x86)" x86_ktest_row "ktest fair enqueue priority canary (x86)" ",eevdf-place-reread-canary" "fair_enqueue_reads_one_priority"
     par "ktest fair take unchecked canary (x86)" x86_ktest_row "ktest fair take unchecked canary (x86)" ",eevdf-take-unchecked-canary" "fair_take_leaves_a_reservation fair_take_recovers_a_stale_node"
     par "ktest fair charge queued canary (x86)" x86_ktest_row "ktest fair charge queued canary (x86)" ",eevdf-charge-queued-canary" "fair_tree_follows_the_lists"

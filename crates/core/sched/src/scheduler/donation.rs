@@ -39,23 +39,26 @@ impl crate::donation::DonationCell for TaskDonation {
         }
     }
     fn count(&self) -> u32 {
-        unsafe { task_mut(self.idx).donation_count.load(Ordering::Relaxed) }
+        unsafe { task_ref(self.idx) }.donation_count.load(Ordering::Relaxed)
     }
     fn set_count(&self, c: u32) {
-        unsafe { task_mut(self.idx).donation_count.store(c, Ordering::Relaxed) }
+        unsafe { task_ref(self.idx) }.donation_count.store(c, Ordering::Relaxed)
     }
     fn prio(&self) -> u32 {
-        unsafe { task_mut(self.idx).priority.load(Ordering::Relaxed) }
+        unsafe { task_ref(self.idx) }.priority.load(Ordering::Relaxed)
     }
-    /// The base, held up by the wait graph's boost (`classes::pi_floor`).
+    /// The base, held up by the lenders and the wait graph's boost (`classes::pi_floor`).
     fn base(&self) -> u32 {
-        let b = unsafe { task_mut(self.idx).base_priority.load(Ordering::Relaxed) };
-        b.min(classes::pi_floor(self.idx))
+        let b = unsafe { task_ref(self.idx) }.base_priority.load(Ordering::Relaxed);
+        b.min(classes::pi_floor(self.idx)).min(classes::lent_floor(self.idx))
+    }
+    fn lent(&self) -> u32 {
+        classes::lent_count(self.idx)
     }
     fn apply_prio(&self, p: u32) {
         unsafe {
             let idx = self.idx;
-            let task = task_mut(idx);
+            let task = task_ref(idx);
             let old = prio_bucket(task.priority.load(Ordering::Relaxed));
             // Only Ready sits in a priority queue. A blocked lessee still needs the field written, or it wakes at its old priority.
             let mut removed_from = if task.state() == TaskState::Ready {
@@ -136,30 +139,28 @@ pub fn ktest_boost_during_wake(tid: u32, to: u32) -> bool {
 pub fn ktest_boost_between(tid: u32, new_prio: u32, between: impl FnOnce()) {
     if let Some(idx) = idx_for_tid(tid) {
         between();
-        crate::donation::boost_locked(&TaskDonation::new(idx, tid), new_prio);
+        crate::donation::boost_locked(&TaskDonation::new(idx, tid), new_prio, || {});
     }
 }
 
 pub fn boost_ready_task(tid: u32, new_prio: u32) {
     // The donor's hart is not this task's queue. Count, priority and re-bucketing happen under the target's donation lock.
     if let Some(idx) = idx_for_tid(tid) {
-        crate::donation::boost_locked(&TaskDonation::new(idx, tid), new_prio);
+        crate::donation::boost_locked(&TaskDonation::new(idx, tid), new_prio, || {});
     }
 }
 
 /// The graph reads `prio` as part of `tid`'s own attribute until [`unlend_ready_task`].
 pub fn lend_ready_task(tid: u32, prio: u32) {
     if let Some(idx) = idx_for_tid(tid) {
-        classes::lent_add(idx, prio);
-        crate::donation::boost_locked(&TaskDonation::new(idx, tid), prio);
+        crate::donation::boost_locked(&TaskDonation::new(idx, tid), prio, || classes::lent_add(idx, prio));
         classes::lent_changed(idx);
     }
 }
 
 pub fn unlend_ready_task(tid: u32, prio: u32) {
     if let Some(idx) = idx_for_tid(tid) {
-        classes::lent_remove(idx, prio);
-        crate::donation::restore_locked(&TaskDonation::new(idx, tid), || {});
+        crate::donation::restore_locked(&TaskDonation::new(idx, tid), || classes::lent_remove(idx, prio));
         classes::lent_changed(idx);
     }
 }
@@ -213,7 +214,7 @@ pub(super) fn note_pi_boost(idx: usize, floored: bool) {
 }
 
 pub fn restore_ready_task(tid: u32) {
-    // Saturating count, so an unbalanced restore cannot wrap and pin the task. Base only when the last donor leaves, under the donation lock, so a boost cannot land between count 0 and the base write.
+    // Saturating count, so an unbalanced restore cannot wrap and pin the task. Under the donation lock, so a boost cannot land between the count write and the priority write.
     if let Some(idx) = idx_for_tid(tid) {
         crate::donation::restore_locked(&TaskDonation::new(idx, tid), || {});
     }

@@ -8,6 +8,7 @@ const MAX_PIECES: usize = 8;
 const CHUNKS_FREED: usize = MAX_MAP_BYTES / (anon_obj::PER_CHUNK * PAGE_SIZE) + 2;
 
 /// Before the sweep: once this returns, no fault can commit a page in the range. `Full` leaves the set untouched.
+/// Never sleeps: a file's last unpin waits for [`memobj::memobj_paged_unpins_due`].
 pub fn release_range(r: SpaceRef, s: usize, e: usize) -> Result<usize, MapError> {
     // File and shared-object mappings go whole or not at all, or the page cache's mapping count is wrong. Asked of the whole range first.
     if !r.lock().filter(|sp| sp.recorded).is_none_or(|sp| sp.set.whole_cut_ok(s, e)) {
@@ -161,7 +162,7 @@ fn release_pass(r: SpaceRef, s: usize, e: usize) -> Result<usize, MapError> {
     // The file mappings are gone: their users in the page cache with them.
     for &(_, _, _, backing, _) in &pieces[..np] {
         if let Backing::File { obj, .. } = backing {
-            memobj::memobj_paged_region_drop_ref(obj);
+            memobj::memobj_paged_region_drop_later_ref(obj);
         }
     }
     Ok(paid - paid_committed)
