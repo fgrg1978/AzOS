@@ -48,7 +48,8 @@ macro_rules! clear_guest_gprs_after_exit {
 const CLEAR_GPRS_ON_EXIT: u32 = !cfg!(feature = "x86-gpr-vmexit-canary") as u32;
 
 /// Overwrites the guest's return stack entries before the host's first unbalanced RET: byte 3 of `X86_USER_MIT`
-/// rounds of two calls whose return addresses are dropped. The lfence stops a mispredicted loop exit. Clobbers ecx.
+/// holds the number of rounds, each two calls whose return addresses are dropped. The lfence stops a mispredicted
+/// loop exit. Clobbers ecx.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 macro_rules! rsb_fill_after_exit {
     () => {

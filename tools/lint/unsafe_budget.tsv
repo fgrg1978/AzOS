@@ -144,7 +144,7 @@ crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
 crates/net/stack	17	0	2	0	0	50
 crates/net/tftp	0	0	0	0	1	-
-kernel	457	15	10	56	0	56
+kernel	456	15	10	56	0	56
 micro	21	4	0	3	0	67
 tools/bench/linux_seccomp_launch	11	2	0	2	0	-
 tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-

@@ -98,7 +98,7 @@ global_asm!(
 );
 
 unsafe extern "C" {
-    fn azos_svm_run(guest_vmcb_pa: u64, host_save_pa: u64, regs: *mut GuestRegs);
+    pub fn azos_svm_run(guest_vmcb_pa: u64, host_save_pa: u64, regs: *mut GuestRegs);
 }
 
 /// Enter the guest described by the VMCB at `guest_vmcb_pa` and return when
