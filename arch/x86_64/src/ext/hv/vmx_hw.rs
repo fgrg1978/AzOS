@@ -63,6 +63,7 @@ global_asm!(
     "vmresume",
     ".Lvmx_fail:",
     "add rsp, 8",
+    clear_guest_gprs_after_exit!(),
     "mov eax, 1",
     "jmp .Lvmx_done",
     ".global azos_vmx_exit",
@@ -107,8 +108,9 @@ global_asm!(
 );
 
 unsafe extern "C" {
-    fn azos_vmx_run(regs: *mut VmxRegs, launched: u32) -> u32;
-    fn azos_vmx_exit();
+    pub fn azos_vmx_run(regs: *mut VmxRegs, launched: u32) -> u32;
+    /// The VMCS host RIP: entered by a VM exit, never called.
+    pub fn azos_vmx_exit();
 }
 
 

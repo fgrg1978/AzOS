@@ -16060,10 +16060,12 @@ host_job host_canary_row "sshd: sealed refusals canary" sshd-tests sshd-seal-can
 # x86-region-round-canary: a DMAR/IVRS region whose page rounding overflows is kept.
 host_job host_canary_row "x86: region page rounding canary" x86-platform-tests x86-region-round-canary \
     a_region_the_page_rounding_overflows_is_refused
-# The BHB-clearing loop no QEMU row runs (TCG has no eIBRS): a guest takes the
-# short loop; the lean syscall entry skips the loop.
+# No QEMU row runs the BHB-clearing loop or the eIBRS RSB fill (TCG has no eIBRS):
+# a guest takes the short loop; the lean syscall entry skips the loop; a PBRSB
+# part loses its RSB fill.
 host_job mutant_row "x86: bhb guest loop canary" x86-bhb-guest-short
 host_job mutant_row "x86: bhb syscall entry canary" x86-bhb-lean-entry
+host_job mutant_row "x86: rsb pbrsb fill canary" x86-rsb-pbrsb-fill
 # memobj-resolve-one-answer-canary: the cache keeps one answer a process, so a shm
 # word and a private word in turn evict each other's.
 host_job host_canary_row "memobj: one resolve answer a process canary" ipc-tests memobj-resolve-one-answer-canary \

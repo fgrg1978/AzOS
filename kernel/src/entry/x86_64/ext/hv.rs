@@ -920,15 +920,15 @@ mod tr_test {
 
 /// The exit stubs as built, from the guest's exit to the stub's `pop rbp; ret`: the GPR clear, then the RSB fill
 /// guarded by `X86_USER_MIT + 3`, then the BHB loop guarded by `X86_USER_MIT + 1` whose target reads `X86_USER_MIT + 2`.
+/// The VMX VM-fail path, from `vmresume` to the exit entry, runs the GPR clear too.
 #[cfg(feature = "ktest")]
 mod exit_stub_test {
-    use azos_arch::hv::svm::GuestRegs;
+    use azos_arch::hv::hw::azos_svm_run;
+    use azos_arch::hv::vmx_hw::{azos_vmx_exit, azos_vmx_run};
     use azos_arch_api::isa::x86_64 as p;
 
-    unsafe extern "C" {
-        fn azos_svm_run(guest_vmcb_pa: u64, host_save_pa: u64, regs: *mut GuestRegs);
-        fn azos_vmx_exit();
-    }
+    /// Bytes searched from a stub's start; every stub is far shorter.
+    const REACH: usize = 1024;
 
     const CLEAR: [u8; 38] = [
         0x31, 0xC0, 0x31, 0xDB, 0x31, 0xC9, 0x31, 0xD2, 0x31, 0xF6, 0x31, 0xFF, 0x31, 0xED, 0x45, 0x31, 0xC0, 0x45, 0x31,
@@ -941,7 +941,7 @@ mod exit_stub_test {
     ];
 
     fn byte(a: usize) -> u8 {
-        // SAFETY: every address read lies in a stub, up to its closing `pop rbp; ret`, or in a call target the guard vouches for.
+        // SAFETY: every address read is kernel text: within REACH of a stub's start, or a call target the guard vouches for.
         unsafe { *(a as *const u8) }
     }
 
@@ -960,15 +960,20 @@ mod exit_stub_test {
         at: usize,
     }
 
-    /// How often, and first where, the GPR clear, the RSB fill and the BHB loop call appear from `a` to `pop rbp; ret`.
-    fn scan(mut a: usize) -> [Seen; 3] {
+    fn find(from: usize, b: &[u8]) -> Result<usize, &'static str> {
+        (from..from + REACH).find(|&a| has(a, b)).ok_or("a stub landmark is not where the stub is")
+    }
+
+    /// How often, and first where, the GPR clear, the RSB fill and the BHB loop call appear from `a` to `pop rbp; ret`
+    /// or `end`.
+    fn scan(mut a: usize, end: usize) -> [Seen; 3] {
         let mit = &azos_arch::ext::mitigations::X86_USER_MIT as *const _ as usize;
         let mut seen = [Seen { n: 0, at: usize::MAX }; 3];
         let mut hit = |k: usize, at: usize| {
             seen[k].n += 1;
             seen[k].at = seen[k].at.min(at);
         };
-        while !has(a, &[0x5D, 0xC3]) {
+        while a < end && !has(a, &[0x5D, 0xC3]) {
             if has(a, &CLEAR) {
                 hit(0, a);
                 a += CLEAR.len();
@@ -988,19 +993,21 @@ mod exit_stub_test {
         seen
     }
 
-    /// The SVM stub from its `vmrun`, and the VMX exit entry.
-    fn stubs() -> [[Seen; 3]; 2] {
-        let mut svm = azos_svm_run as *const () as usize;
-        while !has(svm, &[0x0F, 0x01, 0xD8]) {
-            svm += 1;
-        }
-        [scan(svm), scan(azos_vmx_exit as *const () as usize)]
+    /// The SVM stub from its `vmrun`, the VMX exit entry, and the VMX VM-fail path.
+    fn stubs() -> Result<[[Seen; 3]; 3], &'static str> {
+        let svm = find(azos_svm_run as *const () as usize, &[0x0F, 0x01, 0xD8])?;
+        let exit = azos_vmx_exit as *const () as usize;
+        let fail = find(azos_vmx_run as *const () as usize, &[0x0F, 0x01, 0xC3])?;
+        Ok([scan(svm, svm + REACH), scan(exit, exit + REACH), scan(fail, exit)])
     }
 
     fn clears_guest_registers() -> Result<(), &'static str> {
-        let [svm, vmx] = stubs();
+        let [svm, vmx, fail] = stubs()?;
         if svm[0].n != 1 || vmx[0].n != 1 {
             return Err("an exit stub does not zero every guest GPR once");
+        }
+        if fail[0].n != 1 {
+            return Err("the VMX VM-fail path does not zero every guest GPR once");
         }
         if [svm, vmx].iter().any(|s| s[0].at > s[1].at.min(s[2].at)) {
             return Err("an exit stub runs the RSB fill or the BHB loop before the GPR clear");
@@ -1009,7 +1016,7 @@ mod exit_stub_test {
     }
 
     fn fills_the_return_stack() -> Result<(), &'static str> {
-        let [svm, vmx] = stubs();
+        let [svm, vmx, _] = stubs()?;
         let want = p::MIT_SPECTRE_V2.allowed() as usize;
         if svm[1].n != want {
             return Err("the SVM exit does not run the RSB fill once (X86_MIT_SPECTRE_V2 allows it)");
@@ -1017,14 +1024,14 @@ mod exit_stub_test {
         if vmx[1].n != want {
             return Err("the VMX exit does not run the RSB fill once (X86_MIT_SPECTRE_V2 allows it)");
         }
-        if [svm, vmx].iter().any(|s| s[2].n != 0 && s[1].at > s[2].at) {
+        if [svm, vmx].iter().any(|s| s[1].n != 0 && s[2].n != 0 && s[1].at > s[2].at) {
             return Err("an exit stub calls the BHB loop before the RSB fill");
         }
         Ok(())
     }
 
     fn clears_branch_history() -> Result<(), &'static str> {
-        let [svm, vmx] = stubs();
+        let [svm, vmx, _] = stubs()?;
         let want = p::MIT_BHI.allowed() as usize;
         if svm[2].n != want {
             return Err("the SVM exit does not run the BHB-clearing loop once (X86_MIT_BHI allows it)");
