@@ -453,6 +453,12 @@ pub const fn tcr_ha(tcr: u64) -> bool {
     tcr & TCR_HA != 0
 }
 
+/// The bits of `tcr` among `E0PD1` and `HA` that a PE without FEAT_E0PD / FEAT_HAFDBS cannot hold.
+#[inline]
+pub const fn tcr_controls_missing(tcr: u64, e0pd: bool, hafdbs: bool) -> u64 {
+    tcr & (if e0pd { 0 } else { TCR_E0PD1 } | if hafdbs { 0 } else { TCR_HA })
+}
+
 /// Bits `[5:0]` of a live read, not the constant that asked for them.
 #[inline]
 pub const fn tcr_t0sz(tcr: u64) -> u64 {

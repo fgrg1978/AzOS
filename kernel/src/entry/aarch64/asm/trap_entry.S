@@ -145,14 +145,50 @@
 .endif
 .endm
 
-.section .text.vectors
-.balign 2048
-.globl _vectors
-_vectors:
-    // ── Group 0 — Current EL, SP0. Unreachable: EL1h never switches to
-    // SP_EL0. Vector numbers offset by 0x10 so a hit here is visibly
-    // "this group should be impossible", not a false match on group 1's
-    // or group 2's own 0/1/4/5.
+// An entry from EL0 in each table: the plain jump, or the branch history
+// cleared first (Spectre-BHB; boot_hooks.rs picks the table per CPU).
+.macro EL0_PLAIN name
+    b       _slot_\name
+.endm
+.macro EL0_CLRBHB name
+    hint    #22                             // clrbhb
+    isb
+    b       _slot_\name
+.endm
+.macro EL0_BHB_LOOP name
+    sub     sp, sp, #TRAP_FRAME_SIZE
+    stp     x0, x1, [sp]
+    adrp    x0, AZOS_BHB_K
+    ldr     x0, [x0, :lo12:AZOS_BHB_K]
+1:  b       . + 4
+    subs    x0, x0, #1
+    b.ne    1b
+    dsb     nsh
+    isb
+    b       _slot_\name\()_saved
+.endm
+
+// SMCCC_ARCH_WORKAROUND_3: SMCCC 1.1 may clobber x0-x3 and keeps x4-x17.
+.macro EL0_BHB_FW name, call
+    sub     sp, sp, #TRAP_FRAME_SIZE
+    stp     x0, x1, [sp]
+    stp     x2, x3, [sp, #16]
+    movz    w0, #0x3fff
+    movk    w0, #0x8000, lsl #16
+    \call   #0
+    ldp     x2, x3, [sp, #16]
+    b       _slot_\name\()_saved
+.endm
+.macro EL0_BHB_SMC name
+    EL0_BHB_FW \name, smc
+.endm
+.macro EL0_BHB_HVC name
+    EL0_BHB_FW \name, hvc
+.endm
+
+// Group 0 (current EL, SP0) is unreachable: EL1h never switches to SP_EL0.
+// Group 3 (lower EL, AArch32) too: there is no 32-bit userspace.
+.macro VECTOR_TABLE el0
     b       _slot_sync_cur_sp0
     .balign 0x80
     b       _slot_irq_cur_sp0
@@ -161,10 +197,6 @@ _vectors:
     .balign 0x80
     b       _slot_serr_cur_sp0
     .balign 0x80
-
-    // ── Group 1 — Current EL, SPx. What boot.S actually drops into, so
-    // this is the only group a kernel-mode fault OR the `svc #0`
-    // self-test can ever take at this milestone.
     b       _slot_sync_cur_spx
     .balign 0x80
     b       _slot_irq_cur_spx
@@ -173,19 +205,14 @@ _vectors:
     .balign 0x80
     b       _slot_serr_cur_spx
     .balign 0x80
-
-    // ── Group 2 — Lower EL, AArch64: every trap from an EL0 task, with the
-    // vector numbers entry/aarch64/mod.rs names for it.
-    b       _slot_sync_lower64
+    \el0    sync_lower64
     .balign 0x80
-    b       _slot_irq_lower64
+    \el0    irq_lower64
     .balign 0x80
-    b       _slot_fiq_lower64
+    \el0    fiq_lower64
     .balign 0x80
-    b       _slot_serr_lower64
+    \el0    serr_lower64
     .balign 0x80
-
-    // ── Group 3 — Lower EL, AArch32. Never used — no 32-bit userspace.
     b       _slot_sync_lower32
     .balign 0x80
     b       _slot_irq_lower32
@@ -193,6 +220,29 @@ _vectors:
     b       _slot_fiq_lower32
     .balign 0x80
     b       _slot_serr_lower32
+.endm
+
+.section .text.vectors
+.balign 2048
+.globl _vectors
+_vectors:
+    VECTOR_TABLE EL0_PLAIN
+.balign 2048
+.globl _vectors_clrbhb
+_vectors_clrbhb:
+    VECTOR_TABLE EL0_CLRBHB
+.balign 2048
+.globl _vectors_bhb_loop
+_vectors_bhb_loop:
+    VECTOR_TABLE EL0_BHB_LOOP
+.balign 2048
+.globl _vectors_bhb_smc
+_vectors_bhb_smc:
+    VECTOR_TABLE EL0_BHB_SMC
+.balign 2048
+.globl _vectors_bhb_hvc
+_vectors_bhb_hvc:
+    VECTOR_TABLE EL0_BHB_HVC
 
 // Sixteen tiny trampolines, one per vector slot: reserve the frame,
 // stash the two registers _trap_common needs as scratch (x0 carries the
@@ -263,6 +313,7 @@ kstack_overflow:
 _slot_\name:
     sub     sp, sp, #TRAP_FRAME_SIZE
     stp     x0, x1, [sp]
+_slot_\name\()_saved:
     PAC_ENTER
     mov     x0, #\vecnum
     b       _trap_common
@@ -284,6 +335,7 @@ TRAP_SLOT_CUR serr_cur_spx,  0x17
 _slot_sync_lower64:
     sub     sp, sp, #TRAP_FRAME_SIZE
     stp     x0, x1, [sp]
+_slot_sync_lower64_saved:
     PAC_ENTER
     mrs     x0, ESR_EL1
     ldr     x1, [sp, #TF_OFF_TAG]
@@ -771,4 +823,5 @@ aarch64_ipc_resume_stub:
 .extern AZOS_PAC_ON
 .extern AZOS_PAC_KERNEL_KEY
 .extern AZOS_PAC_USER_APIA
+.extern AZOS_BHB_K
 .extern aarch64_trap_resched

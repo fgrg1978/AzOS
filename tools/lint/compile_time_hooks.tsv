@@ -20,8 +20,13 @@
 # `hot` line here.
 #
 # feature<TAB>class<TAB>why
+a64-bhb-guest-exit-skip-canary	pending	kernel/src/entry/aarch64/boot_hooks.rs: install_vectors, at each CPU's mitigation setup, a site in kernel/ that `canary!` reaches: a runtime canary= name once kernel/src/canary_rt.rs is cleaned (open)
+a64-bhb-vectors-skip-canary	pending	kernel/src/entry/aarch64/boot_hooks.rs: install_vectors, at each CPU's mitigation setup, a site in kernel/ that `canary!` reaches: a runtime canary= name once kernel/src/canary_rt.rs is cleaned (open)
 a64-early-trap-canary	const	kernel/src/entry/aarch64/asm.rs: a `const` operand of the entry asm (early_trap_canary): the trap is taken before trap_init installs the kernel's vector, where canary= is not armed yet
+a64-pac-key-reuse-canary	pending	arch/aarch64/src/cpu/cfi.rs: fresh_user_keys, at process creation (not hot), in a crate `canary!` does not reach: a runtime name needs a switch in the crate (open)
 a64-pan-unprobed-canary	const	kernel/src/entry/aarch64/asm.rs: a `const` operand of the entry asm (pan_unprobed)
+a64-secondary-tcr-rebuild-canary	pending	kernel/src/entry/aarch64/mod.rs: aarch64_secondary_ttbr1_attach, at secondary bring-up, a site in kernel/ that `canary!` reaches: a runtime canary= name once kernel/src/canary_rt.rs is cleaned (open)
+a64-secondary-table-refill-canary	pending	kernel/src/entry/aarch64/mod.rs: aarch64_secondary_ttbr1_attach, at secondary bring-up, a site in kernel/ that `canary!` reaches: a runtime canary= name once kernel/src/canary_rt.rs is cleaned (open)
 a64clk-cntvoff-canary	pending	
 a64clk-ppi-canary	const	kernel/src/entry/aarch64/mod.rs: the const TIMER_PPI_ENABLED
 actuation-smoke	pending	

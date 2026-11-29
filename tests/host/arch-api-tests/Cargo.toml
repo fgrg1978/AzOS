@@ -33,6 +33,8 @@ irq-nomem-canary = []
 el0-state-canary = []
 # Same for `cpu/features.rs` (pulled with `cpu/mod.rs`): the gate's ID-register canary.
 a64-id-canary = []
+# The PAC key-reuse canary named by `arch/aarch64/src/cpu/cfi.rs`, off here too.
+a64-pac-key-reuse-canary = []
 
 # `azos_arch_api::lazy_fp` canaries (the `lazy_fp` tests): the gate builds the
 # suite with one and requires its test to fail.

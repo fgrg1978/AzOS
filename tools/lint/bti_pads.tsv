@@ -1,4 +1,5 @@
 # Assembly labels that something outside the assembly branches to: each must start with a BTI pad.
+# A reason starting with `exception` marks a VBAR_EL1 vector table: entered by an exception, not a branch, so it needs no pad.
 # file	label	entered by
 kernel/src/entry/aarch64/asm/boot.S	_aarch64_secondary_entry	PSCI CPU_ON, the spin pen
 kernel/src/entry/aarch64/asm/boot.S	_aarch64_spin_pen	the firmware's release address
@@ -8,3 +9,8 @@ kernel/src/entry/aarch64/asm/trap_entry.S	aarch64_ipc_resume_stub	a saved resume
 kernel/src/entry/aarch64/asm/context_switch.S	context_switch	a call through a function pointer
 arch/aarch64/src/cpu/cfi.rs	_azos_cfi_enable	boot.S's call
 kernel/src/entry/aarch64/resume.rs	azos_cpu_save_run	a call through a function pointer
+kernel/src/entry/aarch64/asm/trap_entry.S	_vectors	exception: a VBAR_EL1 table, never branched to
+kernel/src/entry/aarch64/asm/trap_entry.S	_vectors_clrbhb	exception: a VBAR_EL1 table, never branched to
+kernel/src/entry/aarch64/asm/trap_entry.S	_vectors_bhb_loop	exception: a VBAR_EL1 table, never branched to
+kernel/src/entry/aarch64/asm/trap_entry.S	_vectors_bhb_smc	exception: a VBAR_EL1 table, never branched to
+kernel/src/entry/aarch64/asm/trap_entry.S	_vectors_bhb_hvc	exception: a VBAR_EL1 table, never branched to

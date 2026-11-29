@@ -21,7 +21,7 @@ so the assembly must carry its own. Three rules:
   addressed  a `.globl` code label of the scanned assembly whose address Rust
            takes (`NAME as ...`) is listed or starts with a pad: a pointer
            to it can be branched to. An `eret` target (`elr... = NAME as`)
-           is not checked: its SPSR.BTYPE is 0
+           is not checked: its SPSR.BTYPE is 0, nor a vector table (`.text.vectors`)
 
   bti_pads_lint.py              check the tree
   bti_pads_lint.py --self-test  the lint's own canaries
@@ -141,7 +141,8 @@ def code_globals(path):
             continue
         m = SECTION.match(t)
         if m:
-            here = m.group(2).startswith(".text") or "x" in m.group(3)
+            # `.text.vectors` holds VBAR tables: exceptions enter them with PSTATE.BTYPE 0, no branch does.
+            here = (m.group(2).startswith(".text") or "x" in m.group(3)) and m.group(2) != ".text.vectors"
             if m.group(1) == "pushsection":
                 stack.append(code)
             code = here
@@ -274,6 +275,12 @@ def self_test():
             bad += 1
         if go(".section .hyp, \"a\"\n" + entry, rust="let p = ent as *const () as usize;\n"):
             print("self-test: a data label was held to a pad")
+            bad += 1
+        if go(".section .text.vectors\n" + entry, rust="let p = ent as *const () as usize;\n"):
+            print("self-test: a vector table was held to a pad")
+            bad += 1
+        if not go(".section .text.vectorsx\n" + entry, rust="let p = ent as *const () as usize;\n"):
+            print("self-test: a code section named like the vectors escaped the pad rule")
             bad += 1
         if go(entry, "kernel/src/entry/aarch64/asm/x.S\tent\texception: VBAR_EL1\n", rust="let p = &raw const ent as usize;\n"):
             print("self-test: a listed vector table was held to a pad")

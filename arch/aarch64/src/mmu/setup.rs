@@ -35,7 +35,7 @@ use core::sync::atomic::Ordering;
 /// One translation table: a page of descriptors, page-aligned (512 entries
 /// at 4 KiB, 2048 at 16 KiB, 8192 at 64 KiB). Callers allocate these as
 /// `static mut` (one each for L1/L2/L3) and pass mutable references into
-/// [`enable_identity_map`].
+/// [`build_identity_map`].
 #[repr(C)]
 pub struct PageTable(pub [u64; ENTRIES], [azos_arch_api::PageAlign; 0]);
 
@@ -177,7 +177,7 @@ fn fill_dram_window(
 /// there). Returns the number of blocks remapped.
 ///
 /// # Safety
-/// `l2` must be the bootstrap map's L2 table that [`enable_identity_map`]
+/// `l2` must be the bootstrap map's L2 table that [`build_identity_map`]
 /// built for `base_pa`, and no access to the affected range may be in flight.
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn identity_map_devices_above(l2: *mut PageTable, base_pa: u64, ram_end: u64) -> usize {
@@ -211,11 +211,11 @@ pub unsafe fn identity_map_devices_above(l2: *mut PageTable, base_pa: u64, ram_e
 /// taken by something else (another root slot already holds `spare`, or a
 /// table this did not put there). Called by the boot CPU, with the bootstrap
 /// map live in `TTBR0_EL1`, before anything touches `pa`; a slot that was
-/// invalid needs no break-before-make, and a later [`enable_identity_map`]
+/// invalid needs no break-before-make, and a later [`build_identity_map`]
 /// (each secondary's) leaves both the root slot and `spare` as they are.
 ///
 /// # Safety
-/// `l1` and `l2` must be the bootstrap map's tables [`enable_identity_map`]
+/// `l1` and `l2` must be the bootstrap map's tables [`build_identity_map`]
 /// built for `base_pa` (at any address that reaches them), `spare` a table
 /// nothing else uses whose physical address is `spare_pa`, and no access to
 /// the block may be in flight.
@@ -258,7 +258,7 @@ pub unsafe fn identity_map_device_block(
     true
 }
 
-/// Caller-provided configuration for [`enable_identity_map`].
+/// Caller-provided configuration for [`build_identity_map`].
 ///
 /// `l1`/`l2`/`l3` are kept as raw pointers (not `&mut`) because
 /// they're typically `static mut` page tables shared across the
@@ -283,15 +283,12 @@ pub struct IdentityMapConfig {
     pub user_stack_pa: Option<u64>,
 }
 
-/// Program the page tables, sysregs, and flip `SCTLR.M | C | I`.
-///
-/// After this returns, the CPU is running with stage-1 translation
-/// on, I-cache + D-cache enabled, FP/SIMD trap cleared, and the
-/// `IdentityMapConfig` mapping active.
+/// Write the boot identity tables, with this PE's MMU off. Boot CPU only: the tables are live
+/// once it turns its MMU on, and a secondary only walks them ([`enable_boot_map`]).
 ///
 /// # Safety
 ///
-/// - Caller must be at EL1.
+/// - Caller must be at EL1, MMU off, and no other PE may walk the tables yet.
 /// - The three `PageTable` pointers must each be exclusive and
 ///   live for the lifetime of the program.
 /// - `base_pa` must be the 1 GiB-aligned DRAM base the image was loaded
@@ -301,19 +298,8 @@ pub struct IdentityMapConfig {
 ///   the L3 window and are silently ignored.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-pub unsafe fn enable_identity_map(cfg: IdentityMapConfig) {
+pub unsafe fn build_identity_map(cfg: IdentityMapConfig) {
     unsafe {
-        // CPACR_EL1.FPEN = 0b11 → allow FP/SIMD at EL0+EL1. The
-        // 512-iteration L3 loop below auto-vectorises into NEON
-        // stores under hard-float aarch64 targets, and without
-        // FPEN the first NEON op traps with EC=0x07.
-        core::arch::asm!(
-            "msr CPACR_EL1, {0}",
-            "isb",
-            in(reg) (0b11u64 << 20),
-            options(nomem, nostack, preserves_flags),
-        );
-
         let user_code_idx = cfg
             .user_code_pa
             .map(|pa| l3_index(pa.wrapping_sub(cfg.base_pa)));
@@ -354,13 +340,47 @@ pub unsafe fn enable_identity_map(cfg: IdentityMapConfig) {
             }
         }
         l1.0[ram_root] = (cfg.l2 as u64) | TABLE_DESC;
+    }
+}
 
+/// Turn this PE's MMU on against the boot identity tables rooted at `l1`, with `TTBR1_EL1` walks
+/// off until the alias is attached.
+///
+/// # Safety
+/// Caller is at EL1 with the MMU off, and [`build_identity_map`] has filled the tables at `l1`.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+pub unsafe fn enable_boot_map(l1: *const PageTable) {
+    sysregs::write_tcr_el1(tcr_value_for_this_cpu());
+    unsafe { enable_kernel_map(l1 as usize) }
+}
+
+/// Turn this PE's MMU on against a page table the primary already built.
+/// Reading `vmm::kernel_pagetable()` takes a `Mutex`, and a compare-exchange
+/// is CONSTRAINED UNPREDICTABLE against Device memory while this PE's MMU
+/// is off, so the PA arrives as a plain load (`SECONDARY_TTBR0_PA`).
+///
+/// `TCR_EL1` is left as it is: the attach of the upper half wrote [`TCR_BOOT_VALUE`], the boot
+/// CPU's own value, so every PE translates with the same controls. Only `TTBR0_EL1` differs.
+///
+/// # Safety
+/// Caller is at EL1 with `VBAR_EL1` installed and `TCR_EL1` already right for `ttbr0_pa`
+/// ([`enable_boot_map`]'s, or `TCR_BOOT_VALUE` after the attach). `ttbr0_pa` is a table
+/// already valid for every PE that will walk it. Real silicon must `dc cvac` / `dsb`
+/// the table before a second PE is handed the PA; QEMU needs none.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+pub unsafe fn enable_kernel_map(ttbr0_pa: usize) {
+    unsafe {
+        // CPACR_EL1.FPEN = 0b11: EL1 code may use FP/SIMD from here on.
+        core::arch::asm!(
+            "msr CPACR_EL1, {0}",
+            "isb",
+            in(reg) (0b11u64 << 20),
+            options(nomem, nostack, preserves_flags),
+        );
         sysregs::write_mair_el1(MAIR_VALUE);
-        // IPS from THIS CPU's own ID_AA64MMFR0_EL1.PARange, not the
-        // `0` (32-bit PAs only) `TCR_VALUE` alone encodes — see
-        // `tcr_value_for_this_cpu`'s doc.
-        sysregs::write_tcr_el1(tcr_value_for_this_cpu());
-        sysregs::write_ttbr0_el1(cfg.l1 as usize, 0);
+        sysregs::write_ttbr0_el1(ttbr0_pa, 0);
 
         core::arch::asm!("isb", options(nomem, nostack));
         sysregs::tlbi_vmalle1is();
@@ -375,65 +395,6 @@ pub unsafe fn enable_identity_map(cfg: IdentityMapConfig) {
     }
 }
 
-/// Host-build stub.
-#[cfg(not(target_arch = "aarch64"))]
-pub unsafe fn enable_identity_map(_cfg: IdentityMapConfig) {
-    unreachable!("enable_identity_map() is aarch64-only")
-}
-
-/// Turn this PE's MMU on against a page table the primary already built.
-/// Reading `vmm::kernel_pagetable()` takes a `Mutex`, and a compare-exchange
-/// is CONSTRAINED UNPREDICTABLE against Device memory while this PE's MMU
-/// is off, so the PA arrives as a plain load (`SECONDARY_TTBR0_PA`).
-///
-/// Same `MAIR_EL1` / `TCR_EL1` as [`enable_identity_map`]: every PE must
-/// decode attribute indices the same way. Only `TTBR0_EL1` differs.
-///
-/// # Safety
-/// Caller is at EL1 with `VBAR_EL1` installed. `ttbr0_pa` is a table already
-/// valid for every PE that will walk it. Real silicon must `dc cvac` / `dsb`
-/// the table before a second PE is handed the PA; QEMU needs none.
-#[cfg(target_arch = "aarch64")]
-#[inline(never)]
-pub unsafe fn enable_kernel_map(ttbr0_pa: usize) {
-    unsafe {
-        // Same FPEN rationale as `enable_identity_map` — this function's own
-        // hard-float codegen (or anything the caller runs right after
-        // returning, before boot.S's own CPACR write if that ordering is
-        // ever changed) must not trap.
-        core::arch::asm!(
-            "msr CPACR_EL1, {0}",
-            "isb",
-            in(reg) (0b11u64 << 20),
-            options(nomem, nostack, preserves_flags),
-        );
-
-        sysregs::write_mair_el1(MAIR_VALUE);
-        // `TCR_VALUE` sets `EPD1`, which disables TTBR1. Writing that on a
-        // PE whose PC and vector base are already high VAs faults the next
-        // instruction with nowhere to report it. Keep the live upper-half
-        // fields. IPS comes from this PE: PARange can differ, and 0 is
-        // 32-bit PAs only.
-        let base = tcr_value_for_this_cpu();
-        let prev = sysregs::read_tcr_el1();
-        let tcr = if prev & crate::mmu::TCR_EPD1 == 0 {
-            (base & !crate::mmu::TCR_EPD1) | (prev & crate::mmu::TCR_TTBR1_BITS)
-        } else {
-            base
-        };
-        sysregs::write_tcr_el1(tcr);
-        sysregs::write_ttbr0_el1(ttbr0_pa, 0);
-
-        core::arch::asm!("isb", options(nomem, nostack));
-        sysregs::tlbi_vmalle1is();
-
-        let sctlr = sysregs::read_sctlr_el1()
-            | sysregs::SCTLR_EL1_M
-            | sysregs::SCTLR_EL1_C
-            | sysregs::SCTLR_EL1_I;
-        sysregs::write_sctlr_el1(sctlr);
-    }
-}
 
 /// Host-build stub.
 #[cfg(not(target_arch = "aarch64"))]
@@ -451,9 +412,8 @@ pub unsafe fn enable_kernel_map(_ttbr0_pa: usize) {
 /// alias table's own static addresses are always nonzero.
 pub static TTBR1_BOOT_VALUE: AtomicU64 = AtomicU64::new(0);
 
-/// `TCR_EL1` right after the same call — `kernel_main` decodes
-/// `T0SZ`/`T1SZ` out of this with [`crate::mmu::tcr_t0sz`]/[`crate::mmu::tcr_t1sz`]
-/// rather than trusting the constants that requested them.
+/// The one `TCR_EL1` every PE runs: the boot CPU's live value after the alias, [`enable_e0pd1`] and
+/// [`enable_ha`]. A secondary writes it as it attaches the upper half and never changes it.
 pub static TCR_BOOT_VALUE: AtomicU64 = AtomicU64::new(0);
 
 /// Configuration for [`enable_ttbr1_alias`].
@@ -462,7 +422,7 @@ pub struct Ttbr1AliasConfig {
     pub l2: *mut PageTable,
     pub l3: *mut PageTable,
     /// Base physical address of the 1 GiB window this alias covers — pass
-    /// the same RAM base [`enable_identity_map`] was given, so the same
+    /// the same RAM base [`build_identity_map`] was given, so the same
     /// physical bytes are reachable both ways.
     pub base_pa: u64,
     /// The kernel image, mapped at its slid base when KASLR moved it out of
@@ -500,17 +460,17 @@ pub struct ImageAlias {
 /// table the hardware no longer fetches through.
 ///
 /// # Safety
-/// Caller must be at EL1, after [`enable_identity_map`] has already
+/// Caller must be at EL1, after [`build_identity_map`] has already
 /// turned the MMU on (this function only adds TTBR1 on top — it never
 /// touches `SCTLR_EL1` or `TTBR0_EL1`). The three `PageTable` pointers
 /// must each be exclusive and live for the program's lifetime, same
-/// contract as [`enable_identity_map`]'s.
+/// contract as [`build_identity_map`]'s.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
 pub unsafe fn enable_ttbr1_alias(cfg: Ttbr1AliasConfig) {
     unsafe {
         // L3: pages for the first L2 block above base_pa; L2: that L3, then
-        // kernel-only blocks — the same shape [`enable_identity_map`]'s own
+        // kernel-only blocks — the same shape [`build_identity_map`]'s own
         // L2 uses. `UXN` only, deliberately NOT `PXN`: `boot.S` branches into
         // this mapping and executes from it, so privileged-execute-never
         // would fault on the first instruction after the jump. See this
@@ -521,7 +481,7 @@ pub unsafe fn enable_ttbr1_alias(cfg: Ttbr1AliasConfig) {
         fill_dram_window(l2, l3, cfg.l3 as u64, cfg.base_pa, |_| normal, normal);
 
         // L1: only the DRAM gigabyte's root slot (index 1 at 4 KiB, the same
-        // slot `enable_identity_map` uses; 0 at 16/64 KiB) is populated — this
+        // slot `build_identity_map` uses; 0 at 16/64 KiB) is populated — this
         // alias never needs the Device gigabyte, since nothing reads MMIO
         // through it.
         let l1 = &mut *cfg.l1;
@@ -540,7 +500,7 @@ pub unsafe fn enable_ttbr1_alias(cfg: Ttbr1AliasConfig) {
         }
 
         // Install into TTBR1_EL1 — a DIFFERENT register from
-        // `enable_identity_map`'s TTBR0_EL1, so this table and the boot
+        // `build_identity_map`'s TTBR0_EL1, so this table and the boot
         // identity map coexist without either overwriting the other.
         sysregs::write_ttbr1_el1(cfg.l1 as usize, 0);
 
@@ -572,7 +532,7 @@ pub unsafe fn enable_ttbr1_alias(cfg: Ttbr1AliasConfig) {
 ///
 /// # Safety
 /// `l1` and `own_l2` are the tables [`enable_ttbr1_alias`] or
-/// [`enable_identity_map`] was given for `base_pa`, and `fresh` points at that many exclusive pages whose physical
+/// [`build_identity_map`] was given for `base_pa`, and `fresh` points at that many exclusive pages whose physical
 /// address is `fresh_pa`; the boot CPU only, nothing reading the range yet.
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn extend_ttbr1_alias(
@@ -612,10 +572,8 @@ pub unsafe fn extend_ttbr1_alias(
     }
 }
 
-/// Set `TCR_EL1.E0PD1` on THIS PE (Kconfig `A64_E0PD`, FEAT_E0PD) and return
-/// the bit read back. `TCR_BOOT_VALUE` is re-published from the live register,
-/// so a secondary's `aarch64_secondary_ttbr1_attach` copies the bit too: call
-/// it on the boot CPU before the secondaries start.
+/// Set `TCR_EL1.E0PD1` on the boot CPU (Kconfig `A64_E0PD`, FEAT_E0PD), publish the live register
+/// as [`TCR_BOOT_VALUE`] for the secondaries, and return the bit read back. Call it before they start.
 ///
 /// # Safety
 /// EL1, with FEAT_E0PD implemented (the caller gates on the ID register: the
@@ -632,10 +590,8 @@ pub unsafe fn enable_e0pd1() -> bool {
     }
 }
 
-/// Turn `TCR_EL1.HA` on for this PE (Kconfig `A64_HAFDBS`) and re-publish
-/// `TCR_BOOT_VALUE`, the way [`enable_e0pd1`] does, so a secondary copies it:
-/// call it on the boot CPU before the secondaries start. Returns the bit read
-/// back, so a CPU that latched nothing reports false.
+/// Turn `TCR_EL1.HA` on for the boot CPU (Kconfig `A64_HAFDBS`) and publish it as [`enable_e0pd1`]
+/// does. Returns the bit read back, so a CPU that latched nothing reports false.
 ///
 /// # Safety
 /// EL1, with FEAT_HAFDBS implemented (the caller gates on the ID register:

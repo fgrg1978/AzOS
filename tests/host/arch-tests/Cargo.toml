@@ -73,6 +73,8 @@ canary-ppi-not-silenced = []
 tlb-local-only = []
 # Pulled in by #[path] from arch/x86_64/src/cpu/mod.rs.
 irq-nomem-canary = []
+# The PAC key-reuse canary named by `arch/aarch64/src/cpu/cfi.rs`, off here too.
+a64-pac-key-reuse-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

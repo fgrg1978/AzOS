@@ -230,6 +230,11 @@ pub fn keys_usable(k: &UserKeys, kernel: (u64, u64)) -> bool {
 /// 2^64 per word from the pool, a bug from the derivation) is mixed until it
 /// is. Never returns the kernel's key.
 pub fn fresh_user_keys(random: Option<&[u8; KEY_BYTES]>, boot: (u64, u64), counter: u64, slot: u64) -> UserKeys {
+    #[cfg(feature = "a64-pac-key-reuse-canary")]
+    let (random, counter, slot) = {
+        let _ = (random, counter, slot);
+        (None::<&[u8; KEY_BYTES]>, 0, 0)
+    };
     let mut k = match random {
         Some(b) => keys_from_bytes(b),
         None => derive_user_keys(boot, counter, slot),

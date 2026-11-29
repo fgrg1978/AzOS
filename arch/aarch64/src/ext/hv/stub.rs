@@ -35,7 +35,9 @@
 //!   `eret`s to the instruction after the `HVC`, with `ESR_EL2` (or
 //!   [`RAW_ARM_IRQ`](azos_arch_api::RAW_ARM_IRQ)), `FAR_EL2` and `HPFAR_EL2`
 //!   in the block. A physical interrupt is not acknowledged here: it is still
-//!   pending when the host's `eret` unmasks it, and the host takes it.
+//!   pending when the host's `eret` unmasks it, and the host takes it. Before
+//!   that `eret` the exit clears the branch history the way this CPU's EL0
+//!   entries do, from `Block::bhb` (`mitigations::guest_exit_word`).
 //! * [`HVC_FLUSH`](super::HVC_FLUSH), `x1` = a VMID: `TLBI VMALLS12E1IS` for
 //!   it, then `IC IALLUIS`.
 //! * [`HVC_INFO`](super::HVC_INFO): `ICH_VTR_EL2` (list registers and
@@ -63,6 +65,7 @@ use core::arch::global_asm;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use super::world::off;
+use crate::ext::mitigations::{GUEST_EXIT_CLRBHB, GUEST_EXIT_LOOP_MASK, GUEST_EXIT_SMC_WA3, SMCCC_ARCH_WORKAROUND_3};
 use super::{Availability, Reason, ABI_VERSION, HVC_ENTER, HVC_FLUSH, HVC_INFO, HVC_PROBE, PROBE_MAGIC};
 
 global_asm!(r#"// The kernel is built soft-float (no FP in Rust code), but the world switch moves the
@@ -638,6 +641,28 @@ azos_hv_gexit:                      // x0 = ESR_EL2, or -1 for a physical interr
     msr     ELR_EL2, x4
     ldr     x4, [x2, #({host_elr} + 8)]
     msr     SPSR_EL2, x4
+    // Spectre-BHB: the guest's branch history must not steer the host's indirect branches.
+    ldr     x9, [x2, #{bhb}]
+    tbnz    x9, #{bhb_smc}, .Lazos_bhb_smc
+    tbnz    x9, #{bhb_insn}, .Lazos_bhb_insn
+    ands    x9, x9, #{bhb_loop}
+    b.eq    .Lazos_bhb_done
+.Lazos_bhb_loop:
+    b       . + 4
+    subs    x9, x9, #1
+    b.ne    .Lazos_bhb_loop
+    dsb     nsh
+    isb
+    b       .Lazos_bhb_done
+.Lazos_bhb_insn:
+    hint    #22                             // clrbhb
+    isb
+    b       .Lazos_bhb_done
+.Lazos_bhb_smc:
+    movz    w0, #{wa3_lo}
+    movk    w0, #{wa3_hi}, lsl #16
+    smc     #0
+.Lazos_bhb_done:
     mov     x0, xzr
     eret
 
@@ -724,6 +749,12 @@ azos_hv_state:
     esr = const off::ESR,
     far = const off::FAR,
     hpfar = const off::HPFAR,
+    bhb = const off::BHB,
+    bhb_smc = const GUEST_EXIT_SMC_WA3.trailing_zeros(),
+    bhb_insn = const GUEST_EXIT_CLRBHB.trailing_zeros(),
+    bhb_loop = const GUEST_EXIT_LOOP_MASK,
+    wa3_hi = const (SMCCC_ARCH_WORKAROUND_3 >> 16) as u16,
+    wa3_lo = const (SMCCC_ARCH_WORKAROUND_3 & 0xFFFF) as u16,
 );
 
 #[allow(non_upper_case_globals)]

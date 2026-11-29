@@ -57,6 +57,9 @@ its-skip-mapti = []
 # Host-test canary: the WFxT, TLBIRANGE and PMUVer ID-field tests use the
 # `>= 1` rule that is wrong for them (`features.rs`); their test must go red.
 a64-id-canary = []
+# Gate canary, never in a real build: every image gets the same PAC keys (`cpu/cfi.rs`
+# `fresh_user_keys`); ktest `a64_user_pac_keys_differ_between_processes` must fail.
+a64-pac-key-reuse-canary = []
 # Host-test canary: the range shootdown's NUM is one too large (`ext/tlbi_range.rs`).
 a64-tlbi-canary = []
 # Host-test canaries of tests/host/hv-tests (guest PSCI and the virtual timer

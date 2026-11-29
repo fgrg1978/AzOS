@@ -26,7 +26,13 @@ const SOURCES: &[Src] = &[
     Src {
         path: "kernel/src/entry/aarch64/asm/trap_entry.S",
         isa: Isa::Aarch64,
-        exempt: &[("_vectors", "the vector table: exceptions enter it, no branch does")],
+        exempt: &[
+            ("_vectors", "the vector table: exceptions enter it, no branch does"),
+            ("_vectors_clrbhb", "the vector table: exceptions enter it, no branch does"),
+            ("_vectors_bhb_loop", "the vector table: exceptions enter it, no branch does"),
+            ("_vectors_bhb_smc", "the vector table: exceptions enter it, no branch does"),
+            ("_vectors_bhb_hvc", "the vector table: exceptions enter it, no branch does"),
+        ],
     },
     Src { path: "kernel/src/entry/aarch64/asm/context_switch.S", isa: Isa::Aarch64, exempt: &[] },
     Src { path: "arch/aarch64/src/cpu/cfi.rs", isa: Isa::Aarch64, exempt: &[] },

@@ -560,31 +560,52 @@ choice
     default A64_MIT_BHB_PROBE
     help
       Branch history from EL0 steers predictions after a return to EL1
-      (CVE-2022-23960). FEAT_ECBHB (ID_AA64MMFR1_EL1.ECBHB) clears it in
-      hardware; a core with FEAT_CLRBHB needs one `clrbhb` on entry from EL0,
-      and the cores in Linux's loop table (Cortex-A57/A72: 8 branches;
-      A76/A76AE/A77/N1: 24; A78 family, X1/X1C, A710, X2, N2, V1: 32) need
-      that many taken branches, or the firmware's SMCCC_ARCH_WORKAROUND_3.
-      None of these entry-time mitigations is in the vector slots yet, so on
-      such a core probe prints `bhb=vulnerable` and require refuses to boot
-      (the Raspberry Pi 5's Cortex-A76 needs k=24). A core on no list and
-      without the bits reads as not affected: the Cortex-A53 of the
-      Raspberry Pi 3. The table is Linux's as remembered, not checked
-      against Arm's update; a core it has never seen reads as not affected
-      unless its firmware answers SMCCC_ARCH_WORKAROUND_3 with "needed"
-      (asked of every unlisted core without CLRBHB/ECBHB: one firmware
-      query per CPU; a listed core is affected whatever the firmware says).
-      Cost when the loop lands: k taken branches (k <= 32) per entry from
-      EL0, some tens of cycles.
+      (CVE-2022-23960). A core is not affected only when
+      ID_AA64PFR0_EL1.CSV2 reads 3 (FEAT_CSV2_3), it is on Linux's safe
+      list (Cortex-A35/A53/A55/A510/A520, Brahma-B53, Kryo 2XX/3XX/4XX
+      silver; the Cortex-A53 of the Raspberry Pi 3), or
+      A64_MIT_BHB_SAFE_MIDR names it. Any other core is affected.
+      FEAT_ECBHB (ID_AA64MMFR1_EL1.ECBHB) clears the history in hardware.
+      Otherwise every exception entry from AArch64 EL0 clears it first:
+      `clrbhb; isb` with FEAT_CLRBHB, else k taken branches then
+      `dsb nsh; isb`, k from Linux's loop table (8: Cortex-A57/A72; 11:
+      Ampere1; 24: A76/A76AE/A77, Neoverse N1, Kryo 4XX gold, HIP09; 32:
+      A78/A78AE/A78C, X1/X1C, A710, X2, Neoverse N2/V1, TSV110; 38: A715/
+      A720/A720AE; 132: X3, Neoverse V2). A CPU that runs the loop runs
+      the largest k any online CPU needs. A core on no list calls the
+      firmware's SMCCC_ARCH_WORKAROUND_3 on each such entry when the
+      firmware answers that it implements it (asked once per CPU at boot;
+      a "not required" answer never counts). Without it, Cortex-A73/A75,
+      whose predictor only the firmware can clear (TF-A advisory TFV-9),
+      are vulnerable, and any other core on no list runs k=132, the
+      largest known count, which require refuses. The loop costs k taken
+      branches per entry from EL0; the firmware call, one trap to the
+      firmware. With HV, every guest exit to EL2 runs the same clear
+      before it returns to the host: `clrbhb`, the same loop count, or
+      SMCCC_ARCH_WORKAROUND_3 by SMC. A CPU whose clear EL2 cannot run
+      (the firmware call behind an HVC conduit, no clear recorded) does
+      not enter a guest.
       n: not looked at.
 
     config A64_MIT_BHB_NEVER
         bool "n: do not look at it, do nothing"
     config A64_MIT_BHB_PROBE
-        bool "probe: mitigate when the core is affected, say so when the tree cannot"
+        bool "probe: mitigate an affected core; the firmware call, else the largest loop count, for a core on no list"
     config A64_MIT_BHB_REQUIRE
-        bool "require: refuse to boot on an affected core the tree cannot mitigate"
+        bool "require: refuse a core left vulnerable or on a guessed loop count"
 endchoice
+
+config A64_MIT_BHB_SAFE_MIDR
+    hex "Spectre-BHB: one core the deployment declares not affected (MIDR_EL1 bits 31:24 and 15:4; 0: none)"
+    range 0x0 0xffffffff
+    default 0x0
+    help
+      Matched on the MIDR_EL1 implementer (bits 31:24) and part number
+      (bits 15:4) only; a matching core runs no clearing sequence. This is
+      a declaration, not a probe: Arm and Linux list no such core. Set it
+      only with evidence that the core is not affected; for example
+      0x61000000 names the CPU a guest reads under HVF on Apple silicon
+      (MIDR_EL1 0x610f0000). Ignored when Spectre-BHB is n.
 
 endif # ARCH_AARCH64
 

@@ -30,6 +30,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
     };
     #[cfg(feature = "hyp-cost-probe")]
     let cpu_on_start = azos_time::now();
+    let tables = crate::entry::aarch64::boot_tables_digest();
     let online = unsafe { azos_sched::smp::wake_harts(dtb_num_cpus) };
     if online != dtb_num_cpus {
         azos_records::kwarn!("[SMP] WARNING: only {}/{} harts started — degraded to {} online CPU(s)",
@@ -92,6 +93,12 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
                                kernel page table {:#x} (still the boot alias?)",
                                hart, got_ttbr1, want_ttbr1);
                 }
+                let got_tcr = crate::entry::aarch64::CORE_TCR[hart].load(Ordering::Acquire);
+                let want_tcr = azos_arch::mmu::setup::TCR_BOOT_VALUE.load(Ordering::Acquire);
+                if got_tcr != want_tcr {
+                    azos_records::kerr!("[SMP] FAILED: hart {} TCR_EL1={:#x}, expected the boot CPU's {:#x}",
+                        hart, got_tcr, want_tcr);
+                }
 
                 // The periodic timer was armed just before `CORE_ONLINE`, so a few ticks should already be close.
                 const MIN_TICKS: u64 = 3;
@@ -115,6 +122,9 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
     }
 
     // CPACR_EL1.FPEN must read 0b01. Left at 0b11, user FP never traps and is never saved.
+    if crate::entry::aarch64::boot_tables_digest() != tables {
+        azos_records::kerr!("[SMP] FAILED: a secondary wrote the boot identity tables while they were live");
+    }
     for hart in 0..online {
         let cpacr = crate::entry::aarch64::CORE_CPACR[hart].load(Ordering::Acquire);
         let fpen = (cpacr >> 20) & 0b11;

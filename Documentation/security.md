@@ -386,7 +386,7 @@ entry 0.
 |-----|----------|-----------|
 | Spectre v2 | `ID_AA64PFR0_EL1.CSV2`, in-order core list, or firmware `SMCCC_ARCH_WORKAROUND_1` "not affected" | Otherwise `vulnerable` |
 | Spectre v4 | In-order core, `FEAT_SSBS`, or firmware `SMCCC_ARCH_WORKAROUND_2` | `PSTATE.SSBS` cleared on each CPU and `SCTLR_EL1.DSSBS` cleared (exception entry starts with `SSBS` 0); or the firmware call once per CPU at boot |
-| Spectre-BHB | `FEAT_ECBHB` (hardware), `FEAT_CLRBHB`, the MIDR loop table, or firmware `SMCCC_ARCH_WORKAROUND_3` | An affected core is `vulnerable` |
+| Spectre-BHB | Not affected only with `ID_AA64PFR0_EL1.CSV2` = 3, a core on the MIDR safe list, or the core `A64_MIT_BHB_SAFE_MIDR` declares (a build-time declaration, not a probe); every other core is affected | `FEAT_ECBHB` (hardware); otherwise each exception entry from AArch64 EL0 clears the history first: `clrbhb; isb` with `FEAT_CLRBHB`, else k taken branches then `dsb nsh; isb`, k from the MIDR loop table. A CPU that runs the loop runs the largest k of the online CPUs. A core on no list calls firmware `SMCCC_ARCH_WORKAROUND_3` on each such entry when the firmware answers that it implements it; a "not required" answer never counts. With `HV`, every guest exit to EL2 runs the same clear before it returns to the host (`clrbhb`, the same k, or the firmware call by SMC); a CPU whose clear EL2 cannot run (the firmware call behind an HVC conduit, no clear recorded) does not enter a guest. Without it, Cortex-A73/A75 (only the firmware clears their predictor) are `vulnerable`, and any other core on no list runs the largest known k, which is not a proof that k is enough, and `require` refuses it |
 
 **riscv64:** only the Spectre v1 masking above.
 

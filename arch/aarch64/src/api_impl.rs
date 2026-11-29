@@ -518,8 +518,7 @@ impl Mmu for Aarch64 {
         { pa as *const core::sync::atomic::AtomicU64 }
     }
 
-    /// FEAT_HAFDBS with `TCR_EL1.HA` set on the boot PE, and so on every
-    /// secondary, which copies `TCR_BOOT_VALUE` (Kconfig `A64_HAFDBS`).
+    /// `TCR_EL1.HA` in `TCR_BOOT_VALUE` (Kconfig `A64_HAFDBS`): a secondary without FEAT_HAFDBS stays offline.
     #[inline]
     fn accessed_in_hardware(&self) -> bool {
         crate::mmu::tcr_ha(crate::mmu::setup::TCR_BOOT_VALUE.load(core::sync::atomic::Ordering::Acquire))

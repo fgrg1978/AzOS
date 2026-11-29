@@ -332,10 +332,8 @@ pub fn cpu_features(_fw: &Firmware) {
         e("mpam", "A64_MPAM", policy::MPAM, mpam),
         e("specres", "A64_SPECRES", policy::SPECRES, specres >= 1),
     ]);
-    // Kconfig A64_E0PD: TCR_EL1.E0PD1 on this (boot) PE when the ID register
-    // has FEAT_E0PD, before the secondaries start (they copy TCR_BOOT_VALUE,
-    // which `enable_e0pd1` re-publishes). The line prints the readback, so
-    // a `probe` on a core without it reads false.
+    // Kconfig A64_E0PD, before the secondaries start: they write TCR_BOOT_VALUE as published here.
+    // The line prints the readback, so a `probe` on a core without it reads false.
     let e0pd = if policy::E0PD.gate(regs.e0pd()) {
         // SAFETY: EL1, FEAT_E0PD present (just probed), TCR_BOOT_VALUE published by boot.S.
         unsafe { azos_arch::mmu::setup::enable_e0pd1() }
@@ -344,11 +342,8 @@ pub fn cpu_features(_fw: &Firmware) {
     };
     kprintln!("[MM] aarch64 E0PD1={} (EL0 access to the kernel half {})", e0pd,
         if e0pd { "faults without a walk" } else { "walks the table" });
-    // Kconfig A64_HAFDBS: TCR_EL1.HA on this (boot) PE when the ID register has
-    // FEAT_HAFDBS, before the secondaries start (they copy TCR_BOOT_VALUE, which
-    // `enable_ha` re-publishes). The line prints the readback, so a `probe` on a
-    // core without it (Cortex-A53, A72) reads false, and page aging then pays an
-    // Access Flag fault per aged page that is touched again.
+    // Kconfig A64_HAFDBS, the same way. Without it (Cortex-A53, A72) page aging pays an Access Flag
+    // fault per aged page that is touched again.
     let ha = if policy::HAFDBS.gate(regs.hafdbs()) {
         // SAFETY: EL1, FEAT_HAFDBS present (just probed), TCR_BOOT_VALUE published by boot.S.
         unsafe { azos_arch::mmu::setup::enable_ha() }
@@ -404,18 +399,53 @@ pub extern "C" fn azos_spec_apply(boot_cpu: u64) {
     use azos_arch::ext::mitigations as m;
     let pol = m::policies();
     if boot_cpu != 0 {
+        // No conduit yet, so no firmware answer: `mitigations()` picks the vectors before any EL0 entry.
         m::apply_this_cpu(&m::decide(&m::probe(), &pol));
         return;
     }
     let probe = m::probe_with_firmware(&pol);
     let r = m::decide(&probe, &pol);
     m::apply_this_cpu(&r);
+    install_vectors(&r);
     if let Some(f) = r.refusal(&pol) {
         use core::fmt::Write;
         let midr = azos_arch::cpu::read_midr();
         crate::boot::isa::refuse(|w| write!(w, "[MITIGATE] REFUSED: secondary cpu {} {}: {} is vulnerable ({}); Kconfig {}=require",
                                             midr.implementer_name(), midr.part_name(), f.name, f.why, f.symbol));
     }
+}
+
+/// The vector table this CPU's Spectre-BHB verdict needs (trap_entry.S).
+pub(crate) fn vectors_for(r: &azos_arch::ext::mitigations::Report) -> usize {
+    use azos_arch::ext::mitigations::BhbClear;
+    unsafe extern "C" {
+        static _vectors: u8;
+        static _vectors_clrbhb: u8;
+        static _vectors_bhb_loop: u8;
+        static _vectors_bhb_smc: u8;
+        static _vectors_bhb_hvc: u8;
+    }
+    use azos_arch::firmware::{conduit, Conduit};
+    match r.bhb_clear {
+        BhbClear::None => &raw const _vectors as usize,
+        BhbClear::Insn => &raw const _vectors_clrbhb as usize,
+        BhbClear::Loop(_) => &raw const _vectors_bhb_loop as usize,
+        BhbClear::Fw if conduit() == Conduit::Smc => &raw const _vectors_bhb_smc as usize,
+        BhbClear::Fw => &raw const _vectors_bhb_hvc as usize,
+    }
+}
+
+fn install_vectors(r: &azos_arch::ext::mitigations::Report) {
+    use azos_arch::ext::mitigations::{record_this_cpu, BhbClear, AZOS_BHB_K};
+    if let BhbClear::Loop(k) = r.bhb_clear {
+        AZOS_BHB_K.fetch_max(k as u64, core::sync::atomic::Ordering::AcqRel);
+    }
+    record_this_cpu(if cfg!(feature = "a64-bhb-guest-exit-skip-canary") { BhbClear::None } else { r.bhb_clear });
+    if cfg!(feature = "a64-bhb-vectors-skip-canary") {
+        return;
+    }
+    // SAFETY: EL1; every table is the kernel's own, 2 KiB aligned, and a loop table runs a count of at least 1.
+    unsafe { core::arch::asm!("msr VBAR_EL1, {0}", "isb", in(reg) vectors_for(r), options(nostack, preserves_flags)) };
 }
 
 /// Kconfig `A64_MIT_*` (config/axes/Kconfig.security) on the boot CPU: decide
@@ -430,17 +460,25 @@ fn mitigations() {
     let probe = m::probe_with_firmware(&pol);
     let r = m::decide(&probe, &pol);
     m::apply_this_cpu(&r);
+    install_vectors(&r);
     if let Some(f) = r.refusal(&pol) {
         use core::fmt::Write;
         crate::boot::isa::refuse(|w| write!(w, "[MITIGATE] REFUSED: {} is vulnerable ({}); Kconfig {}=require",
                                             f.name, f.why, f.symbol));
     }
     let midr = azos_arch::cpu::read_midr();
-    kprintln!("[MITIGATE] cpu {} {} midr {:#x}: csv2={} ssbs={} ecbhb={} clrbhb={} bhb_loop={} fw(wa1={} wa2={} wa3={})",
-        midr.implementer_name(), midr.part_name(), midr.raw, probe.csv2(), probe.ssbs(), probe.ecbhb(),
-        probe.clrbhb(), r.bhb_k, probe.fw.wa1.label(), probe.fw.wa2.label(), probe.fw.wa3.label());
-    kprintln!("[MITIGATE] spectre_v2={} ssb={} bhb={} (SSBS cleared: {}, ARCH_WORKAROUND_2: {})",
-        r.spectre_v2.label(), r.ssb.label(), r.bhb.label(), r.clear_ssbs, r.fw_ssbd);
+    kprintln!("[MITIGATE] cpu {} {} midr {:#x}: csv2={} csv2_3={} ssbs={} ecbhb={} clrbhb={} bhb_loop={} fw(wa1={} wa2={} wa3={})",
+        midr.implementer_name(), midr.part_name(), midr.raw, probe.csv2(), probe.csv2_3(), probe.ssbs(), probe.ecbhb(),
+        probe.clrbhb(), m::bhb_loop(probe.implementer, probe.part), probe.fw.wa1.label(), probe.fw.wa2.label(), probe.fw.wa3.label());
+    let clear = match r.bhb_clear {
+        m::BhbClear::None => "none",
+        m::BhbClear::Insn => "clrbhb",
+        m::BhbClear::Loop(_) => "loop",
+        m::BhbClear::Fw => "firmware",
+    };
+    kprintln!("[MITIGATE] spectre_v2={} ssb={} bhb={} (SSBS cleared: {}, ARCH_WORKAROUND_2: {}, bhb_clear={} k={})",
+        r.spectre_v2.label(), r.ssb.label(), r.bhb.label(), r.clear_ssbs, r.fw_ssbd, clear,
+        m::AZOS_BHB_K.load(core::sync::atomic::Ordering::Acquire));
     for (name, v) in r.rows() {
         if let m::Verdict::Vulnerable(why) = v {
             azos_records::kwarn!("[MITIGATE] {} is vulnerable: {}", name, why);

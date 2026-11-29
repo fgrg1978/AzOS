@@ -157,6 +157,7 @@ clear_bss_done:
     // Exclusives to Device-nGnRnE are CONSTRAINED UNPREDICTABLE (ARM ARM). The first Rust lock needs Normal memory.
     azos_tcr2_zero
     mov     x0, x23                  // DRAM base
+    mov     x1, #0
     bl      aarch64_early_mmu_init
 .if {early_trap_canary}
     brk     #0                       // a trap in the early window, MMU on, image not yet relocated
@@ -305,11 +306,8 @@ _aarch64_secondary_entry:
     cbz     x0, _secondary_park
     mov     sp, x0
 
-    // Identity map while the PC is still low. TTBR1 is banked, so the high half does not exist until this PE writes it. TTBR0 moves only after the jump.
-    adrp    x0, _start
-    add     x0, x0, :lo12:_start
-    lsr     x0, x0, #{boot_window_shift}
-    lsl     x0, x0, #{boot_window_shift}
+    // The boot CPU's identity map while the PC is still low, walked, never written. TTBR1 is banked, so the high half does not exist until this PE writes it. TTBR0 moves only after the jump.
+    mov     x1, #1
     azos_tcr2_zero
     bl      aarch64_early_mmu_init
     bl      aarch64_secondary_ttbr1_attach
@@ -460,6 +458,7 @@ _early_putc:
 // `x0` = msg, `x1` = len. Nothing when no console is known.
 .globl azos_early_print
 azos_early_print:
+    hint    #34                      // bti c
     mov     x8, x30
     adrp    x3, AZOS_EARLY_UART
     ldr     x3, [x3, :lo12:AZOS_EARLY_UART]
