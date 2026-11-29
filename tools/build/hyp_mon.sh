@@ -4,7 +4,8 @@
 #
 # Build the resident monitor (crates/core/hyp-mon) into a flat image for the
 # kernel's `.hyp` section, and prove the link invariant: the monitor resolves
-# no kernel symbol (no undefined symbols, not a dynamic object). Position-
+# no kernel symbol (no undefined symbols, not a dynamic object), and the BHB
+# invariant: no indirect branch anywhere in the image. Position-
 # independent, its own linker script, `.bss` carried in the blob as zeros so
 # the kernel's hole is one extent and the monitor needs no runtime bss clear.
 #
@@ -38,13 +39,13 @@ sel=()
 [ -n "$FEATS" ] && sel=(--features "$FEATS")
 
 ( cd "$CRATE" && env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS \
-    RUSTFLAGS="-C relocation-model=pic -C link-arg=-Taarch64/hyp-mon.ld" \
+    RUSTFLAGS="-C relocation-model=pic -C jump-tables=no -C link-arg=-Taarch64/hyp-mon.ld" \
     CARGO_TARGET_DIR="$TGTDIR" \
     cargo build --release --target "$TARGET" \
       -Z build-std=core -Z build-std-features=compiler-builtins-mem ${sel+"${sel[@]}"} )
 
 SR="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin"
-NM="$SR/llvm-nm"; OBJCOPY="$SR/llvm-objcopy"
+NM="$SR/llvm-nm"; OBJCOPY="$SR/llvm-objcopy"; OBJDUMP="$SR/llvm-objdump"
 
 # Link invariant: no undefined symbol (a reference to a kernel symbol would be
 # one) and no dynamic relocation (a fully resolved static image).
@@ -55,6 +56,19 @@ if [ -n "$undef" ]; then
 fi
 if "$SR/llvm-readobj" --dynamic-table "$ELF" 2>/dev/null | grep -q 'DynamicSection\|DT_'; then
     echo "hyp_mon link FAIL: the monitor is a dynamic object (unresolved at link)"; exit 1
+fi
+
+# Every monitor entry runs with the lower EL's branch history (Spectre-BHB), so
+# no instruction of the image may be an indirect branch the history steers; RET
+# is predicted by the return stack.
+dis="$("$OBJDUMP" -d --no-show-raw-insn "$ELF")"
+ind="$(grep -E '^ +[0-9a-f]+:[[:space:]]+(br|blr|bra[ab]z?|blra[ab]z?)[[:space:]]' <<<"$dis" || true)"
+if ! grep -q '<_hyp_sync_lower>:' <<<"$dis"; then
+    echo "hyp_mon BHB FAIL: the disassembly has no _hyp_sync_lower, the scan saw no entry"; exit 1
+fi
+if [ -n "$ind" ]; then
+    echo "hyp_mon BHB FAIL: indirect branch in the monitor:"
+    echo "$ind"; exit 1
 fi
 
 mkdir -p "$(dirname "$OUT")"

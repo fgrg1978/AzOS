@@ -51,6 +51,7 @@ hyp-pe-aff0-canary = []
 hyp-sctlr-or-canary = []
 hyp-hcrx-skip-canary = []
 hyp-reflect-el1h-canary = []
+hyp-bhb-br-canary = []
 
 [profile.release]
 panic = "abort"

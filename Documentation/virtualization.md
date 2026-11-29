@@ -51,6 +51,12 @@ guest. QEMU needs the extension turned
 on (`-cpu rv64,h=true`, `virtualization=on`, `-cpu max,svm=on`; `tools/dev/qemu.sh` lists the
 modes). Build commands are in [building.md](building.md).
 
+The aarch64 resident monitor (`crates/core/hyp-mon`) runs every entry from EL1 with the
+branch history EL1 left (Spectre-BHB), so its image holds no indirect branch: the trapped
+`TTBR0_EL1` write reads `Xt` from the saved frame by index, the image is built with
+`-C jump-tables=no` and no `dyn` call, and `tools/build/hyp_mon.sh` refuses an image with a
+`BR`, `BLR` or their PAC forms. Returns are predicted by the return stack.
+
 ### What the split costs
 
 `bash tools/bench/vsbench_split.sh` builds a hosted and a split image of one tree and boots
