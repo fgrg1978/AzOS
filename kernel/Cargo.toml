@@ -1020,6 +1020,8 @@ tlb-smoke = ["qemu"]
 tlb-local-only = ["azos_arch/tlb-local-only"]
 # Canary for the riscv64 shootdown scan bound: no hart is noted online.
 tlb-bound-canary = ["azos_arch/tlb-bound-canary"]
+# Gate canary (ktest hv_exit_clears_branch_history): the SVM and VMX VM-exit stubs drop the BHB-clearing loop.
+x86-bhb-vmexit-canary = ["azos_arch/x86-bhb-vmexit-canary"]
 # The manager's restart window: built by the `userspace: supervisor restart
 # window` row with a short `SUP_RESTART_INTERVAL_S`, kernel and COMPMGR.ELF;
 # see `drv_supervisor::smoke::window`.
