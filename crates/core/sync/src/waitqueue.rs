@@ -22,17 +22,9 @@
 ///   3. On `wake_one()` / `wake_all()`, the wake callback is called for
 ///      each waiter TID, moving them back to Ready.
 ///
-/// The internal lock is `crate::spinlock::SpinLock`. This used to be
-/// a hand-rolled TTAS spin — a bare `AtomicBool` plus `compare_exchange_weak`
-/// plus `core::hint::spin_loop()`, with no preempt guard at all. That is
-/// exactly the defect `SpinLock` itself was fixed for: the timer tick could
-/// preempt whichever task held `lock`, and a higher-priority task on the same
-/// hart calling `wait()`/`wake_one()`/`wake_all()`/`len()` would then spin on
-/// it forever, because this kernel's strict, non-aging priority dispatch
-/// never lets the (descheduled) holder run again. Routing through `SpinLock`
-/// gives the internal lock that fix for free — see `spinlock.rs` for the
-/// mechanism — instead of re-deriving a second, subtly different copy of it
-/// here.
+/// The internal lock is `crate::spinlock::SpinLock`: its preempt guard keeps a
+/// more urgent task on the same hart from spinning on a holder that strict
+/// priority dispatch would never run again.
 ///
 /// # Two kinds of sleep
 ///
@@ -117,7 +109,7 @@ pub fn wq_clear_timed_callbacks() {
 }
 
 /// Set in a waiter list entry whose sleeper blocked on a timer: its wake goes
-/// through [`WQ_WAKE_TIMED_FN`]. A task id never has it (`is_task`).
+/// through [`WQ_WAKE_TIMED_FN`]. The scheduler issues no TID with it (`is_task`).
 const TIMED: u32 = 1 << 31;
 
 /// Register scheduler callbacks for WaitQueue block/wake.
@@ -192,10 +184,9 @@ impl WaitQueue {
         // scheduler, not something to do mid-critical-section.
         {
             let mut inner = self.inner.lock_irqsave();
-            // A full queue would block a task no wake can reach (it used to:
-            // the 17th waiter slept with no entry). Return instead; `wait`
-            // is a "something may have changed" sleep, so the caller looks
-            // again, as it does after any wake.
+            // A full queue would block a task no wake can reach. Return
+            // instead; `wait` is a "something may have changed" sleep, so the
+            // caller looks again, as it does after any wake.
             if inner.count >= WAITQUEUE_CAPACITY {
                 return;
             }

@@ -251,9 +251,6 @@ pub fn sys_file_mmap(cap_raw: u64, len: u64, off: u64, prot: u64, flags: u64) ->
     let Some(space) = azos_sched::current_aspace() else {
         return einval;
     };
-    let root = space.root();
-    let _mm = azos_sched::group::mm_lock();
-    crate::ipc_handlers::reap_stale_mappings();
     let need = if shared && write { CapPerms::READ.union(CapPerms::WRITE) } else { CapPerms::READ };
     let fd = match crate::handlers::file_fd_for(cap_raw, need, azos_abi::invoke::NODE_MMAP) {
         Ok(fd) => fd as i32,
@@ -275,10 +272,33 @@ pub fn sys_file_mmap(cap_raw: u64, len: u64, off: u64, prot: u64, flags: u64) ->
         return einval;
     }
 
+    // Finding a window's object can write back and wait; the address space is not involved yet.
+    let first_window = (first_page / WINDOW) as u64;
+    let mut objs = [0u32; MAX_PIECES];
+    for k in 0..npieces {
+        match object_of(&src, first_window + k as u64) {
+            Ok(o) => objs[k] = o,
+            Err(e) => {
+                objs[..k].iter().for_each(|&o| memobj::memobj_paged_users_drop_ref(o));
+                return e;
+            }
+        }
+    }
+    let r = map_pieces(space, shared, write, pages, in0, &objs[..npieces]);
+    // Each region has its own use of its object now.
+    objs[..npieces].iter().for_each(|&o| memobj::memobj_paged_users_drop_ref(o));
+    r
+}
+
+fn map_pieces(space: azos_mm::aspace::SpaceRef, shared: bool, write: bool, pages: usize, in0: usize, objs: &[u32]) -> i64 {
+    let page = azos_arch::PAGE_SIZE;
+    let enomem = Status::NoMemory.to_syscall_ret();
+    let root = space.root();
+    let _mm = azos_sched::group::mm_lock();
+    crate::ipc_handlers::reap_stale_mappings();
     let tid = azos_sched::current_proc_tid();
     let mut pieces = [Piece { obj: 0, start: 0, end: 0 }; MAX_PIECES];
     let mut done = 0usize;
-    let first_window = (first_page / WINDOW) as u64;
 
     // Same place as an anonymous map, no hint. A private mapping is charged like one.
     let Some(span) = pages.checked_mul(page) else { return enomem };
@@ -293,24 +313,15 @@ pub fn sys_file_mmap(cap_raw: u64, len: u64, off: u64, prot: u64, flags: u64) ->
     let mut remaining = pages;
     let mut cursor = base;
     let mut failure = 0i64;
-    for k in 0..npieces {
+    for (k, &obj) in objs.iter().enumerate() {
         let in_win = if k == 0 { in0 } else { 0 };
         let n = remaining.min(WINDOW - in_win);
-        let obj = match object_of(&src, first_window + k as u64) {
-            Ok(o) => o,
-            Err(e) => {
-                failure = e;
-                break;
-            }
-        };
         let piece = Piece { obj, start: cursor, end: cursor + n * page };
         let r = if shared {
             map_shared_piece(space, tid, piece, in_win, write)
         } else {
             pager::reserve_file(space, piece.start, piece.end, write, false, obj, in_win).map_err(|_| enomem)
         };
-        // The region (if any) has its own use of the object now.
-        memobj::memobj_paged_users_drop_ref(obj);
         match r {
             Ok(()) => {
                 pieces[done] = piece;
@@ -324,7 +335,7 @@ pub fn sys_file_mmap(cap_raw: u64, len: u64, off: u64, prot: u64, flags: u64) ->
             }
         }
     }
-    if done < npieces {
+    if done < objs.len() {
         unwind(space, tid, shared, &pieces[..done], charged);
         return failure;
     }

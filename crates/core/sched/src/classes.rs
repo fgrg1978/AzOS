@@ -3,16 +3,17 @@
 //! The class is written at slot creation, base-priority changes, and reservation admission. Never on the switch path.
 //! The wait-graph floor is a Legacy priority in `PI_PRIO`. A counted donation's base reads that floor, so a returning donation lands on the boost.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use azos_arch::Interrupts;
 use azos_sync::waitgraph::{self, PiAttr, SchedPi, TaskId, WaitObj};
 
 use crate::rt_core::LevelOrder;
 use crate::sc::{classify, walk, Class, ClassStep, SchedContext, Step, WalkCtx, NO_CPU};
-use crate::task::{TaskState, IDLE_PRIORITY, RT_PRIORITY_THRESHOLD};
+use crate::donation::{Lenders, LEND_LEVELS};
+use crate::task::{TaskState, IDLE_PRIORITY, NUM_PRIORITIES, RT_PRIORITY_THRESHOLD};
 
-use super::{fairq, ncpu, rt, task_ref, CpuLockIrqsOff, MAX_CPUS, MAX_TASKS, PER_CPU};
+use super::{fairq, ncpu, rt, task_ref, CpuLockIrqsOff, MAX_TASKS, PER_CPU};
 
 /// Fair and idle stay on: every task outside the band is fair, and every CPU has an idle task.
 const DL_ON: bool = azos_limits::SCHED_CLASS_DL;
@@ -55,9 +56,6 @@ pub fn canary_dl_in_level() {
 
 pub static SC: [SchedContext; MAX_TASKS] = [const { SchedContext::new(Class::Fair) }; MAX_TASKS];
 
-/// Per-CPU stop task (`usize::MAX` = none). Only read with `SCHED_CLASS_STOP`.
-static STOP_TASK: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(usize::MAX) }; MAX_CPUS];
-
 #[inline]
 pub fn sc_of(idx: usize) -> Option<&'static SchedContext> {
     SC.get(idx)
@@ -84,29 +82,13 @@ pub(super) fn on_switch(cpu: usize, prev: usize, next: usize) {
     }
 }
 
-pub fn set_stop_task(cpu: usize, idx: usize) -> bool {
-    if cpu >= MAX_CPUS || (idx != usize::MAX && idx >= MAX_TASKS) {
-        return false;
-    }
-    STOP_TASK[cpu].store(idx, Ordering::Release);
-    if let Some(sc) = sc_of(idx) {
-        store_class(sc, idx, Class::Stop, Some(0), 0);
-    }
-    true
-}
-
-fn is_stop(idx: usize) -> bool {
-    rt::is_exempt_from_band_cap(idx)
-        || (0..ncpu()).any(|c| STOP_TASK[c].load(Ordering::Relaxed) == idx)
-}
-
 /// DL while reserved, stop while a stop task, otherwise priority and `SCHED_DEFAULT`.
 pub fn class_for(idx: usize, prio: u32) -> Class {
     let reserved = DL_ON && class_of(idx) == Some(Class::Dl);
     match DEFAULT_CLASS {
         // Legacy does not override idle, the band, or a reservation.
         Some(c) if !reserved && prio < IDLE_PRIORITY && prio >= RT_THRESHOLD => c,
-        _ => classify(prio, reserved, is_stop(idx), RT_THRESHOLD, IDLE_PRIORITY),
+        _ => classify(prio, reserved, rt::is_exempt_from_band_cap(idx), RT_THRESHOLD, IDLE_PRIORITY),
     }
 }
 
@@ -190,6 +172,7 @@ pub(super) fn on_reserved(idx: usize, r: &rt::Reservation) {
 pub(super) fn on_released(idx: usize) {
     if let Some(sc) = sc_of(idx) {
         sc.set_times(0, 0, 0);
+        // SAFETY: `sc_of` bounds `idx`, and only an atomic of the slot is read.
         let base = unsafe { task_ref(idx) }.base_priority.load(Ordering::Relaxed);
         store_class(sc, idx, Class::Fair, None, base);
         on_base_priority(idx, base);
@@ -241,6 +224,9 @@ impl WalkCtx for PickCtx {
 }
 
 /// None when it is not running, its class throttles it, or a misfit sends it away.
+///
+/// # Safety
+/// From [`pick`], under `CPU_LOCKS[ctx.cpu]` with interrupts off.
 #[inline(always)]
 unsafe fn prev_class(ctx: &PickCtx) -> Option<Class> {
     if !ctx.prev_competes || ctx.force || ctx.prev >= MAX_TASKS {
@@ -256,14 +242,18 @@ unsafe fn prev_class(ctx: &PickCtx) -> Option<Class> {
     if ctx.keep.is_some() {
         return Some(Class::Dl);
     }
-    let p = t.priority.load(Ordering::Relaxed);
-    Some(if p >= IDLE_PRIORITY {
+    Some(level_class(t.priority.load(Ordering::Relaxed)))
+}
+
+/// The class a running task competes in outside DL and stop: the queue level its priority names, whatever its label.
+pub(super) fn level_class(p: u32) -> Class {
+    if p >= IDLE_PRIORITY {
         Class::Idle
     } else if RT_ON && p < RT_PRIORITY_THRESHOLD {
         Class::Rt
     } else {
         Class::Fair
-    })
+    }
 }
 
 /// The exempt band loops, above everything.
@@ -337,6 +327,9 @@ impl ClassStep<PickCtx> for IdleClass {
 type Classes = (StopClass, (DlClass, (RtClass, (FairClass, (IdleClass, ())))));
 
 /// A refused candidate is requeued by the caller. A second pick in the same `do_schedule` calls this again.
+///
+/// # Safety
+/// `cpu` is the calling CPU in its dispatch, and `prev` the slot it runs or `>= MAX_TASKS`. Takes `CPU_LOCKS[cpu]` itself.
 pub(super) unsafe fn pick(cpu: usize, prev: usize, prev_competes: bool, active: bool) -> Step {
     let _g = CpuLockIrqsOff::acquire(cpu);
     let mut ctx = PickCtx {
@@ -360,6 +353,9 @@ pub(super) unsafe fn pick(cpu: usize, prev: usize, prev_competes: bool, active: 
 }
 
 /// A better class queued takes the CPU. Inside a class, RT yields to a more urgent level and fair asks EEVDF.
+///
+/// # Safety
+/// From `cpu`'s own tick with interrupts off, `cur < MAX_TASKS` the slot it runs.
 #[inline]
 pub(super) unsafe fn tick(cpu: usize, cur: usize) -> bool {
     let p = unsafe { task_ref(cur) }.priority.load(Ordering::Relaxed);
@@ -441,25 +437,9 @@ pub fn quiet_key(idx: usize) -> u32 {
     QUIET_KEY.get(idx).map_or(waitgraph::QUIET_DL, |k| k.load(Ordering::Relaxed))
 }
 
-/// Past eight lenders the slot keeps only the most urgent until they all return (over-boosted, never under).
-const LENDERS: usize = 8;
-
-/// Priorities lent and not yet returned, kept apart from `priority` so a graph boost is not read back as base. Stored as `prio + 1` (0 means none) so the tables are `.bss`.
-static LENT: [[AtomicU32; LENDERS]; MAX_TASKS] = [const { [const { AtomicU32::new(0) }; LENDERS] }; MAX_TASKS];
-static LENT_OVER: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
-static LENT_OVER_MIN: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
-static LENT_MIN: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
-
-#[inline(always)]
-const fn lent_enc(p: u32) -> u32 {
-    p.wrapping_add(1)
-}
-
-#[inline(always)]
-const fn lent_dec(e: u32) -> u32 {
-    e.wrapping_sub(1)
-}
-static LENT_LOCK: [AtomicBool; MAX_TASKS] = [const { AtomicBool::new(false) }; MAX_TASKS];
+/// Priorities lent and not yet returned, kept apart from `priority` so a graph boost is not read back as base.
+static LENT: [Lenders; MAX_TASKS] = [const { Lenders::new() }; MAX_TASKS];
+const _: () = assert!(LEND_LEVELS == NUM_PRIORITIES && MAX_TASKS < u16::MAX as usize);
 
 static CANARY_PI_DONATION_BASE: AtomicBool = AtomicBool::new(false);
 static CANARY_PI_LENT_CLASS: AtomicBool = AtomicBool::new(false);
@@ -485,7 +465,16 @@ fn lent_min(idx: usize) -> u32 {
     if CANARY_PI_DONATION_BASE.load(Ordering::Relaxed) {
         return u32::MAX;
     }
-    LENT_MIN.get(idx).map_or(u32::MAX, |d| lent_dec(d.load(Ordering::Relaxed)))
+    lent_floor(idx)
+}
+
+/// The lent priority the queue follows, which no graph canary hides.
+pub(super) fn lent_floor(idx: usize) -> u32 {
+    LENT.get(idx).map_or(u32::MAX, Lenders::min)
+}
+
+pub(super) fn lent_count(idx: usize) -> u32 {
+    LENT.get(idx).map_or(0, Lenders::total)
 }
 
 /// A more urgent lent priority replaces the task's own, except a reservation or stop task.
@@ -509,74 +498,31 @@ fn graph_class(idx: usize) -> (Option<Class>, u32) {
 
 #[inline(always)]
 fn own_base(idx: usize) -> u32 {
+    // SAFETY: only an atomic of the slot is read. Every caller bounds `idx` first.
     unsafe { task_ref(idx) }.base_priority.load(Ordering::Relaxed)
 }
 
-struct LentGuard(usize);
-impl LentGuard {
-    fn take(idx: usize) -> Option<Self> {
-        let l = LENT_LOCK.get(idx)?;
-        while l.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-        }
-        Some(Self(idx))
-    }
-}
-impl Drop for LentGuard {
-    fn drop(&mut self) {
-        LENT_LOCK[self.0].store(false, Ordering::Release);
-    }
-}
-
-fn lent_refresh(idx: usize) {
-    let mut m = lent_dec(LENT_OVER_MIN[idx].load(Ordering::Relaxed));
-    for e in &LENT[idx] {
-        m = m.min(lent_dec(e.load(Ordering::Relaxed)));
-    }
-    LENT_MIN[idx].store(lent_enc(m), Ordering::Relaxed);
-}
-
+/// Callers of `lent_add`, `lent_remove` and `lent_clear` hold the slot's donation lock.
 pub(super) fn lent_add(idx: usize, prio: u32) {
-    let Some(_g) = LentGuard::take(idx) else { return };
-    match LENT[idx].iter().find(|e| e.load(Ordering::Relaxed) == 0) {
-        Some(e) => e.store(lent_enc(prio), Ordering::Relaxed),
-        None => {
-            LENT_OVER[idx].fetch_add(1, Ordering::Relaxed);
-            let cur = lent_dec(LENT_OVER_MIN[idx].load(Ordering::Relaxed));
-            LENT_OVER_MIN[idx].store(lent_enc(cur.min(prio)), Ordering::Relaxed);
-        }
+    if let Some(l) = LENT.get(idx) {
+        l.add(prio);
     }
-    lent_refresh(idx);
 }
 
 pub(super) fn lent_remove(idx: usize, prio: u32) {
     if CANARY_PI_LENT_STICKY.load(Ordering::Relaxed) {
         return;
     }
-    let Some(_g) = LentGuard::take(idx) else { return };
-    match LENT[idx].iter().find(|e| e.load(Ordering::Relaxed) == lent_enc(prio)) {
-        Some(e) => e.store(0, Ordering::Relaxed),
-        None => {
-            if LENT_OVER[idx].load(Ordering::Relaxed) > 0 && LENT_OVER[idx].fetch_sub(1, Ordering::Relaxed) == 1 {
-                LENT_OVER_MIN[idx].store(0, Ordering::Relaxed);
-            }
-        }
+    if let Some(l) = LENT.get(idx) {
+        l.remove(prio);
     }
-    lent_refresh(idx);
 }
 
-/// A new occupant of slot `idx`: nothing is lent to it. Under its donation lock.
+/// A new occupant of slot `idx`: nothing is lent to it.
 pub(super) fn lent_clear(idx: usize) {
-    if idx >= MAX_TASKS {
-        return;
+    if let Some(l) = LENT.get(idx) {
+        l.clear();
     }
-    let Some(_g) = LentGuard::take(idx) else { return };
-    for e in &LENT[idx] {
-        e.store(0, Ordering::Relaxed);
-    }
-    LENT_OVER[idx].store(0, Ordering::Relaxed);
-    LENT_OVER_MIN[idx].store(0, Ordering::Relaxed);
-    LENT_MIN[idx].store(0, Ordering::Relaxed);
 }
 
 /// No lock held: the quiet key follows and the graph re-sorts.
@@ -633,9 +579,8 @@ impl ClassPi {
         self.write_floor(idx, pi_prio(to));
     }
 
-    /// With no counted donation, priority becomes `min(base, p)`. Otherwise it only moves up, so the return lands on the floor.
+    /// The floor joins the base the donation settles on (`donation::settle_locked`).
     fn write_floor(&self, idx: usize, p: u32) {
-        use crate::donation::DonationCell;
         if idx >= MAX_TASKS {
             return;
         }
@@ -648,14 +593,7 @@ impl ClassPi {
         }
         let p = floored;
         PI_PRIO[idx].store(p, Ordering::Relaxed);
-        let c = super::TaskDonation::new(idx, 0);
-        c.lock();
-        let target = c.base();
-        let cur = c.prio();
-        if target != cur && (c.count() == 0 || target < cur) {
-            c.apply_prio(target);
-        }
-        c.unlock();
+        crate::donation::settle_locked(&super::TaskDonation::new(idx, 0));
     }
 }
 
@@ -732,6 +670,9 @@ impl SchedPi for ClassPiInline {
     #[inline(always)]
     fn base_attr(&self, t: TaskId) -> PiAttr {
         let idx = t as usize;
+        if idx >= MAX_TASKS {
+            return PiAttr::Idle;
+        }
         let (class, base) = graph_class(idx);
         match class {
             Some(Class::Fair) => PiAttr::Fair { prio: base.min(u8::MAX as u32) as u8 },

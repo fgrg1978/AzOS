@@ -69,6 +69,7 @@ pub fn measure(idx: usize) {
             let t = unsafe { crate::scheduler::task_ref(idx) };
             MAX_TID.store(t.tid, Ordering::Relaxed);
             MAX_SITE.store(t.ready_site.load(Ordering::Relaxed) as u32, Ordering::Relaxed);
+            // percpu-hint: a diagnostic on the dispatch path, interrupts off
             MAX_HART.store(crate::scheduler::current_cpu_id() as u32, Ordering::Relaxed);
         }
     }

@@ -1048,7 +1048,7 @@ pub(crate) fn map_region_ref(tid: u32, r: u32, writable: bool, max_write: bool) 
         return Status::Invalid.to_syscall_ret();
     }
     reap_stale_mappings();
-    let _mm = azos_sched::group::mm_lock();
+    let mm = azos_sched::group::mm_lock();
     match memobj::memobj_has_mapping_ref(tid, r) {
         Ok(false) => {}
         Ok(true) => return Status::Busy.to_syscall_ret(),
@@ -1058,6 +1058,14 @@ pub(crate) fn map_region_ref(tid: u32, r: u32, writable: bool, max_write: bool) 
         Ok((n, _)) => n,
         Err(e) => return errno_for_memobj_err(e),
     };
+    // A restore waits for swap I/O; a sibling's map in between fails memobj_map_begin_ref.
+    drop(mm);
+    let admitted = admit_pinned_map(tid, r, page_count);
+    let _mm = azos_sched::group::mm_lock();
+    if let Err(e) = admitted {
+        let _ = memobj::memobj_release_ref(tid, r);
+        return e;
+    }
     map_acquired(tid, r, page_count, writable, max_write)
 }
 
@@ -1074,10 +1082,6 @@ fn map_acquired(tid: u32, r: u32, page_count: usize, writable: bool, max_write: 
             return errno_for_memobj_err(e);
         }
     };
-    if let Err(e) = admit_pinned_map(tid, r, desc.page_count) {
-        let _ = memobj::memobj_release_ref(tid, r);
-        return e;
-    }
     // A clone's shared frames are read-only to every mapper: a write mapping
     // gives the object frames of its own first.
     if writable && desc.cow_shared != 0 {

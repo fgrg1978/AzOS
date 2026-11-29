@@ -92,7 +92,7 @@ pub fn check_dispatch(site: u8, cpu: usize, next_idx: usize) {
 }
 
 pub fn check_running(site: u8) {
-    // Interrupts are off: `do_schedule` and the resume path.
+    // percpu-hint: gate probe, called from do_schedule and the resume path with interrupts off
     let cpu = current_cpu_id();
     if cpu >= MAX_CPUS { return; }
     let idx = unsafe { PER_CPU[cpu].current_idx.load(Ordering::Relaxed) };

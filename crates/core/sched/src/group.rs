@@ -6,6 +6,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use azos_sync::pi_names::NAMES;
+use azos_sync::kmutex::{Mutex, MutexGuard};
 use azos_sync::spinlock::SpinLock;
 
 use crate::task::MAX_TASKS;
@@ -215,6 +216,13 @@ pub fn ktest_ungroup(leader: u32, member: u32) {
     }
 }
 
+/// A task sleeps on the group's mm_lock.
+#[cfg(feature = "ktest")]
+pub fn ktest_mm_has_waiter(leader: u32) -> bool {
+    let g = GROUPS.lock();
+    g.iter().position(|e| e.leader == leader).is_some_and(|gi| MM[gi].wait_node().has_waiters())
+}
+
 pub fn live_members(leader: u32) -> u32 {
     GROUPS.lock().iter().find(|e| e.leader == leader).map_or(1, |e| e.live)
 }
@@ -270,7 +278,7 @@ pub(crate) fn abandon_exec(leader: u32, by: u32) -> bool {
     }
 }
 
-/// Drops `mm_lock` if this member held it, so siblings are not left spinning.
+/// Drops `mm_lock` if this member held it, so siblings are not left waiting.
 pub(crate) fn member_gone(leader: u32, tid: u32) -> u32 {
     let mut g = GROUPS.lock();
     let Some((gi, e)) = g.iter_mut().enumerate().find(|(_, e)| e.leader == leader) else { return 1 };
@@ -381,48 +389,70 @@ pub fn any_member(leader: u32, f: impl Fn(u32) -> bool) -> bool {
     tids[1..].iter().any(|&tid| tid != 0 && crate::scheduler::idx_for_tid(tid).is_some() && f(tid))
 }
 
-/// Re-entrant for its holder. A task in no group takes nothing.
+/// The group slot's address-space lock: a waiter sleeps and lends its priority to the holder.
+static MM: [Mutex<()>; GROUPS_MAX] = [const { Mutex::new(()) }; GROUPS_MAX];
+
+/// Re-entrant for its holder; the outermost guard holds the slot's mutex. A task in no group takes nothing.
 pub struct MmGuard {
     leader: u32,
+    held: Option<MutexGuard<'static, ()>>,
 }
 
-/// Waits by yielding, so a holder on the same hart runs.
 pub fn mm_lock() -> MmGuard {
-    let Some(idx) = crate::scheduler::current_slot() else { return MmGuard { leader: 0 } };
+    let alone = MmGuard { leader: 0, held: None };
+    let Some(idx) = crate::scheduler::current_slot() else { return alone };
     let leader = lead_of_idx(idx);
     if leader == 0 {
-        return MmGuard { leader: 0 };
+        return alone;
     }
     let me = crate::scheduler::current_task_tid();
     loop {
-        {
+        let gi = {
             let mut g = GROUPS.lock();
-            match g.iter_mut().find(|e| e.leader == leader) {
-                Some(e) if e.mm_owner == 0 || e.mm_owner == me => {
-                    e.mm_owner = me;
-                    e.mm_depth += 1;
-                    return MmGuard { leader };
-                }
-                Some(_) => {}
-                // Dissolved meanwhile: this task is alone again.
-                None => return MmGuard { leader: 0 },
+            // Dissolved meanwhile: this task is alone again.
+            let Some(gi) = g.iter().position(|e| e.leader == leader) else { return alone };
+            if g[gi].mm_owner == me {
+                g[gi].mm_depth += 1;
+                return MmGuard { leader, held: None };
             }
+            gi
+        };
+        let Some(held) = take(&MM[gi]) else {
+            crate::task_yield();
+            continue;
+        };
+        let mut g = GROUPS.lock();
+        let e = &mut g[gi];
+        if e.leader != leader {
+            continue;
         }
-        crate::task_yield();
+        // A holder that died left the mutex to its waiters; `member_gone` cleared or will clear its mark.
+        e.mm_owner = me;
+        e.mm_depth = 1;
+        return MmGuard { leader, held: Some(held) };
     }
+}
+
+/// Canary `mm-lock-yield-canary`: a waiter only yields, the lock it replaced.
+fn take(m: &'static Mutex<()>) -> Option<MutexGuard<'static, ()>> {
+    if cfg!(feature = "mm-lock-yield-canary") { m.try_lock() } else { m.lock_checked().ok() }
 }
 
 impl Drop for MmGuard {
     fn drop(&mut self) {
-        if self.leader == 0 {
-            return;
-        }
-        let mut g = GROUPS.lock();
-        if let Some(e) = g.iter_mut().find(|e| e.leader == self.leader) {
-            e.mm_depth = e.mm_depth.saturating_sub(1);
-            if e.mm_depth == 0 {
-                e.mm_owner = 0;
+        if self.leader != 0 {
+            let mut g = GROUPS.lock();
+            if let Some(e) = g.iter_mut().find(|e| e.leader == self.leader) {
+                e.mm_depth = e.mm_depth.saturating_sub(1);
+                if e.mm_depth == 0 {
+                    e.mm_owner = 0;
+                }
             }
+        }
+        let outermost = self.held.take().is_some();
+        // A file's last unpin can sleep, so it runs once no mm lock is held.
+        if self.leader == 0 || outermost {
+            azos_mm::memobj::memobj_paged_unpins_due();
         }
     }
 }

@@ -1718,10 +1718,8 @@ pub mod ready_list;
 #[path = "../../../../crates/core/sched/src/ipc_direct.rs"]
 pub mod ipc_direct;
 
-// Priority donation (the user-driver proxy
-// share it): the rule, the counted boost and return. Pure; its
-// `#[cfg(test)]` module (composition of two donors, return order, a wait
-// cycle making one edge) runs here.
+// Priority donation: the counted boost and return and the lent set. Pure; its
+// `#[cfg(test)]` module runs here.
 #[path = "../../../../crates/core/sched/src/donation.rs"]
 pub mod donation;
 
@@ -1804,14 +1802,14 @@ mod donation_race_tests {
     /// Donor A's last restore races donor B's boost, in the window.
     fn race(use_lock: bool) -> (u32, u32) {
         let c = Cell::new(use_lock);
-        boost_locked(&*c, DONOR_A);
+        boost_locked(&*c, DONOR_A, || {});
         assert_eq!(c.state(), (DONOR_A, 1));
         let (tx, rx) = mpsc::channel();
         let c2 = Arc::clone(&c);
         let mut booster = None;
         restore_locked(&*c, || {
             booster = Some(std::thread::spawn(move || {
-                boost_locked(&*c2, DONOR_B);
+                boost_locked(&*c2, DONOR_B, || {});
                 let _ = tx.send(());
             }));
             // Unlocked, the boost lands in here; locked, it cannot, and the
@@ -1848,7 +1846,7 @@ mod donation_race_tests {
             let seen = Arc::clone(&seen_base_while_waiting);
             hs.push(std::thread::spawn(move || {
                 for _ in 0..2000 {
-                    boost_locked(&*c, 4 + t);
+                    boost_locked(&*c, 4 + t, || {});
                     if c.prio() == BASE {
                         seen.store(true, Ordering::SeqCst);
                     }

@@ -3,7 +3,7 @@
 //! Memory named by a `Cap<Shm>`: charged, moved, or shared.
 //! [`MemKind::Paged`] is that file's page cache. [`ATTR_SWAPPABLE`] leaves under the Domain storm and a fault brings it back. A dirty paged object ends only in [`memobj_paged_close_ref`].
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use azos_sync::once_obj::{ArrPtr, OnceObj};
 use azos_sync::{SpinLock, SpinLockGuard};
 
@@ -302,6 +302,8 @@ struct PagedState {
     /// The file regions among the users: the first pins the file on its
     /// backing, the last lets it go ([`PageBacking::pin`]).
     maps: u32,
+    /// The backing holds this object's pin; with `maps == 0` its unpin is due.
+    pinned: bool,
 }
 
 impl MemObj {
@@ -3156,7 +3158,7 @@ pub fn memobj_create_paged(
         return Err(MemObjError::BadArg);
     }
     let spec = MemSpec { kind: MemKind::Paged, perms, attrs: 0, device_visible: false };
-    let st = PagedState { backing, key, first: first_page, size: file_size, dirty: 0, flushing: 0, users: 0, maps: 0 };
+    let st = PagedState { backing, key, first: first_page, size: file_size, dirty: 0, flushing: 0, users: 0, maps: 0, pinned: false };
     claim_slot_cow(MEMOBJ_KERNEL_OWNER, &[0usize; MAX_MEMOBJ_PAGES][..pages], &spec, 0, 0, Some(st))
         .ok_or(MemObjError::NoMem)
 }
@@ -3234,7 +3236,7 @@ pub fn memobj_paged_region_add_ref(r: u32) {
         paged_slot(&regions, r).ok().and_then(|i| regions[i].paged.as_mut()).and_then(|st| {
             st.users = st.users.saturating_add(1);
             st.maps = st.maps.saturating_add(1);
-            (st.maps == 1).then_some((st.backing, st.key))
+            (st.maps == 1 && !core::mem::replace(&mut st.pinned, true)).then_some((st.backing, st.key))
         })
     };
     if let Some((b, key)) = pin {
@@ -3245,16 +3247,55 @@ pub fn memobj_paged_region_add_ref(r: u32) {
 /// [`memobj_paged_users_drop_ref`] for a file region: the last one lets the
 /// file go.
 pub fn memobj_paged_region_drop_ref(r: u32) {
-    let unpin = {
+    region_drop(r, false);
+}
+
+/// [`memobj_paged_region_drop_ref`] under a group's mm_lock: the last unpin,
+/// which may sleep in the filesystem, waits for [`memobj_paged_unpins_due`].
+pub fn memobj_paged_region_drop_later_ref(r: u32) {
+    region_drop(r, true);
+}
+
+static UNPINS_DUE: AtomicBool = AtomicBool::new(false);
+
+fn region_drop(r: u32, later: bool) {
+    let last = {
         let mut regions = MEMOBJS.lock();
         paged_slot(&regions, r).ok().and_then(|i| regions[i].paged.as_mut()).and_then(|st| {
             st.users = st.users.saturating_sub(1);
             let had = st.maps > 0;
             st.maps = st.maps.saturating_sub(1);
-            (had && st.maps == 0).then_some((st.backing, st.key))
+            let last = had && st.maps == 0 && st.pinned;
+            st.pinned &= !last || later;
+            last.then_some((st.backing, st.key))
         })
     };
-    if let Some((b, key)) = unpin {
+    match last {
+        Some(_) if later => UNPINS_DUE.store(true, Ordering::Release),
+        Some((b, key)) => b.unpin(&key),
+        None => {}
+    }
+}
+
+/// Runs the unpins [`memobj_paged_region_drop_later_ref`] left; called with no
+/// group's mm_lock held.
+pub fn memobj_paged_unpins_due() {
+    if !UNPINS_DUE.load(Ordering::Acquire) || !UNPINS_DUE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let mut from = 0;
+    loop {
+        let next = {
+            let mut regions = MEMOBJS.lock();
+            (from..MAX_MEMOBJS).find_map(|i| {
+                let active = regions[i].active;
+                let st = regions[i].paged.as_mut().filter(|st| active && st.pinned && st.maps == 0)?;
+                st.pinned = false;
+                Some((i, st.backing, st.key))
+            })
+        };
+        let Some((i, b, key)) = next else { return };
+        from = i + 1;
         b.unpin(&key);
     }
 }
@@ -3654,7 +3695,7 @@ pub fn memobj_paged_close_ref(r: u32) -> Result<(), PagedError> {
         let mut regions = MEMOBJS.lock();
         let i = paged_slot(&regions, r)?;
         let o = &mut regions[i];
-        if total_refs(o) != 1 {
+        if total_refs(o) != 1 || o.paged.is_some_and(|st| st.pinned && st.maps == 0) {
             return Err(MemObjError::Busy.into());
         }
         let busy = (0..o.page_count).any(|idx| {
@@ -6120,6 +6161,28 @@ mod tests {
         memobj_paged_region_drop_ref(r);
         assert_eq!(pins(), (1, 1), "the last region's end lets the file go");
         assert_eq!(memobj_paged_users_ref(r), 0);
+    }
+
+    /// `release_range` runs under a group's mm_lock and an unpin may sleep in
+    /// the filesystem, so the last region's unpin waits for the drain.
+    #[test]
+    fn locked_region_drop_defers_unpin() {
+        let _g = setup();
+        let (f, r, _) = window();
+        let pins = || (f.pins.load(Ordering::SeqCst), f.unpins.load(Ordering::SeqCst));
+        memobj_paged_region_add_ref(r);
+        memobj_paged_region_drop_later_ref(r);
+        assert_eq!(pins(), (1, 0), "no unpin under the lock");
+        assert_eq!(memobj_paged_users_ref(r), 0);
+        assert_eq!(memobj_paged_close_ref(r), Err(PagedError::Obj(MemObjError::Busy)), "a due unpin keeps the object");
+        memobj_paged_region_add_ref(r);
+        assert_eq!(pins(), (1, 0), "a region made before the drain keeps the pin it finds");
+        memobj_paged_region_drop_later_ref(r);
+        memobj_paged_unpins_due();
+        assert_eq!(pins(), (1, 1), "the drain lets the file go once");
+        memobj_paged_unpins_due();
+        assert_eq!(pins(), (1, 1));
+        assert_eq!(memobj_paged_close_ref(r), Ok(()));
     }
 
     /// A 3-page window at file page 5, ending 100 bytes into the third page.

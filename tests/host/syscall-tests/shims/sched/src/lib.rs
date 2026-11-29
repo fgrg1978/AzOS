@@ -1680,10 +1680,30 @@ pub mod group {
     pub fn live_members(_leader: u32) -> u32 { 1 }
     pub fn current_group_ending() -> bool { false }
     pub fn set_current_clear_tid(_addr: u64) {}
+    std::thread_local! {
+        static MM_DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    }
+    /// Re-entrant like the kernel's: only the outermost guard drains the due unpins.
     pub struct MmGuard;
+    impl Drop for MmGuard {
+        fn drop(&mut self) {
+            let depth = MM_DEPTH.with(|d| {
+                d.set(d.get() - 1);
+                d.get()
+            });
+            if depth == 0 {
+                azos_mm::memobj::memobj_paged_unpins_due();
+            }
+        }
+    }
     pub fn mm_lock() -> MmGuard {
         super::shim_run_once(&super::AT_MM_LOCK);
+        MM_DEPTH.with(|d| d.set(d.get() + 1));
         MmGuard
+    }
+    /// Test-only: how many `mm_lock` guards this thread holds.
+    pub fn shim_mm_depth() -> u32 {
+        MM_DEPTH.with(|d| d.get())
     }
 }
 

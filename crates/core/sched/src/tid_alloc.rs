@@ -2,10 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `0` is not a TID. The search gives up after `bound` tries.
 
+/// Last TID issued before the wrap. Bit 31 marks wait-list entries and `0x7FFF_FFFF` is the kernel mutex's boot owner.
+pub const TID_LAST: u32 = 0x7FFF_FFFE;
+
 #[inline]
 pub const fn next_after(tid: u32) -> u32 {
-    let n = tid.wrapping_add(1);
-    if n == 0 { 1 } else { n }
+    if tid == 0 || tid >= TID_LAST { 1 } else { tid + 1 }
 }
 
 /// First free candidate, or `start` if all `bound` are live. Unreachable when `bound` is `MAX_TASKS + 1`.
@@ -27,7 +29,17 @@ mod tests {
     #[test]
     fn next_after_skips_zero() {
         assert_eq!(next_after(u32::MAX), 1);
+        assert_eq!(next_after(0), 1);
         assert_eq!(next_after(5), 6);
+    }
+
+    #[test]
+    fn tids_avoid_reserved_wait_bits() {
+        let mut t = (1u32 << 31) - 4;
+        for _ in 0..8 {
+            t = next_after(t);
+            assert!(t != 0 && t < 0x7FFF_FFFF, "issued {t:#x}");
+        }
     }
 
     #[test]
@@ -43,8 +55,8 @@ mod tests {
 
     #[test]
     fn first_free_wraps_past_zero_during_the_search() {
-        let live = [u32::MAX, 1u32];
-        assert_eq!(first_free(u32::MAX, 5, |t| live.contains(&t)), 2);
+        let live = [TID_LAST, 1u32];
+        assert_eq!(first_free(TID_LAST, 5, |t| live.contains(&t)), 2);
     }
 
     #[test]
