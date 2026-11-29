@@ -9,27 +9,31 @@ pub fn ipc_wake_then_block(
     pred: &dyn Fn(&WaitReason) -> bool,
     reason: WaitReason,
 ) {
-    let cpu = current_cpu_id();
     #[cfg(feature = "sched-ipc-affinity")]
-    if cpu < MAX_CPUS && !azos_sync::preempt::disabled() {
-        // IRQs off from the claim to the switch: a tick in between would run
-        // `do_schedule` on this hart with the claimed task in no queue.
+    if !azos_sync::preempt::disabled() {
+        // IRQs off from the hart read to the switch: a migration before the
+        // claim would claim for another hart, a tick after it would run
+        // `do_schedule` here with the claimed task in no queue.
         let sstatus = azos_arch::ARCH.disable_all();
-        match wake_by_slot(tid, idx_for_tid(tid), pred, true, cpu) {
-            // SAFETY: `cpu < MAX_CPUS`; `ti` came from `idx_for_tid` and was
-            // just claimed by this hart's CAS, so nothing else dispatches it.
-            WakeOut::Claimed(ti) => unsafe { direct_switch_block::<false>(cpu, ti, reason) },
-            WakeOut::Enqueued | WakeOut::NotWoken => {
-                azos_arch::ARCH.restore(sstatus);
-                block_current(cpu, reason);
-                return;
+        let cpu = current_cpu_id();
+        if cpu < MAX_CPUS {
+            match wake_by_slot(tid, idx_for_tid(tid), pred, true, cpu) {
+                // SAFETY: `cpu < MAX_CPUS`; `ti` came from `idx_for_tid` and was
+                // just claimed by this hart's CAS, so nothing else dispatches it.
+                WakeOut::Claimed(ti) => unsafe { direct_switch_block::<false>(cpu, ti, reason) },
+                WakeOut::Enqueued | WakeOut::NotWoken => {
+                    azos_arch::ARCH.restore(sstatus);
+                    block_current(cpu, reason);
+                    return;
+                }
             }
+            azos_arch::ARCH.restore(sstatus);
+            return;
         }
         azos_arch::ARCH.restore(sstatus);
-        return;
     }
     wake_task_by_tid_ipc(tid, pred);
-    block_current(cpu, reason);
+    block_current(current_cpu_id(), reason);
 }
 
 pub fn fast_ipc_call_handoff(server_tid: u32, handle: u64) {
@@ -102,21 +106,15 @@ pub fn ipc_fast_leave(ti: usize, point: FastResume) {
     }
 }
 
-/// The current task on hart `cpu` is back from [`ipc_fast_handoff`]'s
-/// `block_current` where it blocked (or never slept): a point it left is
-/// spent, so no later claim finds it where it next blocks. Its only caller is
-/// the hand-off, which is `sched-ipc-affinity`'s.
+/// Task `me` is back from [`ipc_fast_handoff`]'s `block_current`, perhaps on
+/// another hart: a resume point it left is spent.
 #[cfg(feature = "sched-ipc-affinity")]
 #[inline(always)]
-fn ipc_fast_spend_current(cpu: usize) {
-    if !IPC_FAST_RESUME || cpu >= MAX_CPUS {
-        return;
-    }
-    // SAFETY: `cpu < MAX_CPUS`; the current task's own slot.
-    unsafe {
-        let cur = PER_CPU[cpu].current_idx.load(Ordering::Relaxed);
-        if cur < MAX_TASKS {
-            task_mut(cur).fast_resume_pc = RESUME_SPENT.load(Ordering::Relaxed);
+fn ipc_fast_spend(me: usize) {
+    if IPC_FAST_RESUME && me < MAX_TASKS {
+        // SAFETY: `me < MAX_TASKS`; the calling task's own slot.
+        unsafe {
+            task_mut(me).fast_resume_pc = RESUME_SPENT.load(Ordering::Relaxed);
         }
     }
 }
@@ -306,11 +304,10 @@ pub fn ipc_fast_handoff(cpu: usize, ti: usize, reason: WaitReason, irq: azos_arc
         match dispatched(ti, task_mut(ti), true, cpu, attrib::Via::Ipc) {
             WakeOut::Claimed(ti) => direct_switch_block::<true>(cpu, ti, reason),
             WakeOut::Enqueued | WakeOut::NotWoken => {
+                let me = PER_CPU[cpu].current_idx.load(Ordering::Relaxed);
                 azos_arch::ARCH.restore(irq);
                 block_current(cpu, reason);
-                // Back where it blocked (or it never slept): a resume point
-                // it left is spent (see `FastResume`).
-                ipc_fast_spend_current(cpu);
+                ipc_fast_spend(me);
                 return;
             }
         }

@@ -288,7 +288,7 @@ pub(super) fn holds_direct_switch(cpu: usize, cur: usize, cur_prio: u32, next: u
     }
     super::ipc_direct::rt_holds(
         band || f & OWNER_BITS != 0,
-        set_of(cpu).iter().map(|s| s.load(Ordering::Relaxed)).filter(|&h| h < MAX_TASKS),
+        set_iter(cpu).map(|(_, h)| h),
         cur,
         next,
         proxy_of,
