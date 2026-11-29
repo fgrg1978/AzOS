@@ -224,7 +224,7 @@ pub(super) fn enter(ctx: &mut GuestCtx) -> Exit {
     let mut resumes = 0;
     loop {
         let daif = crate::sysregs::disable_irq_fiq();
-        let Some(rd) = redistributor() else {
+        let (Some(rd), Some(bhb)) = (redistributor(), crate::ext::mitigations::guest_exit_word()) else {
             crate::sysregs::write_daif(daif);
             return Exit::InvalidState;
         };
@@ -235,6 +235,7 @@ pub(super) fn enter(ctx: &mut GuestCtx) -> Exit {
         b.cntv_cval = plan.timer.cval;
         b.ich_hcr = st.irq.hcr();
         b.cntvoff = st.irq.cntvoff();
+        b.bhb = bhb;
         let n = b.nlr as usize;
         b.lr[..n].copy_from_slice(&st.irq.lrs()[..n]);
         if plan.silence_ppi {

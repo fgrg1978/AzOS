@@ -15086,6 +15086,11 @@ host_job host_canary_row "cfi: missing landing pad canary" cfi-tests pad-canary 
     entry_asm_has_a_pad_at_every_global_entry
 host_job host_canary_row "cfi: key mix canary" cfi-tests key-canary \
     every_key_source_moves_both_words
+host_job mutant_row "aarch64 bhb: unlisted core safe canary" a64-bhb-unlisted-core-safe
+host_job mutant_row "aarch64 bhb: safe MIDR ignores the part canary" a64-bhb-safe-midr-any-part
+host_job mutant_row "aarch64 bhb: firmware not-required counts canary" a64-bhb-fw-not-required-counts
+host_job mutant_row "aarch64 bhb: firmware-only cores dropped canary" a64-bhb-firmware-only-dropped
+host_job mutant_row "aarch64 bhb: guest exit clear dropped canary" a64-bhb-guest-exit-dropped
 # The virtual-machine monitor's device models (tests/host/vmmd-tests): each
 # canary removes one check and requires exactly its test to fail.
 host_job host_canary_row "vmmd: vq bounds canary" vmmd-tests canary-vq-no-bounds \
@@ -22131,6 +22136,15 @@ CPU 5 lacks hwcap bits"
     # slow-path branch (kernel/src/entry/aarch64/pan_patch.rs); only
     # `a64_pan_sites_patched` goes not ok. aarch64 only.
     par "ktest pan-patch-skip canary (arm)" ktest_row "ktest pan-patch-skip canary (arm)" arm "" "a64_pan_sites_patched" "canary=pan-patch-skip"
+    # The secondaries' `[SMP] FAILED:` checks: the boot rows turn any
+    # `FAILED:` red, these canaries prove each check fires.
+    par "ktest tcr canary (arm)" ktest_row "ktest tcr canary (arm)" arm ",a64-secondary-tcr-rebuild-canary" \
+        "a64_tcr_is_the_boot_value_on_every_cpu" "" \
+        '\[SMP\] FAILED: hart [0-9]+ TCR_EL1=0x[0-9a-f]+, expected the boot CPU'
+    par "ktest boot tables canary (arm)" ktest_row "ktest boot tables canary (arm)" arm ",a64-secondary-table-refill-canary" "" "" \
+        '\[SMP\] FAILED: a secondary wrote the boot identity tables while they were live'
+    par "ktest pac key reuse canary (arm)" ktest_row "ktest pac key reuse canary (arm)" arm ",a64-pac-key-reuse-canary" \
+        "a64_user_pac_keys_differ_between_processes"
     # `canary=chaos-inert` arms no injection point, so
     # every `chaos_*` test but the parser's reports `not ok` (one boot: the
     # inert registry would also hide `chaos-leak`, which rides above).
@@ -22302,6 +22316,15 @@ CPU 5 lacks hwcap bits"
     }
     par "ktest spin fallback (arm, cortex-a53)" ktest_cpu_row cortex-a53 \
         "ktest spin fallback (arm, cortex-a53)" arm "" "" "" "$KTEST_SPIN_A53_RE"
+    # Spectre-BHB: cortex-a72 needs the k=8 loop. `-cpu max` has CSV2_3 (not
+    # affected), where the vectors canary would not discriminate.
+    par "ktest bhb loop (arm, cortex-a72)" ktest_cpu_row cortex-a72 \
+        "ktest bhb loop (arm, cortex-a72)" arm "" "" "" \
+        '\[MITIGATE\] spectre_v2=[a-z0-9-]+ ssb=[a-z0-9-]+ bhb=mitigated .*bhb_clear=loop k=8\)'
+    par "ktest bhb vectors canary (arm, cortex-a72)" ktest_cpu_row cortex-a72 \
+        "ktest bhb vectors canary (arm, cortex-a72)" arm ",a64-bhb-vectors-skip-canary" "a64_bhb_clear_is_installed_on_every_cpu"
+    par "ktest bhb guest exit canary (arm, cortex-a72)" ktest_cpu_row cortex-a72 \
+        "ktest bhb guest exit canary (arm, cortex-a72)" arm ",a64-bhb-guest-exit-skip-canary" "a64_bhb_guest_exit_clear_on_every_cpu"
     par "ktest spin claim canary (rv)" ktest_cpu_row rv64,zawrs=false \
         "ktest spin claim canary (rv)" rv "" "" "canary=spin-ext-claim" "$KTEST_SPIN_CLAIM_RE"
     # The probe sites are rewritten once at boot

@@ -11,7 +11,7 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 .	7	10	1	0	0	-
-arch/aarch64	238	53	1	10	0	76
+arch/aarch64	239	53	1	11	0	77
 arch/api	48	22	1	1	0	50
 arch/facade	0	0	0	0	1	0
 arch/riscv	200	46	0	6	0	91
@@ -144,7 +144,7 @@ crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
 crates/net/stack	17	0	2	0	0	50
 crates/net/tftp	0	0	0	0	1	-
-kernel	449	15	10	56	0	56
+kernel	455	15	10	56	0	56
 micro	21	4	0	3	0	67
 tools/bench/linux_seccomp_launch	11	2	0	2	0	-
 tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-
@@ -222,4 +222,4 @@ userspace/tests/ipctest	33	0	0	1	0	-
 userspace/tests/mempress	13	2	0	1	0	-
 userspace/tests/syscall_test	9	5	0	1	0	-
 userspace/tests/uhello	1	0	0	1	0	-
-@unsafe-share	475
+@unsafe-share	476

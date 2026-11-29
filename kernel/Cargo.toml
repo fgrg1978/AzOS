@@ -552,6 +552,16 @@ a64clk-cntvoff-canary = ["qemu", "azos_arch/cntvoff-canary"]
 # IA32_TSC_AUX not written, `cpu_init`). ktest
 # `user_visible_state_is_set_on_every_cpu` must go red, naming each register.
 el0-state-canary = ["azos_arch/el0-state-canary"]
+# Gate canary: every image gets the same PAC keys; ktest `a64_user_pac_keys_differ_between_processes` must fail.
+a64-pac-key-reuse-canary = ["azos_arch/a64-pac-key-reuse-canary"]
+# Gate canary: a secondary drops TCR_EL1.E0PD1/HA (`aarch64_secondary_ttbr1_attach`); ktest `a64_tcr_is_the_boot_value_on_every_cpu` must fail.
+a64-secondary-tcr-rebuild-canary = []
+# Gate canary: a secondary rewrites the live boot identity tables (same fn); boot must print `[SMP] FAILED: a secondary wrote the boot identity tables while they were live`.
+a64-secondary-table-refill-canary = []
+# Gate canary: `install_vectors` keeps `_vectors`; ktest `a64_bhb_clear_is_installed_on_every_cpu` must fail on cortex-a72.
+a64-bhb-vectors-skip-canary = []
+# Gate canary: `install_vectors` records no guest-exit clear; ktest `a64_bhb_guest_exit_clear_on_every_cpu` must fail on cortex-a72.
+a64-bhb-guest-exit-skip-canary = []
 # x86_64 machine check (`azos_arch::ext::mce`, `entry/x86_64/trap.rs`). The
 # smoke raises #MC with `int $18` at the end of the boot self-tests (QEMU
 # raises none): the handler must stop the actuators, record, name the check on

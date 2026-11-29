@@ -747,8 +747,8 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `A64_MIT_BHB_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MIT_BHB_PROBE` | probe: mitigate when the core is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `A64_MIT_BHB_REQUIRE` | require: refuse to boot on an affected core the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MIT_BHB_PROBE` | probe: mitigate an affected core; the firmware call, else the largest loop count, for a core on no list | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MIT_BHB_REQUIRE` | require: refuse a core left vulnerable or on a guessed loop count | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_MIT_SPECTRE_V2_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_MIT_SPECTRE_V2_PROBE` | probe: mitigate when the core is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_MIT_SPECTRE_V2_REQUIRE` | require: refuse to boot on an affected core the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |

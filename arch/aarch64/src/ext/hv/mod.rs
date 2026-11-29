@@ -366,3 +366,54 @@ pub const fn decode_esr(esr: u64, far: u64, hpfar: u64) -> CommonExit {
         _ => CommonExit::Other(esr),
     }
 }
+
+#[cfg(test)]
+mod bhb_guest_exit {
+    const STUB: &str = include_str!("stub.rs");
+
+    /// The EL2 code (`.text.azos_boot`), one instruction or label per line, comments dropped.
+    fn el2_lines() -> Vec<&'static str> {
+        let start = STUB.find(".section .text.azos_boot").expect("the EL2 section");
+        let end = STUB.find(".section .text.azos_hv_run_guest").expect("the EL1 wrapper");
+        STUB[start..end].lines().map(|l| l.split("//").next().unwrap().trim()).filter(|l| !l.is_empty()).collect()
+    }
+
+    fn mnemonic(l: &str) -> &str {
+        l.split_whitespace().next().unwrap_or("")
+    }
+
+    #[test]
+    fn el2_takes_no_indirect_branch() {
+        for l in el2_lines() {
+            let m = mnemonic(l);
+            assert!(!(m.starts_with("br") || m.starts_with("blr") || m.starts_with("ret")), "indirect branch at EL2: {l}");
+        }
+    }
+
+    #[test]
+    fn exit_clears_bhb_before_eret() {
+        let lines = el2_lines();
+        let at = |label: &str| lines.iter().position(|l| *l == label).unwrap_or_else(|| panic!("{label}"));
+        let exit = at("azos_hv_gexit:");
+        let eret = exit + lines[exit..].iter().position(|l| *l == "eret").expect("the exit's eret");
+        let tail = &lines[exit..eret];
+        let last_restore = tail.iter().rposition(|l| l.starts_with("msr")).unwrap();
+        let clear = tail.iter().position(|l| *l == "ldr     x9, [x2, #{bhb}]").expect("the exit reads Block::bhb");
+        assert!(clear > last_restore, "the clear runs after the host's state is back, just before the eret");
+        let seq = &tail[clear..];
+        let has = |want: &[&str]| seq.windows(want.len()).any(|w| w == want);
+        assert!(has(&["hint    #22", "isb"]), "clrbhb");
+        assert!(has(&["b       . + 4", "subs    x9, x9, #1", "b.ne    .Lazos_bhb_loop", "dsb     nsh", "isb"]), "the loop");
+        assert!(has(&["movz    w0, #{wa3_lo}", "movk    w0, #{wa3_hi}, lsl #16", "smc     #0"]), "WORKAROUND_3");
+        assert_eq!(&tail[tail.len() - 2..], &[".Lazos_bhb_done:", "mov     x0, xzr"]);
+        let to_exit = |slot: &str, branch: &str| {
+            let s = at(slot);
+            assert!(lines[s..].iter().take(8).any(|l| *l == branch), "{slot} does not reach the exit");
+        };
+        to_exit("_azos_hv_sync:", "cbnz    x9, azos_hv_gexit_sync");
+        to_exit("_azos_hv_irq:", "b       azos_hv_gexit");
+        to_exit("_azos_hv_serror:", "b       azos_hv_gexit");
+        let gs = at("azos_hv_gexit_sync:");
+        assert_eq!(gs + 3, exit, "the synchronous exit falls through into the common one");
+    }
+}

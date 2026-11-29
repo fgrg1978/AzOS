@@ -15,19 +15,24 @@ pub(crate) mod smp;
 pub(crate) mod trap;
 
 /// After `.bss`, before `kernel_main`. An atomic against Device memory with the MMU off is CONSTRAINED UNPREDICTABLE.
-/// `dram_base` is the image's physical address rounded down to 1 GiB.
+/// `dram_base` is the image's physical address rounded down to 1 GiB. A secondary (`secondary` != 0) walks the
+/// boot CPU's identity tables and never writes them: they are live on every other PE.
 #[unsafe(no_mangle)]
-pub extern "C" fn aarch64_early_mmu_init(dram_base: u64) {
-    use azos_arch::mmu::setup::{enable_identity_map, IdentityMapConfig};
+pub extern "C" fn aarch64_early_mmu_init(dram_base: u64, secondary: u64) {
+    use azos_arch::mmu::setup::{build_identity_map, enable_boot_map, IdentityMapConfig};
 
     // A PE without this granule never translates once the MMU is on.
     if !azos_arch::mmu::setup::granule_supported() {
         early_halt(b"\r\n[AARCH64-GRANULE] FATAL: this CPU does not implement the translation \
 granule the kernel was built for (ID_AA64MMFR0_EL1.TGran); halting\r\n");
     }
-
+    if secondary != 0 {
+        // SAFETY: EL1, MMU off, and the boot CPU filled the tables before it started any secondary.
+        unsafe { enable_boot_map(&raw const BOOT_ID_L1) };
+        return;
+    }
     unsafe {
-        enable_identity_map(IdentityMapConfig {
+        build_identity_map(IdentityMapConfig {
             l1: &raw mut BOOT_ID_L1,
             l2: &raw mut BOOT_ID_L2,
             l3: &raw mut BOOT_ID_L3,
@@ -35,15 +40,31 @@ granule the kernel was built for (ID_AA64MMFR0_EL1.TGran); halting\r\n");
             user_code_pa: None,
             user_stack_pa: None,
         });
+        enable_boot_map(&raw const BOOT_ID_L1);
     }
     BOOT_DRAM_BASE.store(dram_base, Ordering::Relaxed);
     BOOT_SPARE_L2_PA.store(&raw mut BOOT_ID_SPARE_L2 as u64, Ordering::Relaxed);
-    // `enable_identity_map` sets `FPEN = 0b11`. EL0 would use FP with nothing saved.
+    // `enable_boot_map` sets `FPEN = 0b11`. EL0 would use FP with nothing saved.
     let cpacr = fp::set_resting_state();
     let hart = azos_sched::smp::current_cpu_id();
     if let Some(slot) = CORE_CPACR.get(hart) {
         slot.store(cpacr, Ordering::Release);
     }
+}
+
+/// A fold of every boot identity table word, to show that no secondary wrote one.
+pub(crate) fn boot_tables_digest() -> u64 {
+    let tables = [&raw const BOOT_ID_L1, &raw const BOOT_ID_L2, &raw const BOOT_ID_L3, &raw const BOOT_ID_SPARE_L2];
+    let mut h = 0u64;
+    // SAFETY: static tables read whole; a racing write is what the digest is meant to catch.
+    unsafe {
+        for t in tables {
+            for w in &(*t).0 {
+                h = azos_arch_api::splitmix64(h ^ *w);
+            }
+        }
+    }
+    h
 }
 
 static mut BOOT_ID_L1: azos_arch::mmu::setup::PageTable = azos_arch::mmu::setup::PageTable::zero();
@@ -185,11 +206,19 @@ pub fn ttbr1_alias_verify() -> (u64, u64, bool) {
 /// 0 parks the PE. `TTBR1_EL1` is banked, so the primary's write never reaches it.
 #[unsafe(no_mangle)]
 pub extern "C" fn aarch64_secondary_ttbr1_attach() -> u64 {
-    // TCR_EL1 T1SZ/TG1/IRGN1/ORGN1/SH1/EPD1 match the alias. E0PD1 is republished before a secondary starts.
     let ttbr1 = SECONDARY_TTBR1_PA.load(Ordering::Acquire) as u64;
     let tcr = azos_arch::mmu::setup::TCR_BOOT_VALUE.load(Ordering::Acquire);
     if ttbr1 == 0 || tcr == 0 {
         return 0;
+    }
+    if cfg!(feature = "a64-secondary-table-refill-canary") {
+        aarch64_early_mmu_init(BOOT_DRAM_BASE.load(Ordering::Relaxed), 0);
+    }
+    // A bit this PE lacks is never written (RES0 here); `aarch64_secondary_stage1` then parks it.
+    let r = azos_arch::cpu::features::read_id_regs();
+    let mut tcr = tcr & !azos_arch::mmu::tcr_controls_missing(tcr, r.e0pd(), r.hafdbs());
+    if cfg!(feature = "a64-secondary-tcr-rebuild-canary") {
+        tcr &= !(azos_arch::mmu::TCR_E0PD1 | azos_arch::mmu::TCR_HA);
     }
     unsafe {
         azos_arch::sysregs::write_tcr_el1(tcr);
@@ -227,6 +256,10 @@ pub extern "C" fn aarch64_secondary_stage1() {
         None
     };
     let why = why.or_else(|| (pie_on && !pie::active_this_cpu()).then_some("TCR2_EL1.PIE / PIR_EL1 did not take"));
+    let r = azos_arch::cpu::features::read_id_regs();
+    let tcr = azos_arch::mmu::setup::TCR_BOOT_VALUE.load(Ordering::Acquire);
+    let why = why.or_else(|| (azos_arch::mmu::tcr_controls_missing(tcr, r.e0pd(), r.hafdbs()) != 0)
+        .then_some("the boot CPU sets TCR_EL1.E0PD1 or HA and this one has no FEAT_E0PD or FEAT_HAFDBS"));
     if let Some(why) = why {
         azos_records::kerr!("[SMP] FAILED: a CPU cannot follow the boot CPU's stage-1 controls ({}); halting it", why);
         loop {
@@ -248,10 +281,17 @@ pub extern "C" fn aarch64_secondary_mmu_init() {
     if let Some(slot) = CORE_TTBR0.get(hart) {
         slot.store(azos_arch::sysregs::read_ttbr0_el1(), Ordering::Release);
     }
+    if let Some(slot) = CORE_TCR.get(hart) {
+        slot.store(azos_arch::sysregs::read_tcr_el1(), Ordering::Release);
+    }
     if let Some(slot) = CORE_CPACR.get(hart) {
         slot.store(cpacr, Ordering::Release);
     }
 }
+
+/// Each secondary's live `TCR_EL1` once its MMU runs the kernel map.
+pub static CORE_TCR: [AtomicU64; crate::MAX_HARTS] =
+    [const { AtomicU64::new(0) }; crate::MAX_HARTS];
 
 const NUM_GPR: usize = 31;
 

@@ -99,7 +99,8 @@ pub struct Block {
     /// Guest virtual timer. Loaded on entry, read back on exit.
     pub cntv_ctl: u64,
     pub cntv_cval: u64,
-    pub _r1: u64,
+    /// The Spectre-BHB clear the exit runs before it returns to the host (`mitigations::GUEST_EXIT_*`).
+    pub bhb: u64,
 
     /// `ICH_LR<n>_EL2`. `ap0r` / `ap1r` follow. Loaded on entry, read back on exit.
     pub lr: [u64; MAX_LRS],
@@ -139,6 +140,7 @@ pub mod off {
     pub const FEAT: usize = offset_of!(Block, feat);
     pub const CNTV_CTL: usize = offset_of!(Block, cntv_ctl);
     pub const CNTV_CVAL: usize = offset_of!(Block, cntv_cval);
+    pub const BHB: usize = offset_of!(Block, bhb);
     pub const LR: usize = offset_of!(Block, lr);
     pub const AP0R: usize = offset_of!(Block, ap0r);
     pub const AP1R: usize = offset_of!(Block, ap1r);

@@ -21,3 +21,7 @@ mod txn_align;
 mod clock_ktest;
 #[cfg(feature = "ktest")]
 mod specres_ktest;
+#[cfg(feature = "ktest")]
+mod percpu_ktest;
+#[cfg(feature = "ktest")]
+mod pac_ktest;

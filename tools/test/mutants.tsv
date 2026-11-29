@@ -54,3 +54,8 @@ tpm-policy-len	crates/drivers/tpm/src/tpm.rs	p.policy_len == UNDELETABLE_POLICY_
 tpm-no-retry	crates/drivers/tpm/src/tpm.rs	if !again || pause > RETRY_MAX_US {	if !again || pause > RETRY_MAX_US || true {	tpm-tests	retry_and_testing_resend	-
 x86-bhb-guest-short	arch/x86_64/src/ext/mitigations.rs	    if plan.bhb_clear && (pr.hypervisor || pr.intel_model_in(INTEL_BHB_LONG)) {	    if plan.bhb_clear && pr.intel_model_in(INTEL_BHB_LONG) {	arch-tests	icelake_and_sapphire_rapids_take_eibrs_and_are_not_meltdown_vulnerable	-
 x86-bhb-lean-entry	kernel/src/entry/x86_64/asm/trap_entry.S	    SAVE_REGS_SYSCALL\n    BHB_CLEAR\n	    SAVE_REGS_SYSCALL\n	x86-platform-tests	syscall_entry_clears_branch_history	-
+a64-bhb-unlisted-core-safe	arch/aarch64/src/ext/mitigations.rs	0 => (Verdict::Mitigated, BhbClear::Loop(BHB_LOOP_MAX)),	0 => (Verdict::NotAffected, BhbClear::None),	cfi-tests	unlisted_core_gets_largest_loop	-
+a64-bhb-safe-midr-any-part	arch/aarch64/src/ext/mitigations.rs	 && ((m >> 4) & 0xfff) as u16 == pr.part		cfi-tests	declared_safe_core_is_exact	-
+a64-bhb-fw-not-required-counts	arch/aarch64/src/ext/mitigations.rs	0 if matches!(pr.fw.wa3, FwState::Offered) =>	0 if matches!(pr.fw.wa3, FwState::Offered | FwState::NotRequired) =>	cfi-tests	unlisted_core_takes_offered_wa3	-
+a64-bhb-firmware-only-dropped	arch/aarch64/src/ext/mitigations.rs	implementer == IMPL_ARM && matches!(part, A73 | A75)	false && implementer == IMPL_ARM && matches!(part, A73 | A75)	cfi-tests	a73_needs_firmware_wa3	-
+a64-bhb-guest-exit-dropped	arch/aarch64/src/ext/hv/stub.rs	ldr     x9, [x2, #{bhb}]	mov     x9, xzr	hv-tests	exit_clears_bhb_before_eret	-

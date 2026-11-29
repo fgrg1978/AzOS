@@ -21,6 +21,8 @@ key-canary = []
 irq-nomem-canary = []
 # And the EL0-state canary (el0-state-audit), off here too.
 el0-state-canary = []
+# The PAC key-reuse canary named by `arch/aarch64/src/cpu/cfi.rs`, off here too.
+a64-pac-key-reuse-canary = []
 
 [dependencies]
 # `arch/aarch64/src/sysregs.rs` (file-included) names it.

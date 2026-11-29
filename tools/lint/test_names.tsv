@@ -148,7 +148,7 @@ tests/host/cap-tests/src/rights.rs	8
 tests/host/cfi-tests/src/entries.rs	9
 tests/host/cfi-tests/src/keys.rs	7
 tests/host/cfi-tests/src/mapping.rs	9
-tests/host/cfi-tests/src/mitigations.rs	15
+tests/host/cfi-tests/src/mitigations.rs	11
 tests/host/compmgr-tests/src/lib.rs	36
 tests/host/compose-tests/src/lib.rs	26
 tests/host/compositor-tests/src/lib.rs	26
