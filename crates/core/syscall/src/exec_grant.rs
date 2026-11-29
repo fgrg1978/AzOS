@@ -37,7 +37,8 @@ pub enum Basis {
     /// Admitted: an `execve` into the image of the caller's own row.
     OwnRow = 3,
     /// Refused: the grant the exec names (or, for an `execve`, any the task
-    /// holds) is on neither the image nor its package.
+    /// holds) is on neither the image nor its package, or a `SPAWN_F_USER`
+    /// spawn holds no login grant (digest prefix 0).
     NoGrant = 4,
     /// Refused: the bytes are bound to no image.
     Unbound = 5,
@@ -270,4 +271,11 @@ pub fn decide(tid: u32, site: Site, grant: Option<u32>, image: &str, digest: &[u
         }
         None => Err(Refused { receipt: record(tid, site, Basis::NoGrant, digest), basis: Basis::NoGrant }),
     }
+}
+
+/// The login grant a `SPAWN_F_USER` spawn spends (the session's root), or the
+/// refusal and its record; no image is read yet, so the digest prefix is 0.
+pub fn take_session_root(tid: u32) -> Result<u32, Refused> {
+    crate::keys::take_login_grant(tid)
+        .ok_or_else(|| Refused { receipt: record(tid, Site::SpawnEx, Basis::NoGrant, &[0; 32]), basis: Basis::NoGrant })
 }
