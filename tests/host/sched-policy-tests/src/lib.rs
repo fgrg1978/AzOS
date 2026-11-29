@@ -999,7 +999,7 @@ mod rt_wiring {
     #[test]
     fn the_direct_switch_defers_to_rt() {
         let c = code();
-        assert!(c.contains("deadline_live: rt::holds_direct_switch("));
+        assert!(c.contains("deadline_live: rt::holds_direct_switch(claim_cpu, cur, cur_prio, i, prio)"));
     }
 }
 

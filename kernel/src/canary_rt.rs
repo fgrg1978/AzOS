@@ -441,6 +441,9 @@ pub(crate) const NAMES: &[&str] = &[
     // fast path parked that resumes where it blocked keeps its resume point
     // (ktests `ipc_fastpath_resume_point_*`).
     "ipc-resume-stale",
+    // crates/core/sched/src/rt.rs `holds_direct_switch`: any reservation on the
+    // hart refuses the IPC fast path's direct switch, as if the pair held it.
+    "ipc-direct-resv",
     // crates/core/sched/src/classes.rs `PickCtx::inverted`: the class walk runs
     // the precedence backwards, idle first (ktest `sched_class_precedence`).
     "sched-class-invert",

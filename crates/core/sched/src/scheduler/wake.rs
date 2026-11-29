@@ -1274,8 +1274,8 @@ pub(super) enum WakeOut {
     Enqueued,
     /// Dispatched (`Blocked` -> `Ready`, `wait_reason` cleared) but left in
     /// NO queue: the caller owns it and must either switch to it or enqueue it.
-    /// Only returned when `claim_cpu != NO_CLAIM` and [`ipc_direct::allowed`]
-    /// said yes for that hart. Only `ipc_wake_then_block` asks for a claim,
+    /// Only returned when `claim_cpu != NO_CLAIM` and [`ipc_direct::refusal`] is
+    /// `None` for that hart. Only `ipc_wake_then_block` asks for a claim,
     /// and only with `sched-ipc-affinity`.
     #[cfg_attr(not(feature = "sched-ipc-affinity"), allow(dead_code))]
     Claimed(usize),
@@ -1283,7 +1283,7 @@ pub(super) enum WakeOut {
 
 /// The body of every TID-directed wake. With `claim_cpu == NO_CLAIM` it is the
 /// ordinary wake; otherwise a dispatched addressee that
-/// [`ipc_direct::allowed`] clears for `claim_cpu` is handed back as
+/// [`ipc_direct::refusal`] does not refuse on `claim_cpu` is handed back as
 /// [`WakeOut::Claimed`] instead of being enqueued.
 #[inline(always)]
 pub(super) fn wake_by_slot(
@@ -1367,7 +1367,7 @@ pub(super) fn wake_by_slot_as(
 /// The `Dispatched` arm of [`wake_by_slot`]: `task` (slot `i`) was just moved
 /// `Blocked -> Ready` by this hart's CAS, so its dispatch is ours. Clears its
 /// wait, then either hands it back [`WakeOut::Claimed`] (`claim_cpu !=
-/// NO_CLAIM` and [`ipc_direct::allowed`] said yes) or enqueues it as every
+/// NO_CLAIM` and [`ipc_direct::refusal`] is `None`) or enqueues it as every
 /// wake does. Shared with the IPC fast path ([`ipc_fast_handoff`]), whose
 /// claim is its own CAS.
 #[inline(always)]
@@ -1391,25 +1391,30 @@ pub(super) unsafe fn dispatched(i: usize, task: &mut Task, ipc: bool, claim_cpu:
         if claim_cpu != NO_CLAIM {
             let prio = task.priority.load(Ordering::Relaxed);
             let cur = PER_CPU[claim_cpu].current_idx.load(Ordering::Relaxed);
-            let cur_idle = cur < MAX_TASKS
-                && task_ref(cur).priority.load(Ordering::Relaxed)
-                    == crate::task::IDLE_PRIORITY;
-            if cur < MAX_TASKS && core_direct_ok(claim_cpu, cur, i) && ipc_direct::allowed(ipc_direct::DirectSwitch {
-                queued: PER_CPU[claim_cpu].ready_bitmap.load(Ordering::Relaxed) & !rt::LEVELS_IDLE,
-                target_affinity: task.affinity(),
-                cpu: claim_cpu,
-                target_is_idle: prio == crate::task::IDLE_PRIORITY,
-                current_is_idle: cur_idle,
-                deadline_live: rt::holds_direct_switch(
-                    claim_cpu, prio, task_ref(cur).priority.load(Ordering::Relaxed)),
-            }) {
-                task.context.tp = claim_cpu as CtxReg;
-                // A claimed wake never queues.
-                if azos_trace::sched_on() {
-                    azos_trace::raw::sched_wakeup(task.tid, claim_cpu as u32, current_task_tid());
+            if cur < MAX_TASKS {
+                let cur_prio = task_ref(cur).priority.load(Ordering::Relaxed);
+                let why = ipc_direct::refusal(ipc_direct::DirectSwitch {
+                    queued: PER_CPU[claim_cpu].ready_bitmap.load(Ordering::Relaxed) & !rt::LEVELS_IDLE,
+                    target_affinity: task.affinity(),
+                    cpu: claim_cpu,
+                    target_is_idle: prio == crate::task::IDLE_PRIORITY,
+                    current_is_idle: cur_prio == crate::task::IDLE_PRIORITY,
+                    deadline_live: rt::holds_direct_switch(claim_cpu, cur, cur_prio, i, prio),
+                    core_ok: core_direct_ok(claim_cpu, cur, i),
+                });
+                #[cfg(feature = "ktest")]
+                if let Some(r) = why {
+                    direct_census::refused(claim_cpu, r);
                 }
-                note_wake(task, reason, via, claim_cpu);
-                return WakeOut::Claimed(i);
+                if why.is_none() {
+                    task.context.tp = claim_cpu as CtxReg;
+                    // A claimed wake never queues.
+                    if azos_trace::sched_on() {
+                        azos_trace::raw::sched_wakeup(task.tid, claim_cpu as u32, current_task_tid());
+                    }
+                    note_wake(task, reason, via, claim_cpu);
+                    return WakeOut::Claimed(i);
+                }
             }
         }
         let target_cpu = if ipc {

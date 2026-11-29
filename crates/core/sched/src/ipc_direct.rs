@@ -14,18 +14,53 @@ pub struct DirectSwitch {
     pub cpu: usize,
     pub target_is_idle: bool,
     pub current_is_idle: bool,
-    /// SCHED-RT state on the hart, or a band task on either side. The class walk has to run.
+    /// A band task on either side, or RT state the pair touches (`rt::holds_direct_switch`).
     pub deadline_live: bool,
+    /// The pair shares a core-scheduling claim, or the hart has no SMT sibling.
+    pub core_ok: bool,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Deadline,
+    Idle,
+    Affinity,
+    Queued,
+    Core,
+}
+
+impl Refusal {
+    pub const COUNT: usize = 5;
+}
+
 #[inline(always)]
-pub fn allowed(s: DirectSwitch) -> bool {
-    if s.deadline_live || s.target_is_idle || s.current_is_idle {
-        return false;
+pub fn refusal(s: DirectSwitch) -> Option<Refusal> {
+    if s.deadline_live {
+        Some(Refusal::Deadline)
+    } else if s.target_is_idle || s.current_is_idle {
+        Some(Refusal::Idle)
+    } else if s.target_affinity >= 0 && s.target_affinity as usize != s.cpu {
+        Some(Refusal::Affinity)
+    } else if s.queued != 0 {
+        Some(Refusal::Queued)
+    } else if !s.core_ok {
+        Some(Refusal::Core)
+    } else {
+        None
     }
-    if s.target_affinity >= 0 && s.target_affinity as usize != s.cpu {
-        return false;
-    }
-    s.queued == 0
+}
+
+/// Whether a hart's reservations hold the switch from `cur` to `next`: `held` (band
+/// or owner state), or a holder that is either task or runs `next` as its proxy.
+#[inline(always)]
+pub fn rt_holds(
+    held: bool,
+    mut holders: impl Iterator<Item = usize>,
+    cur: usize,
+    next: usize,
+    proxy_of: impl Fn(usize) -> Option<usize>,
+) -> bool {
+    held || holders.any(|h| h == cur || h == next || proxy_of(h) == Some(next))
 }
 
 /// The histogram is a multiset of keys. Skip the update when the two swaps are the same pair in either order.
@@ -57,32 +92,53 @@ mod tests {
             target_is_idle: false,
             current_is_idle: false,
             deadline_live: false,
+            core_ok: true,
         }
     }
 
     #[test]
     fn only_the_idle_task_queued_allows() {
-        assert!(allowed(base()));
+        assert_eq!(refusal(base()), None);
     }
 
     #[test]
     fn any_queued_task_refuses() {
         for q in 0..BITMAP_BUCKETS {
-            assert!(!allowed(DirectSwitch { queued: 1 << q, ..base() }), "queued bucket {q}");
+            assert_eq!(refusal(DirectSwitch { queued: 1 << q, ..base() }), Some(Refusal::Queued), "bucket {q}");
         }
     }
 
     #[test]
     fn pinned_elsewhere_refuses_pinned_here_allows() {
-        assert!(!allowed(DirectSwitch { target_affinity: 2, cpu: 1, ..base() }));
-        assert!(allowed(DirectSwitch { target_affinity: 1, cpu: 1, ..base() }));
+        assert_eq!(refusal(DirectSwitch { target_affinity: 2, cpu: 1, ..base() }), Some(Refusal::Affinity));
+        assert_eq!(refusal(DirectSwitch { target_affinity: 1, cpu: 1, ..base() }), None);
     }
 
     #[test]
-    fn deadline_and_idle_refuse() {
-        assert!(!allowed(DirectSwitch { deadline_live: true, ..base() }));
-        assert!(!allowed(DirectSwitch { target_is_idle: true, ..base() }));
-        assert!(!allowed(DirectSwitch { current_is_idle: true, ..base() }));
+    fn deadline_idle_and_core_refuse() {
+        assert_eq!(refusal(DirectSwitch { deadline_live: true, ..base() }), Some(Refusal::Deadline));
+        assert_eq!(refusal(DirectSwitch { target_is_idle: true, ..base() }), Some(Refusal::Idle));
+        assert_eq!(refusal(DirectSwitch { current_is_idle: true, ..base() }), Some(Refusal::Idle));
+        assert_eq!(refusal(DirectSwitch { core_ok: false, ..base() }), Some(Refusal::Core));
+    }
+
+    #[test]
+    fn a_third_task_reservation_allows() {
+        let (cur, next, irq, server) = (3, 4, 9, 7);
+        let none = |_| None;
+        assert!(!rt_holds(false, [irq].into_iter(), cur, next, none));
+        assert!(!rt_holds(false, core::iter::empty(), cur, next, none));
+        assert!(!rt_holds(false, [irq].into_iter(), cur, next, |h| (h == irq).then_some(server)));
+    }
+
+    #[test]
+    fn touched_reservations_refuse() {
+        let (cur, next, irq) = (3, 4, 9);
+        let none = |_| None;
+        assert!(rt_holds(false, [irq, cur].into_iter(), cur, next, none), "held by cur");
+        assert!(rt_holds(false, [next].into_iter(), cur, next, none), "held by next");
+        assert!(rt_holds(false, [irq].into_iter(), cur, next, |h| (h == irq).then_some(next)), "next is the proxy");
+        assert!(rt_holds(true, [irq].into_iter(), cur, next, none), "band or owner state");
     }
 
     #[test]

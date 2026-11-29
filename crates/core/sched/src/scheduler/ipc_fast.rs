@@ -283,7 +283,7 @@ pub fn ipc_fast_claim(ti: usize, want: WaitReason) -> bool {
 /// [`ipc_fast_claim`] (interrupts off since before the claim, `irq` the state
 /// to put back); dispatch it and block the current task on `reason`. This is
 /// [`ipc_wake_then_block`] from its claim on: `dispatched` (the wake's own
-/// bookkeeping and the `ipc_direct::allowed` decision) and then the direct
+/// bookkeeping and the `ipc_direct::refusal` decision) and then the direct
 /// switch, or the enqueue and an ordinary `block_current`. Returns when the
 /// current task runs again where it blocked (or, when it left a resume
 /// point, [`ipc_fast_leave`], perhaps never: see [`FastResume`]).
@@ -336,6 +336,36 @@ pub fn ipc_direct_switches() -> u32 {
     { IPC_DIRECT_SWITCHES.load(Ordering::Relaxed) }
     #[cfg(not(feature = "ipc-census"))]
     { 0 }
+}
+
+/// Per CPU: direct switches done and claims refused by reason (ktest builds only).
+#[cfg(feature = "ktest")]
+pub(super) mod direct_census {
+    use super::ipc_direct::Refusal;
+    use super::MAX_CPUS;
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    static DIRECT: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+    static REFUSED: [[AtomicU32; Refusal::COUNT]; MAX_CPUS] =
+        [const { [const { AtomicU32::new(0) }; Refusal::COUNT] }; MAX_CPUS];
+
+    pub(in crate::scheduler) fn switched(cpu: usize) {
+        DIRECT[cpu].fetch_add(1, Relaxed);
+    }
+
+    pub(in crate::scheduler) fn refused(cpu: usize, r: Refusal) {
+        REFUSED[cpu][r as usize].fetch_add(1, Relaxed);
+    }
+
+    pub(in crate::scheduler) fn read(cpu: usize) -> (u32, [u32; Refusal::COUNT]) {
+        (DIRECT[cpu].load(Relaxed), core::array::from_fn(|r| REFUSED[cpu][r].load(Relaxed)))
+    }
+}
+
+/// `(direct switches, refusals indexed by ipc_direct::Refusal)` on `cpu` since boot.
+#[cfg(feature = "ktest")]
+pub fn ktest_direct_census(cpu: usize) -> (u32, [u32; ipc_direct::Refusal::COUNT]) {
+    direct_census::read(cpu)
 }
 
 /// Outcomes 3 and 4 of [`ipc_wake_then_block`]. Called with IRQs masked and
@@ -406,7 +436,7 @@ unsafe fn direct_switch_block<const FAST: bool>(cpu: usize, ti: usize, reason: W
         }
 
         // Outcome 4: `do_schedule`'s dispatch tail for `next = ti`. The steps
-        // it has that are absent here are excluded by `ipc_direct::allowed`
+        // it has that are absent here are excluded by `ipc_direct::refusal`
         // (the tickless re-arm on an idle switch) or do
         // not apply (the old task is not `Running` or `Zombie`).
         let next = task_mut(ti);
@@ -417,6 +447,8 @@ unsafe fn direct_switch_block<const FAST: bool>(cpu: usize, ti: usize, reason: W
             unswitched::bump(&unswitched::BLOCK_SLEPT);
             unswitched::bump(&unswitched::SWITCHED);
         }
+        #[cfg(feature = "ktest")]
+        direct_census::switched(cpu);
         next.set_state(TaskState::Running);
         // One paired re-account for both transitions (this task's `Blocked`
         // commit above, the claimed task's `Running` here): on a same-hart,

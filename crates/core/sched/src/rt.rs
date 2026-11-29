@@ -29,6 +29,9 @@ const NONBAND_LEVELS: u32 = !BAND_LEVELS & !(1u32 << IDLE_PRIORITY);
 const F_BAND_RUN: u32 = 1;
 const F_EXHAUSTED: u32 = 2;
 const F_RESV: u32 = 4;
+/// The owner charges a reservation or holds a timeout or budget stop not yet delivered.
+const F_CHARGE: u32 = 8;
+const OWNER_BITS: u32 = F_BAND_RUN | F_EXHAUSTED | F_CHARGE;
 
 /// The window, in counter ticks.
 const WINDOW: u64 = azos_time::TIMER_FREQ
@@ -273,23 +276,43 @@ pub(super) fn active(cpu: usize) -> bool {
     FLAGS[cpu].load(Ordering::Relaxed) != 0
 }
 
-/// Must the direct IPC switch on `cpu` be refused? It bypasses the pick and
-/// the dispatch tail, so it must not run while the hart has RT state, nor
-/// switch from or to a band task (whose run time the tail charges).
+/// Must the direct IPC switch on `cpu` from `cur` to `next` be refused? It skips
+/// [`pick_begin`] and [`on_switch_prio`], which only the band clock and the
+/// reservation being charged, due or touched by the pair need.
 #[inline(always)]
-pub(super) fn holds_direct_switch(cpu: usize, target_prio: u32, cur_prio: u32) -> bool {
-    active(cpu) || is_band(target_prio) || is_band(cur_prio)
+pub(super) fn holds_direct_switch(cpu: usize, cur: usize, cur_prio: u32, next: usize, next_prio: u32) -> bool {
+    let f = FLAGS[cpu].load(Ordering::Relaxed);
+    let band = is_band(cur_prio) || is_band(next_prio);
+    if f & F_RESV == 0 || CANARY_DIRECT_RESV.load(Ordering::Relaxed) {
+        return band || f != 0;
+    }
+    super::ipc_direct::rt_holds(
+        band || f & OWNER_BITS != 0,
+        set_of(cpu).iter().map(|s| s.load(Ordering::Relaxed)).filter(|&h| h < MAX_TASKS),
+        cur,
+        next,
+        proxy_of,
+    )
+}
+
+static CANARY_DIRECT_RESV: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the `ipc-direct-resv` runtime canary (boot only): any reservation on a
+/// hart refuses its direct switches.
+pub fn canary_direct_resv() {
+    CANARY_DIRECT_RESV.store(true, Ordering::Relaxed);
 }
 
 /// Bring the owner bits of `FLAGS[cpu]` in line with `o`.
 #[inline]
 fn sync_flags(cpu: usize, o: &Owner) {
+    let charging = o.cur < MAX_TASKS || o.timeout_due != usize::MAX || o.budget_due != usize::MAX;
     let want = if o.band.since != 0 { F_BAND_RUN } else { 0 }
-        | if o.band.exhausted { F_EXHAUSTED } else { 0 };
-    let have = FLAGS[cpu].load(Ordering::Relaxed) & (F_BAND_RUN | F_EXHAUSTED);
+        | if o.band.exhausted { F_EXHAUSTED } else { 0 }
+        | if charging { F_CHARGE } else { 0 };
+    let have = FLAGS[cpu].load(Ordering::Relaxed) & OWNER_BITS;
     if have != want {
-        FLAGS[cpu].fetch_and(!(have & !want), Ordering::Relaxed);
-        FLAGS[cpu].fetch_or(want & !have, Ordering::Relaxed);
+        FLAGS[cpu].fetch_xor(have ^ want, Ordering::Relaxed);
     }
 }
 

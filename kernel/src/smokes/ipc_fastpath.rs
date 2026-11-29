@@ -14,6 +14,9 @@
 //!   taken by its ordinary accept, from the deposit.
 //!   Canary `canary=ipc-force-slow`: the fast path is off for the boot, the
 //!   answers are still right, the counters do not move: `not ok`.
+//! * `ipc_fastpath_switches_directly_beside_a_reservation`: the same exchange
+//!   beside a blocked task holding a reservation on that hart switches directly
+//!   (canary `canary=ipc-direct-resv` refuses it).
 //! * `ipc_fastpath_not_taken_when_calls_queued`: two callers call a server
 //!   that is asleep, not in its accept (not parked: the calls queue), and
 //!   its reply finds the second call queued (the fast reply would jump it):
@@ -140,23 +143,50 @@ fn serve(name: &[u8]) -> bool {
 
 // ── Taken ───────────────────────────────────────────────────────────────────
 
-const HIT_EP: &[u8] = b"fp.hit";
-static HIT_READY: AtomicBool = AtomicBool::new(false);
-static HIT_SRV_TID: AtomicU32 = AtomicU32::new(0);
-static HIT_DONE: AtomicBool = AtomicBool::new(false);
-static HIT_RIGHT: AtomicU32 = AtomicU32::new(0);
-static HIT_CALLS: AtomicU32 = AtomicU32::new(0);
-static HIT_REPLIES: AtomicU32 = AtomicU32::new(0);
-static HIT_SERVED: AtomicBool = AtomicBool::new(false);
+struct Hit {
+    ep: &'static [u8],
+    ready: AtomicBool,
+    srv_tid: AtomicU32,
+    done: AtomicBool,
+    right: AtomicU32,
+    calls: AtomicU32,
+    replies: AtomicU32,
+    served: AtomicBool,
+    /// Hart 0's direct switches and `Deadline` refusals over the client's calls.
+    switched: AtomicU32,
+    deadline: AtomicU32,
+}
 
-fn hit_server(_: usize) {
-    if !serve(HIT_EP) {
-        HIT_SERVED.store(true, Ordering::Release);
+impl Hit {
+    const fn new(ep: &'static [u8]) -> Self {
+        Hit {
+            ep,
+            ready: AtomicBool::new(false),
+            srv_tid: AtomicU32::new(0),
+            done: AtomicBool::new(false),
+            right: AtomicU32::new(0),
+            calls: AtomicU32::new(0),
+            replies: AtomicU32::new(0),
+            served: AtomicBool::new(false),
+            switched: AtomicU32::new(0),
+            deadline: AtomicU32::new(0),
+        }
+    }
+}
+
+const PARKED: usize = 0;
+const BESIDE: usize = 1;
+static HIT: [Hit; 2] = [Hit::new(b"fp.hit"), Hit::new(b"fp.hit.resv")];
+
+fn hit_server(n: usize) {
+    let s = &HIT[n];
+    if !serve(s.ep) {
+        s.served.store(true, Ordering::Release);
         return;
     }
     let before = fastpath::hits_of(my_slot()).1;
-    HIT_SRV_TID.store(azos_sched::current_task_tid(), Ordering::Release);
-    HIT_READY.store(true, Ordering::Release);
+    s.srv_tid.store(azos_sched::current_task_tid(), Ordering::Release);
+    s.ready.store(true, Ordering::Release);
     // The first call through the ordinary accept (parked in it, the fast
     // call deposits), every next one through the fast reply-and-accept.
     let (mut h, mut r) = call(SYS_IPC_ACCEPT, [0; 6]);
@@ -169,26 +199,54 @@ fn hit_server(_: usize) {
     if h >= 0 {
         call(SYS_IPC_REPLY, [h as u64, 0, r[2] + 1, 0, 0, 0]);
     }
-    HIT_REPLIES.store(fastpath::hits_of(my_slot()).1.wrapping_sub(before), Ordering::Release);
-    HIT_SERVED.store(true, Ordering::Release);
+    s.replies.store(fastpath::hits_of(my_slot()).1.wrapping_sub(before), Ordering::Release);
+    s.served.store(true, Ordering::Release);
 }
 
-fn hit_client(_: usize) {
-    let Some(cap) = client_cap(HIT_EP) else {
-        HIT_DONE.store(true, Ordering::Release);
+fn hit_client(n: usize) {
+    let s = &HIT[n];
+    let Some(cap) = client_cap(s.ep) else {
+        s.done.store(true, Ordering::Release);
         return;
     };
     let before = fastpath::hits_of(my_slot()).0;
-    until_parked(HIT_SRV_TID.load(Ordering::Acquire));
+    until_parked(s.srv_tid.load(Ordering::Acquire));
+    let census = || azos_sched::scheduler::ktest_direct_census(0);
+    let deadline = azos_sched::scheduler::ipc_direct::Refusal::Deadline as usize;
+    let c0 = census();
     for k in 0..ROUNDS {
         let w = 0x500 + k;
         let (rc, _) = call(SYS_IPC_CALL, [cap, 0, w, 0, 0, 0]);
         if rc == (w + 1) as i64 {
-            HIT_RIGHT.fetch_add(1, Ordering::AcqRel);
+            s.right.fetch_add(1, Ordering::AcqRel);
         }
     }
-    HIT_CALLS.store(fastpath::hits_of(my_slot()).0.wrapping_sub(before), Ordering::Release);
-    HIT_DONE.store(true, Ordering::Release);
+    let c1 = census();
+    s.switched.store(c1.0.wrapping_sub(c0.0), Ordering::Release);
+    s.deadline.store(c1.1[deadline].wrapping_sub(c0.1[deadline]), Ordering::Release);
+    s.calls.store(fastpath::hits_of(my_slot()).0.wrapping_sub(before), Ordering::Release);
+    s.done.store(true, Ordering::Release);
+}
+
+/// `ROUNDS` exchanges between a server and a client of `HIT[n]` on hart 0.
+fn hit_rounds(n: usize) -> Result<&'static Hit, &'static str> {
+    let s = &HIT[n];
+    // One hart: each side is parked when the other reaches it.
+    azos_sched::task_create_affinity("fp-hit-srv", hit_server, n, PRIO, 0);
+    crate::ktest::wait("the server never claimed its endpoint", || s.ready.load(Ordering::Acquire))?;
+    azos_sched::task_create_affinity("fp-hit-cli", hit_client, n, PRIO, 0);
+    crate::ktest::wait("the client did not finish its calls",
+        || s.done.load(Ordering::Acquire) && s.served.load(Ordering::Acquire))?;
+    if s.right.load(Ordering::Acquire) as u64 != ROUNDS {
+        return Err("a call came back with a wrong answer");
+    }
+    if (s.calls.load(Ordering::Acquire) as u64) < ROUNDS / 2 {
+        return Err("the calls to a parked server did not take the fast path");
+    }
+    if (s.replies.load(Ordering::Acquire) as u64) < ROUNDS / 2 {
+        return Err("the replies to a parked client did not take the fast path");
+    }
+    Ok(s)
 }
 
 azos_ktest::ktest_late! {
@@ -196,22 +254,74 @@ azos_ktest::ktest_late! {
         if !fastpath::ENABLED {
             return Ok(());
         }
-        // One hart: each side is parked when the other reaches it.
-        azos_sched::task_create_affinity("fp-hit-srv", hit_server, 0, PRIO, 0);
-        crate::ktest::wait("the server never claimed its endpoint", || HIT_READY.load(Ordering::Acquire))?;
-        azos_sched::task_create_affinity("fp-hit-cli", hit_client, 0, PRIO, 0);
-        crate::ktest::wait("the client did not finish its calls",
-            || HIT_DONE.load(Ordering::Acquire) && HIT_SERVED.load(Ordering::Acquire))?;
-        if HIT_RIGHT.load(Ordering::Acquire) as u64 != ROUNDS {
-            return Err("a call came back with a wrong answer");
+        hit_rounds(PARKED).map(|_| ())
+    }
+}
+
+static RESV_READY: AtomicBool = AtomicBool::new(false);
+static RESV_ADMITTED: AtomicBool = AtomicBool::new(false);
+static RESV_DONE: AtomicBool = AtomicBool::new(false);
+static RESV_GONE: AtomicBool = AtomicBool::new(false);
+static RESV_TID: AtomicU32 = AtomicU32::new(0);
+
+/// Stays blocked beside the pair: a runnable task would refuse the hand-off
+/// as `Queued`, legitimately.
+fn resv_holder(_: usize) {
+    RESV_TID.store(azos_sched::current_task_tid(), Ordering::Release);
+    RESV_READY.store(true, Ordering::Release);
+    while !RESV_DONE.load(Ordering::Acquire) {
+        azos_syscall::sleep::sleep_ms(200);
+    }
+    if RESV_ADMITTED.load(Ordering::Acquire) {
+        azos_sched::rt::withdraw(my_slot(), PRIO);
+    }
+    RESV_GONE.store(true, Ordering::Release);
+}
+
+/// Admits the holder on hart 0, which pins it there; `Busy` while it still runs elsewhere.
+fn reserve_on_hart0(h: usize) -> bool {
+    let r = azos_sched::rt::Reservation {
+        runtime_us: 100, period_us: 10_000, deadline_us: 0, cpu_mask: 1, band: false, level: PRIO,
+    };
+    let mut admitted = false;
+    crate::ktest::until(|| match azos_sched::rt::reserve(h, r) {
+        Err(azos_sched::rt_core::Refusal::Busy) => false,
+        res => {
+            admitted = res.is_ok();
+            true
         }
-        if (HIT_CALLS.load(Ordering::Acquire) as u64) < ROUNDS / 2 {
-            return Err("the calls to a parked server did not take the fast path");
+    });
+    admitted && azos_sched::rt::task_reservation(h).is_some()
+}
+
+fn beside_a_reservation() -> Result<(), &'static str> {
+    if !RESV_ADMITTED.load(Ordering::Acquire) {
+        return Err("the holder's reservation was not admitted on hart 0");
+    }
+    let s = hit_rounds(BESIDE)?;
+    if s.deadline.load(Ordering::Acquire) != 0 {
+        return Err("the hand-off was refused beside a reservation it does not touch");
+    }
+    if (s.switched.load(Ordering::Acquire) as u64) < ROUNDS {
+        return Err("the round trips beside a reservation fell back to the scheduler");
+    }
+    Ok(())
+}
+
+azos_ktest::ktest_late! {
+    fn ipc_fastpath_switches_directly_beside_a_reservation() {
+        if !fastpath::ENABLED {
+            return Ok(());
         }
-        if (HIT_REPLIES.load(Ordering::Acquire) as u64) < ROUNDS / 2 {
-            return Err("the replies to a parked client did not take the fast path");
-        }
-        Ok(())
+        let h = azos_sched::task_create_affinity("fp-resv", resv_holder, 0, PRIO, -1);
+        crate::ktest::wait("the reservation holder never started", || RESV_READY.load(Ordering::Acquire))?;
+        RESV_ADMITTED.store(reserve_on_hart0(h), Ordering::Release);
+        let verdict = beside_a_reservation();
+        RESV_DONE.store(true, Ordering::Release);
+        let tid = RESV_TID.load(Ordering::Acquire);
+        crate::ktest::wait("the reservation holder did not exit",
+            || RESV_GONE.load(Ordering::Acquire) && azos_sched::idx_for_tid(tid).is_none())?;
+        verdict
     }
 }
 

@@ -22526,7 +22526,7 @@ CPU 5 lacks hwcap bits"
     # `canary=ipc-budget-canary` (a server's budget per call is not enforced:
     # ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget).
     KTEST_IPC_CANARIES="canary=ipc-no-peer-died,ipc-no-senders-wipe,port-no-vanish,ipc-reply-twice,ipc-desc-as-regs,ipc-v1-takes-v2,ipc-force-slow,port-calls-none,ipc-chain-canary,ipc-late-canary,ipc-budget-canary,ipc-hosted-chain-canary,ipc-reg-reply-canary,ipc-cancel-notice-canary"
-    KTEST_IPC_CANARIED="ipc_chain_holds_a_nested_call_to_the_ceiling ipc_server_death_completes_call_peer_died ipc_no_senders_once_after_staggered_exits port_source_gone_wakes_the_waiter port_serves_a_call_and_an_irq_on_one_wait port_serves_calls_and_a_doorbell_on_one_wait ipc_reply_warrant_moves_to_worker_and_is_send_once ipc_v2_call_carries_caps_words_and_badge ipc_v2_call_refused_by_v1_accept ipc_v2_refused_call_caps_revoked_on_caller_exit ipc_fastpath_taken_when_parked ipc_fastpath_call_edge_is_in_the_graph waitgraph_ipc_call_boosts_server ipc_chain_server_death_ends_the_warrant ipc_chain_stop_lands_under_an_expired_ceiling ipc_chain_register_reply_of_a_deadline_call_is_refused ipc_chain_cancel_notice_reaches_the_server a_power_read_of_a_hung_host_is_bounded"
+    KTEST_IPC_CANARIED="ipc_chain_holds_a_nested_call_to_the_ceiling ipc_server_death_completes_call_peer_died ipc_no_senders_once_after_staggered_exits port_source_gone_wakes_the_waiter port_serves_a_call_and_an_irq_on_one_wait port_serves_calls_and_a_doorbell_on_one_wait ipc_reply_warrant_moves_to_worker_and_is_send_once ipc_v2_call_carries_caps_words_and_badge ipc_v2_call_refused_by_v1_accept ipc_v2_refused_call_caps_revoked_on_caller_exit ipc_fastpath_taken_when_parked ipc_fastpath_switches_directly_beside_a_reservation ipc_fastpath_call_edge_is_in_the_graph waitgraph_ipc_call_boosts_server ipc_chain_server_death_ends_the_warrant ipc_chain_stop_lands_under_an_expired_ceiling ipc_chain_register_reply_of_a_deadline_call_is_refused ipc_chain_cancel_notice_reaches_the_server a_power_read_of_a_hung_host_is_bounded"
     KTEST_IPC_RESUME_CANARIES="canary=ipc-resume-off,ipc-resume-stale"
     KTEST_IPC_RESUME_CANARIED="ipc_fastpath_resumes_at_the_point ipc_fastpath_resume_point_kill ipc_fastpath_resume_point_drain ipc_fastpath_resume_point_ordinary_call"
     par "ktest ipc canary (rv)" ktest_row "ktest ipc canary (rv)" rv "" "$KTEST_IPC_CANARIED" "$KTEST_IPC_CANARIES"
@@ -22544,6 +22544,10 @@ CPU 5 lacks hwcap bits"
     }
     par "ktest ipc resume canary (rv)" ktest_resume_row "ktest ipc resume canary (rv)" rv
     par "ktest ipc resume canary (arm)" ktest_resume_row "ktest ipc resume canary (arm)" arm
+    # `canary=ipc-direct-resv`: any reservation on a hart refuses its IPC direct switches
+    # (ipc_fastpath_switches_directly_beside_a_reservation).
+    par "ktest ipc direct canary (rv)" ktest_row "ktest ipc direct canary (rv)" rv "" "ipc_fastpath_switches_directly_beside_a_reservation" "canary=ipc-direct-resv"
+    par "ktest ipc direct canary (arm)" ktest_row "ktest ipc direct canary (arm)" arm "" "ipc_fastpath_switches_directly_beside_a_reservation" "canary=ipc-direct-resv"
     # Kconfig ENERGY on, generic cell: the whole list passes, and the call's deadline wait and the
     # hand-off without a deadline are named (they are ENERGY-independent; ENERGY off is `ktest, no robot
     # extension`). The boot line proves the energy code is in the kernel. Canary: a call with no deadline
@@ -23971,6 +23975,7 @@ CPU 5 lacks hwcap bits"
         x86_ktest_row "$@"
     }
     par "ktest hv enter (x86 svm)" x86_ktest_row_svm "ktest hv enter (x86 svm)" "" "" "" "" "$x86_hv_ok_lines"
+    par "ktest ipc direct canary (x86)" x86_ktest_row "ktest ipc direct canary (x86)" "" "ipc_fastpath_switches_directly_beside_a_reservation" "canary=ipc-direct-resv"
     par "ktest fair late unlink canary (x86)" x86_ktest_row "ktest fair late unlink canary (x86)" ",eevdf-late-unlink-canary" "fair_unlink_keeps_the_claim zz_no_tree_refusal_since_boot"
     par "ktest group mm_lock PI canary (x86)" x86_ktest_row "ktest group mm_lock PI canary (x86)" ",mm-lock-yield-canary" "an_rt_waiter_for_the_group_mm_lock_lets_its_holder_run"
     par "ktest fair enqueue priority canary (x86)" x86_ktest_row "ktest fair enqueue priority canary (x86)" ",eevdf-place-reread-canary" "fair_enqueue_reads_one_priority"

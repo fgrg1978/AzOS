@@ -31,7 +31,7 @@ here). Fair is never throttled. The walk runs under the CPU lock in one step;
 the lock is dropped between the pick and the switch (`pc` = "picked"), which
 is the window a remote enqueue may hit. `Bucket` is today's ready-bitmap
 bucket of a fair task, which the direct-switch rule of today reads
-(DirectRule = "bucket", ipc_direct::allowed); the class walk's query is
+(DirectRule = "bucket", ipc_direct::refusal); the class walk's query is
 DirectRule = "walk" (`would_pick`). A task woken while still current on its
 CPU (blocked, not switched out yet) is not modelled: the code's wake waits for
 the switch-out (`on_cpu`). NumOps bounds the actions that change the workload.
@@ -228,8 +228,8 @@ Allowed(c, a, t) ==
       [] DirectRule = "walk" ->
            \A u \in Q(c) : Better(t, u)
       [] DirectRule = "bucket" ->
-           \* ipc_direct::allowed: no band or reservation on either side or on
-           \* the hart, and nothing queued at the target's bucket or better.
+           \* ipc_direct::refusal: no band task or reservation on either side,
+           \* and nothing queued at the target's bucket or better.
            /\ class[a] = "fair" /\ class[t] = "fair"
            /\ \A u \in Queued(c) : class[u] = "fair" /\ Bucket[u] > Bucket[t]
 
