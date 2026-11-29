@@ -296,7 +296,7 @@ pub fn task_create_affinity(
     // where `rebalance_from_offline_cpus` used to after the fact, when every
     // CPU of the ceiling still had a static queue. The pin is rewritten, not
     // just clamped at each use: a pin that names another CPU than the one
-    // the task runs on refuses the IPC direct switch (`ipc_direct::allowed`),
+    // the task runs on refuses the IPC direct switch (`ipc_direct::refusal`),
     // which cost the ipc-roundtrip lane 16 % when only the uses were clamped.
     let affinity = if affinity >= 0 && affinity as usize >= ncpu() {
         // SAFETY: a racy load scan, as at every other call site.

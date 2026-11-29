@@ -92,7 +92,13 @@ registers they map to on each ISA are in the table in
 the exchange in hand and then blocks for the next request on the caller's own
 endpoints in one trap. The accept blocks for up to eight wakes before it
 returns `-1`. The IPC fast path (Kconfig `IPC_FASTPATH`) takes only the
-register form of `SYS_IPC_CALL` and `SYS_IPC_REPLY_ACCEPT`.
+register form of `SYS_IPC_CALL` and `SYS_IPC_REPLY_ACCEPT`. It hands the
+hart to the parked peer without a pick when the scheduler's direct-switch rule
+allows it (Documentation/scheduler.md, "Direct switch"): a reservation held by a
+third task, such as the per-hart irq thread's, does not refuse the hand-off; a
+caller or server that holds a reservation, or runs as a reservation's proxy, takes
+the ordinary switch so the reservation is charged (ktest
+`ipc_fastpath_switches_directly_beside_a_reservation`, canary `ipc-direct-resv`).
 
 A call blocks until it is answered. Capability entries move to the other side
 all or nothing, before the answer is published. A descriptor-form server
@@ -165,6 +171,21 @@ finish on riscv64 on this configuration with or without these changes; the
 descriptor-form lanes run before it. The sched-rt smoke rows (`band/edf/cbs/admit/ring3`)
 pass with `IPC_CALL_BUDGET_ENFORCE` on and off under `-icount` at one hart (riscv64): the
 EDF and CBS jobs miss nothing in either, the worst response differs by 0.3 % at most.
+
+The same lane on a kernel with its daemons (`vsbench_compare.sh` product column; aarch64
+built from the same configuration without `bench-minimal`), against the bench-minimal
+kernel and a Linux 6.12 pipe ping-pong in the same QEMU, before and after the
+direct-switch rule stopped refusing for a third task's reservation:
+
+| `ipc-roundtrip` | riscv64 before | riscv64 after | aarch64 before | aarch64 after |
+|---|---:|---:|---:|---:|
+| bench-minimal kernel | 3,442 | 3,445 | 3,101 | 3,105 |
+| kernel with its daemons | 10,581 | 4,003 | 9,419 | 3,615 |
+| Linux pipe round trip | 10,260 | 10,263 | 8,437 | 8,430 |
+
+Before, every hand-off of the loaded kernel was refused (the per-hart irq thread's
+reservation) and ran the full pick twice per round trip; after, every hand-off in the
+window switches directly. x86_64 has no irq thread and was not measured.
 
 ## Deadline chains
 

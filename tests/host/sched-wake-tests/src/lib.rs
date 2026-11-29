@@ -2778,7 +2778,7 @@ mod hart_set_tests {
 
 /// The direct switch's WIRING, which `ipc_direct`'s own tests cannot
 /// see — `scheduler.rs` does not build on the host, so this reads its source.
-/// A variant that claimed the woken task without asking `ipc_direct::allowed`,
+/// A variant that claimed the woken task without asking `ipc_direct::refusal`,
 /// or asked it about the wrong hart's queue, would pass every predicate test
 /// and still dispatch a server ahead of a boosted donee. Canary:
 /// deleting the `queued:` field's source hart, or returning `Claimed`
@@ -2812,7 +2812,7 @@ mod ipc_direct_wiring {
         let after = w.find("dispatched(i, task, ipc, claim_cpu, via)").expect("the won dispatch goes to `dispatched`");
         assert!(cas < after, "`dispatched` runs only after the dispatch CAS");
         let b = body_of("fn dispatched(");
-        let rule = b.find("ipc_direct::allowed(").expect("the claim must ask ipc_direct::allowed");
+        let rule = b.find("ipc_direct::refusal(").expect("the claim must ask ipc_direct::refusal");
         let claim = b.find("return WakeOut::Claimed(i)").expect("the claim return");
         assert!(rule < claim, "Claimed is returned before the rule is asked");
         let gate = &b[rule..claim];
@@ -2820,7 +2820,9 @@ mod ipc_direct_wiring {
             gate.contains("queued: PER_CPU[claim_cpu].ready_bitmap.load("),
             "the rule must read the queue of the hart that will switch (claim_cpu)"
         );
-        assert!(gate.contains("deadline_live: rt::holds_direct_switch("), "SCHED-RT state must refuse the switch");
+        assert!(gate.contains("deadline_live: rt::holds_direct_switch(claim_cpu, cur, cur_prio, i, prio)"), "SCHED-RT state must refuse the switch");
+        assert!(gate.contains("core_ok: core_direct_ok(claim_cpu, cur, i)"), "core scheduling must refuse the switch");
+        assert!(gate.contains("if why.is_none() {"), "only an empty refusal claims");
     }
 
     /// Every Blocked -> Ready transition is logged with its source

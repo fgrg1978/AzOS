@@ -122,6 +122,10 @@ pub(in crate::boot) fn install_ipc_runtime() {
     if canary!("ipc-budget-canary") {
         azos_sched::rt::canary_budget_off();
     }
+    // Runtime canary: any reservation on a hart refuses its IPC direct switches.
+    if canary!("ipc-direct-resv") {
+        azos_sched::rt::canary_direct_resv();
+    }
     // The kernel's call by name is made under containment whatever it does.
     if canary!("kcall-contain-skip") {
         azos_syscall::ipc_v2::canary_contain_skip();
