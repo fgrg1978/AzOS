@@ -2914,7 +2914,7 @@ mod ipc_direct_wiring {
         assert!(w.contains("direct_switch_block::<false>(cpu, ti, reason)"), "the ordinary IPC path's switch spends nothing");
         let h = body_of("pub fn ipc_fast_handoff(");
         let blk = h.find("block_current(cpu, reason);").expect("the enqueue's block");
-        let sp = h.find("ipc_fast_spend_current(cpu);").expect("spent after the block");
+        let sp = h.find("ipc_fast_spend(me);").expect("spent after the block");
         assert!(blk < sp);
         let d = body_of("unsafe fn direct_switch_block<const FAST: bool>(");
         let o3 = d.find("if !committed {").expect("outcome 3");
@@ -2924,7 +2924,7 @@ mod ipc_direct_wiring {
         let fin = d.find("finish_switch(task as *mut Task);").expect("finish_switch");
         assert!(d[sw..fin].contains(spend), "the switch's return spends, before finish_switch");
         assert!(d[sw..fin].contains("if IPC_FAST_RESUME && FAST {"), "only the fast path's instance");
-        let c = body_of("fn ipc_fast_spend_current(");
+        let c = body_of("fn ipc_fast_spend(");
         assert!(c.contains(spend));
         let t = body_of("pub fn ipc_fast_take_resume(");
         let take = t.find("t.fast_resume_pc = 0;").expect("a take spends the point");
@@ -2932,6 +2932,29 @@ mod ipc_direct_wiring {
         assert!(take < exec, "the point is spent whether or not it is used");
         let st = body_of("pub fn ipc_fast_start_at(");
         assert!(st.contains("t.context.sp = point.sp as CtxReg;") && st.contains("t.context.pc = point.pc as CtxReg;"));
+    }
+
+    /// The claim acts on the hart it was read on only if nothing can migrate
+    /// the caller in between, and a task back from `block_current` may run on
+    /// another hart. Canary: reading the hart before `disable_all`, or
+    /// spending the slot of whatever runs on the old hart, turns this red.
+    #[test]
+    fn the_hand_offs_read_the_hart_under_the_mask() {
+        let w = body_of("pub fn ipc_wake_then_block(");
+        let mask = w.find("azos_arch::ARCH.disable_all();").expect("the claim masks");
+        let read = w.find("current_cpu_id()").expect("the hart read");
+        let claim = w.find("wake_by_slot(").expect("the claim");
+        assert!(mask < read && read < claim, "hart read after the mask, before the claim");
+        let h = body_of("pub fn ipc_fast_handoff(");
+        let me = h.find("let me = PER_CPU[cpu].current_idx.load(").expect("own slot read under the mask");
+        let open = h[me..].find("azos_arch::ARCH.restore(irq);").expect("then the mask opens") + me;
+        let spend = h.find("ipc_fast_spend(me);").expect("spends its own slot");
+        assert!(me < open && open < spend);
+        let c = body_of("fn ipc_fast_spend(");
+        assert!(!c.contains("PER_CPU") && !c.contains("current_cpu_id"), "no hart read after the block");
+        const FP: &str = include_str!("../../../../crates/core/syscall/src/fastpath.rs");
+        let seq = "let irq = azos_arch::ARCH.disable_all();\n    let cpu = azos_sched::smp::current_cpu_id();";
+        assert_eq!(FP.matches(seq).count(), 2, "both fast-path hand-offs read the hart under their mask");
     }
 
     #[test]
