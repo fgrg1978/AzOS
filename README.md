@@ -204,3 +204,18 @@ Dual-licensed under `Apache-2.0 OR GPL-2.0-only`, at your option: see
 [`LICENSE`](LICENSE) and [`LICENSES/`](LICENSES). Contributions are accepted
 under [`CLA.md`](CLA.md); see [`CONTRIBUTING.md`](CONTRIBUTING.md). To report
 a vulnerability, see [`SECURITY.md`](SECURITY.md).
+
+## A different vision of an operating system
+
+Some ideas never really go away.
+
+Years ago I started sketching an operating system built on different foundations: authority carried by
+capabilities instead of users and permissions, one codebase that scales from a microcontroller to a server, real
+time as a first-class guarantee, and components that can move between kernel and user space without being
+rewritten. Building it alone would have taken far more time than one person has.
+
+AI changes that equation. It lets me revisit the original idea, question it, and turn it into working, tested
+code, with every change reviewed and measured against Linux.
+
+This project is that idea, finally getting its chance. Not another Unix, but a different answer to what an
+operating system should be.
