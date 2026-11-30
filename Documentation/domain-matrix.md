@@ -1235,7 +1235,7 @@ On by default in exactly one domain, available in others:
 | `IOMMU_BYPASS` | IOMMU in pass-through: do NOT confine any device's DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IOMMU_RISCV` | RISC-V IOMMU (riscv-iommu-pci): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IOMMU_SMMUV3` | Arm SMMUv3 (QEMU virt iommu=smmuv3): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IOMMU_STORAGE_TRANSLATE` | Translate NVMe and AHCI DMA through the IOMMU (a storage controller reaches only the pages its driver mapped) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IOMMU_STORAGE_TRANSLATE` | Translate NVMe DMA through the IOMMU (the controller reaches only the pages its driver mapped) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IOMMU_VTD` | Intel VT-d (QEMU q35 intel-iommu): confine PCI DMA | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | DMA domain of a device with no IOMMU in front of it | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT | ● SOFT |
 

@@ -106,7 +106,7 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 10 | `SYS_GETPID` | domain | A | The caller's process id. Answered before the dispatch table. |
 | 11 | `SYS_YIELD` | time, sched | B | Give the hart to another ready task of the same or higher priority. Answered before the dispatch table. |
 | 12 | `SYS_SLEEP_UNTIL` | time, sched | B | Block until an absolute deadline in nanoseconds (or, with `SLEEP_RELATIVE` in `a1`, for a duration). Returns 0 after blocking, 1 if the deadline had already passed. |
-| 13 | `SYS_SCHEDCTL` | time, sched | A | Set class (`SCHEDCTL_CLASS_DL`, `_RT`, `_FAIR`), priority and deadline reservation; or, with `SCHEDCTL_HINT_QOS`, a QoS hint (`QOS_DEFAULT`, `QOS_LATENCY`, `QOS_THROUGHPUT`, `QOS_BACKGROUND`). `a0` the target: 0 for the caller, or a `Cap<Thread>` / `Cap<Domain>` with `WRITE` (a handle that names another task than the caller is `Refused` for now; no task id). RT and DL, and a Fair priority more favoured than the caller's base priority, need a `time` endpoint capability with `WRITE`; a needed warrant word wider than 32 bits is `Invalid`. |
+| 13 | `SYS_SCHEDCTL` | time, sched | A | Set class (`SCHEDCTL_CLASS_DL`, `_RT`, `_FAIR`), priority and deadline reservation; or, with `SCHEDCTL_HINT_QOS`, a QoS hint (`QOS_DEFAULT`, `QOS_LATENCY`, `QOS_THROUGHPUT`, `QOS_BACKGROUND`). `a0` the target: 0 for the caller, or a `Cap<Thread>` / `Cap<Domain>` with `WRITE` (a `Cap<Domain>`, or a `Cap<Thread>` that names another task than the caller, is `Refused`; another handle kind is `CapKind`; no task id). RT and DL, and a Fair priority more favoured than the caller's base priority, need a `time` endpoint capability with `WRITE`; a needed warrant word wider than 32 bits is `Invalid`. |
 | 14 | `SYS_MO_CREATE` | memory | A | Create a memory object of `a0` pages and mint a `Cap<Shm>`. `a1` is the creation word (access mode, kind, attributes, clone). |
 | 15 | `SYS_MO_MAP` | memory | A | Map a `Cap<Shm>` (or, with handle 0, anonymous memory) into the caller; or change the protection of a mapping (`SHM_MAP_OP_PROTECT`). Returns the address. |
 | 16 | `SYS_MO_UNMAP` | memory | A | Unmap a region and give back the caller's references (the capability is revoked), or unmap an anonymous range. |
@@ -129,9 +129,9 @@ Arguments and results of the IPC calls (17 to 24) are in [ipc.md](ipc.md);
 the foreign-ABI frame is defined in `crates/core/abi/src/foreign.rs`.
 
 The three foreign-ABI calls answer `Unsupported` in a kernel built without
-Kconfig `PERSONALITY_FOREIGN`. The family is provisional: it is not part of the
-frozen syscall surface until the hosted and in-kernel Linux translations have
-been measured against each other.
+Kconfig `PERSONALITY_FOREIGN`. The family is outside the syscall surface's
+rule: its numbers, frame layout and flags word may change or go without a new
+major.
 
 `CAP_TYPED_SYSCALLS` lists the calls that take a handle in `a0` (or `a5` for
 `SYS_SCHEDCTL`) or mint one, so that a policy can treat them as a set. The
@@ -298,7 +298,7 @@ where the source states them.
 | `DOMAIN_NET_GETIP` | 0x5012 | READ | The interface's IPv4 address. |
 | `DOMAIN_SOCKET` | 0x581C | NET | Create a socket; returns a `ty::SOCKET` handle with `READ\|WRITE\|DUP\|TRANSFER`. |
 | `DOMAIN_UPTIME` | 0x501E | READ | Milliseconds since boot. |
-| `DOMAIN_WAIT` | 0x521F | WAIT | Reap a finished child: on a child's `ty::DOMAIN` handle (`READ`) that child only, also after its Domain ended; on `DOMAIN_SELF` whichever child ended first (an adopted orphan included). `w0` the time to wait (0: do not block; `WAIT_FOREVER`), `w1..w3` 0. Returns the child's task id (a name only) with its exit note (`exit_note::ExitNote`, the 32-bit word) in the first reply word; `TimedOut` not yet; `NotChild` when the handle's Domain holds no child of the caller or it was reaped. No task id names a child. |
+| `DOMAIN_WAIT` | 0x521F | WAIT | Reap a finished child: on a child's `ty::DOMAIN` handle (`READ`) that child only, also after its Domain ended; on `DOMAIN_SELF` whichever child ended first (an adopted orphan included). `w0` the time to wait (0: do not block; `WAIT_FOREVER`), `w1..w3` 0. Returns the child's task id (a name only) with its exit note (`exit_note::ExitNote`, the 32-bit word) in the first reply word; `TimedOut` when no child ended within `w0` (at once for 0); `Interrupted` when the waiter is asked to stop; `NotChild` when the handle's Domain holds no child of the caller or it was reaped, or, on `DOMAIN_SELF`, when the caller has no child left; `Invalid` when `w1..w3` are not 0. No task id names a child. |
 | `DOMAIN_VDSO_MAP` | 0x5321 | CTL | Map the per-task vDSO page read-only; returns its address. |
 | `DOMAIN_MODULE_VERIFY` | 0x5722 | MODULE | Verify a signed module (at most `MODULE_MAX_BYTES` = 4 MiB); returns a token. |
 | `DOMAIN_MODULE_MAP_X` | 0x5723 | MODULE | Map a verified module executable. |
@@ -779,8 +779,9 @@ Source: `crates/core/abi/src/lib.rs`, `crates/core/abi/src/version.rs`,
 
 ## The v1 freeze
 
-The ABI surfaces froze at 1.0 (`version::ABI_V1`), all but `CAPS.TOML` (1.0, was 9.1),
-which is tracked and not yet frozen. From the freeze a surface only grows by adding: a new
+Every ABI surface carries a `major.minor` version (the table below;
+`version::ABI_V1` is 1.0) and a status in `tools/lint/abi_snapshot.tsv`:
+`frozen` or `report`. A frozen surface only grows by adding: a new
 number, op, field at the end, variant, record kind or key, with the surface's
 minor raised in the same change. Nothing that is there is renumbered, moved,
 changes meaning or goes away; such a change is a new major, which a reader
@@ -830,11 +831,11 @@ an unassigned syscall number, a `SYS_INVOKE` op of the handle's kind, a
 `SYS_CAP_INFO` query, a futex operation, an io_ring opcode. A program built
 against a newer minor tells it from a malformed call (`Invalid`).
 
-Besides `CAPS.TOML`, two tracked surfaces are not frozen. `libsys`'s Rust signatures are the
+Two tracked surfaces are never frozen. `libsys`'s Rust signatures are the
 source library a program links; its binary contract with the kernel is the
-frozen syscall, vDSO and note surfaces. The Kconfig symbol names choose what
+syscall, vDSO and note surfaces. The Kconfig symbol names choose what
 a build contains; a running program sees a build's choices only through the
-frozen surfaces (an op that answers `Unsupported`, the vDSO's capability
+ABI surfaces (an op that answers `Unsupported`, the vDSO's capability
 words, what `SYS_CAP_INFO` finds), never a symbol's name. Both are reported,
 not refused.
 

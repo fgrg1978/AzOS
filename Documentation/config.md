@@ -802,7 +802,7 @@ The index lists every declared option: 1521.
 | `IOMMU_FAULT_POLL_MS` | `config/subsys/Kconfig.drivers` | IOMMU fault log poll interval (ms; with an IOMMU_* unit) |
 | `IOMMU_RISCV` | `config/subsys/Kconfig.drivers` | RISC-V IOMMU (riscv-iommu-pci): confine PCI DMA |
 | `IOMMU_SMMUV3` | `config/subsys/Kconfig.drivers` | Arm SMMUv3 (QEMU virt iommu=smmuv3): confine PCI DMA |
-| `IOMMU_STORAGE_TRANSLATE` | `config/subsys/Kconfig.drivers` | Translate NVMe and AHCI DMA through the IOMMU (a storage controller reaches only the pages its driver mapped) |
+| `IOMMU_STORAGE_TRANSLATE` | `config/subsys/Kconfig.drivers` | Translate NVMe DMA through the IOMMU (the controller reaches only the pages its driver mapped) |
 | `IOMMU_VTD` | `config/subsys/Kconfig.drivers` | Intel VT-d (QEMU q35 intel-iommu): confine PCI DMA |
 | `IORING_ASYNC` | `config/subsys/Kconfig.storage` | io_ring data entries are queued: no file or block work in a submit |
 | `IORING_MAX_PARKED` | `config/limits/Kconfig.limits` | io_ring: entries one ring holds parked (timers, waits, fsyncs) |

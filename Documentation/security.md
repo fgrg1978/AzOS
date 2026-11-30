@@ -370,15 +370,14 @@ entry 0.
 
 | Bug | Mechanism in the tree | Otherwise |
 |-----|----------------------|-----------|
-| Meltdown | Reported only | An affected CPU is `vulnerable` |
+| Meltdown | Verdict from `RDCL_NO` and the CPU model table; `require` refuses an affected CPU | |
 | L1 terminal fault | PTE inversion by construction: a not-present entry the kernel writes names no frame, and frame 0 is never allocated | |
 | MDS, TAA, RFDS | `verw` on every return to ring 3 (guarded by one byte), effective when the microcode provides buffer clearing | `vulnerable` without it |
 | Gather data sampling | Microcode mitigation kept enabled (`IA32_MCU_OPT_CTRL`) | `vulnerable` if missing or locked off |
 | Spectre v2 | eIBRS (`IA32_SPEC_CTRL.IBRS`), else AutoIBRS (`EFER.AIBRS`), else retpoline: the kernel is built with the external indirect-branch thunk and the boot patches it once to a plain `jmp` when hardware protects indirect branches. Under `require` the kernel is built without the thunk. Every VM exit (SVM and VMX) fills the return stack before the first host return: all 32 entries on the retpoline path, one round on an eIBRS core with post-barrier RSB predictions (`ARCH_CAPABILITIES.PBRSB_NO` clear and not one of the unaffected Atom models), none with AutoIBRS, which clears the return stack on VM exit, or on another eIBRS core. | |
 | Guest registers after a VM exit | Every VM exit zeroes all general-purpose registers except `rsp` right after saving the guest's, and a failed VMX entry zeroes the ones it loaded, so no guest value is left in a host register | |
-| Branch history injection | `BHI_DIS_S`, else the BHB-clearing loop on syscall entry and every VM exit (`bhb-clear`); retpoline covers a CPU with no eIBRS; no AMD or Hygon core is affected, so on SVM only the loop's guard runs | Interrupt, exception and NMI entries do not run the loop; on VMX an NMI may be taken before it |
-| Retbleed | Covered by eIBRS where present | Other affected CPUs `vulnerable` |
-| Speculative return stack overflow (AMD) | Reported only | `vulnerable` unless the CPU is not affected |
+| Branch history injection | `BHI_DIS_S`, else the BHB-clearing loop on syscall entry and every VM exit (`bhb-clear`); retpoline covers a CPU with no eIBRS; no AMD or Hygon core is affected, so on SVM only the loop's guard runs | |
+| Retbleed | Covered by eIBRS where present | |
 | Zenbleed | `DE_CFG` chicken bit unless the microcode is the fixed one | |
 
 **aarch64**
@@ -462,8 +461,7 @@ pad bit out). The `time-protection` record is written once per Domain and
 mechanism set: Admit with the bits (1 L1D, 2 branch, 4 partition, 8 pad), or
 Deny with 0 when nothing could run, as on riscv64 without a controller. Both
 Domains of a pair opt in: a Domain that does not is not protected from. Until a row opts in the switch path costs one constant
-and one load; a protected switch's cost is vsbench `tp_switch`. The residual
-timing channel is not measured here: that needs the hardware above.
+and one load; a protected switch's cost is vsbench `tp_switch`.
 
 ## Kernel image randomization (KASLR)
 
@@ -526,12 +524,7 @@ Source: `crates/core/mm/src/wx.rs`, `crates/core/mm/src/vmm.rs`,
   and the alias of the writable sections (`_rodata_end` to `_kernel_end`) is
   unmapped in the kernel page table on the boot CPU before the other CPUs
   start, so once each CPU has switched to that table kernel data has one
-  address, the slid one. On slid aarch64 a CPU that starts, resumes or is
-  hot-plugged first runs Rust (`aarch64_early_mmu_init`,
-  `aarch64_secondary_ttbr1_attach`) on the boot identity map, where RAM (the first
-  `BOOT_WINDOW`, extended over all RAM when the boot tables fit), image
-  included, is writable and executable at EL1 by physical address, until `aarch64_secondary_mmu_init` switches it to the kernel page
-  table. Each step is read back from the page table
+  address, the slid one. Each step is read back from the page table
   (`vmm::verify_wx`, `verify_no_exec_outside_image`, a walk of every data-alias
   page); a failed readback prints a `FAILED` line, writes a `BootChain` refusal
   record and halts the boot. Kernel text is written only through
@@ -583,12 +576,11 @@ has no SMMUv3. The boot gives each function whose driver maps all
 its DMA through its domain (virtio-net/gpu/snd over PCI, e1000e, igc, xHCI) a
 translating domain of its own, with its own cache tag; NVMe maps its fixed
 pages through its function's domain too (`IOMMU_STORAGE_TRANSLATE`, on wherever
-an IOMMU unit is selected; AHCI follows once its driver maps), and
+an IOMMU unit is selected), and
 without the option, or where there is no unit, it hands the controller
 physical addresses and stays in pass-through, said per function; a
 function no kernel driver binds is blocked (`iommu_init`), and so is one whose
-driver gave up (`iommu_settle`, after every PCI driver had its turn; until
-then a function with a driver is in pass-through). The AMD-Vi `Block`
+driver gave up (`iommu_settle`, after every PCI driver had its turn). The AMD-Vi `Block`
 mode is an entry with `V` and `TV` set and no permission (`encode_dte`): an
 all-zero entry would pass DMA through, so a fresh table starts blocked.
 
@@ -1186,9 +1178,8 @@ restarts it).
   `[login.NAME]` row lists the public half of an Ed25519 key made from the board's root, the
   user's root and name and the credential (`login_public`), so a verifier is bound to the board. `login_enroll` (`tests/host/logind-tests`) computes it.
 - **The op.** `keys.login(user, credential)` (`EXEC`; the login service's mask lists this op
-  and no other) compares in constant time with every key of the row; an unknown name does the
-  same work. `LOGIN_MAX_FAILURES` refusals in a row lock the account `LOGIN_LOCKOUT_S`
-  seconds. A user's `owner_root` is the row's place plus one, never 0.
+  and no other) compares in constant time with every key of the row. `LOGIN_MAX_FAILURES` refusals in a row lock this op for
+  that name `LOGIN_LOCKOUT_S` seconds. A user's `owner_root` is the row's place plus one, never 0.
 - **The grant.** A verified credential arms a one-shot grant on the caller's Domain
   (`LOGIN_GRANT_TTL_S`), spent by the next `SPAWN_F_USER` spawn: that Domain, and every Domain
   beneath it, is owned by the user's root (its keystore scope). Spent at the start of the
