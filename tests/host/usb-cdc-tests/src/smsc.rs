@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The SMSC LAN95xx Ethernet function (`azos_usb::class::smsc95xx`) against a
-//! fake LAN9514 behind the register-level xHCI mock: a register file answered
-//! through the vendor requests (lite and PHY resets that take a few reads to
-//! clear, an MII bridge to a PHY whose reset takes a few reads too), bursts of
-//! frames with status words on bulk IN, frames with command words on bulk OUT.
-//! And the same function through the kernel's NIC adapter (`usb_net.rs`).
+//! SMSC LAN95xx against a fake LAN9514, and through the kernel NIC adapter.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -27,7 +22,7 @@ const MAC: [u8; 6] = [0xb8, 0x27, 0xeb, 0x12, 0x34, 0x56];
 
 type Smsc = Smsc95xx<'static, MockMem, MockClock>;
 
-/// The chip's state, shared with the device model's vendor hook.
+/// Shared with the device model's vendor hook.
 #[derive(Default)]
 struct Chip {
     regs: HashMap<u16, u32>,
@@ -38,7 +33,6 @@ struct Chip {
     bmcr_reads: u32,
     /// Every register write, in order.
     writes: Vec<(u16, u32)>,
-    /// A register whose access stalls.
     stall: Option<u16>,
 }
 
@@ -102,8 +96,6 @@ fn chip_model(chip: Rc<RefCell<Chip>>) -> Box<dyn FnMut([u8; 8], &[u8]) -> Resul
     })
 }
 
-/// A LAN9514's Ethernet function: high speed, one vendor interface with bulk
-/// IN 1, bulk OUT 2 and an interrupt IN 3.
 fn lan9514(chip: &Rc<RefCell<Chip>>) -> DevRef {
     let dd = device_desc(0x0200, 0xff, 0, 0xff, 64, VID_SMSC, 0xec00, 0, 0);
     let cfg = config_desc(1, &[iface(0, 0xff, 0, 0xff, vec![ep(0x81, 2, 512, 0), ep(0x02, 2, 512, 0), ep(0x83, 3, 16, 4)])]);
@@ -227,8 +219,7 @@ fn eth(n: usize, tag: u8) -> Vec<u8> {
     f
 }
 
-/// A frame as the chip hands it up: the status word, the frame, an FCS, the
-/// padding to the next 32-bit boundary.
+/// As the chip hands a frame up: status word, frame, FCS, then pad to the next 32-bit boundary.
 fn rx_entry(frame: &[u8], flagged: bool) -> Vec<u8> {
     let len = (frame.len() + FCS_LEN) as u32;
     let sts = len << RX_STS_FL_SHIFT | if flagged { RX_STS_ES } else { 0 };
@@ -240,8 +231,6 @@ fn rx_entry(frame: &[u8], flagged: bool) -> Vec<u8> {
     }
     v
 }
-
-// ---- Setup ----
 
 #[test]
 fn the_function_comes_up_with_its_mac_and_the_mac_running() {
@@ -270,10 +259,8 @@ fn the_resets_are_waited_for_before_the_next_step() {
     let b = Bench::new();
     let w = &b.chip.borrow().writes;
     let pos = |reg: u16, v: u32| w.iter().position(|&x| x == (reg, v)).unwrap_or_else(|| panic!("{reg:#x}={v:#x} never written"));
-    // The MAC address goes in after both resets, which took reads to clear.
     assert!(pos(HW_CFG, HW_CFG_LRST) < pos(PM_CTRL, PM_CTRL_PHY_RST));
     assert!(pos(PM_CTRL, PM_CTRL_PHY_RST) < pos(ADDRL, u32::from_le_bytes([MAC[0], MAC[1], MAC[2], MAC[3]])));
-    // The receiver comes last, after the transmitter.
     let tx = w.iter().position(|&(r, v)| r == TX_CFG && v == TX_CFG_ON).unwrap();
     let rx = w.iter().rposition(|&(r, v)| r == MAC_CR && v & MAC_CR_RXEN != 0).unwrap();
     assert!(tx < rx);
@@ -302,8 +289,6 @@ fn a_vendor_interface_of_another_chip_is_not_taken() {
     assert_eq!(s.attach(claim, 0x0bda_8153, 0xff_00_00, 3 << 8 | 1).code, UNSUPPORTED, "a Realtek r8153");
     assert_eq!(s.attach(claim, (VID_SMSC as u32) << 16 | 0xec00, 0xff_00_ff, 3 << 8 | 1).code, OK);
 }
-
-// ---- Data ----
 
 #[test]
 fn a_burst_of_frames_is_handed_up_frame_by_frame_without_the_fcs() {
@@ -398,8 +383,6 @@ fn an_unplugged_function_is_cleaned_up_and_a_new_one_comes_up() {
     b.until(|b| b.state() == State::Ready, 3000);
     assert_eq!(b.state(), State::Ready);
 }
-
-// ---- Through the kernel's adapter ----
 
 #[test]
 fn the_adapter_makes_the_function_a_nic() {

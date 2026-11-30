@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The pinned client against a TLS server over loopback TCP: the handshake and
-//! the refusals. Every refusal has the same setup with the fault removed that
-//! succeeds, so a refusal cannot come from anything else; the `canary-*`
-//! features turn one check off and the guarding test must fail.
+//! Every refusal has the same setup with the fault removed that succeeds, so a refusal cannot come from anything else. The `canary-*` features turn one check off and the guarding test must fail.
 
 mod common;
 
@@ -15,8 +12,6 @@ use azos_tls::verify::PinMismatch;
 use common::*;
 use rustls::{CertificateError, Error};
 
-/// Handshake and GET `path` from a server presenting `cert`, pinned to `pins`,
-/// asking for the name `host`, the client's clock at `now`.
 fn get(
     cert: (&[u8], &[u8]),
     server_clock: u64,
@@ -102,8 +97,6 @@ fn a_client_with_no_pin_cannot_be_built() {
     assert!(client::config(&[], at(NOW), false).is_err());
 }
 
-/// A server that cuts the connection short of its Content-Length, with no
-/// close_notify, is a truncated package and not a short one.
 #[test]
 fn a_cut_connection_is_a_truncated_body() {
     let (addr, _server) = serve(GOOD, GOOD_KEY, at(NOW), Reply::Cut { claimed: 1000, sent: 400 });
@@ -125,11 +118,6 @@ fn the_validity_window_is_exact_to_the_second() {
     assert!(matches!(refusal(&try_at(last + 1)), Error::InvalidCertificate(CertificateError::Expired)));
 }
 
-/// A client limited to TLS 1.3 (Kconfig `PKG_TLS13_ONLY`) refuses a server that
-/// speaks 1.2 and nothing newer, and says so as a TLS error; the same client
-/// without the limit fetches from that server, and the limited one fetches from
-/// a server that speaks 1.3.
-///
 /// **Canary `canary-tls12`:** a client asked for 1.3 only that speaks 1.2 passes the first.
 #[test]
 fn a_client_limited_to_tls13_refuses_a_tls12_only_server() {

@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Test devices that think in azvol blocks, as the one block device: a mock
-// writes its block-unit methods ([`BlkUnit`]) and [`block_dev_of_units!`]
-// makes it a [`BlockDev`](azos_drv_api::block::BlockDev) that decodes every
-// request into them. Ordering flags are refused: azvol sends none, and a mock
-// that models them implements `BlockDev` itself (`block_order.rs`).
+// Ordering flags are refused: azvol sends none. A mock that models them implements `BlockDev` itself.
 
 pub trait BlkUnit {
     type Err;

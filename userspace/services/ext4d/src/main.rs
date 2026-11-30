@@ -1,23 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `EXT4D.ELF`: a read-only ext4 volume served in ring 3.
-//!
-//! The parser (`azos_ext4`) reads an untrusted image, so it runs here, in a
-//! row of its own whose whole authority is three grants: `READ` on the one
-//! partition it serves (`block.part.<n>`, read through the io_ring's block
-//! entries), its endpoint (`endpoint.ext4`, `READ` to serve and `WRITE` with
-//! `transfer` to lend each open file a right of its own) and the region it
-//! shares with the kernel (`MemObj fs.share`), where names and data cross.
-//! The kernel mounts the volume through `azos_fs::endpoint::EndpointFs`, so a
-//! client of the mount cannot tell it from a volume the kernel parses.
-//!
-//! The protocol is `service.rs`, pure and host-tested
-//! (`tests/host/ext4-tests`); this file is the host it runs in: the block
-//! source and the calls.
-//!
-//! A volume it will not serve (no partition granted, a refused mount) ends
-//! the task with code 0 and the reason on the console: the verdict is final,
-//! so nothing restarts it. A panic is a failure, and its row restarts it.
+//! A volume it will not serve ends with code 0. The verdict is final, so nothing restarts it. A panic is a failure, and its row restarts it.
 
 #![no_std]
 #![no_main]
@@ -38,17 +22,13 @@ fn log(line: &[u8]) {
     let _ = sys::console_write(sys::STDOUT, line);
 }
 
-/// Bytes of one cached metadata window (the largest block the parser reads).
 const WINDOW: usize = azos_ext4::MAX_BLOCK;
-/// Windows kept: the superblock, a descriptor block, inode table blocks and
-/// the directory being walked.
+/// Superblock, a descriptor block, inode table blocks, and the directory being walked.
 const WINDOWS: usize = 16;
 const SECTOR: u64 = 512;
-/// How long one block entry may take before the read fails: Kconfig
-/// `FS_EXT4_RING3_REPLY_MS`, the kernel's wait for one answer.
+/// The kernel's wait for one answer (`FS_EXT4_RING3_REPLY_MS`).
 const BLOCK_WAIT_MS: u64 = azos_limits::FS_EXT4_RING3_REPLY_MS as u64;
 
-/// The partition through the io_ring.
 struct Dev {
     ring: sys::ring::Ring,
     badge: u32,
@@ -56,8 +36,7 @@ struct Dev {
     tag: u64,
 }
 
-/// The partition, metadata through a small cache. File data is not kept:
-/// the kernel's page cache holds what a client read.
+/// File data is not kept. The kernel's page cache holds what a client read.
 struct Disk {
     dev: Dev,
     cache: [(u64, u64); WINDOWS],
@@ -66,7 +45,6 @@ struct Disk {
 }
 
 impl Dev {
-    /// Read whole sectors at `sector` into `buf` (at most the ring's data window).
     fn sectors(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), IoError> {
         let sector = u32::try_from(sector).map_err(|_| IoError)?;
         if buf.len() > self.ring.data_len() {
@@ -104,7 +82,6 @@ impl Dev {
         Ok(())
     }
 
-    /// `buf` from byte `off`, through sector-aligned reads.
     fn raw(&mut self, off: u64, buf: &mut [u8]) -> Result<(), IoError> {
         let end = off.checked_add(buf.len() as u64).ok_or(IoError)?;
         if end > self.bytes {
@@ -144,8 +121,7 @@ impl BlockSource for Disk {
             None => {
                 let s = (0..WINDOWS).min_by_key(|&i| self.cache[i].1).unwrap_or(0);
                 let n = (self.dev.bytes - base).min(WINDOW as u64) as usize;
-                // The slot names nothing while it is read: a failed read
-                // leaves no window that claims the bytes.
+                // The slot names nothing while it is read, so a failed read claims nothing.
                 self.cache[s] = (0, 0);
                 self.dev.raw(base, &mut self.data[s][..n])?;
                 s
@@ -165,7 +141,6 @@ impl BlockSource for Disk {
     }
 }
 
-/// The region and the endpoint, as the service needs them.
 struct Kernel {
     region: &'static mut [u8],
     /// `READ` + the lendable call right on `endpoint.ext4`.
@@ -177,20 +152,17 @@ impl Host for Kernel {
         self.region
     }
     fn derive(&mut self, badge: u32) -> Option<u32> {
-        // The server's copy keeps `DELEGATE`, which lending it needs; the
-        // opener gets the call right alone (`NODE_RIGHTS`).
+        // The server's copy keeps `DELEGATE`, which lending needs. The opener gets the call right alone (`NODE_RIGHTS`).
         let rights = CapPerms::WRITE.union(CapPerms::DELEGATE);
         sys::caps::derive_with(&self.source, rights, badge, 0, &[]).ok().map(sys::Cap::into_raw)
     }
     fn revoke(&mut self, handle: u32) -> bool {
-        // The replacement handle is not wanted: the drop closes it (or the
-        // old one, when the revoke failed).
+        // The replacement handle is not wanted. Drop closes it, or the old one when revoke failed.
         let Some(mut h) = sys::Cap::<sys::targets::Endpoint>::from_raw(handle) else { return false };
         sys::caps::revoke(&mut h).is_ok()
     }
     fn incarnation(&mut self) -> u32 {
-        // The clock in milliseconds: a restart comes later than the last
-        // open of the run before it was numbered from its own start.
+        // Clock in milliseconds: a restart comes later than the last open of the run before, which was numbered from its own start.
         (sys::vdso_now_ns() / 1_000_000) as u32
     }
     fn call_steps(&mut self) -> u32 {
@@ -223,7 +195,7 @@ fn map_share() -> Option<&'static mut [u8]> {
     Some(unsafe { core::slice::from_raw_parts_mut(va as *mut u8, pages * sys::PAGE_SIZE) })
 }
 
-/// The metadata windows and the service: statics, past the stack.
+/// Statics, past the stack.
 static WINDOWS_MEM: sys::Lock<[[u8; WINDOW]; WINDOWS]> = sys::Lock::new([[0; WINDOW]; WINDOWS]);
 static SERVICE: sys::Lock<Option<Service<Disk, Kernel>>> = sys::Lock::new(None);
 
@@ -275,7 +247,6 @@ fn main() -> ! {
     Server::calls_only(Calls).run(&mut Fs(svc))
 }
 
-/// `[EXT4D] refused: <reason>`.
 fn refusal(out: &mut [u8; 96], e: azos_ext4::MountError) -> usize {
     use azos_ext4::MountError as M;
     let why: &[u8] = match e {

@@ -1,34 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The class driver: from a claimed HID interface to a stream of evdev events.
-//!
-//! [`HidClass`] is both halves of a class driver. As a [`UsbClass`] it is what
-//! the USB core calls: `attach` records the claim of an interface of class 3
-//! and `detach` lets it go. It does nothing more there, because the core holds
-//! itself mutably while it calls (a driver cannot open a pipe from `attach`).
-//! The work is [`HidClass::poll`], which the owner calls after every
-//! `Usb::service`, with the core: for each claimed interface it
-//!
-//! 1. **authorizes** the device ([`crate::authorize`]) and records the decision;
-//! 2. opens the control pipe and reads the interface's **report descriptor**
-//!    (`GET_DESCRIPTOR(Report)`, the length of the answer is the length of the
-//!    descriptor), which [`Layout::parse`] turns into controls. If the device
-//!    does not answer, or the answer is not a descriptor, and the interface is
-//!    a boot keyboard or mouse, the driver asks the device for the **boot
-//!    protocol** (`SET_PROTOCOL(0)`) and reads its reports with the layout of
-//!    appendix B ([`crate::boot`]);
-//! 3. sends `SET_IDLE(0)`: a keyboard sends a report when something changes
-//!    and not on a timer;
-//! 4. closes the control pipe, opens the interrupt IN endpoint's and keeps
-//!    [`IN_DEPTH`] transfers queued on it, decoding every completed one into
-//!    events for the [`Sink`] and queueing the buffer again.
-//!
-//! Everything it touches in the device it reaches through its claim, as an
-//! `UsbDevice` (`Usb::session`): the same calls a ring-3 placement makes over
-//! an endpoint. Data moves through the pipes' rings, in one DMA page per
-//! interface that the driver allocates from the controller's memory, so the
-//! interrupt endpoint costs no call per report. A USB keyboard repeats nothing
-//! in hardware: the driver repeats the last key held ([`Repeat`]).
+//! HID interfaces to evdev events. `attach` only records the claim: the core is borrowed, so pipes open in [`HidClass::poll`].
+//! `SET_IDLE(0)` asks for a report on change, not on a timer. A keyboard repeats nothing in hardware.
 
 use azos_devif::outcome::{NO_RESOURCE, OK, UNSUPPORTED};
 use azos_devif::Out;
@@ -49,8 +22,7 @@ use crate::report::Layout;
 pub const MAX_BINDS: usize = azos_limits::USB_HID_MAX_IFACES as usize;
 /// Interrupt transfers kept queued per interface.
 pub const IN_DEPTH: usize = if PIPE_DEPTH < 4 { PIPE_DEPTH } else { 4 };
-/// Bytes of the interface's DMA page that the control transfers use (a report
-/// descriptor larger than this is not read).
+/// Bytes of the DMA page the control transfers use. A longer report descriptor is not read.
 pub const DESC_MAX: usize = 2048;
 /// Bytes of one interrupt transfer's buffer: the largest packet served.
 pub const SLICE: usize = 256;
@@ -70,18 +42,13 @@ const DT_REPORT: u16 = 0x22;
 /// `GET_DESCRIPTOR` to an interface.
 const RT_GET_INTERFACE: u8 = 0x81;
 
-/// Where input events go. `dev` is the interface's index in the driver's
-/// table, stable from `attach` to `gone`.
+/// `dev` is the interface's index in the driver's table, stable from `attach` to `gone`.
 pub trait Sink {
-    /// One event: `(type, code, value)` as every input producer emits it.
     fn event(&mut self, dev: u8, ty: u16, code: u16, value: u32);
-    /// The interface is gone: whatever the sink keeps for `dev` (modifier
-    /// state) is stale. Every key and button still down was released by an
-    /// event before this call.
+    /// Whatever the sink keeps for `dev` is stale. Keys and buttons still down were released before this call.
     fn gone(&mut self, dev: u8);
 }
 
-/// Where an interface is in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Free,
@@ -93,15 +60,12 @@ pub enum State {
     Protocol,
     /// `SET_IDLE` was sent.
     Idle,
-    /// Reports are flowing.
     Running,
     /// The policy refused the device.
     Refused,
-    /// The interface has nothing a keyboard or a mouse reports (a vendor
-    /// collection, a gamepad): left alone.
+    /// Nothing a keyboard or a mouse reports (a vendor collection, a gamepad): left alone.
     Ignored,
-    /// The device did not answer as a HID device must, or a transfer failed
-    /// for good.
+    /// The device did not answer as a HID device must, or a transfer failed for good.
     Failed,
     /// The core let the claim go; the buffer and the keys are owed.
     Gone,
@@ -157,8 +121,7 @@ impl<'q> Bind<'q> {
     }
 }
 
-/// Close `end` the way a pipe's owner must: its completions are drained before
-/// the rings can be taken again.
+/// Drain completions before the rings can be taken again.
 fn drop_end(end: &mut Option<PipeEnd<'_>>) {
     if let Some(e) = end.as_mut() {
         while e.cq.pop().is_some() {}
@@ -188,24 +151,20 @@ impl<'q> HidClass<'q> {
         Match::interface_class(CLASS_HID)
     }
 
-    /// The state of interface slot `ix`.
     pub fn state(&self, ix: usize) -> State {
         self.binds[ix].state
     }
 
-    /// Some interface is being set up, is delivering reports or is owed a
-    /// clean-up: the owner has a reason to run [`HidClass::poll`] soon.
+    /// Some interface is being set up, is delivering reports, or still owes a clean-up.
     pub fn active(&self) -> bool {
         self.binds.iter().any(|b| !matches!(b.state, State::Free | State::Refused | State::Ignored))
     }
 
-    /// Interfaces whose reports are flowing.
     pub fn running(&self) -> usize {
         self.binds.iter().filter(|b| b.state == State::Running).count()
     }
 
-    /// One turn, after `usb.service`: advance every interface, decode what its
-    /// endpoint delivered, repeat the key held. `now_ms` is a monotonic clock.
+    /// One turn after `usb.service`. `now_ms` is a monotonic clock.
     pub fn poll<H: Host<'q>>(&mut self, usb: &mut H, now_ms: u64, sink: &mut dyn Sink) {
         for ix in 0..MAX_BINDS {
             self.step(ix, usb, now_ms, sink);
@@ -218,8 +177,7 @@ impl<'q> HidClass<'q> {
         let dev = ix as u8;
         match b.state {
             State::Free | State::Refused | State::Ignored => {}
-            // Failed in a helper that could not close what it had (a submission the
-            // ring refused): the pipes and the page go back now.
+            // A helper left the pipes or the page open (the ring refused a submission).
             State::Failed => {
                 if b.ctl.is_some() || b.intr.is_some() || b.buf.is_some() {
                     abandon(usb, b, State::Failed);
@@ -298,8 +256,7 @@ impl<'q> HidClass<'q> {
                         None => ignore(usb, b),
                     },
                     None => {
-                        // A stall or a failed transfer is the device's; a descriptor it
-                        // sent that the parser rejects may be the parser's gap.
+                        // A stall or a failed transfer is the device's. A descriptor the parser rejects may be the parser's gap.
                         if !answered {
                             charge(usb, b);
                         }
@@ -389,7 +346,6 @@ impl<'q> HidClass<'q> {
 /// HID's interface class.
 pub const CLASS_HID: u8 = 3;
 
-/// Every key and button down is released, the repeat stops, the sink forgets.
 fn release(b: &mut Bind<'_>, dev: u8, sink: &mut dyn Sink) {
     let Bind { dec, rep, .. } = b;
     dec.release_all(|ty, code, value| sink.event(dev, ty, code, value));
@@ -429,7 +385,6 @@ fn send_idle(b: &mut Bind<'_>, now_ms: u64) {
     b.since_ms = now_ms;
 }
 
-/// Open pipe `ep` of `claim` and take its ends.
 fn open_pipe<'q, H: Host<'q>>(
     usb: &mut H,
     rings: &'q [PipeRings; MAX_PIPES],
@@ -457,8 +412,6 @@ fn close_pipe<'q, H: Host<'q>>(usb: &mut H, claim: Claim, end: &mut Option<PipeE
     drop_end(end);
 }
 
-/// Give back what the interface holds in the core and in memory (its pipes, its
-/// DMA page) and leave it in `state`: it will do nothing more until the device goes.
 fn abandon<'q, H: Host<'q>>(usb: &mut H, b: &mut Bind<'_>, state: State) {
     close_pipe(usb, b.claim, &mut b.ctl);
     close_pipe(usb, b.claim, &mut b.intr);
@@ -472,8 +425,7 @@ fn ignore<'q, H: Host<'q>>(usb: &mut H, b: &mut Bind<'_>) {
     abandon(usb, b, State::Ignored);
 }
 
-/// A strike against the port of a device that stalled or garbled a setup stage
-/// and is given up on.
+/// A strike against the port of a device that stalled or garbled a setup stage.
 fn charge<'q, H: Host<'q>>(usb: &mut H, b: &Bind<'_>) {
     let _ = usb.session(b.claim).misbehaved();
 }
@@ -482,7 +434,6 @@ fn fail<'q, H: Host<'q>>(usb: &mut H, b: &mut Bind<'_>) {
     abandon(usb, b, State::Failed);
 }
 
-/// The control pipe is done: open the interrupt IN endpoint and queue the first reports.
 fn start_reports<'q, H: Host<'q>>(
     usb: &mut H,
     rings: &'q [PipeRings; MAX_PIPES],
@@ -510,7 +461,6 @@ fn start_reports<'q, H: Host<'q>>(
     b.state = State::Running;
 }
 
-/// The address and max packet size of the interface's first interrupt IN endpoint.
 fn interrupt_in(s: &mut impl UsbDevice) -> Option<(u8, u16)> {
     let n = s.info(4);
     if n.code != OK {
@@ -545,8 +495,7 @@ impl UsbClass for HidClass<'_> {
     fn detach(&mut self, claim: u64) -> Out<u32> {
         let c = Claim(claim);
         if let Some(b) = self.binds.iter_mut().find(|b| b.state != State::Free && b.state != State::Gone && b.claim == c) {
-            // The core freed the device's pipes before it said so; the rings'
-            // ends go back so a later pipe can take them.
+            // The core already freed the pipes. The ring ends go back so a later pipe can take them.
             drop_end(&mut b.ctl);
             drop_end(&mut b.intr);
             b.state = State::Gone;

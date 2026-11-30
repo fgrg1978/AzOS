@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Descriptor sets of CDC devices, built byte by byte the way a gadget does.
+//! CDC descriptors, laid out the way a gadget sends them.
 
 use azos_usb_tests::devices::{device_desc, string_desc, DevRef, MockDev};
 
@@ -45,11 +45,8 @@ pub struct NetFn {
     pub segment: u16,
     /// The NCM descriptor's bmNetworkCapabilities (`None`: no NCM descriptor).
     pub ncm: Option<u8>,
-    /// The bulk endpoints are in setting 0 of the data interface (an old
-    /// device) rather than in setting 1.
+    /// Bulk endpoints sit in setting 0 of the data interface (an old device) rather than in setting 1.
     pub eps_in_alt0: bool,
-    /// Endpoint number of the bulk pair: IN is `0x80 | base`, OUT `base + 1`,
-    /// the notification endpoint `0x80 | (base + 2)`.
     pub base: u8,
     pub mps: u16,
 }
@@ -83,7 +80,6 @@ impl NetFn {
         self.base + 1
     }
 
-    /// The interface descriptors and what follows them.
     pub fn bytes(&self) -> Vec<u8> {
         let mut b = iface(self.comm, 0, 1, 2, self.sub);
         b.extend(cs(0, &[0x10, 0x01]));
@@ -122,7 +118,7 @@ pub struct AcmFn {
     /// bmCapabilities of the ACM descriptor (`None`: no ACM descriptor).
     pub caps: Option<u8>,
     pub base: u8,
-    /// The bulk pair is in setting 1 of the data interface; setting 0 has none.
+    /// The bulk pair is in setting 1 of the data interface. Setting 0 has none.
     pub alt: bool,
 }
 

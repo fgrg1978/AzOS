@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `socket_move_owner`: the owner stamp half of a `Cap<Socket>` move. The
-//! capability half and the hook that joins them are in
-//! `tests/host/syscall-tests/src/socket_move.rs`.
-
 use crate::socket::{self, OwnerMove, MAX_MCAST_GROUPS_PER_TASK, MAX_SOCKETS, MAX_SOCKETS_PER_TASK, SOCK_OWNER_KERNEL};
 use crate::{igmp, udp, wire, NET_SERIAL};
 
@@ -30,10 +26,6 @@ fn udp_of(owner: u32) -> i32 {
     fd
 }
 
-/// Only the owner's socket changes hands: a handle naming a socket its
-/// sender does not own (the index was taken again) moves nothing, nor does
-/// a free slot, and the kernel's stamp is never given or taken.
-///
 /// **Canary** `socket-move-any-owner-canary`: B hands A's socket to C.
 #[test]
 fn only_owners_hand_sockets_over() {
@@ -50,10 +42,6 @@ fn only_owners_hand_sockets_over() {
     assert_ne!(OwnerMove::Moved, socket::socket_move_owner(fd, B, C), "a free slot moved");
 }
 
-/// The receiver's quotas hold as at create and join: a receiver holding its
-/// share of sockets, or of groups, takes no more, and the socket stays the
-/// sender's.
-///
 /// **Canary** `socket-move-over-quota-canary`: the full receiver takes it.
 #[test]
 fn full_receiver_takes_no_socket() {
@@ -77,8 +65,6 @@ fn full_receiver_takes_no_socket() {
     assert_eq!(OwnerMove::Moved, socket::socket_move_owner(fd, A, B), "within both quotas");
 }
 
-/// Giving a socket back asks no quota (it was the owner's) and only the
-/// holder's socket goes back.
 #[test]
 fn give_back_asks_no_quota() {
     let _g = begin();

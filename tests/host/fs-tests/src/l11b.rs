@@ -1,51 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for storage L11 part B: FAT32 and tmpfs file data through the
-//! unified page cache (`crates/fs/src/vfs.rs`, "The page cache seam").
-//!
-//! The rows run the REAL `vfs.rs`, `fat32.rs`, `tmpfs.rs` and the REAL
-//! `FsPageBacking` + `fill_page`/`write_back_page` arithmetic; what stands in
-//! for the kernel is the object table: [`Cache`] below implements
-//! `PageCacheHooks` over boxed page buffers with the semantics of
-//! `azos_ipc::memobj`'s Paged objects (fill once from the file, clamp to the
-//! size the file has, dirty on write or through a writable mapping, write back
-//! through the backing, drop forgets). The object table's own rows are
-//! `crates/core/ipc/src/memobj.rs`'s tests; this file proves the file layer's
-//! half: what is routed through the cache, when it reaches the backend, and
-//! that nothing reads or discards the file's bytes behind it.
-//!
-//! Every row takes `serial()` and installs the cache for its own length only
-//! ([`Installed`]), so the rest of the suite (written before the cache) keeps
-//! running against none.
-//!
-//! Canaries (by hand; discriminates / does not / did not compile):
-//! * `cache_read` not asking the cache (`None` always): `a_second_read_is_served_from_the_cache`
-//!   and `a_mapping_and_read_see_the_same_page` red.
-//! * `cache_write` writing the backend (`None` always): `a_write_inside_the_file_stays_in_the_cache_until_fsync` red.
-//! * `fd_fsync_finish` / `vfs_fsync` without `page_cache_flush_file`: the same row red.
-//! * `cache_write`'s extension without the `page_cache_flush_file`: `an_extending_write_keeps_the_dirty_pages_before_it` red.
-//! * `fat32_sync_checked` without `page_cache_flush_fs`: `sync_and_unmount_write_the_pages_back` red.
-//! * `fat32_unmount` without the leading `page_cache_flush_fs`: the same row red.
-//! * `fat32_writeback_tick` without `page_cache_writeback_due`: the age, ratio and budget rows red.
-//! * `page_cache_writeback_due` ignoring the age (`aged` true): `the_flusher_waits_for_the_age` red.
-//! * `page_cache_throttle` without the budget test: `a_domain_over_its_budget_writes_back_its_own_files` red.
-//! * `vfs_unlink` / `vfs_truncate` / `vfs_rename` / `vfs_replace_file` / `vfs_content_stamp` / the O_TRUNC open without their cache call (FAT32's own `cache_forget` and rename flush removed with them): the matching `coherence_*` row red; `vfs_unlink` alone on tmpfs: `a_tmpfs_file_goes_through_the_cache` red.
-//! * `vfs_fsync` without `page_cache_flush_file`: the tmpfs row red (FAT32's fsync is a volume sync, which writes the pages itself); `fd_fsync_finish` the same through the split fsync.
-//! * `read_sector_with` retaining (`retain` ignored): `the_block_cache_does_not_keep_what_the_page_cache_filled` red.
-//! * `Fat32Fs::page_cached` / `TmpFs::page_cached` false: that backend's rows red.
-//! * `page_cache_writeback_due` ending the pass at the first failed file: `a_failing_file_does_not_starve_the_others` red.
-//! * `page_cache_throttle` dropping the failure (no `WB_FAILED`) or breaking at it: `a_throttle_that_cannot_write_a_file_back_goes_on_and_reports_it` red.
-//! * `dirty_note` matching the file only (the first dirtier's Domain): `pages_are_charged_to_the_domain_that_dirtied_them` red.
-//! * `cache_read` without the `handle_names` test: `a_read_only_stream_does_not_read_a_replaced_name_through_the_cache` red.
-//! * the double's `attach` clearing the pages on growth: `appends_write_through_and_do_not_refill_the_file` red.
-//! * `WB_FAILED` one flag for every filesystem: `a_write_back_failure_is_reported_by_its_own_filesystem` red.
-//! * `unlink_at` without its `cache_forget`s: `coherence_unlink_path_mkdir_and_rmdir` red.
-//! * `fat32_read` without its settle, `fat32_write` without its settle or its forget, `fat32_open(TRUNCATE)` without its forget: `coherence_the_direct_handle_api` red (four canaries).
-//! * Does NOT discriminate: the `page_cache_drop` after the `replace-in-place-canary` branch of `vfs_replace_file`
-//!   (the drop before it already empties the cache and the branch is raw; only a reader that refills the cache
-//!   in the middle of the replace could see the difference, and the host has no second thread there). Kept for that race.
-//!
-//! Wired into the suite by `mod l11b;` in `src/lib.rs` (the integrator's line; not on the front's branch).
+//! Does NOT discriminate: the `page_cache_drop` after the `replace-in-place-canary` branch of `vfs_replace_file`
+//! (the drop before it already empties the cache and the branch is raw; only a reader that refills the cache
+//! in the middle of the replace could see the difference, and the host has no second thread there). Kept for that race.
 
 #![cfg(test)]
 
@@ -60,8 +17,6 @@ use vfs::{FileSystem, FsErr, InodeKey, PageCacheHooks, O_APPEND, O_RDONLY, O_RDW
 
 use fat32::FAT32_FS as FAT;
 
-// ── The cache: what the kernel's object table is, on the host ───────────────
-
 struct CFile {
     fs: &'static dyn FileSystem,
     key: InodeKey,
@@ -75,19 +30,14 @@ struct Store {
     files: Vec<CFile>,
     page: usize,
     cap: usize,
-    /// `(domain, budget)`; a domain with no row has none.
     budgets: Vec<(u32, usize)>,
-    /// Pages filled from the backing since the install.
     fills: usize,
-    /// Pages written back since the install.
     written: usize,
-    /// Calls of `read`/`write` the cache answered.
     served: usize,
     /// Answer `None` to `read` and `write`: the cache cannot serve.
     decline: bool,
     /// Files whose `writeback` fails (the medium refuses them).
     fail: Vec<InodeKey>,
-    /// Calls of `writeback` since the install.
     writebacks: usize,
 }
 
@@ -111,11 +61,8 @@ fn same(f: &CFile, fs: &dyn FileSystem, key: &InodeKey) -> bool {
 }
 
 impl Store {
-    /// The file's slot, attached at `size`. What was dirty is written back at
-    /// the old size first. A SHORTER file is another object: the pages go. A
-    /// LONGER one keeps its pages except the one that held the old end, which
-    /// has zeros after it that are bytes now (the contract of
-    /// `PageCacheHooks::read`).
+    /// Attached at `size`. Dirty pages are written back at the old size first.
+    /// A shorter file drops its pages. A longer one keeps them except the old end page, whose trailing zeros are file bytes now (`PageCacheHooks::read`).
     fn attach(&mut self, fs: &'static dyn FileSystem, key: &InodeKey, size: u64) -> usize {
         if let Some(i) = self.files.iter().position(|f| same(f, fs, key)) {
             if self.files[i].size != size {
@@ -306,9 +253,7 @@ impl Drop for Installed {
     }
 }
 
-/// "A writable mapping": the page's own buffer, brought into the cache if it
-/// is not there. Writes through the pointer are the cache's page, and a page
-/// mapped writable counts as dirty, as `memobj` takes it.
+/// The page buffer, filled if absent. A writable mapping counts dirty, as `memobj` takes it.
 fn map_page(fs: &'static dyn FileSystem, key: &InodeKey, size: u64, idx: u64, write: bool) -> *mut u8 {
     let mut s = store();
     let i = s.attach(fs, key, size);
@@ -331,8 +276,6 @@ fn written() -> usize {
     store().written
 }
 
-// ── Helpers ─────────────────────────────────────────────────────────────────
-
 const GRANULES: [usize; 3] = [512, 1024, 4096];
 
 fn pat(len: usize, seed: u8) -> Vec<u8> {
@@ -343,8 +286,7 @@ fn name83(n: &[u8; 11]) -> [u8; 11] {
     *n
 }
 
-/// A fresh volume with `/fat/<name>` holding `data`, written the old way
-/// (the direct API: no cache involved in making the fixture).
+/// Written through the direct API, so the cache is not involved.
 fn volume_with(files: &[(&[u8; 11], &[u8])]) {
     vfs_open_close::fresh_volume();
     for (n, d) in files {
@@ -363,12 +305,11 @@ fn key(n: &[u8]) -> InodeKey {
     FAT.key_for(n).expect("an 8.3 name")
 }
 
-/// What the file holds ON THE VOLUME (the backend, never the cache).
+/// What the file holds on the volume, never the cache.
 fn on_volume(n: &[u8]) -> Vec<u8> {
     vfs_open_close::on_disk(n)
 }
 
-/// `len` bytes at `off` through the VFS (a fresh descriptor each time).
 fn vfs_read_at(p: &[u8], off: i64, len: usize) -> Vec<u8> {
     let mut t = vfs::ScratchFds::new();
     let fd = vfs::vfs_open(&mut t, p, O_RDONLY);
@@ -387,11 +328,6 @@ fn vfs_write_at(t: &mut vfs::ScratchFds, fd: i32, off: i64, d: &[u8]) -> i32 {
     vfs::vfs_write(t, fd, d.as_ptr(), d.len())
 }
 
-// ── Rows ────────────────────────────────────────────────────────────────────
-
-/// **Reads through the cache are the bytes of reads without it**, for every
-/// shape: whole file, from an offset, inside a sector, across sectors and
-/// pages, straddling the end, past the end, empty; at every page granule.
 #[test]
 fn reads_are_byte_identical_with_and_without_the_cache() {
     let _g = serial();
@@ -410,7 +346,6 @@ fn reads_are_byte_identical_with_and_without_the_cache() {
             let lo = (o as usize).min(want.len());
             assert_eq!(got, want[lo..(lo + l).min(want.len())], "{g}: ({o}, {l}) differs from the file");
         }
-        // And the same through a read-write descriptor (the generic streaming open).
         let mut t = vfs::ScratchFds::new();
         let fd = vfs::vfs_open(&mut t, &p, O_RDWR);
         assert!(fd >= 0);
@@ -421,9 +356,6 @@ fn reads_are_byte_identical_with_and_without_the_cache() {
     }
 }
 
-/// **The first read fills pages, the second is served from them** with no
-/// device read at all; the fills are one per page touched.
-///
 /// **Canary.** `cache_read` answering `None`: no page is ever filled.
 #[test]
 fn a_second_read_is_served_from_the_cache() {
@@ -441,11 +373,6 @@ fn a_second_read_is_served_from_the_cache() {
     assert_eq!(disk_stats().0, reads, "a hit reads the device not at all");
 }
 
-/// **File data the page cache filled is not kept again by the block cache.**
-/// A raw `read_at` (the cache's fill) of a cold file reaches the device every
-/// time with a cache installed, and is served from the block cache the second
-/// time without one: the metadata cache stays metadata.
-///
 /// **Canary.** `read_sector_with` installing the line whatever `retain`: the
 /// second raw read stops reaching the device.
 #[test]
@@ -471,10 +398,6 @@ fn the_block_cache_does_not_keep_what_the_page_cache_filled() {
     assert_eq!(disk_stats().0, r2, "without one it keeps the data, as before");
 }
 
-/// **A write inside the file dirties a page and stays in the cache until
-/// `fsync`**: the volume still has the old bytes, a read sees the new ones, and
-/// after the `fsync` the new bytes are on the volume and durable.
-///
 /// **Canaries.** `cache_write` answering `None`: the volume has the bytes at
 /// once. `fd_fsync_finish`/`vfs_fsync` without `page_cache_flush_file`: the
 /// volume never gets them.
@@ -499,14 +422,12 @@ fn a_write_inside_the_file_stays_in_the_cache_until_fsync() {
     assert_eq!(vfs::vfs_fsync(&mut t, fd), Ok(()));
     assert_eq!(dirty_pages(), 0);
     assert_eq!(on_volume(b"wr.bin"), want, "fsync wrote the page back");
-    // The split fsync an RT-safe table uses (`fd_fsync_begin`/`finish`).
     assert_eq!(vfs_write_at(&mut t, fd, 2000, b"split"), 5);
     want[2000..2005].copy_from_slice(b"split");
     assert_eq!(on_volume(b"wr.bin")[2000..2005], old[2000..2005], "still only in the cache");
     let work = vfs::fd_fsync_begin(&t, fd).expect("lend");
     assert_eq!(vfs::fd_fsync_finish(work), Ok(()));
     assert_eq!(on_volume(b"wr.bin"), want, "the split fsync wrote it back too");
-    // Durable: the image a power cut leaves has it.
     fat32::fat32_unmount(fat32::Volume::assume_mounted()).unwrap();
     let img = disk_durable_image();
     fs_test_drivers::disk_load(img);
@@ -515,11 +436,6 @@ fn a_write_inside_the_file_stays_in_the_cache_until_fsync() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **A mapping and `read()` see one page.** A byte written through the page's
-/// buffer (a writable mapping) is what `read()` returns, with nothing written
-/// to the volume; a byte written with `write()` is in the buffer the mapping
-/// sees; the mapped write is dirty, so `fsync` carries it to the volume.
-///
 /// **Canary.** `cache_read` answering `None`: `read()` returns the volume's
 /// bytes, the mapped write is not seen.
 #[test]
@@ -541,7 +457,6 @@ fn a_mapping_and_read_see_the_same_page() {
     assert_eq!(got[3], 0xAB, "read() sees the mapped write");
     assert_eq!(got[1000], 0xCD);
     assert_eq!(on_volume(b"map.bin"), old, "nothing reached the volume");
-    // And the other way.
     let mut t = vfs::ScratchFds::new();
     let fd = vfs::vfs_open(&mut t, &p, O_RDWR);
     assert_eq!(vfs_write_at(&mut t, fd, 1024 + 10, b"xyz"), 3);
@@ -552,11 +467,6 @@ fn a_mapping_and_read_see_the_same_page() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **A write that reaches past the end takes the backend's ordered path** and
-/// the page that held the old end is not served stale: the bytes after the old
-/// end, which the cache filled as zeros, are the appended bytes now (the cache
-/// re-attaches the file at the length it is told).
-///
 /// **Canary.** The double's `attach` keeping its pages at a new length: the
 /// straddling page still reads zeros where the append went (a cache that did
 /// not re-attach would fail this row the same way).
@@ -579,17 +489,12 @@ fn an_extending_write_takes_the_ordered_path_and_the_old_end_page_is_not_served_
     assert_eq!(on_volume(b"app.bin"), want, "the append is on the volume (the ordered path), not in the cache");
     assert_eq!(dirty_pages(), 0, "an extension dirties nothing");
     assert_eq!(vfs_read_at(&p, 0, 2400), want, "the old-end page was forgotten, not served stale");
-    // A second one, through the same descriptor.
     assert_eq!(vfs::vfs_write(&mut t, fd, add.as_ptr(), add.len()), 900);
     want.extend_from_slice(&add);
     assert_eq!(vfs_read_at(&p, 0, 3300), want);
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **An extension writes the file's dirty pages first.** A page dirtied inside
-/// the file, then an append: the volume has both, and the dirty page is not
-/// written back later over the extended file.
-///
 /// **Canary.** `cache_write`'s extension without `page_cache_flush_file`: the
 /// dirtied bytes are lost with the dropped page.
 #[test]
@@ -613,12 +518,6 @@ fn an_extending_write_keeps_the_dirty_pages_before_it() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **The FAT32 power-loss order holds with the cache in front**: a dirty
-/// overwrite and an extension, then `fsync`; every state a cut leaves (every
-/// prefix of epochs and every subset of the writes of one) mounts, has no
-/// journal record left, a chain that is sound and covers the size, and a file
-/// that is the old one or the extended one: never the entry over bytes that
-/// did not reach the medium.
 #[test]
 fn the_fat32_power_loss_order_holds_with_the_cache() {
     let _g = serial();
@@ -671,11 +570,8 @@ fn the_fat32_power_loss_order_holds_with_the_cache() {
             assert_eq!(fat32::fat32_mount(), Ok(()), "epoch {k} subset {mask:#b} must mount");
             let got = on_volume(b"cut.bin");
             assert!(got.len() == OLD || got.len() == OLD + ADD, "epoch {k} {mask:#b}: size {}", got.len());
-            // Bytes past the old end are the appended ones or nothing: never
-            // another file's.
             assert_eq!(got[OLD.min(got.len())..], new_file[OLD.min(got.len())..got.len()],
                 "epoch {k} subset {mask:#b}: bytes past the old end are not the appended ones");
-            // The overwritten range is old or new, byte by byte.
             for i in 0..OLD {
                 assert!(got[i] == old[i] || got[i] == new_file[i], "epoch {k} {mask:#b}: byte {i}");
             }
@@ -688,16 +584,11 @@ fn the_fat32_power_loss_order_holds_with_the_cache() {
         }
     }
     assert!(states > epochs.len(), "no subset beyond the prefix cuts was checked");
-    // The last prefix is the whole operation: the extended file.
     super::swap_medium(base);
     assert_eq!(fat32::fat32_mount(), Ok(()));
     assert_eq!(on_volume(b"cut.bin"), new_file);
 }
 
-/// **`sync` and unmount write the cached pages back**, and the unmount does it
-/// before the clean flag: a volume remounted after an unmount is clean and has
-/// the data.
-///
 /// **Canaries.** `fat32_sync_checked` without `page_cache_flush_fs`: the
 /// durable image after `fat32_sync` lacks the data. `fat32_unmount` without
 /// the leading `page_cache_flush_fs`: the clean volume lacks it.
@@ -722,7 +613,6 @@ fn sync_and_unmount_write_the_pages_back() {
     assert_eq!(on_volume(b"sync.bin"), want, "durable after the volume sync");
     vfs::vfs_close(&mut t, fd);
 
-    // Unmount with a dirty page.
     let mut t = vfs::ScratchFds::new();
     let fd = vfs::vfs_open(&mut t, &p, O_RDWR);
     assert_eq!(vfs_write_at(&mut t, fd, 2000, b"unmounted"), 9);
@@ -737,10 +627,6 @@ fn sync_and_unmount_write_the_pages_back() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **The flusher waits for the age.** A dirty page is not written before
-/// `FS_WRITEBACK_MAX_AGE_MS` has passed since it was dirtied, and is at it; the
-/// tick that wrote it flushes the block cache too (the volume has it).
-///
 /// **Canaries.** `fat32_writeback_tick` without `page_cache_writeback_due`:
 /// never written. `page_cache_writeback_due` ignoring the age: written at once.
 #[test]
@@ -768,10 +654,6 @@ fn the_flusher_waits_for_the_age() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **Over the dirty share the oldest files go first**, without waiting for the
-/// age; under it nothing is written. The writer that crosses the share wakes
-/// the flusher.
-///
 /// **Canary.** `over_watermark` always false: the second tick writes nothing.
 #[test]
 fn over_the_watermark_the_oldest_file_is_written_back() {
@@ -800,9 +682,6 @@ fn over_the_watermark_the_oldest_file_is_written_back() {
     vfs::vfs_close(&mut t, b);
 }
 
-/// **A Domain over its budget writes back its own files before its write
-/// returns**, oldest first; another Domain's dirty file is left alone.
-///
 /// **Canary.** `page_cache_throttle` without the budget test: nothing is
 /// written back by the writer.
 #[test]
@@ -837,10 +716,7 @@ fn a_domain_over_its_budget_writes_back_its_own_files() {
     for fd in [a, b, c] { vfs::vfs_close(&mut t, fd); }
 }
 
-/// A volume with `/fat/<n>` of 3000 bytes (`seed`), a cache installed, and
-/// byte 10 of the file written through the cache: a dirty page, nothing else
-/// settled. The fixture of the `coherence_*` rows: one operation each, so no
-/// other call can make the page durable first.
+/// One dirty page, nothing else settled, so a later call cannot have made it durable first.
 fn dirty_fixture(n83: &[u8; 11], seed: u8) -> (Installed, vfs::ScratchFds, i32, Vec<u8>) {
     volume_with(&[(n83, &pat(3000, seed))]);
     let c = install(1024, 64);
@@ -856,8 +732,6 @@ fn dirty_fixture(n83: &[u8; 11], seed: u8) -> (Installed, vfs::ScratchFds, i32, 
     (c, t, fd, want)
 }
 
-/// **A truncate keeps the dirty bytes of the head it keeps.**
-///
 /// **Canary.** `vfs_truncate` without its flush.
 #[test]
 fn coherence_truncate() {
@@ -870,9 +744,6 @@ fn coherence_truncate() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **An unlinked file stays gone**: the dirty page is not written back into a
-/// file that is not there (`write_at` creates), on FAT32 and on tmpfs.
-///
 /// **Canary.** `vfs_unlink` without its drops AND `unlink_at` without
 /// `cache_forget` (FAT32 has the second layer); tmpfs, which has only the
 /// first, goes red in `a_tmpfs_file_goes_through_the_cache`.
@@ -887,8 +758,6 @@ fn coherence_unlink() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **A rename carries the dirty bytes with the file.**
-///
 /// **Canary.** `vfs_rename` and `rename_at` without their flush of the source.
 #[test]
 fn coherence_rename() {
@@ -901,9 +770,6 @@ fn coherence_rename() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **A replace discards the old pages**: the new file is served, and nothing is
-/// written back over it.
-///
 /// **Canary.** `vfs_replace_file` without its drops AND `rename_at` without
 /// `cache_forget(new_name83)`.
 #[test]
@@ -921,9 +787,6 @@ fn coherence_replace() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **A content stamp names bytes that are on the backend**: the dirty page is
-/// written before the stamp is given.
-///
 /// **Canary.** `vfs_content_stamp` without its flush.
 #[test]
 fn coherence_content_stamp() {
@@ -934,8 +797,6 @@ fn coherence_content_stamp() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **An `O_TRUNC` open does not bring the old dirty bytes back.**
-///
 /// **Canary.** The `O_TRUNC` open without its drop.
 #[test]
 fn coherence_open_truncate() {
@@ -950,11 +811,6 @@ fn coherence_open_truncate() {
     vfs::vfs_close(&mut t, o);
 }
 
-/// **A whole-file change made through the direct API is not hidden by the
-/// cache**: a file cached and dirty, then replaced by `write_file_at_in`,
-/// read back through the VFS, is the new file, and the old dirty page is not
-/// written over it.
-///
 /// **Canary.** `write_file_journaled` without `cache_forget`: the read returns
 /// the old page.
 #[test]
@@ -974,9 +830,6 @@ fn coherence_the_direct_api_replaces_a_cached_file() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **A cache that cannot serve a file leaves the backend path as it was**: reads
-/// and writes come out the same, and what the cache holds dirty is on the
-/// volume before the backend is read.
 #[test]
 fn a_declining_cache_falls_back_to_the_backend() {
     let _g = serial();
@@ -999,10 +852,6 @@ fn a_declining_cache_falls_back_to_the_backend() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **A failed write-back keeps the page dirty and is reported**; the retry
-/// succeeds and the bytes arrive. (Write-through, where `write_at` meets the
-/// device: with the block cache in write-back mode a page is handed to it
-/// whole and a device failure surfaces at the flush, below.)
 #[test]
 fn a_failed_write_back_keeps_the_page_dirty() {
     let _g = serial();
@@ -1026,8 +875,7 @@ fn a_failed_write_back_keeps_the_page_dirty() {
         assert_eq!(dirty_pages(), 0);
         assert_eq!(on_volume(b"fail.bin"), want);
     }
-    // Write-back: the page reaches the block cache, the flush fails, and the
-    // verdict is the fsync's; a retry flushes.
+    // Write-back mode: the page reaches the block cache and the failure shows up at the flush.
     assert_eq!(vfs_write_at(&mut t, fd, 100, b"again"), 5);
     want[100..105].copy_from_slice(b"again");
     fs_test_drivers::disk_flush_mode(fs_test_drivers::FlushMode::Io);
@@ -1039,10 +887,6 @@ fn a_failed_write_back_keeps_the_page_dirty() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **tmpfs files go through the cache too**: a write inside the file is in the
-/// cache and not in tmpfs until the flusher or an `fsync`, a read sees it, a
-/// mapping shares the page, and an append takes tmpfs's own path.
-///
 /// **Canary.** `TmpFs::page_cached` false: the write is in tmpfs at once.
 #[test]
 fn a_tmpfs_file_goes_through_the_cache() {
@@ -1062,7 +906,6 @@ fn a_tmpfs_file_goes_through_the_cache() {
     let mut want = base.clone();
     want[1100..1112].copy_from_slice(b"in the cache");
     assert_eq!(vfs_read_at(b"/tmp/cached", 0, 3000), want);
-    // The mapping and read() share the page.
     let fs: &'static dyn FileSystem = &tmpfs::TMPFS_TMP;
     let k = tmpfs::TMPFS_TMP.key_for(b"cached").unwrap();
     let page = map_page(fs, &k, 3000, 1, true);
@@ -1075,25 +918,20 @@ fn a_tmpfs_file_goes_through_the_cache() {
     assert_eq!(tmpfs_h::read(b"cached", &mut raw), Ok(3000));
     want[1524] = 0xEE;
     assert_eq!(raw, want, "fsync wrote the pages into tmpfs");
-    // The split fsync reaches tmpfs's pages too.
     assert_eq!(vfs_write_at(&mut t, fd, 2900, b"split"), 5);
     want[2900..2905].copy_from_slice(b"split");
     let work = vfs::fd_fsync_begin(&t, fd).expect("lend");
     assert_eq!(vfs::fd_fsync_finish(work), Ok(()));
     assert_eq!(tmpfs_h::read(b"cached", &mut raw), Ok(3000));
     assert_eq!(raw, want, "the split fsync wrote them too");
-    // unlink: gone for good, whatever the flusher does after.
     assert_eq!(vfs_write_at(&mut t, fd, 5, b"late"), 4);
     assert_eq!(vfs::vfs_unlink(b"/tmp/cached"), Ok(()));
     fat32::fat32_writeback_tick(NOW.load(Ordering::SeqCst) + 100_000);
     assert_eq!(tmpfs_h::size(b"cached"), None, "a write-back must not create the file again");
-    // The descriptor held the file open: it ends with it, and the name made
-    // again is another file.
     vfs::vfs_close(&mut t, fd);
     tmpfs_h::write(b"cached", &want).unwrap();
     let fd = vfs::vfs_open(&mut t, b"/tmp/cached", O_RDWR);
     assert!(fd >= 0);
-    // An append is tmpfs's own.
     let end = vfs::vfs_lseek(&mut t, fd, 0, vfs::SEEK_END);
     assert_eq!(end, 3000);
     assert_eq!(vfs::vfs_write(&mut t, fd, b"++".as_ptr(), 2), 2);
@@ -1103,15 +941,10 @@ fn a_tmpfs_file_goes_through_the_cache() {
     vfs_p2::clear_tmpfs();
 }
 
-/// A tmpfs file open through `fd`: its key, as the descriptor holds it.
 fn fd_key<const N: usize>(t: &vfs::FdTableN<N>, fd: i32) -> InodeKey {
     vfs::fd_file_backing(t, fd).expect("a file descriptor").0.key
 }
 
-/// **A tmpfs file kept open after its name goes keeps its cached pages**: they
-/// are the file's, whatever the name does. A write inside the file, the file
-/// unlinked by another handle, and the descriptor reads the new bytes.
-///
 /// **Canary.** `vfs_unlink` without `forget_name`'s `keys_follow_file` test:
 /// the unlink drops the dirty page and the descriptor reads the old bytes.
 #[test]
@@ -1133,7 +966,6 @@ fn an_unlinked_open_file_keeps_its_dirty_pages() {
     let mut b = [0u8; 9];
     assert_eq!(vfs::vfs_read(&mut t, fd, b.as_mut_ptr(), 9), 9);
     assert_eq!(&b, b"new bytes");
-    // The same for a file renamed over.
     tmpfs_h::write(b"p", &base).unwrap();
     tmpfs_h::write(b"q", b"replacement").unwrap();
     let fd2 = vfs::vfs_open(&mut t, b"/tmp/p", O_RDWR);
@@ -1148,10 +980,6 @@ fn an_unlinked_open_file_keeps_its_dirty_pages() {
     vfs_p2::clear_tmpfs();
 }
 
-/// **A mapped tmpfs file survives its unlink and its rename**: the page the
-/// mapping dirtied is still the file's, and the descriptor and a later fsync
-/// see it.
-///
 /// **Canary.** As above, with the rename's `forget_name` for the source.
 #[test]
 fn a_mapped_tmpfs_file_survives_unlink_and_rename() {
@@ -1175,7 +1003,6 @@ fn a_mapped_tmpfs_file_survives_unlink_and_rename() {
     assert_eq!(tmpfs_h::read(b"n", &mut raw), Ok(3000));
     assert_eq!(raw[at as usize], 0xEE);
     assert_eq!(vfs_read_at(b"/tmp/n", at, 1)[0], 0xEE);
-    // Mapped and dirtied again, the file unlinked: the page is still its own.
     let page = map_page(fs, &k, 3000, 1, true);
     // SAFETY: as above.
     unsafe { *page.add(11) = 0xDD; }
@@ -1190,11 +1017,6 @@ fn a_mapped_tmpfs_file_survives_unlink_and_rename() {
     vfs_p2::clear_tmpfs();
 }
 
-/// **A destroyed tmpfs file leaves no dirty page behind**: the last close of an
-/// unlinked file, and the eviction of a closed one, discard its cached pages
-/// without a write-back, so no slot or frame is held for ever and no later
-/// fsync or sync reports an error that is not theirs.
-///
 /// **Canary.** `inode_free` without the drop of a destroyed file's pages (the
 /// first half), `dirty_flush` / `drop_dead_files` without the gone-file test
 /// (the second): a dirty page stays and the sync answers `Io`.
@@ -1207,7 +1029,6 @@ fn a_destroyed_tmpfs_file_takes_its_dirty_pages_with_it() {
     let fs: &'static dyn FileSystem = &tmpfs::TMPFS_TMP;
     let mut t = vfs::ScratchFds::new();
 
-    // Unlinked, written inside its size, closed.
     tmpfs_h::write(b"u", &pat(3000, 9)).unwrap();
     let fd = vfs::vfs_open(&mut t, b"/tmp/u", O_RDWR);
     assert_eq!(vfs_write_at(&mut t, fd, 0, b"dirty"), 5);
@@ -1217,7 +1038,7 @@ fn a_destroyed_tmpfs_file_takes_its_dirty_pages_with_it() {
     assert_eq!(dirty_pages(), 0, "the last close took the pages of the file it destroyed");
     assert!(store().files.iter().all(|f| f.pages.is_empty()), "and its clean ones");
 
-    // Evicted: closed, overwritten inside, then a write that needs its room.
+    // Closed, then a write that needs its room: the closed file is evicted.
     tmpfs_h::write(b"e", &pat(3000, 11)).unwrap();
     let fd = vfs::vfs_open(&mut t, b"/tmp/e", O_RDWR);
     assert_eq!(vfs_write_at(&mut t, fd, 0, b"dirty"), 5);
@@ -1234,10 +1055,6 @@ fn a_destroyed_tmpfs_file_takes_its_dirty_pages_with_it() {
     vfs_p2::clear_tmpfs();
 }
 
-/// **The last unmap of an unlinked tmpfs file takes its cached pages**: a
-/// shared writable mapping dirtied one; the file goes with the last region and
-/// the page is dropped, not kept for a write-back that cannot happen.
-///
 /// **Canary.** `FsPageBacking::unpin` ignoring `released`'s answer.
 #[test]
 fn the_last_unmap_of_an_unlinked_file_drops_its_pages() {
@@ -1260,8 +1077,6 @@ fn the_last_unmap_of_an_unlinked_file_drops_its_pages() {
     vfs_p2::clear_tmpfs();
 }
 
-/// **With the cache removed every path is the backend's again**: a write is on
-/// the volume at once, and what the cache held dirty was written before.
 #[test]
 fn removing_the_cache_restores_the_backend_paths() {
     let _g = serial();
@@ -1286,13 +1101,6 @@ fn removing_the_cache_restores_the_backend_paths() {
     vfs::vfs_close(&mut t, fd);
 }
 
-// ── The reviewer's rows: failing files, handles, appends, direct API ──
-
-/// **A file whose write-back fails does not starve the files behind it.** Two
-/// files are old enough; the older one's write-back fails every time. The
-/// flusher leaves it tracked and writes the other one in the same pass; the
-/// failure is the next fsync's verdict, once.
-///
 /// **Canary.** `page_cache_writeback_due` ending the pass at the first failure
 /// (the `?` it had): B is never written.
 #[test]
@@ -1324,11 +1132,6 @@ fn a_failing_file_does_not_starve_the_others() {
     vfs::vfs_close(&mut t, b);
 }
 
-/// **A writer's throttle skips a file it cannot write back and reports it.**
-/// Domain 7 is over its budget and its oldest file fails: the next one is
-/// written, the write succeeded (it was buffered), and the failure is the next
-/// fsync's verdict.
-///
 /// **Canary.** `page_cache_throttle` breaking at the first failure, or
 /// dropping it (no `WB_FAILED`): B stays dirty / the fsync says `Ok`.
 #[test]
@@ -1357,12 +1160,6 @@ fn a_throttle_that_cannot_write_a_file_back_goes_on_and_reports_it() {
     vfs::vfs_close(&mut t, b);
 }
 
-/// **Two Domains writing one file are each charged their own pages.** Domain 7
-/// dirties a page, then Domain 8 two more of the same file: Domain 8 is over its
-/// budget of one page at the second, and the file (all three pages, a
-/// write-back is per file) goes back; Domain 7, at its budget, is not the one
-/// who paid.
-///
 /// **Canary.** `dirty_note` matching the file only (one entry, the first
 /// dirtier's Domain 7): Domain 8 is charged nothing and `written()` stays 0.
 #[test]
@@ -1390,12 +1187,6 @@ fn pages_are_charged_to_the_domain_that_dirtied_them() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **A read-only stream follows the name it opened when the name is replaced.**
-/// The stream's handle names the file it opened; once a replace put another
-/// file under the name, the read does not ask the cache (whose pages are the
-/// name's file now) and takes the stream's own path, which looks the name up
-/// again: the new file's bytes, as before the cache.
-///
 /// **Canary.** `cache_read` without the `handle_names` test: the cache serves
 /// the read (`served` rises).
 #[test]
@@ -1422,11 +1213,6 @@ fn a_read_only_stream_does_not_read_a_replaced_name_through_the_cache() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **Appends are written through and do not make the cache refill the file.**
-/// Twenty appends, each followed by a read of the whole file: the bytes are
-/// right every time, no page is ever dirty (nothing to charge or age), and the
-/// cache refills the one page that held the old end per append, not the file.
-///
 /// **Canary.** The double's `attach` clearing every page on growth (the
 /// contract of `PageCacheHooks::read` without its keep): `fills()` is about
 /// three times the bound.
@@ -1457,9 +1243,6 @@ fn appends_write_through_and_do_not_refill_the_file() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **`Fat32Fs::unlink` leaves no dirty page to create the file again**, and
-/// `fat32_mkdir` / `rmdir` over a cached file's name change nothing it holds.
-///
 /// **Canary.** `unlink_at` without its `cache_forget` (and
 /// `vfs_unlink` not involved: this is the direct API): the tick creates the
 /// file again.
@@ -1481,12 +1264,6 @@ fn coherence_unlink_path_mkdir_and_rmdir() {
     vfs::vfs_close(&mut t2, fd2);
 }
 
-/// **A direct handle on a cached file sees the VFS's bytes and is seen by the
-/// VFS**: a read through `fat32_read` returns the bytes a page dirtied AFTER
-/// the open holds, a `fat32_write` is not overwritten later by the old page and
-/// is what the next VFS read returns, and an open with `TRUNCATE` does not let
-/// the old dirty bytes come back.
-///
 /// **Canaries.** `fat32_read` without `settle_cache`: the first assert is red;
 /// `fat32_write` without its forget (or its settle): the VFS read (or the
 /// volume) is red; `fat32_open` without the `TRUNCATE` forget: the last assert
@@ -1514,8 +1291,6 @@ fn coherence_the_direct_handle_api() {
     assert_eq!(vfs_read_at(&path("DHA.BIN"), 0, 3000), want, "the VFS reads the direct write");
     assert_eq!(fat32::fat32_sync(), Ok(()));
     assert_eq!(on_volume(b"dha.bin"), want, "and nothing older is written over it");
-    // Dirty again, then a TRUNCATE open and nothing else: the file is empty
-    // and stays empty through the next sync.
     assert_eq!(vfs_write_at(&mut t, fd, 10, b"E"), 1);
     let o = fat32::fat32_open(vol, b"/DHA.BIN", of::WRITE | of::TRUNCATE).expect("open");
     assert_eq!(fat32::fat32_close(o), Ok(()));
@@ -1524,11 +1299,6 @@ fn coherence_the_direct_handle_api() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **A write-back failure is reported by an fsync of its own filesystem.** A
-/// FAT32 file fails its write-back in the flusher; an fsync of a tmpfs file
-/// (also paged) is `Ok` and does not take the verdict; the next FAT32 fsync
-/// does.
-///
 /// **Canary.** `WB_FAILED` one flag for every filesystem (or
 /// `page_cache_fsync` taking it without the `cached` gate): the tmpfs fsync
 /// answers `Io`, the FAT32 one `Ok`.

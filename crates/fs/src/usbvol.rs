@@ -1,50 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The removable volume (Kconfig `USB_STORAGE_VOLUME`): the FAT32 filesystem
-//! of a USB stick, mounted as a second volume beside `/fat`, never in its
-//! place.
-//!
-//! # One driver, two volumes
-//!
-//! The stick is a second [`fat32::Vol`] ([`USB`]), run by the same FAT32
-//! code as `/fat` ([`fat32::BOOT`]): every function of `fat32.rs` takes the
-//! volume it works on, and the volume holds the state (its lock, its sector
-//! cache, its open files, its journal) and its device. What differs is the
-//! device and the knobs:
-//!
-//! - the device: the [`Disk`] the kernel attaches (the stick's request queue),
-//!   and the stick's own partition table ([`azos_drv_api::partition::parse`]
-//!   at attach; the boot disk's published table is not the stick's);
-//! - write-through (no `FS_WRITEBACK`): a stick is pulled out without asking,
-//!   and a write that returned is then on it, not in a cache waiting for the
-//!   `fs-wb` task (which serves `/fat` alone, so this volume hands out no flush
-//!   tickets either: an `fsync` syncs inline);
-//! - a sector cache of its own size, Kconfig `USB_VOLUME_CACHE_KB` (the
-//!   same cache code as the boot disk's `FS_BLOCK_CACHE_KB` one);
-//! - no discard and no native FUA (the class driver has neither);
-//! - its own identity ([`crate::vfs::FS_TYPE_FAT32_REMOVABLE`],
-//!   [`crate::vfs::STAMP_FS_FAT32_REMOVABLE`]): the page cache, the write-back
-//!   failure bit and the spawn cache never take one volume's file for the
-//!   other's.
-//!
-//! # Life of a stick
-//!
-//! [`mount`] when the disk becomes ready (the kernel's `usb` glue, from a
-//! task of its own: the stick's I/O is served by the `usb` task, which must
-//! not wait for it). [`unplugged`] when it goes: from then on every device
-//! call fails at once, the mount is retired (`vfs_unmount`: the path names
-//! nothing, open descriptors on it fail their reads and writes) and the volume
-//! state is reset for the next stick; a command the disk held when it left
-//! already failed in the class driver. [`eject`] is the orderly way out (the
-//! power-off): the page cache and the volume written back, the volume marked
-//! clean, the stick's cache flushed (SYNCHRONIZE CACHE), then the same
-//! retirement.
-//!
-//! # Authority
-//!
-//! None here. Ring 3 reaches the mount the way it reaches `/fat`: beneath a
-//! `Cap<Dir>` tree the topology grants on the mount's path, read through the
-//! root tree, written only through a write tree on the mount.
+//! FAT32 on a USB stick (Kconfig `USB_STORAGE_VOLUME`), mounted beside `/fat`.
+//! Write-through: a stick is pulled without asking, so a completed write is on the medium. No flush tickets, no discard, no native FUA.
+//! Its own fs type and stamp, so the page cache never treats one volume's file as the other's.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -59,24 +17,20 @@ pub trait Disk: Sync {
     /// The medium's size in sectors (0 while there is no medium).
     fn sectors(&self) -> u64;
     fn read(&self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()>;
-    /// `preflush`: every write that completed before this one is durable
-    /// before it starts.
+    /// `preflush`: every write that completed before this one is durable before it starts.
     fn write(&self, sector: u64, count: u32, buf: &[u8], preflush: bool) -> Result<(), ()>;
     /// Every completed write durable (SYNCHRONIZE CACHE).
     fn flush(&self) -> Result<(), FlushError>;
 }
 
-/// The disk the volume is on: set by [`mount`], kept (it is the kernel's,
-/// `'static`) until the next one. [`GONE`] says whether it may be used.
+/// The kernel's disk, `'static`, from [`mount`] until the next one.
 static DISK: SpinLock<Option<&'static dyn Disk>> = SpinLock::new(None);
-/// The disk was unplugged: every device call fails without reaching it.
+/// Unplugged. Device calls fail without reaching the disk.
 static GONE: AtomicBool = AtomicBool::new(true);
-/// The stick's partition table, as [`mount`] read it.
 static TABLE: SpinLock<Option<Table>> = SpinLock::new(None);
-/// Where the volume is mounted, while [`STATE`] is [`MOUNTED`].
+/// Mount path while [`STATE`] is [`MOUNTED`].
 static AT: SpinLock<Option<MountPath>> = SpinLock::new(None);
-/// Who has the volume: [`mount`] and [`retire`] each claim it for the whole
-/// of their I/O (no lock is held across a device wait).
+/// Held across [`mount`] and [`retire`]. No lock is held across a device wait.
 static STATE: AtomicU8 = AtomicU8::new(IDLE);
 const IDLE: u8 = 0;
 const MOUNTING: u8 = 1;
@@ -100,7 +54,6 @@ impl MountPath {
     }
 }
 
-/// The disk, unless it is gone.
 fn disk() -> Option<&'static dyn Disk> {
     if GONE.load(Ordering::Acquire) {
         return None;
@@ -108,7 +61,6 @@ fn disk() -> Option<&'static dyn Disk> {
     *DISK.lock()
 }
 
-/// The stick, as the FAT32 code reads and writes it.
 struct UsbDev;
 
 impl VolDev for UsbDev {
@@ -140,8 +92,7 @@ impl VolDev for UsbDev {
     fn discard(&self, _runs: &[(u64, u32)]) -> Result<(), fat32::DiscardError> {
         Err(fat32::DiscardError::Unsupported)
     }
-    /// Nobody else reads or writes the stick behind the volume's back: there
-    /// is nothing to observe.
+    /// No other reader or writer, so there is nothing to observe.
     fn set_write_observer(&self, _f: fn(u64, u32)) {}
     fn set_read_observer(&self, _f: fn(u64, u32), _held: fn(u64, u32) -> bool) {}
     fn partition_count(&self) -> u32 {
@@ -154,7 +105,6 @@ impl VolDev for UsbDev {
 
 static USB_DEV: &dyn VolDev = &UsbDev;
 
-/// The stick's volume: the FAT32 code over [`UsbDev`].
 pub static USB: fat32::Vol = fat32::Vol::new(
     &USB_DEV,
     fat32::Knobs {
@@ -166,41 +116,29 @@ pub static USB: fat32::Vol = fat32::Vol::new(
     &USB_FS,
     fat32::VolCache::Removable(&USB_CACHE),
 );
-/// [`USB`] as a VFS backend.
 pub static USB_FS: fat32::Fat32Fs = fat32::Fat32Fs::of(&USB);
-/// [`USB`]'s sector cache, Kconfig `USB_VOLUME_CACHE_KB`. All-zero until the
-/// first mount configures it.
+/// Sector cache (`USB_VOLUME_CACHE_KB`), unconfigured until the first mount.
 static USB_CACHE: SpinLock<fat32::RemovableCache> = SpinLock::new(fat32::RemovableCache::unconfigured());
 
-/// Why [`mount`] did not mount.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
-    /// A volume is mounted already.
     Busy,
-    /// The mount path does not fit.
     Path,
-    /// The partition table is present but refused.
     Table(PartError),
     /// No partition and no bare medium holds a FAT32 volume.
     NoFat32,
-    /// The VFS refused the mount point.
     Vfs,
 }
 
-/// What was mounted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mounted {
     /// The volume's first sector on the stick (0: a bare medium).
     pub base: u64,
-    /// Partitions the table holds.
     pub partitions: u32,
 }
 
-/// Mount the FAT32 volume of `disk` at `at`: the first partition of its table
-/// that holds one, else the bare medium.
-/// A stick unplugged while it was being mounted is retired by the mount
-/// itself, once mounted ([`unplugged`] found nothing to retire yet): the
-/// answer is then the one the I/O gave, or [`Why::NoFat32`].
+/// Mount the first FAT32 partition of `disk` at `at`, or the bare medium.
+/// A stick unplugged during the mount is retired here once it is up. The answer is the I/O's, or [`Why::NoFat32`].
 pub fn mount(disk: &'static dyn Disk, at: &[u8]) -> Result<Mounted, Why> {
     let path = MountPath::of(at).ok_or(Why::Path)?;
     if STATE.compare_exchange(IDLE, MOUNTING, Ordering::AcqRel, Ordering::Acquire).is_err() {
@@ -218,8 +156,7 @@ pub fn mount(disk: &'static dyn Disk, at: &[u8]) -> Result<Mounted, Why> {
             }
         }
         Err(_) => {
-            // Whatever the attempt published (geometry, a refusal) goes with
-            // it: the next stick mounts afresh.
+            // Drop what this attempt published. The next stick mounts clean.
             let _ = fat32::fat32_unmount_on(&USB, fat32::Volume::assume_mounted());
             GONE.store(true, Ordering::Release);
             *TABLE.lock() = None;
@@ -241,35 +178,24 @@ fn attach(disk: &'static dyn Disk, at: &[u8]) -> Result<Mounted, Why> {
     Ok(Mounted { base: fat32::fat32_volume_base_on(&USB), partitions: t.count as u32 })
 }
 
-/// Is a volume mounted?
 pub fn mounted() -> bool {
     STATE.load(Ordering::Acquire) == MOUNTED
 }
 
-/// The stick went away: fail every device call from now on, retire the
-/// mount, reset the volume for the next stick. Nothing waits for the device.
-/// A no-op when nothing is mounted.
+/// Fail device calls and retire the mount. Does not wait on the device. No-op if nothing is mounted.
 pub fn unplugged() {
     GONE.store(true, Ordering::Release);
     let _ = retire(false);
 }
 
-/// The orderly way out (the power-off): write the volume back and mark it
-/// clean, flush the stick's cache, retire the mount. `Ok(None)` when nothing
-/// was mounted; otherwise whether the stick confirmed it is durable (a stick
-/// with no cache flush cannot).
+/// Write the volume back, flush the stick's cache, retire the mount. `None` if nothing is mounted.
 pub fn eject() -> Option<Result<(), ()>> {
     let r = retire(true)?;
-    // The unmount flushed already; once more for what it wrote last (the
-    // clean flag), and so a stick that answered the flush wrongly is told.
-    // A stick that cannot confirm a flush (`Unsupported`) has not confirmed
-    // the eject: the caller does not tell its user it is safe to pull.
+    // Flush again for the clean flag the unmount just wrote. `Unsupported` has not confirmed the eject.
     Some(if r && UsbDev.flush().is_ok() { Ok(()) } else { Err(()) })
 }
 
-/// Retire the mount (`writeback`: the page cache's dirty pages go to the
-/// volume first), unmount the volume. `None` when nothing is mounted; else
-/// whether everything reached the stick.
+/// `writeback` sends dirty pages first. `None` if nothing is mounted, else whether the pages and the volume both reached the stick.
 fn retire(writeback: bool) -> Option<bool> {
     STATE.compare_exchange(MOUNTED, RETIRING, Ordering::AcqRel, Ordering::Acquire).ok()?;
     let at = AT.lock().take()?;

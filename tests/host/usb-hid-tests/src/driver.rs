@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The class driver over the xHCI mock: a device is plugged in, the driver
-//! authorizes it, reads its descriptor (or asks for the boot protocol), opens
-//! the interrupt endpoint, and the reports a test injects come out as events.
+//! The class driver over the xHCI mock.
 
 use azos_decision::{Filter, ProvenanceRecord};
 use azos_input_wire::event::*;
@@ -83,7 +81,6 @@ fn device(vid: u16, pid: u16, ifaces: &[Iface]) -> DevRef {
     MockDev::new(1, dd, config_desc(1, ifaces)).into_ref()
 }
 
-/// A boot keyboard with a report descriptor.
 fn keyboard_with_descriptor(vid: u16, pid: u16) -> DevRef {
     let d = device(vid, pid, &[iface(0, 3, 1, 1, vec![ep(0x81, 3, 8, 10)])]);
     d.borrow_mut().report_descs.push((0, BOOT_KEYBOARD.to_vec()));
@@ -125,7 +122,6 @@ fn keyboard_descriptor_report_protocol() {
     let r = requests(&kb);
     assert!(asked_for_report_descriptor(&r));
     assert!(set_idle(&r));
-    // The device's own descriptor is used: the boot protocol is not asked for.
     assert!(set_protocol(&r).is_none());
 
     b.rig.hw.inject_in(&kb, 1, &[0x02, 0, 4, 0, 0, 0, 0, 0]);
@@ -208,14 +204,12 @@ fn failing_interface_given_up_freed() {
         b.tick();
     }
     assert_eq!(b.hid.0.state(0), State::Failed);
-    // The key that was down is released and the sink told, before anything is freed.
     assert_eq!(b.events().last(), Some(&(0, EV_KEY, KEY_A, 0)));
     assert_eq!(b.sink.gone, vec![0]);
     assert!(no_pipe_in_use(&b), "a failed interface holds no pipe");
 }
 
-/// A keyboard whose transfers fail until the driver gives up; returns the core's count of
-/// devices its class driver reported.
+/// Keyboard whose transfers fail until give-up. Returns the core's count of devices its class driver reported.
 fn wear_out_a_keyboard(fault_ban: bool) -> u32 {
     let mut b = Bench::new(ADMIT);
     b.rig.usb.set_fault_ban(fault_ban);
@@ -244,10 +238,6 @@ fn given_up_uncharged_without_ban() {
     assert_eq!(wear_out_a_keyboard(false), 0);
 }
 
-/// **A setup stage the device never answers, or answers with a stall when it
-/// has no boot protocol to fall back on, is charged to the port** when the driver
-/// gives up.
-///
 /// **Canary** (`canary-no-stage-charge`): neither give-up notes the strike.
 #[test]
 fn silent_setup_charged_to_port() {
@@ -342,12 +332,10 @@ fn unplug_releases_keys_frees_interface() {
 
     b.rig.hw.detach_root(1);
     b.run(200);
-    // Shift and `a` were down: both are released, then the sink is told.
     assert_eq!(b.events()[2..].to_vec(), vec![(0, EV_KEY, KEY_LEFTSHIFT, 0), (0, EV_KEY, KEY_A, 0)]);
     assert_eq!(b.sink.gone, vec![0]);
     assert_eq!(b.hid.0.state(0), State::Free);
 
-    // The pipes' rings and the table slot are reusable.
     let kb2 = keyboard_with_descriptor(0x1111, 0x0005);
     b.rig.hw.attach_root(1, kb2.clone());
     b.settle();
@@ -375,7 +363,6 @@ fn held_key_repeats_until_released() {
     let held = repeats(&b);
     assert!(held >= 5 && held <= 14, "{held} repeats");
     assert!(b.events().iter().filter(|e| e.3 == 2).all(|e| e.2 == KEY_A));
-    // Release: it stops.
     b.rig.hw.inject_in(&kb, 1, &[0; 8]);
     b.run(30);
     let stopped = repeats(&b);
@@ -428,8 +415,6 @@ fn table_full_when_all_claimed() {
     assert_eq!(c.state(0), State::Gone);
 }
 
-// ---- Authorization ----
-
 #[test]
 fn unadmitted_keyboard_refused_recorded() {
     let mut b = Bench::new(ADMIT);
@@ -463,7 +448,6 @@ fn no_hid_build_refuses_keyboard() {
     b.rig.hw.attach_root(2, kb.clone());
     b.settle();
     assert_eq!(b.hid.0.state(0), State::Refused);
-    // Not a single HID request reached the device.
     let r = requests(&kb);
     assert!(!asked_for_report_descriptor(&r) && !set_idle(&r) && set_protocol(&r).is_none());
     b.rig.hw.inject_in(&kb, 1, &[0, 0, 4, 0, 0, 0, 0, 0]);
@@ -508,7 +492,6 @@ fn keyboard_with_storage_refused() {
     assert_eq!(b.hid.0.state(0), State::Refused);
     assert_eq!(records(0x4444_0001)[0].n[2], 3);
 
-    // The same device with the rule off binds.
     let mut b = Bench::new(Policy { refuse_composite: false, ..ADMIT });
     b.rig.hw.attach_root(1, composite());
     b.settle();

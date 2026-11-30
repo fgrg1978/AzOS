@@ -1,19 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The installed random source drives the fields an off-path forger has to
-//! guess: the DHCP xid, the DNS id and source port, the NTP nonce and the TCP
-//! ISN secret.
-//!
-//! Each test installs a source that writes a known pattern and reads the field
-//! back off the wire, so a consumer still minting from its counters fails
-//! here even though its output "looks random". A source answering `false` —
-//! the unseeded pool — must leave the consumer on that counter fallback.
+//! An off-path forger has to guess the DHCP xid, the DNS id and source port, the NTP nonce and the TCP ISN secret.
 
 use super::NET_SERIAL as SERIAL;
 use super::{arp, dhcp, dns, inbound, ntp, random, raw, tcp, wire};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Bytes the seeded source writes: `SEED`'s little-endian bytes, repeating.
 static SEED: AtomicU64 = AtomicU64::new(0);
 
 fn seeded_source(buf: &mut [u8]) -> bool {
@@ -28,8 +20,7 @@ fn unseeded_source(_buf: &mut [u8]) -> bool {
     false
 }
 
-/// Uninstalls the source when the test ends, pass or fail, so no other test
-/// inherits it.
+/// Clears the installed source on drop so a later test does not inherit it.
 struct Installed;
 
 impl Drop for Installed {
@@ -50,8 +41,6 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 
 const SEED_A: u64 = 0x0123_4567_89AB_CDEF;
 const SEED_B: u64 = 0xFEDC_BA98_7654_3210;
-
-// ---------------------------------------------------------------------------
 
 fn xid_from_the_wire() -> u32 {
     let frames = raw::all();
@@ -90,12 +79,9 @@ fn the_installed_source_supplies_the_dhcp_xid() {
     assert_ne!(x1, x2, "the fallback must still mint a fresh xid per exchange");
 }
 
-// ---------------------------------------------------------------------------
-
 const DNS_SERVER_IP: [u8; 4] = [10, 0, 0, 53];
 const DNS_SERVER_MAC: [u8; 6] = [0x02, 0x53, 0x53, 0x53, 0x53, 0x53];
 
-/// (tx_id, source port) of the query put on the wire by a resolve nobody answers.
 fn unanswered_query() -> (u16, u16) {
     inbound::reset();
     raw::reset();
@@ -131,12 +117,9 @@ fn the_installed_source_supplies_the_dns_id_and_source_port() {
     assert_ne!(id, want_id, "a source answering false must leave the id to the counters");
 }
 
-// ---------------------------------------------------------------------------
-
 const NTP_SERVER_IP: [u8; 4] = [10, 0, 0, 123];
 const NTP_SERVER_MAC: [u8; 6] = [0x02, 0x12, 0x33, 0x44, 0x55, 0x66];
 
-/// The transmit-timestamp nonce of the first request of a sync nobody answers.
 fn unanswered_nonce() -> [u8; 8] {
     inbound::reset();
     raw::reset();
@@ -170,15 +153,12 @@ fn the_installed_source_supplies_the_ntp_nonce() {
                "a source answering false must leave the nonce to the counters");
 }
 
-// ---------------------------------------------------------------------------
-
 const OUR_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x02];
 const OUR_IP: [u8; 4] = [10, 0, 0, 2];
 const PEER_IP: [u8; 4] = [10, 0, 0, 77];
 const PEER_MAC: [u8; 6] = [0x02, 0x77, 0x77, 0x77, 0x77, 0x77];
 
-/// Initialise TCP with `f` installed and dial one fixed 4-tuple at one fixed
-/// instant; the SYN's sequence number is the ISN.
+/// SYN sequence number for one fixed 4-tuple at one fixed instant, with `f` installed.
 fn isn_with(f: fn(&mut [u8]) -> bool, seed: u64) -> u32 {
     for idx in 0..azos_limits::TCP_MAX_CONNS {
         tcp::close(idx);
@@ -200,9 +180,6 @@ fn isn_with(f: fn(&mut [u8]) -> bool, seed: u64) -> u32 {
         .expect("connect must put a SYN on the wire")
 }
 
-/// Same 4-tuple, same clock: the ISN can only move with the secret. It must
-/// follow the source (A, B, A again), and a source answering `false` must
-/// leave the secret the last seeded source installed.
 #[test]
 fn the_installed_source_supplies_the_tcp_isn_secret() {
     let _g = serial();

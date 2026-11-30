@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The daemon's two non-I/O decisions: the rate of the records of refused
-//! connections, and whether the Domain is short of memory.
+//! How often a refused connection is recorded, and when the Domain counts as short of memory.
 
 use crate::policy::{may_listen, Pressure, Refusals, Trail, Volume};
 
@@ -22,7 +21,6 @@ fn a_flood_of_refusals_is_one_record_per_window() {
     assert_eq!(r.flush_due(21_002), None);
 }
 
-/// The events a port holds, as the probe drains it.
 fn drain(levels: &[u8]) -> impl FnMut() -> Option<u8> + '_ {
     let mut at = 0;
     move || {
@@ -64,7 +62,6 @@ fn the_last_of_the_queued_events_is_the_level() {
     assert!(p.short(drain(&[0, 2, 1])));
 }
 
-/// A volume that fails on demand, and keeps what it was given.
 #[derive(Default)]
 struct Disk {
     fail_appends: u32,
@@ -93,8 +90,7 @@ impl Volume for Disk {
     }
 }
 
-/// A write that failed stops the log (a record is never written over a log a
-/// failed rotation did not save), and the next connection tries again.
+/// A record is never written over a log a failed rotation did not save. The next connection tries again.
 ///
 /// **Canary.** `sshd-log-latch-canary`: the log stays stopped for good.
 #[test]
@@ -131,7 +127,6 @@ fn a_full_log_is_rotated_and_a_rotation_that_fails_keeps_the_log() {
     assert_eq!((d.old.as_slice(), d.log.as_slice()), (&b"123456\n"[..], &b"abcdef\n"[..]));
 }
 
-/// A flood of unsigned key queries costs one record a window.
 #[test]
 fn a_flood_of_key_queries_costs_one_record_a_window() {
     let mut r = Refusals::new(10_000);
@@ -148,9 +143,7 @@ fn a_flood_of_key_queries_costs_one_record_a_window() {
     assert_eq!(counted, 10_000, "every query is in a count");
 }
 
-/// A peer that raises one refusal per connection costs one record a window:
-/// what a connection holds back stays held across the connection's end until
-/// the window is over.
+/// What a connection holds back stays held across its end until the window is over.
 ///
 /// **Canary.** `sshd-flush-canary`: every connection's end records it.
 #[test]
@@ -171,8 +164,6 @@ fn one_refusal_per_connection_costs_one_record_a_window() {
     assert_eq!(r.flush_due(12_001), None);
 }
 
-/// The server opens its port only with a login row to authenticate against.
-///
 /// **Canary.** `sshd-listen-canary`: it listens with none.
 #[test]
 fn port_opens_only_with_login() {

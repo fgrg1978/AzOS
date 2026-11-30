@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The mass-storage class driver (`azos_usb::class::msc`) against a fake
-//! Bulk-Only stick behind the register-level xHCI mock.
-//!
-//! [`Stick`] answers what the driver puts on bulk-OUT: it reads the CBW the
-//! mock logged, runs the SCSI command against its own store (the target half
-//! of `azos_scsi`), and queues the data and the CSW on bulk-IN. Its knobs make
-//! it misbehave the ways a real stick does.
+//! The mass-storage class driver (`azos_usb::class::msc`) against a fake Bulk-Only stick behind the register-level xHCI mock.
 
 use azos_devif::outcome::{BUSY, OK, UNSUPPORTED};
 use azos_scsi::bbb::{Cbw, Csw, CBW_TOTAL_LEN, CSW_STATUS_FAIL, CSW_STATUS_OK, CSW_STATUS_PHASE_ERROR, REQ_BULK_ONLY_RESET};
@@ -31,40 +25,28 @@ const SECTORS: u32 = 64;
 /// Bulk IN 1 is DCI 3; bulk OUT 2 is DCI 4.
 const DCI_IN: usize = 3;
 
-/// A Bulk-Only stick.
 struct Stick {
     store: Vec<u8>,
     sense: Sense,
-    /// Opcodes of the commands seen, in order.
     ops: Vec<u8>,
     seen: usize,
-    /// A WRITE(10) waiting for its data: tag, lba, blocks, and the failure
-    /// to report once the data is in.
+    /// A WRITE(10) waiting for its data: tag, lba, blocks, and the failure to report once the data is in.
     awaiting: Option<(u32, u32, u32, Option<Sense>)>,
-    // Knobs.
     device_type: u8,
     block_len: u32,
     last_lba: Option<u32>,
-    /// TEST UNIT READY answers NOT READY this many times.
     not_ready: u32,
-    /// The next command after power-up reports UNIT ATTENTION once.
     unit_attention: bool,
-    /// The next READ(10)/WRITE(10) fails with a medium error.
     fail_io: u32,
     /// A cache-less device: SYNCHRONIZE CACHE is an invalid opcode.
     no_cache: bool,
     /// The next READ(10) stalls its data stage (no data is queued).
     stall_read: bool,
-    /// Do not answer the next this-many commands at all.
     mute: u32,
-    /// Answer the next command's CSW with the wrong tag.
     bad_tag: bool,
-    /// Answer the next this-many commands with a phase error CSW.
     phase_error: u32,
-    /// Bulk-Only Mass Storage Resets seen (each forgets a half-done command).
     resets: usize,
-    /// The next READ(10) finds another medium here: it becomes the store (and
-    /// the capacity) and the READ reports UNIT ATTENTION 28h.
+    /// The next READ(10) finds another medium here. It becomes the store and the capacity, and the READ reports UNIT ATTENTION 28h.
     swap_on_next_io: Option<Vec<u8>>,
 }
 
@@ -100,10 +82,8 @@ impl Stick {
         self.ops.iter().filter(|o| **o == op).count()
     }
 
-    /// Look at what the driver sent since the last step and answer it.
     fn step(&mut self, hw: &crate::mock::Hw, dev: &DevRef) {
-        // A Bulk-Only Mass Storage Reset (BBB §3.1): the command in the
-        // middle of its stages is forgotten.
+        // Bulk-Only Mass Storage Reset (BBB §3.1): the command in the middle of its stages is forgotten.
         let resets = reset_requests(dev).len();
         if resets > self.resets {
             self.resets = resets;
@@ -154,9 +134,7 @@ impl Stick {
             return;
         }
         let tag = cbw.tag;
-        // What makes this command fail, if anything: a unit attention (to the
-        // first command after power-up that is not INQUIRY / REQUEST SENSE),
-        // or an injected medium error on a data command.
+        // Unit attention on the first command after power-up that is not INQUIRY or REQUEST SENSE, or an injected medium error on a data command.
         let mut failure = None;
         if op == SCSI_OP_READ_10 && self.swap_on_next_io.is_some() {
             let new = self.swap_on_next_io.take().unwrap();
@@ -171,8 +149,7 @@ impl Stick {
             failure = Some(Sense::READ_ERROR);
         }
         if let (Some(sense), false) = (failure, op == SCSI_OP_WRITE_10) {
-            // A command that moves data to the host stalls bulk-IN when it
-            // fails (BBB §6.7.2); the others just report it.
+            // A command that moves data to the host stalls bulk-IN when it fails (BBB §6.7.2). The others just report it.
             if op == SCSI_OP_READ_10 {
                 let slot = hw.slot_of(dev).unwrap();
                 hw.inject_error(slot, DCI_IN, 6);
@@ -240,8 +217,7 @@ impl Stick {
     }
 }
 
-/// A block device over nothing, so `execute_scsi` can be asked what the
-/// gadget would answer to INQUIRY (kept honest by the scsi-tests).
+/// A block device over nothing, so `execute_scsi` can be asked what the gadget would answer to INQUIRY (kept honest by the scsi-tests).
 struct NoDisk;
 impl azos_drv_api::block::BlockDev for NoDisk {
     fn geometry(&self) -> azos_drv_api::block::Geometry {
@@ -256,7 +232,6 @@ impl azos_drv_api::block::BlockDev for NoDisk {
     }
 }
 
-/// The controller, the class driver and one stick.
 struct Bench {
     rig: Rig,
     msc: UsbClassDirect<Driver>,
@@ -269,18 +244,15 @@ fn bot_device(proto: u8) -> DevRef {
     let cfg = config_desc(1, &[iface(0, 8, 6, proto, vec![ep(0x81, 2, 512, 0), ep(0x02, 2, 512, 0)])]);
     let mut d = MockDev::new(3, dd, cfg);
     d.strings = vec![string_desc("Kingston"), string_desc("DataTraveler")];
-    // Bulk-Only Mass Storage Reset: class, to the interface, no data.
     d.canned = vec![(0x21, REQ_BULK_ONLY_RESET, vec![])];
     d.into_ref()
 }
 
-/// The Bulk-Only Mass Storage Resets the device saw.
 fn reset_requests(dev: &DevRef) -> Vec<[u8; 8]> {
     dev.borrow().requests.iter().map(|(s, _)| *s).filter(|s| s[0] == 0x21 && s[1] == REQ_BULK_ONLY_RESET).collect()
 }
 
-/// The control requests of Reset Recovery, in order, as the device saw them:
-/// the reset and the two CLEAR_FEATURE(ENDPOINT_HALT)s after it.
+/// Reset Recovery requests in order: the reset, then the two CLEAR_FEATURE(ENDPOINT_HALT)s.
 fn recovery_requests(dev: &DevRef) -> Vec<[u8; 8]> {
     dev.borrow()
         .requests
@@ -290,8 +262,7 @@ fn recovery_requests(dev: &DevRef) -> Vec<[u8; 8]> {
         .collect()
 }
 
-/// Bulk-Only Mass Storage Reset to interface 0, then the halts of bulk-IN
-/// (0x81) and bulk-OUT (0x02) cleared: BBB §5.3.4, once.
+/// Bulk-Only Mass Storage Reset to interface 0, then the halts of bulk-IN (0x81) and bulk-OUT (0x02) cleared: BBB §5.3.4, once.
 fn one_recovery() -> Vec<[u8; 8]> {
     vec![
         Setup { request_type: 0x21, request: REQ_BULK_ONLY_RESET, value: 0, index: 0, length: 0 }.to_bytes(),
@@ -301,7 +272,6 @@ fn one_recovery() -> Vec<[u8; 8]> {
 }
 
 impl Bench {
-    /// A stick plugged into root port 1, and the driver ready (or failed).
     fn new() -> Bench {
         Bench::with(Stick::new())
     }
@@ -394,28 +364,23 @@ impl Bench {
     }
 }
 
-// ---- Bring-up ----
-
 #[test]
 fn a_stick_is_identified_and_sized() {
     let mut b = Bench::new();
     assert_eq!(b.drv().state(), State::Ready);
     let caps = b.drv().caps().unwrap();
     assert_eq!(caps.sectors, SECTORS as u64);
-    // 64 KiB of staging by default.
     assert_eq!(caps.max_sectors as usize * BLOCK_SIZE, azos_limits::USB_MSC_XFER_KB as usize * 1024);
     let id = b.drv().identity().unwrap();
     assert_eq!(&id.inquiry.vendor, b"TESTSTK ");
     assert_eq!(&id.inquiry.product, b"Bulk Only Disk  ");
     assert_eq!(id.vid_pid, 0x0951_1666);
-    // INQUIRY, TEST UNIT READY, READ CAPACITY, in that order, once each.
     assert_eq!(b.stick.ops, vec![SCSI_OP_INQUIRY, SCSI_OP_TEST_UNIT_READY, SCSI_OP_READ_CAPACITY_10]);
 }
 
 #[test]
 fn the_driver_answers_inquiry_as_the_gadget_does() {
-    // The fake stick's INQUIRY is built by hand; the gadget's is the target
-    // half of azos_scsi. Both must parse the same, or the fake proves nothing.
+    // The fake stick's INQUIRY is built by hand. The gadget's is the target half of azos_scsi. Both must parse the same, or the fake proves nothing.
     let cmd = parse_scsi_command(&azos_scsi::initiator::Cdb::inquiry(36).bytes[..6]).unwrap();
     let mut buf = [0u8; 64];
     let ScsiResponse::Done { data_in_len } = execute_scsi(cmd, &mut NoDisk, &mut buf, &mut Sense::default()) else { panic!() };
@@ -429,8 +394,6 @@ fn a_unit_that_is_becoming_ready_is_waited_for() {
     s.unit_attention = true;
     let mut b = Bench::with(s);
     assert_eq!(b.drv().state(), State::Ready);
-    // Three NOT READY and the unit attention: every failed TEST UNIT READY was
-    // followed by a REQUEST SENSE.
     assert!(b.stick.count(SCSI_OP_TEST_UNIT_READY) >= 4);
     assert_eq!(b.stick.count(SCSI_OP_REQUEST_SENSE), b.stick.count(SCSI_OP_TEST_UNIT_READY) - 1);
 }
@@ -440,16 +403,11 @@ fn a_unit_that_never_becomes_ready_is_given_up_on() {
     let mut s = Stick::new();
     s.not_ready = u32::MAX;
     let mut b = Bench::with(s);
-    // Drive past the ready budget.
     b.until(|b| matches!(b.msc.0.state(), State::Failed(_)), 20_000);
     assert_eq!(b.drv().state(), State::Failed(Fail::NotReady));
     assert_eq!(b.drv().take(), Take::Dead);
 }
 
-/// **A disk the driver gives up on charges its port**, once: a transport that fails again after Reset Recovery, a command
-/// that stays unanswered. A device the driver cannot use (not a disk, a medium it
-/// does not drive) is nobody's misbehaviour and is not charged.
-///
 /// **Canary** (`canary-give-up-uncharged`): the driver does not note the strike.
 #[test]
 fn a_disk_given_up_on_is_charged_to_its_port() {
@@ -461,9 +419,6 @@ fn a_disk_given_up_on_is_charged_to_its_port() {
     assert_eq!(b.rig.usb.stats().misbehaved, 1);
 }
 
-/// **A reader with no medium is not charged**: its unit never becomes ready,
-/// which is the device working as built.
-///
 /// **Canary** (`canary-charge-not-ready`): the give-up is charged.
 #[test]
 fn a_reader_without_a_medium_is_not_charged() {
@@ -506,7 +461,6 @@ fn a_device_that_is_not_a_disk_is_refused() {
     let mut b = Bench::with(s);
     assert_eq!(b.drv().state(), State::Failed(Fail::NotBlockDevice));
     assert_eq!(b.drv().take(), Take::Dead);
-    // No TEST UNIT READY was sent to something that is not a disk.
     assert_eq!(b.stick.ops, vec![SCSI_OP_INQUIRY]);
 }
 
@@ -536,7 +490,6 @@ fn a_uas_interface_is_seen_and_declined() {
     assert_eq!(msc.0.state(), State::Idle);
     assert_eq!(msc.0.session_wanted(), None);
     assert_eq!(msc.0.take(), Take::Dead);
-    // The core knew the device and offered it.
     assert_eq!(rig.usb.devices().count(), 1);
 }
 
@@ -548,7 +501,6 @@ fn a_second_stick_is_declined_while_one_is_driven() {
     b.until(|b| b.rig.usb.devices().count() == 2, 3000);
     b.run(200);
     assert_eq!(b.drv().busy_declined(), 1);
-    // The first one is untouched.
     assert_eq!(b.drv().state(), State::Ready);
     assert_eq!(b.read(0, 1).0, IoStatus::Ok);
     let c = azos_usb::Claim::new(b.rig.slot_of(&other), 0, b.rig.usb.device(b.rig.slot_of(&other)).unwrap().generation);
@@ -576,15 +528,12 @@ fn a_class_other_than_bot_is_not_taken() {
     assert_eq!(msc.state(), State::Idle);
 }
 
-// ---- Data ----
-
 #[test]
 fn a_read_returns_what_the_stick_holds() {
     let mut b = Bench::new();
     let (st, data) = b.read(5, 3);
     assert_eq!(st, IoStatus::Ok);
     assert_eq!(data, b.stick.store[5 * BLOCK_SIZE..8 * BLOCK_SIZE]);
-    // One READ(10), nothing else.
     assert_eq!(b.stick.count(SCSI_OP_READ_10), 1);
 }
 
@@ -626,8 +575,6 @@ fn a_fua_write_to_a_stick_without_a_cache_is_durable_already() {
     let mut b = Bench::with(s);
     assert_eq!(b.write(0, &[1u8; BLOCK_SIZE], true), IoStatus::Ok);
     assert_eq!(b.stick.count(SCSI_OP_SYNCHRONIZE_CACHE_10), 1);
-    // The refused SYNCHRONIZE CACHE was followed by a REQUEST SENSE that
-    // cleared it, and the disk is still good.
     assert_eq!(b.drv().state(), State::Ready);
     assert_eq!(b.read(0, 1).0, IoStatus::Ok);
 }
@@ -675,8 +622,6 @@ fn only_one_command_is_held_at_a_time() {
     b.drv().release();
 }
 
-// ---- Errors ----
-
 #[test]
 fn a_failed_command_is_an_io_error_and_the_disk_goes_on() {
     let mut s = Stick::new();
@@ -716,12 +661,6 @@ fn other_medium() -> Vec<u8> {
     (0..(SECTORS as usize / 2) * BLOCK_SIZE).map(|i| 0xA5 ^ (i as u8)).collect()
 }
 
-/// **A card swapped under an enumerated unit is not served through the old
-/// card's geometry.** The READ that finds the new medium (UNIT ATTENTION 28h)
-/// fails instead of being retried, the capacity is forgotten, the unit is
-/// identified again, and the next READ answers the new card's bytes under
-/// the new card's size.
-///
 /// **Canary.** `canary-msc-medium-retried`: the attention is retried like a
 /// reset: the READ succeeds under the old capacity and nothing is re-probed.
 #[test]
@@ -746,9 +685,6 @@ fn a_medium_change_under_an_io_re_identifies_the_unit() {
     b.drv().release();
 }
 
-/// **Without `USB_MSC_MEDIUM_CHANGE` the attention is retried through**
-/// (the behaviour the option replaces): the READ succeeds, the capacity is
-/// the old card's, and nothing is re-identified.
 #[test]
 fn without_the_option_a_medium_change_is_retried_through() {
     let mut b = Bench::new();
@@ -760,11 +696,6 @@ fn without_the_option_a_medium_change_is_retried_through() {
     assert_eq!(b.stick.count(SCSI_OP_READ_CAPACITY_10), 1);
 }
 
-/// **What a look at the state means for the mount.** A disk that was ready
-/// and is not (re-identifying after a medium change, or failed without an
-/// unplug) retires the volume; a change that completed between two looks is
-/// a retire and a mount; a disk that never was ready retires nothing.
-///
 /// **Canary.** `canary-msc-look-ignores-failure` (the old behaviour: only an
 /// unplug retires): the first two assertions fail.
 #[test]
@@ -789,22 +720,13 @@ fn a_stalled_data_stage_is_cleared_and_fails_the_command() {
     let mut b = Bench::with(s);
     let (st, _) = b.read(0, 1);
     assert_eq!(st, IoStatus::Io);
-    // CLEAR_FEATURE(ENDPOINT_HALT) on the bulk-IN endpoint reached the device.
     let clears: Vec<[u8; 8]> =
         b.dev.borrow().requests.iter().map(|(s, _)| *s).filter(|s| s[1] == 1 && s[0] == 0x02).collect();
     assert_eq!(clears, vec![Setup::clear_halt(0x81).to_bytes()]);
-    // The CSW was read afterwards and the disk is usable.
     assert_eq!(b.drv().state(), State::Ready);
     assert_eq!(b.read(0, 1).0, IoStatus::Ok);
 }
 
-// ---- Reset Recovery (BBB §5.3.4) ----
-
-/// **A phase error is recovered, and the command runs again.** The CSW says
-/// phase error: the driver reopens the bulk pipes, sends Bulk-Only Mass
-/// Storage Reset and clears both halts, in that order, then starts the READ
-/// again, which returns the stick's bytes. The disk stays usable.
-///
 /// **Canary.** Make `transport_error` call `self.fail(f)` always (no
 /// recovery, the old behaviour): the read is `Io` and the disk
 /// `Failed(Transport)`.
@@ -822,7 +744,6 @@ fn a_phase_error_is_recovered_and_the_command_runs_again() {
     assert_eq!(b.read(0, 1).0, IoStatus::Ok);
 }
 
-/// **A CSW for another command is recovered the same way.**
 #[test]
 fn a_csw_for_another_command_is_recovered() {
     let mut b = Bench::new();
@@ -832,11 +753,6 @@ fn a_csw_for_another_command_is_recovered() {
     assert_eq!(b.drv().state(), State::Ready);
 }
 
-/// **A command the stick never answers is recalled and run again.** After
-/// `USB_MSC_TIMEOUT_MS` the bulk pipes are closed (the controller drops the
-/// transfer still waiting on bulk-IN) and opened again, the stick is reset,
-/// and the READ that it then answers completes.
-///
 /// **Canary.** Skip the reopen (`open` sends the control requests on the old
 /// pipes): the CSW of the new READ is read by the transfer the timed-out one
 /// left queued, under the old tag, and the disk fails.
@@ -847,16 +763,11 @@ fn a_command_the_stick_never_answers_is_recalled_and_run_again() {
     let (st, data) = b.read(1, 1);
     assert_eq!(st, IoStatus::Ok);
     assert_eq!(data, b.stick.store[BLOCK_SIZE..2 * BLOCK_SIZE]);
-    // It took the configured time, not less.
     assert!(b.rig.hw.clock().now_us() >= azos_limits::USB_MSC_TIMEOUT_MS as u64 * 1000);
     assert_eq!(recovery_requests(&b.dev), one_recovery());
     assert_eq!(b.drv().state(), State::Ready);
 }
 
-/// **A write cut short by a phase error is written once the stick is
-/// back.** The data stage went out, the CSW said phase error; after the
-/// recovery the WRITE runs again, CBW and data, and the bytes are on the
-/// stick.
 #[test]
 fn a_write_cut_short_is_written_after_the_recovery() {
     let mut b = Bench::new();
@@ -867,10 +778,6 @@ fn a_write_cut_short_is_written_after_the_recovery() {
     assert_eq!(b.stick.count(SCSI_OP_WRITE_10), 2);
 }
 
-/// **One recovery per command.** The command fails its transport again after
-/// the reset: it is `Io` and the disk is failed (a stick that cannot keep a
-/// command going is not tried forever).
-///
 /// **Canary.** Do not mark the command recovered (`Io::recovered`): the
 /// driver resets the stick forever and the read never finishes.
 #[test]
@@ -884,7 +791,6 @@ fn a_command_that_fails_again_after_a_recovery_fails_the_disk() {
     assert_eq!(reset_requests(&b.dev).len(), 1);
 }
 
-/// **A timeout after the recovery fails the disk with `Timeout`.**
 #[test]
 fn a_stick_that_stays_mute_after_a_recovery_fails_the_disk() {
     let mut b = Bench::new();
@@ -906,8 +812,6 @@ fn a_stick_that_stays_mute_after_a_recovery_fails_the_disk() {
     assert_eq!(b.drv().take(), Take::Dead);
 }
 
-/// **A stick that refuses the reset is failed.** It stalls Bulk-Only Mass
-/// Storage Reset: nothing else is sent and the command is `Io`.
 #[test]
 fn a_reset_the_stick_refuses_fails_the_disk() {
     let mut b = Bench::new();
@@ -918,11 +822,6 @@ fn a_reset_the_stick_refuses_fails_the_disk() {
     assert_eq!(recovery_requests(&b.dev), one_recovery()[..1].to_vec(), "no halt is cleared after a refused reset");
 }
 
-/// **Recoveries do not use the pipes up.** Twice `MAX_PIPES` commands, each
-/// recovered once: every one completes. Each recovery closes and reopens the
-/// bulk pipes; a pipe whose completions were left in its ring (a completion
-/// the close itself posts) would never be handed out again.
-///
 /// **Canary.** In `reopen_bulk`, drop the ends before `pipe_close` (the
 /// order of the open path's give-back): the timed-out transfer's completion
 /// lands in a ring nobody holds, and the opens run out of pipes.
@@ -936,8 +835,6 @@ fn recoveries_do_not_use_up_the_pipes() {
     assert_eq!(b.drv().recoveries() as usize, 2 * azos_usb::MAX_PIPES);
 }
 
-// ---- Unplug ----
-
 #[test]
 fn unplugging_returns_the_driver_to_idle_and_a_new_stick_works() {
     let mut b = Bench::new();
@@ -947,7 +844,6 @@ fn unplugging_returns_the_driver_to_idle_and_a_new_stick_works() {
     assert_eq!(b.drv().state(), State::Idle);
     assert_eq!(b.drv().caps(), None);
     assert_eq!(b.drv().take(), Take::Dead);
-    // The pipe rings were let go of: a second stick opens its own.
     b.dev = bot_device(0x50);
     b.stick = Stick::new();
     b.rig.hw.attach_root(1, b.dev.clone());

@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for `azos_tftp` (DEV01).
-//!
-//! Covers builders + parser + state-machine corners: every branch
-//! of the protocol logic gets at least one test. QEMU-level E2E
-//! (Python TFTP server fed via `-netdev user,tftp=...`) is a
-//! separate follow-up.
+//! Host-side tests for `azos_tftp`.
 
 /// Byte-level conformance against the RFC 1350 §5 packet figures.
 #[cfg(test)]
@@ -22,9 +17,6 @@ mod build_rrq_tests {
     fn rrq_layout_matches_rfc_1350_octet_mode() {
         let mut out = [0u8; TFTP_RRQ_MAX_BYTES];
         let n = build_rrq("KERN.BIN", &mut out).unwrap();
-        // [00 01]                       ── opcode RRQ
-        // [4B 45 52 4E 2E 42 49 4E 00]  ── "KERN.BIN\0"
-        // [6F 63 74 65 74 00]           ── "octet\0"
         let expected: &[u8] = &[
             0x00, 0x01,
             b'K', b'E', b'R', b'N', b'.', b'B', b'I', b'N', 0x00,
@@ -76,7 +68,7 @@ mod build_rrq_tests {
 
     #[test]
     fn rrq_rejects_too_small_buffer() {
-        let mut out = [0u8; 4]; // way too small
+        let mut out = [0u8; 4];
         let err = build_rrq("KERN.BIN", &mut out).unwrap_err();
         assert_eq!(err, TftpEncodeError::BufferTooSmall);
     }
@@ -95,9 +87,6 @@ mod build_ack_tests {
 
     #[test]
     fn ack_block_zero_is_well_formed() {
-        // RFC 1350: an ACK with block=0 is what the server sends in
-        // response to a WRQ; clients may produce one on receiving
-        // an OACK we don't negotiate. Tested for completeness.
         let mut out = [0u8; TFTP_ACK_BYTES];
         build_ack(0, &mut out);
         assert_eq!(out, [0x00, 0x04, 0x00, 0x00]);
@@ -138,8 +127,7 @@ mod parse_packet_tests {
 
     #[test]
     fn data_short_block_is_last() {
-        // RFC 1350 §1: a DATA whose data field is < 512 bytes
-        // signals end-of-file.
+        // RFC 1350 §1: a DATA whose data field is < 512 bytes is end-of-file.
         let pkt = data_pkt(42, &[0xCD; 100]);
         match parse_packet(&pkt) {
             RxOutcome::Data { block, payload, is_last } => {
@@ -153,8 +141,7 @@ mod parse_packet_tests {
 
     #[test]
     fn data_empty_payload_is_last_block_of_exact_multiple() {
-        // A file whose size is an exact multiple of 512 ends with
-        // a DATA carrying zero bytes — RFC 1350 §1 last paragraph.
+        // RFC 1350 §1 last paragraph: an exact multiple of 512 ends with a DATA of zero bytes.
         let pkt = data_pkt(7, &[]);
         match parse_packet(&pkt) {
             RxOutcome::Data { block, payload, is_last } => {
@@ -168,36 +155,34 @@ mod parse_packet_tests {
 
     #[test]
     fn data_oversize_payload_is_malformed() {
-        // We don't negotiate RFC 2348 block-size options, so any
-        // payload > 512 bytes is a protocol violation.
+        // We don't negotiate RFC 2348 block-size options, so a payload > 512 bytes is a protocol violation.
         let pkt = data_pkt(1, &[0xEE; TFTP_BLOCK_SIZE + 1]);
         assert_eq!(parse_packet(&pkt), RxOutcome::Malformed);
     }
 
     #[test]
     fn data_truncated_header_is_malformed() {
-        // Need at least 4 bytes (opcode + block).
-        let pkt = [0x00, 0x03, 0x00]; // missing low byte of block
+        let pkt = [0x00, 0x03, 0x00];
         assert_eq!(parse_packet(&pkt), RxOutcome::Malformed);
     }
 
     #[test]
     fn error_packet_returns_code() {
-        // [00 05][00 01]["msg"][00] — code 1 = FileNotFound
+        // Code 1 is FileNotFound.
         let pkt = [0x00, 0x05, 0x00, 0x01, b'm', b's', b'g', 0x00];
         assert_eq!(parse_packet(&pkt), RxOutcome::Error(1));
     }
 
     #[test]
     fn error_minimum_packet_just_terminator() {
-        // [00 05][00 02][00] — code 2 = AccessViolation, empty msg
+        // Code 2 is AccessViolation, empty message.
         let pkt = [0x00, 0x05, 0x00, 0x02, 0x00];
         assert_eq!(parse_packet(&pkt), RxOutcome::Error(2));
     }
 
     #[test]
     fn error_truncated_is_malformed() {
-        let pkt = [0x00, 0x05, 0x00, 0x01]; // missing terminator
+        let pkt = [0x00, 0x05, 0x00, 0x01];
         assert_eq!(parse_packet(&pkt), RxOutcome::Malformed);
     }
 
@@ -238,7 +223,6 @@ mod client_state_tests {
         let mut c = TftpClient::new();
         let _ = c.on_data(1, false);
         assert_eq!(c.on_data(1, false), ClientAction::AckIgnore);
-        // Expected stays at 2 — no state change on duplicate.
         assert_eq!(c.expected_block(), 2);
     }
 
@@ -253,7 +237,6 @@ mod client_state_tests {
             }
             other => panic!("expected OutOfOrder, got {:?}", other),
         }
-        // State unchanged.
         assert_eq!(c.expected_block(), 2);
     }
 
@@ -271,41 +254,29 @@ mod client_state_tests {
         let mut c = TftpClient::new();
         let _ = c.on_data(1, true);
         assert!(c.is_complete());
-        // Server retransmitted the final block — caller re-ACKs it.
         assert_eq!(c.on_data(1, true), ClientAction::AckIgnore);
     }
 
     #[test]
     fn block_number_wraps_after_u16_max() {
-        // Build a client up to expected=u16::MAX, then consume that
-        // and verify wrap → 0 (matches common server behaviour for
-        // files > 32 MiB without RFC 7440 block-size negotiation).
-        // Fast-forward via direct construction is not exposed; consume one
-        // block instead and assert the wrap math through the public API.
+        // Wrap to 0 matches common server behaviour for files > 32 MiB without RFC 7440 block-size negotiation.
         let mut c = TftpClient::new();
-        // Send a block with our actual expected → ack
         let _ = c.on_data(1, false);
         assert_eq!(c.expected_block(), 2);
 
-        // Replace client and walk it to wrap. We simulate by
-        // consuming `u16::MAX - 1` blocks; that's 65534 calls
-        // which is fast in a unit test.
         c = TftpClient::new();
         for blk in 1..=u16::MAX {
             let _ = c.on_data(blk, false);
         }
-        // Now expected_block has wrapped: 65535.wrapping_add(1) == 0.
         assert_eq!(c.expected_block(), 0);
     }
 
     #[test]
     fn single_block_file_completes_immediately() {
-        // A file smaller than 512 bytes: server sends one DATA
-        // with block=1 and is_last=true, transfer done.
         let mut c = TftpClient::new();
         assert_eq!(c.on_data(1, true), ClientAction::Complete);
         assert!(c.is_complete());
-        // After complete, the wrap-advance still happened.
+        // After complete, expected still advanced.
         assert_eq!(c.expected_block(), 2);
     }
 }

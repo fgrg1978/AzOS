@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The two halves of a ring-3 class driver over the mock: the kernel's side
-//! (core, `Bridge`, the region it owns) and the driver's `Port`, joined by the
-//! rule the class driver registers under. The driver's wait is a turn of the
-//! kernel, which is what the scheduler would run while it sleeps. Suites for a
-//! class (`usb-hid-tests`) place their driver over it.
+//! Kernel half and the driver's `Port` over the mock, joined by the class rule.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -34,7 +30,6 @@ impl UsbClass for Proxy<'_> {
     }
 }
 
-/// The kernel's half: the core, the bridge and the region it owns.
 pub struct Kernel {
     pub rig: Rig,
     pub rule: Match,
@@ -60,8 +55,7 @@ impl Kernel {
     }
 }
 
-/// The driver's wait is a turn of the kernel, which is what the scheduler
-/// would run while it sleeps.
+/// The driver's wait is a turn of the kernel, which is what the scheduler would run while it sleeps.
 pub struct KSys(pub Rc<RefCell<Kernel>>);
 
 impl Sys for KSys {
@@ -80,8 +74,7 @@ pub struct Placed {
 
 
 impl Placed {
-    /// A core over the mock, a region of `upper` bytes of class rings and a
-    /// [`WINDOW`], and a driver registered under `rule`.
+    /// A core over the mock, a region of `upper` bytes of class rings and a [`WINDOW`], registered under `rule`.
     pub fn new(cfg: Config, rule: Match, upper: usize) -> Placed {
         let rig = Rig::with(cfg);
         let layout = Layout::new(upper, WINDOW);
@@ -98,8 +91,7 @@ impl Placed {
         Placed { kernel, port, local }
     }
 
-    /// The driver process starts again: new rings of its own, a new port over
-    /// the same region, and the hello that resets the kernel's side.
+    /// The driver process starts again: new rings, a new port over the same region, and hello resets the kernel side.
     pub fn restart(&mut self) -> bool {
         let view = *self.port.view();
         let local: &'static [PipeRings; MAX_PIPES] = Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new())));
@@ -116,7 +108,6 @@ impl Placed {
         }
     }
 
-    /// One round: the driver's descriptors out, a turn of the kernel, the completions in.
     pub fn round(&mut self) {
         self.port.pump();
         self.turns(1);

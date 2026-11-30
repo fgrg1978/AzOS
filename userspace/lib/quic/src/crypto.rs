@@ -26,15 +26,8 @@
 //   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 //   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //   SOFTWARE.
-//! The adaptor quinn-proto needs between its `crypto` traits and rustls' `quic`
-//! module.
-//!
-//! quinn-proto ships this adaptor only behind its `ring` and `aws-lc-rs`
-//! features, which this tree does not build. This is the same adaptor with
-//! the primitives it takes from ring replaced by the RustCrypto crates: the
-//! retry-packet integrity tag (AES-128-GCM with the fixed key of RFC 9001
-//! section 5.8), the HMAC-SHA256 key of stateless resets, and the AEAD key
-//! retry tokens are sealed under (HKDF-SHA256 into AES-256-GCM).
+//! quinn-proto ships this adaptor only behind its `ring` and `aws-lc-rs` features, which this tree does not build.
+//! Retry integrity is AES-128-GCM with the fixed key of RFC 9001 section 5.8. Resets are HMAC-SHA256. Retry tokens are HKDF-SHA256 into AES-256-GCM.
 
 use std::{any::Any, io, sync::Arc};
 
@@ -63,11 +56,10 @@ fn side(s: Side) -> rustls::Side {
 /// What `Connection::handshake_data` downcasts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandshakeData {
-    /// The TLS 1.3 cipher suite the connection runs on (`None` until it is chosen).
+    /// TLS 1.3 suite the connection runs on (`None` until it is chosen).
     pub suite: Option<rustls::CipherSuite>,
 }
 
-/// A rustls QUIC session.
 pub struct TlsSession {
     version: Version,
     got_handshake_data: bool,
@@ -94,8 +86,7 @@ impl crypto::Session for TlsSession {
         self.got_handshake_data.then(|| Box::new(HandshakeData { suite: self.inner.negotiated_cipher_suite().map(|s| s.suite()) }) as Box<dyn Any>)
     }
 
-    /// The peer's raw public key (SubjectPublicKeyInfo DER) as a `Vec<u8>`; the
-    /// rustls session keeps it as the one "certificate" of the peer.
+    /// Peer's SubjectPublicKeyInfo DER as a `Vec<u8>`. rustls keeps it as the peer's one certificate.
     fn peer_identity(&self) -> Option<Box<dyn Any>> {
         self.inner.peer_certificates().and_then(|v| v.first()).map(|spki| Box::new(spki.as_ref().to_vec()) as Box<dyn Any>)
     }
@@ -125,9 +116,7 @@ impl crypto::Session for TlsSession {
             }
         })?;
         if !self.got_handshake_data {
-            // rustls has no explicit signal that the ClientHello (server) or the ALPN
-            // choice (client) is ready: the first read that leaves either known, or
-            // the handshake over, is it.
+            // rustls has no signal that the ClientHello (server) or the ALPN choice (client) is ready. The first read that leaves either known, or the handshake over, is it.
             let have_server_name = match self.inner {
                 Connection::Client(_) => false,
                 Connection::Server(ref session) => session.server_name().is_some(),
@@ -196,7 +185,7 @@ const RETRY_NONCE_DRAFT: [u8; 12] = [0xe5, 0x49, 0x30, 0xf9, 0x7f, 0x21, 0x36, 0
 const RETRY_KEY_V1: [u8; 16] = [0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e];
 const RETRY_NONCE_V1: [u8; 12] = [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb];
 
-/// The fixed nonce and key of the retry integrity tag.
+/// Fixed nonce and key of the retry integrity tag.
 fn retry_secrets(v: Version) -> ([u8; 12], [u8; 16]) {
     match v {
         Version::V1 => (RETRY_NONCE_V1, RETRY_KEY_V1),
@@ -205,7 +194,6 @@ fn retry_secrets(v: Version) -> ([u8; 12], [u8; 16]) {
     }
 }
 
-/// Header protection for quinn-proto: a rustls key applied to a whole packet.
 struct HeaderAdapter(Box<dyn HeaderProtectionKey>);
 
 impl HeaderKey for HeaderAdapter {
@@ -232,7 +220,6 @@ impl HeaderKey for HeaderAdapter {
     }
 }
 
-/// Packet protection for quinn-proto: a rustls key applied to a whole packet.
 struct PacketAdapter(Box<dyn PacketKey>);
 
 impl crypto::PacketKey for PacketAdapter {
@@ -292,7 +279,7 @@ fn to_vec(params: &TransportParameters) -> Vec<u8> {
     bytes
 }
 
-/// The initial cipher suite (TLS_AES_128_GCM_SHA256 with QUIC protection) is not in the provider.
+/// TLS_AES_128_GCM_SHA256 with QUIC protection is not in the provider.
 #[derive(Debug)]
 pub struct NoInitialCipherSuite;
 
@@ -304,14 +291,13 @@ impl std::fmt::Display for NoInitialCipherSuite {
 
 impl std::error::Error for NoInitialCipherSuite {}
 
-/// A QUIC-compatible TLS client configuration.
 pub struct QuicClientConfig {
     inner: Arc<rustls::ClientConfig>,
     initial: Suite,
 }
 
 impl QuicClientConfig {
-    /// Wrap a rustls client configuration (TLS 1.3 enabled, a provider with QUIC suites).
+    /// `inner` has TLS 1.3 enabled and a provider with QUIC suites.
     pub fn new(inner: Arc<rustls::ClientConfig>) -> Result<Self, NoInitialCipherSuite> {
         let initial = crate::suite::initial_suite(inner.crypto_provider()).ok_or(NoInitialCipherSuite)?;
         Ok(Self { inner, initial })
@@ -334,14 +320,13 @@ impl crypto::ClientConfig for QuicClientConfig {
     }
 }
 
-/// A QUIC-compatible TLS server configuration.
 pub struct QuicServerConfig {
     inner: Arc<rustls::ServerConfig>,
     initial: Suite,
 }
 
 impl QuicServerConfig {
-    /// Wrap a rustls server configuration (TLS 1.3 enabled, a provider with QUIC suites).
+    /// `inner` has TLS 1.3 enabled and a provider with QUIC suites.
     pub fn new(inner: Arc<rustls::ServerConfig>) -> Result<Self, NoInitialCipherSuite> {
         let initial = crate::suite::initial_suite(inner.crypto_provider()).ok_or(NoInitialCipherSuite)?;
         Ok(Self { inner, initial })
@@ -377,11 +362,9 @@ impl crypto::ServerConfig for QuicServerConfig {
     }
 }
 
-/// The key stateless resets are signed with: HMAC-SHA256.
 pub struct ResetKey([u8; 64]);
 
 impl ResetKey {
-    /// A fresh random key.
     pub fn random() -> Result<Self, getrandom04::Error> {
         let mut k = [0u8; 64];
         getrandom04::fill(&mut k)?;
@@ -411,12 +394,10 @@ impl crypto::HmacKey for ResetKey {
     }
 }
 
-/// The master key retry tokens are sealed under: an HKDF-SHA256 pseudo-random
-/// key, from which each token derives its own AES-256-GCM key.
+/// HKDF-SHA256 master key. Each token derives its own AES-256-GCM key.
 pub struct TokenKey(hkdf::Hkdf<Sha256>);
 
 impl TokenKey {
-    /// A fresh random key.
     pub fn random() -> Result<Self, getrandom04::Error> {
         let mut master = [0u8; 64];
         getrandom04::fill(&mut master)?;

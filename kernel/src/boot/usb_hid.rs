@@ -1,34 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's side of the USB HID class driver (Kconfig `USB_HID`).
-//!
-//! The driver itself is `azos_usb_hid` (crates/drivers/usb-hid), pure and
-//! host-tested against the xHCI mock. What only the kernel can do is where its
-//! events end: [`KernelSink`] runs every key event through the console's
-//! keymap (`azos_drv_input::keymap::route`, one [`Keymap`] per interface for
-//! its modifier state) and puts the result in the same places the PS/2 and
-//! virtio-input drivers end in: a console byte in the UART's RX ring
-//! (`azos_console::uart::rx_push`, the one owner of console input, so the shell
-//! reads a USB keyboard with no UART and no PS/2) or a packed event in the ring
-//! the ring-3 terminal server drains (`azos_drv_input::events`) while the
-//! console holds the focus, and the input server's stream alone while a task
-//! holds it (Kconfig `INPUTD`, `events::console_holds`).
-//!
-//! **Placement** (Kconfig `DRV_USB_HID_PLACEMENT`). `kernel`: [`Hid`] holds the
-//! class driver itself. `ring3`: it holds [`Proxy`](azos_usb_hid::ring3::Proxy)
-//! in its place, which keeps the admission (rule `usb-authorize`) and the
-//! bridge to `HIDDRV.ELF` (`azos_usb::ring3`); the driver's events come back
-//! through a ring of its region into the same [`KernelSink`], so the console
-//! and the input stream cannot tell the placements apart.
-//!
-//! **Context.** The other producers run in an interrupt handler with interrupts
-//! off; the `usb` task calls the sink from task context. Both rings are written
-//! under locks taken with interrupts already off (`RX_PRODUCER_LOCK`, the event
-//! ring's), so an interrupt arriving while the task held one on the same hart
-//! would spin on it for good. Every event is therefore pushed with interrupts
-//! masked on the hart ([`Interrupts::disable_all`]) for the few stores it takes,
-//! and the task wakes the console's parked reader afterwards
-//! ([`super::console_rx_wake`]), as an interrupt arm does.
+//! Kernel side of USB HID (Kconfig `USB_HID`): keys go through the keymap into the console RX ring or the input event ring. The class driver is `azos_usb_hid`.
+//! `kernel` placement holds the driver. `ring3` holds a [`Proxy`](azos_usb_hid::ring3::Proxy) over `HIDDRV.ELF` and the same [`KernelSink`], so the console cannot tell them apart.
+//! The other producers run in an interrupt with interrupts off. This task must mask interrupts for the push: those ring locks are taken that way, and an interrupt on the same hart would spin forever. The reader is woken afterwards ([`super::console_rx_wake`]).
 
 use azos_arch::Interrupts;
 use azos_drv_input::events;
@@ -46,8 +20,7 @@ use crate::kprintln;
 /// Where the events of the HID interfaces end.
 pub(crate) struct KernelSink {
     keymaps: [Keymap; MAX_BINDS],
-    /// Console bytes queued, or the terminal server nudged, since the last
-    /// [`KernelSink::take_wake`]: the parked reader is owed a wake.
+    /// A parked console reader is owed a wake: bytes were queued, or the terminal server was nudged, since the last [`KernelSink::take_wake`].
     wake: bool,
 }
 
@@ -56,7 +29,7 @@ impl KernelSink {
         KernelSink { keymaps: [Keymap::new(); MAX_BINDS], wake: false }
     }
 
-    /// Is the console's reader owed a wake? Clears the debt.
+    /// Whether the console's reader is owed a wake. Clears it.
     pub(crate) fn take_wake(&mut self) -> bool {
         core::mem::take(&mut self.wake)
     }
@@ -72,24 +45,21 @@ impl Sink for KernelSink {
             events::attention();
         }
         match r {
-            // A full console ring (or one not live yet) drops the byte, as it does
-            // for the UART: the user types it again.
+            // A full console ring, or one not live yet, drops the byte, as the UART path does. The user types it again.
             Route::Byte(b) => {
                 events::observe(pack(ty, code, value), true);
                 self.wake |= azos_console::uart::rx_push(b)
             }
-            // A swallowed key event (the release of a key that made a byte)
-            // still belongs to the input server's stream.
+            // The release of a key that produced a byte still belongs on the input stream.
             Route::Consumed => {
                 if ty == EV_KEY {
                     events::observe(pack(ty, code, value), true);
                 }
             }
-            // A task holds the focus: the holder's, through the stream.
+            // A task holds the focus, so this goes to the holder's stream only.
             Route::Withheld => events::observe(pack(ty, code, value), false),
             Route::Publish | Route::Attention => {
-                // A full event ring drops the event and counts it (the ring's own
-                // drop counter, which the terminal server resynchronizes on).
+                // A full event ring drops the event and counts the drop. The terminal server resynchronizes on that counter.
                 let r = events::publish(pack(ty, code, value), console);
                 if r.wake() {
                     azos_console::uart::rx_nudge();
@@ -152,8 +122,7 @@ pub(crate) static HID: Mutex<Hid> = Mutex::new(Hid {
 
 #[cfg(not(feature = "usb-hid-ring3"))]
 impl Hid {
-    /// After the core's service: advance the interfaces, decode what arrived,
-    /// wake the console's reader if input came.
+    /// After the core's service: advance the interfaces, decode what arrived, and wake the console reader if input came.
     pub(crate) fn poll<R, M, C>(&mut self, usb: &mut azos_usb::usbcore::Usb<'static, R, M, C>)
     where
         R: azos_usb::hw::Regs,
@@ -200,8 +169,7 @@ fn door_task(_arg: usize) {
 
 #[cfg(feature = "usb-hid-ring3")]
 impl Hid {
-    /// After the core's service: admit what is new, run the bridge, take the
-    /// driver's events, wake the driver and the console's reader.
+    /// After the core's service: admit what is new, run the bridge, take the driver's events, and wake the driver and the console reader.
     pub(crate) fn poll<R, M, C>(&mut self, usb: &mut azos_usb::usbcore::Usb<'static, R, M, C>)
     where
         R: azos_usb::hw::Regs,

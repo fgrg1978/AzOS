@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Directories and paths.
 
 use crate::inode::FL_INDEX;
 use crate::{csum, le16, le32, BlockSource, Corrupt, Error, Inode, Volume, NAME_MAX, PATH_MAX, ROOT_INO, SYMLINKS_MAX};
@@ -10,11 +9,9 @@ const TAIL: usize = 12;
 const TAIL_FT: u8 = 0xDE;
 /// `EXT4_DIR_REC_LEN(1)`: the smallest entry.
 const REC_MIN: usize = 12;
-/// Directories nested deeper than this are refused by [`Volume::resolve`]
-/// (it keeps the ancestors to walk `..` without trusting the volume's).
+/// [`Volume::resolve`] refuses anything nested deeper. Ancestors are kept so `..` does not trust the volume's.
 const DEPTH_MAX: usize = 64;
 
-/// One directory entry.
 #[derive(Clone, Copy)]
 pub struct DirEntry {
     pub ino: u32,
@@ -39,7 +36,6 @@ impl Default for DirEntry {
     }
 }
 
-/// Is this a name an entry may carry (one component, not `.` or `..`)?
 fn plain_name(n: &[u8]) -> Result<(), Error> {
     if n.len() > NAME_MAX {
         return Err(Error::NameTooLong);
@@ -50,7 +46,6 @@ fn plain_name(n: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// What one block of a directory holds.
 enum Block {
     /// Entries within this many bytes of the block.
     Entries(usize),
@@ -59,9 +54,7 @@ enum Block {
 }
 
 impl<S: BlockSource> Volume<S> {
-    /// Load directory `dir`'s logical block `lblk` into the block buffer and
-    /// check it: the span its entries may use, or how many blocks from `lblk`
-    /// hold no entries (a hole as long as the map says, an htree index block).
+    /// Usable entry span of `lblk`, or how many blocks from there hold none (a hole as long as the map says, an htree index block).
     fn dir_block(&mut self, dir: &Inode, lblk: u32) -> Result<Block, Error> {
         let bs = self.sb.block_size as usize;
         let run = self.map(dir, lblk)?;
@@ -70,9 +63,7 @@ impl<S: BlockSource> Volume<S> {
         };
         self.load_block(p)?;
         let b = &self.blk[..bs];
-        // An htree root (block 0 of an indexed directory) holds `.`, `..`
-        // and the index; an index node is one empty entry that spans the
-        // block. Neither names a file.
+        // An htree root (block 0 of an indexed directory) holds `.`, `..` and the index. An index node is one empty entry that spans the block. Neither names a file.
         let first_ino = le32(b, 0)?;
         let first_rec = le16(b, 4)? as usize;
         if (dir.flags & FL_INDEX != 0 && lblk == 0) || (first_ino == 0 && first_rec == bs) {
@@ -91,8 +82,6 @@ impl<S: BlockSource> Volume<S> {
         Ok(Block::Entries(t))
     }
 
-    /// The entry at byte `at` of the loaded block, within `span`: the entry
-    /// and its record length.
     fn entry_at(&self, at: usize, span: usize, out: &mut DirEntry) -> Result<usize, Error> {
         let b = &self.blk[..span];
         let ino = le32(b, at)?;
@@ -109,8 +98,7 @@ impl<S: BlockSource> Volume<S> {
             return Err(Corrupt::InodeRange.into());
         }
         let name = &b[at + 8..at + 8 + nlen];
-        // A live entry names one component: never empty, no `/`, no NUL
-        // (Linux's `verify_dirent_name`). A deleted one's bytes are not read.
+        // A live entry names one component: never empty, no `/`, no NUL (Linux's `verify_dirent_name`). A deleted one's bytes are not read.
         if ino != 0 && (nlen == 0 || name.iter().any(|&c| c == b'/' || c == 0)) && !cfg!(feature = "dirent-name-canary") {
             return Err(Corrupt::DirEntry.into());
         }
@@ -121,17 +109,15 @@ impl<S: BlockSource> Volume<S> {
         Ok(rec)
     }
 
-    /// The first live entry of `dir` at or after byte position `pos`, other
-    /// than `.` and `..`, into `out`: the position after it, or `None` past
-    /// the last entry.
+    /// The first live entry of `dir` at or after `pos`, other than `.` and `..`, into `out`.
+    /// The position after it, or `None` past the last entry.
     pub fn readdir(&mut self, dir: &Inode, mut pos: u64, out: &mut DirEntry) -> Result<Option<u64>, Error> {
         if !dir.is_dir() {
             return Err(Error::NotDir);
         }
         dir.readable()?;
         let bs = self.sb.block_size as u64;
-        // Holes are allowed; a directory larger than the volume is not, and
-        // bounds the walk.
+        // Holes are allowed. A directory larger than the volume is not, and that bounds the walk.
         if dir.size > self.sb.blocks_count.saturating_mul(bs) {
             return Err(Corrupt::Size.into());
         }
@@ -146,8 +132,7 @@ impl<S: BlockSource> Volume<S> {
                     continue;
                 }
             };
-            // A position inside a block that is not an entry's start (a
-            // stale cookie) restarts at the block's first entry it passes.
+            // A position inside a block that is not an entry's start (a stale cookie) restarts at the block's first entry it passes.
             let mut at = 0usize;
             let want = (pos - base) as usize;
             while at < span {
@@ -177,19 +162,13 @@ impl<S: BlockSource> Volume<S> {
         Err(Error::NotFound)
     }
 
-    /// The inode `path` names, relative to the volume's root (a leading `/`
-    /// is the root too). Symlinks are followed beneath the root: an absolute
-    /// target starts again at the root, and `..` never climbs above it. The
-    /// last component's symlink is followed only with `follow_last`.
+    /// The inode `path` names, from the volume's root (a leading `/` is the root too).
+    /// Symlinks are followed beneath the root: an absolute target starts again at the root, `..` never climbs above it, and the last component's symlink is followed only with `follow_last`.
     pub fn resolve(&mut self, path: &[u8], follow_last: bool) -> Result<Inode, Error> {
         self.resolve_in(ROOT_INO, false, path, follow_last)
     }
 
-    /// [`Volume::resolve`] beneath the directory `base`, which is where the
-    /// path starts and, for a `strict` resolution, where it ends: a `..` at
-    /// `base` and a symlink with an absolute target are [`Error::Escape`], as
-    /// `openat2`'s `RESOLVE_BENEATH` refuses them. Not strict, `base` is the
-    /// volume's root and both are what `resolve` does.
+    /// Resolve `path` beneath `base`. A `..` at `base`, or a symlink with an absolute target, is [`Error::Escape`], as `openat2`'s `RESOLVE_BENEATH` refuses them.
     pub fn resolve_beneath(&mut self, base: &Inode, path: &[u8], follow_last: bool) -> Result<Inode, Error> {
         if !base.is_dir() {
             return Err(Error::NotDir);
@@ -197,10 +176,8 @@ impl<S: BlockSource> Volume<S> {
         self.resolve_in(base.ino, !cfg!(feature = "escape-canary"), path, follow_last)
     }
 
-    /// The directory `path` names from the volume's root, a plain relative path
-    /// whose components are all directories and none a symlink: a symlink among
-    /// them is [`Error::Escape`], so a directory granted by name is the one the
-    /// image holds there and a link cannot move the grant.
+    /// The directory `path` names from the volume's root: every component is a directory and none is a symlink.
+    /// A symlink is [`Error::Escape`], so a directory granted by name is the one the image holds there and a link cannot move the grant.
     pub fn resolve_plain(&mut self, path: &[u8]) -> Result<Inode, Error> {
         let mut cur = self.inode(ROOT_INO)?;
         for comp in path.split(|&c| c == b'/').filter(|c| !c.is_empty()) {
@@ -272,7 +249,6 @@ impl<S: BlockSource> Volume<S> {
                 if tlen == 0 {
                     return Err(Error::NotFound);
                 }
-                // The new work: the target, then what is left of the path.
                 let rest = wlen - at;
                 if tlen + rest > PATH_MAX {
                     return Err(Error::NameTooLong);

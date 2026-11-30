@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The whole server against the test client: the handshake, a re-exchange,
-//! strict key exchange, the channel and what it refuses.
+//! The server against the test client.
 
 use crate::harness::*;
 use crate::server::*;
@@ -22,7 +21,6 @@ fn a_full_handshake_login_and_exec() {
     assert_eq!(cl.host_key_seen, Some(cfg.host_public));
     assert_eq!(cl.server_version.as_deref(), Some(&b"SSH-2.0-AzOS_1"[..]));
     assert!(srv.is_authenticated());
-    // The server raised the login.
     assert!(matches!(srv.pop_event(), Some(Event::Authenticated { .. })));
     cl.pty_req(0, 100, 30);
     cl.exec(0, b"echo hi");
@@ -31,7 +29,6 @@ fn a_full_handshake_login_and_exec() {
     cl.take_type(MSG_CHANNEL_SUCCESS);
     assert_eq!(srv.pop_event(), Some(Event::Pty { term: b"xterm".to_vec(), cols: 100, rows: 30 }));
     assert_eq!(srv.pop_event(), Some(Event::Exec(b"echo hi".to_vec())));
-    // Output flows out, and the end of the command is exit-status, EOF, CLOSE.
     assert_eq!(srv.write(b"hi\n"), 3);
     srv.finish(7);
     exchange(&mut cl, &mut srv, &mut env);
@@ -46,7 +43,6 @@ fn a_full_handshake_login_and_exec() {
     assert_eq!(r.u32(), Some(7));
     cl.take_type(MSG_CHANNEL_EOF);
     cl.take_type(MSG_CHANNEL_CLOSE);
-    // The client closes its side; the channel is gone.
     let mut w = Writer::new(MSG_CHANNEL_CLOSE);
     w.u32(0);
     cl.send(&w.buf);
@@ -142,7 +138,6 @@ fn writes_are_cut_to_the_peer_s_window_and_packet_size() {
     assert!(srv.can_write());
     assert_eq!(srv.write(&big), 35);
     exchange(&mut cl, &mut srv, &mut env);
-    // Everything arrived intact and in order.
     let mut total = 0;
     while !cl.got.is_empty() {
         let (t, c, d) = chan_msg(&cl.take());
@@ -168,8 +163,6 @@ fn the_window_never_grows_past_u32() {
     assert!(srv.can_write());
 }
 
-// ── Key exchange ────────────────────────────────────────────────────────────
-
 #[test]
 fn the_client_can_start_a_new_exchange_and_the_session_goes_on() {
     for strict in [true, false] {
@@ -178,8 +171,7 @@ fn the_client_can_start_a_new_exchange_and_the_session_goes_on() {
         let (mut srv, mut cl) = with_channel(&cfg, &mut env, strict);
         srv.pop_event();
         let sid = cl.session_id.unwrap();
-        // Output the server has queued while the exchange runs is held back and
-        // arrives after it.
+        // Output queued while the exchange runs is held, and arrives after it.
         cl.rekey();
         let held_before = srv.write(b"before");
         assert_eq!(held_before, 6);
@@ -188,13 +180,11 @@ fn the_client_can_start_a_new_exchange_and_the_session_goes_on() {
         assert_eq!(cl.session_id, Some(sid), "the session id is the first exchange's for good");
         let d = cl.take_type(MSG_CHANNEL_DATA);
         assert_eq!(chan_msg(&d).2, b"before");
-        // Both directions work under the new keys.
         assert_eq!(srv.write(b"after"), 5);
         cl.data(0, b"typed");
         exchange(&mut cl, &mut srv, &mut env);
         assert_eq!(chan_msg(&cl.take_type(MSG_CHANNEL_DATA)).2, b"after");
         assert_eq!(srv.pop_event(), Some(Event::Data(b"typed".to_vec())));
-        // And a second one.
         cl.rekey();
         exchange(&mut cl, &mut srv, &mut env);
         assert!(cl.kex.is_none());
@@ -210,7 +200,6 @@ fn writes_wait_while_keys_change() {
     let mut env = TestEnv::default();
     let (mut srv, mut cl) = with_channel(&cfg, &mut env, true);
     cl.rekey();
-    // Deliver the client's KEXINIT only.
     let b = std::mem::take(&mut cl.out);
     srv.feed(&mut env, &b);
     assert!(!srv.can_write(), "no channel data between KEXINIT and NEWKEYS");
@@ -230,9 +219,7 @@ fn a_message_of_the_upper_layers_during_the_exchange_is_refused() {
 
 #[test]
 fn strict_key_exchange_refuses_an_ignore_before_kexinit() {
-    // The Terrapin shape: a packet slipped in before the client's KEXINIT shifts
-    // the sequence numbers. With strict key exchange offered, KEXINIT must be
-    // packet 0.
+    // Terrapin: a packet before the client's KEXINIT shifts the sequence numbers. With strict key exchange, KEXINIT must be packet 0.
     let cfg = config();
     let mut env = TestEnv::default();
     let mut srv = Server::new(&cfg, &mut env);
@@ -290,10 +277,7 @@ fn without_strict_an_ignore_before_kexinit_is_the_old_behavior() {
     assert!(cl.session_id.is_some());
 }
 
-/// With `Config::require_strict_kex` a client that does not offer strict key
-/// exchange is refused at its first KEXINIT and the refusal is recorded; one
-/// that offers it is served, and with the option off both are.
-///
+/// The refusal is recorded, and a client that does offer strict mode is served.
 /// **Canary.** `sshd-strict-kex-canary`: the server lets the client in anyway.
 #[test]
 fn a_client_without_strict_key_exchange_is_refused_when_it_is_required() {
@@ -340,10 +324,7 @@ fn a_key_exchange_with_no_common_algorithm_is_refused_and_recorded() {
     assert_eq!(d.subject, b"SSH-2.0-oldclient");
 }
 
-/// The host key is the keystore's. A host that cannot sign (the keystore refused,
-/// or its key is gone) has no identity to offer: the exchange ends before the
-/// reply, with no host key and no session.
-///
+/// No identity to offer, so the exchange ends before the reply.
 /// **Canary.** Sign with a zero signature when the host says no: the client
 /// sees a reply (and rejects it, but `host_key_seen` is set).
 #[test]
@@ -415,8 +396,6 @@ fn two_connections_have_different_ephemeral_keys_and_session_ids() {
     assert_ne!(a.session_id, b.session_id);
 }
 
-// ── The version lines ───────────────────────────────────────────────────────
-
 #[test]
 fn the_server_speaks_first_with_its_version_and_kexinit() {
     let cfg = config();
@@ -481,8 +460,6 @@ fn a_corrupt_packet_drops_the_connection_without_an_answer() {
     assert!(cl.disconnected.is_none(), "a packet that failed its tag gets no reply under keys it did not earn");
 }
 
-// ── The channel ─────────────────────────────────────────────────────────────
-
 #[test]
 fn only_one_session_and_only_session_channels() {
     let cfg = config();
@@ -495,7 +472,6 @@ fn only_one_session_and_only_session_channels() {
     r.u8();
     assert_eq!(r.u32(), Some(6));
     assert_eq!(env.decisions.last().unwrap().why, "one session at a time");
-    // Port forwarding.
     let mut w = Writer::new(MSG_CHANNEL_OPEN);
     w.string(b"direct-tcpip").u32(7).u32(100).u32(100).string(b"10.0.0.1").u32(80).string(b"127.0.0.1").u32(1234);
     cl.send(&w.buf);
@@ -519,7 +495,7 @@ fn requests_that_are_not_offered_are_refused_and_recorded() {
         assert_eq!((d.rule, d.verdict), (Rule::Session, Verdict::Refuse));
         assert_eq!(d.subject, kind);
     }
-    // env is not honored, and is no reason to record anything.
+    // `env` is not honored, and that is no reason to record anything.
     let n = env.decisions.len();
     let mut r = Writer::default();
     r.string(b"LANG").string(b"C");
@@ -625,7 +601,6 @@ fn the_peer_s_disconnect_ends_the_connection_and_the_channel() {
     exchange(&mut cl, &mut srv, &mut env);
     assert!(srv.is_closed());
     assert_eq!(srv.pop_event(), Some(Event::Closed));
-    // Nothing more is read after it.
     srv.feed(&mut env, b"garbage");
 }
 
@@ -652,9 +627,7 @@ fn a_data_packet_is_one_segment_at_most() {
     assert_eq!(chan_msg(&cl.take_type(MSG_CHANNEL_DATA)).2.len(), MAX_DATA);
 }
 
-/// One unknown message earns one UNIMPLEMENTED, so a client that sends them
-/// and never reads the replies grows the queue until the host stops reading it
-/// (`Server::wants_input`). Canary `sshd-backlog-canary`: it never stops.
+/// One unknown message earns one UNIMPLEMENTED, so a client that never reads grows the queue until `Server::wants_input` stops. Canary `sshd-backlog-canary`: it never stops.
 #[test]
 fn a_client_that_does_not_read_is_not_read_from_without_bound() {
     let cfg = config();
@@ -676,11 +649,7 @@ fn a_client_that_does_not_read_is_not_read_from_without_bound() {
 }
 
 
-/// With `Config::seal_refusals` a refused key exchange and a refused request
-/// carry the report the kernel writes into its sealed security log (reason 3,
-/// the method is not allowed), a request naming the user who made it; without,
-/// they stay on the console and in the volume's log.
-///
+/// Reason 3 is "the method is not allowed", and a request names the user who made it.
 /// **Canary.** `sshd-seal-canary`: no refusal carries a report.
 #[test]
 fn key_exchange_and_session_refusals_are_reported_for_the_sealed_log() {

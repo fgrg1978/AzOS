@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A GET over a byte stream, into a caller's buffer.
-//!
-//! HTTP/1.0, so that the body is never chunked: it ends at `Content-Length`
-//! or, without one, at the close of the stream. Redirects are not followed (a
-//! pinned source answers for itself), and a body that cannot be shown to be
-//! whole is an error: a stream that ends early, with or without a
-//! `Content-Length`, is [`HttpError::Truncated`]. Over TLS a close without
-//! `close_notify` surfaces as `UnexpectedEof`, which is the same thing.
+//! HTTP/1.0, so the body is never chunked: it ends at `Content-Length` or, without one, at the close of the stream. Redirects are not followed (a pinned source answers for itself).
+//! A body that cannot be shown to be whole is an error: a stream that ends early, with or without a `Content-Length`, is [`HttpError::Truncated`]. Over TLS a close without `close_notify` surfaces as `UnexpectedEof`, which is the same thing.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -15,18 +9,12 @@ use std::io::{self, Read, Write};
 /// The most response header this reads.
 pub const HEAD_MAX: usize = 8 * 1024;
 
-/// Why a GET failed.
 #[derive(Debug)]
 pub enum HttpError {
-    /// The stream failed.
     Io(io::Error),
-    /// The status line or a header is not HTTP/1.x as this reads it.
     Malformed,
-    /// A status other than 200.
     Status(u16),
-    /// The body is longer than the buffer.
     TooLarge,
-    /// The body ends before it should.
     Truncated,
 }
 
@@ -107,7 +95,6 @@ pub fn get<S: Read + Write>(stream: &mut S, host: &str, path: &str, buf: &mut [u
     if code != 200 {
         return Err(HttpError::Status(code));
     }
-    // The body bytes that arrived with the header, then the rest of it.
     let first = &head[end + 4..];
     let cap = length.unwrap_or(buf.len());
     if cap > buf.len() || first.len() > cap {

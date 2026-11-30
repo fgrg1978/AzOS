@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The world around the bridge: a model of the kernel (decision journal,
-//! warrants, the refusal switches), the service endpoints it calls, the
-//! operator who signs warrants, and the MCP client that speaks to it.
+//! Kernel, operator and client doubles around the bridge.
 
 use crate::bridge::{Bridge, Config, Host, Invoked, Link, Warrant};
 use crate::catalog::{Export, Iface};
@@ -14,20 +12,17 @@ use azos_idl::{azos_interface, MsgDesc};
 use azos_mcp::json::Value;
 use azos_rpc::wire::{cav, put_token, Caveat, Token, TOKEN_MAX};
 
-// ── the services ─────────────────────────────────────────────────────────────
-
-/// A lamp: a reader and an irreversible effect.
+/// A reader and an irreversible effect.
 #[azos_interface(id = 0x4C41_4D50, level = 1, words = 4)]
 pub trait Lamp {
-    /// Op 1. Set the level; the reply is the level before. Cannot be undone.
+    /// Reply is the level before the set.
     #[once_only]
     #[on_failure(safe_state)]
     #[deadline_ns = 50_000_000]
     fn set(&mut self, level: u32) -> u32;
-    /// Op 2. The level.
     #[idempotent]
     fn get(&self) -> u32;
-    /// Op 3. A word wider than a JSON integer, to test the reply form.
+    /// Wider than a JSON integer, so the reply form is tested.
     #[idempotent]
     fn wide(&self) -> u64;
 }
@@ -51,8 +46,6 @@ impl Lamp for LampState {
     }
 }
 
-/// An interface with an op that declares nothing about its delivery, and one
-/// that takes a capability: neither is a tool.
 #[azos_interface(id = 0x4F44_4421, level = 1, words = 4)]
 pub trait Odd {
     fn plain(&mut self) -> u32;
@@ -62,7 +55,7 @@ pub trait Odd {
 
 pub struct OddState;
 
-/// Ops whose effect class decides what their tool does, beside the delivery.
+/// The effect class decides what the tool does, beside the delivery.
 #[azos_interface(id = 0x4546_4643, level = 1, words = 4)]
 pub trait Effects {
     #[idempotent]
@@ -101,11 +94,11 @@ pub static DECISIONS: Iface = Iface {
     ops: &DecisionsIdl::OPS,
 };
 
-/// Op numbers, as the op tables number them.
+/// Op numbers, as the tables number them.
 pub const SET: u16 = 1;
 pub const GET: u16 = 2;
 
-/// The decisions the model holds, as a `Source`.
+/// The decisions the model holds.
 pub struct Held(pub Vec<ProvenanceRecord>);
 
 impl Source for Held {
@@ -127,8 +120,6 @@ impl Source for Held {
         self.0.iter().find(|p| p.seq == id).copied()
     }
 }
-
-// ── the kernel ───────────────────────────────────────────────────────────────
 
 /// The subject the model writes the bridge's refusals under (its task id).
 pub const ME: u32 = 7;
@@ -177,7 +168,7 @@ impl Kernel {
         }
     }
 
-    /// Write a decision record the way the kernel does; its id.
+    /// Written as the kernel writes one. Returns its id.
     pub fn record_n(&mut self, rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -> u64 {
         let mut p = ProvenanceRecord::new(rule as u8, verdict as u8, subject, n);
         p.seq = self.next;
@@ -201,13 +192,11 @@ impl Host for Kernel {
         self.invokes += 1;
         self.warrants.push(*w);
         if !self.grant {
-            // The kernel refuses the warrant and writes the refusal; nothing is
-            // minted and nothing reaches the server.
+            // Refused here: nothing is minted and the server is not called.
             self.record_n(Rule::CapDenial, Verdict::Deny, ME, [0, 0, 0]);
             return Invoked { result: Err(-1), expiry_ns: 0 };
         }
-        // The warrant is minted: the derive record is the Domain's, and its
-        // third number is the expiry the bridge asked for.
+        // Minted: the derive record is the Domain's, and its third number is the expiry asked for.
         let expiry_ns = self.now + w.life_ns;
         if self.foreign_derive_first {
             self.record_n(Rule::CapDerive, Verdict::Admit, DOMAIN + 2, [0, 0, expiry_ns + 7]);
@@ -244,8 +233,6 @@ impl Host for Kernel {
     }
 }
 
-// ── the operator ─────────────────────────────────────────────────────────────
-
 /// The board's epoch the bridge runs in.
 pub const EPOCH: u32 = 0x5EED_0001;
 /// The root key the operator provisioned.
@@ -255,7 +242,6 @@ pub fn keys() -> Keys {
     Keys::new(ROOT).unwrap()
 }
 
-/// The hex of a token.
 pub fn hex(t: &Token) -> String {
     let mut b = [0u8; TOKEN_MAX];
     let mut at = 0;
@@ -263,13 +249,12 @@ pub fn hex(t: &Token) -> String {
     to_hex(&b[..at])
 }
 
-/// An op mask naming these op numbers.
+/// Bits set for these op numbers.
 pub fn mask(ops: &[u16]) -> u64 {
     ops.iter().fold(0, |m, &o| m | 1 << o)
 }
 
-/// An agent's warrant: `principal`, for `iface` in the epoch `epoch`, with
-/// these caveats in this order.
+/// An agent's warrant for `iface` in `epoch`, caveats in this order.
 pub fn agent_token(principal: u32, epoch: u32, iface: u32, caveats: &[(u8, u64)]) -> Token {
     let mut t = Token::mint(&keys().agent(principal), epoch, principal, iface);
     for &(k, a) in caveats {
@@ -278,7 +263,7 @@ pub fn agent_token(principal: u32, epoch: u32, iface: u32, caveats: &[(u8, u64)]
     t
 }
 
-/// An agent's usual warrant: the ops in `ops`, lapsing at `expiry`.
+/// The usual warrant: `ops` allowed, lapsing at `expiry`.
 pub fn agent(principal: u32, iface: u32, ops: &[u16], expiry: u64) -> Token {
     agent_token(principal, EPOCH, iface, &[(cav::EXPIRY, expiry), (cav::OP_MASK, mask(ops))])
 }
@@ -300,7 +285,7 @@ pub fn human_token(principal: u32, proposal: u32, caveats: &[(u8, u64)]) -> Toke
     t
 }
 
-/// The operator's warrant the console shows at boot: `principal`, until `expiry`.
+/// The operator's boot warrant: `principal`, until `expiry`.
 pub fn admin(principal: u32, expiry: u64) -> Token {
     let mut t = Token::mint(&keys().admin(principal), EPOCH, principal, crate::catalog::CONTROL_ID);
     t.attenuate(Caveat::new(cav::EXPIRY, expiry)).unwrap();
@@ -308,9 +293,7 @@ pub fn admin(principal: u32, expiry: u64) -> Token {
     t
 }
 
-// ── the link and the client ──────────────────────────────────────────────────
-
-/// What the bridge wrote: one entry per link write (one line each).
+/// What the bridge wrote, one line per link write.
 #[derive(Default)]
 pub struct Wire {
     pub lines: Vec<String>,
@@ -341,7 +324,6 @@ pub fn exports() -> Vec<Export> {
     ]
 }
 
-/// The bridge, its kernel, its wire, and the client's counter.
 pub struct Session {
     pub bridge: Bridge,
     pub k: Kernel,
@@ -350,12 +332,10 @@ pub struct Session {
 }
 
 impl Session {
-    /// Bytes as the client writes them.
     pub fn raw(&mut self, bytes: &[u8]) {
         self.bridge.on_bytes(&mut self.k, &mut self.wire, bytes);
     }
 
-    /// One line the client writes.
     pub fn line(&mut self, json: &str) {
         let mut b = json.as_bytes().to_vec();
         b.push(b'\n');
@@ -367,7 +347,7 @@ impl Session {
         std::mem::take(&mut self.wire.lines).iter().map(|l| Value::parse(l).expect("the bridge writes JSON")).collect()
     }
 
-    /// A request; the one answer.
+    /// One request and its one answer.
     pub fn request(&mut self, method: &str, params: &str) -> Value {
         self.next_id += 1;
         let id = self.next_id;
@@ -421,7 +401,6 @@ pub fn session() -> Session {
     session_with(config(), keys(), exports())
 }
 
-/// The `result` of an answer.
 pub fn result(a: &Value) -> &Value {
     a.get("result").unwrap_or_else(|| panic!("a result: {a:?}"))
 }

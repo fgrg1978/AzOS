@@ -1,34 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! tmpfs — the kernel's RAM file system, mounted at `/` and at `/tmp`.
+//! RAM filesystem. `/` and `/tmp` are separate instances, so one cannot fill the other.
 //!
-//! An instance is a fixed table of entries (files and directories) behind a
-//! spinlock; file data lives on the kernel heap. `/` and `/tmp` are two
-//! instances, so each has its own bounds and a flood in one cannot starve the
-//! other.
-//!
-//! ## Bounds (Kconfig, per instance)
-//! | Constant           | Meaning                                         |
-//! |--------------------|-------------------------------------------------|
-//! | `TMPFS_MAX_FILES`  | Entries, files and directories together         |
-//! | `TMPFS_MAX_BYTES`  | Data bytes; a write past it is refused, and     |
-//! |                    | on `/tmp` first evicts the oldest closed file   |
-//! | `TMPFS_NAME_LEN`   | One name, NUL included (63 bytes)               |
-//!
-//! `/tmp` is scratch space and evicts (FIFO, files that nobody has open; a
-//! write that only open files stand in the way of is refused); `/` never does: a full `/` refuses the write. A full
-//! entry table is refused (`NoSpace`) on both, never evicted for.
-//!
-//! ## Keys
-//! A file is named to the VFS by its entry, not by its path: the key holds
-//! the entry's slot and a 48-bit id, so it follows the file through a rename and
-//! names nothing once the file is gone (a write through it never recreates
-//! it). A file that is not there yet is named by its directory's slot and id
-//! plus the leaf name, which is what `create` needs. Neither form depends on
-//! the length of the path, which only the caller's buffers bound.
-//!
-//! A file unlinked or renamed over while open stays alive, unnamed, until its
-//! last close (`opened` / `released`).
+//! A present file's key is its slot and a 48-bit id. It follows a rename and
+//! names nothing once the entry is gone. A file not there yet is the directory's
+//! slot and id plus the leaf. `/tmp` evicts the oldest closed file to fit a
+//! write. `/` refuses it. A full entry table is `NoSpace` on both. An unlink
+//! of an open file keeps the entry until the last close.
 
 extern crate alloc;
 
@@ -43,7 +21,6 @@ pub const TMPFS_MAX_FILES: usize = azos_limits::TMPFS_MAX_FILES;
 pub const TMPFS_MAX_BYTES: usize = azos_limits::TMPFS_MAX_KB * 1024;
 /// Longest name including its NUL.
 pub const TMPFS_NAME_LEN: usize = 64;
-/// `FS_TYPE_*` tag of tmpfs.
 pub const FS_TYPE_TMPFS: u32 = 2;
 
 /// `parent` of an entry directly under the mount point.
@@ -53,8 +30,7 @@ const ORPHAN: u16 = u16::MAX - 1;
 
 /// Bytes of a key before the leaf name: slot (`u16`) and id (48 bits).
 const KEY_HEAD: usize = 8;
-/// The last id an instance hands out: it makes no more entries after (2^48
-/// creates is not reachable), where a wrapped id could match a stale key.
+/// Last id handed out. A wrapped id could match a stale key, so creation stops here.
 const ID_MAX: u64 = (1 << 48) - 1;
 
 const _: () = assert!(KEY_HEAD + TMPFS_NAME_LEN - 1 <= INODE_KEY_LEN);
@@ -65,14 +41,13 @@ struct Entry {
     name:     [u8; TMPFS_NAME_LEN],
     data:     *mut u8,
     capacity: usize,
-    /// Logical size of a file; 0 for a directory.
+    /// Logical size. 0 for a directory.
     size:     usize,
     /// Lower is older; refreshed by every write.
     seq:      u32,
-    /// Never repeats on an instance (see [`ID_MAX`]): a key holding the id of
-    /// a freed entry names nothing.
+    /// Never repeats (see [`ID_MAX`]). A key with a freed entry's id names nothing.
     id:       u64,
-    /// Open files on it (`opened` / `released`).
+    /// Open count (`opened` / `released`).
     refs:     u16,
     parent:   u16,
     is_dir:   bool,
@@ -96,7 +71,7 @@ struct State {
     evicts:     bool,
 }
 
-/// The components of a path, empty ones (`a//b`, a trailing `/`) dropped.
+/// Path components. Empty ones (`a//b`, a trailing `/`) are dropped.
 fn components(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     path.split(|&b| b == b'/').filter(|c| !c.is_empty())
 }
@@ -119,8 +94,7 @@ impl State {
         self.entries.iter().position(|e| e.active && e.parent == parent && name_is(&e.name, name))
     }
 
-    /// The directory holding the last component of `path`, and that component.
-    /// A path longer than the VFS's own (`MAX_PATH`) names nothing.
+    /// Directory of the last component, and that component. Longer than [`MAX_PATH`] names nothing.
     fn split<'a>(&self, path: &'a [u8]) -> Result<(u16, &'a [u8]), FsErr> {
         let len = components(path).map(|c| c.len() + 1).sum::<usize>().saturating_sub(1);
         if len >= MAX_PATH { return Err(FsErr::NameTooLong); }
@@ -187,7 +161,6 @@ impl State {
         Ok(slot)
     }
 
-    /// The key naming entry `slot` itself.
     fn key_of(&self, slot: usize) -> InodeKey {
         let mut bytes = [0u8; INODE_KEY_LEN];
         bytes[..2].copy_from_slice(&(slot as u16).to_le_bytes());
@@ -195,9 +168,7 @@ impl State {
         InodeKey { bytes }
     }
 
-    /// The key naming `leaf` in directory `dir`, whether or not it is there.
-    /// `dir` may be [`ORPHAN`]: a directory that is not there, so the key
-    /// names nothing.
+    /// Key for `leaf` in `dir`, present or not. [`ORPHAN`] names nothing.
     fn key_in(&self, dir: u16, leaf: &[u8]) -> InodeKey {
         let mut bytes = [0u8; INODE_KEY_LEN];
         bytes[..2].copy_from_slice(&dir.to_le_bytes());
@@ -208,8 +179,7 @@ impl State {
         InodeKey { bytes }
     }
 
-    /// The directory and leaf a key names, or the entry itself when it has no
-    /// leaf. `None` when the directory or the entry is gone.
+    /// Directory and leaf, or the entry itself when there is no leaf. `None` if either is gone.
     fn target<'k>(&self, key: &'k InodeKey) -> Option<(u16, &'k [u8])> {
         let slot = u16::from_le_bytes([key.bytes[0], key.bytes[1]]);
         let mut id = [0u8; 8];
@@ -224,7 +194,6 @@ impl State {
         Some((slot, leaf))
     }
 
-    /// The entry a key names now.
     fn resolve(&self, key: &InodeKey) -> Option<usize> {
         let (slot, leaf) = self.target(key)?;
         if leaf.is_empty() {
@@ -233,8 +202,7 @@ impl State {
         self.find(slot, leaf)
     }
 
-    /// Set file `idx`'s size to `len`, which is at most its size, and give
-    /// the allocation back down to it, so `TMPFS_MAX_BYTES` bounds the heap.
+    /// Shrink file `idx` to `len` and give the spare allocation back, so [`TMPFS_MAX_BYTES`] bounds the heap.
     fn cut(&mut self, idx: usize, len: usize) {
         let e = &mut self.entries[idx];
         self.used_bytes -= e.size - len;
@@ -257,8 +225,7 @@ impl State {
         e.capacity = len;
     }
 
-    /// Take entry `idx` off its name. Open files keep it alive, unnamed, until
-    /// the last one closes ([`TmpFs::released`]).
+    /// Take `idx` off its name. Open files stay, unnamed, until the last close.
     fn remove(&mut self, idx: usize) {
         let e = &mut self.entries[idx];
         if e.refs > 0 {
@@ -279,9 +246,7 @@ impl State {
         *e = EMPTY_ENTRY;
     }
 
-    /// Free the oldest named file that nothing has open and is not `keep`;
-    /// `false` when there is none. Directories are never evicted, nor a file a
-    /// descriptor follows.
+    /// Free the oldest named file nothing has open, except `keep`. Directories and followed files stay.
     fn evict_oldest(&mut self, keep: Option<usize>) -> bool {
         let victim = (0..TMPFS_MAX_FILES)
             .filter(|&i| {
@@ -295,8 +260,7 @@ impl State {
         }
     }
 
-    /// Write `data` at `offset` of file `slot`, growing it. A gap before
-    /// `offset` reads back as zeros.
+    /// Write `data` at `offset`, growing the file. A gap reads back as zeros.
     fn put(&mut self, slot: usize, offset: usize, data: &[u8]) -> Result<(), FsErr> {
         let end = offset.checked_add(data.len())
             .filter(|&e| e <= TMPFS_MAX_BYTES)
@@ -347,7 +311,6 @@ impl State {
     }
 }
 
-/// One RAM file system.
 pub struct TmpFs {
     state: SpinLock<State>,
 }
@@ -359,8 +322,7 @@ impl TmpFs {
         self.state.lock().entries.iter().filter(|e| e.active).map(|e| e.capacity).sum()
     }
 
-    /// `evicts`: a write past the byte bound frees the oldest file to fit
-    /// (scratch space) instead of being refused.
+    /// `evicts`: a write past the byte bound frees the oldest file instead of failing.
     pub const fn new(evicts: bool) -> Self {
         TmpFs { state: SpinLock::new(State::new(evicts)) }
     }
@@ -381,9 +343,7 @@ impl FileSystem for TmpFs {
 
     fn sync(&self) -> Result<(), FsErr> { Ok(()) }
 
-    /// The entry's own key when `name` is there; else the key of the leaf in
-    /// its directory, which names nothing yet (and nothing at all when the
-    /// directory is not there either). `None` when `name` is not a legal path.
+    /// The entry's key when `name` exists. Otherwise the leaf's key, which names nothing yet. `None` if the path is illegal.
     fn key_for(&self, name: &[u8]) -> Option<InodeKey> {
         if components(name).any(|c| c.contains(&0)) { return None; }
         let st = self.state.lock();
@@ -412,8 +372,7 @@ impl FileSystem for TmpFs {
         self.read_at(key, 0, dst)
     }
 
-    /// Replace the whole file, creating it when the key names a leaf that is
-    /// not there yet.
+    /// Replace the whole file. A missing leaf is created.
     fn write_all(&self, key: &InodeKey, src: &[u8]) -> Result<(), FsErr> {
         let mut st = self.state.lock();
         let slot = match st.resolve(key) {
@@ -451,8 +410,7 @@ impl FileSystem for TmpFs {
         Ok(n)
     }
 
-    /// Writes the file the key names; a file that is gone (unlinked and not
-    /// open, evicted) is not made again.
+    /// Write the file the key names. A gone file is not created again.
     fn write_at(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, FsErr> {
         let offset = usize::try_from(offset).map_err(|_| FsErr::Io)?;
         if src.is_empty() { return Ok(0); }
@@ -467,9 +425,7 @@ impl FileSystem for TmpFs {
 
     fn keys_follow_file(&self) -> bool { true }
 
-    /// Its files are the page cache's too (storage L11): a file-backed `mmap`
-    /// of a tmpfs file needs the cache's frames, and `read`/`write` through the
-    /// same pages are what keeps a mapping and the file one.
+    /// File bytes live in the page cache too, so `mmap` and `read`/`write` share pages.
     fn page_cached(&self) -> bool { true }
 
     fn opened(&self, key: &InodeKey) {
@@ -530,8 +486,7 @@ impl FileSystem for TmpFs {
         Ok(())
     }
 
-    /// A file replaces a file; a directory is never the target of a rename
-    /// and cannot move into itself.
+    /// A file replaces a file. A directory is never the target and cannot move into itself.
     fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), FsErr> {
         let mut st = self.state.lock();
         let src = st.existing(from)?;
@@ -571,7 +526,7 @@ impl FileSystem for TmpFs {
         })
     }
 
-    /// The cookie is the slot to resume at.
+    /// Cookie is the slot to resume at.
     fn readdir(&self, dir: &[u8], cookie: u64, out: &mut DirEnt) -> Result<Option<u64>, FsErr> {
         let st = self.state.lock();
         let d = if components(dir).next().is_none() {

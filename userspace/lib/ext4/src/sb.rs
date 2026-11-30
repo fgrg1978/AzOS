@@ -18,10 +18,10 @@ const INCOMPAT_FLEX_BG: u32 = 0x200;
 const INCOMPAT_EA_INODE: u32 = 0x400;
 const INCOMPAT_CSUM_SEED: u32 = 0x2000;
 const INCOMPAT_LARGEDIR: u32 = 0x4000;
-/// What this parser reads. Every other bit (compression, a journal device,
-/// meta_bg, MMP, dirdata, inline_data, encrypt, casefold, any bit it does
-/// not know) refuses the mount. `ea_inode` is read: extended attributes are
-/// not, so where their values live changes nothing here.
+/// Accepted incompat bits. Any other (compression, a journal device, meta_bg,
+/// MMP, dirdata, inline_data, encrypt, casefold, unknown) refuses the mount.
+/// `ea_inode` is read: extended attributes are not, so where their values live
+/// changes nothing here.
 const INCOMPAT_READ: u32 = INCOMPAT_FILETYPE
     | INCOMPAT_EXTENTS
     | INCOMPAT_64BIT
@@ -32,8 +32,7 @@ const INCOMPAT_READ: u32 = INCOMPAT_FILETYPE
 
 const RO_COMPAT_BIGALLOC: u32 = 0x200;
 const RO_COMPAT_METADATA_CSUM: u32 = 0x400;
-/// Read-only compatible bits that change how a block is addressed. Every
-/// other one only constrains a writer.
+/// Read-only compatible bits that change how a block is addressed. Every other one only constrains a writer.
 const RO_COMPAT_ADDRESSING: u32 = RO_COMPAT_BIGALLOC;
 
 const CSUM_TYPE_CRC32C: u8 = 1;
@@ -45,7 +44,6 @@ const BG_INODE_UNINIT: u16 = 0x1;
 /// `bg_checksum`'s offset in a descriptor.
 const BG_CHECKSUM: usize = 0x1E;
 
-/// The feature words as read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Features {
     pub compat: u32,
@@ -71,7 +69,6 @@ impl Features {
     }
 }
 
-/// What the parser keeps of the superblock.
 #[derive(Clone, Copy, Debug)]
 pub struct Super {
     pub block_size: u32,
@@ -178,8 +175,7 @@ impl Super {
         if (groups as u64) * (inodes_per_group as u64) != inodes_count as u64 {
             return Err(MountError::Geometry);
         }
-        // The descriptor table follows the superblock's block and must lie
-        // inside the volume.
+        // The descriptor table follows the superblock's block and must lie inside the volume.
         let gdt_blocks = (groups as u64 * desc_size as u64).div_ceil(block_size as u64);
         if first_data_block as u64 + 1 + gdt_blocks > blocks_count {
             return Err(MountError::Geometry);
@@ -202,13 +198,11 @@ impl Super {
         })
     }
 
-    /// Blocks one group's inode table takes.
     pub(crate) fn itable_blocks(&self) -> u64 {
         (self.inodes_per_group as u64 * self.inode_size as u64).div_ceil(self.block_size as u64)
     }
 }
 
-/// One group descriptor, the fields read.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Group {
     pub inode_table: u64,
@@ -216,14 +210,12 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    /// Is the group's inode table uninitialised (no inode in it is in use)?
     pub(crate) fn inode_uninit(&self) -> bool {
         self.flags & BG_INODE_UNINIT != 0
     }
 }
 
 impl<S: BlockSource> Volume<S> {
-    /// Read group `g`'s descriptor, checking its checksum.
     pub(crate) fn group(&mut self, g: u32) -> Result<Group, Error> {
         if g >= self.sb.groups {
             return Err(Corrupt::InodeRange.into());
@@ -258,8 +250,7 @@ impl<S: BlockSource> Volume<S> {
         Ok(g)
     }
 
-    /// Read every descriptor once: a volume whose table is damaged anywhere is
-    /// refused at mount, not at the first file that lives in the bad group.
+    /// A damaged descriptor table is refused at mount, before any file in the bad group is opened.
     pub(crate) fn check_groups(&mut self) -> Result<(), MountError> {
         for g in 0..self.sb.groups {
             match self.group(g) {

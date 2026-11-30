@@ -2,28 +2,24 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 
-//! Ethernet, ARP, IPv4, ICMP, UDP, TCP, and a BSD-style socket API.
-//!
-//! Polled: call `net_poll` from a timer tick or the shell.
+//! Polled stack: Ethernet, ARP, IPv4, ICMP, UDP, TCP, and a BSD-style socket API. Call `net_poll` from a timer tick or the shell.
 
 pub mod ethernet;
 pub mod arp;
 pub mod checksum;
 pub mod ip;
-// The packet-filter seam: ingress, egress and forward hooks of `ip`.
 pub mod filter;
 pub mod ipv6;
 pub mod igmp;
 pub mod udp;
 #[cfg(any(feature = "estop-ingress-eth", feature = "estop-ingress-udp"))]
 pub mod estop_tap;
-// Pure sequence arithmetic, split out of tcp.rs so a host suite can reach it.
 pub mod seq;
 pub mod tcp;
 pub mod wait;
-// one receive pass at a time (`net_poll`'s owner bit).
+// One receive pass at a time (`net_poll`'s owner bit).
 pub mod rx_owner;
-// Interfaces whose NIC queue a ring-3 program took (`ty::NIC_QUEUE`).
+// An interface whose NIC queue a ring-3 program took (`ty::NIC_QUEUE`).
 pub mod nic_queue;
 pub mod socket;
 #[allow(dead_code)]
@@ -36,26 +32,17 @@ pub use net_queue::TxBatch;
 
 azos_common::ro_hook! {
     /// Where the stack's random bytes come from, installed by the kernel at boot.
-    ///
-    /// A hook and not a call, the same seam as `set_cap_deny_recorder` in
-    /// `crates/core/syscall`: the entropy pool is wired by the kernel, the one place
-    /// that sees both it and this crate. While no source is installed, or the
-    /// installed one answers `false` (pool unseeded — the boards today), each
-    /// consumer keeps its runtime-counter mix: the DHCP xid, the DNS id and
-    /// source port, the NTP nonce and the TCP ISN secret.
+    /// `false`, or no source installed, means the pool is unseeded and each caller keeps its own counter mix.
     static RANDOM_SOURCE: fn(&mut [u8]) -> bool;
 }
-/// Install the random source. `f` fills the whole slice and returns `true`,
-/// or returns `false` and leaves the caller to its fallback. Called once at boot.
+/// Install the random source. `f` fills the slice and returns `true`, or returns `false` and the caller keeps its fallback. Called once, at boot.
 pub fn set_random_source(f: fn(&mut [u8]) -> bool) {
     RANDOM_SOURCE.set(f);
 }
 
-/// Fill `buf` from the installed source; `false` when there is none or it
-/// has nothing to give.
+/// Fill `buf` from the installed source. `false` when there is none, or it has nothing to give.
 pub fn net_random_fill(buf: &mut [u8]) -> bool {
-    // Copy the pointer out: the source takes its own lock, and nesting the
-    // two buys nothing.
+    // Copy the pointer out first. The source takes its own lock.
     let f = RANDOM_SOURCE.get();
     match f {
         Some(f) => f(buf),
@@ -69,18 +56,12 @@ pub use socket::{
     socket_listen, socket_listen_bound, socket_accept,
     socket_send, socket_recv, socket_close,
     SockAddr, socket_open,
-    // Per-task ownership: the syscall gate reads `socket_owner`; exit calls
-    // `socket_release_all`.
     socket_create_owned, socket_accept_owned, socket_owner, socket_move_owner, socket_give_back, OwnerMove,
     socket_release_all, SOCK_OWNER_KERNEL, MAX_SOCKETS,
-    // Raw layer-2 sockets (kernel-owned): the EtherType wanted (`ETH_P_ALL`
-    // for all); `socket_bind` takes the interface in `port`.
+    // Kernel-owned raw sockets: `ETH_P_ALL` is every EtherType, and `socket_bind`'s `port` is the interface.
     socket_create_packet, ETH_P_ALL,
 };
 
-// The interface registry and the routing table (`ip.rs`): the kernel's boot
-// code installs the topology's static routes through these, and the shell and
-// the info syscall read them.
 pub use ip::{Iface, IfIndex, Egress, Route, RouteError, MAX_IFS, PRIMARY_IF};
 
 pub use ipv6::{
@@ -94,9 +75,6 @@ pub const DEFAULT_IP:      [u8; 4] = [10, 0, 2, 15];
 pub const DEFAULT_GATEWAY: [u8; 4] = [10, 0, 2, 2];
 pub const DEFAULT_MASK:    [u8; 4] = [255, 255, 255, 0];
 
-// Every NIC is a queue pair numbered once in `net_init`. The hot path reads
-// that number; it does not probe a device per frame.
-
 /// The interface that owns the frame's source MAC, else the primary.
 fn tx_link(frame: &[u8]) -> Option<(IfIndex, Iface)> {
     let mac = frame.get(6..12).and_then(|m| <&[u8; 6]>::try_from(m).ok());
@@ -104,8 +82,7 @@ fn tx_link(frame: &[u8]) -> Option<(IfIndex, Iface)> {
     ip::iface_get(ifindex).map(|i| (ifindex, i))
 }
 
-/// Send a raw Ethernet frame via the NIC of the interface it names. Refused
-/// while a ring-3 program holds that interface's queue (`nic_queue`).
+/// Send a raw Ethernet frame on the interface its source MAC names. Refused while a ring-3 program holds that queue.
 pub fn net_raw_send(frame: &[u8]) -> i32 {
     let Some((ifindex, link)) = tx_link(frame) else { return -1 };
     if !nic_queue::stack_may_send(ifindex) {
@@ -113,8 +90,7 @@ pub fn net_raw_send(frame: &[u8]) -> i32 {
     }
     match net_queue::submit(link.nic as usize, frame) {
         Ok(n) => {
-            // The frame may have started the ring's budget clock: the poller
-            // must look at the ring within its cadence (`reap_tx`).
+            // May have started the ring's budget clock: the poller has to look within `reap_tx`'s cadence.
             tcp::note_tx_sent(net_queue::tx_look_ticks());
             n as i32
         }
@@ -122,7 +98,6 @@ pub fn net_raw_send(frame: &[u8]) -> i32 {
     }
 }
 
-/// The NIC of `ifindex` when a ring-3 program holds its queue (`nic_queue`).
 fn taken_nic(ifindex: IfIndex) -> Option<usize> {
     if !nic_queue::taken(ifindex) {
         return None;
@@ -130,60 +105,44 @@ fn taken_nic(ifindex: IfIndex) -> Option<usize> {
     ip::iface_get(ifindex).filter(|i| i.attached()).map(|l| l.nic as usize)
 }
 
-/// Post `frame` on the NIC of `ifindex`, whose queue a ring-3 program took
-/// (`nic_queue`): the taker's own path, the one `net_raw_send` refuses the
-/// stack. `false` when the queue is not taken (any more), the interface has
-/// no NIC or the NIC refused the frame.
+/// Post `frame` on a queue a ring-3 program holds: the path [`net_raw_send`] refuses the stack.
+/// `false` when the queue is not taken, the interface has no NIC, or the NIC refused the frame.
 pub fn nic_queue_send(ifindex: IfIndex, frame: &[u8]) -> bool {
     taken_nic(ifindex).is_some_and(|nic| net_queue::submit(nic, frame).is_ok())
 }
 
-/// Open a batch on the NIC of a taken queue and answer its number: the frames
-/// the taker posts until [`nic_queue_batch_end`] share a doorbell.
+/// Open a batch on a taken queue. Frames posted until [`nic_queue_batch_end`] share a doorbell. Returns the NIC number.
 pub fn nic_queue_batch_begin(ifindex: IfIndex) -> Option<usize> {
     let nic = taken_nic(ifindex)?;
     net_queue::batch_begin(nic);
     Some(nic)
 }
 
-/// Close the batch [`nic_queue_batch_begin`] opened on NIC `nic`, by number:
-/// the queue may have gone back to the stack meanwhile (the taker's receive
-/// ring failed), and the batch must not stay open on the stack's NIC.
+/// Close the batch [`nic_queue_batch_begin`] opened on NIC `nic`.
+/// The queue may have returned to the stack, and the batch must not stay open on the stack's NIC.
 pub fn nic_queue_batch_end(nic: usize) {
     net_queue::batch_end(nic);
 }
 
-/// Announce what was posted on the NIC of a taken queue now: a frame that
-/// asked for its departure stamp must not wait for its batch.
+/// Doorbell a taken queue's NIC now. A frame that asked for a departure stamp must not wait for the batch.
 pub fn nic_queue_flush(ifindex: IfIndex) {
     if let Some(nic) = taken_nic(ifindex) {
         net_queue::flush(nic);
     }
 }
 
-/// Initialize the network stack.
-///
-/// Must be called after the transport driver is ready (VirtIO net, the DesignWare MAC, an Intel NIC or a USB one).
+/// Start the stack. The transport (VirtIO net, the DesignWare MAC, an Intel NIC, or a USB one) must already be up.
 pub fn net_init() {
-    // Seed the TCP ISN secret from runtime entropy so an attacker who has the
-    // binary cannot predict every initial sequence number (RFC 6528). This
-    // bare-metal target has no dedicated TRNG crate today, so we mix the
-    // CLINT cycle counter at boot (unpredictable from static analysis) plus
-    // each transport MAC. `tcp::init` (`isn_secret_from_pool`) already
-    // replaces this seed outright with real entropy once a seeded source is
-    // installed (`net_random_fill`) — this call stays the floor for boards
-    // that never get one.
+    // RFC 6528: seed the ISN from the boot-time counter so the binary alone does not predict it.
+    // `tcp::init` (`isn_secret_from_pool`) replaces this once `net_random_fill` is seeded. This stays the floor for a board that never gets one.
     let boot_time = azos_time::now();
     let seed = (boot_time as u32) ^ ((boot_time >> 32) as u32);
     tcp::isn_secret_seed(seed);
 
-    // Number the NICs once — everything after this point (`net_raw_send`, the
-    // receive pass) reads the cached table instead of re-probing the devices
-    // per frame. See `net_queue`'s module doc.
+    // Number the NICs once. Sends and the receive pass read that table instead of probing per frame.
     let nics = net_queue::select();
 
-    // Every NIC is an interface. The primary one keeps the address configured
-    // for it before the probe (CONFIG.INI), or the QEMU-compatible default.
+    // Keep an address configured before the probe (CONFIG.INI). Otherwise the QEMU default.
     if ip::iface_get(PRIMARY_IF).is_none() {
         ip::iface_configure(PRIMARY_IF, DEFAULT_IP, DEFAULT_MASK, DEFAULT_GATEWAY);
     }
@@ -204,8 +163,6 @@ pub fn net_init() {
     }
 }
 
-/// The primary interface just got its NIC: start the layers that keep its
-/// address (TCP, IPv6) and say so.
 fn primary_up() {
     let Some(cfg) = ip::iface_get(PRIMARY_IF).filter(|i| i.attached()) else { return };
     tcp::init(cfg.mac, cfg.ip);
@@ -224,13 +181,8 @@ fn primary_up() {
     );
 }
 
-/// NIC `nic` joined the device table after [`net_init`] numbered the others (a
-/// USB network function, `net_queue::register_usb`): give it an interface. A
-/// NIC that was attached before (the same function plugged in again) keeps its
-/// interface and takes the MAC it states now. The first NIC of the machine
-/// becomes the primary interface and starts TCP and IPv6 as `net_init` does.
-/// The interface keeps its number when the NIC goes away: frames sent on it
-/// fail until the NIC is back. `None` when the interface table is full.
+/// Attach NIC `nic` after [`net_init`] numbered the others (a USB network function, `net_queue::register_usb`). A replug keeps its interface and takes the MAC it states now.
+/// The first NIC becomes the primary and starts TCP and IPv6. The interface number survives the NIC leaving. `None` when the table is full.
 pub fn net_nic_added(nic: usize) -> Option<IfIndex> {
     let primary_was_up = ip::iface_get(PRIMARY_IF).is_some_and(|i| i.attached());
     let mac = net_queue::mac(nic);
@@ -243,32 +195,19 @@ pub fn net_nic_added(nic: usize) -> Option<IfIndex> {
     ifindex
 }
 
-/// Poll for incoming packets and process them.
-/// Should be called periodically (e.g. from timer handler or shell loop).
-///
-/// Drains up to `NET_RX_DRAIN_PER_POLL` frames per call (Kconfig) instead of
-/// just one — otherwise the kernel falls behind under load.
-/// The pass is one TX batch: the replies it sends and the RX buffers it
-/// re-posts are announced to the NIC with one doorbell each, at the end of
-/// the pass (`net_tx_batch_begin`).
-///
-/// Returns `true` when the budget ran out with frames possibly still
-/// queued: the caller should run another pass soon rather than wait for an
-/// interrupt that, with RX interrupts off for the drain, will not come.
+/// Drain up to `NET_RX_DRAIN_PER_POLL` frames on each interface, as one TX batch: replies and re-posted buffers share a doorbell at the end.
+/// `true` when the budget ran out with frames possibly still queued. Poll again: with RX interrupts off for the drain, another one will not come.
 pub fn net_poll() -> bool {
-    // one pass at a time, whoever calls. A caller that finds a pass in
-    // progress returns at once; the owner runs one more pass for it.
+    // One pass at a time. A caller that finds one running returns. The owner runs another pass for it.
     if azos_limits::CANARY_RUNTIME && RX_OWNER_BYPASS.load(core::sync::atomic::Ordering::Relaxed) {
         return net_poll_pass();
     }
     RX_OWNER.run(net_poll_pass)
 }
 
-/// The owner of the receive pass: see [`rx_owner`].
 static RX_OWNER: rx_owner::PassOwner = rx_owner::PassOwner::new();
 
-/// Runtime canary `net-rx-two-consumers` (Kconfig `CANARY_RUNTIME` only):
-/// every `net_poll` drains on its own again, as before N8.
+/// Runtime canary `net-rx-two-consumers` (Kconfig `CANARY_RUNTIME` only): every `net_poll` drains on its own.
 static RX_OWNER_BYPASS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Arm the `net-rx-two-consumers` canary. Inert unless `CANARY_RUNTIME`.
@@ -276,8 +215,7 @@ pub fn set_rx_owner_bypass(on: bool) {
     RX_OWNER_BYPASS.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Runtime canary `net-rx-copy` (Kconfig `CANARY_RUNTIME` only): the
-/// receive pass copies each frame out under the driver lock again.
+/// Runtime canary `net-rx-copy` (Kconfig `CANARY_RUNTIME` only): the receive pass copies each frame out under the driver lock.
 static RX_COPY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Arm the `net-rx-copy` canary. Inert unless `CANARY_RUNTIME`.
@@ -285,48 +223,34 @@ pub fn set_rx_copy(on: bool) {
     RX_COPY.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Cycles spent in receive passes that took frames, and those frames.
 static RX_PASS_CYCLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static RX_PASS_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// `net_poll` calls that found another pass in progress and left it a
-/// request instead of draining, since boot.
+/// `net_poll` calls that found a pass in progress and left a request instead of draining.
 pub fn rx_pass_contended() -> u64 {
     RX_OWNER.contended()
 }
 
-/// Whether the net-poll task is running (it says so when it starts,
-/// [`wait::note_poller_started`]): then it is the receive path's consumer and
-/// an inline `net_poll` from another task only adds a request to its pass.
+/// The net-poll task has started ([`wait::note_poller_started`]): it then consumes the receive path, and another task's `net_poll` only enqueues a request.
 pub fn poller_running() -> bool {
     wait::poller_started()
 }
 
-/// One receive pass: the body of [`net_poll`], run by its owner only.
-///
-/// Every attached interface is drained in turn, each with the whole budget: a
-/// flood on one link must not starve the others of their pass, and the total
-/// stays bounded by `MAX_IFS` budgets. A frame is offered to the packet
-/// sockets first (`socket::packet_rx`), then handled by its EtherType with the
-/// MAC and address of the interface it arrived on.
+/// Each interface gets a full drain budget, so one flood cannot starve another. Packet sockets see the frame before the EtherType handler.
 fn net_poll_pass() -> bool {
-    /// Bound the drain so we don't starve other tasks if the device is
-    /// flooding (e.g. broadcast storm): `CONFIG_NET_RX_DRAIN_PER_POLL`, 64 by
-    /// default ≈ one Ethernet line-rate burst.
+    /// Cap a flood so other tasks still run: `CONFIG_NET_RX_DRAIN_PER_POLL`, 64 by default, about one line-rate burst.
     const MAX_DRAIN_PER_CALL: usize = azos_limits::NET_RX_DRAIN_PER_POLL;
 
     let t0 = azos_wcet::read_cycles();
     let mut drained = 0usize;
     let mut budget_hit = false;
-    // The transmit rings' budget (Kconfig NET_TX_TIMEOUT_MS) is looked at
-    // on every pass: a send alone looks too seldom (`TxWatch`).
+    // The TX rings' budget (`NET_TX_TIMEOUT_MS`) is checked every pass. A send alone looks too seldom (`TxWatch`).
     tcp::set_tx_watch_due(net_queue::reap_tx());
     let batch = net_tx_batch_begin();
     for ifindex in 1..=MAX_IFS as IfIndex {
         let Some(link) = ip::iface_get(ifindex).filter(|i| i.attached()) else { continue };
         let (mac, addr, nic) = (link.mac, link.ip, link.nic as usize);
-        // A queue a ring-3 program took: its frames go to the program's ring,
-        // stamped at the driver boundary, and the stack sees none of them.
+        // A queue a ring-3 program took: its frames go to the program, and the stack sees none of them.
         let mut recv = |max: usize, f: &mut dyn FnMut(&[u8])| net_queue::reap_rx(nic, max, f);
         if let Some(taken) = nic_queue::pass(ifindex, MAX_DRAIN_PER_CALL, &mut recv) {
             drained += taken;
@@ -339,12 +263,9 @@ fn net_poll_pass() -> bool {
                 match hdr.ethertype() {
                     ethernet::ETH_TYPE_ARP  => arp::handle(payload, &mac, &addr),
                     ethernet::ETH_TYPE_IP   => ip::handle(payload, &mac, &addr),
-                    // The IPv6 stack is one global address on the primary
-                    // interface (`ipv6.rs`); a frame from another link has
-                    // no stack to go to.
+                    // IPv6 is one global address on the primary interface. Another link has no stack to deliver to.
                     ethernet::ETH_TYPE_IPV6 if ifindex == PRIMARY_IF =>
                         ipv6::ipv6_rx(payload, payload.len()),
-                    // Kconfig ESTOP_INGRESS_ETH: the e-stop ingress, below ARP and IP.
                     #[cfg(feature = "estop-ingress-eth")]
                     estop_tap::ETH_TYPE_AZES => estop_tap::eth_rx(ifindex, hdr, payload),
                     _                       => {}
@@ -366,7 +287,6 @@ fn net_poll_pass() -> bool {
                 handle(&buf[..n]);
             }
         } else {
-            // Frames come in batches, by reference into the NIC's buffers.
             while taken < MAX_DRAIN_PER_CALL {
                 let n = net_queue::reap_rx(nic, MAX_DRAIN_PER_CALL - taken, &mut handle);
                 if n == 0 { break; }
@@ -377,16 +297,12 @@ fn net_poll_pass() -> bool {
         budget_hit |= taken == MAX_DRAIN_PER_CALL;
     }
     if drained != 0 {
-        // Receive cost: the drain and the protocol work it did, per frame
-        // (`ifconfig`). Cycles on riscv64 (instructions under -icount), TSC ticks
-        // on x86_64; 0 where `read_cycles` has no counter (aarch64 without PMUv3).
+        // Drain plus protocol work, per frame (`ifconfig`). Cycles on riscv64 (instructions under -icount), TSC ticks on x86_64, 0 on aarch64 without PMUv3.
         let dt = azos_wcet::read_cycles().wrapping_sub(t0);
         RX_PASS_CYCLES.fetch_add(dt, core::sync::atomic::Ordering::Relaxed);
         RX_PASS_FRAMES.fetch_add(drained as u64, core::sync::atomic::Ordering::Relaxed);
     }
-    // End of the pass: the ACKs this drain held leave now, one per
-    // connection, however many of its segments arrived in the pass —
-    // inside the TX batch, so they share its doorbell.
+    // Held ACKs leave now, one per connection, inside the TX batch so they share its doorbell.
     if tcp::TCP_DELACK_PASS_FLUSH {
         tcp::flush_held_acks(false);
     }
@@ -394,35 +310,31 @@ fn net_poll_pass() -> bool {
     budget_hit
 }
 
-/// Open a TX batch on the active NIC: frames sent until
-/// [`net_tx_batch_end`] may share one doorbell (at most `NET_TX_BATCH_MAX`
-/// frames wait). Never hold one across a block or a yield: close it first,
-/// or other tasks' frames wait with it. Nests.
+/// Open a TX batch. Frames sent before [`net_tx_batch_end`] may share one doorbell, at most `NET_TX_BATCH_MAX`.
+/// Do not hold one across a block or a yield, or other tasks' frames wait with it. Nests.
 #[inline]
 pub fn net_tx_batch_begin() -> TxBatch {
     net_queue::batch_begin_all()
 }
 
-/// Close the batch [`net_tx_batch_begin`] opened, on the NICs it opened it on;
-/// announces its frames.
+/// Close the batch [`net_tx_batch_begin`] opened and announce its frames.
 #[inline]
 pub fn net_tx_batch_end(batch: TxBatch) {
     net_queue::batch_end_all(batch);
 }
 
-/// Send an ICMP ping to `dst_ip`, from the address of the interface its route
-/// leaves by.  Returns 0 on success, -1 on ARP miss or when no route covers it.
+/// ICMP echo to `dst_ip`, from the interface the route leaves by. 0 on success, -1 on no route or an ARP miss.
 pub fn net_ping(dst_ip: [u8; 4]) -> i32 {
     let Some(eg) = ip::route(&dst_ip) else { return -1 };
     let (mac, ip) = (eg.iface.mac, eg.iface.ip);
 
-    // ICMP echo request (type=8, code=0)
+    // Echo request: type 8, code 0, id 1, seq 1.
     let mut icmp = [0u8; 16];
-    icmp[0] = 8;  // type: echo request
-    icmp[4] = 0;  // id hi
-    icmp[5] = 1;  // id lo
-    icmp[6] = 0;  // seq hi
-    icmp[7] = 1;  // seq lo
+    icmp[0] = 8;
+    icmp[4] = 0;
+    icmp[5] = 1;
+    icmp[6] = 0;
+    icmp[7] = 1;
     icmp[8..16].copy_from_slice(b"RobotOS!");
     let cs = ip::checksum(&icmp);
     let cb = cs.to_be_bytes();
@@ -432,13 +344,9 @@ pub fn net_ping(dst_ip: [u8; 4]) -> i32 {
     ip::send(&mac, &ip, &dst_ip, ip::IP_PROTO_ICMP, &icmp)
 }
 
-/// Print network interface information: every interface, then the static
-/// routes.
+/// Print every interface, then the static routes.
 pub fn net_info() {
-    // Copy out, then print. `kprintln!` polls the UART, and a `SpinLock`
-    // section is non-preemptible, so printing under the lock would make that
-    // wait non-preemptible. Reachable from ring 3 through `SYS_NET_INFO`.
-    // `iface_get` and `routes` hand out copies.
+    // `iface_get` and `routes` return copies. Printing under their lock would be non-preemptible: `kprintln!` polls the UART. Reachable from ring 3 (`SYS_NET_INFO`).
     let mut any = false;
     for ifindex in 1..=MAX_IFS as IfIndex {
         let Some(cfg) = ip::iface_get(ifindex) else { continue };
@@ -493,8 +401,6 @@ pub fn net_info() {
             q.tx_frames, q.tx_doorbells, q.tx_skipped, q.tx_dropped,
             q.rx_frames, q.rx_doorbells, q.rx_skipped, q.irqs);
     }
-    // `net_poll` calls that found a pass in progress and left the owner
-    // a request rather than draining beside it.
     let (cy, fr) = (RX_PASS_CYCLES.load(core::sync::atomic::Ordering::Relaxed),
                     RX_PASS_FRAMES.load(core::sync::atomic::Ordering::Relaxed));
     azos_records::kconsoleln!("[NET]       rx passes: {} contended, {} frames in {} cycles ({} per frame)",
@@ -505,20 +411,14 @@ pub fn net_info() {
         fired, late / tpus);
 }
 
-/// Set the primary interface's address configuration: address, mask and the
-/// default gateway of the lease (or of `CONFIG.INI`). Refused, with nothing
-/// changed, for a mask with a hole in it.
+/// Set the primary address, mask, and gateway. A mask with a hole in it is refused and nothing changes.
 pub fn net_set_ip(ip: [u8; 4], mask: [u8; 4], gw: [u8; 4]) {
     if !ip::iface_configure(PRIMARY_IF, ip, mask, gw) { return; }
-    // TCP keeps its own copy for the checksum pseudo-header. A later address
-    // change (DHCP) has to update it, or every segment is checksummed against
-    // the old address and dropped.
+    // TCP checksums the pseudo-header from its own copy. A later change (DHCP) has to update it, or every segment is dropped.
     tcp::set_our_ip(ip);
 
-    // Ask for the gateway now, on the same solicited path `ip::send` uses,
-    // before any application traffic. An unsolicited "who has <gateway>"
-    // would otherwise plant the binding `learn_unsolicited` accepts, because
-    // nobody had asked yet. The reply here can still race a forged one.
+    // Ask for the gateway on the path `ip::send` uses, before any application traffic.
+    // An unsolicited "who has <gateway>" would be learned, because nobody had asked. This reply can still race a forged one.
     if gw != [0, 0, 0, 0] {
         if let Some(link) = ip::iface_get(PRIMARY_IF).filter(|i| i.attached()) {
             arp::send_request(&link.mac, &ip, &gw);
@@ -526,9 +426,7 @@ pub fn net_set_ip(ip: [u8; 4], mask: [u8; 4], gw: [u8; 4]) {
     }
 }
 
-/// Install one static route (a topology `[route.NAME]` row): `dest/plen` is
-/// reached on the interface called `dev` (`"eth0"`), through `via`, or
-/// directly on the link when `via` is `0.0.0.0`.
+/// One static route: `dest/plen` on `dev` (an interface name such as `"eth0"`), through `via`, or on-link when `via` is `0.0.0.0`.
 pub fn net_route_add(
     dest: [u8; 4], plen: u8, via: [u8; 4], dev: &[u8], metric: u32,
 ) -> Result<(), RouteError> {
@@ -536,33 +434,27 @@ pub fn net_route_add(
     ip::route_add(dest, plen, via, ifindex, metric)
 }
 
-/// The primary interface, or an unconfigured, unattached stand-in before it
-/// exists (everything zero): what the single-address consumers read.
+/// The primary interface, or a zeroed stand-in before one exists.
 fn primary() -> Iface {
     ip::iface_get(PRIMARY_IF).unwrap_or(Iface::detached([0; 4], [0; 4], [0; 4]))
 }
 
-/// Get the primary interface's IP address.
 pub fn net_get_ip() -> [u8; 4] {
     primary().ip
 }
 
-/// Get the primary interface's default gateway.
 pub fn net_get_gateway() -> [u8; 4] {
     primary().gateway
 }
 
-/// Get the primary interface's network mask.
 pub fn net_get_mask() -> [u8; 4] {
     primary().mask
 }
 
-/// Get the primary interface's MAC address.
 pub fn net_get_mac() -> [u8; 6] {
     primary().mac
 }
 
-/// Get the primary interface's config: (ip, mask, gateway).
 pub fn net_get_config() -> ([u8; 4], [u8; 4], [u8; 4]) {
     let p = primary();
     (p.ip, p.mask, p.gateway)

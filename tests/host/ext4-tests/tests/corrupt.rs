@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Damaged images: whatever the bytes, a mount and a walk of the whole
-//! volume answer a value or a typed refusal, never a panic and never a loop
-//! that does not end.
-//!
-//! Two passes per image. The structured one rewrites the length fields of
-//! every directory entry of every directory's first block to the values a
-//! parser gets wrong (0, 1 past the block, the largest a field holds). The
-//! random one flips bytes of the metadata a clean walk read (superblock,
-//! descriptors, inodes, directory, extent and indirect blocks), from a fixed
-//! seed so a failure is reproducible.
 
 use azos_ext4::{BlockSource, DirEntry, Error, IoError, Volume, PATH_MAX, ROOT_INO};
 use azos_ext4_tests::{image, Mem, Spec, EXT4};
@@ -43,9 +33,6 @@ impl BlockSource for Rec {
     }
 }
 
-/// Walk the tree: list every directory, stat every entry, read at most
-/// `data` bytes of each file and every symlink, resolve a few paths. `Ok`
-/// with the entries reached, or the first refusal.
 fn walk<S: BlockSource>(v: &mut Volume<S>, data: usize) -> Result<usize, Error> {
     let mut seen = 0;
     let mut stack = vec![(v.inode(ROOT_INO)?, 0u32)];
@@ -77,7 +64,6 @@ fn walk<S: BlockSource>(v: &mut Volume<S>, data: usize) -> Result<usize, Error> 
     Ok(seen)
 }
 
-/// Mount and walk `img`; a panic names the case.
 fn survive(img: Vec<u8>, case: &str) {
     let r = std::panic::catch_unwind(move || {
         if let Ok(mut v) = Volume::mount(Mem(img)) {
@@ -101,8 +87,7 @@ impl Rng {
     }
 }
 
-/// The byte offset of every directory's first block: where a `.` entry
-/// (ino, rec_len 12, name_len 1, ".") is followed by a `..` entry.
+/// Byte offset of each directory's first block: a `.` entry (ino, rec_len 12, name_len 1, ".") followed by a `..` entry.
 fn first_dir_blocks(img: &[u8], bs: usize) -> Vec<usize> {
     (0..img.len() / bs)
         .map(|b| b * bs)
@@ -119,8 +104,6 @@ fn mangled_images_never_panic() {
         let base = image(&dir(), spec);
         let bs = spec.block as usize;
         let filetype = spec.features.contains("filetype");
-
-        // The structured pass.
         let blocks = first_dir_blocks(&base, bs);
         assert!(blocks.len() >= 8, "{}: the directories were found ({})", spec.name, blocks.len());
         for &blk in &blocks {
@@ -151,8 +134,6 @@ fn mangled_images_never_panic() {
                 n += 1;
             }
         }
-
-        // The random pass, over what a clean walk read.
         let reads = Rc::new(RefCell::new(Vec::new()));
         let mut v = Volume::mount(Rec(Mem(base.clone()), reads.clone())).unwrap();
         let reached = walk(&mut v, 0).unwrap();

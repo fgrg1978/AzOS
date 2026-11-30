@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The pure half of the driver, on bytes: the class-specific descriptor walk,
-//! the choice of format, frame and interval, the PROBE block and the payload
-//! header.
+//! Parsing half of the driver, exercised on bytes alone.
 
 use azos_usb::class::uvc::{
     block_len, parse_block, parse_header, pick_mode, request_block, survey, Choice, Header, Mode, Negotiated, Pixels, Want,
@@ -25,14 +23,12 @@ fn the_walk_finds_the_header_the_endpoint_the_frames_and_the_settings() {
     assert_eq!(s.bcd_uvc, 0x0110);
     assert_eq!(s.endpoint, 0x81);
     assert!(s.streaming);
-    // Setting 0 has no endpoint; 1 to 3 have one each.
     let alts: Vec<_> = s.alts().iter().map(|a| (a.alt, a.address, a.bytes_per_interval())).collect();
     assert_eq!(alts, [(0, 0, 0), (1, 0x81, 192), (2, 0x81, 512), (3, 0x81, 1024)]);
 }
 
 #[test]
 fn motion_jpeg_is_preferred_to_raw_pixels_of_the_exact_size() {
-    // A YUY2 frame of exactly 160x120 and an MJPEG one of 320x240: JPEG wins.
     let s = walk(&Cam::new().config(), 1, &want(160, 120, 10));
     let c = s.best.unwrap();
     assert_eq!((c.pixels, c.format_index, c.frame_index, c.width, c.height), (Pixels::Mjpeg, 1, 2, 160, 120));
@@ -69,10 +65,9 @@ fn a_motion_jpeg_frame_larger_than_the_one_wanted_needs_the_cameras_word_that_it
     cam.formats = vec![Format { kind: Kind::Mjpeg, frames: vec![Frame::new(640, 480, 6000, &[1_000_000])] }];
     let c = walk(&cam.config(), 1, &w).best.unwrap();
     assert_eq!((c.width, c.height), (640, 480));
-    // One byte over the link's limit does not.
     cam.formats[0].frames[0].max_size = 8001;
     assert!(walk(&cam.config(), 1, &w).best.is_none());
-    // And a bound of 0 says nothing.
+    // A bound of 0 says nothing.
     cam.formats[0].frames[0].max_size = 0;
     assert!(walk(&cam.config(), 1, &w).best.is_none());
 }

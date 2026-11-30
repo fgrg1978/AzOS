@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Inodes.
 
 use crate::{csum, le16, le32, BlockSource, Corrupt, Error, Unread, Volume};
 
@@ -19,11 +18,9 @@ const GOOD_OLD_SIZE: usize = 128;
 const I_CHECKSUM_LO: usize = 0x7C;
 const I_EXTRA_ISIZE: usize = 0x80;
 const I_CHECKSUM_HI: usize = 0x82;
-/// The largest inode [`Volume::inode`] reads (the superblock check bounds
-/// `inode_size` by it).
+/// The largest inode [`Volume::inode`] reads (the superblock check bounds `inode_size` by it).
 const INODE_MAX: usize = 1024;
 
-/// One inode, the fields read.
 #[derive(Clone, Copy, Debug)]
 pub struct Inode {
     pub ino: u32,
@@ -40,8 +37,7 @@ pub struct Inode {
     pub(crate) block: [u8; 60],
     /// The seed of the checksums of the blocks this inode owns.
     pub(crate) csum_seed: u32,
-    /// 512-byte sectors the inode owns for its data: `i_blocks` less the block
-    /// of extended attributes it may have.
+    /// 512-byte sectors the inode owns for its data: `i_blocks` less the block of extended attributes it may have.
     pub(crate) data_sectors: u64,
 }
 
@@ -65,7 +61,6 @@ impl Inode {
     pub(crate) fn inline_target(&self) -> &[u8] {
         &self.block[..(self.size as usize).min(60)]
     }
-    /// Refuse data this parser cannot read.
     pub(crate) fn readable(&self) -> Result<(), Error> {
         if self.flags & FL_INLINE_DATA != 0 {
             return Err(Error::Unread(Unread::Inline));
@@ -81,7 +76,6 @@ impl Inode {
 }
 
 impl<S: BlockSource> Volume<S> {
-    /// Read inode `ino`, checking its checksum.
     pub fn inode(&mut self, ino: u32) -> Result<Inode, Error> {
         if ino == 0 || ino > self.sb.inodes_count {
             return Err(Corrupt::InodeRange.into());
@@ -138,8 +132,7 @@ impl<S: BlockSource> Volume<S> {
     }
 }
 
-/// Check an inode's checksum: the whole inode with its checksum fields zeroed,
-/// 32 bits when the large inode holds the high half, else the low 16.
+/// Check an inode's checksum: the whole inode with its checksum fields zeroed, 32 bits when the large inode holds the high half, else the low 16.
 fn verify(raw: &mut [u8], seed: u32) -> Result<(), Corrupt> {
     let lo = le16(raw, I_CHECKSUM_LO)? as u32;
     let mut stored = lo;

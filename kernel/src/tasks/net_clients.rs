@@ -1,59 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `net-clients` task: the stack's own clients of the network. Two: the
-//! SNTP client that steers the wall clock (Kconfig `NTP_CLIENT`), and the
-//! keeper of the DHCP lease (`dhcp=1` in CONFIG.INI), which renews it at T1,
-//! rebinds it at T2 and starts again when it ends (`dhcp::dhcp_maintain`).
-//!
-//! Not in the real-time band and not the poller: `net_poll_task` keeps the
-//! receive path and the TCP timers moving; this task sleeps between
-//! exchanges and, during one, waits for the answer with the stack's wait
-//! hooks (`azos_net::wait`) or, failing those, a one-millisecond sleep
-//! (`azos_syscall::net_host::nap`).
-//!
-//! **One exchange**: the server is the lease's (DHCP option 42,
-//! `ntp::set_leased_server`) while the lease names one, else the address of
-//! Kconfig `NTP_SERVER` (a dotted quad as it is, a name through the resolver,
-//! before every exchange: its cache keeps an answer five minutes). The
-//! SNTP exchange (`ntp::ntp_sync_with_yield`) hands its four timestamps to the
-//! clock discipline, which decides whether to slew, step or filter. After a
-//! success the next one is `NTP_INTERVAL_S` away; after a failure 16 s,
-//! doubling up to that period. Between them the task sleeps until the nearer
-//! of that and the lease's next deadline (`dhcp::lease_deadline`), and never
-//! longer than `dhcp::RETRY_MIN_S` while a lease is configured: a lease taken
-//! elsewhere (the companion link's `dhcp_start`) is picked up within it.
+//! The `net-clients` task: SNTP (Kconfig `NTP_CLIENT`) and the DHCP lease keeper (`dhcp::dhcp_maintain`).
+//! Not the poller and not real-time. Between exchanges it sleeps.
+//! The time server is the lease's option 42 while the lease names one, else `NTP_SERVER`.
+//! After a failure the next try waits 16 s, doubling up to the poll period.
+//! With a lease configured the sleep never exceeds `dhcp::RETRY_MIN_S`, so a lease taken on another link is picked up.
 
 use crate::*;
 use azos_time::{now, TIMER_FREQ};
 
-/// Longest a configured lease is waited for before the first exchange: the
-/// lease may name the time server, and it sets the address the exchange is
-/// sent from.
+/// How long a configured lease is awaited before the first exchange. It may name the server and the source address.
 const DHCP_WAIT_S: u64 = 60;
 
-/// The Net interface's name limit (`azos_devif::net::NAME_MAX`) bounds the
-/// configured name, which `toolbox host` can then also look up.
+/// `NTP_SERVER` has to fit the Net interface's name limit.
 const _: () = assert!(azos_limits::NTP_SERVER.len() <= azos_devif::net::NAME_MAX, "NTP_SERVER: at most 48 characters");
 
-/// Sleep `s` seconds (a wake that comes early does not shorten it).
+/// Sleep `s` seconds. A wake that comes early does not shorten it.
 fn sleep_s(s: u64) {
     sleep_until(now() + TIMER_FREQ * s);
 }
 
-/// Sleep until tick `until`.
 fn sleep_until(until: u64) {
     while now() < until {
         azos_sched::task_block(azos_sched::WaitReason::Timer(until));
     }
 }
 
-/// Longest pause between two looks for an interface that is not there yet.
 const NIC_POLL_MAX_S: u64 = 30;
 
-/// Wait for what an exchange needs: an interface (which may come up after this
-/// task starts, or be hot-plugged: looked for with a backoff of 1 s doubling
-/// up to [`NIC_POLL_MAX_S`], with no end), then an address and, when the
-/// configuration asks for DHCP, its lease (for up to [`DHCP_WAIT_S`]).
 fn wait_for_network() {
     let mut pause = 1;
     let mut announced = false;
@@ -78,8 +52,7 @@ fn wait_for_network() {
     }
 }
 
-/// Make the configured server's address the client's, unless a lease names
-/// one. A name that does not resolve keeps the address found before.
+/// Set the configured server, unless a lease names one. A name that does not resolve keeps the address already found.
 fn refresh_server() {
     if azos_net::ntp::leased_server().is_some() {
         return;
@@ -96,8 +69,6 @@ fn refresh_server() {
     }
 }
 
-/// The `net-clients` task body. Never returns: without an interface it waits
-/// for one ([`wait_for_network`]).
 pub(crate) fn net_clients_task(_: usize) {
     let interval = azos_limits::NTP_INTERVAL_S as u64;
     let lease = azos_config::CFG_NET_DHCP.load(Ordering::Relaxed) != 0;

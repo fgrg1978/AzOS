@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The terminal server as the consumer of the input event ring: keys to
-//! escape sequences, the mouse to selection, paste, scrollback and reports.
-//!
-//! The ring is a real `SpscRing` over host memory, the screen a real
-//! `Publisher`/`Viewer` pair over host memory, so the producer side here is
-//! the one the kernel runs. **Canary**: `--features canary-drop-input` makes
-//! the server stop draining the ring; the tests that go through
-//! `Service::read_event` (the ones named `served_*`) must go red.
+//! The ring is a real `SpscRing` and the screen a real `Publisher`/`Viewer`, both over host memory, so the producer side here is the one the kernel runs.
+//! **Canary**: `--features canary-drop-input` makes the server stop draining the ring; the tests that go through `Service::read_event` (the ones named `served_*`) must go red.
 
 use crate::input::{Input, BATCH};
 use crate::keys::{encode, Mods};
@@ -27,7 +21,6 @@ const L: Layout = Layout { cols_max: COLS, rows_max: ROWS, sb_cap: SB };
 #[repr(align(64))]
 struct RingMem([u8; REGION_BYTES]);
 
-/// A ring, a screen and the producer's handles on both.
 struct Rig {
     ring: SpscRing,
     _ring_mem: Box<RingMem>,
@@ -62,19 +55,16 @@ impl Rig {
         self.send(EV_KEY, code, value);
     }
 
-    /// The producer dropped an event (a full ring): what `events::publish`
-    /// does to the region's counter.
+    /// What `events::publish` does to the region's counter when the ring is full.
     fn drop_one(&self) {
         let d = unsafe { &*((self.ring.base + DROPS_OFFSET) as *const AtomicU32) };
         d.store(d.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
     }
 
-    /// Is the consumer announced as asleep?
     fn announced(&self) -> bool {
         unsafe { &*((self.ring.base + RING_CONS_WAIT) as *const AtomicU32) }.load(Ordering::Relaxed) != 0
     }
 
-    /// Put the pointer on (`col`, `row`): one relative move.
     fn goto(&mut self, col: u32, row: u32) {
         let (tx, ty) = (col as i32 * MICKEYS_X + MICKEYS_X / 2, row as i32 * MICKEYS_Y + MICKEYS_Y / 2);
         if tx != self.x {
@@ -104,7 +94,6 @@ impl Rig {
     }
 }
 
-/// What the server pushed to the terminal input.
 #[derive(Default)]
 struct Typed {
     pushed: Vec<u8>,
@@ -123,8 +112,6 @@ impl Sink for Typed {
 fn input(rig: &Rig, v: Viewer) -> Input<SpscRing> {
     Input::new(rig.ring, Some(v))
 }
-
-// ── keys ────────────────────────────────────────────────────────────────────
 
 #[test]
 fn the_key_table_is_xterm() {
@@ -156,7 +143,6 @@ fn the_key_table_is_xterm() {
     assert_eq!(seq(KEY_DELETE, &with(&[KEY_LEFTCTRL])), Some(b"\x1b[3;5~".to_vec()));
     assert_eq!(seq(KEY_F12, &with(&[KEY_RIGHTSHIFT])), Some(b"\x1b[24;2~".to_vec()));
     assert_eq!(seq(KEY_F1, &with(&[KEY_LEFTCTRL])), Some(b"\x1b[1;5P".to_vec()), "F1 with a modifier is CSI");
-    // A key with no sequence.
     assert_eq!(seq(KEY_A, &none), None);
     assert_eq!(seq(KEY_ESC, &none), None);
 }
@@ -233,8 +219,6 @@ fn announcing_a_sleep_makes_the_next_push_ask_for_a_wake_and_an_event_in_the_way
     assert!(matches!(rig.ring.consumer_sleep(), RingSleep::Retry));
 }
 
-// ── the producer's drops: nothing stays held ────────────────────────────────
-
 #[test]
 fn a_dropped_shift_release_does_not_leave_the_mouse_reports_off() {
     let (mut rig, v) = Rig::new();
@@ -262,7 +246,6 @@ fn nothing_is_let_go_until_the_events_before_the_drop_are_all_taken() {
     rig.goto(0, 0);
     inp.pump(0, &mut t);
     assert!(inp.mods().shift());
-    // No drop: nothing is let go however many pumps.
     inp.pump(0, &mut t);
     assert!(inp.mods().shift(), "no drop, the shift stands");
     // A drop with more events behind than one pump takes.
@@ -336,8 +319,6 @@ fn drops_before_the_consumer_attached_do_not_count() {
     assert!(t.reports.is_empty(), "shift is held and nothing was let go");
 }
 
-// ── device data: any 32 bits ────────────────────────────────────────────────
-
 #[test]
 fn extreme_device_values_move_the_pointer_to_an_edge_and_panic_nothing() {
     let (mut rig, v) = Rig::new();
@@ -381,9 +362,6 @@ fn extreme_device_values_move_the_pointer_to_an_edge_and_panic_nothing() {
     assert_eq!(t.reports.len(), 4 * b"\x1b[<65;16;6M".len());
 }
 
-// ── selection ───────────────────────────────────────────────────────────────
-
-/// Press at `from`, drag to `to`, release; the server's paste buffer.
 fn drag(rig: &mut Rig, inp: &mut Input<SpscRing>, t: &mut Typed, from: (u32, u32), to: (u32, u32), now: u64) {
     rig.goto(from.0, from.1);
     rig.send(EV_KEY, BTN_LEFT, 1);
@@ -422,7 +400,6 @@ fn a_selection_over_rows_keeps_the_line_breaks_and_drops_the_blanks() {
 #[test]
 fn a_selection_over_wrapped_lines_joins_what_the_terminal_wrapped() {
     let (mut rig, v) = Rig::new();
-    // A command wrapped at 16 columns, then a new line.
     rig.text_rows(&[("ls -l /fat/tools", true), ("/bc", false), ("$ next", false)]);
     let mut inp = input(&rig, v);
     let mut t = Typed::default();
@@ -475,7 +452,6 @@ fn a_double_click_selects_a_word_and_a_slow_one_does_not() {
     // A third quick click takes the row.
     click(&mut rig, &mut inp, &mut t, 1_200_000_000);
     assert_eq!(inp.mouse().clip(), b"run /fat/x now");
-    // 500 ms later it is a new single click: the selection is gone.
     click(&mut rig, &mut inp, &mut t, 1_800_000_000);
     assert!(!inp.mouse().has_selection());
 }
@@ -526,8 +502,6 @@ fn new_output_drops_a_selection_that_the_cells_moved_from_under() {
     assert_eq!(inp.mouse().clip(), b"hello", "what was copied stays pasteable");
 }
 
-// ── paste ───────────────────────────────────────────────────────────────────
-
 #[test]
 fn the_middle_button_pastes_the_selection_into_the_terminal_input() {
     let (mut rig, v) = Rig::new();
@@ -552,8 +526,6 @@ fn the_middle_button_pastes_the_selection_into_the_terminal_input() {
 fn a_paste_buffer_is_bounded() {
     assert_eq!(CLIP_MAX, 1024);
 }
-
-// ── scrollback ──────────────────────────────────────────────────────────────
 
 #[test]
 fn the_wheel_scrolls_the_scrollback_and_stops_at_its_ends() {
@@ -645,8 +617,6 @@ fn output_returns_a_scrolled_view_to_the_live_screen() {
     assert_eq!(inp.mouse().overlay().view_off, 0);
 }
 
-// ── the tablet ──────────────────────────────────────────────────────────────
-
 #[test]
 fn a_tablet_places_the_pointer_by_proportion() {
     let (rig, v) = Rig::new();
@@ -661,8 +631,6 @@ fn a_tablet_places_the_pointer_by_proportion() {
     inp.pump(0, &mut t);
     assert_eq!(inp.mouse().overlay().ptr, Some((COLS / 2 - 1, ROWS / 2 - 1)), "half scale is just short of the middle cell");
 }
-
-// ── reporting ───────────────────────────────────────────────────────────────
 
 #[test]
 fn a_program_that_asked_for_sgr_reports_gets_them_and_nothing_is_selected() {
@@ -759,8 +727,6 @@ fn the_mouse_mode_is_forgotten_when_the_job_ends() {
     assert_ne!(rig.p.mode_clear_seq(), before, "the renderer is asked to forget");
 }
 
-// ── no screen ───────────────────────────────────────────────────────────────
-
 #[test]
 fn without_a_screen_the_keys_still_work_and_the_mouse_is_ignored() {
     let (rig, _v) = Rig::new();
@@ -776,8 +742,6 @@ fn without_a_screen_the_keys_still_work_and_the_mouse_is_ignored() {
     assert!(!inp.flush_overlay());
 }
 
-// ── served: the consumer inside the terminal server ─────────────────────────
-
 mod served {
     use super::*;
     use std::collections::VecDeque;
@@ -789,10 +753,8 @@ mod served {
         timeouts: Vec<Option<u64>>,
         clock: u64,
         refreshes: usize,
-        /// The ring and the events the producer publishes while the server
-        /// sleeps: each wait is cut short by one, as the kernel's nudge does.
+        /// Events published while the server sleeps. Each wait is cut short by one, as the kernel's nudge does.
         producer: Option<(SpscRing, VecDeque<u64>)>,
-        /// Was the consumer announced during each wait?
         announced: Vec<bool>,
     }
 
@@ -922,8 +884,7 @@ mod served {
     fn a_nudge_does_not_cut_the_callers_deadline_short() {
         let (rig, v) = Rig::new();
         let mut s = raw_service(&rig, Some(v));
-        // Motion only: nothing for the client; the wait goes round with what
-        // is left of the deadline.
+        // Motion only, nothing for the client. The wait goes round with what is left of the deadline.
         s.con.producer = Some((rig.ring, VecDeque::from([pack(EV_REL, REL_X, 3), pack(EV_REL, REL_X, 3)])));
         let e = unpack_event(&s.read_event(100)).expect("an event");
         assert_eq!(e.kind, Kind::Timeout);

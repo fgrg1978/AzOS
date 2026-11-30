@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The data types of the SSH wire format (RFC 4251 section 5) and the message
-//! numbers this server speaks (RFC 4253, 4252, 4254).
-//!
-//! `Reader` never panics and never reads past its slice: every accessor
-//! returns `None` at the end, so a truncated packet is a refusal, not a fault.
+//! SSH wire types (RFC 4251 section 5) and the message numbers this server speaks (RFC 4253, 4252, 4254).
+//! `Reader` never panics and never reads past its slice. Every accessor returns `None` at the end, so a truncated packet is a refusal, not a fault.
 
 use alloc::vec::Vec;
 
-// ── Message numbers ─────────────────────────────────────────────────────────
 pub const MSG_DISCONNECT: u8 = 1;
 pub const MSG_IGNORE: u8 = 2;
 pub const MSG_UNIMPLEMENTED: u8 = 3;
@@ -37,14 +33,13 @@ pub const MSG_CHANNEL_REQUEST: u8 = 98;
 pub const MSG_CHANNEL_SUCCESS: u8 = 99;
 pub const MSG_CHANNEL_FAILURE: u8 = 100;
 
-// ── Disconnect reason codes (RFC 4253 section 11.1) ────────────────────────
+// RFC 4253 section 11.1.
 pub const DISCONNECT_PROTOCOL_ERROR: u32 = 2;
 pub const DISCONNECT_KEY_EXCHANGE_FAILED: u32 = 3;
 pub const DISCONNECT_SERVICE_NOT_AVAILABLE: u32 = 7;
 pub const DISCONNECT_NO_MORE_AUTH_METHODS: u32 = 14;
 pub const DISCONNECT_BY_APPLICATION: u32 = 11;
 
-/// A cursor over a received payload.
 pub struct Reader<'a> {
     b: &'a [u8],
     at: usize,
@@ -84,7 +79,6 @@ impl<'a> Reader<'a> {
         Some(s)
     }
 
-    /// Skip `n` bytes.
     pub fn skip(&mut self, n: usize) -> Option<()> {
         let end = self.at.checked_add(n)?;
         (end <= self.b.len()).then(|| self.at = end)
@@ -92,7 +86,6 @@ impl<'a> Reader<'a> {
 
 }
 
-/// A payload being built.
 #[derive(Default)]
 pub struct Writer {
     pub buf: Vec<u8>,
@@ -127,8 +120,7 @@ impl Writer {
         self.raw(b)
     }
 
-    /// `mpint` of the unsigned big-endian integer `be`: leading zeros dropped,
-    /// a zero byte put in front when the top bit is set (RFC 4251 section 5).
+    /// `mpint` of the unsigned big-endian integer `be`. Leading zeros dropped, and a zero byte in front when the top bit is set (RFC 4251 section 5).
     pub fn mpint(&mut self, be: &[u8]) -> &mut Self {
         let mut s = be;
         while let [0, rest @ ..] = s {
@@ -156,12 +148,10 @@ impl Writer {
     }
 }
 
-/// Is `name` one of the comma-separated entries of `list`?
 pub fn list_has(list: &[u8], name: &str) -> bool {
     list.split(|&c| c == b',').any(|e| e == name.as_bytes())
 }
 
-/// The first entry of `list`.
 pub fn list_first(list: &[u8]) -> &[u8] {
     list.split(|&c| c == b',').next().unwrap_or(&[])
 }

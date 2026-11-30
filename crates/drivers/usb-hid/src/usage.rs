@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! HID usages (HID Usage Tables 1.4) to the evdev codes every other input producer (PS/2,
-//! virtio-input) speaks, so a USB keyboard and a PS/2 one are the same keyboard to the console.
+//! HID Usage Tables 1.4 usages, as the evdev codes PS/2 and virtio-input speak, so the console sees one keyboard.
 
 use azos_input_wire::event::{
     BTN_LEFT, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA,
@@ -20,7 +19,6 @@ pub const GD_KEYPAD: u16 = 0x07;
 pub const GD_X: u16 = 0x30;
 pub const GD_Y: u16 = 0x31;
 pub const GD_WHEEL: u16 = 0x38;
-/// AC Pan, the horizontal wheel.
 pub const CONSUMER_AC_PAN: u16 = 0x238;
 
 pub const MODIFIER_FIRST: u16 = 0xe0;
@@ -38,7 +36,6 @@ pub const MODIFIER_CODES: [u16; 8] = [
     KEY_RIGHTMETA,
 ];
 
-/// Keyboard usages 0x00..=0x73; 0 is no key.
 const KEYBOARD: [u8; 0x74] = [
     // 0x00..=0x03: reserved, ErrorRollOver, POSTFail, ErrorUndefined.
     0, 0, 0, 0,
@@ -50,8 +47,7 @@ const KEYBOARD: [u8; 0x74] = [
     28, 1, 14, 15, 57, 12, 13, 26, 27, 43, 43, 39, 40, 41, 51, 52, 53,
     // 0x39: Caps Lock; 0x3a..=0x45: F1..F12.
     58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88,
-    // 0x46..=0x52: Print Screen, Scroll Lock, Pause, Insert, Home, Page Up, Delete, End, Page Down,
-    // Right, Left, Down, Up.
+    // 0x46..=0x52: Print Screen, Scroll Lock, Pause, Insert, Home, Page Up, Delete, End, Page Down, Right, Left, Down, Up.
     99, 70, 119, 110, 102, 104, 111, 107, 109, 106, 105, 108, 103,
     // 0x53..=0x63: Num Lock, keypad / * - + Enter 1..9 0 .
     69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71, 72, 73, 82, 83,
@@ -72,7 +68,6 @@ pub const fn key_code(usage: u16) -> u16 {
     }
 }
 
-/// Button `usage` (1-based, up to 16) from `BTN_LEFT` on; 0 for none.
 pub const fn button_code(usage: u16) -> u16 {
     if usage >= 1 && usage <= 16 { BTN_LEFT + usage - 1 } else { 0 }
 }
@@ -88,8 +83,6 @@ pub const fn is_modifier_code(code: u16) -> bool {
     false
 }
 
-/// The error codes a key array may carry instead of a key (ErrorRollOver,
-/// POSTFail, ErrorUndefined): the report says nothing about which keys are down.
 pub const fn is_array_error(usage: u16) -> bool {
     usage >= 1 && usage <= 3
 }

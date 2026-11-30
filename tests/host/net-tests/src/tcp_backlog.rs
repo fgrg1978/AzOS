@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The connection table is not for a peer to fill: a listener holds
-//! `TCP_ACCEPT_BACKLOG` established, unaccepted connections and no more, and
-//! the last `TCP_OUTBOUND_RESERVE` free slots stay for dials of our own.
-//!
 //! **Canaries**: `tcp-accept-backlog-canary` (the queue is unbounded) turns
 //! `a_listener_holds_its_backlog_and_no_more` red;
 //! `tcp-outbound-reserve-canary` (peers may take the last slots) turns
@@ -62,8 +58,7 @@ fn a_flood_of_inbound_handshakes_leaves_a_slot_for_a_dial() {
     assert!(tcp::connect(PEER_IP, 9000, 0) >= 0, "a dial of our own found no slot");
 }
 
-/// A handshake dropped for a full accept queue or for want of a slot outside
-/// the reserve is counted and recorded (rate-limited), and a listener cannot
+/// A dropped handshake is counted and recorded, and a listener cannot
 /// take the reserve either. **Canary** `tcp-inbound-drop-silent-canary`.
 #[test]
 fn inbound_resource_drops_are_counted_and_recorded() {
@@ -80,7 +75,6 @@ fn inbound_resource_drops_are_counted_and_recorded() {
     assert_eq!(q1, q0 + 1, "the full-queue drop is not counted");
     assert!(azos_decision::total() > base, "and not recorded");
 
-    // Listeners stop at the reserve.
     let mut p = port + 1;
     while tcp::listen(p) >= 0 { p += 1; }
     assert_eq!(count_in(tcp::TcpState::Closed), TCP_OUTBOUND_RESERVE as usize, "a listener took a reserved slot");

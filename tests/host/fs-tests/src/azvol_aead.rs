@@ -1,22 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests of azvol's sealing (`crates/fs/src/azvol/seal.rs`): every
-//! block of the data area is ChaCha20-Poly1305 at rest.
-//!
-//! * a sealed volume round-trips through unmount and mount, checks clean,
-//!   and no plaintext reaches the medium;
-//! * a block whose bytes, tag or sequence number were touched is an error
-//!   naming the block, never data;
-//! * a wrong key, no key, or a key for a plain volume is refused before any
-//!   data is read;
-//! * a nonce is never used twice: not across copy-on-write generations, not
-//!   for a block rewritten inside one transaction, not after an aborted
-//!   group, not after a cut that lost a transaction (a mount opens a new
-//!   generation), and the nonce layout is the documented one;
-//! * a power cut at any point of a sealed commit leaves the old or the new
-//!   state, and the volume checks clean.
-//!
-//! Wired into the suite by `mod azvol_aead;` in `src/lib.rs`.
 
 #![cfg(test)]
 
@@ -35,8 +18,6 @@ const SECTOR: usize = 512;
 const BLOCKS: u64 = 4096;
 const UUID: [u8; 16] = [7; 16];
 const MASTER: [u8; 32] = [0x5A; 32];
-
-// ── the device ─────────────────────────────────────────────────────
 
 #[derive(Clone)]
 enum Op {
@@ -90,9 +71,7 @@ impl BlkUnit for MemDev {
 
 block_dev_of_units!(MemDev);
 
-/// The disk after a cut at `cut` (the log index of the first op that did not
-/// happen): writes up to the last flush barrier are durable, the ones after
-/// it land torn at a sector boundary, or whole, or not at all.
+/// Disk after a cut at `cut` (the log index of the first op that did not happen). Writes up to the last flush barrier are durable. Later ones land torn at a sector boundary, whole, or not at all.
 fn crash_image(base: &[u8], log: &[Op], cut: usize, fate: &dyn Fn(usize) -> Option<usize>) -> Vec<u8> {
     let mut img = base.to_vec();
     let barrier = log[..cut].iter().rposition(|o| matches!(o, Op::Flush)).map_or(0, |i| i + 1);
@@ -107,8 +86,6 @@ fn crash_image(base: &[u8], log: &[Op], cut: usize, fate: &dyn Fn(usize) -> Opti
     }
     img
 }
-
-// ── helpers ────────────────────────────────────────────────────────
 
 fn key() -> VolumeKey {
     VolumeKey::from_bytes(&MASTER)
@@ -217,8 +194,7 @@ fn allocated(img: &[u8]) -> Vec<u64> {
     (g.data_start..BLOCKS).filter(|&k| map.is_set(k)).collect()
 }
 
-/// Live data-area blocks sealed between two images (their table entry
-/// differs and the newer map still holds them).
+/// Live data-area blocks sealed between two images: their table entry differs and the newer map still holds them.
 fn changed_blocks(a: &[u8], b: &[u8]) -> Vec<u64> {
     allocated(b).into_iter().filter(|&k| entry(a, k) != entry(b, k)).collect()
 }
@@ -233,8 +209,6 @@ fn data_writes(dev: &MemDev, mark: usize) -> Vec<(u64, Vec<u8>)> {
         })
         .collect()
 }
-
-// ── round trip, and what the medium sees ───────────────────────────
 
 #[test]
 fn a_sealed_volume_round_trips_and_checks_clean() {
@@ -254,7 +228,6 @@ fn a_sealed_volume_round_trips_and_checks_clean() {
     assert_eq!(dump(&mut v), want);
     let r = v.check(true).unwrap();
     assert!(r.is_clean(), "{:?}", r.problems);
-    // and it is still a working volume after the mount opened a generation
     let ino = put(&mut v, "after", b"written after the remount");
     v.commit().unwrap();
     let mut v = remount(v);
@@ -271,7 +244,6 @@ fn no_plaintext_reaches_the_medium_and_a_plain_volume_shows_it() {
     let img = v.into_device().img;
     assert!(!find(&img));
     assert!(!img.windows(16).any(|w| w == b"secret-file-name"));
-    // the control: the same write on a plain volume does show up
     let mut p = Volume::format(MemDev::new(BLOCKS), &opts()).unwrap();
     put(&mut p, "secret-file-name", &marker);
     p.commit().unwrap();
@@ -293,7 +265,6 @@ fn the_geometry_follows_the_superblock_and_the_table_is_bigger() {
     assert!(layout::Geometry::for_volume(u32::MAX as u64, true).is_some());
     assert!(layout::Geometry::for_volume(u32::MAX as u64 + 1, true).is_none());
     assert!(layout::Geometry::for_volume(u32::MAX as u64 + 1, false).is_some());
-    // the superblock carries the key slot
     let v = fresh();
     let img = v.into_device().img;
     let sb = SB_SLOTS
@@ -307,10 +278,7 @@ fn the_geometry_follows_the_superblock_and_the_table_is_bigger() {
     assert_eq!(sb.geo, sealed);
 }
 
-// ── a block whose tag fails is an error ────────────────────────────
-
-/// What a fresh mount makes of `img`: the content of the file, or the
-/// error that stopped it.
+/// What a fresh mount makes of `img`: the file's content, or the error that stopped it.
 fn outcome(img: Vec<u8>, name: &[u8]) -> Result<Vec<u8>, Error> {
     let mut v = mount(img)?;
     let ino = v.lookup_path(name)?;
@@ -340,7 +308,6 @@ fn a_touched_block_tag_or_sequence_is_an_error_never_data() {
                 _ => img[entry_offset(b) + 16] ^= 1,
             }
             match outcome(img, b"/file") {
-                // the failing block is named, and nothing else comes back
                 Err(Error::Auth(x)) => {
                     assert_eq!(x, b, "{what} of block {b}");
                     if what == "data" {
@@ -363,10 +330,7 @@ fn a_block_moved_to_another_place_fails_its_tag() {
     put(&mut v, "a", &a);
     v.commit().unwrap();
     let after = v.into_device().img;
-    // the file's data block is the one the file reads through: tamper-free
-    // copy of any changed block onto another one (ciphertext, tag, sequence
-    // number all moved) is refused, because the block number is in the
-    // nonce and the associated data
+    // The block number is in the nonce and the associated data.
     let touched = changed_blocks(&before, &after);
     let (src, dst) = (touched[0], touched[1]);
     let mut img = after.clone();
@@ -381,8 +345,7 @@ fn a_block_moved_to_another_place_fails_its_tag() {
 
 #[test]
 fn a_block_from_another_volume_under_the_same_key_fails_its_tag() {
-    // two volumes, same master key, different uuid: different volume keys,
-    // and the uuid is also in the associated data
+    // Two volumes, same master key, different uuid: different volume keys, and the uuid is in the associated data.
     let mk = |uuid: [u8; 16]| {
         let o = FormatOptions { block_count: None, label: b"x", uuid, time_ns: 1 };
         let mut v = Volume::format_sealed(MemDev::new(BLOCKS), &o, &key()).unwrap();
@@ -401,28 +364,22 @@ fn a_block_from_another_volume_under_the_same_key_fails_its_tag() {
     assert!(matches!(r, Err(Error::Auth(_))), "{r:?}");
 }
 
-// ── keys ───────────────────────────────────────────────────────────
-
 #[test]
 fn a_wrong_key_no_key_or_a_key_for_a_plain_volume_is_refused() {
     let mut v = fresh();
     put(&mut v, "f", b"hello");
     v.commit().unwrap();
     let img = v.into_device().img;
-    // refused at mount, before any data is read
     let mut d = MemDev::from_image(img.clone());
     d.log.clear();
     assert_eq!(Volume::mount_sealed(d, &other_key()).err(), Some(Error::WrongKey));
     assert_eq!(Volume::mount(MemDev::from_image(img.clone())).err(), Some(Error::KeyRequired));
-    // the right key still reads it
     assert_eq!(outcome(img.clone(), b"/f").unwrap(), b"hello");
-    // a plain volume has no key to give
     let p = Volume::format(MemDev::new(BLOCKS), &opts()).unwrap().into_device().img;
     assert_eq!(
         Volume::mount_sealed(MemDev::from_image(p), &key()).err(),
         Some(Error::Unsupported("volume is not sealed"))
     );
-    // the key id is not the key, and a different volume gets a different id
     let id = key().key_id(&UUID);
     assert_ne!(&id[..], &MASTER[..16]);
     assert_ne!(id, key().key_id(&[8; 16]));
@@ -452,9 +409,7 @@ fn an_unknown_algorithm_or_a_wrapped_key_is_refused() {
 
 #[test]
 fn the_nonce_and_the_derivation_are_the_documented_ones() {
-    // an independent reconstruction: HKDF(salt = uuid, ikm = master), nonce =
-    // seq (8 bytes LE) then block (4 bytes LE), associated data = block
-    // (8 bytes LE) then uuid
+    // Independent reconstruction: HKDF(salt = uuid, ikm = master), nonce = seq (8 bytes LE) then block (4 bytes LE), associated data = block (8 bytes LE) then uuid.
     let mut vk = [0u8; 32];
     assert!(hkdf::hkdf(&UUID, &MASTER, b"azvol/chacha20-poly1305/v1 volume key", &mut vk));
     let plain = pattern(5, BLOCK_SIZE);
@@ -472,7 +427,6 @@ fn the_nonce_and_the_derivation_are_the_documented_ones() {
     assert_eq!(got, want);
     assert_ne!(got, plain);
     assert_eq!(seal::nonce(sq, blk), nonce);
-    // and it opens, but not at another place, sequence number or tag
     let mut t = got.clone();
     assert!(s.open(blk, sq, &tag, &mut t));
     assert_eq!(t, plain);
@@ -487,8 +441,6 @@ fn the_nonce_and_the_derivation_are_the_documented_ones() {
     assert!(!s.open(blk, sq, &bad, &mut t));
     assert_eq!(t, got, "a failed open leaves the data as received");
 }
-
-// ── nonce uniqueness ───────────────────────────────────────────────
 
 #[test]
 fn sequence_numbers_are_injective_at_the_boundaries() {
@@ -513,7 +465,6 @@ fn a_counter_that_runs_out_is_an_error_not_a_repeat() {
     let mut s: Sealer = key().sealer(&UUID);
     assert_eq!(s.next_seq(5).unwrap(), seal::seq(5, 0));
     assert_eq!(s.next_seq(5).unwrap(), seal::seq(5, 1));
-    // a new generation starts its counter again
     assert_eq!(s.next_seq(6).unwrap(), seal::seq(6, 0));
     assert_eq!(s.next_seq(seal::MAX_GENERATION + 1), Err(Error::NonceExhausted));
     let mut s = key().sealer(&UUID);
@@ -530,9 +481,7 @@ fn copy_on_write_never_reuses_a_nonce() {
     let content = pattern(11, BLOCK_SIZE);
     let ino = put(&mut v, "f", &content);
     v.commit().unwrap();
-    // the same bytes over the same file, generation after generation: each
-    // commit moves the data (copy on write) and seals it under a new
-    // sequence number, so the ciphertext differs though the plaintext does not
+    // Same bytes over the same file, generation after generation: each commit moves the data (copy on write) and seals it under a new sequence number, so the ciphertext differs though the plaintext does not.
     let mut nonces: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
     let mut gens = Vec::new();
     for _ in 0..6 {
@@ -545,14 +494,12 @@ fn copy_on_write_never_reuses_a_nonce() {
             if sq == 0 {
                 continue;
             }
-            // the same (seq, block) is the same write, or the nonce repeated
             let c = block(&img, b).to_vec();
             let prev = nonces.entry((sq, b)).or_insert_with(|| c.clone());
             assert_eq!(*prev, c, "nonce (seq {sq:#x}, block {b}) sealed two different blocks");
             assert!(seal::seq_generation(sq) <= v.generation());
         }
     }
-    // the same plaintext was sealed at 6 generations: 6 different data blocks
     let mut distinct: Vec<Vec<u8>> = data_writes(v.device(), 0).into_iter().map(|(_, c)| c).collect();
     distinct.sort();
     distinct.dedup();
@@ -563,8 +510,7 @@ fn copy_on_write_never_reuses_a_nonce() {
 
 #[test]
 fn a_block_rewritten_inside_one_transaction_gets_a_new_nonce() {
-    // A block written in the open transaction is overwritten in place, so
-    // (generation, block) alone would seal two plaintexts under one nonce.
+    // A block written in the open transaction is overwritten in place, so (generation, block) alone would seal two plaintexts under one nonce.
     let mut v = fresh();
     let ino = put(&mut v, "f", &pattern(1, BLOCK_SIZE));
     v.commit().unwrap();
@@ -577,7 +523,6 @@ fn a_block_rewritten_inside_one_transaction_gets_a_new_nonce() {
     assert_eq!(writes.len(), 3, "three data block writes");
     assert_eq!(writes[0].0, writes[1].0);
     assert_eq!(writes[1].0, writes[2].0);
-    // identical plaintext, three different ciphertexts
     assert_ne!(writes[0].1, writes[1].1);
     assert_ne!(writes[1].1, writes[2].1);
     assert_ne!(writes[0].1, writes[2].1);
@@ -588,15 +533,11 @@ fn a_block_rewritten_inside_one_transaction_gets_a_new_nonce() {
 
 #[test]
 fn an_aborted_group_does_not_let_the_next_write_repeat_a_nonce() {
-    // The allocator is next-fit, so a block given back by an abort is handed
-    // out again only after it wraps; fill the volume to make it. The same
-    // plaintext goes to every block, so a repeated (generation, block) would
-    // show as a repeated ciphertext.
+    // The allocator is next-fit, so a block given back by an abort is handed out again only after it wraps. Fill the volume to make it. The same plaintext goes to every block, so a repeated (generation, block) would show as a repeated ciphertext.
     let mut v = fresh();
     let root = v.root();
     let plain = pattern(4, BLOCK_SIZE);
-    // (80 blocks: the write below cannot take the volume's last 24, the
-    // reserve, and those are the ones just before the allocator's hint)
+    // 80 blocks: the write below cannot take the volume's last 24, the reserve, and those are the ones just before the allocator's hint.
     let eighty: Vec<u8> = plain.iter().copied().cycle().take(80 * BLOCK_SIZE).collect();
     let mark0 = v.device().log.len();
     v.begin_group().unwrap();
@@ -629,16 +570,13 @@ fn an_aborted_group_does_not_let_the_next_write_repeat_a_nonce() {
 
 #[test]
 fn a_cut_transaction_does_not_leave_its_nonces_to_the_next_mount() {
-    // Write, do not commit (the ciphertext is on the medium, the table
-    // and superblock are not), lose power, mount, write the same again:
-    // the mount opened a new generation, so the retry cannot repeat.
+    // Uncommitted ciphertext is on the medium; the table and superblock are not. The next mount opens a new generation.
     let mut v = fresh();
     v.commit().unwrap();
     let base = v.device().img.clone();
     let plain = pattern(6, BLOCK_SIZE);
     put(&mut v, "f", &plain);
     let first = data_writes(v.device(), 0);
-    // the cut: only the data blocks of the uncommitted transaction landed
     let mut img = base.clone();
     for (b, c) in &first {
         img[*b as usize * BLOCK_SIZE..(*b as usize + 1) * BLOCK_SIZE].copy_from_slice(c);
@@ -660,7 +598,7 @@ fn a_cut_transaction_does_not_leave_its_nonces_to_the_next_mount() {
         }
     }
     assert!(hit > 0, "the retry writes the blocks the lost transaction wrote");
-    // and the mount really committed the generation, not only counted it
+    // The mount committed the generation, not only counted it.
     v.commit().unwrap();
     let mut again = remount(v);
     assert!(again.generation() > g_mount);
@@ -679,8 +617,6 @@ fn every_mount_opens_a_generation_a_format_does_not() {
     assert_eq!(b.generation(), g0 + 2);
 }
 
-// ── power cuts ─────────────────────────────────────────────────────
-
 #[test]
 fn a_cut_anywhere_in_a_sealed_commit_leaves_the_old_or_the_new_state() {
     let mut v = fresh();
@@ -689,7 +625,6 @@ fn a_cut_anywhere_in_a_sealed_commit_leaves_the_old_or_the_new_state() {
     let base = v.device().img.clone();
     let old = dump(&mut v);
     v.device_mut().log.clear();
-    // a commit that rewrites, grows and adds
     v.write(keep, 5000, &pattern(2, 30_000)).unwrap();
     put(&mut v, "new", &pattern(3, 9000));
     v.commit().unwrap();

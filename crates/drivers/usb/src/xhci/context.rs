@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Device and input contexts (xHCI 1.2, section 6.2). Entry size is 32 or 64
-//! (HCCPARAMS1.CSZ); assuming 32 misplaces every endpoint on a 64-byte controller.
-//!
-//! With `S` the entry size: device context has the slot at 0 and DCI `n` at
-//! `S * n` (DCI 1 is endpoint 0, then `2*ep + dir_in`). Input context has the
-//! control context at 0, the slot at `S`, DCI `n` at `S * (n + 1)`.
-
+//! (HCCPARAMS1.CSZ). Assuming 32 misplaces every endpoint on a 64-byte controller.
 use super::regs::Speed;
 use crate::hw::DmaBuf;
 
@@ -18,14 +13,12 @@ pub const EP_TYPE_ISOCH_IN: u8 = 5;
 pub const EP_TYPE_BULK_IN: u8 = 6;
 pub const EP_TYPE_INT_IN: u8 = 7;
 
-/// Endpoint context states.
 pub const EP_DISABLED: u8 = 0;
 pub const EP_RUNNING: u8 = 1;
 pub const EP_HALTED: u8 = 2;
 pub const EP_STOPPED: u8 = 3;
 pub const EP_ERROR: u8 = 4;
 
-/// Slot states.
 pub const SLOT_DISABLED_OR_ENABLED: u8 = 0;
 pub const SLOT_DEFAULT: u8 = 1;
 pub const SLOT_ADDRESSED: u8 = 2;
@@ -41,7 +34,6 @@ pub fn dci(ep: u8) -> u8 {
     }
 }
 
-/// Where the slot context and endpoint contexts live in an input context.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     /// Bytes per context entry: 32 or 64.
@@ -68,13 +60,11 @@ impl Layout {
     pub fn device_bytes(&self) -> usize {
         self.size * 32
     }
-    /// Bytes of a whole input context.
     pub fn input_bytes(&self) -> usize {
         self.size * 33
     }
 }
 
-/// The fields of a slot context the driver sets.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SlotParams {
     pub route: u32,
@@ -91,7 +81,6 @@ pub struct SlotParams {
     pub ttt: u8,
 }
 
-/// The fields of an endpoint context the driver sets.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EpParams {
     pub ep_type: u8,
@@ -148,7 +137,6 @@ pub fn set_ep_mps(buf: &DmaBuf, off: usize, mps: u16) {
     buf.w32(off + 4, (d1 & 0xffff) | (mps as u32) << 16);
 }
 
-/// The endpoint state of the endpoint context at `off` of a device context.
 pub fn ep_state(buf: &DmaBuf, off: usize) -> u8 {
     (buf.r32(off) & 7) as u8
 }

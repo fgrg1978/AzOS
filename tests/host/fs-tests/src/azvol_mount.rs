@@ -1,22 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests of the azvol volume in use (`crates/fs/src/azvol/mount.rs`,
-//! `probe.rs`): the probe that recognises it, mounting from a topology row,
-//! the volume behind the REAL `vfs.rs`, the transaction fence (one owner; no
-//! other task's change or commit lands in it; a dead owner's is discarded), and
-//! an atomic rename.
-//!
-//! The engine is the real one, over an in-memory device that can replay a
-//! power cut (the writes since the last `flush` land in any subset, any of
-//! them torn at a sector boundary). Three buckets, as everywhere: tests that
-//! DISCRIMINATE a property say which change turns them red (`Canary`); the
-//! rest check shape.
-//!
-//! The rows with a `verity_root` are here too (the hash tree itself is tested
-//! beside the format, in `azvol_format.rs`): a volume opened through the tree,
-//! and the rule that one failed block anywhere refuses the mount or the read.
-//!
-//! Wired into the suite by `mod azvol_mount;` in `src/lib.rs`.
+//! Tests that discriminate a property say which change turns them red (`Canary`).
 
 #![cfg(test)]
 
@@ -24,8 +8,7 @@
 #[path = "../../../../crates/fs/src/azvol/mod.rs"]
 mod azvol;
 
-// `probe.rs` also holds the opt-in inode probe, gated on a feature this suite
-// does not declare.
+// `probe.rs` also holds the opt-in inode probe, gated on a feature this suite does not declare.
 #[allow(dead_code, unexpected_cfgs)]
 #[path = "../../../../crates/fs/src/probe.rs"]
 mod probe;
@@ -46,8 +29,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 const SECTOR: usize = 512;
-
-// ── the device ────────────────────────────────────────────────────
 
 #[derive(Clone)]
 enum DevOp {
@@ -86,7 +67,6 @@ impl Dev {
     }
 }
 
-/// The blocks a layer above asked the device for.
 struct Spy {
     inner: Dev,
     seen: Arc<Mutex<BTreeSet<u64>>>,
@@ -157,8 +137,7 @@ enum Fate {
     Torn(usize),
 }
 
-/// The disk after a cut before log op `cut`: everything up to the last flush
-/// barrier before it is durable, the writes after it get their `fate`.
+/// Writes up to the last flush before `cut` stay. Later writes take `fate`.
 fn crash_image(base: &[u8], log: &[DevOp], cut: usize, fate: &dyn Fn(usize) -> Fate) -> Vec<u8> {
     let mut img = base.to_vec();
     let barrier = log[..cut].iter().rposition(|o| matches!(o, DevOp::Flush)).map_or(0, |i| i + 1);
@@ -179,8 +158,6 @@ fn crash_image(base: &[u8], log: &[DevOp], cut: usize, fate: &dyn Fn(usize) -> F
     img
 }
 
-// ── the system around the mount ───────────────────────────────────
-
 thread_local! {
     static TID: Cell<u32> = const { Cell::new(1) };
 }
@@ -190,7 +167,6 @@ fn as_task(t: u32) {
     TID.with(|c| c.set(t));
 }
 
-/// The clock, and which tasks have exited.
 #[derive(Default)]
 struct TestEnv {
     dead: Mutex<BTreeSet<u32>>,
@@ -201,11 +177,9 @@ impl TestEnv {
     fn leak() -> &'static TestEnv {
         Box::leak(Box::default())
     }
-    /// Task `t` has exited.
     fn kill(&self, t: u32) {
         self.dead.lock().unwrap().insert(t);
     }
-    /// The verity failures written down so far.
     fn records(&self) -> Vec<Tamper> {
         self.tampered.lock().unwrap().clone()
     }
@@ -229,8 +203,6 @@ impl Env for TestEnv {
     }
 }
 
-// ── helpers ───────────────────────────────────────────────────────
-
 fn formatted(blocks: u64) -> (Dev, Vec<u8>) {
     let dev = Dev::blank(blocks);
     let o = FormatOptions { block_count: None, label: b"mountvol", uuid: [7; 16], time_ns: 1_000 };
@@ -240,7 +212,6 @@ fn formatted(blocks: u64) -> (Dev, Vec<u8>) {
     (dev, img)
 }
 
-/// A sealed volume's image, formatted under `key`.
 fn sealed_image(blocks: u64, key: &VolumeKey) -> Vec<u8> {
     let dev = Dev::blank(blocks);
     let o = FormatOptions { block_count: None, label: b"sealvol", uuid: [9; 16], time_ns: 1_000 };
@@ -248,7 +219,6 @@ fn sealed_image(blocks: u64, key: &VolumeKey) -> Vec<u8> {
     dev.image()
 }
 
-/// The key the sealed fixtures are formatted under.
 fn the_key() -> VolumeKey {
     VolumeKey::from_bytes(&[0x42; 32])
 }
@@ -294,8 +264,7 @@ fn get<D: BlockDev + Send>(fs: &AzvolFs<D>, p: &str) -> Option<Vec<u8>> {
 
 type Tree = BTreeMap<String, Option<Vec<u8>>>;
 
-/// Every path of the volume in `img` (committed state) with its bytes; `None`
-/// is a directory. Read with the engine alone, so it sees only what is durable.
+/// Committed paths (`None` is a directory), read with the engine alone so only durable state shows.
 fn dump_image(img: Vec<u8>) -> Tree {
     let mut v = Volume::mount(Dev::from_image(img)).expect("remount");
     fn walk(v: &mut Volume<Dev>, dir: u64, prefix: &str, out: &mut Tree) {
@@ -341,8 +310,6 @@ fn dump_fs(fs: &AzvolFs<Dev>) -> Tree {
     walk(fs, "", &mut out);
     out
 }
-
-// ── the probe ─────────────────────────────────────────────────────
 
 fn probe_of(img: &[u8]) -> VolumeKind {
     probe_volume(&mut |blk, buf| {
@@ -391,8 +358,7 @@ fn the_probe_takes_the_newest_copy_and_survives_the_loss_of_either() {
 #[test]
 fn the_probe_refuses_damage_and_does_not_take_it_for_a_blank_disk() {
     let (_, img) = formatted(2048);
-    // A bit flipped in both copies breaks their checksums: the magic is
-    // there, nothing is usable.
+    // A bit flipped in both copies breaks their checksums: the magic is there, nothing is usable.
     let mut d = img.clone();
     for s in SB_SLOTS {
         d[s as usize * BLOCK_SIZE + 100] ^= 1;
@@ -427,18 +393,13 @@ fn the_probe_tells_the_boot_volume_from_a_native_one() {
     assert_eq!(probe_of(&sig), VolumeKind::Unknown);
 }
 
-// ── mounting from rows ────────────────────────────────────────────
-
-/// Row `index` of the test's table: its name is the digit, which is how the
-/// outcomes are told apart.
+/// Row `index` is named by that digit, which is how the outcomes are told apart.
 fn row<'a>(index: u8, partition: u8, mount: &'a [u8]) -> Row<'a> {
     const NAMES: [&[u8]; 11] = [b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b":"];
     Row { name: NAMES[index as usize], partition, mount, read_only: false, aead: false, verity_root: None }
 }
 
-/// The rows of one boot, mounted once for the whole binary (the VFS's mount
-/// table is global and holds four): what each came to, and the device of the
-/// row that mounted at `/vol`.
+/// One boot for the binary. The VFS mount table is global and holds four.
 struct RowsRun {
     outcomes: BTreeMap<u16, Outcome>,
     dev: Dev,
@@ -502,8 +463,7 @@ fn rows_run() -> &'static RowsRun {
                 7 => Some(sealed_dev.clone()),
                 _ => disks.get(&p).map(|i| Dev::from_image(i.clone())),
             },
-            // The keystore: it holds the key of rows 3, 7 and 9 (9's is not the
-            // key its volume was sealed with), and none for row 8.
+            // The keystore holds the key of rows 3, 7 and 9 (9's is not the key its volume was sealed with), and none for row 8.
             &mut |r| match r.name {
                 b"3" | b"7" => Some(the_key()),
                 b"9" => Some(VolumeKey::from_bytes(&[0x43; 32])),
@@ -541,7 +501,6 @@ fn rows_mount_the_partitions_they_name_and_a_bad_row_leaves_the_others_alone() {
     assert_eq!(by[&8], Outcome::Refused(Why::NoKey), "no key, no mount (and a receipt, the kernel's)");
     assert_eq!(by[&9], Outcome::Refused(Why::Engine(azvol::Error::WrongKey)), "another key opens nothing");
     assert_eq!(by[&10], Outcome::Refused(Why::SealedAndHashed), "sealed and hash-checked together is refused");
-    // The good row is reachable through the real VFS, under its mount point.
     let st = vfs::vfs_stat(b"/vol").expect("the mount point answers");
     assert!(st.is_dir);
     let sfs = vfs::vfs_statfs(b"/vol").unwrap();
@@ -573,8 +532,6 @@ fn a_sealed_row_serves_files_and_leaves_no_plaintext_on_the_medium() {
     vfs::vfs_close(&mut t, fd);
     let img = r.sealed_dev.image();
     assert!(!img.windows(secret.len()).any(|w| w == secret), "the plaintext is on the medium");
-    // Mounting the image again with the key finds the file; with another key,
-    // nothing is read.
     let again = Volume::mount_sealed(Dev::from_image(img.clone()), &the_key()).expect("mount with the key");
     drop(again);
     assert_eq!(
@@ -583,15 +540,12 @@ fn a_sealed_row_serves_files_and_leaves_no_plaintext_on_the_medium() {
     );
 }
 
-// ── the volume behind the real VFS ────────────────────────────────
-
 /// The device and gate of the volume mounted at `/vol`.
 fn vfs_vol() -> (Dev, &'static TestEnv) {
     let r = rows_run();
     (r.dev.clone(), r.env)
 }
 
-/// Create (or replace) `path` through the VFS with `data`.
 fn vput(path: &str, data: &[u8]) {
     let mut t = vfs::ScratchFds::new();
     let fd = vfs::vfs_open(&mut t, path.as_bytes(), O_WRONLY | O_CREAT | vfs::O_TRUNC);
@@ -610,12 +564,9 @@ fn read_fd(t: &mut vfs::ScratchFds, fd: i32, n: usize) -> Vec<u8> {
     b
 }
 
-/// **An azvol file has no page source, so mmap of it answers `NoDevice`**
-/// (`NODE_MMAP` maps a missing source to that): azvol's `read` and `write`
-/// bypass the page cache, and a mapping would not see them.
+/// No page source, so `NODE_MMAP` answers `NoDevice`: `read` and `write` bypass the page cache.
 ///
-/// **Canary.** `page_source` without its `page_cached` test: the azvol file
-/// gets a source.
+/// **Canary.** `page_source` without its `page_cached` test: the azvol file gets a source.
 #[test]
 fn an_azvol_file_has_no_page_source() {
     let _g = super::serial();
@@ -644,16 +595,13 @@ fn files_made_through_the_vfs_are_durable_only_after_an_fsync() {
     let rd = vfs::vfs_open(&mut t, b"/vol/d1/big", O_RDONLY);
     assert_eq!(read_fd(&mut t, rd, data.len() + 10), data);
     vfs::vfs_close(&mut t, rd);
-    // Nothing reached a superblock yet: a remount of the device as it is finds
-    // neither the file nor the directory.
+    // Nothing reached a superblock yet: a remount of the device as it is finds neither the file nor the directory.
     let before = dump_image(dev.image());
     assert!(!before.contains_key("/d1/big") && !before.contains_key("/d1"), "{:?}", before.keys());
-    // fsync commits.
     assert_eq!(vfs::vfs_fsync(&mut t, fd), Ok(()));
     assert_eq!(vfs::vfs_close(&mut t, fd), 0);
     let after = dump_image(dev.image());
     assert_eq!(after.get("/d1/big"), Some(&Some(data.clone())));
-    // Unlink and rmdir go through the same backend; a non-empty directory stays.
     assert_eq!(vfs::vfs_rmdir(b"/vol/d1"), Err(FsErr::NotEmpty));
     vfs::vfs_unlink(b"/vol/d1/big").unwrap();
     vfs::vfs_rmdir(b"/vol/d1").unwrap();
@@ -689,8 +637,6 @@ fn a_readdir_walk_through_the_vfs_lists_names_sizes_and_kinds() {
     assert!(fs.key_for(&[b'x'; 64]).is_some());
 }
 
-// ── read-only rows ────────────────────────────────────────────────
-
 #[test]
 fn a_read_only_row_refuses_every_change_and_writes_nothing() {
     let env = TestEnv::leak();
@@ -698,7 +644,6 @@ fn a_read_only_row_refuses_every_change_and_writes_nothing() {
     put(fs, "keep", b"data");
     fs.sync().unwrap();
     let image = dev.image();
-    // Mount the same image read-only.
     let dev2 = Dev::from_image(image.clone());
     let ro = Box::leak(Box::new(AzvolFs::new(Volume::mount(dev2.clone()).unwrap(), true, env)));
     dev2.clear_log();
@@ -712,13 +657,10 @@ fn a_read_only_row_refuses_every_change_and_writes_nothing() {
     assert_eq!(ro.rename(b"keep", b"moved"), Err(FsErr::ReadOnly));
     assert_eq!(ro.unlink(&k), Err(FsErr::Io));
     assert_eq!(ro.write_all(&k, b"zz"), Err(FsErr::Io));
-    // fsync/sync of a volume that cannot change are no-ops, not errors.
     assert_eq!(ro.fsync(&k), Ok(()));
     assert!(dev2.log().is_empty(), "a read-only mount wrote to the device: {} ops", dev2.log().len());
     assert_eq!(dev2.image(), image);
 }
-
-// ── the transaction fence ─────────────────────────────────────────
 
 /// **Canary.** Take the `fence` out of `commit` (or out of `change`): task 2's
 /// `fsync` makes task 1's half-written transaction durable, the image no longer
@@ -736,8 +678,7 @@ fn the_open_transaction_belongs_to_the_task_that_wrote_it_and_only_its_commit_co
     put(fs, "g2", b"two");
     let k = key(fs, "base");
     fs.write_at(&k, 0, b"NEW").unwrap();
-    // Another task with every right on the tree: changes and commits answer
-    // Busy, reads see the open transaction.
+    // Another task with every right on the tree: changes and commits answer Busy, reads see the open transaction.
     as_task(2);
     assert_eq!(fs.create(&key(fs, "intruder")), Err(FsErr::Busy));
     assert_eq!(fs.write_at(&k, 0, b"?"), Err(FsErr::Busy));
@@ -760,7 +701,6 @@ fn the_open_transaction_belongs_to_the_task_that_wrote_it_and_only_its_commit_co
     assert_eq!(t.get("/base"), Some(&Some(b"NEW".to_vec())));
     as_task(2);
     put(fs, "after", b"x");
-    // Task 1 now meets task 2's transaction.
     as_task(1);
     assert_eq!(fs.fsync(&k), Err(FsErr::Busy));
     assert_eq!(fs.mkdir(b"dd"), Err(FsErr::Busy));
@@ -782,7 +722,6 @@ fn an_owner_that_exited_leaves_a_transaction_the_next_task_discards() {
     as_task(1);
     put(fs, "base", b"old");
     fs.sync().unwrap();
-    // Task 3 writes and exits without committing.
     as_task(3);
     put(fs, "half", b"written");
     as_task(4);
@@ -805,10 +744,7 @@ fn an_owner_that_exited_leaves_a_transaction_the_next_task_discards() {
     assert_eq!(dump_image(dev.image()).get("/half2"), None);
 }
 
-/// The installer's shape: a package, then its journal record, committed by the
-/// record's `fsync`. Another task with write rights tries every change and
-/// commit in the middle. A cut at any device write leaves the package and the
-/// record together or neither.
+/// A cut at any device write leaves the package and its journal record together or neither.
 ///
 /// **Canary.** Remove the fence from `commit`: the intruder's `fsync` makes the
 /// package durable without its record, the image after the intruder's
@@ -825,7 +761,6 @@ fn a_package_and_its_journal_record_stay_atomic_whatever_other_tasks_commit() {
     let before = dump_image(base_img.clone());
     dev.clear_log();
 
-    // The installer (task 1): the package in pieces, with the intruder (task 2) between them.
     let pkg = pattern(7, 40_000);
     fs.create(&key(fs, "stage")).unwrap();
     let k = key(fs, "stage");
@@ -865,8 +800,6 @@ fn a_package_and_its_journal_record_stay_atomic_whatever_other_tasks_commit() {
     assert!(old > 0 && new > 0, "the sweep never saw both ends: old {old} new {new}");
 }
 
-// ── rename ────────────────────────────────────────────────────────
-
 #[test]
 fn rename_moves_files_and_trees_replaces_a_file_and_refuses_the_impossible() {
     let env = TestEnv::leak();
@@ -886,8 +819,6 @@ fn rename_moves_files_and_trees_replaces_a_file_and_refuses_the_impossible() {
     assert!(!t.keys().any(|k| k.starts_with("/src")));
     assert_eq!(t["/dst/f"], Some(pattern(4, 70_000)));
     assert_eq!(t["/dst/inner/g"], Some(b"deep".to_vec()));
-    // A directory cannot go beneath itself; a file cannot replace a directory
-    // nor a directory a file; a missing source is not found.
     assert_eq!(fs.rename(b"dst", b"dst/inner/x"), Err(FsErr::Invalid));
     assert_eq!(fs.rename(b"victim", b"dst"), Err(FsErr::IsDir));
     assert_eq!(fs.rename(b"dst", b"victim"), Err(FsErr::NotDir));
@@ -902,7 +833,7 @@ fn rename_moves_files_and_trees_replaces_a_file_and_refuses_the_impossible() {
 
 /// **Canary.** Make `rename` skip `begin_group` (copy and remove as plain
 /// operations): the cut sweep finds a state with both names or neither once a
-/// commit lands in the middle — here it cannot, since nothing commits in the
+/// commit lands in the middle. Here it cannot, since nothing commits in the
 /// middle, so the sweep instead pins what the group buys: the old name or the
 /// new, never both, never neither, at every cut.
 #[test]
@@ -931,8 +862,7 @@ fn a_cut_anywhere_in_a_rename_leaves_the_old_name_or_the_new_never_both() {
     assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
 }
 
-/// **A rename moves the entry, not the bytes**: a file bigger than the room
-/// left for a copy of it renames, keeps its bytes, and takes no blocks.
+/// Bigger than the room left for a copy of it: the entry moves and the bytes stay.
 #[test]
 fn rename_needs_no_copy_space() {
     let env = TestEnv::leak();
@@ -948,8 +878,7 @@ fn rename_needs_no_copy_space() {
     assert_eq!(t["/big2"], Some(pattern(30, 5 * 1024 * 1024)));
 }
 
-/// **A move to another parent keeps the tree sound**: a directory's parent
-/// link follows it, and the check after the commit finds nothing.
+/// The directory's parent link follows it. The check after the commit finds nothing.
 #[test]
 fn rename_across_parents_checks_clean() {
     let env = TestEnv::leak();
@@ -970,8 +899,6 @@ fn rename_across_parents_checks_clean() {
     assert_eq!(get(fs, "a/sub/f"), None);
 }
 
-// ── a descriptor names its inode ──────────────────────────────────
-
 /// What a read or write of a descriptor whose file is gone returns.
 fn stale_word() -> i32 {
     azos_abi::error::Status::CapStale.to_syscall_ret() as i32
@@ -982,11 +909,9 @@ fn read_word(t: &mut vfs::ScratchFds, fd: i32, n: usize) -> i32 {
     vfs::vfs_read(t, fd, b.as_mut_ptr(), n)
 }
 
-/// **Unlink and a new file under the same name**: the old descriptor answers
-/// `CapStale`, and never reads the new file (it takes the freed slot).
+/// The new file takes the freed slot.
 ///
-/// **Canary.** `azvol-handle-igen-canary`: the generation is not compared, and
-/// the old descriptor reads the new file.
+/// **Canary.** `azvol-handle-igen-canary`: the generation is not compared, and the old descriptor reads the new file.
 #[test]
 fn unlink_recreate_leaves_old_stale() {
     let _g = super::serial();
@@ -1006,11 +931,7 @@ fn unlink_recreate_leaves_old_stale() {
     vfs::vfs_unlink(b"/vol/ur.bin").unwrap();
 }
 
-/// **A descriptor follows its file across a rename**: it reads the file and
-/// its writes land in it, under the new name.
-///
-/// **Canary.** `azvol-handle-path-canary`: the descriptor keeps the path, which
-/// names nothing after the rename.
+/// **Canary.** `azvol-handle-path-canary`: the descriptor keeps the path, which names nothing after the rename.
 #[test]
 fn rename_handle_follows_the_file() {
     let _g = super::serial();
@@ -1030,11 +951,7 @@ fn rename_handle_follows_the_file() {
     vfs::vfs_unlink(b"/vol/rf-new").unwrap();
 }
 
-/// **A rename over a file leaves that file's descriptors stale**: they do
-/// not read the file that took the name.
-///
-/// **Canary.** `azvol-handle-free-canary`: a freed inode passes the check, and
-/// the read fails as a plain error, not `CapStale`.
+/// **Canary.** `azvol-handle-free-canary`: a freed inode passes the check, and the read fails as a plain error, not `CapStale`.
 #[test]
 fn rename_over_target_stales_it() {
     let _g = super::serial();
@@ -1054,9 +971,6 @@ fn rename_over_target_stales_it() {
     vfs::vfs_unlink(b"/vol/ro-dst").unwrap();
 }
 
-/// **A read after the unlink is `Stale`, not an end of file**, through the
-/// VFS and at the backend.
-///
 /// **Canary.** `azvol-read-eof-canary`: a failed `read_at` answers 0 bytes.
 #[test]
 fn read_after_unlink_is_stale() {
@@ -1081,8 +995,6 @@ fn read_after_unlink_is_stale() {
     assert_eq!(fs.truncate(&h, 0), Err(FsErr::Stale));
 }
 
-/// **A stale write opens no transaction**: another task's change goes
-/// through after it, not `Busy`.
 #[test]
 fn stale_write_opens_no_txn() {
     let env = TestEnv::leak();
@@ -1098,12 +1010,9 @@ fn stale_write_opens_no_txn() {
     assert_eq!(fs.create(&key(fs, "other")), Ok(()));
 }
 
-/// **A file of a discarded transaction is never named again**: the slot's
-/// next file gets a generation past the discarded one's, so a descriptor
-/// bound to the discarded file stays stale.
+/// The next file in the slot gets a generation past the discarded one's.
 ///
-/// **Canary.** `azvol-abort-igen-canary`: the abort forgets the generations
-/// its creates handed out.
+/// **Canary.** `azvol-abort-igen-canary`: the abort forgets the generations its creates handed out.
 #[test]
 fn aborted_create_never_reissued() {
     let env = TestEnv::leak();
@@ -1161,8 +1070,6 @@ fn statfs_counts_what_the_files_take() {
     assert!(s0.blocks_free - s1.blocks_free >= 25, "{} -> {}", s0.blocks_free, s1.blocks_free);
 }
 
-// ── rows with a verity root ───────────────────────────────────────
-//
 // The canary of this section: `Watch`/`VerityDev::read` not comparing a block
 // with its hash (every flip test goes green-to-red with it), and `open_verity`
 // not reading the failure count back (`one_flipped_superblock_copy_...` turns
@@ -1214,8 +1121,7 @@ impl Fixture {
     }
 }
 
-/// What `p` reads as through the filesystem: `None` if it cannot be looked up,
-/// its read fails or comes up short.
+/// `None` if `p` cannot be looked up, its read fails, or the read comes up short.
 fn read_whole<D: BlockDev + Send>(fs: &AzvolFs<D>, p: &str) -> Option<Vec<u8>> {
     let k = fs.key_for(p.as_bytes())?;
     let st = fs.stat(&k).ok()?;
@@ -1285,7 +1191,6 @@ fn a_flipped_data_block_fails_the_reads_that_include_it_and_only_those() {
     let env = TestEnv::leak();
     let fs = mount::open_verity(dev.clone(), &fx.root, env).ok().expect("the mount reads no file data");
     let k = key(&fs, "big");
-    // the blocks either side of it read
     let mut head = vec![0xAAu8; 200 * BLOCK_SIZE];
     assert_eq!(fs.read_at(&k, 0, &mut head).unwrap(), head.len());
     assert!(head == big[..200 * BLOCK_SIZE]);
@@ -1301,7 +1206,6 @@ fn a_flipped_data_block_fails_the_reads_that_include_it_and_only_those() {
     assert_eq!(env.records(), vec![Tamper { block: at, what: Fail::Data, count: 1 }]);
     assert_eq!(fs.read_at(&k, 0, &mut all), Err(FsErr::Io), "a bad block is not trusted the second time");
     assert_eq!(env.records()[1].count, 2);
-    // the rest of the volume is as good as before
     assert_eq!(read_whole(&fs, "small").as_deref(), Some(fx.data("small")));
     assert_eq!(read_whole(&fs, "d/inner").as_deref(), Some(fx.data("d/inner")));
 }
@@ -1341,7 +1245,6 @@ fn every_block_the_system_reads_is_covered_and_a_flip_of_it_is_never_served() {
     let total = VN + verity::Shape::new(VN).unwrap().blocks_after();
     let dev = Dev::from_image(fx.img.clone());
     let env = TestEnv::leak();
-    // The clean pass: mount, then read every file; note what the device was asked for.
     let seen = Arc::new(Mutex::new(BTreeSet::new()));
     {
         let fs = mount::open_verity(Spy { inner: dev.clone(), seen: seen.clone() }, &fx.root, env).ok().expect("clean");
@@ -1382,11 +1285,10 @@ fn every_block_the_system_reads_is_covered_and_a_flip_of_it_is_never_served() {
             never_read += 1;
         }
     }
-    // the three outcomes all happened
     assert!(refused_at_mount > 5 && refused_at_read > 100 && never_read > 100, "{refused_at_mount} {refused_at_read} {never_read}");
 }
 
-// ── the swap file (Kconfig MM_SWAP_BACKEND_FILE) ──────────────────
+// Swap file backend (Kconfig MM_SWAP_BACKEND_FILE).
 
 /// The sector runs under the first `len` bytes of `k`.
 fn swap_runs(fs: &AzvolFs<Dev>, k: &vfs::InodeKey, len: u64) -> Result<Vec<vfs::SectorRun>, FsErr> {
@@ -1399,7 +1301,6 @@ fn sectors_of(runs: &[vfs::SectorRun]) -> u64 {
     runs.iter().map(|r| r.sectors as u64).sum()
 }
 
-/// What `runs` hold on the device, in file order.
 fn run_bytes(dev: &Dev, runs: &[vfs::SectorRun]) -> Vec<u8> {
     let img = dev.image();
     runs.iter().flat_map(|r| img[r.lba as usize * SECTOR..(r.lba as usize + r.sectors as usize) * SECTOR].to_vec()).collect()
@@ -1433,8 +1334,7 @@ fn azvol_swap_blocks_are_fixed_and_the_runs_name_them() {
     assert_eq!(swap_runs(fs, &k, 0).unwrap(), vec![]);
     assert_eq!(fs.swap_runs(&k, len + 1, &mut [vfs::SectorRun::default(); 4]), Err(FsErr::Invalid), "past the file");
 
-    // What the swap layer would write, straight to the sectors; then the
-    // volume works on: other files made, changed, removed, committed.
+    // What the swap layer would write, straight to the sectors. Then other files are made, changed, removed, and committed.
     let swap_data = pattern(77, len as usize);
     write_runs(&dev, &runs, &swap_data);
     put(fs, "other", &pattern(1, 200_000));
@@ -1448,7 +1348,6 @@ fn azvol_swap_blocks_are_fixed_and_the_runs_name_them() {
     assert_eq!(swap_runs(fs, &k, len).unwrap(), runs, "copy on write never moved the file's blocks");
     assert_eq!(run_bytes(&dev, &runs), swap_data, "and nothing the volume wrote landed on them");
 
-    // The same on a remount of what is durable.
     let mut v = Volume::mount(Dev::from_image(dev.image())).unwrap();
     let ino = v.lookup_path(b"swapf").unwrap();
     let mut blocks = [(0u64, 0u64); 8];
@@ -1456,7 +1355,6 @@ fn azvol_swap_blocks_are_fixed_and_the_runs_name_them() {
     let from_disk: Vec<_> = blocks[..n].iter().map(|&(b, c)| (b * 8, c * 8)).collect();
     assert_eq!(from_disk, runs.iter().map(|r| (r.lba, r.sectors as u64)).collect::<Vec<_>>());
 
-    // A grow keeps the head and adds zeroed blocks; the swap data is still there.
     let free0 = fs.statfs().unwrap().blocks_free;
     fs.swap_resize(&k, 2 * len).unwrap();
     assert_eq!(fs.statfs().unwrap().blocks_free, free0 - 16);
@@ -1466,7 +1364,6 @@ fn azvol_swap_blocks_are_fixed_and_the_runs_name_them() {
     assert_eq!(run_bytes(&dev, &grown)[..len as usize], swap_data[..], "and the same bytes");
     assert!(run_bytes(&dev, &grown)[len as usize..].iter().all(|&b| b == 0), "the new blocks are zeros");
 
-    // A shrink gives the tail back.
     fs.swap_resize(&k, len / 2).unwrap();
     assert_eq!(fs.statfs().unwrap().blocks_free, free0 + 8);
     assert_eq!(sectors_of(&swap_runs(fs, &k, len / 2).unwrap()), len / 2 / SECTOR as u64);
@@ -1507,12 +1404,10 @@ fn a_failed_azvol_resize_leaves_no_transaction_open() {
     as_task(1);
     let k = key(fs, "swapf");
     fs.create(&k).unwrap();
-    // More than the volume has: refused.
     assert_eq!(fs.swap_resize(&k, 1 << 30), Err(FsErr::NoSpace));
-    // The task that asked is alive and never commits again, as the reclaim
-    // task would not: a transaction it left open would stop every other writer.
-    // Another task cuts the file back (the kernel's caller does that itself);
-    // it is not told `Busy`.
+    // The task that asked is alive and never commits again, as the reclaim task would not.
+    // A transaction it left open would stop every other writer. Another task cuts the file
+    // back (the kernel's caller does that itself) and is not told `Busy`.
     as_task(2);
     fs.swap_resize(&k, 4 * BLOCK_SIZE as u64).unwrap();
     put(fs, "after", b"still writable");
@@ -1527,7 +1422,6 @@ fn the_pinned_swap_file_answers_busy_to_every_path_that_would_move_it() {
     as_task(1);
     vfs::vfs_mkdir(b"/vol/swpd").unwrap();
     vput("/vol/swpd/OTHERF", b"a neighbour");
-    // Before the pin the file is an ordinary one.
     assert_eq!(vfs::vfs_swapfile_resize(0), Err(FsErr::NotFound), "no swap file yet");
     vfs::vfs_swapfile_open(b"/vol/swpd/AZREPL.TMP").unwrap();
     assert_eq!(vfs::vfs_swapfile_open(b"/vol/swpd/ANOTHER"), Err(FsErr::Busy), "one swap file per boot");
@@ -1558,7 +1452,6 @@ fn the_pinned_swap_file_answers_busy_to_every_path_that_would_move_it() {
     assert_eq!(vfs::vfs_rename(b"/vol/swpd", b"/vol/swpe"), Err(FsErr::Busy), "nor does the directory above it");
     assert_eq!(vfs::vfs_rmdir(b"/vol/swpd"), Err(FsErr::Busy));
 
-    // The neighbours are ordinary files still.
     vput("/vol/swpd/SIBLING", b"fine");
     vfs::vfs_rename(b"/vol/swpd/SIBLING", b"/vol/swpd/SIBLING2").unwrap();
     vfs::vfs_unlink(b"/vol/swpd/SIBLING2").unwrap();
@@ -1572,8 +1465,6 @@ fn the_pinned_swap_file_answers_busy_to_every_path_that_would_move_it() {
     vfs::vfs_swapfile_resize(len / 2).unwrap();
     assert_eq!(vfs::vfs_swapfile_runs(len, &mut again), Err(FsErr::Invalid), "past the file");
 }
-
-// ── the check after an unclean mount (fs-check-mount) ─────────────
 
 /// A volume with two files whose root directory names the first file twice
 /// (the second file's record carries the first's inode, the block's checksum
@@ -1609,9 +1500,7 @@ fn misnamed_image(unclean: bool) -> Vec<u8> {
     img
 }
 
-/// **An unclean mount is checked, and damage makes the volume read-only**
-/// (Kconfig `FS_CHECK_FAILED`'s default) or refuses it: the outcome names the
-/// first problem, the served volume refuses every change and still reads.
+/// Kconfig `FS_CHECK_FAILED`'s default: damage leaves the volume read-only, or the mount is refused.
 ///
 /// **Canaries.** `azvol-unclean-unchecked-canary` (the check never runs),
 /// `azvol-check-never-fails-canary` (damage passes).
@@ -1642,10 +1531,7 @@ fn fs_ref<D: BlockDev + Send>(fs: &AzvolFs<D>) -> &AzvolFs<D> {
     fs
 }
 
-/// An unclean mount of a sound volume passes its check and is served
-/// read-write; a volume the mount found clean is not checked at all (the
-/// format has no clean flag: only what the mount had to work around asks for
-/// the walk), so its damage waits for the toolbox `fsck`.
+/// A sound unclean volume is served read-write. A mount that found the volume clean is not checked (the format has no clean flag), so its damage waits for `fsck`.
 #[test]
 fn a_sound_unclean_volume_is_served_and_a_clean_mount_is_not_checked() {
     let env = TestEnv::leak();
@@ -1663,8 +1549,7 @@ fn a_sound_unclean_volume_is_served_and_a_clean_mount_is_not_checked() {
     assert!(c.problems >= 2 && !c.read_only, "{c:?}");
 }
 
-/// The check by hand waits for an open transaction: it would have to commit
-/// it first, and the commit is the owner's.
+/// The check by hand waits for an open transaction: it would have to commit it first, and the commit is the owner's.
 #[test]
 fn the_check_by_hand_is_busy_while_a_transaction_is_open() {
     let env = TestEnv::leak();

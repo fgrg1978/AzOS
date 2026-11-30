@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The controller under the core: an xHCI or a DWC2 (`USB_DWC2`). Both present
-//! slots, transfer-descriptor queues, xHCI completion codes and PORTSC-shaped
-//! port status, so one core serves either. Each is tens of KB and is built in
-//! place in a tagged union ([`Hc::init_xhci`], [`Hc::init_dwc2`]).
+//! xHCI or DWC2 (`USB_DWC2`): same slots, transfer-descriptor queues, completion codes and PORTSC-shaped port status.
+//! Each is tens of KB, built in place ([`Hc::init_xhci`], [`Hc::init_dwc2`]).
 
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::addr_of_mut;
@@ -28,7 +26,6 @@ union Store<R: Regs, M: Memory, C: Clock> {
     dwc2: ManuallyDrop<MaybeUninit<Dwc2<R, M, C>>>,
 }
 
-/// One controller, of either kind.
 pub struct Hc<R: Regs, M: Memory, C: Clock> {
     kind: Kind,
     store: Store<R, M, C>,
@@ -68,7 +65,6 @@ macro_rules! each_mut {
 }
 
 impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
-    /// A started xHCI as the controller.
     pub fn from_xhci(x: Xhci<R, M, C>) -> Self {
         Hc { kind: Kind::Xhci, store: Store { xhci: ManuallyDrop::new(MaybeUninit::new(x)) } }
     }
@@ -138,7 +134,6 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
         unsafe { &mut *(addr_of_mut!(self.store) as *mut Dwc2<R, M, C>) }
     }
 
-    /// The xHCI, when the controller is one.
     pub fn as_xhci(&self) -> Option<&Xhci<R, M, C>> {
         match self.kind {
             Kind::Xhci => Some(self.xhci_ref()),
@@ -147,7 +142,6 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
         }
     }
 
-    /// The DWC2, when the controller is one.
     #[cfg(feature = "dwc2")]
     pub fn as_dwc2(&self) -> Option<&Dwc2<R, M, C>> {
         match self.kind {

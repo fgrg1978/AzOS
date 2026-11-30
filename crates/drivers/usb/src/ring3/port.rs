@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The driver's half of a ring-3 class driver. [`Port`] is the core: claim
-//! events, a [`UsbDevice`] per claim, and pipes. The class keeps its `PipeRings`
-//! and takes one end; the port moves descriptors through the region's rings.
-//! A transfer's `buf` is a window offset, because [`WindowMemory`] reports the
-//! offset as the bus address.
+//! Ring-3 half of a class driver: claim events, a [`UsbDevice`] per claim, pipe descriptors through the region's rings.
+//! A transfer's `buf` is a window offset, because [`WindowMemory`] reports the offset as the bus address.
 
 use core::cell::{Cell, RefCell};
 
@@ -20,12 +17,10 @@ use crate::hw::{DmaBuf, Memory, PAGE};
 use crate::usbcore::pipe::{Completion, CoreEnd, PipeRings, Transfer};
 use crate::{MAX_PIPES, PIPE_DEPTH};
 
-/// What the port needs from the program it runs in.
 pub trait Sys {
     /// The kernel announced it sleeps on the word at `addr`: wake it.
     fn wake(&mut self, addr: usize);
-    /// Sleep until the driver door moves past `seen` or the wait times out.
-    /// `false`: it timed out with the door where it was.
+    /// Sleep until the driver door moves past `seen`. `false`: it timed out with the door where it was.
     fn park(&mut self, view: &View, seen: u32) -> bool;
 }
 
@@ -79,8 +74,7 @@ impl<'q, S: Sys> Port<'q, S> {
         true
     }
 
-    /// The next thing the kernel told the driver. A `Detach` first drops the
-    /// mirrors of the claim's pipes.
+    /// A `Detach` drops the mirrors of that claim's pipes before the event is returned.
     pub fn next_event(&mut self) -> Option<Event> {
         let evt = self.view.evt();
         loop {
@@ -103,14 +97,12 @@ impl<'q, S: Sys> Port<'q, S> {
         }
     }
 
-    /// The class logic's `UsbDevice` for `claim`: every call is a round trip
-    /// over the request ring, the setup path of a device and never a data path.
+    /// Every call is a round trip on the request ring: setup, never the data path.
     pub fn session(&mut self, claim: Claim) -> RingSession<'_, 'q, S> {
         RingSession { port: RefCell::new(self), claim, parks: Cell::new(0) }
     }
 
-    /// Move descriptors between the class logic's rings and the region's. `true`
-    /// when anything moved.
+    /// Move descriptors between the class rings and the region's. `true` when anything moved.
     pub fn pump(&mut self) -> bool {
         let mut moved = false;
         let mut submitted = false;
@@ -191,8 +183,7 @@ impl<'q, S: Sys> Port<'q, S> {
         }
     }
 
-    /// Sleep on the driver door until the kernel rings it. `false` once the
-    /// waits of this call have timed out [`REPLY_PARKS`] times.
+    /// `false` once this call has timed out [`REPLY_PARKS`] times.
     fn sleep(&mut self, parks: &Cell<u32>) -> bool {
         let seen = self.view.driver_door();
         let view = self.view;
@@ -236,8 +227,7 @@ impl<'q, S: Sys> Host<'q> for Port<'q, S> {
         u64::MAX
     }
 
-    /// The kernel offers a driver only the claims it admitted; the facts an
-    /// admission rule reads are the kernel's and are not repeated here.
+    /// The kernel offers only claims it admitted; the facts an admission rule reads are the kernel's and are not repeated here.
     fn facts(&self, _claim: Claim, _conflicting: fn(u8) -> bool) -> Option<DeviceFacts> {
         Some(DeviceFacts { root_port: 0, tier: 0, composite_conflict: false })
     }
@@ -289,8 +279,7 @@ impl<S: Sys> UsbDevice for RingSession<'_, '_, S> {
 
 const WINDOW_PAGES: usize = 1024;
 
-/// DMA buffers carved from the window. The "bus address" is the window offset a transfer's `buf` carries;
-/// the bridge turns it into the real one. Cache maintenance is the bridge's, so these two operations do nothing.
+/// The bus address is the window offset; the bridge turns it into the real one. Cache maintenance is the bridge's, so `to_device` and `from_device` do nothing.
 pub struct WindowMemory {
     base: usize,
     pages: usize,

@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The delete gate (`storage_delete` of the effect gate): the VFS asks it
-//! before an unlink, a rename over a file, a cut below a file's size (by
-//! `truncate` or by `O_TRUNC`), and the azvol engine before it drops a
-//! snapshot. The hook here records what it was asked and answers as told; the
-//! effect gate behind it is tested in `actuation-tests`.
+//! Stand-in for the `storage_delete` gate: it records what it was asked and answers as told.
 //!
 //! **Canary.** `--features envelope-delete-canary` (the gate is never asked):
 //! every `*_is_refused` row goes red.
@@ -24,8 +20,7 @@ fn gate(op: DeleteOp, volume: u64) -> bool {
     *ANSWER.lock().unwrap()
 }
 
-/// Installs the recording gate; removes it again when the test ends, so the
-/// suites that run after this one see none.
+/// Installs the recording gate and removes it when the test ends, so the suites that run after this one see none.
 struct Installed;
 
 impl Installed {
@@ -72,8 +67,7 @@ fn an_unlink_is_asked_once_and_a_refused_one_changes_nothing() {
     *ANSWER.lock().unwrap() = true;
     assert_eq!(vfs::vfs_unlink(b"/fat/A.TXT"), Ok(()));
     assert_eq!(size(b"/fat/A.TXT"), None);
-    // Nothing to delete: the answer is NotFound and the gate is not asked
-    // (a refused delete of a missing file would leave a receipt for nothing).
+    // Nothing to delete: the answer is NotFound and the gate is not asked (a refused delete of a missing file would leave a receipt for nothing).
     ASKED.lock().unwrap().clear();
     assert_eq!(vfs::vfs_unlink(b"/fat/A.TXT"), Err(FsErr::NotFound));
     assert_eq!(vfs::vfs_unlink(b"/fat/NOPE/A.TXT"), Err(FsErr::NotFound));
@@ -121,8 +115,7 @@ fn only_a_cut_below_the_size_is_a_delete() {
     assert_eq!(size(b"/fat/LOG.TXT"), Some(100));
 }
 
-/// An open with `O_TRUNC` cuts a file to zero like `truncate(0)`; it is held
-/// by the same row. A new file, or an empty one, loses nothing.
+/// An open with `O_TRUNC` cuts a file to zero like `truncate(0)`; it is held by the same row. A new file, or an empty one, loses nothing.
 #[test]
 fn an_open_that_truncates_is_a_cut_too() {
     let _g = serial();
@@ -147,7 +140,6 @@ fn an_open_that_truncates_is_a_cut_too() {
     assert_eq!(size(b"/fat/DATA.BIN"), Some(0));
 }
 
-/// No gate installed: today's behaviour, every delete goes.
 #[test]
 fn with_no_gate_every_delete_goes() {
     let _g = serial();

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The region's layout, compiled by both sides. One header page, then request,
-//! reply, event and per-pipe rings, then the class's rings (`upper`), then the
-//! DMA window. Each ring is a [`SpscSlots`]: free-running masked indices, so a
-//! bad write can reorder or drop but cannot land outside the ring.
+//! Layout compiled by both sides: header page, then request, reply, event and per-pipe rings, class rings (`upper`), then the DMA window.
+//! Each ring is a [`SpscSlots`] with free-running masked indices: a bad write can reorder or drop but cannot land outside the ring.
 
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
@@ -18,7 +16,6 @@ pub const MAGIC: u64 = 0x5553_4252_3352_4e47;
 pub const VERSION: u32 = 1;
 /// Slots of the request and reply rings: requests outstanding at once.
 pub const CTL_CAP: u32 = 16;
-/// Slots of the event ring.
 pub const EVT_CAP: u32 = 16;
 
 /// The largest window a region carries (the header is not trusted with more).
@@ -27,7 +24,6 @@ const PAGE: usize = 4096;
 /// Window and class-ring alignment: the largest IOMMU page (aarch64's 64 KiB granule), so the window is one mapping.
 pub const ALIGN: usize = 65536;
 const HEADER_WORDS: usize = 8;
-/// produced bumps, and a flag the side that sleeps sets.
 const K_DOOR: usize = 128;
 const K_SLEEP: usize = 192;
 const D_DOOR: usize = 256;
@@ -55,8 +51,6 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The layout for a class whose own rings take `upper_bytes` and whose DMA
-    /// window is `window_bytes` (both rounded up to [`ALIGN`]).
     pub const fn new(upper_bytes: usize, window_bytes: usize) -> Layout {
         let req = PAGE;
         let rep = req + up(SpscSlots::<REQ_W>::bytes(CTL_CAP), 64);
@@ -73,29 +67,24 @@ impl Layout {
         up(SpscSlots::<SUB_W>::bytes(PIPE_DEPTH as u32), 64) + up(SpscSlots::<COMP_W>::bytes(PIPE_DEPTH as u32), 64)
     }
 
-    /// Start of pipe `p`'s submission ring.
     pub const fn sub(&self, p: usize) -> usize {
         self.pipes + p * Self::pipe_stride()
     }
 
-    /// Start of pipe `p`'s completion ring.
     pub const fn comp(&self, p: usize) -> usize {
         self.sub(p) + up(SpscSlots::<SUB_W>::bytes(PIPE_DEPTH as u32), 64)
     }
 }
 
-/// What a side that found nothing to do does after announcing its sleep on a
-/// door.
+/// What a side that found nothing to do does after announcing its sleep on a door.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DoorSleep {
     /// The door was rung while announcing: look again.
     Retry,
-    /// `SYS_FUTEX_WAIT(addr, expected)` (the kernel waits on the same word
-    /// through its own futex).
+    /// `SYS_FUTEX_WAIT(addr, expected)` (the kernel waits on the same word through its own futex).
     Wait { addr: usize, expected: u32 },
 }
 
-/// A region seen from one address space: its base there and its layout.
 #[derive(Clone, Copy, Debug)]
 pub struct View {
     pub base: usize,
@@ -118,11 +107,9 @@ impl View {
     pub fn comp(&self, p: usize) -> SpscSlots<COMP_W> {
         SpscSlots { base: self.base + self.layout.comp(p), cap: PIPE_DEPTH as u32 }
     }
-    /// The class's own rings start here.
     pub fn upper(&self) -> usize {
         self.base + self.layout.upper
     }
-    /// The first byte of the window.
     pub fn window(&self) -> usize {
         self.base + self.layout.window
     }
@@ -149,7 +136,7 @@ impl View {
         DoorSleep::Wait { addr: self.base + door, expected: seen }
     }
 
-    /// announced it sleeps on this word, so wake it (`SYS_FUTEX_WAKE`).
+    /// The kernel announced it sleeps on this word, so wake it (`SYS_FUTEX_WAKE`).
     pub fn ring_kernel(&self) -> Option<usize> {
         self.ring(K_DOOR, K_SLEEP)
     }
@@ -159,8 +146,7 @@ impl View {
         self.ring(D_DOOR, D_SLEEP)
     }
 
-    /// The word a driver sleeps on (`SYS_FUTEX_WAIT`) between rings of the
-    /// driver door.
+    /// The word a driver sleeps on (`SYS_FUTEX_WAIT`) between rings of the driver door.
     pub fn driver_door_word(&self) -> &'static AtomicU32 {
         self.door(D_DOOR)
     }
@@ -240,7 +226,6 @@ impl View {
         v
     }
 
-    /// Header magic, version and sizes match this build, including the class rings.
     /// The kernel wrote the header; the driver still checks, so a stale region is not walked with these offsets.
     ///
     /// # Safety

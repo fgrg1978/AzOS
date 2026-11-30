@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The listing cursor (`crates/fs/src/dir_cursor.rs`): the `index`-th entry of
-//! a directory is reached from where the last call stopped.
-//!
 //! **Canary.** `dir-cursor-canary`: a listing never resumes.
 
 use super::dir_cursor_impl::DirCursor;
@@ -15,7 +12,6 @@ fn a_listing_resumes_where_the_last_call_stopped() {
     assert_ne!(DirCursor::key(b"/x", b"y"), DirCursor::key(b"/", b"x/y"), "the root is part of the key");
     let mut c = DirCursor::new();
     assert_eq!(c.resume(a, 0), (0, 0));
-    // Entry 4 was read: the cookie 90 follows it.
     c.note(a, 5, 90);
     assert_eq!(c.resume(a, 5), (5, 90), "the next entry continues");
     assert_eq!(c.resume(a, 9), (5, 90), "a later one walks on from there");

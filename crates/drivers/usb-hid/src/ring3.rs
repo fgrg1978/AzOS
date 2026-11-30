@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The events of a HID driver placed in ring 3.
-//!
-//! The class logic is [`crate::HidClass`], unchanged. What differs is where its
-//! [`Sink`] ends: in the kernel the sink is the console's keymap and rings; in
-//! ring 3 it is [`RingSink`], one word per event in a ring of the driver's
-//! region, and the kernel drains that ring into the same kernel sink
-//! ([`drain`]). Admission stays in the kernel (decision rule `usb-authorize`):
-//! the driver is offered only claims the kernel authorized.
+//! Ring-3 HID events. [`crate::HidClass`] is unchanged; its [`Sink`] here is [`RingSink`] (one word per event) and the kernel drains it into the kernel sink.
+//! Admission stays in the kernel (`usb-authorize`): the driver is offered only claims the kernel authorized.
 
 use azos_devif::outcome::{NO_RESOURCE, OK, UNSUPPORTED};
 use azos_devif::Out;
@@ -20,18 +14,13 @@ use azos_usb::usbcore::Usb;
 use crate::authorize::{conflicting_class, decide, record, Facts, Policy, Reason};
 use crate::driver::{HidClass, Sink, MAX_BINDS};
 
-/// The policy of the driver in ring 3: it is offered only what the kernel's own
-/// policy ([`Policy::BUILD`], applied in the kernel) already admitted.
 pub const POLICY: Policy = Policy { admit_hid: true, max_tier: u8::MAX, refuse_composite: false };
 
-/// Events the ring holds.
 pub const EVENT_CAP: u32 = 256;
-/// Bytes of the class's own ring in the region.
 pub const UPPER_BYTES: usize = SpscRing::bytes(EVENT_CAP);
 /// The type byte of a word that says the interface is gone.
 const GONE: u64 = 0xff;
 
-/// What one word says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Event { dev: u8, ty: u16, code: u16, value: u32 },
@@ -51,13 +40,10 @@ pub fn unpack(w: u64) -> Option<Item> {
     Some(if ty as u64 == GONE { Item::Gone { dev } } else { Item::Event { dev, ty: ty as u16, code, value } })
 }
 
-/// The driver's sink: its events go into the ring.
 pub struct RingSink {
     ring: SpscRing,
-    /// An event was pushed since the last [`RingSink::take_pushed`]: the
-    /// kernel is owed a wake.
+    /// An event was pushed since the last [`RingSink::take_pushed`]: the kernel is owed a wake.
     pushed: bool,
-    /// Events the ring had no room for.
     pub dropped: u32,
 }
 
@@ -90,9 +76,7 @@ impl Sink for RingSink {
     }
 }
 
-/// Kernel: hand every word in the ring to `sink`. The words are the driver's;
-/// one that names no interface is counted in `strikes` and dropped. How many
-/// were taken.
+/// The words are the driver's. One that names no interface counts in `strikes` and is dropped. Returns how many were taken.
 pub fn drain(ring: &SpscRing, sink: &mut dyn Sink, strikes: &mut u32) -> u32 {
     let mut n = 0;
     while n < EVENT_CAP {
@@ -116,7 +100,6 @@ enum Stage {
     Free,
     /// Taken from the core, not yet looked at.
     New,
-    /// Offered to the driver.
     Offered,
     /// The policy refused the device: nothing more happens until it goes.
     Refused,
@@ -133,24 +116,16 @@ struct Entry {
 
 const FREE: Entry = Entry { stage: Stage::Free, claim: Claim(0), vid_pid: 0, triple: 0, speed_port: 0 };
 
-/// What a turn of the proxy leaves to its owner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Turn {
-    /// Wake the driver sleeping on the word at this address (`SYS_FUTEX_WAKE`'s
-    /// kernel twin).
+    /// Wake the driver sleeping on the word at this address (`SYS_FUTEX_WAKE`'s kernel twin).
     pub wake_driver: Option<usize>,
-    /// Events the driver delivered to the sink.
     pub events: u32,
-    /// The driver broke the region's contract often enough that it was cut off
-    /// in this turn: its pipes are closed and it is offered nothing more.
+    /// The driver broke the region's contract often enough that it was cut off in this turn: its pipes are closed and it is offered nothing more.
     pub cut_off: bool,
 }
 
-/// The kernel's stand-in for [`HidClass`] when the class driver runs in ring 3:
-/// what the core registers, the admission it still owes the claim, and the
-/// bridge to the driver. Admission is here and not in the driver: the decision
-/// record `usb-authorize` is the kernel's, so a driver in ring 3 can only be
-/// offered a device the policy accepted.
+/// Kernel stand-in for [`HidClass`]. Admission stays here: the `usb-authorize` record is the kernel's, so only a device the policy accepted is offered.
 pub struct Proxy<'q> {
     bridge: Bridge<'q>,
     view: View,
@@ -165,7 +140,6 @@ impl<'q> Proxy<'q> {
         Proxy { bridge, view, policy, entries: [FREE; MAX_BINDS], cut: false, strikes: 0 }
     }
 
-    /// The rule to register the proxy under: the driver's.
     pub const fn rule() -> Match {
         HidClass::rule()
     }
@@ -174,20 +148,16 @@ impl<'q> Proxy<'q> {
         &self.bridge
     }
 
-    /// The controller is up: the region lives at `view.base` here and its
-    /// window is `window`.
     pub fn arm(&mut self, view: View, window: Window) {
         self.view = view;
         self.bridge.arm(window);
     }
 
-    /// Interfaces offered to the driver now.
     pub fn offered(&self) -> usize {
         self.entries.iter().filter(|e| e.stage == Stage::Offered).count()
     }
 
-    /// After the core's service: admit the new claims, run the bridge, take the
-    /// driver's events. Nothing is offered or served once the driver was cut off.
+    /// After the core's service. Nothing is offered or served once the driver was cut off.
     pub fn poll<R: Regs, M: Memory, C: Clock>(&mut self, usb: &mut Usb<'q, R, M, C>, sink: &mut dyn Sink) -> Turn {
         let mut turn = Turn::default();
         if self.cut {

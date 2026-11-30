@@ -15,11 +15,9 @@ const EXT_INIT_MAX: u16 = 32768;
 /// Entries the inode's own 60 bytes hold.
 const EXT_ROOT_MAX: u16 = 4;
 
-/// Direct blocks of the block map.
 const DIRECT: u32 = 12;
 
-/// A run of logical blocks: `len` of them from the asked one, at `start` on
-/// the volume, or a hole (`None`, read as zeros).
+/// `len` logical blocks from the asked one, at `start` on the volume, or a hole (`None`, read as zeros).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Run {
     pub start: Option<u64>,
@@ -27,7 +25,6 @@ pub(crate) struct Run {
 }
 
 impl<S: BlockSource> Volume<S> {
-    /// Where logical block `lblk` of `ino` lives.
     pub(crate) fn map(&mut self, ino: &Inode, lblk: u32) -> Result<Run, Error> {
         if ino.flags & FL_EXTENTS != 0 {
             self.map_extent(ino, lblk)
@@ -38,15 +35,13 @@ impl<S: BlockSource> Volume<S> {
 
     fn map_extent(&mut self, ino: &Inode, lblk: u32) -> Result<Run, Error> {
         let bs = self.sb.block_size as usize;
-        // The node being read lives in the volume's block buffer: a map is
-        // always made before the block it finds is loaded there.
+        // The node being read lives in the volume's block buffer: a map is always made before the block it finds is loaded there.
         let node = &mut self.blk;
         node[..60].copy_from_slice(&ino.block);
         let mut len = 60usize;
         let mut cap = EXT_ROOT_MAX;
         let mut want_depth: Option<u16> = None;
-        // Each pass goes one level down; the depth is checked against the
-        // bound and against the level above, so this ends.
+        // Each pass goes one level down; the depth is checked against the bound and against the level above, so this ends.
         loop {
             let n = &node[..len];
             if le16(n, 0)? != EXT_MAGIC {
@@ -58,8 +53,6 @@ impl<S: BlockSource> Volume<S> {
             if entries > max || max > cap || depth > EXT_DEPTH_MAX || want_depth.is_some_and(|d| d != depth) {
                 return Err(Corrupt::Extent.into());
             }
-            // The last entry that starts at or before `lblk`, and the start of
-            // the one after it (where a hole ends).
             let mut hit: Option<usize> = None;
             let mut next_start: Option<u32> = None;
             let mut prev: Option<u32> = None;
@@ -88,7 +81,6 @@ impl<S: BlockSource> Volume<S> {
                 if elen == 0 || pstart.checked_add(elen as u64).is_none_or(|end| end > self.sb.blocks_count) {
                     return Err(Corrupt::Extent.into());
                 }
-                // `first <= lblk` here.
                 let off = lblk - first;
                 if off >= elen as u32 {
                     return Ok(hole_to(next_start));

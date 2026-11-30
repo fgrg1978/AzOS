@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! CDC-ACM (a `Uart`) and CDC-ECM/NCM (a NIC). The kernel locks one function and calls
-//! [`CdcNet::service`] or [`CdcAcm::pump`].
-//!
-//! A function is two claims, communications (class 2) then data (class 0x0a); register the
-//! same object twice. The data interface is accepted only when this driver already holds
-//! that device's communications interface; a union that names another is [`Fail::Mismatch`].
-//! ECM/NCM bulk endpoints are in alternate setting 1. Class descriptors are re-read.
-//! Each control step has `CTL_TIMEOUT_US` (USB 2.0 §9.2.6.4).
-//!
-//! ECM is one frame per transfer; NCM is one NTB-16, parsed lazily, cut at the first bad field.
-//! The core queues no zero-length transfer, so a multiple of the packet size grows by one zero
-//! byte. A serial write of that length can sit until the next write. `attach` raises DTR/RTS.
-//! With no client the receive pipe is not posted; a full queue drops a chunk (`CHUNK_OVERRUN`).
-//! [`MAX_BAD_RUN`] bad bulk completions, or a failed setup step, fail the function until unplug.
-//! NTB-16 only, CRC off. The serial line is `uart.2`; `USB_CDC_CONSOLE` holds it with no queues.
+//! CDC-ACM and CDC-ECM/NCM. One function is two claims, communications (class 2) then data (class 0x0a).
+//! NTB-16 only, CRC off. The core queues no ZLP, so a transfer that fills a packet grows by one byte.
 
 use azos_devif::outcome::{BAD_ARGUMENT, BUSY, NOT_READY, OK, UNSUPPORTED};
 use azos_devif::uart::{self as uart, Chunk, ChunkSink, ChunkSource, RxQueue, TxQueue};
@@ -30,17 +17,10 @@ use crate::usbcore::pipe::{Completion, Dir, PipeEnd, PipeRings, Status, Transfer
 
 use ntb::{Bytes, Rx16, Tx16, TxParams};
 
-// USB CDC 1.2, PSTN 1.2, ECM 1.2, NCM 1.0.
-
-/// Class of a communications interface.
 pub const CLASS_COMM: u8 = 2;
-/// Class of a CDC data interface.
 pub const CLASS_DATA: u8 = 0x0a;
-/// Communications subclass: abstract control model (a serial line).
 pub const SUBCLASS_ACM: u8 = 2;
-/// Communications subclass: Ethernet control model.
 pub const SUBCLASS_ECM: u8 = 6;
-/// Communications subclass: network control model.
 pub const SUBCLASS_NCM: u8 = 0x0d;
 
 /// Descriptor type of a class-specific interface descriptor.
@@ -79,9 +59,7 @@ const LANG_EN_US: u16 = 0x0409;
 /// Consecutive bad bulk completions that fail a function.
 pub const MAX_BAD_RUN: u32 = 32;
 
-/// Buffers per direction.
 pub(crate) const BUFS: usize = azos_limits::USB_CDC_BUFS as usize;
-/// NTB buffer of an NCM function.
 const NTB_BYTES: usize = azos_limits::USB_CDC_NTB_KB as usize * 1024;
 /// One ECM frame, VLAN included, a multiple of every bulk packet size (64, 512, 1024).
 const ECM_BYTES: usize = 2048;
@@ -89,7 +67,6 @@ const ECM_BYTES: usize = 2048;
 const ACM_BYTES: usize = 1024;
 /// Largest frame accepted: header, 1500 of payload, a VLAN tag.
 pub const FRAME_MAX: usize = 1518;
-/// Smallest: an Ethernet header.
 pub const FRAME_MIN: usize = 14;
 
 const _: () = assert!(BUFS >= 2 && BUFS <= crate::PIPE_DEPTH, "USB_CDC_BUFS is at most USB_PIPE_DEPTH");
@@ -114,7 +91,6 @@ const TAG_CLEAR_IN: u32 = 0x301;
 const TAG_CLEAR_OUT: u32 = 0x302;
 const TAG_LINE: u32 = 0x303;
 
-/// Why a function is failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fail {
     /// The data interface has no bulk IN and bulk OUT endpoint.
@@ -146,10 +122,8 @@ impl Fail {
     }
 }
 
-/// Where a function is in the life of one device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-    /// No device.
     Idle,
     /// A device was claimed; the `usb` task opens its pipes next.
     Claimed,
@@ -159,24 +133,19 @@ pub enum State {
     Failed(Fail),
 }
 
-/// NTB-16: parse a received block, build a block to send. Pure functions over
-/// bytes, so the host tests feed it blocks the way a hostile device would.
+/// NTB-16 parse and build, over bytes a hostile device might send.
 pub mod ntb {
     /// NTH16 signature, "NCMH".
     pub const NTH16_SIG: u32 = 0x484d_434e;
     /// NDP16 signature without CRC, "NCM0".
     pub const NDP16_SIG: u32 = 0x304d_434e;
-    /// Bytes of an NTH16.
     pub const NTH16_LEN: usize = 12;
     /// Bytes of an NDP16 before its entries.
     pub const NDP16_HEAD: usize = 8;
-    /// Bytes of an NDP16 entry.
     pub const ENTRY_LEN: usize = 4;
     /// Bytes of GET_NTB_PARAMETERS' answer.
     pub const PARAMS_LEN: usize = 28;
-    /// Most NDPs chained in one block.
     const MAX_HOPS: u8 = 4;
-    /// Datagrams one block built here carries at most.
     pub const TX_MAX_DATAGRAMS: usize = 32;
     /// Alignment values larger than this are taken for a lie.
     const MAX_ALIGN: usize = 64;
@@ -210,7 +179,6 @@ pub mod ntb {
         u16::from_le_bytes([b[0], b[1]]) as usize
     }
 
-    /// Why a block is refused.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum NtbError {
         /// Shorter than its own headers.
@@ -233,7 +201,6 @@ pub mod ntb {
         Chain,
     }
 
-    /// The reading of one received block: its datagrams, one at a time.
     #[derive(Clone, Copy, Debug)]
     pub struct Rx16 {
         /// The end of the block (wBlockLength, or what arrived when it is 0).
@@ -295,8 +262,7 @@ pub mod ntb {
             Ok(())
         }
 
-        /// Next datagram as (offset, length) from the start of the block, or `None`.
-        /// An error ends the block: what was already yielded stands.
+        /// Next datagram as `(offset, length)` from the start of the block, or `None`. An error ends the block. What was already yielded stands.
         #[allow(clippy::type_complexity)]
         pub fn next<B: Bytes + ?Sized>(&mut self, b: &B) -> Result<Option<(usize, usize)>, NtbError> {
             loop {
@@ -369,7 +335,7 @@ pub mod ntb {
             })
         }
 
-        /// Limits for blocks built for this device, at most `cap` (the caller keeps one byte for the pad).
+        /// Limits for blocks built for this device, at most `cap` (one byte stays free for the pad).
         /// A bad alignment (not a power of two, under 4, or a lie) becomes 4, as the reference host does.
         pub fn tx(&self, cap: usize) -> TxParams {
             let ok = |v: usize, min: usize| v >= min && v <= MAX_ALIGN && v.is_power_of_two();
@@ -388,10 +354,8 @@ pub mod ntb {
         }
     }
 
-    /// The limits of the blocks sent to a device.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct TxParams {
-        /// Bytes of the whole block, at most.
         pub max_size: usize,
         /// Alignment of the NDP (a power of two, 4 or more).
         pub ndp_align: usize,
@@ -406,7 +370,6 @@ pub mod ntb {
     #[derive(Clone, Copy, Debug)]
     pub struct Tx16 {
         p: TxParams,
-        /// The end of what is written.
         pos: usize,
         entries: [(u16, u16); TX_MAX_DATAGRAMS],
         count: usize,
@@ -439,7 +402,6 @@ pub mod ntb {
             p
         }
 
-        /// Forget the block under construction.
         pub fn reset(&mut self) {
             self.pos = NTH16_LEN;
             self.count = 0;
@@ -465,7 +427,6 @@ pub mod ntb {
             (off, ndp + NDP16_HEAD + ENTRY_LEN * (self.count + 2))
         }
 
-        /// Would a datagram of `len` bytes still fit?
         pub fn can_add(&self, len: usize) -> bool {
             if len == 0 || len > u16::MAX as usize || self.count >= TX_MAX_DATAGRAMS {
                 return false;
@@ -525,7 +486,6 @@ pub mod ntb {
     }
 }
 
-/// What the functional descriptors of a communications interface say.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CommInfo {
     /// Data interface the union names, or the interface after communications when there is no union.
@@ -543,8 +503,7 @@ pub struct CommInfo {
     pub has_acm: bool,
 }
 
-/// Class-specific descriptors after interface `comm_iface` (setting 0) in `cfg`.
-/// A damaged descriptor ends the walk; what was read stands.
+/// Class-specific descriptors after interface `comm_iface` (setting 0). A damaged descriptor ends the walk; what was read stands.
 pub fn parse_comm<B: Bytes + ?Sized>(cfg: &B, comm_iface: u8) -> CommInfo {
     let mut info = CommInfo { data_iface: comm_iface.wrapping_add(1), ..CommInfo::default() };
     let size = cfg.size();
@@ -618,12 +577,10 @@ pub fn mac_from_string(d: &[u8]) -> Option<[u8; 6]> {
     Some(mac)
 }
 
-/// Does the union descriptor name the data interface that was claimed?
 fn pairs(info: &CommInfo, data: Claim) -> bool {
     cfg!(feature = "canary-mismatch") || info.data_iface == data.iface()
 }
 
-/// A window on a DMA buffer, for the parsers.
 struct View<'a> {
     buf: &'a DmaBuf,
     off: usize,
@@ -639,7 +596,6 @@ impl Bytes for View<'_> {
     }
 }
 
-/// The two claims of a function and the pipes opened on them.
 struct Bind<'q> {
     comm: Option<Claim>,
     data: Option<Claim>,
@@ -704,7 +660,6 @@ impl<'q> Bind<'q> {
         }
     }
 
-    /// The claim to open a session for next.
     fn wanted(&self) -> Option<Claim> {
         let (c, d) = (self.comm?, self.data?);
         if self.ctl_c.is_none() {
@@ -860,7 +815,6 @@ fn class_out(request: u8, value: u16, index: u16, length: u16) -> Setup {
     Setup { request_type: RT_TYPE_CLASS | RT_RECIP_INTERFACE, request, value, index, length }
 }
 
-/// SET_INTERFACE to the data claim's interface.
 fn set_interface(iface: u8, alt: u8) -> Setup {
     Setup {
         request_type: RT_TYPE_STANDARD | RT_RECIP_INTERFACE,
@@ -922,7 +876,6 @@ impl Halts {
     }
 }
 
-/// Which Ethernet function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Ecm,
@@ -952,10 +905,8 @@ impl Step {
     }
 }
 
-/// What a network function counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NetStats {
-    /// Frames handed up, and frames accepted for sending.
     pub rx_frames: u32,
     pub tx_frames: u32,
     /// Transfers received and sent (an NCM block carries several frames).
@@ -992,7 +943,6 @@ struct RxBuf {
     cursor: Cursor,
 }
 
-/// A CDC-ECM or CDC-NCM function as a NIC.
 pub struct CdcNet<'q, M: Memory, C: Clock> {
     mem: M,
     clock: C,
@@ -1075,7 +1025,6 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         Match::interface_class(CLASS_COMM)
     }
 
-    /// The rule of the data interface.
     pub const fn data_rule() -> Match {
         Match::interface_class(CLASS_DATA)
     }
@@ -1160,7 +1109,6 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         self.state = State::Failed(f);
     }
 
-    /// Run `step`: queue its request.
     fn go(&mut self, step: Step) {
         let Some(region) = self.region else { return };
         self.step = step;
@@ -1192,7 +1140,6 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         }
     }
 
-    /// The step after `step`, given what is known.
     fn next_step(&self, step: Step) -> Option<Step> {
         let ncm = self.kind == Some(Kind::Ncm);
         let alt = |s: &Self| if s.bind.alt != 0 { Some(Step::SetAlt) } else { s.filter_step() };
@@ -1239,7 +1186,6 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         }
     }
 
-    /// Take in what `step` read.
     fn learn(&mut self, step: Step, actual: usize) -> Result<(), Fail> {
         let Some(region) = self.region else { return Err(Fail::Gone) };
         match step {
@@ -1299,7 +1245,6 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         self.fill_rx();
     }
 
-    /// Take completions, start the next step, post receives, clear halts, fail a deadline, clean up an unplug.
     pub fn service(&mut self) {
         if self.gone {
             return self.cleanup();
@@ -1364,7 +1309,6 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         POOL_OFF + (BUFS + i) * self.stride
     }
 
-    /// Post every free receive buffer.
     fn fill_rx(&mut self) {
         if self.state != State::Ready || self.halts.in_blocked() {
             return;
@@ -1439,7 +1383,6 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         }
     }
 
-    /// Next frame at the head: (offset in the region, length), or `None`.
     fn next_frame(&mut self, i: usize) -> Option<(usize, usize)> {
         let region = self.region?;
         let base = self.rx_off(i);
@@ -1603,7 +1546,6 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         self.refuse_submits = n;
     }
 
-    /// Close the block under construction and queue it.
     pub fn flush(&mut self) -> Result<(), SendError> {
         self.retry_stuck()?;
         let (Some(region), Some(i)) = (self.region, self.tx_open) else { return Ok(()) };
@@ -1631,7 +1573,6 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
         r
     }
 
-    /// Retry the block the endpoint refused, if there is one.
     fn retry_stuck(&mut self) -> Result<(), SendError> {
         let Some((i, n)) = self.tx_stuck else { return Ok(()) };
         self.tx_stuck = None;
@@ -1680,7 +1621,6 @@ impl<M: Memory, C: Clock> super::net::NetFunction for CdcNet<'_, M, C> {
     }
 }
 
-/// Why [`CdcNet::send`] queued nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendError {
     NotReady,
@@ -1736,7 +1676,6 @@ impl AcmStep {
     }
 }
 
-/// What a serial function counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AcmStats {
     /// Chunks the receive queue had no room for.
@@ -1758,15 +1697,13 @@ struct LineCoding {
     data: u8,
 }
 
-/// Who holds a serial function: a client with queues, or the kernel itself (the
-/// serial console, which has none: its host moves the chunks).
+/// A client with queues, or the kernel console, which has none: its host moves the chunks.
 #[derive(Clone, Copy)]
 enum Holder {
     Client(Cap<RxQueue>, Cap<TxQueue>),
     Kernel,
 }
 
-/// A CDC-ACM function as a serial port.
 pub struct CdcAcm<'q, M: Memory, C: Clock> {
     mem: M,
     clock: C,
@@ -1880,7 +1817,6 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
         core::mem::take(&mut self.submitted)
     }
 
-    /// As [`CdcNet::strike_owed`].
     pub fn strike_owed(&mut self) -> Option<Claim> {
         self.owed.take()
     }
@@ -1956,7 +1892,6 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
         self.state = State::Ready;
     }
 
-    /// Advance setup, line requests, halts and deadlines; clean up after an unplug.
     pub fn service(&mut self) {
         if self.gone {
             return self.cleanup();
@@ -1995,7 +1930,6 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
         }
     }
 
-    /// Queue the next line request the client's calls left.
     fn line_requests(&mut self) {
         if self.line_busy {
             return;
@@ -2064,7 +1998,7 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
         }
     }
 
-    /// Move bytes between the pipes and the client's queues. Returns chunks moved. No queues: the device is not asked.
+    /// Chunks moved. With no queues the device is not asked.
     pub fn pump(&mut self, rx: &mut impl ChunkSink, tx: &mut impl ChunkSource) -> usize {
         self.service();
         if self.state != State::Ready || self.attached.is_none() {
@@ -2072,7 +2006,6 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
         }
         let Some(region) = self.region else { return 0 };
         let mut moved = 0;
-        // Receive: every completed buffer becomes chunks.
         while let Some(c) = self.bind.pop_in() {
             let i = (c.tag & 0xff) as usize;
             if i >= BUFS || !self.rx_posted[i] {
@@ -2117,7 +2050,6 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
                 self.submitted = true;
             }
         }
-        // Transmit: queued chunks are packed into a buffer each.
         while let Some(c) = self.bind.pop_out() {
             let i = (c.tag & 0xff) as usize;
             if c.tag & TAG_OUT == 0 || i >= BUFS || !self.tx_busy[i] {

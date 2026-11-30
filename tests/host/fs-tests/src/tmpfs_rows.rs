@@ -1,17 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The RAM file systems through the VFS router: tmpfs at `/` and at `/tmp`;
-//! there is no `/dev`. Directories, rename, the bounds and what a bound refuses.
-//!
-//! Canaries (by hand; discriminates / does not / did not compile):
-//! * `State::free_slot` answering slot 0 instead of `NoSpace` on a full table
-//!   (cargo feature `tmpfs-bound-canary`, a gate row):
-//!   `a_full_entry_table_refuses_and_the_other_mount_is_unaffected` red
-//!   (the next create succeeds over a live entry).
-//! * `State::put` without the byte bound: `a_write_past_the_byte_bound_is_refused`
-//!   red.
-//! * `backend_for_path` answering the first matching mount instead of the
-//!   longest: `root_and_tmp_are_two_file_systems` red (`/tmp/x` lands in `/`).
+//! `State::free_slot` answering slot 0 instead of `NoSpace` on a full table (cargo feature `tmpfs-bound-canary`, a gate row): `a_full_entry_table_refuses_and_the_other_mount_is_unaffected` red (the next create succeeds over a live entry).
+//! `State::put` without the byte bound: `a_write_past_the_byte_bound_is_refused` red.
+//! `backend_for_path` answering the first matching mount instead of the longest: `root_and_tmp_are_two_file_systems` red (`/tmp/x` lands in `/`).
 
 #![cfg(test)]
 
@@ -54,8 +45,6 @@ fn setup() {
     tmpfs_h::clear();
 }
 
-/// mkdir, create, read, rename, unlink and rmdir on `base` (`/rows` or
-/// `/tmp/rows`), with each refusal's error.
 fn tree_on(base: &str) {
     let p = |rest: &str| format!("{base}{rest}").into_bytes();
     assert_eq!(vfs::vfs_mkdir(&p("")), Ok(()));
@@ -72,12 +61,10 @@ fn tree_on(base: &str) {
     assert_eq!(names(&p("")), [("d".to_string(), true), ("top".to_string(), false)]);
     assert_eq!(names(&p("/d")), [("f".to_string(), false)]);
 
-    // A file under a file, and a directory opened as a file.
     assert!(!put(&p("/top/x"), b"x"), "a file is not a directory");
     let mut t = ScratchFds::new();
     assert!(vfs::vfs_open(&mut t, &p("/d"), O_RDONLY) < 0, "a directory is not opened as a file");
 
-    // rename: within a directory, across directories, over a file.
     assert_eq!(vfs::vfs_rename(&p("/d/f"), &p("/d/g")), Ok(()));
     assert_eq!(vfs::vfs_rename(&p("/d/g"), &p("/top")), Ok(()), "a file replaces a file");
     assert_eq!(get(&p("/top")).as_deref(), Some(&b"hello"[..]));
@@ -90,7 +77,6 @@ fn tree_on(base: &str) {
     assert!(vfs::vfs_stat(&p("/e/sub")).is_some_and(|s| s.is_dir));
     assert!(vfs::vfs_stat(&p("/d")).is_none());
 
-    // unlink and rmdir.
     assert_eq!(vfs::vfs_unlink(&p("/e")), Err(FsErr::IsDir));
     assert_eq!(vfs::vfs_rmdir(&p("/top")), Err(FsErr::NotDir));
     assert_eq!(vfs::vfs_rmdir(&p("/e")), Err(FsErr::NotEmpty));
@@ -130,8 +116,6 @@ fn root_and_tmp_are_two_file_systems() {
     assert_eq!(vfs::vfs_unlink(b"/tmpx"), Ok(()));
 }
 
-/// The entry table is a bound that refuses: the next create is `NoSpace`, on
-/// that mount only, and a removed entry gives its slot back.
 #[test]
 fn a_full_entry_table_refuses_and_the_other_mount_is_unaffected() {
     let _g = serial();
@@ -163,7 +147,6 @@ fn a_write_past_the_byte_bound_is_refused() {
     assert!(put(b"/tmp/big", &vec![1u8; max]), "the bound itself fits");
     assert_eq!(vfs::vfs_stat(b"/tmp/big").map(|s| s.size), Some(max as u64));
 
-    // The file that is the whole bound cannot grow, and keeps what it has.
     let mut t = ScratchFds::new();
     let fd = vfs::vfs_open(&mut t, b"/tmp/big", O_WRONLY | O_APPEND);
     assert!(fd >= 0);
@@ -171,8 +154,6 @@ fn a_write_past_the_byte_bound_is_refused() {
     vfs::vfs_close(&mut t, fd);
     assert_eq!(vfs::vfs_stat(b"/tmp/big").map(|s| s.size), Some(max as u64));
 
-    // Another file's bytes are what a write past the bound evicts, oldest
-    // first, and directories stay.
     assert_eq!(vfs::vfs_mkdir(b"/tmp/keep"), Ok(()));
     assert!(put(b"/tmp/second", &vec![2u8; max / 2]));
     assert!(vfs::vfs_stat(b"/tmp/big").is_none(), "the oldest file made room");
@@ -182,11 +163,7 @@ fn a_write_past_the_byte_bound_is_refused() {
     tmpfs_h::clear();
 }
 
-/// `/tmp` is scratch space and evicts the oldest file to fit a write; `/`
-/// refuses it with `NoSpace`, whatever is older.
-///
-/// **Canary.** `TMPFS_ROOT` built with `evicts` true: the second root write
-/// succeeds and the first file is gone.
+/// **Canary.** `TMPFS_ROOT` built with `evicts` true: the second root write succeeds and the first file is gone.
 #[test]
 fn only_tmp_evicts_and_root_refuses() {
     let _g = serial();
@@ -200,7 +177,6 @@ fn only_tmp_evicts_and_root_refuses() {
             assert!(!wrote, "/ refused the write that does not fit");
             assert_eq!(vfs::vfs_stat(first.as_bytes()).map(|s| s.size), Some((max * 3 / 4) as u64),
                 "/ kept the older file whole");
-            // The refusal is the file system's own error.
             let mut t = ScratchFds::new();
             let fd = vfs::vfs_open(&mut t, second.as_bytes(), O_WRONLY | O_CREAT | O_TRUNC);
             assert!(fd >= 0);
@@ -219,12 +195,7 @@ fn only_tmp_evicts_and_root_refuses() {
     tmpfs_h::clear();
 }
 
-/// An open descriptor follows the file, not its name: it outlives an unlink
-/// and a rename-over, follows a rename, and a write through it never makes the
-/// name again. The file is destroyed by the last close.
-///
-/// **Canary.** `State::remove` freeing a file that is still open: the
-/// descriptor's write after the unlink fails and its bytes are gone.
+/// **Canary.** `State::remove` freeing a file that is still open: the descriptor's write after the unlink fails and its bytes are gone.
 #[test]
 fn a_descriptor_follows_the_file_not_the_name() {
     let _g = serial();
@@ -235,7 +206,6 @@ fn a_descriptor_follows_the_file_not_the_name() {
         (sf.blocks - sf.blocks_free, sf.files - sf.files_free)
     };
 
-    // Unlinked while open.
     assert!(put(b"/tmp/o", b"hello"));
     let fd = vfs::vfs_open(&mut t, b"/tmp/o", O_RDWR);
     assert!(fd >= 0);
@@ -258,7 +228,6 @@ fn a_descriptor_follows_the_file_not_the_name() {
     assert_eq!(get(b"/tmp/o").as_deref(), Some(&b"new"[..]));
     assert_eq!(vfs::vfs_unlink(b"/tmp/o"), Ok(()));
 
-    // Renamed over while open; renamed while open.
     assert!(put(b"/tmp/a", b"AAA") && put(b"/tmp/b", b"BBB"));
     let fd = vfs::vfs_open(&mut t, b"/tmp/b", O_RDONLY);
     assert_eq!(vfs::vfs_rename(b"/tmp/a", b"/tmp/b"), Ok(()));
@@ -274,8 +243,6 @@ fn a_descriptor_follows_the_file_not_the_name() {
     assert!(vfs::vfs_stat(b"/tmp/b").is_none(), "a write after a rename does not make the old name");
     assert_eq!(get(b"/tmp/c").as_deref(), Some(&b"ZAA"[..]), "it reached the renamed file");
 
-    // An open file is not evicted to make room: the write that needs its room
-    // is refused, and the descriptor goes on. Closed, it can be.
     let fd = vfs::vfs_open(&mut t, b"/tmp/c", O_RDWR);
     assert!(!put(b"/tmp/big", &vec![0u8; tmpfs::TMPFS_MAX_BYTES]), "only an open file stands in the way");
     assert_eq!(vfs::vfs_stat(b"/tmp/c").map(|s| s.size), Some(3));
@@ -286,9 +253,6 @@ fn a_descriptor_follows_the_file_not_the_name() {
     tmpfs_h::clear();
 }
 
-/// A truncate that shrinks a file gives the allocation back, so the byte bound
-/// is the heap a mount holds.
-///
 /// **Canary.** `State::cut` keeping the capacity: the heap stays at 100,000.
 #[test]
 fn a_shrinking_truncate_releases_the_heap() {
@@ -307,11 +271,7 @@ fn a_shrinking_truncate_releases_the_heap() {
     tmpfs_h::clear();
 }
 
-/// A name is at most 63 bytes; a path may be as long as the VFS's own limit
-/// (`MAX_PATH`, 512 with its NUL), however many directories it takes.
-///
-/// **Canary.** `State::split` bounding the path by the key length (64): the
-/// deep file is refused.
+/// **Canary.** `State::split` bounding the path by the key length (64): the deep file is refused.
 #[test]
 fn names_have_a_bound_and_paths_are_the_vfs_limit() {
     let _g = serial();
@@ -334,7 +294,6 @@ fn names_have_a_bound_and_paths_are_the_vfs_limit() {
     assert!(put(file.as_bytes(), b"deep"), "a file 8 directories down");
     assert_eq!(get(file.as_bytes()).as_deref(), Some(&b"deep"[..]));
     assert_eq!(vfs::vfs_stat(file.as_bytes()).map(|s| s.size), Some(4));
-    // One more directory passes MAX_PATH: refused by every call alike.
     let over = format!("{dir}/{comp}");
     assert!(over.len() - "/tmp".len() >= vfs::MAX_PATH);
     assert_eq!(vfs::vfs_mkdir(over.as_bytes()), Err(FsErr::NameTooLong));
@@ -343,10 +302,6 @@ fn names_have_a_bound_and_paths_are_the_vfs_limit() {
     tmpfs_h::clear();
 }
 
-/// A path spelled with `//` reaches the mount it names (the router and the
-/// capability check agree on "under"): `//tmp/x` is `/tmp/x`, not an entry of
-/// the hidden `tmp` directory of `/`.
-///
 /// **Canary.** Match mounts by bytes again (`path_starts_with` alone).
 #[test]
 fn a_doubled_slash_routes_to_the_same_mount() {
@@ -366,12 +321,7 @@ fn a_doubled_slash_routes_to_the_same_mount() {
     tmpfs_h::clear();
 }
 
-/// A file mapped (pinned on its backing by the first file region) is kept like
-/// an open file: an unlink leaves it alive and writable through the mapping, an
-/// eviction passes it by, and the last region's end destroys it.
-///
-/// **Canary.** `FsPageBacking::pin` doing nothing: the unlink destroys the file
-/// under the mapping.
+/// **Canary.** `FsPageBacking::pin` doing nothing: the unlink destroys the file under the mapping.
 #[test]
 fn a_mapping_keeps_a_tmpfs_file_like_an_open_does() {
     use vfs::FileSystem as _;
@@ -391,7 +341,6 @@ fn a_mapping_keeps_a_tmpfs_file_like_an_open_does() {
     assert_eq!(back.read_page(&pk, 0, &mut b), Ok(5));
     assert_eq!(&b[..5], b"hEllo", "a page the mapping dirtied still reaches the file");
 
-    // A named, mapped file is not evicted for room.
     let k2 = tmpfs_h::make(b"pin2");
     tmpfs::TMPFS_TMP.write_at(&k2, 0, b"x").unwrap();
     let pk2 = PageKey(k2.bytes);
@@ -417,11 +366,7 @@ fn the_root_lists_the_other_mount_points() {
     assert!(!root.iter().any(|e| e.0 == "dev"), "{root:?}");
 }
 
-/// **A fresh table hands out descriptors 0, 1 and 2 first, and each is a
-/// file:** three files opened on them, each write lands in its own file.
-///
-/// **Canary.** `fd-skip-stdio-canary` skips 0, 1 and 2 again: the
-/// descriptors read 3, 4 and 5.
+/// **Canary.** `fd-skip-stdio-canary` skips 0, 1 and 2 again: the descriptors read 3, 4 and 5.
 #[test]
 fn three_files_open_on_descriptors_0_1_and_2() {
     let _g = serial();
@@ -443,8 +388,7 @@ fn three_files_open_on_descriptors_0_1_and_2() {
     tmpfs_h::clear();
 }
 
-/// The console is a handle (`Cap<Console>`), not a path: no `/dev` is
-/// mounted, and none is made by creating under it.
+/// The console is a `Cap<Console>` handle, so nothing mounts or creates `/dev`.
 #[test]
 fn there_is_no_dev_tree() {
     let _g = serial();

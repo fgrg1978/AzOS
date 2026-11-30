@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Explicit Congestion Notification (RFC 3168, Kconfig `TCP_ECN`): the
-//! handshake, ECT(0) on new data only, the receiver's echo until CWR, and the
-//! sender's once-per-window reaction. Marks come in through the real
-//! `ip::handle`, so the IPv4 ECN field is read where the kernel reads it.
+//! ECN (RFC 3168, `TCP_ECN`): handshake, ECT(0) on new data, echo until CWR, one reaction per window. Marks arrive through `ip::handle`.
 //!
 //! **Canary**: built with `CONFIG_TCP_ECN=n`, every test here but the one for
 //! a SYN that does not ask fails.
@@ -21,8 +18,6 @@ const TICKS_PER_MS: u64 = 10_000;
 const SEG: usize = 1000;
 const WIN: u16 = u16::MAX;
 
-/// The ECN field of every IPv4 TCP datagram on the wire, with the segment,
-/// oldest first.
 fn out() -> Vec<(u8, Seg)> {
     let segs = super::tcp_options::sent();
     let ecn: Vec<u8> = raw::all()
@@ -34,8 +29,7 @@ fn out() -> Vec<(u8, Seg)> {
     ecn.into_iter().zip(segs).collect()
 }
 
-/// A segment from the peer in an IPv4 datagram whose ECN field is `ecn`,
-/// through `ip::handle`; the held ACKs leave as at the end of a poll pass.
+/// IPv4 ECN field `ecn`, through `ip::handle`. Held ACKs leave as at the end of a poll pass.
 fn deliver_ecn(segment: &[u8], ecn: u8) {
     let mut d = vec![0u8; 20];
     let mut h = [0u8; 20];
@@ -52,8 +46,6 @@ fn deliver_ecn(segment: &[u8], ecn: u8) {
     }
 }
 
-/// A passive open whose SYN carries `syn_flags` (and MSS 1000). Returns (idx,
-/// our SND.NXT, the peer's next sequence, the SYN-ACK).
 fn open(port: u16, peer_port: u16, peer_isn: u32, syn_flags: u8) -> (usize, u32, u32, Seg) {
     assert!(tcp::listen(port) >= 0);
     wire::clear_sent();
@@ -68,7 +60,6 @@ fn open(port: u16, peer_port: u16, peer_isn: u32, syn_flags: u8) -> (usize, u32,
     (idx, ours, theirs, synack)
 }
 
-/// Offer 1000-byte segments until one is refused; how many were taken.
 fn fill(idx: usize) -> usize {
     let mut k = 0;
     while tcp::send_data(idx, &[0x5A; SEG]) == SEG as i32 {
@@ -78,8 +69,7 @@ fn fill(idx: usize) -> usize {
     k
 }
 
-/// Our SYN asks for ECN (ECE and CWR, RFC 3168 §6.1.1) and leaves Not-ECT
-/// (§6.1.1: a SYN is never ECN-capable).
+/// RFC 3168 §6.1.1: the SYN carries ECE and CWR, and a SYN is never ECN-capable.
 #[test]
 fn an_active_open_asks_for_ecn() {
     let _g = begin();
@@ -90,8 +80,7 @@ fn an_active_open_asks_for_ecn() {
     assert_eq!(ecn, 0, "a SYN is Not-ECT");
 }
 
-/// A SYN that asks is answered ECE without CWR, and the connection's new data
-/// leaves ECT(0) while its pure ACKs stay Not-ECT (§6.1.4).
+/// RFC 3168 §6.1.4: new data leaves ECT(0), a pure ACK stays Not-ECT.
 #[test]
 fn a_syn_that_asks_is_agreed_to_and_new_data_is_ect() {
     let _g = begin();
@@ -108,7 +97,6 @@ fn a_syn_that_asks_is_agreed_to_and_new_data_is_ect() {
     assert_eq!((ack.1.payload_len, ack.0), (0, 0), "a pure ACK is Not-ECT");
 }
 
-/// A SYN that does not ask gets no ECN: no ECE on the SYN-ACK, Not-ECT data.
 #[test]
 fn a_syn_that_does_not_ask_gets_no_ecn() {
     let _g = begin();
@@ -118,7 +106,7 @@ fn a_syn_that_does_not_ask_gets_no_ecn() {
     assert_eq!(out()[0].0, 0, "Not-ECT on a connection without ECN");
 }
 
-/// A retransmission is never ECN-capable (§6.1.5).
+/// RFC 3168 §6.1.5.
 #[test]
 fn a_retransmission_is_not_ect() {
     let _g = begin();
@@ -134,8 +122,7 @@ fn a_retransmission_is_not_ect() {
     assert_eq!(ecn, 0, "the resend is Not-ECT");
 }
 
-/// The receiver (§6.1.3): a CE mark is answered at once with ECE, every
-/// segment after it carries ECE, and a segment with CWR ends the echo.
+/// RFC 3168 §6.1.3.
 #[test]
 fn a_mark_is_echoed_until_the_sender_says_it_reacted() {
     let _g = begin();
@@ -154,16 +141,8 @@ fn a_mark_is_echoed_until_the_sender_says_it_reacted() {
     assert_eq!(last().flags & ECE, 0, "CWR ends the echo");
 }
 
-/// The sender (§6.1.2): an echo halves the window once; further echoes for
-/// data sent before the reaction change nothing, and the first new segment
-/// after it carries CWR. An echo for data sent after the reaction is a new
-/// signal.
-///
-/// Ten segments in flight (RFC 6928's window at an MSS of 1000). The ACK of
-/// S0 with ECE: ssthresh = max(9000 / 2, 2000) = 4500, cwnd 4500 against 9000
-/// in flight, nothing new leaves. The ACK of S1..S6 with ECE is the same
-/// window: 3000 in flight under a cwnd past 4500 lets one segment go, with
-/// CWR; halving again would have left 2000 against 3000 and sent nothing.
+/// RFC 3168 §6.1.2, once per window. Ten segments in flight (RFC 6928's window at an MSS of 1000). ACK of S0 with ECE: ssthresh = max(9000 / 2, 2000) = 4500, cwnd 4500 against 9000 in flight, nothing new leaves.
+/// ACK of S1..S6 with ECE is the same window: 3000 in flight under a cwnd past 4500 lets one segment go, with CWR. Halving again would have left 2000 against 3000 and sent nothing.
 #[test]
 fn an_echo_halves_the_window_once_per_window_and_the_next_data_carries_cwr() {
     let _g = begin();

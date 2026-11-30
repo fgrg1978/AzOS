@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A controller that stops answering: the device timeout policy
-//! (`azos_drv_api::recovery`, Kconfig `DEVICE_TIMEOUT_RESETS` = 1). A
-//! command the mock never answers, or a host system error it raises,
-//! resets the controller once and the devices come back; the next fault of
-//! either cause latches it dead; a reset that does not complete latches it
-//! at once.
+//! Device timeout policy (`azos_drv_api::recovery`, Kconfig `DEVICE_TIMEOUT_RESETS` = 1): one unanswered command or host system error resets the controller and the devices come back. The next fault latches it, and a reset that does not complete latches it at once.
 
 use std::cell::RefCell;
 
@@ -40,8 +35,7 @@ fn sink(class: Class, device: &'static str, action: Action, detail: u64, _waited
     RECORDS.with(|r| r.borrow_mut().push((class, device, action, detail)));
 }
 
-/// Route the policy's records to this thread (the hook is one per process;
-/// each test reads only what its own thread recorded).
+/// Route the policy's records to this thread (the hook is one per process; each test reads only what its own thread recorded).
 fn listen() {
     azos_drv_api::recovery::set_sink(sink);
     RECORDS.with(|r| r.borrow_mut().clear());
@@ -51,8 +45,6 @@ fn records() -> Vec<(Class, &'static str, Action, u64)> {
     RECORDS.with(|r| r.borrow().clone())
 }
 
-/// A keyboard on port 1, bound by a driver of interface class 3: the rig,
-/// the driver's index and its claim.
 fn with_keyboard() -> (Rig, usize, Claim) {
     let mut rig = Rig::new();
     let d = rig.add_driver(Match::interface_class(3), true);
@@ -73,9 +65,7 @@ fn a_command_timeout_resets_the_controller_and_the_device_comes_back() {
     assert!(!rig.usb.controller().is_dead(), "one timeout latched the controller: no reset");
     assert_eq!(rig.hw.hc_resets(), 2, "bring-up and one reset");
     rig.settle();
-    // The core removed the device the reset controller forgot without a
-    // command for its slot (the port's connect change, raised again by the
-    // reset, would have sent one to a controller that no longer has it).
+    // The core removed the device the reset controller forgot without a command for its slot (the port's connect change, raised again by the reset, would have sent one to a controller that no longer has it).
     assert!(!rig.hw.commands()[before..].contains(&DISABLE_SLOT), "a forgotten slot was disabled: {:?}", &rig.hw.commands()[before..]);
     assert_eq!(rig.driver(d).detached, vec![claim.0], "the class driver was not told its device went away");
     assert_eq!(rig.driver(d).attached.len(), 2, "the device did not come back");
@@ -165,7 +155,6 @@ fn a_host_system_error_resets_the_controller_and_a_second_latches_it() {
     assert_eq!(rig.driver(d).attached.len(), 2, "the device did not come back");
     let again = Claim(rig.driver(d).attached[1].0);
     assert!(rig.usb.open_pipe(again, 0x81).is_ok(), "the controller does not serve after its reset");
-    // The reset is spent: the next error latches the controller.
     rig.hw.raise_hse();
     rig.service();
     assert!(rig.usb.controller().is_dead(), "the second host system error reset the controller again");

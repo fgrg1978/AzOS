@@ -1,17 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The built-in firewall (`crates/net/stack/src/filter.rs`, `Firewall`): the rule
-//! table compiled from the topology's `[firewall.NAME]` rows, the default
-//! policy, the flow table that lets the answer to an accepted flow through, and
-//! its bound.
-//!
-//! Most tests call the filter the way the stack does at each hook, with whole
-//! IPv4 packets; the last ones put it on the real stack (`ip::handle`,
-//! `ip::send`) and read the wire.
-//!
-//! **Canary discipline.** A pass that depends on the flow table has its mirror:
-//! the same packet with no flow behind it is refused, so a table that lets
-//! everything through (or a policy that never refuses) fails the mirror.
+//! A flow-table pass has a mirror with no flow behind the packet, so a table that lets everything through fails it.
 
 use crate::NET_SERIAL as SERIAL;
 use crate::filter::{self, Firewall, Hook, PacketFilter, PacketView, FwRule, Verdict};
@@ -62,8 +51,6 @@ fn at(secs_after_t0: u64) {
 fn now() -> u64 {
     azos_time::now()
 }
-
-// ── Packets and rules ───────────────────────────────────────────────────────
 
 fn ip_packet(src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) -> Vec<u8> {
     let mut hdr = [0u8; 20];
@@ -129,7 +116,6 @@ fn gateway(rules: &[FwRule]) -> Firewall {
     firewall(Verdict::Drop, rules)
 }
 
-/// An IPv6 packet: the 40-byte header around `l4`.
 fn ip6_packet(src: [u8; 16], dst: [u8; 16], proto: u8, hop: u8, l4: &[u8]) -> Vec<u8> {
     let mut p = vec![0x60, 0, 0, 0];
     p.extend_from_slice(&(l4.len() as u16).to_be_bytes());
@@ -161,8 +147,6 @@ fn rule6(hook: Hook, proto: u8, net: [u8; 16], net_len: u8, action: Verdict) -> 
 const fn a6(n: u8, h: u8) -> [u8; 16] {
     [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, n, 0, 0, 0, 0, 0, 0, 0, h]
 }
-
-// ── Rules ───────────────────────────────────────────────────────────────────
 
 #[test]
 fn first_matching_rule_decides_and_order_matters() {
@@ -236,12 +220,9 @@ fn a_full_rule_table_loads_and_one_more_is_refused_unchanged() {
     let fw = Firewall::new();
     assert_eq!(fw.load(Verdict::Drop, core::iter::repeat(allow).take(filter::MAX_RULES), 1), Some(filter::MAX_RULES));
     assert_eq!(judge(&fw, Hook::Ingress, &udp(PEER_IP, 9, OUR_IP, 7)), Verdict::Accept);
-    // filter::MAX_RULES + 1 rules: refused, and the table that was loaded still answers.
     assert_eq!(fw.load(Verdict::Accept, core::iter::repeat(allow).take(filter::MAX_RULES + 1), 1), None);
     assert_eq!(judge(&fw, Hook::Ingress, &udp(PEER_IP, 9, OUR_IP, 8)), Verdict::Drop, "policy still Drop");
 }
-
-// ── Default policy ──────────────────────────────────────────────────────────
 
 #[test]
 fn gateway_policy_drops_inbound_and_accepts_outbound() {
@@ -282,8 +263,6 @@ fn rows_win_over_the_policy_both_ways() {
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(PEER_IP, 9, OUR_IP, 22, SYN)), Verdict::Accept);
 }
 
-// ── Established flows ───────────────────────────────────────────────────────
-
 #[test]
 fn the_answer_to_an_outbound_udp_datagram_passes_and_strangers_do_not() {
     let _g = begin();
@@ -298,7 +277,6 @@ fn the_answer_to_an_outbound_udp_datagram_passes_and_strangers_do_not() {
     assert_eq!(judge(&fw, Hook::Ingress, &answer), Verdict::Accept);
     assert_eq!(judge(&fw, Hook::Ingress, &answer), Verdict::Accept, "and the next one");
     assert_eq!(judge(&fw, Hook::Egress, &request), Verdict::Accept);
-    // Not the flow: another peer, another port on the same peer, another protocol.
     assert_eq!(judge(&fw, Hook::Ingress, &udp(FAR_IP, 53, OUR_IP, 4444)), Verdict::Drop);
     assert_eq!(judge(&fw, Hook::Ingress, &udp(PEER_IP, 54, OUR_IP, 4444)), Verdict::Drop);
     assert_eq!(judge(&fw, Hook::Ingress, &udp(PEER_IP, 53, OUR_IP, 4445)), Verdict::Drop);
@@ -319,7 +297,6 @@ fn an_outbound_tcp_connection_passes_both_ways_once_answered() {
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(PEER_IP, s, OUR_IP, c, SYN | ACK)), Verdict::Accept);
     assert_eq!(judge(&fw, Hook::Egress, &tcp(OUR_IP, c, PEER_IP, s, ACK)), Verdict::Accept);
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(PEER_IP, s, OUR_IP, c, ACK)), Verdict::Accept);
-    // A different connection of the same peer is not this one.
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(PEER_IP, s, OUR_IP, c + 1, ACK)), Verdict::Drop);
     assert_eq!(fw.tracked(now()), 1);
 }
@@ -328,12 +305,12 @@ fn an_outbound_tcp_connection_passes_both_ways_once_answered() {
 fn an_inbound_flow_a_rule_opened_is_answered_whatever_the_rules_say_outbound() {
     let _g = begin();
     let fw = gateway(&[
-        rule(Hook::Egress, 0, None, None, Verdict::Drop), // nothing may be started from here ...
+        rule(Hook::Egress, 0, None, None, Verdict::Drop), // nothing new leaves from here
         rule(Hook::Ingress, PROTO_TCP, Some((22, 22)), None, Verdict::Accept),
     ]);
-    // ... so a SYN-ACK of our own, as a fresh egress packet, is refused ...
+    // A SYN-ACK of our own, with no flow yet, is refused.
     assert_eq!(judge(&fw, Hook::Egress, &tcp(OUR_IP, 22, FAR_IP, 5555, SYN | ACK)), Verdict::Drop);
-    // ... but once the peer's SYN was accepted, it is the answer to that flow.
+    // After the peer's SYN is accepted, that SYN-ACK is the answer.
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(FAR_IP, 5555, OUR_IP, 22, SYN)), Verdict::Accept);
     assert_eq!(judge(&fw, Hook::Egress, &tcp(OUR_IP, 22, FAR_IP, 5555, SYN | ACK)), Verdict::Accept);
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(FAR_IP, 5555, OUR_IP, 22, ACK)), Verdict::Accept);
@@ -345,21 +322,18 @@ fn an_inbound_flow_a_rule_opened_is_answered_whatever_the_rules_say_outbound() {
 #[test]
 fn a_syn_in_the_original_direction_is_judged_by_the_rules_again() {
     let _g = begin();
-    // Port 22 open to the 10/8 only.
     let fw = gateway(&[rule(Hook::Ingress, PROTO_TCP, Some((22, 22)), Some(([10, 0, 0, 0], 8)), Verdict::Accept)]);
     let syn = tcp(PEER_IP, 5555, OUR_IP, 22, SYN);
     assert_eq!(judge(&fw, Hook::Ingress, &syn), Verdict::Accept);
     assert_eq!(judge(&fw, Hook::Egress, &tcp(OUR_IP, 22, PEER_IP, 5555, SYN | ACK)), Verdict::Accept);
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(PEER_IP, 5555, OUR_IP, 22, ACK)), Verdict::Accept);
-    // A SYN again on the answered tuple is a new connection attempt, judged by
-    // the rules: from the same address it is allowed; the flow starts over.
+    // A SYN on the answered tuple is a new attempt, judged again, and the flow starts over.
     assert_eq!(judge(&fw, Hook::Ingress, &syn), Verdict::Accept);
     // Mirror: only the SYN loses the pass; the table never let a stranger in.
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(FAR_IP, 5555, OUR_IP, 22, SYN)), Verdict::Drop);
     assert_eq!(fw.tracked(now()), 1, "the same flow, started over, not a second entry");
 
-    // Started over means unanswered again: with no SYN-ACK to the new SYN the
-    // flow is gone after the half-open time, not after the TCP timeout.
+    // Started over and still unanswered, it dies at the half-open time, not the TCP timeout.
     let out = gateway(&[]);
     let (c, s) = (40000, 443);
     judge(&out, Hook::Egress, &tcp(OUR_IP, c, PEER_IP, s, SYN));
@@ -392,9 +366,9 @@ fn a_flow_with_only_refusing_outbound_rules_is_not_tracked() {
 fn a_flow_beats_an_inbound_refusal_under_an_accepting_policy() {
     let _g = begin();
     let fw = firewall(Verdict::Accept, &[rule(Hook::Ingress, 0, None, Some(([10, 0, 0, 0], 8)), Verdict::Drop)]);
-    // Mirror: unsolicited from the refused prefix is dropped ...
+    // Unsolicited, from the refused prefix, is dropped.
     assert_eq!(judge(&fw, Hook::Ingress, &udp(PEER_IP, 53, OUR_IP, 4444)), Verdict::Drop);
-    // ... the answer to our own datagram is not.
+    // The answer to our own datagram is not.
     assert_eq!(judge(&fw, Hook::Egress, &udp(OUR_IP, 4444, PEER_IP, 53)), Verdict::Accept);
     assert_eq!(judge(&fw, Hook::Ingress, &udp(PEER_IP, 53, OUR_IP, 4444)), Verdict::Accept);
 }
@@ -413,8 +387,6 @@ fn a_host_talking_to_itself_passes_both_ways_and_a_stranger_with_the_tuple_does_
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(OUR_IP, 2000, OUR_IP, 1000, SYN | ACK)), Verdict::Accept);
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(OUR_IP, 1001, OUR_IP, 2000, SYN)), Verdict::Drop, "another port");
 }
-
-// ── Lifetimes ───────────────────────────────────────────────────────────────
 
 #[test]
 fn a_udp_flow_idles_out_and_every_packet_renews_it() {
@@ -462,12 +434,11 @@ fn a_closing_flow_still_passes_the_last_packets_and_then_goes() {
     let (c, s) = (40000, 443);
     judge(&fw, Hook::Egress, &tcp(OUR_IP, c, PEER_IP, s, SYN));
     judge(&fw, Hook::Ingress, &tcp(PEER_IP, s, OUR_IP, c, SYN | ACK));
-    // The peer closes: its FIN and our last ACK pass ...
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(PEER_IP, s, OUR_IP, c, FIN | ACK)), Verdict::Accept);
     at(HALF_OPEN_S - 1);
     assert_eq!(judge(&fw, Hook::Egress, &tcp(OUR_IP, c, PEER_IP, s, ACK)), Verdict::Accept);
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(PEER_IP, s, OUR_IP, c, ACK)), Verdict::Accept);
-    // ... and the entry does not outlive the half-open time by the TCP timeout.
+    // It does not outlive the half-open time by the TCP timeout.
     at(2 * HALF_OPEN_S);
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(PEER_IP, s, OUR_IP, c, ACK)), Verdict::Drop);
 }
@@ -479,18 +450,15 @@ fn an_rst_shortens_the_flow_but_does_not_end_it_outright() {
     let (c, s) = (40001, 443);
     judge(&fw, Hook::Egress, &tcp(OUR_IP, c, PEER_IP, s, SYN));
     judge(&fw, Hook::Ingress, &tcp(PEER_IP, s, OUR_IP, c, SYN | ACK));
-    // An RST nobody checked (the table does not see sequence numbers) passes ...
+    // An RST passes. The table does not see sequence numbers.
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(PEER_IP, s, OUR_IP, c, RST)), Verdict::Accept);
-    // ... and the flow it names is still there for a moment.
+    // The flow it names is still there for a moment.
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(PEER_IP, s, OUR_IP, c, ACK)), Verdict::Accept);
     at(HALF_OPEN_S + 1);
     assert_eq!(judge(&fw, Hook::Ingress, &tcp(PEER_IP, s, OUR_IP, c, ACK)), Verdict::Drop);
 }
 
-// ── The bound ───────────────────────────────────────────────────────────────
-
-/// Open flow number `n`: one egress datagram, one answer. `true` if the
-/// datagram was let out.
+/// `true` when the datagram was let out.
 fn open_answered_udp(fw: &Firewall, n: usize) -> bool {
     let (sport, peer) = (1024 + (n % 60000) as u16, [172, 16, (n / 60000) as u8, 1]);
     if judge(fw, Hook::Egress, &udp(OUR_IP, sport, peer, 9)) != Verdict::Accept {
@@ -512,9 +480,8 @@ fn the_flow_table_never_holds_more_than_its_bound_and_refuses_what_does_not_fit(
     assert!(opened < offered, "a table that takes everything is not bounded");
     assert!(opened >= filter::CT_SLOTS / 2, "{opened} of {}: the sets fill evenly enough to be useful", filter::CT_SLOTS);
 
-    // Full of answered flows: the next one is refused at the egress hook ...
     assert_eq!(judge(&fw, Hook::Egress, &udp(OUR_IP, 5, FAR_IP, 5)), Verdict::Drop, "not tracked, not started");
-    // ... and the flows that are in still pass.
+    // Flows already in still pass.
     assert!(!open_answered_udp(&fw, 0) || fw.tracked(now()) == opened);
 
     // Idle long enough, the table empties and takes new flows again.
@@ -527,11 +494,9 @@ fn the_flow_table_never_holds_more_than_its_bound_and_refuses_what_does_not_fit(
 fn a_flood_of_unanswered_flows_cannot_push_out_an_established_one() {
     let _g = begin();
     let fw = gateway(&[rule(Hook::Ingress, PROTO_UDP, Some((9000, 9000)), None, Verdict::Accept)]);
-    // One established flow, first.
     assert!(open_answered_udp(&fw, 0));
     let (sport, peer) = (1024u16, [172, 16, 0, 1]);
 
-    // A flood of datagrams from strangers to the open port: each a new flow, none answered.
     for n in 0..8 * filter::CT_SLOTS {
         let src = [100, 64, (n / 250) as u8, (n % 250) as u8 + 1];
         assert_eq!(judge(&fw, Hook::Ingress, &udp(src, 4000, OUR_IP, 9000)), Verdict::Accept);
@@ -552,8 +517,6 @@ fn loading_forgets_every_flow() {
     assert_eq!(fw.tracked(now()), 0);
     assert_eq!(judge(&fw, Hook::Ingress, &udp([172, 16, 0, 1], 9, OUR_IP, 1027)), Verdict::Drop);
 }
-
-// ── On the stack ────────────────────────────────────────────────────────────
 
 fn install(fw: &'static Firewall) {
     filter::set_filter(fw);
@@ -599,8 +562,6 @@ fn on_the_stack_an_outbound_row_drops_or_rejects_what_the_caller_sent() {
     assert_eq!(wire::sent_count(), 1);
 }
 
-// ── IPv6 ────────────────────────────────────────────────────────────────────
-
 #[test]
 fn a_prefix_matches_its_own_family_only_and_no_prefix_matches_both() {
     let _g = begin();
@@ -628,7 +589,6 @@ fn a_prefix_matches_its_own_family_only_and_no_prefix_matches_both() {
 #[test]
 fn an_ipv6_prefix_is_matched_bit_by_bit() {
     let _g = begin();
-    // 2001:db8:0:100::/56 holds :100: to :1ff:, and /128 one host.
     let mut net = a6(0, 0);
     net[6] = 1;
     let fw = gateway(&[rule6(Hook::Ingress, PROTO_UDP, net, 55, Verdict::Accept)]);

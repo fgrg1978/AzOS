@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Reports to events, the usage table, autorepeat, and what the console's
-//! keymap makes of the events.
 
 use azos_input_wire::event::*;
 use azos_usb_hid::decode::{Decoder, Repeat};
@@ -29,7 +27,6 @@ fn kbd() -> (Decoder, Layout) {
 
 #[test]
 fn usage_table_matches_hut() {
-    // Letters, digits, the main block, the function keys, navigation and the keypad.
     assert_eq!(usage::key_code(0x04), KEY_A);
     assert_eq!(usage::key_code(0x1d), 44); // z
     assert_eq!(usage::key_code(0x1e), 2); // 1
@@ -58,7 +55,6 @@ fn usage_table_matches_hut() {
     assert_eq!(usage::key_code(0x59), 79); // keypad 1
     assert_eq!(usage::key_code(0x62), 82); // keypad 0
     assert_eq!(usage::key_code(0x73), 194); // F24
-    // The modifiers, in usage order.
     let m: Vec<u16> = (0xe0..=0xe7).map(usage::key_code).collect();
     assert_eq!(m, vec![KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT, KEY_LEFTMETA, KEY_RIGHTCTRL, KEY_RIGHTSHIFT, KEY_RIGHTALT, KEY_RIGHTMETA]);
     // Reserved, the error codes and what is past the table.
@@ -89,11 +85,8 @@ fn keyboard_usages_map_distinct_keys() {
 fn key_down_held_then_up() {
     let (mut d, l) = kbd();
     assert_eq!(run(&mut d, &l, &[0, 0, 4, 0, 0, 0, 0, 0]), vec![key(KEY_A, 1)]);
-    // A second key: only the new one is an event.
     assert_eq!(run(&mut d, &l, &[0, 0, 4, 5, 0, 0, 0, 0]), vec![key(48, 1)]);
-    // The first goes up, the second stays.
     assert_eq!(run(&mut d, &l, &[0, 0, 0, 5, 0, 0, 0, 0]), vec![key(KEY_A, 0)]);
-    // The same report again: nothing.
     assert_eq!(run(&mut d, &l, &[0, 0, 0, 5, 0, 0, 0, 0]), vec![]);
     assert_eq!(run(&mut d, &l, &[0; 8]), vec![key(48, 0)]);
 }
@@ -132,18 +125,18 @@ fn console_reads_typed_text() {
         routes,
         vec![
             Route::Byte(b'a'),
-            Route::Consumed, // a up
-            Route::Publish,  // shift down: the terminal server tracks modifiers
+            Route::Consumed,
+            Route::Publish, // shift down: the terminal server tracks modifiers
             Route::Byte(b'A'),
-            Route::Publish,  // shift up (the modifier is emitted before the key's release)
-            Route::Consumed, // A up
-            Route::Publish,  // ctrl down
-            Route::Byte(3),  // ^C
-            Route::Publish,  // ctrl up
-            Route::Consumed, // c up
+            Route::Publish, // shift up (the modifier is emitted before the key's release)
+            Route::Consumed,
+            Route::Publish,
+            Route::Byte(3), // ^C
+            Route::Publish,
+            Route::Consumed,
             Route::Byte(b'\r'),
-            Route::Consumed, // enter up
-            Route::Publish,  // up arrow has no byte
+            Route::Consumed,
+            Route::Publish, // up arrow has no byte
         ]
     );
 }
@@ -163,7 +156,6 @@ fn a_rollover_report_changes_nothing() {
 fn short_report_no_crash() {
     let (mut d, l) = kbd();
     assert_eq!(run(&mut d, &l, &[]), vec![]);
-    // Four bytes: the modifiers and the first two key slots are there.
     assert_eq!(run(&mut d, &l, &[0, 0, 4, 5]), vec![key(KEY_A, 1), key(48, 1)]);
     assert_eq!(d.dropped, 1);
 }
@@ -185,14 +177,12 @@ fn nkro_bitmap_reports_every_key() {
 fn boot_mouse_y_not_inverted() {
     let l = Layout::parse(BOOT_MOUSE).unwrap();
     let mut d = Decoder::new();
-    // Left button, X +5, Y +3 (HID Y is positive downward, as evdev's).
+    // HID Y is positive downward, as evdev's.
     assert_eq!(run(&mut d, &l, &[0x01, 5, 3]), vec![(EV_REL, REL_X, 5), (EV_REL, REL_Y, 3), key(BTN_LEFT, 1)]);
-    // Released, moved left and up.
     assert_eq!(
         run(&mut d, &l, &[0x00, 0xfb, 0xfd]),
         vec![(EV_REL, REL_X, (-5i32) as u32), (EV_REL, REL_Y, (-3i32) as u32), key(BTN_LEFT, 0)]
     );
-    // No motion, no event.
     assert_eq!(run(&mut d, &l, &[0, 0, 0]), vec![]);
 }
 
@@ -208,7 +198,7 @@ fn relative_axes_are_signed() {
 fn report_read_after_its_id() {
     let l = Layout::parse(LOGITECH_MOUSE).unwrap();
     let mut d = Decoder::new();
-    // ID 2; buttons 1 and 16; X = -1 (0xfff), Y = 1 in 12 bits each; wheel -2; pan 3.
+    // ID 2, buttons 1 and 16, X = -1 (0xfff), Y = 1 in 12 bits each, wheel -2, pan 3.
     let r = [2u8, 0x01, 0x80, 0xff, 0x1f, 0x00, 0xfe, 0x03];
     assert_eq!(
         run(&mut d, &l, &r),
@@ -221,7 +211,6 @@ fn report_read_after_its_id() {
             key(BTN_LEFT + 15, 1),
         ]
     );
-    // A report of an ID the descriptor does not have is dropped, counted.
     assert_eq!(run(&mut d, &l, &[0x10, 1, 2, 3, 4, 5, 6]), vec![]);
     assert_eq!(d.dropped, 1);
 }
@@ -231,8 +220,7 @@ fn apple_keyboard_drops_consumer_report() {
     let l = Layout::parse(APPLE_KEYBOARD).unwrap();
     let mut d = Decoder::new();
     assert_eq!(run(&mut d, &l, &[1, 0x08, 0, 0x2c, 0, 0, 0, 0, 0]), vec![key(KEY_LEFTMETA, 1), key(KEY_SPACE, 1)]);
-    // The consumer report (ID 2): its controls were not kept, so there is
-    // nothing to decode and the bits that were down are not touched.
+    // The consumer report (ID 2) kept no controls, so bits already down are not touched.
     assert_eq!(run(&mut d, &l, &[2, 0x02]), vec![]);
     assert_eq!(run(&mut d, &l, &[1, 0, 0, 0, 0, 0, 0, 0, 0]), vec![key(KEY_LEFTMETA, 0), key(KEY_SPACE, 0)]);
 }
@@ -241,12 +229,9 @@ fn apple_keyboard_drops_consumer_report() {
 fn tablet_position_scaled_on_change() {
     let l = Layout::parse(QEMU_TABLET).unwrap();
     let mut d = Decoder::new();
-    // Buttons 0, X = 0x7fff, Y = 0x3fff, wheel 0.
     let ev = run(&mut d, &l, &[0, 0xff, 0x7f, 0xff, 0x3f, 0]);
     assert_eq!(ev, vec![(EV_ABS, ABS_X, ABS_MAX), (EV_ABS, ABS_Y, 0x3fff * ABS_MAX / 0x7fff)]);
-    // The same position: nothing. A click at it: the button only.
     assert_eq!(run(&mut d, &l, &[1, 0xff, 0x7f, 0xff, 0x3f, 0]), vec![key(BTN_LEFT, 1)]);
-    // Only Y moved; the wheel turned.
     let ev = run(&mut d, &l, &[1, 0xff, 0x7f, 0x00, 0x00, 0xff]);
     assert_eq!(ev, vec![(EV_ABS, ABS_Y, 0), (EV_REL, REL_WHEEL, (-1i32) as u32)]);
 }
@@ -281,11 +266,10 @@ fn autorepeat_last_key_delay_period() {
     // A late service repeats once, not for every period it missed.
     assert_eq!(r.due(2000, 33), Some(KEY_A));
     assert_eq!(r.due(2001, 33), None);
-    // A second key takes over; releasing the first (still held) does not stop it.
+    // A second key takes over. Releasing the first, still held, does not stop it.
     r.observe(EV_KEY, 48, 1, 2100, 500);
     r.observe(EV_KEY, KEY_A, 0, 2200, 500);
     assert_eq!(r.due(2600, 33), Some(48));
-    // Its release stops it.
     r.observe(EV_KEY, 48, 0, 2610, 500);
     assert_eq!(r.due(3000, 33), None);
 }

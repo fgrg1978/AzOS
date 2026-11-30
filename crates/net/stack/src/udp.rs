@@ -1,25 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// UDP send/receive: `UDP_MAX_SOCKETS` bound ports, one full-MTU ring each.
+/// UDP send and receive. `UDP_MAX_SOCKETS` bound ports, one full-MTU ring each.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use azos_sync::SpinLock;
 use super::ip;
 
-/// Kconfig `UDP_MAX_SOCKETS` (default 8): the bound ports.
 pub const UDP_MAX_SOCKETS: usize = azos_limits::UDP_MAX_SOCKETS;
-/// Kconfig `UDP_RX_SLOTS` (default 4; a power of two, asserted below and
-/// in crates/core/limits/build.rs).
 const UDP_RX_SLOTS: usize = azos_limits::UDP_RX_SLOTS;
 
-/// Maximum UDP payload including header (MTU minus IP header).
 const UDP_MAX_DGRAM: usize = ip::ETH_MTU - ip::IP_HDR_MIN;
 
-/// Largest payload a receive slot holds: a full-MTU datagram.
-///
-/// A shorter cap silently truncates TFTP DATA (516 with its header) and long
-/// DHCP option lists, and the short copy looks like a complete datagram.
+/// A full-MTU datagram. A shorter cap truncates TFTP DATA (516 with its header) and long DHCP options, and the short copy looks complete.
 const UDP_RX_PKT_MAX: usize = UDP_MAX_DGRAM - UDP_HDR_SIZE;
 
 #[repr(C, packed)]
@@ -32,20 +25,13 @@ struct UdpHdr {
 
 const UDP_HDR_SIZE: usize = core::mem::size_of::<UdpHdr>();
 
-/// Datagrams refused at queue time for exceeding a receive slot.
 static RX_OVERSIZE_DROPS: AtomicU32 = AtomicU32::new(0);
 
-/// Oldest datagrams evicted because the ring was full (head-drop, not a refused arrival).
 static RX_RING_FULL_DROPS: AtomicU32 = AtomicU32::new(0);
 
-/// Deliveries where the caller's buffer was smaller than the datagram, so the
-/// tail was discarded.
 static RX_TRUNCATED_DELIVERIES: AtomicU32 = AtomicU32::new(0);
 
-/// Receive-path drop counters: `(oversize, ring_full, truncated)`.
-///
-/// Monotonic and never reset, so a caller comparing them must take a snapshot
-/// and assert on the delta, not on an absolute value.
+/// `(oversize, ring_full, truncated)`. Monotonic and never reset, so compare a delta.
 pub fn rx_drop_stats() -> (u32, u32, u32) {
     (
         RX_OVERSIZE_DROPS.load(Ordering::Relaxed),
@@ -57,7 +43,7 @@ pub fn rx_drop_stats() -> (u32, u32, u32) {
 struct UdpRxPkt {
     data:     [u8; UDP_RX_PKT_MAX],
     len:      usize,
-    /// Sender: IPv4 in the first four bytes (rest zero), or a full IPv6 address.
+    /// IPv4 in the first four bytes, the rest zero, or a full IPv6 address.
     src_ip:   [u8; 16],
     src_port: u16,
 }
@@ -68,8 +54,7 @@ impl UdpRxPkt {
     }
 }
 
-// Not `Copy`: a ring is ~6 KiB and a secondary hart has a 16 KiB stack.
-// Missing the derive makes a by-value move a compile error.
+// Not `Copy`. A ring is ~6 KiB and a secondary hart has a 16 KiB stack.
 struct UdpRxBuf {
     pkts: [UdpRxPkt; UDP_RX_SLOTS],
     head: usize,   // next slot to read
@@ -87,10 +72,7 @@ impl UdpRxBuf {
         }
     }
 
-    /// Drop queued datagrams without zeroing the slots.
-    ///
-    /// `pop` returns while `count` is 0 and never reads past `len`. Zeroing
-    /// ~6 KiB, or assigning a fresh ring, only burns stack and time.
+    /// Drop queued datagrams without zeroing the slots. `pop` stops at `count == 0` and never reads past `len`.
     fn clear(&mut self) {
         self.head  = 0;
         self.tail  = 0;
@@ -98,18 +80,13 @@ impl UdpRxBuf {
     }
 
     fn push(&mut self, src_ip: [u8; 16], src_port: u16, payload: &[u8]) {
-        // Size first, eviction second. The other order drops a datagram we
-        // already accepted in order to make room for one we are about to
-        // refuse — paying for the refusal with somebody else's data.
+        // Size first, eviction second. The other order drops an accepted datagram to make room for one we then refuse.
         if payload.len() > UDP_RX_PKT_MAX {
             RX_OVERSIZE_DROPS.fetch_add(1, Ordering::Relaxed);
             return;
         }
         if self.count >= UDP_RX_SLOTS {
-            // Head-drop: this ring carries sensor samples, where a stale reading
-            // is worse than a gap. Tail-drop suits a command socket; this is
-            // not one. Survivors stay ordered but are the newest window, not a
-            // contiguous prefix — N no longer implies N-1 after an overflow.
+            // Head-drop. A stale sample is worse than a gap, and after an overflow N no longer implies N-1.
             RX_RING_FULL_DROPS.fetch_add(1, Ordering::Relaxed);
             self.head = (self.head + 1) % UDP_RX_SLOTS;
             self.count -= 1;
@@ -129,9 +106,7 @@ impl UdpRxBuf {
             return if cfg!(feature = "udp-recv-zero-canary") { 0 } else { RECV_EMPTY };
         }
         let slot = &self.pkts[self.head];
-        // Truncate to the caller's buffer. Returning the real length would break
-        // callers that slice `&buf[..n]`; POSIX would set MSG_TRUNC instead.
-        // Until that flag exists, the loss is counted.
+        // Truncate to the caller's buffer. Returning the real length would break callers that slice `&buf[..n]`. The loss is counted.
         let n = slot.len.min(buf.len());
         if n < slot.len {
             RX_TRUNCATED_DELIVERIES.fetch_add(1, Ordering::Relaxed);
@@ -151,7 +126,7 @@ pub struct UdpSocket {
     pub remote_ip:   u32,
     pub remote_port: u16,
     pub bound:       bool,
-    /// Receives IPv6 datagrams only; every other socket receives IPv4 only.
+    /// IPv6 datagrams only. Every other socket receives IPv4 only.
     pub v6:          bool,
 }
 
@@ -167,12 +142,8 @@ impl UdpSocket {
     }
 }
 
-/// Identities and rings side by side, under one lock.
-///
-/// `dispatch` scans `bound` and `local_port` on every datagram; contiguous
-/// identities fit in two cache lines and the rings stay cold until one matches.
-/// A second lock would let `unbind` recycle a socket between the scan and the
-/// delivery. `socks` is first so taking the lock pulls the scan data in with it.
+/// Identities and rings under one lock. A second lock would let `unbind` recycle a socket between the scan and the delivery.
+/// `socks` is first, so taking the lock pulls the scan data in with it.
 struct UdpTable {
     socks: [UdpSocket; UDP_MAX_SOCKETS],
     rx:    [UdpRxBuf;  UDP_MAX_SOCKETS],
@@ -190,8 +161,7 @@ impl UdpTable {
     }
 }
 
-// A fat field in `UdpSocket` would push the dispatch scan off two cache lines,
-// and no test can tell the layouts apart.
+// A fat field in `UdpSocket` would push the dispatch scan off two cache lines, and no test can tell the layouts apart.
 const _: () = assert!(
     core::mem::size_of::<UdpSocket>() <= 16,
     "a socket identity must stay 16 bytes: dispatch scans all \
@@ -206,15 +176,12 @@ const _: () = assert!(
 
 static UDP_SOCKETS: SpinLock<UdpTable> = SpinLock::new(UdpTable::new());
 
-/// Bind a UDP socket to a local port.  Returns socket index, or -1 when the
-/// table is full or another socket holds `port`: a second one would never see
-/// a datagram, and `dispatch` hands them to the first.
+/// Bind to `port`. The socket index, or -1 when the table is full or `port` is taken. `dispatch` hands a port to the first socket.
 pub fn bind(port: u16) -> i32 {
     bind_family(port, false)
 }
 
-/// [`bind`] for a socket that receives IPv6 datagrams instead of IPv4 ones.
-/// The port space is shared: a port one family holds is taken for both.
+/// [`bind`] for a socket that receives IPv6. The port space is shared.
 pub fn bind6(port: u16) -> i32 {
     bind_family(port, true)
 }
@@ -241,8 +208,7 @@ fn bind_family(port: u16, v6: bool) -> i32 {
     -1
 }
 
-/// Fix the peer of an IPv4 socket (`connect`): from here on it receives
-/// datagrams from that address and port only.
+/// Fix the peer of an IPv4 socket. From here it receives datagrams from that address and port only.
 pub fn connect_peer(idx: usize, ip: [u8; 4], port: u16) {
     if idx >= UDP_MAX_SOCKETS { return; }
     let mut t = UDP_SOCKETS.lock();
@@ -260,9 +226,6 @@ pub fn connect_peer6(idx: usize, ip: [u8; 16], port: u16) {
     t.socks[idx].remote_port = port;
 }
 
-/// Whether a datagram from `ip:port` (`ip` as a receive slot holds it) is for
-/// socket `s`, as far as its peer goes: any datagram for an unconnected one,
-/// the peer's alone for a connected one.
 fn from_peer(s: &UdpSocket, peer6: &[u8; 16], ip: [u8; 16], port: u16) -> bool {
     if cfg!(feature = "udp-any-source-canary") {
         return true;
@@ -276,15 +239,13 @@ fn from_peer(s: &UdpSocket, peer6: &[u8; 16], ip: [u8; 16], port: u16) -> bool {
     same && s.remote_port == port
 }
 
-/// Unbind (close) a UDP socket.
 pub fn unbind(idx: usize) {
     if idx >= UDP_MAX_SOCKETS { return; }
     let mut t = UDP_SOCKETS.lock();
     t.socks[idx].bound = false;
 }
 
-/// Send a UDP datagram to `dst_ip:dst_port`.
-/// Returns 0 on success, -1 on error.
+/// Send to `dst_ip:dst_port`. 0 on success, -1 on error.
 pub fn sendto(
     sock:     i32,
     dst_ip:   &[u8; 4],
@@ -303,7 +264,6 @@ pub fn sendto(
     send_raw(&mac, &ip, dst_ip, src_port, dst_port, data)
 }
 
-/// Send a raw UDP datagram (used internally and by DHCP).
 pub fn send_raw(
     our_mac:  &[u8; 6],
     our_ip:   &[u8; 4],
@@ -326,15 +286,10 @@ pub fn send_raw(
     ip::send(our_mac, our_ip, dst_ip, ip::IP_PROTO_UDP, &buf[..total_len])
 }
 
-/// What a receive answers while nothing is queued: `Again`. `0` is a
-/// datagram with no payload, which UDP allows and which must not read as
-/// "nothing yet".
+/// What a receive answers while nothing is queued: `Again`. `0` is an empty datagram, which UDP allows, and must not read as "nothing yet".
 pub const RECV_EMPTY: i32 = -(azos_abi::error::Status::Again as i32);
 
-/// Receive a datagram from a bound socket (non-blocking).
-/// Returns bytes copied (0 for an empty datagram), [`RECV_EMPTY`] if nothing
-/// is pending, -1 on error.
-/// Fills `src_ip` and `src_port` with the sender's address.
+/// Bytes copied (0 for an empty datagram), [`RECV_EMPTY`] if nothing is pending, -1 on error.
 pub fn recvfrom(
     sock:     i32,
     buf:      &mut [u8],
@@ -347,7 +302,7 @@ pub fn recvfrom(
     n
 }
 
-/// [`recvfrom`] for a socket of [`bind6`]: the sender's IPv6 address.
+/// [`recvfrom`] for a [`bind6`] socket. `src_ip` is the sender's IPv6 address.
 pub fn recvfrom6(
     sock:     i32,
     buf:      &mut [u8],
@@ -365,7 +320,7 @@ fn recvfrom_any(sock: i32, buf: &mut [u8], src_ip: &mut [u8; 16], src_port: &mut
     t.rx[idx].pop(buf, src_ip, src_port)
 }
 
-/// Receive without the sender's address; answers as [`recvfrom`].
+/// [`recvfrom`] without the sender's address.
 pub fn recv(idx: usize, buf: &mut [u8]) -> i32 {
     if idx >= UDP_MAX_SOCKETS { return -1; }
     let mut t = UDP_SOCKETS.lock();
@@ -375,17 +330,12 @@ pub fn recv(idx: usize, buf: &mut [u8]) -> i32 {
     t.rx[idx].pop(buf, &mut _ip, &mut _port)
 }
 
-/// Close a UDP socket by index.
 pub fn close(sock: i32) {
     if sock < 0 { return; }
     unbind(sock as usize);
 }
 
-/// True if a socket is bound to `port`.
-///
-/// The DNS resolver asks before it picks a query's source port: a reply to a
-/// port some socket owns would otherwise be taken by the resolver's intercept
-/// in `dispatch`, and that socket's traffic with it.
+/// True if a socket holds `port`. The resolver will not pick such a port. A reply to it would be taken by the intercept in `dispatch`.
 pub fn port_bound(port: u16) -> bool {
     #[cfg(feature = "estop-ingress-udp")]
     if port == ESTOP_INGRESS_PORT {
@@ -395,23 +345,14 @@ pub fn port_bound(port: u16) -> bool {
     t.socks.iter().any(|s| s.bound && s.local_port == port)
 }
 
-/// The e-stop ingress's port (Kconfig `ESTOP_INGRESS_UDP_PORT`): taken by the
-/// ingress before the socket table, and never a DNS query's source port.
+/// Taken by the e-stop ingress before the socket table, and never a DNS query's source port.
 #[cfg(feature = "estop-ingress-udp")]
 pub const ESTOP_INGRESS_PORT: u16 = azos_limits::ESTOP_INGRESS_UDP_PORT as u16;
 
-/// NTP client source port — intercept NTP responses before socket dispatch.
-/// Crate-visible so the DNS resolver never picks it as a query's source port.
+/// Intercept NTP responses before socket dispatch. The resolver must not pick it as a source port.
 pub(crate) const NTP_CLIENT_PORT: u16 = 1123;
 
-/// Validate the UDP length field against what IP actually delivered and return
-/// the datagram trimmed to it.
-///
-/// RFC 768: `length` covers header + payload and is never below the 8-byte
-/// header.  IP may hand us trailing padding (minimum Ethernet frame size), and
-/// a crafted packet may declare a length longer than the bytes received — both
-/// must be rejected/trimmed *before* any range is derived from the field, or
-/// the slice below panics (kernel halt under `panic = "abort"`).
+/// Trim to the UDP length (RFC 768). Padding and a length past the bytes received are rejected before any slice is taken from the field.
 fn udp_segment(data: &[u8]) -> Option<&[u8]> {
     if data.len() < UDP_HDR_SIZE { return None; }
     let hdr = unsafe { &*(data.as_ptr() as *const UdpHdr) };
@@ -420,27 +361,15 @@ fn udp_segment(data: &[u8]) -> Option<&[u8]> {
     Some(&data[..len])
 }
 
-/// Handle an incoming UDP datagram with receive-side checksum validation.
-/// Called from `ip::handle`, which forwards both IP endpoints.
-///
-/// Requires both endpoints because the UDP checksum covers the IPv4
-/// pseudo-header (src, dst, proto, length).  This is the ONLY ingress path:
-/// there is deliberately no unvalidated entry point, so a future caller cannot
-/// accidentally bypass the checks below.
+/// Ingress path. Both addresses are required because the checksum covers the IPv4 pseudo-header. There is no unvalidated entry.
 pub fn handle_checked(src_ip: &[u8; 4], dst_ip: &[u8; 4], data: &[u8]) {
     let seg = match udp_segment(data) { Some(s) => s, None => return };
 
-    // RFC 768: for IPv4 the UDP checksum is OPTIONAL, and an all-zero field
-    // means "the sender did not compute one".  Such a datagram must be
-    // accepted unvalidated, not dropped — `dhcp.rs` transmits this way and so
-    // do many real DHCP/TFTP servers, so rejecting it here would silently
-    // break address acquisition.
+    // RFC 768: over IPv4 a zero checksum means the sender computed none, and the datagram is accepted. DHCP and TFTP send that way.
     let hdr  = unsafe { &*(seg.as_ptr() as *const UdpHdr) };
     let csum = u16::from_be_bytes(hdr.checksum);
     if csum != 0 {
-        // Verification sums the segment *including* the stored checksum; a
-        // correct datagram folds to 0xFFFF, so the complement must be zero.
-        // (A computed zero is transmitted as 0xFFFF, which verifies the same.)
+        // The sum includes the stored checksum. A correct datagram folds to 0xFFFF, so the complement is zero. A computed zero is sent as 0xFFFF.
         let pseudo = ip::pseudo_checksum(src_ip, dst_ip, ip::IP_PROTO_UDP, seg.len() as u16);
         if super::tcp::tcp_checksum(pseudo, seg) != 0 { return; }
     }
@@ -448,22 +377,14 @@ pub fn handle_checked(src_ip: &[u8; 4], dst_ip: &[u8; 4], data: &[u8]) {
     dispatch(src_ip, seg);
 }
 
-/// Route a length-validated datagram to its interceptor or bound socket.
-/// `seg` is guaranteed to be at least `UDP_HDR_SIZE` bytes by `udp_segment`.
 fn dispatch(src_ip: &[u8; 4], seg: &[u8]) {
     let hdr = unsafe { &*(seg.as_ptr() as *const UdpHdr) };
     let dst_port = u16::from_be_bytes(hdr.dst_port);
     let src_port = u16::from_be_bytes(hdr.src_port);
     let payload  = &seg[UDP_HDR_SIZE..];
 
-    // DNS and NTP see the source endpoint, not just the payload. `dst_port`
-    // only names which local port was aimed at — public, and what an off-path
-    // forgery targets. The source, checked against the server the query went
-    // to, is what separates an answer from an injection.
-    //
-    // DNS matches the outstanding query's source port (RFC 5452 §9.2), not a
-    // fixed 5353. With none outstanding `active_port` is 0 and a late reply
-    // falls through to the socket table.
+    // DNS matches the outstanding query's source port (RFC 5452 §9.2), not a fixed 5353.
+    // With none outstanding `active_port` is 0 and a late reply falls through to the socket table. The source, not `dst_port`, separates an answer from an injection.
     let dns_port = super::dns::active_port();
     if dns_port != 0 && dst_port == dns_port {
         super::dns::handle_response(src_ip, src_port, dst_port, payload);
@@ -494,23 +415,14 @@ fn dispatch(src_ip: &[u8; 4], seg: &[u8]) {
     }
 }
 
-/// Receive a UDP-over-IPv6 datagram (`next_hdr == NEXTHDR_UDP`).
-///
-/// Delivered only to a [`bind6`] socket, whose slot holds the full sender.
-/// An IPv4 socket is never handed one: its consumers compare four bytes, which
-/// an IPv6 sender controls. [`recvfrom6`] reports the sender.
+/// A UDP-over-IPv6 datagram. Delivered only to a [`bind6`] socket. An IPv4 socket's consumers compare four bytes, which an IPv6 sender controls.
 pub fn udpv6_rx(src_ipv6: &[u8; 16], dst_ipv6: &[u8; 16], data: &[u8]) {
     let seg = match udp_segment(data) { Some(s) => s, None => return };
     let hdr = unsafe { &*(seg.as_ptr() as *const UdpHdr) };
 
-    // RFC 8200 §8.1 INVERTS the IPv4 rule: over IPv6 the UDP checksum is
-    // mandatory.  A zero checksum field is not "sender opted out" — it is
-    // malformed and MUST be dropped.  A non-zero checksum must verify against
-    // the IPv6 pseudo-header (both 128-bit addresses, UDP length, next-header).
+    // RFC 8200 §8.1 inverts the IPv4 rule. Over IPv6 the checksum is mandatory, and a zero field is dropped.
     if u16::from_be_bytes(hdr.checksum) == 0 { return; }
-    // `ipv6::pseudo_checksum` returns the RFC-1071 complement over the
-    // pseudo-header plus `seg` (checksum field included); a valid datagram
-    // folds to 0xFFFF, so the complement must be zero.
+    // Complement over the pseudo-header plus `seg`. A valid datagram folds to 0xFFFF, so the complement is zero.
     if super::ipv6::pseudo_checksum(src_ipv6, dst_ipv6, super::ipv6::NEXTHDR_UDP, seg) != 0 {
         return;
     }

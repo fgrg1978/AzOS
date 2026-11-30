@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The binary packet protocol (RFC 4253 section 6) and
-//! `chacha20-poly1305@openssh.com`.
+//! Binary packet protocol (RFC 4253 section 6) and `chacha20-poly1305@openssh.com`.
 
 use crate::packet::*;
 
@@ -17,9 +16,7 @@ fn payload(n: usize, seed: u8) -> Vec<u8> {
     (0..n).map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed)).collect()
 }
 
-/// The packet as OpenSSH lays it out before encryption: length, padding
-/// length, payload, zero padding (so that all after the length is a multiple
-/// of 8 and the padding is at least 4).
+/// OpenSSH's layout before encryption: length, padding length, payload, zero padding. All after the length is a multiple of 8, and the padding is at least 4.
 fn plain_packet(p: &[u8]) -> Vec<u8> {
     let mut pad = 8 - (1 + p.len()) % 8;
     if pad < 4 {
@@ -54,7 +51,6 @@ fn seal_is_what_rings_openssh_construction_makes() {
 #[test]
 fn rx_opens_what_ring_seals_and_ring_opens_what_tx_seals() {
     let km = key_material(9);
-    // ring -> us, a run of packets with the sequence number advancing.
     let sk = ring::aead::chacha20_poly1305_openssh::SealingKey::new(&km);
     let mut rx = Rx::new();
     rx.set_key(Key::new(&km));
@@ -67,7 +63,6 @@ fn rx_opens_what_ring_seals_and_ring_opens_what_tx_seals() {
         rx.push(&buf);
         assert_eq!(rx.next().unwrap().unwrap(), p);
     }
-    // us -> ring.
     let ok = ring::aead::chacha20_poly1305_openssh::OpeningKey::new(&km);
     let mut tx = Tx::new();
     tx.set_key(Key::new(&km));
@@ -91,16 +86,12 @@ fn clear_packets_frame_to_the_rfc() {
     let mut tx = Tx::new();
     let mut wire = Vec::new();
     tx.send(&[0x15], &mut wire).unwrap();
-    // 4 + 1 + 1 + padding is a multiple of 8, padding at least 4: 8 bytes of
-    // padding is wrong, 6 is right (4 + 1 + 1 + 6 = 12 is not; 4 + 1 + 1 + 10
-    // = 16 is): the smallest padding >= 4 that aligns.
     assert_eq!(wire.len() % 8, 0);
     let len = u32::from_be_bytes([wire[0], wire[1], wire[2], wire[3]]) as usize;
     assert_eq!(len + 4, wire.len());
     let pad = wire[4] as usize;
     assert!(pad >= 4);
     assert_eq!(wire[5], 0x15);
-    // And back.
     let mut rx = Rx::new();
     rx.push(&wire);
     assert_eq!(rx.next().unwrap().unwrap(), [0x15]);
@@ -117,8 +108,7 @@ fn packets_are_aligned_for_every_payload_length() {
         let mut tx = Tx::new();
         tx.set_key(Key::new(&key_material(1)));
         tx.send(&payload(n, 1), &mut enc).unwrap();
-        // The length field is outside the alignment: what follows it, up to
-        // the tag, is a multiple of 8.
+        // The length field is outside the alignment. What follows it, up to the tag, is a multiple of 8.
         assert_eq!((enc.len() - 4 - 16) % 8, 0, "chacha, payload {n}");
     }
 }
@@ -180,7 +170,6 @@ fn the_wrong_key_or_sequence_is_refused() {
     rx.set_key(Key::new(&key_material(4)));
     rx.push(&wire);
     assert!(rx.next().is_err());
-    // The same packet where the receiver expects number 1.
     let mut tx = Tx::new();
     tx.set_key(Key::new(&key_material(3)));
     let mut w1 = Vec::new();
@@ -195,14 +184,12 @@ fn the_wrong_key_or_sequence_is_refused() {
 
 #[test]
 fn lengths_out_of_range_are_refused_before_any_byte_is_waited_for() {
-    // Clear: too long, too short, misaligned, zero.
     for len in [MAX_PACKET as u32 + 1, 0u32, 5, 17, u32::MAX] {
         let mut rx = Rx::new();
         rx.push(&len.to_be_bytes());
         assert!(rx.next().is_err(), "clear length {len}");
     }
-    // Encrypted: an all-zero first block decrypts to some length; whatever it
-    // is, the receiver does not wait for gigabytes on it.
+    // An all-zero first block decrypts to some length. The receiver does not wait for gigabytes on it.
     let mut rx = Rx::new();
     rx.set_key(Key::new(&key_material(1)));
     rx.push(&[0u8; 4]);

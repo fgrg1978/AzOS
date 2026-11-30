@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Synopsys DWC2 (`snps,dwc2`, the Pi's `brcm,bcm2835-usb`) in host mode (`USB_DWC2`).
-//! One `HPRT0` and a few host channels, presented as xHCI to [`crate::usbcore::hc::Hc`]:
-//! PORTSC from `HPRT0` (a `GINTSTS` disconnect is a connect change; a 50 ms reset is a reset
-//! change), a slot as a USB address, a software queue per endpoint, [`HcEvent::Done`] in xHCI
-//! completion codes. Buffer DMA only (`GHWCFG2.OTG_ARCH`). Polled via [`Dwc2::poll`].
-//!
-//! The DMA engine moves whole packets. A partial IN packet uses the channel's bounce page,
-//! or a long packet writes past the buffer (babble). That needs [`Memory::cpu_of`]. An unmapped
-//! tail, a buffer not 4-byte aligned, or one above 4 GiB is [`Error::Bounce`].
-//! Split transactions (`HCSPLT`) are refused. No isochronous, high-bandwidth interrupt,
-//! descriptor DMA, FIQ, interrupt route, or OTG.
+//! Synopsys DWC2 host (`USB_DWC2`), polled, buffer DMA only (`GHWCFG2.OTG_ARCH`).
+//! The DMA engine moves whole packets: a partial IN packet uses the channel bounce page, or a long packet writes past the buffer (babble).
+//! An unmapped tail ([`Memory::cpu_of`]), a buffer not 4-byte aligned, or one above 4 GiB is [`Error::Bounce`].
+//! Splits, isochronous and descriptor DMA are refused.
 
 use core::mem::MaybeUninit;
 use core::ptr::addr_of_mut;
@@ -43,7 +36,6 @@ pub mod regs {
     pub const HPRT0: usize = 0x440;
     pub const PCGCCTL: usize = 0xe00;
 
-    /// Host channel `n`'s registers.
     pub const fn hc(n: usize) -> usize {
         0x500 + 0x20 * n
     }
@@ -150,9 +142,7 @@ use regs::*;
 /// Smallest register window that holds the channels and `PCGCCTL`.
 pub const MIN_WINDOW: u64 = PCGCCTL as u64 + 4;
 
-/// True unless `dr_mode` is `peripheral`. A missing property means `otg`: the core can be
-/// either, and these boards wire it as a host (Pi: LAN9514 or a USB-A socket). The driver
-/// forces `GUSBCFG.FORCEHOSTMODE` and never switches; `peripheral` belongs to the gadget stack.
+/// True unless `dr_mode` is `peripheral`. A missing property means `otg`, and these boards wire the core as a host.
 pub fn may_host(dr_mode: Option<&[u8]>) -> bool {
     !dr_mode.is_some_and(|v| v == b"peripheral\0" || v == b"peripheral")
 }
@@ -161,10 +151,8 @@ pub fn may_host(dr_mode: Option<&[u8]>) -> bool {
 pub const MAX_CHANNELS: usize = 16;
 /// One control endpoint per slot, then one per pipe (same index scheme as xHCI).
 pub const MAX_EPS: usize = MAX_DEVICES + MAX_PIPES;
-/// Descriptors queued per endpoint (the xHCI driver's depth).
 pub const MAX_TDS: usize = crate::xhci::controller::MAX_TDS;
 const EVENT_QUEUE: usize = 128;
-/// Pages of the driver's region the core may take ([`Dwc2::take_page`]).
 const CORE_PAGES: usize = 2;
 /// Bytes per channel in the setup page: an 8-byte packet, 64 apart so no two share a cache line.
 const SETUP_SLOT: usize = 64;
@@ -213,7 +201,6 @@ struct Ep {
     used: bool,
     slot: u8,
     dci: u8,
-    /// Endpoint number and direction (bulk and interrupt).
     num: u8,
     dir_in: bool,
     /// `HCCHAR.EPTYPE`.
@@ -228,9 +215,7 @@ struct Ep {
     head: u8,
     count: u8,
     stage: Stage,
-    /// Data bytes of the head descriptor moved so far.
     done: u32,
-    /// The channel running the head descriptor.
     chan: u8,
     /// Not before this time (a periodic endpoint's next interval, a NAK retry).
     due_us: u64,
@@ -276,7 +261,6 @@ impl Ep {
 struct Chan {
     ep: u16,
     dir_in: bool,
-    /// Bytes and packets programmed.
     len: u32,
     pkts: u32,
     /// Bytes this run owes the descriptor (an IN `len` is whole packets and may be more).
@@ -338,8 +322,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(unsafe { slot.assume_init() })
     }
 
-    /// [`Dwc2::new`] in place, so the tables never sit on the caller's stack.
-    /// On `Err` the slot is not initialized.
+    /// [`Dwc2::new`] in place, so the tables never sit on the caller's stack. On `Err` the slot is not initialized.
     pub fn init<'a>(slot: &'a mut MaybeUninit<Self>, regs: R, mem: M, clock: C, dma_mask: u64) -> Result<&'a mut Self, Error> {
         let id = regs.read32(GSNPSID) & SNPSID_MASK;
         if !matches!(id, SNPSID_OT2 | SNPSID_OT3 | SNPSID_OT4) {
@@ -416,7 +399,6 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(())
     }
 
-    /// Bring the core up as a host (Linux `dwc2_core_init`, then `dwc2_core_host_init`).
     fn start(&mut self, fifo_words: u32) -> Result<(), Error> {
         self.wr(GAHBCFG, self.rd(GAHBCFG) & !GAHBCFG_GLBLINTRMSK);
         // Core soft reset, with the AHB master idle on both sides of it.
@@ -446,7 +428,6 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         self.wait(GRSTCTL, GRSTCTL_TXFFLSH, 0, RESET_TIMEOUT_US)?;
         self.wr(GRSTCTL, GRSTCTL_RXFFLSH);
         self.wait(GRSTCTL, GRSTCTL_RXFFLSH, 0, RESET_TIMEOUT_US)?;
-        // Every channel halted and quiet.
         for ch in 0..self.nchan as usize {
             self.halt_channel(ch)?;
             self.wr(hc(ch) + HCINTMSK, 0);
@@ -454,7 +435,6 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         self.wr(HAINTMSK, 0);
         self.wr(GINTMSK, 0);
         self.wr(GINTSTS, u32::MAX);
-        // Port power on.
         let h = self.rd(HPRT0);
         if h & HPRT_PWR == 0 {
             self.wr(HPRT0, hprt_keep(h) | HPRT_PWR);
@@ -478,7 +458,6 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
     pub fn ports(&self) -> u8 {
         1
     }
-    /// Host channels in use by the driver.
     pub fn channels(&self) -> u8 {
         self.nchan
     }
@@ -586,7 +565,6 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         PortStatus(v)
     }
 
-    /// Acknowledge the PORTSC change bits in `changes`.
     pub fn port_ack(&mut self, port: u8, changes: u32) {
         if port != 1 {
             return;
@@ -639,8 +617,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(i as u8 + 1)
     }
 
-    /// SET_ADDRESS to address 0, waited for. A full- or low-speed device behind a high-speed hub
-    /// needs splits and is refused.
+    /// SET_ADDRESS to address 0, waited for. A full- or low-speed device behind a high-speed hub needs splits and is refused.
     pub fn address_device(&mut self, slot: u8, params: SlotParams, ep0_mps: u16) -> Result<(), Error> {
         let si = self.slot_ix(slot)?;
         let speed = Speed::from_psiv(params.speed_psiv).ok_or(Error::Invalid)?;
@@ -803,8 +780,8 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(())
     }
 
-    /// Unhalt every endpoint: descriptors queued behind complete as stopped and the toggle restarts at DATA0.
-    /// The device's toggle restarts when the class driver clears the halt. Returns how many.
+    /// Descriptors still queued complete as stopped, and the host toggle restarts at DATA0.
+    /// The device's toggle restarts when the class driver clears the halt.
     pub fn recover_halted(&mut self) -> usize {
         let mut n = 0;
         for ix in 0..MAX_EPS {
@@ -832,7 +809,6 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         e.errors = 0;
     }
 
-    /// Complete what `ep` holds now as stopped.
     pub fn abort_ep(&mut self, ep: u16) {
         let ix = ep as usize;
         if ix < MAX_EPS && self.eps[ix].used && !self.dead {
@@ -849,8 +825,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         }
     }
 
-    /// Halt `ix`'s channel and complete its descriptors with `code`. A channel that will not halt
-    /// may still write: this core has no reset, so it dies and nothing completes.
+    /// A channel that will not halt may still write. This core has no reset, so it dies and nothing completes.
     fn end_tds(&mut self, ix: usize, code: u8) {
         let ch = self.eps[ix].chan;
         if ch != NO_CHAN {
@@ -876,7 +851,6 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         e.done = 0;
     }
 
-    /// Halt channel `ch` if it is running, and clear its interrupts.
     fn halt_channel(&self, ch: usize) -> Result<(), Error> {
         let c = self.rd(hc(ch) + HCCHAR);
         if c & HCCHAR_CHENA != 0 {
@@ -887,7 +861,6 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(())
     }
 
-    /// One turn: the port, halted channels, then a channel for every endpoint whose head is due.
     pub fn poll(&mut self) {
         if self.dead {
             return;
@@ -920,7 +893,6 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         self.schedule();
     }
 
-    /// Give a free channel to every endpoint whose head descriptor is due.
     fn schedule(&mut self) {
         if self.dead {
             return;
@@ -943,7 +915,6 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         }
     }
 
-    /// Program channel `ch` for the next run of endpoint `ix`'s head and enable it.
     fn run(&mut self, ix: usize, ch: usize) {
         let e = self.eps[ix];
         let t = e.head_td();
@@ -1105,7 +1076,6 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         self.eps[ix].due_us = now + if self.eps[ix].periodic() { self.eps[ix].period_us } else { NAK_RETRY_US };
     }
 
-    /// A run completed: advance the head, and run its next stage on the same channel or finish it.
     fn advance(&mut self, ix: usize, ch: usize, got: u32, short: bool, now: u64) {
         let t = self.eps[ix].head_td();
         match (self.eps[ix].stage, t.kind) {
@@ -1145,7 +1115,6 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         self.run(ix, ch);
     }
 
-    /// Report `ix`'s finished head descriptor and free its channel.
     fn finish(&mut self, ix: usize, code: u8, actual: u32) {
         let ch = self.eps[ix].chan;
         if ch != NO_CHAN {
@@ -1176,7 +1145,6 @@ fn hprt_keep(h: u32) -> u32 {
     }
 }
 
-/// The PID of a data packet with toggle `t`.
 fn toggle_pid(t: u8) -> u32 {
     if t == 0 {
         PID_DATA0

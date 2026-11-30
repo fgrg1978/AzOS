@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The session behind the channel, over a scripted `Runner`: commands,
-//! the prompt, the line discipline, `^C` and `^D`.
+//! The session behind the channel, over a scripted `Runner`.
 
 use crate::session::*;
 use std::cell::RefCell;
@@ -16,10 +15,8 @@ struct World {
     stdin: Vec<u8>,
     stdin_closed: bool,
     output: VecDeque<u8>,
-    /// Exit status once the command is over.
     exit: Option<i32>,
-    /// The command ends only when asked to stop (`spin`), at the first (soft)
-    /// request unless `ignores_soft`.
+    /// Ends only when `stop` is asked (`spin`); `ignores_soft` waits for a forced stop.
     runs_until_stopped: bool,
     ignores_soft: bool,
     /// `cat`: echoes its stdin, ends when it is closed.
@@ -141,8 +138,6 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-// ── exec ────────────────────────────────────────────────────────────────────
-
 #[test]
 fn exec_runs_one_command_and_reports_its_status() {
     let (mut s, f) = session();
@@ -226,7 +221,6 @@ fn exec_with_a_pty_translates_newlines_and_echoes_what_is_typed() {
     settle(&mut s, 0);
     s.on_data(b"hi\r", 0);
     let out = settle(&mut s, 0);
-    // Echo of the typed line, then the command's copy of it, both with \r\n.
     assert_eq!(text(&out), "hi\r\nhi\r\n");
     assert_eq!(f.0.borrow().stdin, b"hi\n");
     // ^D on an empty line is end of input.
@@ -243,8 +237,6 @@ fn exec_output_is_untouched_without_a_pty() {
     assert_eq!(settle(&mut s, 0), b"a\n");
 }
 
-// ── The prompt ──────────────────────────────────────────────────────────────
-
 #[test]
 fn the_prompt_runs_a_line_and_comes_back() {
     let (mut s, f) = session();
@@ -255,7 +247,6 @@ fn the_prompt_runs_a_line_and_comes_back() {
     assert!(out.ends_with("azos-ssh$ "), "{out:?}");
     s.on_data(b"echo hi\r", 0);
     let out = text(&settle(&mut s, 0));
-    // The echo of the line, the command's output, a new prompt.
     assert_eq!(out, "echo hi\r\nhi\r\nazos-ssh$ ");
     assert_eq!(f.0.borrow().spawned.len(), 1);
     assert_eq!(s.finished(), None);
@@ -354,8 +345,6 @@ fn help_and_refusals_at_the_prompt_do_not_end_it() {
     assert_eq!(s.finished(), None);
     assert_eq!(f.0.borrow().spawned.len(), 1, "only `missing` reached the runner");
 }
-
-// ── A command that runs ─────────────────────────────────────────────────────
 
 #[test]
 fn control_c_stops_the_running_command_and_the_second_forces_it() {
@@ -463,9 +452,7 @@ fn finished_waits_for_the_output_to_be_taken() {
 fn a_script_piped_into_the_prompt_runs_in_order_and_then_the_session_ends() {
     let (mut s, f) = session();
     s.on_shell();
-    // All of it at once, then the end of input, as `ssh host < script` sends
-    // it. A command reads what arrives after it starts, so `cat` sees the end
-    // of its input at once and the line after it runs next.
+    // All at once, then EOF, as `ssh host < script` sends it: `cat` sees the end of its input at once and the next line runs.
     s.on_data(b"echo one\ncat\necho three\n", 0);
     s.on_eof(0);
     let out = settle(&mut s, 0);
@@ -493,10 +480,6 @@ fn lines_typed_ahead_run_when_the_command_ends() {
     assert_eq!(s.finished(), None);
 }
 
-/// Every command is started for the user who logged in: the session hands the
-/// login name to the runner on each spawn, a command at a prompt as much as
-/// an `exec`.
-///
 /// **Canary.** `sshd-user-canary`: the session hands the runner no name.
 #[test]
 fn every_command_is_started_for_the_user_who_logged_in() {

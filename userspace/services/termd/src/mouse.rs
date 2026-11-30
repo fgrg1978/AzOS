@@ -1,34 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The console mouse, in the manner of gpm: a pointer cell, text selection,
-//! paste, and scrollback by the wheel; or, when a program asked the terminal
-//! to report the mouse, the xterm mouse reports instead.
-//!
-//! The pointer is a cell of the screen. Relative devices move it by
-//! [`MICKEYS_X`] x [`MICKEYS_Y`] counts per cell, a tablet places it by
-//! proportion. What the screen holds is read from the shared screen region
-//! ([`Viewer::row`], one row at a time: the live screen and the scrollback
-//! behind it); what the server wants drawn (pointer cell, selection,
-//! scrollback offset) is written back as an [`Overlay`] for the renderer.
-//!
-//! * **Left drag** selects, cell by cell; a selection runs across the line
-//!   breaks of the text it covers and joins the rows the terminal wrapped
-//!   itself (the row's wrap flag), so a long command line copies as one line.
-//!   **Double click** selects a word, **triple click** the row; dragging
-//!   after either extends by words or rows. **Right button** extends the
-//!   selection to the pointer. A finished selection is copied to the paste
-//!   buffer ([`CLIP_MAX`] bytes).
-//! * **Middle button** pastes the buffer into the terminal input.
-//! * **The wheel** scrolls the scrollback, [`WHEEL_LINES`] rows a notch.
-//!   Output, or a key, brings the view back to the live screen.
-//! * **Reporting** (the program set `ESC [ ? 1000 h`, `1002 h` or `1003 h`
-//!   on the console, which the renderer saw): buttons, motion and the wheel
-//!   go to the program as X10 or, with `1006`, SGR reports on the terminal
-//!   input, and nothing is selected. Shift held gives the selection back,
-//!   as in xterm.
-//!
-//! Pure given a [`Viewer`] and a [`Sink`]: `tests/host/term-tests` pulls this
-//! file in with `#[path]`.
+//! Pointer, selection, and paste. Shift gives selection back while a program is taking mouse reports.
 
 use crate::keys::Mods;
 use azos_input_wire::event::*;
@@ -47,20 +19,16 @@ pub const CLIP_MAX: usize = 1024;
 /// Most columns a row can have (`FB_CONSOLE_COLS_MAX`'s range ends here).
 pub const ROW_MAX: usize = 512;
 
-/// Where the terminal input bytes go.
 pub trait Sink {
     /// Bytes typed (a paste).
     fn push(&mut self, bytes: &[u8]);
-    /// A mouse report for the program that asked for them.
     fn report(&mut self, bytes: &[u8]) {
         self.push(bytes);
     }
-    /// The secure-attention chord (Ctrl+Alt+Del) was pressed. The chord makes
-    /// no bytes: no program ever reads it.
+    /// The secure-attention chord (Ctrl+Alt+Del). The chord makes no bytes: no program ever reads it.
     fn attention(&mut self) {}
 }
 
-/// How far a drag extends the selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gran {
     Cell,
@@ -85,7 +53,6 @@ struct Selection {
     hi: u32,
 }
 
-/// The mouse.
 pub struct Mouse {
     x: i32,
     y: i32,
@@ -100,7 +67,6 @@ pub struct Mouse {
     rows: u32,
     last_click: Option<(u64, u32)>,
     clicks: u8,
-    /// The cell of the last motion report.
     reported: Option<(u32, u32)>,
     clip: [u8; CLIP_MAX],
     clip_len: usize,
@@ -139,7 +105,6 @@ impl Mouse {
         row * self.cols + col
     }
 
-    /// What to draw.
     pub fn overlay(&self) -> Overlay {
         Overlay {
             ptr: self.visible.then(|| self.cell()),
@@ -153,7 +118,6 @@ impl Mouse {
         core::mem::take(&mut self.dirty)
     }
 
-    /// The paste buffer.
     #[cfg(test)]
     pub fn clip(&self) -> &[u8] {
         &self.clip[..self.clip_len]
@@ -164,9 +128,7 @@ impl Mouse {
         self.sel.is_some()
     }
 
-    /// Follow the screen: its size, and its content. A new content sequence
-    /// means the cells moved under a selection, and output brings a scrolled
-    /// view back to the live screen.
+    /// A new content sequence means the cells moved under a selection, and output brings the view back to the live screen.
     pub fn sync(&mut self, scr: &Viewer) {
         let (cols, rows) = scr.dims();
         if (cols, rows) != (self.cols, self.rows) {
@@ -206,8 +168,6 @@ impl Mouse {
             self.dirty = true;
         }
     }
-
-    // ── motion ──────────────────────────────────────────────────────────────
 
     /// Relative motion in device counts.
     pub fn rel(&mut self, axis: u16, delta: i32, scr: &Viewer, mods: &Mods, sink: &mut impl Sink) {
@@ -266,9 +226,6 @@ impl Mouse {
         }
     }
 
-    // ── buttons ─────────────────────────────────────────────────────────────
-
-    /// A button went down or up.
     pub fn button(&mut self, code: u16, down: bool, now_ns: u64, scr: &Viewer, mods: &Mods, sink: &mut impl Sink) {
         let bit = match code {
             BTN_LEFT => 1u8,
@@ -315,10 +272,8 @@ impl Mouse {
         }
     }
 
-    /// Events may have been lost (a full ring): let go of every button held,
-    /// as if it were released now. The selection a held left button was
-    /// dragging is finished and copied; a program that was told a button went
-    /// down is told it went up.
+    /// Events may have been lost (a full ring): release every button held, as if it were released now.
+    /// The selection a held left button was dragging is finished and copied. A program told of a press is told of the release.
     pub fn release_all(&mut self, now_ns: u64, scr: &Viewer, mods: &Mods, sink: &mut impl Sink) {
         for (code, bit) in [(BTN_LEFT, 1u8), (BTN_MIDDLE, 2), (BTN_RIGHT, 4)] {
             if self.buttons & bit != 0 {
@@ -355,7 +310,6 @@ impl Mouse {
         }
     }
 
-    /// Move the selection's free end to the pointer, by the press's unit.
     fn extend(&mut self, scr: &Viewer, gran: Gran, anchor: (u32, u32), col: u32, row: u32) {
         let at = self.index(col, row);
         let (plo, phi) = match gran {
@@ -395,8 +349,6 @@ impl Mouse {
         scr.row(row as i32 - self.view_off as i32, out)
     }
 
-    // ── wheel ───────────────────────────────────────────────────────────────
-
     /// The wheel turned: positive scrolls up (back into the scrollback).
     pub fn wheel(&mut self, v: i32, scr: &Viewer, mods: &Mods, sink: &mut impl Sink) {
         if v == 0 || self.cols == 0 {
@@ -421,9 +373,6 @@ impl Mouse {
         }
     }
 
-    // ── copy ────────────────────────────────────────────────────────────────
-
-    /// Copy the selection's text into the paste buffer.
     fn copy(&mut self, scr: &Viewer) {
         let Some(s) = self.sel else { return };
         let mut n = 0;
@@ -434,8 +383,7 @@ impl Mouse {
             let Some((len, wrapped)) = self.view_row(scr, r, &mut buf) else { break };
             let from = if r == r0 { c0 as usize } else { 0 };
             let mut to = if r == r1 { (c1 as usize + 1).min(len) } else { len };
-            // A row that ends here for good loses its trailing blanks when
-            // the selection reaches its end; a wrapped row's blanks are text.
+            // A row that ends here for good loses its trailing blanks when the selection reaches its end. A wrapped row's blanks are text.
             if !wrapped && (r != r1 || c1 as usize + 1 >= len) {
                 while to > from && buf[to - 1] == b' ' {
                     to -= 1;
@@ -461,8 +409,7 @@ impl Default for Mouse {
     }
 }
 
-/// One xterm mouse report: `b` the button code (0 left, 1 middle, 2 right,
-/// 3 none/release, 32+ motion, 64/65 wheel), modifiers added from `mods`.
+/// `b` is 0 left, 1 middle, 2 right, 3 none/release, 32+ motion, 64/65 wheel. Modifiers are added from `mods`.
 fn report(sink: &mut impl Sink, mode: u32, b: u8, col: u32, row: u32, press: bool, mods: &Mods) {
     let b = b + 4 * mods.shift() as u8 + 8 * mods.alt() as u8 + 16 * mods.ctrl() as u8;
     let mut out = [0u8; 24];

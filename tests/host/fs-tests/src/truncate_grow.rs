@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `Fat32Fs::truncate` to a length other than zero never takes a heap buffer
-//! of that length: a grow writes zeros in bounded chunks, a shrink cuts the
-//! chain in place, and a grow that fails is cut back.
+//! `Fat32Fs::truncate` to a non-zero length never allocates a buffer of that length.
 //!
 //! Canary: `--features fat-truncate-heap-canary` (a grow holds a buffer of the
 //! grown length): `a_grow_takes_no_buffer_of_the_length` fails.
@@ -35,9 +33,6 @@ fn free_clusters() -> u64 {
     fat32::FAT32_FS.statfs().expect("statfs").blocks_free
 }
 
-/// **A grow holds no buffer of its length.** One megabyte, from an empty
-/// file: the largest allocation of the call stays well below it, the file has
-/// the length, and what the new bytes read is zero.
 #[test]
 fn a_grow_takes_no_buffer_of_the_length() {
     let _g = serial();
@@ -47,8 +42,7 @@ fn a_grow_takes_no_buffer_of_the_length() {
     alloc_peak::reset();
     assert_eq!(fat32::FAT32_FS.truncate(&k, 1 << 20), Ok(()));
     let peak = alloc_peak::largest();
-    // The shim disk's write log grows by doubling (128 KiB here); a buffer of
-    // the length would be 1 MiB.
+    // The shim disk's write log doubles (128 KiB here). A buffer of the length would be 1 MiB.
     assert!(peak < 512 * 1024, "the grow allocated {peak} bytes in one piece");
     assert_eq!(size_of(&k), 1 << 20);
     let mut tail = vec![0xAAu8; 1024];
@@ -56,7 +50,6 @@ fn a_grow_takes_no_buffer_of_the_length() {
     assert!(tail.iter().all(|&b| b == 0), "the grown bytes read as zeros");
 }
 
-/// **A shrink keeps the head in place and frees the tail.**
 #[test]
 fn a_shrink_keeps_the_head_and_frees_the_tail() {
     let _g = serial();
@@ -75,8 +68,6 @@ fn a_shrink_keeps_the_head_and_frees_the_tail() {
     assert!(free_clusters() > free, "the cut-off clusters were not given back");
 }
 
-/// **A grow that cannot finish is cut back.** More than the volume holds:
-/// refused, the file keeps its length and bytes, and no cluster stays taken.
 #[test]
 fn a_grow_that_runs_out_of_space_leaves_the_file_as_it_was() {
     let _g = serial();

@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SMSC LAN95xx (the Pi 3 B's Ethernet, behind the LAN9514) as a NIC (`USB_SMSC95XX`).
-//! One vendor interface, [`NetFunction`]. Register layout follows the LAN9512/9514 datasheet.
-//!
-//! Vendor requests `0xA0`/`0xA1` read and write one little-endian register (`wIndex` is the offset).
-//! The claim holds the only interface, so a device-recipient vendor request is allowed. PHY is MII address 1.
-//!
-//! [`SCRIPT`] is one control request at a time (`CTL_TIMEOUT_US`): id, lite reset, PHY reset, MAC into
-//! `ADDRL`/`ADDRH`, bulk-in burst, LEDs, flow off, all multicast and broadcast, autonegotiation, then TX and RX.
-//! The MAC comes from the kernel (device-tree `local-mac-address`, or a local random). These chips have no EEPROM.
-//!
-//! A receive buffer is back-to-back frames: status (length in bits 29:16, error in bit 15), the frame with its
-//! FCS, pad to 32 bits. A flagged or short frame is skipped; a status past the transfer ends the buffer.
-//! Transmit is one frame after `TX_CMD_A`/`TX_CMD_B`. No ZLP, so a transfer that would end on a packet boundary
-//! grows by one pad byte, stated in both command words. No link state, interrupt endpoint, offload or WoL.
+//! SMSC LAN95xx (the Pi 3 B's Ethernet, behind the LAN9514). Register layout follows the LAN9512/9514 datasheet.
+//! These chips have no EEPROM, so the MAC comes from the kernel. The claim holds the only interface, so a device-recipient vendor request is allowed.
 
 use azos_devif::outcome::{BAD_ARGUMENT, BUSY, OK, UNSUPPORTED};
 use azos_devif::Out;
@@ -26,7 +14,6 @@ use crate::hw::{Clock, DmaBuf, Memory, PAGE};
 use crate::usbcore::desc::{Setup, RT_DIR_IN, RT_RECIP_DEVICE, RT_TYPE_VENDOR};
 use crate::usbcore::pipe::{Completion, Dir, PipeEnd, PipeRings, Status, Transfer};
 
-/// SMSC's vendor id, and the product ids of the LAN95xx family.
 pub const VID_SMSC: u16 = 0x0424;
 pub const PIDS: [u16; 8] = [0x9500, 0x9505, 0x9e00, 0x9e01, 0xec00, 0x9530, 0x9730, 0x9e08];
 
@@ -79,7 +66,6 @@ pub const MII_BUSY: u32 = 0x01;
 pub const MII_WRITE: u32 = 0x02;
 pub const ETH_P_8021Q: u32 = 0x8100;
 
-/// The internal PHY's MII address.
 pub const PHY_ID: u32 = 1;
 pub const MII_BMCR: u32 = 0;
 pub const MII_ADVERTISE: u32 = 4;
@@ -100,7 +86,6 @@ pub const RX_STS_ES: u32 = 0x8000;
 /// Frame length field of a receive status word (bits 29:16).
 pub const RX_STS_FL_SHIFT: u32 = 16;
 pub const RX_STS_FL_MASK: u32 = 0x3fff;
-/// The FCS each received frame carries.
 pub const FCS_LEN: usize = 4;
 /// The two transmit command words.
 pub const TX_OVERHEAD: usize = 8;
@@ -122,12 +107,10 @@ const TAG_STEP: u32 = 0x200;
 const TAG_OUT: u32 = 0x100;
 const TAG_CLEAR: u32 = 0x300;
 
-/// One register access of the setup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     /// Read the register into the accumulator.
     Read(u16),
-    /// Write a value.
     Write(u16, u32),
     /// Write the accumulator with `clear` cleared and `set` set.
     Modify(u16, u32, u32),
@@ -149,7 +132,7 @@ const fn mii(reg: u32, write: bool) -> u32 {
     PHY_ID << 11 | reg << 6 | if write { MII_WRITE } else { 0 } | MII_BUSY
 }
 
-/// The setup, in order. MII writes are: MII idle, data, address, MII idle.
+/// MII writes are: MII idle, data, address, MII idle.
 pub const SCRIPT: &[Op] = &[
     Op::Read(ID_REV),
     Op::Chip,
@@ -171,7 +154,6 @@ pub const SCRIPT: &[Op] = &[
     Op::Write(COE_CR, 0),
     Op::Read(MAC_CR),
     Op::Modify(MAC_CR, MAC_CR_PRMS | MAC_CR_HPFILT | MAC_CR_BCAST | MAC_CR_RXALL, MAC_CR_MCPAS),
-    // PHY: reset, waited for through MII.
     Op::Until(MII_ADDR, MII_BUSY),
     Op::Write(MII_DATA, BMCR_RESET),
     Op::Write(MII_ADDR, mii(MII_BMCR, true)),
@@ -180,7 +162,6 @@ pub const SCRIPT: &[Op] = &[
     Op::Until(MII_ADDR, MII_BUSY),
     Op::Read(MII_DATA),
     Op::Again(BMCR_RESET, 3),
-    // Advertise, clear the PHY's interrupt source, its mask, autonegotiate.
     Op::Write(MII_DATA, ADVERTISE_ALL_PAUSE),
     Op::Write(MII_ADDR, mii(MII_ADVERTISE, true)),
     Op::Until(MII_ADDR, MII_BUSY),
@@ -192,7 +173,6 @@ pub const SCRIPT: &[Op] = &[
     Op::Write(MII_DATA, BMCR_ANENABLE | BMCR_ANRESTART),
     Op::Write(MII_ADDR, mii(MII_BMCR, true)),
     Op::Until(MII_ADDR, MII_BUSY),
-    // Transmitter, then receiver.
     Op::Read(MAC_CR),
     Op::Modify(MAC_CR, 0, MAC_CR_TXEN),
     Op::Write(TX_CFG, TX_CFG_ON),
@@ -210,8 +190,7 @@ fn vendor(write: bool, reg: u16) -> Setup {
     }
 }
 
-/// The frame whose status `sts` sits at `at` in a transfer of `len` bytes:
-/// (data offset, length without the FCS, chip-flagged, next status offset).
+/// Status `sts` at `at` in a transfer of `len` bytes: (data offset, length without the FCS, chip-flagged, next status offset).
 /// `None` when the frame runs past the transfer or is shorter than an FCS.
 pub fn frame_at(sts: u32, at: usize, len: usize) -> Option<(usize, usize, bool, usize)> {
     let flen = ((sts >> RX_STS_FL_SHIFT) & RX_STS_FL_MASK) as usize;
@@ -235,7 +214,6 @@ pub fn tx_len(len: usize, mps: usize) -> usize {
     }
 }
 
-/// The two command words of a transmitted frame of `len` bytes.
 pub fn tx_cmd(len: usize) -> [u32; 2] {
     let l = len as u32 & 0x7ff;
     [TX_CMD_A_FIRST_SEG | TX_CMD_A_LAST_SEG | l, l]
@@ -249,7 +227,6 @@ enum RxSlot {
     Held { len: u32, next: u32 },
 }
 
-/// The LAN95xx function as a NIC.
 pub struct Smsc95xx<'q, M: Memory, C: Clock> {
     mem: M,
     clock: C,
@@ -267,7 +244,6 @@ pub struct Smsc95xx<'q, M: Memory, C: Clock> {
     mps_in: u16,
     mps_out: u16,
     region: Option<DmaBuf>,
-    /// Script position, accumulator, and the deadline of the request on the wire.
     pc: usize,
     /// Furthest operation reached. The deadline restarts only past it, so a retry keeps the first try's.
     reached: usize,
@@ -406,7 +382,6 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
         Ok(())
     }
 
-    /// Open the pipes of the claim and start the setup.
     fn open_claim(&mut self, dev: &mut dyn UsbDevice) {
         if self.state != State::Claimed {
             return;
@@ -432,7 +407,6 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
         matches!(p.sq.push(t), Push::Pushed)
     }
 
-    /// Queue the current script operation's register access, or finish the script.
     fn run(&mut self) {
         let Some(region) = self.region else { return };
         loop {
@@ -484,7 +458,6 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
         }
     }
 
-    /// The request of the current operation completed.
     fn on_step(&mut self, c: Completion) {
         if c.tag != TAG_STEP | self.pc as u32 {
             return;

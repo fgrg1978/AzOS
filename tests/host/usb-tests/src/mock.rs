@@ -1,31 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A register-level xHCI controller.
-//!
-//! What the driver sees is a register window and DMA memory; what is behind
-//! them here is a controller that does what the specification says the
-//! hardware does: it executes the command ring (Enable Slot, Address Device,
-//! Configure Endpoint, ...), keeps the output device contexts in the memory
-//! the driver gave it, walks the transfer rings by cycle bit and Link TRB,
-//! posts events into the event ring with the right cycle bit, runs the port
-//! state machine (connect, reset, enable), and talks to a tree of fake
-//! devices and hubs ([`crate::devices`]). It is strict where hardware is: a
-//! DMA address above 4 GiB on a controller without AC64, a TRB that crosses a
-//! 64 KiB boundary, a scratchpad array that does not hold what the controller
-//! asked for, contexts read at the wrong stride, a ring entry with the wrong
-//! cycle bit: each one wedges or fails the controller, the way it would
-//! hardware, and the canary for the matching driver bug turns a test red.
-//!
-//! With [`Config::noncoherent`] the controller does not snoop the CPU's
-//! caches. Each region then has a second copy, the RAM the controller reads
-//! and writes, apart from the bytes the CPU sees; `to_device` and
-//! `from_device` are what the kernel's `KMem` makes them, a write-back and
-//! drop of every 64-byte line they touch, and a line is dirty while the CPU's
-//! bytes differ from what RAM held at the line's last sync. The controller
-//! faults when it reads a line the CPU holds dirty with other bytes (it would
-//! read stale data) or writes one the CPU holds dirty (a later eviction would
-//! overwrite what it stored), and the CPU sees what the controller wrote only
-//! after `from_device`.
+//! The canary for the matching driver bug turns a test red.
 
 use std::alloc::{alloc_zeroed, Layout};
 use std::cell::{Cell, RefCell};
@@ -53,11 +29,10 @@ pub struct Config {
     pub ppc: bool,
     /// PAGESIZE register: bit n = 2^(n+12).
     pub pagesize: u32,
-    /// Microseconds a port reset takes.
     pub reset_us: u64,
     /// The firmware owns the controller at power-on (USB Legacy Support).
     pub bios_owned: bool,
-    /// The controller does not snoop the CPU's caches (see the module doc).
+    /// The controller does not snoop the CPU's caches.
     pub noncoherent: bool,
 }
 
@@ -71,9 +46,7 @@ struct Region {
     bus: u64,
     ptr: *mut u8,
     len: usize,
-    /// Non-coherent only: what RAM holds (the controller's view), and what
-    /// it held at each line's last sync (a line is dirty while the CPU's bytes
-    /// differ from that).
+    /// Non-coherent only. `ram` is what RAM holds (the controller's view). `synced` is what it held at each line's last sync. A line is dirty while the CPU's bytes differ.
     ram: Option<Box<[u8]>>,
     synced: Option<Box<[u8]>>,
 }
@@ -95,24 +68,20 @@ impl Region {
         unsafe { std::ptr::write_volatile(self.ptr.add(off), v) }
     }
 
-    /// The bytes of the line at `l` (a line offset): CPU, RAM and synced.
     fn line(&self, l: usize) -> std::ops::Range<usize> {
         l..(l + LINE).min(self.len)
     }
 
-    /// The CPU holds the line at `l` dirty.
     fn dirty(&self, l: usize) -> bool {
         let synced = self.synced.as_ref().unwrap();
         self.line(l).any(|i| self.cpu(i) != synced[i])
     }
 
-    /// The CPU holds the line at `l` dirty with bytes RAM does not have.
     fn stale_for_device(&self, l: usize) -> bool {
         let ram = self.ram.as_ref().unwrap();
         self.dirty(l) && self.line(l).any(|i| self.cpu(i) != ram[i])
     }
 
-    /// Write back (when dirty) and drop the lines of `[off, off + len)`.
     fn flush(&mut self, off: usize, len: usize) {
         let mut l = off - off % LINE;
         while l < off + len {
@@ -140,7 +109,6 @@ struct EpState {
     ep_type: u8,
     mps: u16,
     interval: u8,
-    /// The endpoint context the driver configured it with.
     ctx: [u32; 8],
 }
 
@@ -209,8 +177,7 @@ pub struct St {
     pub leaked: u32,
     /// Transfer events posted: (slot, dci, completion code).
     pub xfer_events: Vec<(u8, u8, u8)>,
-    /// The first TRB of every data transfer descriptor the controller ran:
-    /// (slot, dci, TRB words).
+    /// The first TRB of every data transfer descriptor the controller ran: (slot, dci, TRB words).
     pub td_first: Vec<(u8, u8, [u32; 4])>,
 }
 
@@ -218,8 +185,6 @@ pub struct Hw {
     pub st: RefCell<St>,
     pub now: Cell<u64>,
 }
-
-// ---- Memory and the DMA discipline ----
 
 impl St {
     fn translate(&self, bus: u64, n: usize) -> Option<*mut u8> {
@@ -232,8 +197,6 @@ impl St {
             })
     }
 
-    /// Non-coherent: a controller access to `[bus, bus + n)` that the CPU's
-    /// caches make wrong (see the module doc), as a fault.
     fn check_lines(&mut self, bus: u64, n: usize, write: bool) {
         let Some(r) = self.regions.iter().find(|r| r.ram.is_some() && bus >= r.bus && bus + n as u64 <= r.bus + r.len as u64) else {
             return;
@@ -262,8 +225,6 @@ impl St {
         self.usbsts |= 1 << 2; // HSE
     }
 
-    /// A DMA access: the controller must be able to address it, and it must be
-    /// the driver's memory.
     fn dma(&mut self, bus: u64, n: usize) -> Option<*mut u8> {
         if !self.cfg.ac64 && bus + n as u64 > 1 << 32 {
             self.fault(format!("DMA to {bus:#x} on a controller without AC64"));
@@ -308,8 +269,6 @@ impl St {
         Some([w(0), w(1), w(2), w(3)])
     }
 
-    // ---- Event ring ----
-
     fn post(&mut self, trb: [u32; 4]) {
         if self.ev_size == 0 || self.usbcmd & 1 == 0 {
             return;
@@ -349,8 +308,6 @@ impl St {
         ]);
     }
 
-    // ---- Contexts ----
-
     fn csz(&self) -> u64 {
         if self.cfg.csz64 { 64 } else { 32 }
     }
@@ -384,8 +341,6 @@ impl St {
             self.put_ctx(out, dci as u64, &c);
         }
     }
-
-    // ---- Commands ----
 
     fn find_dev(&self, root_port: usize, route: u32) -> Option<DevRef> {
         let mut cur = self.ports.get(root_port.checked_sub(1)?)?.dev.clone()?;
@@ -465,8 +420,7 @@ impl St {
                 let icc = self.ctx(param, 0);
                 let sc = self.ctx(param, 1);
                 let ep0 = self.ctx(param, 2);
-                // The input control context must add the slot and endpoint 0,
-                // and endpoint 0 must be a control endpoint with a ring.
+                // The input control context must add the slot and endpoint 0, and endpoint 0 must be a control endpoint with a ring.
                 if icc[1] & 3 != 3 || (ep0[1] >> 3) & 7 != 4 || ep0[2] & !0xf == 0 && ep0[3] == 0 {
                     return (PARAM_ERR, slot);
                 }
@@ -612,8 +566,6 @@ impl St {
         }
     }
 
-    // ---- Transfers ----
-
     fn process_ring(&mut self, slot: usize, dci: usize) {
         if self.fault.is_some() || slot >= self.slots.len() || !self.slots[slot].enabled || dci >= 32 {
             return;
@@ -638,9 +590,7 @@ impl St {
             if let Some(pos) = self.inject.iter().position(|&(s, d, _)| s == slot && d == dci) {
                 let (_, _, code) = self.inject.remove(pos);
                 if ep.ep_type == 5 {
-                    // An isochronous endpoint does not halt on an error: the
-                    // interval's descriptor completes with the code and the
-                    // ring moves on to the next.
+                    // An isochronous endpoint does not halt on an error. The interval's descriptor completes with the code and the ring moves on.
                     self.post_xfer(slot, dci, td.trbs.last().unwrap().0, code, 0);
                     let e = &mut self.slots[slot].eps[dci];
                     e.ptr = td.end_ptr;
@@ -710,7 +660,6 @@ impl St {
         let total: usize = data_trbs.iter().map(|(_, t)| (t[2] & 0x1_ffff) as usize).sum();
         let last = td.trbs.last().unwrap();
 
-        // The data this TD sends, if it is an OUT.
         let gather = |st: &mut St| -> Vec<u8> {
             let mut out = Vec::new();
             for (_, t) in &data_trbs {
@@ -722,8 +671,6 @@ impl St {
             }
             out
         };
-        // Spread `data` over the data TRBs; the TRB where it ran out, and how
-        // many of its bytes it got.
         let scatter = |st: &mut St, data: &[u8]| -> usize {
             let mut off = 0;
             for (_, t) in &data_trbs {
@@ -736,8 +683,7 @@ impl St {
             }
             off
         };
-        // Report a short transfer: an event on the TRB where the data ended, if
-        // that TRB asked for one (ISP).
+        // Report a short transfer: an event on the TRB where the data ended, if that TRB asked for one (ISP).
         let short_event = |st: &mut St, moved: usize| -> bool {
             let mut acc = 0;
             for (bus, t) in &data_trbs {
@@ -830,8 +776,6 @@ enum Exec {
     Halted,
 }
 
-// ---- Registers ----
-
 impl St {
     fn portsc(&self, i: usize) -> u32 {
         let p = &self.ports[i];
@@ -901,7 +845,7 @@ impl St {
                 }
             }
             o if o == XECP + 4 => {
-                // Enables are plain bits; the status bits (31:29) are RW1C.
+                // Enables are plain bits. The status bits (31:29) are RW1C.
                 self.legctl = (v & !(7 << 29)) | (self.legctl & !v & (7 << 29));
             }
             o if o == OP => {
@@ -981,8 +925,7 @@ impl St {
         for s in &mut self.slots {
             *s = Slot::default();
         }
-        // Every port back to its default state: disabled, and a device still
-        // connected reports its connection again.
+        // Every port goes back to disabled, and a device still connected reports its connection again.
         for p in &mut self.ports {
             p.ped = false;
             p.reset_done_at = None;
@@ -990,7 +933,6 @@ impl St {
         }
     }
 
-    /// Run/Stop set: the controller starts. It checks what it was given.
     fn start(&mut self) {
         self.usbsts &= !1;
         // Scratchpad buffers: the array in DCBAA[0] must hold every entry.
@@ -1005,7 +947,6 @@ impl St {
                 }
             }
         }
-        // Ports with something connected raise their change.
         for i in 0..self.ports.len() {
             if self.ports[i].ccs {
                 self.post_psc(i);
@@ -1026,7 +967,7 @@ impl St {
             p.pp = true;
         }
         if v & (1 << 4) != 0 && p.ccs && p.reset_done_at.is_none() {
-            p.reset_done_at = Some(u64::MAX); // armed; the clock fills in the time
+            p.reset_done_at = Some(u64::MAX); // armed, and the clock fills in the time
         }
     }
 
@@ -1100,8 +1041,6 @@ impl Hw {
         MockMem(self.clone())
     }
 
-    // ---- Test-side controls ----
-
     /// Plug `dev` into root port `port` (1-based).
     pub fn attach_root(&self, port: usize, dev: DevRef) {
         let mut st = self.st.borrow_mut();
@@ -1122,7 +1061,6 @@ impl Hw {
         st.post_psc(port - 1);
     }
 
-    /// Plug `child` into port `port` of the hub `hub`.
     pub fn hub_attach(&self, hub: &DevRef, port: usize, child: DevRef) {
         {
             let mut h = hub.borrow_mut();
@@ -1151,8 +1089,7 @@ impl Hw {
         self.kick_dev(hub);
     }
 
-    /// Raise change bits on root port `port` (a link state change, say) and
-    /// post the event, with nothing connecting or disconnecting.
+    /// Raise change bits on root port `port` and post the event, with nothing connecting or disconnecting.
     pub fn poke_port(&self, port: usize, changes: u32) {
         let mut st = self.st.borrow_mut();
         st.ports[port - 1].changes |= changes;
@@ -1164,8 +1101,7 @@ impl Hw {
         (1..st.slots.len()).find(|&i| st.slots[i].dev.as_ref().is_some_and(|d| Rc::ptr_eq(d, dev)))
     }
 
-    /// Re-run every ring of a device (new data on an IN endpoint, a hub
-    /// change, a control request it stops NAKing).
+    /// Re-run every ring of a device (new IN data, a hub change, a control request it stops NAKing).
     pub fn kick_dev(&self, dev: &DevRef) {
         if let Some(s) = self.slot_of(dev) {
             let mut st = self.st.borrow_mut();
@@ -1175,49 +1111,39 @@ impl Hw {
         }
     }
 
-    /// Queue `data` on IN endpoint `ep` of `dev` and let the controller
-    /// complete a waiting transfer with it.
     pub fn inject_in(&self, dev: &DevRef, ep: usize, data: &[u8]) {
         dev.borrow_mut().in_queue[ep].push_back(data.to_vec());
         self.kick_dev(dev);
     }
 
-    /// The next transfer on (`slot`, `dci`) fails with completion code `code`
-    /// (the endpoint halts).
     pub fn inject_error(&self, slot: usize, dci: usize, code: u8) {
         self.st.borrow_mut().inject.push((slot, dci, code));
     }
 
-    /// The next `n` commands are taken off the ring and never answered (a
-    /// controller that stopped answering).
+    /// The next `n` commands are taken off the ring and never answered (a controller that stopped answering).
     pub fn lose_commands(&self, n: u32) {
         self.st.borrow_mut().lose_commands = n;
     }
 
-    /// The next command of type `ty` is answered with `code` and does nothing.
     pub fn refuse_command(&self, ty: u8, code: u8) {
         self.st.borrow_mut().refuse.push((ty, code));
     }
 
-    /// Regions the driver gave back after its controller died.
     pub fn leaked(&self) -> u32 {
         self.st.borrow().leaked
     }
 
-    /// Is the bus address memory the driver still holds?
     pub fn mapped(&self, bus: u64) -> bool {
         self.st.borrow().translate(bus, 1).is_some()
     }
 
-    /// The controller hits a host system error: USBSTS.HSE set, and it halts
-    /// (xHCI 1.2 section 4.10.2.6).
+    /// The controller hits a host system error: USBSTS.HSE set, and it halts (xHCI 1.2 section 4.10.2.6).
     pub fn raise_hse(&self) {
         let mut st = self.st.borrow_mut();
         st.usbcmd &= !1;
         st.usbsts |= 1 << 2 | 1;
     }
 
-    /// From now on a host controller reset never completes.
     pub fn stick_hcrst(&self) {
         self.st.borrow_mut().hcrst_stuck = true;
     }
@@ -1239,7 +1165,6 @@ impl Hw {
     pub fn xfer_events(&self) -> Vec<(u8, u8, u8)> {
         self.st.borrow().xfer_events.clone()
     }
-    /// The slot context the driver last gave the controller.
     pub fn slot_ctx(&self, slot: usize) -> [u32; 8] {
         self.st.borrow().slots[slot].slot_ctx
     }
@@ -1254,11 +1179,9 @@ impl Hw {
         let e = self.st.borrow().slots[slot].eps[dci];
         (e.ep_type, e.mps, e.interval, e.state)
     }
-    /// The endpoint context words the driver configured an endpoint with.
     pub fn ep_ctx(&self, slot: usize, dci: usize) -> [u32; 8] {
         self.st.borrow().slots[slot].eps[dci].ctx
     }
-    /// The first TRB of every data descriptor run on (`slot`, `dci`).
     pub fn first_trbs(&self, slot: usize, dci: usize) -> Vec<[u32; 4]> {
         let st = self.st.borrow();
         st.td_first.iter().filter(|(s, d, _)| *s as usize == slot && *d as usize == dci).map(|x| x.2).collect()
@@ -1274,8 +1197,6 @@ impl Hw {
         (st.legsup, st.legctl)
     }
 }
-
-// ---- The three traits ----
 
 pub struct MockRegs(Rc<Hw>);
 pub struct MockClock(Rc<Hw>);
@@ -1339,8 +1260,7 @@ impl Memory for MockMem {
         if ptr.is_null() {
             return None;
         }
-        // A request with a 32-bit limit gets low bus addresses; one without,
-        // addresses above 4 GiB, so an addressing bug cannot hide.
+        // A request with a 32-bit limit gets low bus addresses. One without gets addresses above 4 GiB, so an addressing bug cannot hide.
         let bus = if mask <= 0xffff_ffff {
             let b = st.next_low.next_multiple_of(align as u64);
             st.next_low = b + len as u64;
@@ -1355,9 +1275,7 @@ impl Memory for MockMem {
         }
         let mut r = Region { bus, ptr, len, ram: None, synced: None };
         if st.cfg.noncoherent {
-            // RAM still holds what was there and the CPU's zeroes sit dirty
-            // in its cache, until the region is written back and dropped
-            // whole, as the kernel's `KMem::alloc_region` does.
+            // RAM still holds what was there and the CPU's zeroes sit dirty in its cache, until the region is written back and dropped whole, as the kernel's `KMem::alloc_region` does.
             r.ram = Some(vec![STALE; len].into_boxed_slice());
             r.synced = Some(vec![STALE; len].into_boxed_slice());
             r.flush(0, len);
@@ -1393,8 +1311,7 @@ impl Memory for MockMem {
 }
 
 impl MockMem {
-    /// Both directions are a flush, as `KMem` makes them (`Bidirectional`);
-    /// nothing for a coherent controller.
+    /// Both directions are a flush, as `KMem` makes them (`Bidirectional`). Nothing for a coherent controller.
     fn sync(&self, cpu: *const u8, len: usize) {
         let mut st = self.0.st.borrow_mut();
         let Some(r) = st.regions.iter_mut().find(|r| r.ram.is_some() && cpu >= r.ptr as *const u8 && (cpu as usize) + len <= r.ptr as usize + r.len) else {

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The world around the gateway: a model of the kernel (decision journal,
-//! warrants, the refusal switch), the service endpoint it calls, and the
-//! router that speaks to it.
+//! warrants, the refusal switch), the service it calls, and the router.
 
 use crate::gw::{self, Config, Gw, Host, Invoked, Link, Warrant};
 use crate::route::{Export, Iface};
@@ -17,17 +16,13 @@ use azos_zenoh::transport::{
 };
 use azos_zenoh::Zid;
 
-// ── the service: a lamp with an effect ──────────────────────────────────────
-
-/// An interface with an irreversible-looking effect (`set`) and a reader
-/// (`get`), the shape of what a ROS 2 node asks the gateway for.
+/// Irreversible-looking `set` and a reader (`get`), the shape of what a ROS 2 node asks the gateway for.
 #[azos_interface(id = 0x4C41_4D50, level = 1, words = 4)]
 pub trait Lamp {
     /// Set the level; the reply is the level before.
     #[once_only]
     #[on_failure(safe_state)]
     fn set(&mut self, level: u32) -> u32;
-    /// The level.
     #[idempotent]
     fn get(&self) -> u32;
 }
@@ -51,7 +46,6 @@ impl Lamp for LampState {
 pub const LAMP_COPY: Iface = Iface { id: LampIdl::ID, level: LampIdl::LEVEL, ops: &LampIdl::OPS };
 pub static LAMP: Iface = LAMP_COPY;
 
-/// The decisions the model holds, as a `Source`.
 pub struct Held(pub Vec<ProvenanceRecord>);
 
 impl Source for Held {
@@ -74,8 +68,6 @@ impl Source for Held {
     }
 }
 
-// ── the kernel ───────────────────────────────────────────────────────────────
-
 /// The subject the model writes the gateway's refusals under (its task id).
 pub const ME: u32 = 7;
 /// The subject of a derive record: the gateway's Domain, not its task id.
@@ -97,8 +89,7 @@ pub struct Kernel {
     pub warrants: Vec<Warrant>,
     pub invokes: u32,
     pub decisions_calls: u32,
-    /// Records of other tasks (a refusal, a derive of their own), written while
-    /// the op runs.
+    /// Other tasks' records (a refusal, a derive of their own), written while the op runs.
     pub foreign_during_op: bool,
     /// Another task's derive, written between the gateway's mark and its own derive.
     pub foreign_derive_first: bool,
@@ -125,12 +116,10 @@ impl Kernel {
         }
     }
 
-    /// Write a decision record the way the kernel does; its id.
     pub fn record(&mut self, rule: Rule, verdict: Verdict, subject: u32) -> u64 {
         self.record_n(rule, verdict, subject, [self.next, 0, 0])
     }
 
-    /// [`record`](Self::record) with its three numbers.
     pub fn record_n(&mut self, rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -> u64 {
         let mut p = ProvenanceRecord::new(rule as u8, verdict as u8, subject, n);
         p.seq = self.next;
@@ -159,13 +148,10 @@ impl Host for Kernel {
         self.invokes += 1;
         self.warrants.push(*w);
         if !self.grant {
-            // The kernel refuses the warrant and writes the refusal; nothing is
-            // minted and nothing reaches the server.
             self.record(Rule::CapDenial, Verdict::Deny, ME);
             return Invoked { result: Err(-1), expiry_ns: 0 };
         }
-        // The warrant is minted: the derive record is the Domain's, and its
-        // third number is the expiry the gateway asked for.
+        // The derive record is the Domain's; its third number is the expiry the gateway asked for.
         let expiry_ns = self.now + w.life_ns;
         if self.foreign_derive_first {
             self.record_n(Rule::CapDerive, Verdict::Admit, DOMAIN + 2, [0, 0, expiry_ns + 7]);
@@ -197,8 +183,6 @@ impl Host for Kernel {
     }
 }
 
-// ── the link ─────────────────────────────────────────────────────────────────
-
 /// What the gateway wrote: one entry per link write, the stream prefix off.
 #[derive(Default)]
 pub struct Wire {
@@ -224,8 +208,6 @@ impl Wire {
     }
 }
 
-/// The network messages of every FRAME in `batches`, each re-encoded to bytes
-/// and decoded again where the test looks at them (`with_nets`).
 pub fn with_nets<R>(batches: &[Vec<u8>], f: impl FnOnce(&[NetworkMsg<'_>]) -> R) -> R {
     let mut all = Vec::new();
     for b in batches {
@@ -240,13 +222,10 @@ pub fn with_nets<R>(batches: &[Vec<u8>], f: impl FnOnce(&[NetworkMsg<'_>]) -> R)
     f(&all)
 }
 
-// ── the router ───────────────────────────────────────────────────────────────
-
 pub fn zid(b: u8) -> Zid {
     Zid::new(&[b; 8]).unwrap()
 }
 
-/// Our ZenohID.
 pub const MINE: [u8; 16] = [
     0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
 ];
@@ -273,14 +252,12 @@ fn stream(batch: &[u8]) -> Vec<u8> {
     v
 }
 
-/// The bytes of one transport message, stream-framed.
 pub fn router_msg(m: &Msg<'_>) -> Vec<u8> {
     let mut w = Writer::new();
     m.encode(&mut w).unwrap();
     stream(w.as_slice())
 }
 
-/// The bytes of one FRAME carrying `msgs`, stream-framed.
 pub fn router_frame(sn: u64, msgs: &[NetworkMsg<'_>]) -> Vec<u8> {
     let mut w = Writer::new();
     encode_frame(&mut w, true, sn, None, msgs).unwrap();
@@ -319,7 +296,6 @@ pub fn up() -> (Gw, Kernel, Wire) {
     up_with(config(), lamp_exports())
 }
 
-/// Decode a gateway write's first message as the transport message it is.
 pub fn first_transport(batch: &[u8]) -> Msg<'_> {
     decode_batch(batch).next().unwrap().unwrap()
 }

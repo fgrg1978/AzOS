@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Authentication: the logins of the topology view, the signature, and what the
-//! server does with a login it will not take.
+//! Logins from the topology view, the signature, and a login the server will not take.
 
 use crate::auth::*;
 use crate::harness::*;
 use crate::server::{Report, Rule, Verdict};
 use crate::wire::*;
 
-/// The view's entries are the signed topology's: a user name and its key,
-/// one entry per key.
 #[test]
 fn the_logins_are_read_from_the_topology_view() {
     let mut p = Parsed::default();
@@ -22,12 +19,10 @@ fn the_logins_are_read_from_the_topology_view() {
         got,
         vec![(&b"alice"[..], pubkey(&user_seed())), (&b"alice"[..], pubkey(&[9u8; 32])), (&b"bob"[..], pubkey(&other_seed()))]
     );
-    // Nothing declared: nobody can log in.
     assert_eq!(Parsed::default().keys.len(), 0);
 }
 
-/// **Canary.** Accept an entry the view cannot have written and a key the
-/// topology never listed would be read in.
+/// **Canary.** Accept an entry the view cannot have written and a key the topology never listed would be read in.
 #[test]
 fn an_entry_that_is_not_a_login_is_skipped() {
     let mut p = Parsed::default();
@@ -42,8 +37,6 @@ fn an_entry_that_is_not_a_login_is_skipped() {
     assert_eq!(p.skipped, 4);
 }
 
-/// A key logs in as the user it is listed under and as no other: with the
-/// right key and another name the server answers as for an unknown key.
 #[test]
 fn a_key_logs_in_only_as_its_own_user() {
     let cfg = config();
@@ -59,7 +52,6 @@ fn a_key_logs_in_only_as_its_own_user() {
     let r = refused(&env);
     assert_eq!(r.len(), 2);
     assert_eq!((r[0].why, &r[0].subject[..]), ("key is not authorized", &b"admin"[..]));
-    // The same key under its own name is let in.
     cl.auth_publickey(b"root", &user_seed(), true);
     exchange(&mut cl, &mut srv, &mut env);
     cl.take_type(MSG_USERAUTH_SUCCESS);
@@ -82,8 +74,6 @@ fn key_blob_must_be_exactly_a_key() {
     other.string(b"ssh-rsa").string(&pk);
     assert_eq!(key_of_blob(&other.buf), None);
 }
-
-// ── On a connection ─────────────────────────────────────────────────────────
 
 fn refused(env: &TestEnv) -> Vec<&crate::server::Decision> {
     env.decisions.iter().filter(|d| d.rule == Rule::Login && d.verdict == Verdict::Refuse).collect()
@@ -155,8 +145,7 @@ fn an_unknown_key_is_refused_and_recorded_with_its_fingerprint() {
     assert_eq!(r[0].why, "key is not authorized");
     assert_eq!(r[0].subject, b"mallory");
     assert_eq!(r[0].key, Some(pubkey(&other_seed())));
-    // The unsigned query is no record of the kernel's (any client repeats it
-    // for nothing); the signed attempt is, a wrong secret.
+    // The unsigned query is no record of the kernel's; the signed attempt is, a wrong secret.
     assert_eq!(
         (r[0].report.clone(), r[1].report.clone()),
         (None, Some(Report { reason: 1, attempt: 0, user: b"mallory".to_vec() }))
@@ -171,8 +160,6 @@ fn a_listed_key_with_someone_elses_signature_is_refused() {
     let cfg = config();
     let mut env = TestEnv::default();
     let (mut srv, mut cl) = at_service(&cfg, &mut env);
-    // The request names the authorized key but is signed by another secret:
-    // build it by hand.
     let pk = pubkey(&user_seed());
     let mut blob = Writer::default();
     blob.string(b"ssh-ed25519").string(&pk);
@@ -197,8 +184,7 @@ fn a_listed_key_with_someone_elses_signature_is_refused() {
 fn the_signature_covers_the_session_the_user_and_the_service() {
     let cfg = config();
     let mut env = TestEnv::default();
-    // Signed over another session id: a signature lifted from another
-    // connection does not log in here.
+    // Signed over another session id: a signature lifted from another connection does not log in here.
     let (mut srv, mut cl) = at_service(&cfg, &mut env);
     cl.auth_publickey_for(b"root", b"ssh-connection", &user_seed(), true, &[0u8; 32]);
     exchange(&mut cl, &mut srv, &mut env);
@@ -221,7 +207,6 @@ fn the_signature_covers_the_session_the_user_and_the_service() {
     exchange(&mut cl, &mut srv, &mut env);
     cl.take_type(MSG_USERAUTH_FAILURE);
     assert!(!srv.is_authenticated());
-    // And with the right everything, it logs in.
     cl.auth_publickey(b"root", &user_seed(), true);
     exchange(&mut cl, &mut srv, &mut env);
     cl.take_type(MSG_USERAUTH_SUCCESS);
@@ -249,9 +234,6 @@ fn password_request(user: &[u8], len: usize, change: bool) -> Vec<u8> {
     w.buf
 }
 
-/// The length of a password changes nothing: a `password` request, for the one configured user and for an
-/// unknown one, with or without the change-password form, is refused as an unoffered method, never logs in,
-/// and is not a `publickey` request (so no signature is verified for it).
 /// **Canary.** Make `Method::Other` mark the connection authenticated and every length here goes red.
 #[test]
 fn a_password_request_is_refused_whatever_its_length() {
@@ -273,8 +255,6 @@ fn a_password_request_is_refused_whatever_its_length() {
     }
 }
 
-/// Past the packet limit the password never reaches the method parser: the transport cannot frame it, and the
-/// parser, handed it anyway, calls it a method that is not offered.
 #[test]
 fn an_oversized_password_is_not_framed_and_parses_as_no_method() {
     let big = password_request(b"root", 64 * 1024, false);
@@ -388,11 +368,6 @@ fn a_server_with_no_authorized_key_lets_nobody_in() {
     assert_eq!(refused(&env)[0].why, "key is not authorized");
 }
 
-/// With `Config::aggregate_probes` an unsigned query for a key that is not
-/// authorized is counted by the host (`Env::probe_refused`) and is no decision
-/// of its own: a client repeating it cannot write a record each time. The
-/// server still answers each one, and a signed attempt is still a decision.
-///
 /// **Canary.** `sshd-probe-canary`: every query is a decision again.
 #[test]
 fn unsigned_key_queries_are_counted_not_recorded_one_by_one() {
@@ -430,9 +405,6 @@ fn unsigned_key_queries_are_one_decision_each_when_they_are_not_aggregated() {
     assert!(env.probes.is_empty());
 }
 
-/// A login the kernel refuses to record is not let in: no success message, no
-/// session event, the connection ends.
-///
 /// **Canary.** `sshd-admit-canary`: the server lets the client in anyway.
 #[test]
 fn a_login_the_kernel_refused_to_record_is_not_let_in() {

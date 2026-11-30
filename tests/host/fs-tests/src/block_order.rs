@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Flush and FUA ordering, per request. The device here takes the one block
-//! request and models a volatile write cache: a write without FUA is lost in a
-//! power cut unless a flush (a flush request, or the PREFLUSH of a later
-//! write) came after it; a FUA write is stable when it completes and orders
-//! nothing before it. The disk is cut after every request, with any of the
-//! not-yet-flushed writes kept (none, all, each alone, all but one).
-//!
-//! * the write-back cache's epoch rule (`bcache.rs`): a block of a later epoch
-//!   never reaches the medium before every block of the earlier ones is
-//!   stable;
-//! * an azvol commit (data, barrier, superblock, barrier): every cut mounts
-//!   clean and shows the old file or the new one, never a mix.
-//!
-//! Wired into the suite by `mod block_order;` in `src/lib.rs`.
+//! Volatile write cache: a write without FUA is lost in a power cut unless a flush came after it, either a flush request or the PREFLUSH of a later write.
+//! A FUA write is stable when it completes and orders nothing before it.
 
 #![cfg(test)]
 
@@ -85,8 +73,7 @@ impl BlockDev for Disk {
     }
 }
 
-/// The disk a power cut before request `cut` leaves, with `keep(i)` saying
-/// which of the writes not covered by a flush (the `i`-th request) landed.
+/// Power cut before request `cut`. `keep(i)` says whether unflushed write `i` landed.
 fn cut_image(base: &[u8], log: &[Rq], cut: usize, keep: &dyn Fn(usize) -> bool) -> Vec<u8> {
     let mut img = base.to_vec();
     let mut volatile: Vec<usize> = Vec::new();
@@ -115,7 +102,6 @@ fn cut_image(base: &[u8], log: &[Rq], cut: usize, keep: &dyn Fn(usize) -> bool) 
     img
 }
 
-/// Every cut, under the fates of the unflushed writes; `check` sees each disk.
 fn sweep(base: &[u8], log: &[Rq], mut check: impl FnMut(usize, &str, &[u8])) {
     for cut in 0..=log.len() {
         let writes: Vec<usize> = (0..cut).filter(|&i| matches!(log[i], Rq::Write { .. })).collect();
@@ -135,12 +121,8 @@ fn sector_of(img: &[u8], sector: usize) -> &[u8] {
     &img[sector * SECTOR..(sector + 1) * SECTOR]
 }
 
-/// **The epoch rule, per request.** Block `A` is written in epoch 1, `B` in
-/// epoch 2 (after a barrier); the sync writes them back. In no cut may `B` be
-/// on the medium while `A` is not: the write of `B` carries `FLAG_PREFLUSH`.
-///
-/// **Canary.** `write_line` in `bcache.rs` sends `flags = 0` always: the write
-/// of `B` has no flush ahead of it, a cut keeps it and loses `A`, red.
+/// Block `A` is epoch 1 and `B` is epoch 2, after a barrier. No cut may leave `B` stable without `A`: the write of `B` carries `FLAG_PREFLUSH`.
+/// **Canary.** `write_line` in `bcache.rs` sends `flags = 0` always: the write of `B` has no flush ahead of it, a cut keeps it and loses `A`, red.
 #[test]
 fn a_later_epoch_is_never_stable_before_an_earlier_one() {
     let mut dev = Disk::new(64);
@@ -165,8 +147,6 @@ fn a_later_epoch_is_never_stable_before_an_earlier_one() {
     assert!(seen_b > 0, "some cut keeps B");
 }
 
-/// A write with FUA is stable when it completes and orders nothing before it;
-/// PREFLUSH | FUA does both. The model the other rows rest on.
 #[test]
 fn fua_is_stable_alone_and_with_preflush_stable_after_everything() {
     let mut d = Disk::new(8);
@@ -211,13 +191,7 @@ fn read_file(v: &mut Volume<Disk>, ino: u64) -> Vec<u8> {
     out
 }
 
-/// **An azvol commit, per request.** A file is rewritten and committed (data,
-/// barrier, superblock as a FUA write): every cut mounts, checks clean, and shows
-/// the old content or the new, never a mix.
-///
-/// **Canary.** `Blocks::barrier` in `azvol/dev.rs` answers `Ok(())` without
-/// sending the flush: the superblock can be stable while the data it names is
-/// not, a cut keeps the one and loses the other, red.
+/// **Canary.** `Blocks::barrier` in `azvol/dev.rs` answers `Ok(())` without sending the flush: the superblock can be stable while the data it names is not, a cut keeps the one and loses the other, red.
 #[test]
 fn an_azvol_commit_is_old_or_new_at_every_cut_of_every_request() {
     let (old, new) = (bytes(1, 3 * BLOCK_SIZE + 100), bytes(9, 3 * BLOCK_SIZE + 100));
@@ -232,8 +206,6 @@ fn an_azvol_commit_is_old_or_new_at_every_cut_of_every_request() {
     v.write(f, 0, &new).unwrap();
     v.commit().unwrap();
     let log = v.device().log.clone();
-    // The data barrier, and the superblock as the durability table's
-    // `MetaCommit` row has it on this FUA device: one FUA write.
     assert!(log.iter().any(|r| matches!(r, Rq::Flush)), "data barrier");
     assert!(log.iter().any(|r| matches!(r, Rq::Write { fua: true, .. })), "the superblock is a FUA write");
     let (mut olds, mut news) = (0, 0);
@@ -255,12 +227,8 @@ fn an_azvol_commit_is_old_or_new_at_every_cut_of_every_request() {
     assert!(olds > 0 && news > 0, "the sweep sees both states");
 }
 
-/// **The `FLAG_PREFLUSH` contract on a device that cannot flush.** `Unsupported`
-/// (no volatile cache): the write goes, a plain flush request is an error. Any
-/// other failure: the write is not made and the cache gets `PreFlush`.
-///
-/// **Canary.** The device fails the preflush write on `Unsupported`, or writes
-/// despite an `Io` flush: one of the two halves goes red.
+/// `Unsupported` (no volatile cache): the write proceeds and a flush request is an error. Any other failure: the write is not made and the cache gets `PreFlush`.
+/// **Canary.** The device fails the preflush write on `Unsupported`, or writes despite an `Io` flush: one of the two halves goes red.
 #[test]
 fn a_preflush_write_on_a_device_that_cannot_flush_follows_the_contract() {
     let epochs = |dev: &mut Disk| {

@@ -23,7 +23,6 @@ fn transition_table() {
             assert_eq!(transition_allowed(a, b), want, "{a:?} -> {b:?}");
         }
     }
-    // The two that matter most: no skipping up, no leaving BOOT sideways.
     assert!(!transition_allowed(Init, SafeOp));
     assert!(!transition_allowed(PreOp, Op));
     assert!(!transition_allowed(Boot, PreOp));
@@ -69,8 +68,7 @@ fn enumerate_then_bring_every_slave_to_op() {
     for i in 0..3u16 {
         let mut b = Bringup::new(0x1000 + i, Op, &sms, &fmmus, 10).unwrap();
         let frames = h.run(&mut b).unwrap();
-        // INIT is where it starts: write + 1 poll. PRE-OP, SAFE-OP, OP: write +
-        // 2 stale polls + 1 that shows the state; 4 SM + 2 FMMU writes between.
+        // INIT is where it starts: write + 1 poll. PRE-OP, SAFE-OP, OP: write + 2 stale polls + 1 that shows the state. 4 SM + 2 FMMU writes between.
         assert_eq!(frames, 2 + 4 + 6 + 4 + 4);
     }
     for s in &h.bus.slaves {

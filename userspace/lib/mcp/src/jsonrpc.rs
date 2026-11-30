@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! JSON-RPC 2.0, as MCP uses it.
-//!
-//! [`decode`] turns the text of one transport message into [`Incoming`]: one
-//! [`Message`] or a batch. Whatever is wrong with the input comes back as an
-//! [`ErrorResponse`] that is already the reply to send (Parse error for text
-//! that is not JSON, Invalid Request for JSON that is not a request), so the
-//! caller never builds an error by hand for malformed input.
-//!
-//! * `id` is an integer or a string. `null` is refused in a request (MCP
-//!   forbids it) and a fraction is not an id.
-//! * `params`, when present, is an array or an object.
-//! * A batch is answered by a batch of the replies to its requests, in any
-//!   order, with no reply for notifications; if every member was a
-//!   notification there is no reply at all. An empty batch is Invalid Request.
-//!   Each member that is not a valid message gets its own error in the batch.
+//! JSON-RPC 2.0, as MCP uses it. Malformed input comes back as an [`ErrorResponse`] that is already the reply to send.
+//! A request `id` is an integer or a string: `null` is refused (MCP forbids it) and a fraction is not an id.
 
 use crate::json::{ParseError, Value};
 use alloc::string::String;
@@ -26,7 +13,6 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 pub const INTERNAL_ERROR: i64 = -32603;
 
-/// The `id` of a request and of its response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Id {
     Num(i64),
@@ -50,7 +36,6 @@ impl Id {
     }
 }
 
-/// The `error` object of a failed response.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RpcError {
     pub code: i64,
@@ -85,7 +70,6 @@ impl RpcError {
     }
 }
 
-/// A call that expects a response.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     pub id: Id,
@@ -93,22 +77,19 @@ pub struct Request {
     pub params: Option<Value>,
 }
 
-/// A call that expects none.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notification {
     pub method: String,
     pub params: Option<Value>,
 }
 
-/// A successful response.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Response {
     pub id: Id,
     pub result: Value,
 }
 
-/// A failed response. `id` is `None` (`null` on the wire) when the request's
-/// id could not be read.
+/// A failed response. `id` is `None` (`null` on the wire) when the request's id could not be read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ErrorResponse {
     pub id: Option<Id>,
@@ -140,7 +121,6 @@ impl Message {
         Message::Error(ErrorResponse { id, error })
     }
 
-    /// The message as a JSON value.
     pub fn to_value(&self) -> Value {
         let ver = || (String::from("jsonrpc"), Value::str("2.0"));
         let mut m = alloc::vec![ver()];
@@ -175,7 +155,6 @@ impl Message {
     }
 }
 
-/// The text of a batch of messages (the replies to a batch).
 pub fn encode_batch(msgs: &[Message]) -> String {
     Value::Array(msgs.iter().map(Message::to_value).collect()).to_json()
 }
@@ -183,7 +162,6 @@ pub fn encode_batch(msgs: &[Message]) -> String {
 /// A message, or the reply to send because it is not one.
 pub type Item = Result<Message, ErrorResponse>;
 
-/// What one transport message holds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Incoming {
     Single(Item),
@@ -225,7 +203,6 @@ pub fn decode(text: &str) -> Result<Incoming, ErrorResponse> {
     }
 }
 
-/// Read one message out of a JSON value.
 pub fn message_from_value(v: &Value) -> Item {
     let Value::Object(_) = v else {
         return Err(invalid(None, "a message is an object"));

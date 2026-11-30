@@ -1,38 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A simulated link between two endpoints: what the send window delivers per
-//! round trip, and a lost segment recovered end to end.
-//!
-//! **The two ends.** In the stack-to-stack runs both are this stack, in its
-//! one connection table: an active open from `PORT_A` and a passive one on
-//! `PORT_B`, both addressed to `PEER_IP`. Nothing uses `ip::send`'s loopback,
-//! which is only for our own address; every segment leaves as a frame through
-//! the real `ip.rs`, is taken off the recorded wire here, held for the link's
-//! delay, and handed to `handle_checked` as if the peer had sent it. The TCP
-//! checksum's pseudo-header is a sum of both addresses, so reversing them
-//! leaves it valid.
-//!
-//! In the model runs the receiver is not this stack but a model: it
-//! reassembles without limit and acknowledges every segment with SACK blocks,
-//! the way Linux does less delayed ACKs and timestamps. That measures the
-//! sender without this stack's own out-of-order queue (four slots of one MSS
-//! each) in the way.
-//!
-//! **The numbers** are bytes delivered in order to the receiving application
-//! per simulated round trip. The link has a fixed delay and, where stated, a
-//! bottleneck rate with a drop-tail queue; no jitter, no reordering. The clock
-//! is the test clock. None of this is a wire figure.
-//!
-//! **Loss** is drawn over the data segments the sender puts on the wire, new
-//! or resent, before the bottleneck. The default is pseudo-random: each
-//! segment is lost independently from a splitmix64 stream, one run per seed in
-//! `LOSS_SEEDS`, reported per seed and as mean, min and max. A periodic
-//! pattern (every n-th segment) is kept as a secondary row: it never clusters
-//! and it halves a flow at fixed intervals, so it measures one loss pattern,
-//! not a loss rate.
-//!
-//! Only API that predates the send window is used here, so the same file runs
-//! against the previous `tcp.rs` for a before/after comparison.
+//! Nothing uses `ip::send`'s loopback, which is only for our own address. Segments leave through `ip.rs` and return through `handle_checked`. The checksum sums both addresses, so reversing them stays valid.
+//! The model receiver SACKs every segment and is not limited by this stack's out-of-order queue (four slots of one MSS).
+//! Loss hits data segments, new or resent, before the bottleneck.
 
 use super::tcp_rx::{begin, OUR_IP, PEER_IP};
 use super::{tcp, wire};
@@ -49,16 +19,11 @@ const RTO_MIN: u64 = 200 * TICKS_PER_MS;
 const PORT_A: u16 = 47000;
 const PORT_B: u16 = 7990;
 
-/// How often the simulation calls `tcp_tick`.
 const TICK: u64 = 5 * TICKS_PER_MS;
 
-/// The seeds of the random-loss runs: each is one run, and the table reports
-/// every one and their mean, min and max.
 const LOSS_SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
-/// A seeded pseudo-random stream, splitmix64 (Steele, Lea and Flood, 2014):
-/// the same seed gives the same draws on every host, with no dependency.
-/// Shared with `tcp_rto_estimate` and `tcp_two_flow`.
+/// splitmix64 (Steele, Lea and Flood, 2014): one seed, the same draws on every host.
 pub(crate) struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -80,18 +45,15 @@ impl SplitMix64 {
     }
 }
 
-/// Mean, min and max of `v`.
 pub(crate) fn spread(v: &[u64]) -> (f64, u64, u64) {
     let mean = v.iter().sum::<u64>() as f64 / v.len().max(1) as f64;
     (mean, v.iter().copied().min().unwrap_or(0), v.iter().copied().max().unwrap_or(0))
 }
 
-/// Byte `off` of the stream the sender offers.
 fn pattern(off: u64) -> u8 {
     (off % 251) as u8
 }
 
-/// The TCP segment in a recorded Ethernet frame.
 fn tcp_of(f: &[u8]) -> Option<Vec<u8>> {
     if f.len() < 34 || u16::from_be_bytes([f[12], f[13]]) != 0x0800 || f[14 + 9] != 6 {
         return None;
@@ -101,7 +63,6 @@ fn tcp_of(f: &[u8]) -> Option<Vec<u8>> {
     Some(f[14 + ihl..end].to_vec())
 }
 
-/// Everything the stack sent since the last call.
 fn take_segments() -> Vec<Vec<u8>> {
     let frames = std::mem::take(&mut *crate::raw::FRAMES.lock().unwrap());
     frames.iter().filter_map(|f| tcp_of(f)).collect()
@@ -119,8 +80,6 @@ fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
-/// The acknowledgement number and SACK blocks of a segment carrying a SACK
-/// option; `None` for one without.
 fn sack_of(s: &[u8]) -> Option<(u32, Vec<(u32, u32)>)> {
     let end = (((s[12] >> 4) as usize) * 4).min(s.len());
     let mut i = 20;
@@ -144,9 +103,7 @@ fn sack_of(s: &[u8]) -> Option<(u32, Vec<(u32, u32)>)> {
     None
 }
 
-/// One direction of the link: an optional bottleneck with a drop-tail queue,
-/// then a fixed delay. Arrival order is send order. Shared with
-/// `tcp_two_flow`.
+/// Drop-tail bottleneck, then a fixed delay. Arrival order is send order.
 pub(crate) struct Pipe {
     delay: u64,
     /// Serialisation time per byte at the bottleneck; 0 for none.
@@ -190,8 +147,7 @@ impl Pipe {
     }
 }
 
-/// A receiver that holds everything, acknowledges every segment, and SACKs
-/// what it holds with the most recent range first (RFC 2018 §4).
+/// SACKs what it holds, most recent range first (RFC 2018 §4).
 struct Model {
     iss: u32,
     base: u32,
@@ -294,17 +250,12 @@ enum Receiver {
     Model,
 }
 
-/// Which of the data segments the sender puts on the wire, new or resent, are
-/// lost.
+/// Data segments the sender puts on the wire, new or resent.
 #[derive(Clone, Copy)]
 enum Loss {
     None,
-    /// Each one independently, with probability `ppm` in a million, drawn from
-    /// a `SplitMix64` seeded with `seed`.
     Random { ppm: u64, seed: u64 },
-    /// Every `n`-th one.
     Periodic(usize),
-    /// Exactly the ones a test names, by index.
     Script(fn(usize) -> bool),
 }
 
@@ -315,29 +266,23 @@ struct Scenario {
     mbps: u64,
     queue: usize,
     loss: Loss,
-    /// Round trips to run once established.
     rtts: u64,
-    /// Stop offering after this many bytes.
     limit: u64,
 }
 
 #[derive(Debug)]
 struct Report {
     delivered: u64,
-    /// SACK-bearing ACKs from this stack's receiver that left out bytes an
-    /// earlier block had reported and the cumulative ACK had not yet passed:
-    /// reneging, seen from the wire.
+    /// Reneging, seen from the wire: a SACK from this stack's receiver left out bytes an earlier block reported and the cumulative ACK had not yet passed.
     reneged: usize,
     data_frames: usize,
-    /// Segments from the receiving side with no payload: its ACKs (N6).
     pure_acks: usize,
     lost: usize,
     dropped: usize,
     corrupt: bool,
     /// Ticks from established until `limit` bytes were delivered.
     done_after: Option<u64>,
-    /// Ticks from the first lost segment leaving to the first later segment
-    /// that carries its first byte again.
+    /// Ticks from the first lost segment leaving to the first later segment that carries its first byte again.
     repair_after: Option<u64>,
 }
 
@@ -456,10 +401,8 @@ fn run(sc: &Scenario) -> Report {
                 if payload_of(&s).is_empty() {
                     pure_acks += 1;
                 }
-                // The receiver's SACK option names every range it holds (four
-                // entries fit four blocks). A range reported earlier that is
-                // still above the cumulative ACK must be inside a block now.
-                // ACKs without the option (a window update) say nothing.
+                // The SACK option names every range it holds (four entries fit four blocks).
+                // A range reported earlier and still above the cumulative ACK must be inside a block now. An ACK without the option (a window update) says nothing.
                 if let Some((ack, blocks)) = sack_of(&s) {
                     let rel = |x: u32| x.wrapping_sub(ack) as i32 as i64;
                     let withdrawn = reported.iter().any(|&(a, b)| {
@@ -509,8 +452,7 @@ fn run(sc: &Scenario) -> Report {
         while let Some(s) = ba.pop_due(now) {
             tcp::handle_checked(&PEER_IP, &OUR_IP, &s);
         }
-        // What the kernel's `net_poll` does when its drain ends (N6): the
-        // ACKs this pass held leave now.
+        // What the kernel's `net_poll` does when its drain ends: the ACKs this pass held leave now.
         if tcp::TCP_DELACK_PASS_FLUSH {
             tcp::flush_held_acks(false);
         }
@@ -532,15 +474,6 @@ fn run(sc: &Scenario) -> Report {
     }
 }
 
-/// Bytes delivered per round trip, to this stack and to the model receiver,
-/// over a clean link; random loss at a 1% and a 2% mean, one run per seed in
-/// `LOSS_SEEDS` and their mean, min and max; a periodic 1-in-100 loss; and a
-/// 10 Mbit/s bottleneck with a 32-frame queue. Printed, for the record;
-/// asserted only to arrive intact.
-///
-/// The periodic 1-in-100 rows were the "1% loss" rows (5,526
-/// B/RTT to this stack, 14,585 to the model). They stay, relabelled, as the
-/// fixed point a change is compared against.
 #[test]
 fn bytes_delivered_per_round_trip() {
     const RTTS: u64 = 200;
@@ -584,30 +517,9 @@ fn bytes_delivered_per_round_trip() {
     }
 }
 
-/// N6: a bulk transfer to this stack's receiver costs at most about
-/// one pure ACK per two data segments (RFC 1122 §4.2.3.2), not one per segment
-/// plus one per `recv` as before, and the window stays as open as it was.
-///
-/// Measured on this harness, 200 RTTs of 20 ms, clean: 23,648 pure ACKs for
-/// 17,481 data frames (1.35 per frame) and 126,961 B/RTT before; 9,851 for
-/// 17,268 (0.57) and 125,406 B/RTT after. Canary: `CONFIG_TCP_DELACK_MS=0`
-/// (acknowledge every segment at once) fails the ACK bound.
-///
-/// Both bounds scale with the ring, so the fleet ring (16 KiB) row runs it
-/// too. ACKs: one per two data segments plus the window updates a draining
-/// reader sends, at most 8 per round trip (measured: 6.1 at 128 KiB, 4.4 at
-/// 16 KiB; per-segment ACKs exceed it at both: 23,648 for 17,481 frames,
-/// 2,976 for 2,192). B/RTT: the ring less one window-update step
-/// (`TCP_BUF_SIZE >> TCP_WINDOW_UPDATE_SHIFT`), the most of an opened window
-/// `recv` may hold back for a round trip. On this link every flight arrives in
-/// one instant, so a sender limited by our window settles on whatever right
-/// edge the updates of the previous round trip reached: with an initial window
-/// of 2 that was 95.7% of the ring at 128 KiB, with RFC
-/// 6928's ten it is 84.7% (111,011 B/RTT), the last 17 KiB of each drain held
-/// under the 32 KiB step and carried by the next flight's first ACK, as
-/// Linux's `tcp_cleanup_rbuf` rule would. A window-update step too coarse for
-/// the ring, TCP_WINDOW_UPDATE_SHIFT=2 at 16 KiB, delivered 70.8%, under its
-/// 75% floor.
+/// One pure ACK per two data segments (RFC 1122 §4.2.3.2), plus at most 8 window updates a round trip.
+/// The B/RTT floor is the ring less one window-update step (`TCP_BUF_SIZE >> TCP_WINDOW_UPDATE_SHIFT`).
+/// Canary: `CONFIG_TCP_DELACK_MS=0` (acknowledge every segment at once) fails the ACK bound.
 #[test]
 fn a_bulk_transfer_is_acknowledged_every_second_segment() {
     const RTTS: usize = 200;
@@ -632,15 +544,7 @@ fn a_bulk_transfer_is_acknowledged_every_second_segment() {
         "{} B/RTT under {floor}: window updates held too long", r.delivered / RTTS as u64);
 }
 
-/// One data segment in the middle of a transfer is lost. The stream must
-/// arrive complete and byte for byte, and the hole must be repaired by the
-/// duplicate ACKs of the segments behind it, not by a timeout.
-///
-/// "Not by a timeout" is measured, not inferred from the total time: with a
-/// 20 ms round trip the RTO settles at its 200 ms floor, and a stop-and-wait
-/// sender that waits it out still finishes 40 KiB well inside a second. What
-/// cannot happen before the floor is a timeout, so the first resend of the
-/// lost byte must leave sooner than that.
+/// The resend must leave before the 200 ms RTO floor. A timeout cannot fire sooner, and the total time would not show it.
 #[test]
 fn a_lost_middle_segment_is_recovered_with_the_stream_intact() {
     let _g = begin();

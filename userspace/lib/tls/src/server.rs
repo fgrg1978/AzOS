@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The server side of the same handshake: one certificate chain and its key, no
-//! client authentication.
 
 use std::io::{self, Read, Write};
 use std::sync::Arc;

@@ -1,26 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the swap file's filesystem side (Kconfig
-//! `MM_SWAP_BACKEND_FILE`): `FileSystem::{swap_resize, swap_runs}` of FAT32
-//! (the real `fat32.rs`, over the shim disk). The azvol side (the real engine
-//! over an in-memory device) and the VFS pin that keeps every other path off
-//! the file are in `azvol_mount.rs`, which owns the fixtures for them.
-//!
-//! Not here: the swap layer's side (`tests/host/mm-tests/src/swap_file.rs`) and
-//! the kernel's request splitting (`kernel/src/boot/swap.rs`).
-//!
-//! Canaries (discriminate / do not / did not compile):
-//! * `Fat32Fs::swap_resize` growing through a path that leaves the clusters as
-//!   they were (no zero fill): `a_fat32_swap_file_grows_in_zeroed_clusters_and_its_runs_cover_it` red (the
-//!   volume's free space is poisoned with 0xAA).
-//! * `fat32_trim_file` not writing the new end-of-chain, or freeing the tail before the
-//!   size: `a_fat32_shrink_keeps_the_head_frees_the_tail_and_leaves_a_sound_volume` red (free count and chain check).
-//! * `swap_runs` not joining adjacent clusters, or joining across a gap:
-//!   `a_fragmented_fat32_swap_file_reports_every_run_and_refuses_more_than_it_may` red.
-//! * (azvol: `azvol_mount.rs`, `a_failed_azvol_resize_leaves_no_transaction_open` and
-//!   `the_pinned_swap_file_answers_busy_to_every_path_that_would_move_it`.)
-//! * Does not discriminate: the `Invalid` for a `len` past the size (the swap layer never asks).
-
 #![cfg(test)]
 
 use super::{fat32, image::*, serial, vfs};
@@ -28,8 +7,7 @@ use vfs::{FileSystem as _, FsErr, InodeKey, SectorRun};
 
 const LEN_40: u64 = 40 * SECTOR as u64;
 
-/// A volume whose free space holds 0xAA: a cluster the filesystem hands a file
-/// without writing it shows up as 0xAA.
+/// Free space holds 0xAA, so a cluster handed to a file without a write still shows it.
 fn poisoned_volume() {
     let g = Geom::default();
     let mut img = build(&g);
@@ -73,8 +51,6 @@ fn raw_fill(runs: &[SectorRun], byte: u8) {
     }
 }
 
-// ── FAT32 ────────────────────────────────────────────────────────────────────
-
 #[test]
 fn a_fat32_swap_file_grows_in_zeroed_clusters_and_its_runs_cover_it() {
     let _g = serial();
@@ -95,9 +71,7 @@ fn a_fat32_swap_file_grows_in_zeroed_clusters_and_its_runs_cover_it() {
     }
     // A fresh volume hands out the clusters in order: one run.
     assert_eq!(runs.len(), 1, "{runs:?}");
-    // Asking for more than the file holds, or for a directory, is refused.
     assert_eq!(fs.swap_runs(&k, LEN_40 + 1, &mut [SectorRun::default(); 4]), Err(FsErr::Invalid));
-    // The same length again is a no-op that keeps the blocks.
     assert_eq!(fs.swap_resize(&k, LEN_40), Ok(()));
     assert_eq!(runs_of(&k, LEN_40).unwrap(), runs);
 }
@@ -110,7 +84,6 @@ fn a_fragmented_fat32_swap_file_reports_every_run_and_refuses_more_than_it_may()
     let (k, other) = (key(b"SWAPT.AZS"), key(b"OTHER.BIN"));
     fs.create(&k).unwrap();
     fs.create(&other).unwrap();
-    // The swap file and another file take turns at the free clusters.
     let mut blob = Vec::new();
     for i in 0..6u64 {
         assert_eq!(fs.swap_resize(&k, (i + 1) * 8 * SECTOR as u64), Ok(()));
@@ -121,7 +94,6 @@ fn a_fragmented_fat32_swap_file_reports_every_run_and_refuses_more_than_it_may()
     let runs = runs_of(&k, 48 * SECTOR as u64).unwrap();
     assert_eq!(runs.len(), 6, "one run per turn: {runs:?}");
     assert_eq!(runs.iter().map(|r| r.sectors).collect::<Vec<_>>(), vec![8; 6]);
-    // They are the file's order, and none overlaps the other file's clusters.
     let mut other_at = Vec::new();
     for w in runs.windows(2) {
         assert_eq!(w[1].lba, w[0].lba + 9, "a cluster of the other file lies between two runs");
@@ -132,7 +104,6 @@ fn a_fragmented_fat32_swap_file_reports_every_run_and_refuses_more_than_it_may()
     }
     // Fewer slots than runs: refused, not cut short.
     assert_eq!(fs.swap_runs(&k, 48 * SECTOR as u64, &mut [SectorRun::default(); 5]), Err(FsErr::NoSpace));
-    // A shorter prefix needs fewer.
     assert_eq!(runs_of(&k, 17 * SECTOR as u64).unwrap().len(), 3);
     assert_eq!(read_all(&other), blob);
 }
@@ -175,7 +146,6 @@ fn a_fat32_shrink_keeps_the_head_frees_the_tail_and_leaves_a_sound_volume() {
     }
     assert_eq!(read_all(&other), blob, "the other file is whole");
 
-    // Make it durable, remount, and check the chain the way the mount does.
     assert!(fat32::fat32_sync_checked().is_ok());
     super::swap_medium(fs_test_drivers::disk_image());
     assert_eq!(fat32::fat32_mount(), Ok(()));
@@ -186,13 +156,11 @@ fn a_fat32_shrink_keeps_the_head_frees_the_tail_and_leaves_a_sound_volume() {
     assert_eq!(fs.stat(&k).unwrap().size, cut);
     assert_eq!(runs_of(&k, cut).unwrap(), head);
 
-    // Growing again hands out zeros, not what the tail held before.
     assert_eq!(fs.swap_resize(&k, LEN_40), Ok(()));
     let now = read_all(&k);
     assert!(now[cut as usize..].iter().all(|&b| b == 0), "the regrown tail is zeros");
     assert_eq!(read_all(&other), blob);
 
-    // And to nothing.
     assert_eq!(fs.swap_resize(&k, 0), Ok(()));
     assert_eq!(fs.stat(&k).unwrap().size, 0);
     assert_eq!(fs.swap_runs(&k, 0, &mut []), Ok(0));
@@ -212,10 +180,8 @@ fn a_fat32_swap_file_that_cannot_grow_is_refused_and_can_still_shrink() {
     assert!(fs.swap_resize(&k, 400 * SECTOR as u64).is_err());
     let after = fs.stat(&k).unwrap().size;
     assert!(after >= 8 * SECTOR as u64, "the head is still there");
-    // The failed grow left a file the swap layer can cut back to what it had.
     assert_eq!(fs.swap_resize(&k, 8 * SECTOR as u64), Ok(()));
     assert_eq!(runs_of(&k, 8 * SECTOR as u64).unwrap().iter().map(|r| r.sectors).sum::<u32>(), 8);
-    // A name that is not a file.
     assert_eq!(fs.swap_resize(&key(b"NOSUCH.AZS"), 512), Err(FsErr::NotFound));
 }
 

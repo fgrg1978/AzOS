@@ -1,57 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! USB host wiring (Kconfig `USB_HOST`, `USB_XHCI`, `USB_DWC2`).
-//!
-//! The host itself is `azos_usb` (crates/drivers/usb), pure and host-tested
-//! against a register-level xHCI mock. This file is what only the kernel can
-//! do:
-//!
-//! - the three traits the crate reaches the machine through: [`KRegs`] (the
-//!   mapped register window), [`KMem`] (page-allocator memory under the
-//!   device's DMA limit, mapped through its `DmaDomain`, cache maintenance for
-//!   a non-coherent master) and [`KClock`] (the arch counter);
-//! - the probe the hardware bus calls for a controller it bound to the `xhci`
-//!   driver: [`attach_pci`] (a function of PCI class 0C0330, from the PCI
-//!   bring-up that owns the configuration space and the BAR window) and
-//!   [`attach_dt`] (a `generic-xhci` node, or a `snps,dwc3` one whose `dr_mode` is `host`),
-//!   and for a DesignWare USB 2.0 core (the Raspberry Pi's) [`attach_dwc2`];
-//! - the `usb` task, which calls the core's `service` every `USB_POLL_MS` (the
-//!   controller is polled: an MSI-X route is a test-week item) and prints
-//!   the hot-plug events;
-//! - the listing: the lister class driver is registered with the core, and
-//!   the introspection tree (`usb/devN`) reads its rows;
-//! - the mass-storage class driver (Kconfig `USB_STORAGE`): a stick becomes a
-//!   disk behind its own request queue (`azos_usb_msc`); the `usb`
-//!   task drives it after each turn of the core. With Kconfig
-//!   `USB_STORAGE_VOLUME` its FAT32 volume is mounted at `/usb` once it is
-//!   ready and retired when it goes ([`stick`], `azos_fs::usbvol`), and an
-//!   orderly power-off ejects it ([`storage_shutdown`]); without it a task
-//!   reads its sector 0, so the data path is exercised from the first plug;
-//! - the network class drivers (Kconfig `USB_CDC`, `USB_SMSC95XX`): a CDC-ECM
-//!   or CDC-NCM function, or an SMSC LAN95xx one (the Raspberry Pi 3 B's
-//!   Ethernet), becomes a NIC of the network device table
-//!   (`azos_usb_net`). The `usb` task drives it after each turn of the
-//!   core; when the function comes up the NIC is registered and the stack
-//!   gets an interface for it (`azos_net::net_nic_added`, and a DHCP exchange
-//!   when it is the primary one and CONFIG.INI asks for it), when it goes the
-//!   NIC is unregistered, and while frames wait the network poller is woken
-//!   (nothing else tells it: the adapter has no interrupt of its own here).
-//!   The serial function of the same class driver (CDC-ACM) becomes a port
-//!   of the `Uart` table (`azos_syscall::devices::plug_line`, [`serial`]):
-//!   offered as `uart.2` when it is ready and withdrawn when it goes. With
-//!   Kconfig `USB_CDC_CONSOLE` the kernel then holds that port itself and the
-//!   console runs over it ([`console`]).
-//! - the video class driver (Kconfig `USB_UVC`): a UVC camera becomes the
-//!   producer of the frame class's pool (`azos_syscall::frame_host::POOL`) while a reader is
-//!   attached to it, in the CSI capture task's place. The driver lives behind
-//!   a sleeping mutex that the class-driver registry takes per call and the
-//!   `usb` task takes for the turn that drives its second half; the task naps
-//!   1 ms instead of `USB_POLL_MS` while a stream runs or a step is in
-//!   flight, and prints one line per state the camera reaches.
-//!
-//! One controller is driven: the first the bus binds. A second is refused
-//! with a line (the pipe rings and the device table are the host's, not
-//! per controller yet).
+//! USB host wiring (Kconfig `USB_HOST`, `USB_XHCI`, `USB_DWC2`). The host itself is `azos_usb`.
+//! One controller is driven, the first the bus binds. The pipe rings and the device table are not per controller yet.
 
 #[cfg(feature = "usb-hc")]
 pub(crate) use host::*;
@@ -64,8 +14,7 @@ mod serial;
 #[cfg(feature = "usb-cdc-console")]
 mod console;
 
-/// The lister's rows, behind a spinlock held only for an attach, a detach or
-/// a read.
+/// Lister rows. The spinlock covers an attach, a detach, or a read.
 #[cfg(any(feature = "usb-hc", feature = "inspect"))]
 static LISTER: azos_sync::SpinLock<azos_usb::listing::Lister> =
     azos_sync::SpinLock::new(azos_usb::listing::Lister::new());
@@ -104,24 +53,16 @@ mod host {
 
     use crate::kprintln;
 
-    // ---- The three traits ----
-
     /// The controller's register window, mapped.
     pub(crate) type KRegs = azos_drvkit::Window;
 
-    /// The window at `base`: the controller's registers, mapped by the attach
-    /// before the first access; the driver's offsets come from the
-    /// controller's own capability registers.
+    /// Registers at `base`, mapped by the attach before the first access. Offsets come from the capability registers.
     fn kregs(base: usize) -> KRegs {
         // SAFETY: as the doc says.
         unsafe { azos_drvkit::Window::new(base) }
     }
 
-    /// The page allocator as [`azos_dma::alloc_below`] takes it: runs of
-    /// contiguous frames. The driver asks in its own 4 KiB pages
-    /// (`azos_usb::hw::PAGE`); the allocator counts frames of the kernel's
-    /// granule (16 or 64 KiB on aarch64 under Kconfig), so a request is
-    /// rounded up to whole frames, the same way when it is freed.
+    /// Runs of contiguous frames for [`azos_dma::alloc_below`]. The driver counts 4 KiB pages. The allocator counts the kernel granule, so a request rounds up.
     struct Pmm;
 
     fn frames(len: usize) -> usize {
@@ -150,8 +91,7 @@ mod host {
 
     impl Memory for KMem {
         fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf> {
-            // `mask` is what the controller reaches on its bus; the domain
-            // says which CPU addresses map there (a translated bus moves them).
+            // `mask` is the bus reach. The domain maps that onto CPU addresses.
             let pa = azos_dma::alloc_below(&Pmm, self.domain.cpu_limit(mask), len).ok()?;
             if pa % align as u64 != 0 {
                 azos_dma::PageSource::free(&Pmm, pa, len);
@@ -169,12 +109,7 @@ mod host {
                 }
             };
             let cpu = azos_mm::addr::phys_to_virt(pa as usize) as *mut u8;
-            // The allocator zeroed the block through the CPU's caches: on a
-            // controller that does not snoop them, RAM still holds what was
-            // there and the dirty lines could be evicted over what it writes.
-            // Written back and dropped once, whole, before it is handed out
-            // (`Memory::alloc_region` promises zeroes; a coherent domain makes
-            // this a no-op).
+            // Zeroed through the CPU caches. A controller that does not snoop them would otherwise see stale RAM, or have its writes overwritten by a dirty eviction.
             // SAFETY: `len` bytes of the direct map at `pa`, ours until freed.
             unsafe { azos_dma::cache::sync_for_device(self.domain, cpu as usize, len, Direction::Bidirectional) };
             // SAFETY: as above.
@@ -212,20 +147,14 @@ mod host {
             unsafe { azos_dma::cache::sync_for_cpu(self.domain, cpu as usize, len, Direction::Bidirectional) }
         }
 
-        /// The direct map of a class driver's buffer, where the bus address
-        /// names a physical one by arithmetic (a domain that remaps nothing,
-        /// on an identity bus or one that moves addresses by an offset:
-        /// `DmaDomain::phys_of`) and that is RAM the kernel manages: what a
-        /// DWC2 copies the partial last packet of an IN through
-        /// (`azos_usb::dwc2`). An IOMMU domain: `None`.
+        /// Direct map of a buffer whose bus address is `phys_of` arithmetic, and RAM the kernel manages. DWC2 copies a short IN through it. An IOMMU domain returns `None`.
         fn cpu_of(&self, bus: u64, len: usize) -> Option<*mut u8> {
             if len == 0 || !matches!(self.domain.kind(), DomainKind::Identity | DomainKind::Soft) {
                 return None;
             }
             let start = usize::try_from(self.domain.phys_of(bus)).ok()?;
             let end = start.checked_add(len - 1)?;
-            // The frames the bytes lie in (`frame_index` takes a frame's own,
-            // page-aligned, address: a byte address inside it is no frame).
+            // `frame_index` wants the frame's own address. A byte inside the frame is not one.
             let page = azos_arch_api::PAGE_SIZE - 1;
             azos_mm::pmm::frame_index(start & !page)?;
             azos_mm::pmm::frame_index(end & !page)?;
@@ -233,9 +162,7 @@ mod host {
         }
     }
 
-    /// The arch counter. A wait of a millisecond or more sleeps the task; a
-    /// shorter one spins (the counter is the only clock a driver has before the
-    /// scheduler exists, and a sleep before then falls back to a spin anyway).
+    /// The arch counter. A wait of a millisecond or more sleeps. A shorter one spins. Before the scheduler exists, sleep spins anyway.
     pub(crate) struct KClock;
 
     impl Clock for KClock {
@@ -254,8 +181,6 @@ mod host {
         }
     }
 
-    // ---- The host ----
-
     type Host = Usb<'static, KRegs, KMem, KClock>;
 
     pub(crate) static RINGS: [PipeRings; MAX_PIPES] = [const { PipeRings::new() }; MAX_PIPES];
@@ -269,15 +194,12 @@ mod host {
         dma: (&'static dyn DmaDomain, u64),
     }
 
-    /// The mass-storage disk, once the scheduler exists: leaked, because the
-    /// block layer holds it as a `&'static dyn HwQueue`.
+    /// Leaked. The block layer holds it as `&'static dyn HwQueue`.
     #[cfg(feature = "usb-storage")]
     type Disk = UsbDisk<'static, KMem, KClock>;
     #[cfg(feature = "usb-storage")]
     static DISK: azos_sync::SpinLock<Option<&'static Disk>> = azos_sync::SpinLock::new(None);
-    /// The USB network functions, once the scheduler exists: leaked, because
-    /// the device table holds one as a `&'static dyn NetQueue`. A CDC-ECM/NCM
-    /// function, and an SMSC LAN95xx one (the Raspberry Pi 3 B's Ethernet).
+    /// Leaked. The device table holds one as `&'static dyn NetQueue`. CDC-ECM/NCM, and the Pi 3 B's LAN95xx.
     #[cfg(feature = "usb-cdc")]
     type Nic = UsbNic<CdcNet<'static, KMem, KClock>>;
     #[cfg(feature = "usb-cdc")]
@@ -286,17 +208,14 @@ mod host {
     type SmscNic = UsbNic<Smsc95xx<'static, KMem, KClock>>;
     #[cfg(feature = "usb-smsc95xx")]
     static SMSC: azos_sync::SpinLock<Option<&'static SmscNic>> = azos_sync::SpinLock::new(None);
-    /// Which function holds the device table's one USB NIC (`register_usb`):
-    /// [`NIC_CDC`], [`NIC_SMSC`], 0 for none. The other one coming up is
-    /// told it has no number; its going down must not take the holder's away.
+    /// Which function holds the one USB NIC: [`NIC_CDC`], [`NIC_SMSC`], or 0. The other must not unregister the holder.
     #[cfg(feature = "usb-net")]
     static NIC_HOLDER: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
     #[cfg(feature = "usb-cdc")]
     const NIC_CDC: u8 = 1;
     #[cfg(feature = "usb-smsc95xx")]
     const NIC_SMSC: u8 = 2;
-    /// The USB serial function, leaked for the same reason: the `Uart` table
-    /// holds it as a `&'static dyn SerialLine`.
+    /// Leaked. The `Uart` table holds it as `&'static dyn SerialLine`.
     #[cfg(feature = "usb-cdc")]
     type Serial = UsbSerial<'static, KMem, KClock>;
     #[cfg(feature = "usb-cdc")]
@@ -304,14 +223,12 @@ mod host {
     /// The `Uart` port the serial function was offered as; 0: it is not offered.
     #[cfg(feature = "usb-cdc")]
     static SERIAL_PORT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    /// The USB camera, once the scheduler exists. The registry takes the lock
-    /// per call ([`SharedCamera`]), the `usb` task for its own turn.
+    /// The registry takes the lock per call ([`SharedCamera`]). The `usb` task takes it for its turn.
     #[cfg(feature = "usb-uvc")]
     type Camera = Uvc<'static, KMem, KClock, Pool>;
     #[cfg(feature = "usb-uvc")]
     static CAMERA: Mutex<Option<Camera>> = Mutex::new(None);
-    /// A camera is the frame source (the CSI capture task stands down), and a
-    /// stream or one of its steps is in flight (the `usb` task naps 1 ms).
+    /// A camera is the frame source, so the CSI task stands down. A stream or a step in flight makes the `usb` task nap 1 ms.
     #[cfg(feature = "usb-uvc")]
     static CAMERA_SOURCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     #[cfg(feature = "usb-uvc")]
@@ -326,15 +243,13 @@ mod host {
     #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
     static USB_TID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-    /// Held by the `usb` task for the length of a service call, which sleeps in
-    /// enumeration: a sleeping mutex, not a spinlock.
+    /// Held across a service call, which sleeps in enumeration. A sleeping mutex, not a spinlock.
     static STATE: Mutex<Option<State>> = Mutex::new(None);
     /// Refusals the console has been told about, and how many lines it gets.
     static REFUSED_SEEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     const REFUSED_LOGGED_MAX: u32 = 8;
 
-    /// The lister as the core sees it: a class driver that takes `LISTER`'s lock
-    /// per call (the registry holds it for a whole service call, which sleeps).
+    /// Class driver that takes `LISTER`'s lock per call. The registry holds that lock across a service call, which sleeps.
     struct SharedLister;
 
     impl UsbClass for SharedLister {
@@ -346,8 +261,7 @@ mod host {
         }
     }
 
-    /// The camera as the core sees it: a class driver that takes `CAMERA`'s
-    /// lock per call.
+    /// Class driver that takes `CAMERA`'s lock per call.
     #[cfg(feature = "usb-uvc")]
     struct SharedCamera;
 
@@ -376,9 +290,7 @@ mod host {
         Dwc2,
     }
 
-    /// The highest bus address a device-tree controller's DMA reaches: its
-    /// CPU-side limit (`dma-ranges`) moved by its bus's offset, the same number
-    /// on an identity bus.
+    /// Highest bus address DMA reaches: the CPU limit (`dma-ranges`) plus the bus offset. The same number on an identity bus.
     fn bus_reach(dev: &azos_drv_bus::hwbus::Device) -> u64 {
         dev.dma_mask.checked_add(dev.dma_offset).unwrap_or(u64::MAX)
     }
@@ -390,9 +302,7 @@ mod host {
             return Err(());
         }
         let (Some(producer), Some(events)) = (EVENTS.producer(), EVENTS.consumer()) else { return Err(()) };
-        // Built in the box, the controller too (`Usb::init_controller`): the core
-        // with the controller is tens of KB, and `tools/lint/stack_frames.py` holds
-        // every function that is not boot-only to 8 KiB on fleet.
+        // Built in the box (`Usb::init_controller`). The core is tens of KB, and `tools/lint/stack_frames.py` holds a non-boot function to 8 KiB.
         let mut slot = alloc::boxed::Box::<Host>::new_uninit();
         let (regs, mem) = (kregs(base), KMem { domain });
         let started = match kind {
@@ -420,8 +330,7 @@ mod host {
             kprintln!("[USB] DWC2 {}: 1 port, {} host channels, 32-bit DMA; polled every {} ms",
                 what, d.channels(), azos_limits::USB_POLL_MS);
         }
-        // The class drivers' buffers go under what the controller reaches,
-        // which may be less than the bus allows (an xHCI without AC64, a DWC2).
+        // Class-driver buffers stay under the controller's reach, which can be less than the bus (xHCI without AC64, a DWC2).
         #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
         let reach = hc.dma_mask();
         // SAFETY: the controller started: every field is written.
@@ -435,8 +344,7 @@ mod host {
         Ok(())
     }
 
-    /// The signed topology's `[usb.*]` rows as the core's admission rules; with
-    /// no verified topology there are none, and the build's default applies.
+    /// The signed topology's `[usb.*]` rows. No verified topology means no rows, and the build default applies.
     fn admission() -> azos_usb::admit::Admission {
         let mut a = azos_usb::admit::Admission::build();
         for r in azos_topology::get().map_or(&[][..], |t| t.usb_rules()) {
@@ -451,8 +359,7 @@ mod host {
         a
     }
 
-    /// Attach the xHCI function `f` the PCI bring-up found. `dma_mask` is the
-    /// hardware bus's record of how high the host bridge lets it DMA.
+    /// Attach the xHCI function `f`. `dma_mask` is how high the host bridge lets it DMA.
     #[cfg(all(feature = "pci", feature = "usb-xhci"))]
     pub(crate) fn attach_pci<C: azos_pci::ConfigSpace>(
         cfg: &mut C,
@@ -472,8 +379,7 @@ mod host {
         bring_up(bars[0], domain, dma_mask, f.bdf, Kind::Xhci)
     }
 
-    /// The device tree the firmware handed the kernel (physical address; 0:
-    /// none), kept for the one property the probes read from it.
+    /// Device tree physical address, or 0. The probes read one property from it.
     static DTB: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
     /// Remember the device tree, before the hardware bus binds anything.
@@ -481,21 +387,17 @@ mod host {
         DTB.store(dtb_ptr, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// What `f` makes of the device tree the firmware handed the kernel;
-    /// `None` for a tree that cannot be read.
+    /// What `f` makes of the device tree. `None` when the tree cannot be read.
     fn dt_blob<T>(f: impl FnOnce(&azos_soc::Fdt<'_>) -> T) -> Option<T> {
         crate::boot::dt_tree::with_tree(DTB.load(core::sync::atomic::Ordering::Relaxed), f)
     }
 
-    /// What `f` makes of the `dr_mode` property of the device-tree node at
-    /// `node` (`None` when the node has none); `None` for a tree that cannot
-    /// be read.
+    /// What `f` makes of `dr_mode` at `node` (`None` when the node has none). `None` when the tree cannot be read.
     fn dt_dr_mode<T>(node: u32, f: impl FnOnce(Option<&[u8]>) -> T) -> Option<T> {
         dt_blob(|fdt| f(fdt.prop(azos_soc::NodeId(node), "dr_mode")))
     }
 
-    /// Map a device-tree controller's window: `false` when it has none or the
-    /// mapping failed.
+    /// Map a device-tree window. `false` when it has none or the mapping failed.
     fn map_dt_window(dev: &azos_drv_bus::hwbus::Device) -> bool {
         if dev.size == 0 || !crate::boot::map_mmio_region(dev.base as usize, dev.size as usize) {
             return false;
@@ -505,12 +407,8 @@ mod host {
         true
     }
 
-    /// Attach a device-tree xHCI: a `generic-xhci` node, or a `snps,dwc3` node
-    /// whose `dr_mode` is `host`. A DWC3 in `peripheral` or `otg` mode (or
-    /// with no `dr_mode`) is a board's gadget port: it is left alone for the
-    /// gadget stack. The DWC3's PHY, clocks and resets are the board glue's
-    /// (SOC_FRAMEWORKS has no consumer yet): a controller the firmware did not
-    /// bring up fails to start here and is reported.
+    /// A `generic-xhci` node, or `snps,dwc3` with `dr_mode` `host`. Peripheral, otg, or no `dr_mode` is left for the gadget stack.
+    /// PHY, clocks and resets are the board's. A controller the firmware did not bring up fails here.
     #[cfg(feature = "usb-xhci")]
     pub(crate) fn attach_dt(dev: &azos_drv_bus::hwbus::Device) -> Result<(), azos_drv_bus::hwbus::ProbeError> {
         use azos_drv_bus::hwbus::ProbeError;
@@ -536,11 +434,8 @@ mod host {
         bring_up(dev.base as usize, domain, bus_reach(dev), dev.name.as_str(), Kind::Xhci).map_err(|_| ProbeError::Failed)
     }
 
-    /// Attach a DesignWare USB 2.0 core (`brcm,bcm2835-usb`, the Raspberry
-    /// Pi's; `brcm,bcm2708-usb`, the same core in the Pi firmware's own tree;
-    /// `snps,dwc2`) as a host, unless its `dr_mode` makes it a gadget port
-    /// (`azos_usb::dwc2::may_host`). Its PHY and clocks are the firmware's on
-    /// a Pi, which leaves them running.
+    /// A DesignWare USB 2.0 core (`brcm,bcm2835-usb`, `brcm,bcm2708-usb`, `snps,dwc2`) as a host, unless `dr_mode` makes it a gadget (`azos_usb::dwc2::may_host`).
+    /// On a Pi the firmware leaves the PHY and clocks running.
     #[cfg(feature = "usb-dwc2")]
     pub(crate) fn attach_dwc2(dev: &azos_drv_bus::hwbus::Device) -> Result<(), azos_drv_bus::hwbus::ProbeError> {
         use azos_drv_bus::hwbus::ProbeError;
@@ -568,14 +463,8 @@ mod host {
         bring_up(dev.base as usize, domain, bus_reach(dev), dev.name.as_str(), Kind::Dwc2).map_err(|_| ProbeError::Failed)
     }
 
-    /// Switch on every `power-domains` entry of the node at `node` that the
-    /// Raspberry Pi firmware provides (`raspberrypi,bcm2835-power`: the
-    /// VideoCore powers the block, `rpi_mbox::power_on`), before the device's
-    /// registers are touched: the Pi's USB host is off until then (Linux's
-    /// raspberrypi-power driver does the same through the genpd attach). An
-    /// entry of another provider is not this function's (the SoC frameworks
-    /// own those). `false`, said on the console, when the firmware cannot
-    /// power a domain the device needs.
+    /// Switch on each `power-domains` entry that `raspberrypi,bcm2835-power` provides, before the registers are touched. The Pi's USB host is off until then.
+    /// Another provider is not this function's. `false`, and said on the console, when the firmware cannot power a domain the device needs.
     // arch-only: the Raspberry Pi firmware is aarch64's.
     #[cfg(all(feature = "rpi-firmware", target_arch = "aarch64"))]
     fn rpi_power_domains_on(node: u32, what: &str) -> bool {
@@ -627,11 +516,9 @@ mod host {
         true
     }
 
-    /// Start the `usb` task, once the scheduler exists. A no-op without a
-    /// controller.
+    /// Start the `usb` task once the scheduler exists. A no-op without a controller.
     pub(crate) fn start_usb_task() {
-        // The signed topology is installed after the controller starts and
-        // before this task, which is the only place enumeration happens.
+        // The signed topology is installed after the controller starts and before this task. Enumeration happens only here.
         if let Some(st) = STATE.lock().as_mut() {
             st.usb.set_admission(admission());
         }
@@ -642,8 +529,7 @@ mod host {
         #[cfg(feature = "usb-storage")]
         {
             let msc = Msc::new(KMem { domain }, KClock, mask, &RINGS[..]);
-            // Built in the box: the disk's request queue is too big for a frame
-            // (`tools/lint/stack_frames.py`, fleet).
+            // Built in the box. The request queue is too big for a frame (`tools/lint/stack_frames.py`).
             let mut slot = alloc::boxed::Box::<Disk>::new_uninit();
             Disk::init(&mut slot, msc);
             // SAFETY: `init` wrote every field.
@@ -661,8 +547,7 @@ mod host {
             let acm = CdcAcm::new(KMem { domain }, KClock, mask, &RINGS[..]);
             let serial: &'static Serial = alloc::boxed::Box::leak(alloc::boxed::Box::new(UsbSerial::new(acm, usb_kick)));
             *SERIAL.lock_irqsave() = Some(serial);
-            // Once, before the boot seals the hooks: it does nothing until a
-            // serial function is bound to the console.
+            // Once, before the boot seals the hooks. It does nothing until a serial function is the console.
             #[cfg(feature = "usb-cdc-console")]
             azos_console::uart::set_console_tee(super::console::tee);
         }
@@ -674,8 +559,7 @@ mod host {
         }
         #[cfg(feature = "usb-uvc")]
         {
-            // The stream the CSI path would have made: its capture size and
-            // rate, and a slot of the ring for a frame.
+            // The stream the CSI path would have made: its size, its rate, and one ring slot.
             let want = Want {
                 width: azos_drv_sensor::csi::JPEG_CAP_W as u16,
                 height: azos_drv_sensor::csi::JPEG_CAP_H as u16,
@@ -693,8 +577,7 @@ mod host {
         azos_sched::task_create("usb", usb_task, 0, azos_sched::DEFAULT_PRIORITY);
     }
 
-    /// Wake the `usb` task: a class driver queued a transfer, which the core
-    /// moves to the controller on its next turn.
+    /// Wake the `usb` task. A queued transfer moves to the controller on its next turn.
     #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
     pub(crate) fn usb_kick() {
         let tid = USB_TID.load(core::sync::atomic::Ordering::Acquire);
@@ -712,8 +595,7 @@ mod host {
         }
     }
 
-    /// Until the next turn of the core is due: `USB_POLL_MS`, or sooner when
-    /// a class driver kicks the task.
+    /// Sleep until the next turn, or until a class driver kicks the task.
     fn nap() {
         #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
         {
@@ -725,10 +607,7 @@ mod host {
         azos_syscall::sleep::sleep_ms(nap_ms());
     }
 
-    /// The length of a nap: `USB_POLL_MS`, or a millisecond while a camera
-    /// streams (an isochronous camera needs a transfer per service interval
-    /// out, and the descriptors it keeps queued last `USB_PIPE_DEPTH`
-    /// intervals).
+    /// `USB_POLL_MS`, or 1 ms while a camera streams. An isochronous camera needs a transfer per service interval, and the queued descriptors last `USB_PIPE_DEPTH` intervals.
     fn nap_ms() -> u64 {
         #[cfg(feature = "usb-uvc")]
         if CAMERA_BUSY.load(core::sync::atomic::Ordering::Relaxed) {
@@ -737,11 +616,7 @@ mod host {
         azos_limits::USB_POLL_MS as u64
     }
 
-    /// Read sector 0 of the mass-storage disk that just became ready, through its
-    /// request queue, and say what is there: the evidence, from the first plug,
-    /// that the whole path (CBW, data, CSW over the pipes) moves real bytes. A
-    /// task of its own: the `usb` task runs the transfers this one waits for.
-    /// With `USB_STORAGE_VOLUME` the mount reads the disk instead ([`stick`]).
+    /// Read sector 0 through the request queue. A task of its own: the `usb` task runs the transfers this one waits for.
     #[cfg(all(feature = "usb-storage", not(feature = "usb-storage-volume")))]
     fn sector0_task(_arg: usize) {
         let Some(disk) = *DISK.lock_irqsave() else { return };
@@ -755,13 +630,7 @@ mod host {
         }
     }
 
-    /// Orderly power-off or reboot (`azos_syscall::handlers`, through the
-    /// devices hook): the stick's volume ejected (written back,
-    /// marked clean, SYNCHRONIZE CACHE), else SYNCHRONIZE CACHE on a disk that
-    /// is ready, through its request queue (the `usb` task moves the
-    /// transfers). Bounded by Kconfig `USB_MSC_TIMEOUT_MS` per command;
-    /// nothing when no disk is plugged. Runs on the task that asked for the
-    /// power-off, never on the `usb` task.
+    /// Eject the stick's volume, or SYNCHRONIZE CACHE a ready disk. Bounded by `USB_MSC_TIMEOUT_MS`. Runs on the task that asked, never on the `usb` task.
     #[cfg(feature = "usb-storage")]
     pub(crate) fn storage_shutdown() {
         #[cfg(feature = "usb-storage-volume")]
@@ -786,13 +655,8 @@ mod host {
         }
     }
 
-    /// The stick's FAT32 volume (Kconfig `USB_STORAGE_VOLUME`), mounted at
-    /// [`azos_topology::USB_VOLUME_PATH`] when the disk becomes ready and
-    /// retired when it goes. A task of its own, `usb-vol`: the mount and the
-    /// retirement do disk I/O and take the volume's locks, which a task doing
-    /// I/O on the stick may hold while the `usb` task serves that I/O, so the
-    /// `usb` task only notes what happened ([`stick::note`]). One task, so a
-    /// plug and an unplug are handled in the order they happened.
+    /// FAT32 at [`azos_topology::USB_VOLUME_PATH`], mounted when the disk is ready and retired when it goes.
+    /// Its own task: mount and unmount take locks a reader may hold while the `usb` task serves that I/O, so the `usb` task only notes the event.
     #[cfg(feature = "usb-storage-volume")]
     pub(crate) mod stick {
         use core::sync::atomic::{AtomicU8, Ordering};
@@ -810,8 +674,7 @@ mod host {
         static PENDING: AtomicU8 = AtomicU8::new(0);
         static WAITER: DeviceWait = DeviceWait::new();
 
-        /// The disk as the volume reads and writes it: the kernel's own
-        /// requests (`OWNER_KERNEL`) through its request queue.
+        /// Kernel requests (`OWNER_KERNEL`) through the disk's queue.
         struct Volume(&'static Disk);
 
         impl usbvol::Disk for Volume {
@@ -841,7 +704,7 @@ mod host {
 
         /// The `usb` task saw `what` ([`READY`], [`GONE`]) happen to the disk.
         pub(crate) fn note(what: u8) {
-            // The event first, then the look at who is listed (`DeviceWait`).
+            // The event first, then who is listed (`DeviceWait`).
             PENDING.fetch_or(what, Ordering::SeqCst);
             let tid = WAITER.sleeper();
             if tid != 0 {
@@ -855,8 +718,7 @@ mod host {
             let tid = azos_sync::waitqueue::caller_tid();
             loop {
                 let what = PENDING.swap(0, Ordering::SeqCst);
-                // An unplug before a plug noted in the same look: the old
-                // stick goes first.
+                // An unplug and a plug in the same look: the old stick goes first.
                 if what & GONE != 0 && usbvol::mounted() {
                     usbvol::unplugged();
                     crate::kprintln!("[USB] volume at {} retired: the stick is gone",
@@ -867,9 +729,7 @@ mod host {
                     mount(vol);
                 }
                 if what == 0 {
-                    // Until the `usb` task notes something; the re-check
-                    // after listing keeps a note made just before from
-                    // being slept through.
+                    // Until the `usb` task notes something. The re-check after listing keeps a note made just before from being slept through.
                     let until = azos_time::now()
                         .saturating_add(azos_syscall::sleep::ms_to_ticks(60_000));
                     WAITER.park(tid, || PENDING.load(Ordering::SeqCst) != 0, || crate::boot::blk_block_until(until));
@@ -882,8 +742,7 @@ mod host {
         /// `Rule::Purge` `reason`: the medium behind the volume changed.
         const PURGE_MEDIUM_CHANGED: u64 = 3;
 
-        /// The volume's medium is gone or changed: no digest or kept image
-        /// taken from it stands for what a later volume at the same path holds.
+        /// The medium is gone or changed. A digest or image from it does not stand for a later volume at the same path.
         fn forget_trust() {
             let gone = azos_syscall::image_cache::forget_fs(azos_syscall::file_ops::STAMP_FS_REMOVABLE);
             azos_decision::record(
@@ -907,9 +766,7 @@ mod host {
         }
     }
 
-    /// What one turn of the core did to the network and serial functions, for
-    /// the code that runs once the host's lock is released (the stack and the
-    /// `Uart` table take locks of their own).
+    /// What one turn did to the network and serial functions, applied after the host lock is dropped.
     #[derive(Default)]
     struct Turn {
         #[cfg(feature = "usb-cdc")]
@@ -938,9 +795,7 @@ mod host {
         let _ = turn;
     }
 
-    /// The serial function after a turn of the core: offer it to the `Uart`
-    /// table when it came up, withdraw it when it went away, and put the
-    /// console on it when Kconfig `USB_CDC_CONSOLE` says so.
+    /// Offer the serial function to the `Uart` table when it comes up, and withdraw it when it goes. `USB_CDC_CONSOLE` then puts the console on it.
     #[cfg(feature = "usb-cdc")]
     fn serial_turn(turn: SerialEvent) {
         use azos_syscall::devices::{plug_line, unplug_line};
@@ -973,9 +828,7 @@ mod host {
     #[cfg(feature = "usb-cdc-console")]
     fn bind_console(line: &'static Serial, port: u32) {
         use azos_syscall::devices::{attach_client, SerialLine};
-        // The line the device is asked to run: a CDC gadget ignores it, a
-        // USB-UART bridge in ACM mode uses it, and a device without line coding
-        // answers `UNSUPPORTED` and is used as it is.
+        // A CDC gadget ignores the line coding. An ACM USB-UART uses it. No line coding answers `UNSUPPORTED` and is used as it is.
         let _ = line.configure(azos_limits::USB_CDC_CONSOLE_BAUD as u32, 8, azos_devif::uart::PARITY_NONE, 1);
         super::console::bind();
         let r = attach_client(port, &super::console::CONSOLE);
@@ -988,9 +841,7 @@ mod host {
         }
     }
 
-    /// A network function after a turn of the core: tell the device table and
-    /// the stack when it came up or went away, and the poller when frames wait.
-    /// `who` is the function's [`NIC_HOLDER`] value.
+    /// Tell the device table and the stack when the function comes or goes, and the poller when frames wait. `who` is its [`NIC_HOLDER`] value.
     #[cfg(feature = "usb-net")]
     fn nic_turn<F: NetFunction + Send>(nic: &'static UsbNic<F>, turn: NicEvent, who: u8) {
         use azos_drv_api::net::NetQueue;
@@ -1032,11 +883,8 @@ mod host {
         }
     }
 
-    /// The MAC address of the LAN95xx function: the device tree's
-    /// `local-mac-address` (or `mac-address`) of its `usb424,ec00` node, which
-    /// the Raspberry Pi firmware fills in from the board's OTP; else a locally
-    /// administered one from the entropy pool (the chips on the Pis have no
-    /// EEPROM), else a fixed locally administered one, said so.
+    /// `local-mac-address` or `mac-address` of the `usb424,ec00` node, filled by the Pi firmware from OTP.
+    /// Else a local address from the entropy pool (these chips have no EEPROM), else a fixed local one, said so.
     #[cfg(feature = "usb-smsc95xx")]
     fn smsc_mac() -> [u8; 6] {
         let from_tree = dt_blob(|fdt| {
@@ -1060,10 +908,8 @@ mod host {
         [0x02, 0x41, 0x7a, 0x4f, 0x53, 0x95]
     }
 
-    /// The DHCP exchange of a primary interface that came with the adapter: the
-    /// one the boot made before any NIC existed could not be answered. A task of
-    /// its own, because the exchange waits for the network and the `usb` task
-    /// must keep moving the frames it waits for.
+    /// DHCP for a primary interface that appeared with the adapter. The boot's exchange had no NIC to answer it.
+    /// Its own task: the exchange waits, and the `usb` task must keep moving the frames.
     #[cfg(feature = "usb-net")]
     fn dhcp_task(_arg: usize) {
         kprintln!("[USB-NET] running DHCP on the new interface");
@@ -1072,8 +918,7 @@ mod host {
         }
     }
 
-    /// The camera's second half: its steps and its stream, with the session
-    /// of its claim, after the core's turn.
+    /// The camera's steps and stream, with its claim's session, after the core's turn.
     #[cfg(feature = "usb-uvc")]
     fn camera_turn(usb: &mut Host) {
         use core::sync::atomic::Ordering::Relaxed;
@@ -1100,8 +945,7 @@ mod host {
             CamState::Stopping => 6,
             CamState::Failed(_) => 7,
         };
-        // A line per state reached, except the steps between: the evidence on
-        // a board that the camera was understood, started and stopped.
+        // One line per state reached, not for the steps between.
         let prev = CAMERA_SEEN.swap(code, Relaxed);
         if prev != code {
             let n = cam.stats();
@@ -1129,21 +973,19 @@ mod host {
         }
     }
 
-    /// The frame stamp of a camera: the arch counter as the vDSO clock's
-    /// nanoseconds, as the CSI path's.
+    /// Arch counter as vDSO nanoseconds, the same stamp the CSI path uses.
     #[cfg(feature = "usb-uvc")]
     fn camera_stamp() -> u64 {
         azos_time::vdso_ns(azos_time::now())
     }
 
-    /// A USB camera is the frame source: the CSI capture task stands down.
+    /// A USB camera is the frame source, so the CSI capture task stands down.
     #[cfg(feature = "usb-uvc")]
     pub(crate) fn uvc_is_source() -> bool {
         CAMERA_SOURCE.load(core::sync::atomic::Ordering::Relaxed)
     }
 
-    /// A reader attached to the frame pool: the camera starts on the next
-    /// turn of the `usb` task, which is woken for it.
+    /// A reader attached. The camera starts on the next `usb` turn, which is woken for it.
     #[cfg(feature = "usb-uvc")]
     pub(crate) fn uvc_kick() {
         if CAMERA_SOURCE.load(core::sync::atomic::Ordering::Relaxed) {
@@ -1165,14 +1007,12 @@ mod host {
         let nic = *NIC.lock_irqsave();
         #[cfg(feature = "usb-cdc")]
         let serial = *SERIAL.lock_irqsave();
-        // The network function is registered twice, once per interface.
+        // Registered twice, once per interface.
         #[cfg(feature = "usb-cdc")]
         let mut nic_comm = nic.map(|n| UsbClassDirect(n.class()));
         #[cfg(feature = "usb-cdc")]
         let mut nic_data = nic.map(|n| UsbClassDirect(n.class()));
-        // And the serial function, after the network one: a communications
-        // interface of an Ethernet function is the network driver's, of an ACM
-        // function this one's.
+        // After the network function. A communications interface of Ethernet is that driver's. Of ACM, this one's.
         #[cfg(feature = "usb-cdc")]
         let mut serial_comm = serial.map(|p| UsbClassDirect(p.class()));
         #[cfg(feature = "usb-cdc")]
@@ -1211,15 +1051,14 @@ mod host {
         }
         #[cfg(feature = "usb-uvc")]
         let _ = reg.register(7, Camera::rule(), &mut camera);
-        // The LAN95xx function: vendor-class interfaces, its product ids
-        // checked at attach.
+        // Vendor-class interfaces. Product ids are checked at attach.
         #[cfg(feature = "usb-smsc95xx")]
         if let Some(c) = smsc_class.as_mut() {
             let _ = reg.register(8, Smsc95xx::<'static, KMem, KClock>::rule(), c);
         }
         st.usb.service(&mut reg);
         drop(reg);
-        // A refusal is a decision record; the console says that one was made.
+        // A refusal is a decision record. The console says one was made.
         let refused = st.usb.stats().refused;
         let seen = REFUSED_SEEN.swap(refused, core::sync::atomic::Ordering::Relaxed);
         if refused > seen && seen < REFUSED_LOGGED_MAX {
@@ -1237,7 +1076,7 @@ mod host {
                 None => kprintln!("[USB] admission refused an interface: no [usb.*] row admits it (decision record usb-authorize)"),
             }
         }
-        // The class drivers' second half: what needs the core, after its turn.
+        // What needs the core, after its turn.
         #[cfg(feature = "usb-uvc")]
         camera_turn(&mut st.usb);
         #[cfg(feature = "usb-hid")]
@@ -1278,8 +1117,6 @@ mod host {
     }
 }
 
-// ---- The introspection tree ----
-
 #[cfg(feature = "inspect")]
 static TREE: azos_sync::SpinLock<Option<azos_usb::listing::Ids>> = azos_sync::SpinLock::new(None);
 
@@ -1294,8 +1131,7 @@ pub(crate) fn inspect_build(
     Ok(())
 }
 
-/// Rewrite the `usb` values from the lister's rows; the values that were not
-/// published.
+/// Rewrite the `usb` values from the lister's rows. Values that were not published.
 #[cfg(feature = "inspect")]
 pub(crate) fn inspect_refresh(w: &azos_inspect::Writer<'_>) -> u32 {
     if canary!("usb-refresh-tail-guard") && REFRESH_CANARY_ARMED.load(core::sync::atomic::Ordering::Relaxed) {
@@ -1303,8 +1139,7 @@ pub(crate) fn inspect_refresh(w: &azos_inspect::Writer<'_>) -> u32 {
     }
     let g = TREE.lock_irqsave();
     let Some(ids) = g.as_ref() else { return 0 };
-    // A local, not a tail temporary: in edition 2021 that would drop after `g`
-    // and restore the masked state it saved, leaving the caller with interrupts off.
+    // A local, not a tail temporary. In edition 2021 that drops after `g` and restores the masked state, leaving interrupts off.
     let lister = LISTER.lock_irqsave();
     azos_usb::listing::refresh(w, ids, &lister)
 }

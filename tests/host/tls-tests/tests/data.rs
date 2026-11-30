@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What the pinned client reads and writes without a network: pins out of
-//! certificates, the source rows, and the HTTP GET over a scripted stream.
+//! What the pinned client reads and writes without a network.
 
 mod common;
 
@@ -77,7 +76,6 @@ fn rows_that_are_not_a_source_are_refused() {
     assert_eq!(parse(&format!("host=h\naddr=1.2.3.4:5\npath=/p\n{many}")), Err(RowError::TooManyPins));
 }
 
-/// A stream that answers a request with a script and then ends.
 struct Script {
     reply: io::Cursor<Vec<u8>>,
     sent: Vec<u8>,

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Two quinn-proto endpoints with the adaptor's crypto, joined by a test that
-//! carries their datagrams. If a header protection mask, a packet nonce or a
-//! key derivation were wrong, this is where the handshake would not finish.
+//! Two quinn-proto endpoints on the adaptor's crypto. A wrong header-protection mask, nonce or key derivation fails the handshake here.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -57,7 +55,6 @@ fn client_end(p: Arc<CryptoProvider>, now: Instant) -> End {
 }
 
 impl End {
-    /// Everything the end has to say right now, as datagrams to the other.
     fn out(&mut self, now: Instant, wire: &mut Vec<(SocketAddr, Vec<u8>)>) {
         for _ in 0..16 {
             let Some((ch, c)) = self.conn.as_mut() else { return };
@@ -81,7 +78,6 @@ impl End {
                     _ => {}
                 }
             }
-            // Read the streams the peer opened.
             let mut ids = std::mem::take(&mut self.open);
             ids.retain(|&id| {
                 let mut rs = c.recv_stream(id);
@@ -134,7 +130,6 @@ impl End {
     }
 }
 
-/// Carry datagrams between the two ends until neither has more, advancing a clock.
 fn run(c: &mut End, s: &mut End, mut now: Instant, rounds: usize) -> Instant {
     for _ in 0..rounds {
         let (mut to_s, mut to_c) = (Vec::new(), Vec::new());
@@ -210,9 +205,7 @@ fn a_handshake_completes_and_streams_carry_data_both_ways() {
     assert_eq!(c.got, vec![vec![0x5A; 1200]]);
 }
 
-/// **Canary:** the client must check the handshake signature against the key the
-/// server presents, or a server could present anyone's public key. This server
-/// presents the key of seed 9 and signs with the key of seed 7.
+/// **Canary:** the client must check the handshake signature against the key the server presents, or a server could present anyone's public key. This server presents the key of seed 9 and signs with the key of seed 7.
 #[test]
 fn a_server_that_signs_with_another_key_than_it_presents_does_not_connect() {
     let provider = suite::provider();
@@ -260,9 +253,7 @@ fn a_stream_larger_than_one_packet_is_reassembled() {
     assert_eq!(s.got, vec![data]);
 }
 
-/// Both suites run a handshake and carry data: the header protection (AES-ECB
-/// and ChaCha20 masks) and the packet protection of each are what has to be right
-/// for a single packet to be read.
+/// Header protection (AES-ECB and ChaCha20 masks) and the packet protection of each have to be right for a single packet to be read.
 #[test]
 fn each_suite_completes_a_handshake_and_moves_data() {
     for want in [CipherSuite::TLS13_AES_128_GCM_SHA256, CipherSuite::TLS13_CHACHA20_POLY1305_SHA256] {

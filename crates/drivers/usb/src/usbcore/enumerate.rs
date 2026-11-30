@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Device bring-up and removal: reset, Enable Slot, Address Device, descriptors,
-//! SET_CONFIGURATION, the offer to class drivers, and the reverse.
 
 use super::desc::{self, Setup, DT_BOS, DT_CONFIG, DT_DEVICE, DT_STRING};
 use super::{Device, Refusal, Text, Usb, UsbError, MAX_TIERS};
@@ -14,10 +12,8 @@ use crate::xhci::context::SlotParams;
 use crate::xhci::regs::{self as hwregs, Speed};
 use azos_devif::outcome::OK;
 
-/// A connection must hold this long before the port is reset (USB 2.0,
-/// 7.1.7.3: TATTDB).
+/// A connection must hold this long before the port is reset (USB 2.0, 7.1.7.3: TATTDB).
 const DEBOUNCE_US: u32 = 100_000;
-/// A port reset gets this long to complete.
 const RESET_TIMEOUT_US: u64 = 500_000;
 /// Recovery after a reset before the device is addressed (TRSTRCY).
 const RESET_RECOVERY_US: u32 = 10_000;
@@ -25,11 +21,9 @@ const RESET_RECOVERY_US: u32 = 10_000;
 const LINK_TIMEOUT_US: u64 = 200_000;
 /// Settle after Address Device before the first control request (USB 2.0 TSETADDR is 50 ms; hosts use 10).
 const SET_ADDRESS_RECOVERY_US: u32 = 10_000;
-/// Configuration descriptor bytes read at most.
 const CONFIG_MAX: usize = 1024;
 
 impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
-    /// A root port changed: remove what left, enumerate what arrived.
     pub(crate) fn root_port_event(&mut self, reg: &mut Registry<'_>, port: u8) {
         let st = self.hc.port_status(port);
         let ch = st.changes();
@@ -118,7 +112,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         st.speed().ok_or(UsbError::Port)
     }
 
-    /// Configure the device and offer it to class drivers. `parent` is `(hub slot, port)`, `None` for a root port. Returns the slot.
+    /// `parent` is `(hub slot, port)`, `None` for a root port.
     pub(crate) fn enumerate(
         &mut self,
         reg: &mut Registry<'_>,

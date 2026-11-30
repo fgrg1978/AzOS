@@ -1,45 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A USB network function as a NIC of the network device table (cargo feature
-//! `usb-net`): a CDC-ECM or CDC-NCM function (`azos_usb::class::cdc`, Kconfig
-//! `USB_CDC`) or an SMSC LAN95xx one (`azos_usb::class::smsc95xx`, Kconfig
-//! `USB_SMSC95XX`), each an `azos_usb::class::net::NetFunction`.
-//!
-//! The protocol is the class driver's (descriptors or registers, setup, the
-//! bulk pipes; pure and host-tested against an xHCI mock); this file is what
-//! the kernel adds, as `azos_usb_msc` does for a stick: one lock
-//! around the protocol, the [`NetQueue`] it implements, and the class-driver
-//! handle the USB core is given.
-//!
-//! # Who runs it
-//!
-//! The protocol sits behind a sleeping mutex, not a spinlock: opening the
-//! function's pipes goes through the core's controller commands, which sleep.
-//! Every other use of it is short and never waits for the device.
-//!
-//! Two parties turn the crank, and both only ever push to or pop from the
-//! pipes' rings:
-//!
-//! - the `usb` task runs the core's `service`, then [`UsbNic::drive`]: it
-//!   opens the pipes of the claims the core just handed over, advances the
-//!   setup, reaps completions, and reports when the NIC came up or went away
-//!   (the caller then `azos_drv_net::net_queue::register_usb`s or
-//!   `unregister_usb`s it);
-//! - the network stack: [`NetQueue::post`] puts a frame (or a block of them)
-//!   into the bulk-OUT ring and [`NetQueue::reap_rx`] takes frames out of the
-//!   buffers bulk-IN completed. Each time something went into a ring the `usb`
-//!   task is woken (the `kick` given at construction), so a frame costs the
-//!   controller's time, not `USB_POLL_MS`.
-//!
-//! The core moves completions on its own turn, which the `usb` task runs every
-//! `USB_POLL_MS` and whenever kicked: reception is polled at that period. No
-//! interrupt reaches the network poller from here, so after each turn the
-//! `usb` task wakes it when [`UsbNic::rx_pending`] says frames wait
-//! (`kernel/src/boot/usb.rs`).
-//!
-//! The class driver is registered with the core once per rule of the function
-//! ([`NetFunction::RULES`]: a CDC function's two interfaces, a vendor
-//! function's one), through as many [`NicClass`] handles.
+//! USB NIC adapter for a [`NetFunction`] (CDC-ECM/NCM or SMSC LAN95xx), behind a sleeping mutex.
+//! Opening pipes sleeps in the core. Every other use is short and never waits on the device.
+//! Queuing a transfer kicks the `usb` task instead of waiting out `USB_POLL_MS`. That task wakes the net poller when frames wait.
 
 use azos_devif::Out;
 use azos_drv_api::net::{NetError, NetQueue, ETH_FRAME_MAX};
@@ -50,7 +13,6 @@ use azos_usb::class::{UsbClass, UsbDevice as _};
 use azos_usb::hw::{Clock, Memory, Regs};
 use azos_usb::usbcore::Usb;
 
-/// What [`UsbNic::drive`] saw happen to the function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     None,
@@ -60,7 +22,6 @@ pub enum Event {
     Down,
 }
 
-/// One USB network function.
 pub struct UsbNic<F: NetFunction> {
     func: Mutex<F>,
     /// Wake the `usb` task: a transfer was queued.
@@ -74,16 +35,12 @@ impl<F: NetFunction + Send> UsbNic<F> {
         UsbNic { func: Mutex::new(func), kick, up: core::sync::atomic::AtomicBool::new(false) }
     }
 
-    /// A class driver to register with the USB core (once per rule): it
-    /// takes this NIC's lock for each call, which the registry holds for a
-    /// whole service call otherwise.
+    /// A class driver to register with the USB core (once per rule): it takes this NIC's lock for each call, which the registry holds for a whole service call otherwise.
     pub fn class(&self) -> NicClass<'_, F> {
         NicClass(self)
     }
 
-    /// Turn the crank from the `usb` task, after the core's turn: open the
-    /// pipes of the claims the core handed over, advance the setup, reap what
-    /// completed, and say whether the NIC came up or went away.
+    /// Run after the core's service turn.
     pub fn drive<R: Regs, M: Memory, C: Clock>(&self, usb: &mut Usb<'_, R, M, C>) -> Event {
         use core::sync::atomic::Ordering;
         let ready = {
@@ -105,20 +62,14 @@ impl<F: NetFunction + Send> UsbNic<F> {
         }
     }
 
-    /// Look at the protocol under the lock (its state and counters, for the
-    /// boot's lines and the tests).
     pub fn inspect<T>(&self, f: impl FnOnce(&F) -> T) -> T {
         f(&self.func.lock())
     }
 
-    /// Do received frames wait for the stack? The `usb` task wakes the
-    /// network poller on it after each turn.
     pub fn rx_pending(&self) -> bool {
         self.func.lock().rx_pending()
     }
 
-    /// Run `f` on the protocol under the lock; wake the `usb` task if it
-    /// queued a transfer.
     fn with<T>(&self, f: impl FnOnce(&mut F) -> T) -> T {
         let (r, submitted) = {
             let mut c = self.func.lock();
@@ -145,8 +96,7 @@ impl<F: NetFunction + Send> NetQueue for UsbNic<F> {
         self.with(|c| c.ring());
     }
 
-    /// One lock a frame, none while `f` runs (it may post): one copy into a
-    /// stack buffer each.
+    /// One lock a frame, none while `f` runs (it may post): one copy into a stack buffer each.
     fn reap_rx(&self, max: usize, f: &mut dyn FnMut(&[u8])) -> usize {
         let mut buf = [0u8; ETH_FRAME_MAX];
         let mut n = 0;
@@ -170,8 +120,6 @@ impl<F: NetFunction + Send> NetQueue for UsbNic<F> {
     }
 }
 
-/// The class driver the USB core is given: it forwards to the NIC's protocol
-/// under its lock.
 pub struct NicClass<'a, F: NetFunction>(&'a UsbNic<F>);
 
 impl<F: NetFunction + Send> UsbClass for NicClass<'_, F> {

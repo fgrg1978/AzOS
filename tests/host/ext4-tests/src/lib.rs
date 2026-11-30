@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Images for the ext4 tests, made by the host's `mke2fs` from a fixture tree,
-//! and the walk that reads a whole volume back.
-//!
-//! Each image names its feature list in full (`-O none,...`), so the host's
-//! `mke2fs.conf` cannot change what is tested; the UUID, the hash seed and
-//! the clock are fixed, so an image is the same bytes on every run.
+//! Each image names its feature list in full (`-O none,...`), so the host's `mke2fs.conf` cannot change what is tested.
+//! The UUID, the hash seed and the clock are fixed, so an image is the same bytes on every run.
 
 use azos_ext4::{BlockSource, DirEntry, Error, Inode, IoError, Volume};
 use std::path::{Path, PathBuf};
@@ -29,7 +25,6 @@ impl BlockSource for Mem {
 /// The ext4 feature set `mke2fs -t ext4` makes today, in full.
 pub const EXT4: &str = "has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum";
 
-/// One image to make.
 pub struct Spec {
     pub name: &'static str,
     pub block: u32,
@@ -38,8 +33,7 @@ pub struct Spec {
     /// Extra `-E` options (comma-joined after the fixed ones).
     pub extended: &'static str,
     pub mib: u32,
-    /// Index the directories afterwards (`e2fsck -fD`): `mke2fs -d` writes
-    /// them linear.
+    /// Index the directories afterwards (`e2fsck -fD`): `mke2fs -d` writes them linear.
     pub htree: bool,
 }
 
@@ -53,7 +47,6 @@ pub fn big() -> Vec<u8> {
     (0..300 * 1024 + 123u32).map(|i| (i.wrapping_mul(7) ^ (i >> 10)) as u8).collect()
 }
 
-/// Lay the fixture tree out under `root`.
 pub fn fixture(root: &Path) {
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -93,9 +86,7 @@ pub fn fixture(root: &Path) {
     symlink("loop1", root.join("loop2")).unwrap();
 }
 
-/// Where e2fsprogs is: the first directory on PATH that has both `mke2fs`
-/// and `e2fsck`, else Homebrew's keg (`brew --prefix e2fsprogs`), which is
-/// not linked onto PATH.
+/// First directory on PATH with both `mke2fs` and `e2fsck`, else Homebrew's keg (`brew --prefix e2fsprogs`), which is not linked onto PATH.
 fn e2fsprogs() -> PathBuf {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let has = |d: &Path| d.join("mke2fs").is_file() && d.join("e2fsck").is_file();
@@ -112,14 +103,11 @@ fn e2fsprogs() -> PathBuf {
     panic!("e2fsprogs (mke2fs and e2fsck) is neither on PATH nor a Homebrew keg: these tests make their images with it")
 }
 
-/// Make `spec`'s image from the fixture tree under `dir` (built once per
-/// directory) and read it into memory.
 pub fn image(dir: &Path, spec: &Spec) -> Vec<u8> {
     // Tests run on threads of one process and share the fixture tree.
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
-    // The tree is laid out afresh once per process, so a fixture that gained
-    // an entry is never read from a tree an older build left in `dir`.
+    // Laid out afresh once per process, so a fixture that gained an entry is never read from a tree an older build left in `dir`.
     static LAID: std::sync::Once = std::sync::Once::new();
     let root = dir.join("fixture");
     LAID.call_once(|| fixture(&root));
@@ -158,12 +146,10 @@ pub fn image(dir: &Path, spec: &Spec) -> Vec<u8> {
     std::fs::read(&img).unwrap()
 }
 
-/// Mount `bytes`.
 pub fn mount(bytes: Vec<u8>) -> Result<Volume<Mem>, azos_ext4::MountError> {
     Volume::mount(Mem(bytes))
 }
 
-/// The entries of `dir`, in the order read.
 pub fn list(v: &mut Volume<Mem>, dir: &Inode) -> Result<Vec<(Vec<u8>, u32)>, Error> {
     let mut out = Vec::new();
     let mut e = DirEntry::new();
@@ -176,8 +162,7 @@ pub fn list(v: &mut Volume<Mem>, dir: &Inode) -> Result<Vec<(Vec<u8>, u32)>, Err
     Ok(out)
 }
 
-/// Read a whole file through a 1000-byte window (no read lines up with a
-/// block, so every run and hole boundary is crossed somewhere).
+/// Read a whole file through a 1000-byte window, so no read lines up with a block and every run and hole boundary is crossed somewhere.
 pub fn read_all(v: &mut Volume<Mem>, ino: &Inode) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     let mut buf = [0u8; 1000];
@@ -191,9 +176,7 @@ pub fn read_all(v: &mut Volume<Mem>, ino: &Inode) -> Result<Vec<u8>, Error> {
     }
 }
 
-/// Everything a walk of the whole volume reached, or the first refusal: the
-/// walk a client of the volume makes, used on damaged images where only
-/// "no panic, a typed answer" is asked.
+/// Everything a walk of the whole volume reached, or the first refusal. On a damaged image, only no panic and a typed answer is asked.
 pub fn walk(v: &mut Volume<Mem>) -> Result<usize, Error> {
     let mut seen = 0usize;
     let mut stack = vec![(v.inode(azos_ext4::ROOT_INO)?, 0u32)];

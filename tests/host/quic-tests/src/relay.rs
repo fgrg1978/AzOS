@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The relay (`rpcquic`) between two `rpcsrv` stand-ins: plain UDP sockets that
-//! send a datagram to their relay and read what the peer's sent.
+//! `rpcquic` between two `rpcsrv` stand-ins: each UDP socket writes to its relay and reads what the peer sent.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -25,7 +24,6 @@ fn free_port() -> u16 {
     udp().local_addr().unwrap().port()
 }
 
-/// One node: the `rpcsrv` stand-in, and the relay that serves it.
 struct Node {
     rpcsrv: UdpSocket,
     relay_at: SocketAddr,
@@ -51,7 +49,6 @@ impl Node {
         Node { rpcsrv, relay_at, stop, thread }
     }
 
-    /// Datagrams that reach the stand-in within `secs`, until it has `n`.
     fn read(&self, n: usize, secs: f64) -> BTreeSet<Vec<u8>> {
         let end = Instant::now() + Duration::from_secs_f64(secs);
         let mut got = BTreeSet::new();
@@ -78,8 +75,7 @@ fn pair() -> (Node, Node) {
     (a, b)
 }
 
-/// Send `frames` from `from` until the far stand-in has them all (the first
-/// ones may be lost while the connection is coming up, as on the plain link).
+/// Resend until the far stand-in has every frame. The first may be lost while the connection comes up, as on the plain link.
 fn deliver(from: &Node, to: &Node, frames: &BTreeSet<Vec<u8>>) -> BTreeSet<Vec<u8>> {
     let end = Instant::now() + Duration::from_secs(8);
     let mut got = BTreeSet::new();
@@ -120,8 +116,7 @@ fn a_datagram_from_a_socket_that_is_not_rpcsrv_is_not_relayed() {
     b.stop().unwrap();
 }
 
-/// The address `rpcsrv` and the relay name each other by is this host's, on the
-/// way to the peer (the stack has no 127.0.0.0/8, so it is never assumed).
+/// The address `rpcsrv` and the relay name each other by is this host's, toward the peer. The stack has no 127.0.0.0/8, so loopback is never assumed.
 #[test]
 fn own_ip_is_the_address_toward_the_peer() {
     assert_eq!(relay::own_ip(SocketAddr::new(LO, 9)).unwrap(), LO);

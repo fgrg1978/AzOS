@@ -1,26 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests of azvol snapshots and change groups
-//! (`crates/fs/src/azvol/{snap,group}.rs`) over a device that can replay a
-//! power cut: the writes since the last `flush` land in any subset, any of
-//! them torn at a sector boundary. The format and the plain engine are in
-//! `azvol_format.rs`; this file leans on what it proved and asks:
-//!
-//! * a snapshot keeps its content through any later write, truncate, unlink,
-//!   remount and bitmap rebuild;
-//! * blocks are counted by the generations that name them: they are freed
-//!   when the last snapshot naming them goes, not before, not never;
-//! * a power cut at any write of a snapshot create, a snapshot delete, a
-//!   write after a snapshot or a change group leaves exactly the old or the
-//!   new state, snapshots included, and the volume checks clean;
-//! * a group is all or nothing, across files and directories, and abort
-//!   gives everything back;
-//! * a commit discards (TRIM) the blocks it freed, after its superblock is
-//!   durable, and never a block a snapshot still names. The device zeroes a
-//!   discarded block at once, also in every crash it replays, so a discard
-//!   of a block anything still names shows as damage.
-//!
-//! Wired into the suite by `mod azvol_cow;` in `src/lib.rs`.
+//! Snapshots and change groups over a device that can replay a power cut: writes since the last `flush` land in any subset, any of them torn at a sector boundary.
+//! A discard zeroes its blocks at once, also in every crash it replays, so a discard of a block anything still names shows as damage.
 
 #![cfg(test)]
 
@@ -35,8 +16,6 @@ use std::collections::BTreeMap;
 
 const SECTOR: usize = 512;
 const BS: u64 = BLOCK_SIZE as u64;
-
-// ── the device ────────────────────────────────────────────────────
 
 #[derive(Clone)]
 enum Op {
@@ -111,8 +90,7 @@ enum Fate {
     Torn(usize),
 }
 
-/// The disk after a cut before log op `cut`: everything up to the last flush
-/// barrier before it is durable, the writes after it get their `fate`.
+/// The disk after a cut before log op `cut`: everything up to the last flush before it is durable, and the writes after it get their `fate`.
 fn crash_image(base: &[u8], log: &[Op], cut: usize, fate: &dyn Fn(usize) -> Fate) -> Vec<u8> {
     let mut img = base.to_vec();
     let barrier = log[..cut].iter().rposition(|o| matches!(o, Op::Flush)).map_or(0, |i| i + 1);
@@ -138,8 +116,6 @@ fn crash_image(base: &[u8], log: &[Op], cut: usize, fate: &dyn Fn(usize) -> Fate
     }
     img
 }
-
-// ── helpers ───────────────────────────────────────────────────────
 
 fn fresh(blocks: u64) -> Volume<MemDev> {
     let o = FormatOptions { block_count: None, label: b"cowvol", uuid: [9; 16], time_ns: 1_000 };
@@ -168,7 +144,6 @@ fn ino_of(v: &mut Volume<MemDev>, path: &str) -> u64 {
     v.lookup_path(path.as_bytes()).unwrap_or_else(|e| panic!("{path}: {e:?}"))
 }
 
-/// Replace a file's whole content (the shape of "write a new version").
 fn replace(v: &mut Volume<MemDev>, ino: u64, data: &[u8]) {
     v.truncate(ino, 0).unwrap();
     assert_eq!(v.write(ino, 0, data).unwrap(), data.len());
@@ -244,7 +219,6 @@ fn dump_snap(v: &mut Volume<MemDev>, id: u64) -> Tree {
     dump_rd(&mut Snap(v, &mut view))
 }
 
-/// Everything a mounted volume shows: the live tree and each snapshot.
 #[derive(Clone, PartialEq, Eq)]
 struct Full {
     live: Tree,
@@ -297,10 +271,8 @@ fn begin_log(v: Volume<MemDev>) -> (Volume<MemDev>, Vec<u8>) {
     (Volume::mount(dev).expect("mount"), base)
 }
 
-/// Replay `log` cut at every op under several fates for the writes not yet
-/// behind a flush. Every crashed disk must mount, show one of the `allowed`
-/// states (live tree and snapshots together) and check clean. `Err` names
-/// the first case that does not.
+/// Replay `log` cut at every op under several fates for the writes not yet behind a flush.
+/// Every crashed disk must mount, show one of the `allowed` states (live tree and snapshots together) and check clean. `Err` names the first case that does not.
 fn try_sweep(base: &[u8], log: &[Op], allowed: &[Full]) -> Result<usize, String> {
     let mut cases = 0;
     let fates: Vec<(&str, Box<dyn Fn(usize) -> Fate>)> = vec![
@@ -337,8 +309,6 @@ fn sweep(base: &[u8], log: &[Op], allowed: &[Full]) -> usize {
     n
 }
 
-// ── discard ───────────────────────────────────────────────────────
-
 /// The discards in a device's log: (log index, runs).
 fn discards(log: &[Op]) -> Vec<(usize, Vec<(u64, u32)>)> {
     log.iter().enumerate().filter_map(|(i, o)| if let Op::Discard { runs } = o { Some((i, runs.clone())) } else { None }).collect()
@@ -348,13 +318,7 @@ fn discarded_blocks(log: &[Op]) -> u64 {
     discards(log).iter().flat_map(|d| d.1.iter()).map(|r| r.1 as u64).sum()
 }
 
-/// **Discriminates.** Rewriting a 41-block file and committing frees the old
-/// copy's blocks, and the commit discards them in one call, after the
-/// superblock's write and the flush behind it. The device zeroes what it is
-/// told to discard, and the volume still reads back and checks clean after
-/// a remount: nothing a tree names was discarded. Canaries: the discard
-/// moved before the superblock write in `commit_inner`; `apply_pending`
-/// returning no runs.
+/// Canaries: the discard moved before the superblock write in `commit_inner`; `apply_pending` returning no runs.
 #[test]
 fn a_commit_discards_the_blocks_it_freed_once_its_superblock_is_durable() {
     let mut v = fresh(2048);
@@ -383,12 +347,7 @@ fn a_commit_discards_the_blocks_it_freed_once_its_superblock_is_durable() {
     assert_clean(&mut v);
 }
 
-/// **Discriminates.** A block a retained snapshot names is not discarded when
-/// the live tree lets it go, only when the last snapshot naming it does: the
-/// snapshot reads its old version though the device zeroes every discarded
-/// block, and deleting the snapshot discards the old version's 32 blocks.
-/// Canary: `apply_pending` also returning the dead list's runs (the
-/// snapshot reads zeros).
+/// Canary: `apply_pending` also returning the dead list's runs (the snapshot reads zeros).
 #[test]
 fn a_block_a_snapshot_names_is_discarded_only_when_the_snapshot_goes() {
     let mut v = fresh(2048);
@@ -410,8 +369,6 @@ fn a_block_a_snapshot_names_is_discarded_only_when_the_snapshot_goes() {
     assert_clean(&mut v);
 }
 
-// ── snapshots ─────────────────────────────────────────────────────
-
 /// A small tree with a directory, a multi-block file and a small one.
 fn populate(v: &mut Volume<MemDev>) {
     let d = v.create(1, b"d", Kind::Dir, 0o755).unwrap();
@@ -431,7 +388,6 @@ fn a_snapshot_keeps_its_content_through_overwrite_truncate_unlink_and_create() {
     assert_eq!(v.snapshots()[0].label, b"first");
     assert_eq!(dump_snap(&mut v, id), before);
 
-    // every kind of change to the live tree
     let big = ino_of(&mut v, "/big");
     v.write(big, 5000, &pattern(10, 70_000)).unwrap();
     let inner = ino_of(&mut v, "/d/inner");
@@ -447,7 +403,6 @@ fn a_snapshot_keeps_its_content_through_overwrite_truncate_unlink_and_create() {
     assert_eq!(dump_snap(&mut v, id), before, "the snapshot moved");
     assert_clean(&mut v);
 
-    // and across a remount
     let mut v = remount(v);
     assert_eq!(dump(&mut v), after);
     assert_eq!(dump_snap(&mut v, id), before);
@@ -478,7 +433,6 @@ fn a_snapshot_view_is_lent_to_the_volume_one_call_at_a_time() {
     populate(&mut v);
     let id = v.snapshot_create(b"s").unwrap();
     let mut view = v.snapshot_open(id).unwrap();
-    // writes to the live volume between reads through the view
     let ino = view.lookup_path(&mut v, b"/big").unwrap();
     let mut got = vec![0u8; 100];
     view.read(&mut v, ino, 4000, &mut got).unwrap();
@@ -497,17 +451,14 @@ fn a_snapshot_view_is_lent_to_the_volume_one_call_at_a_time() {
     let mut live = vec![0u8; 100];
     v.read(live_big, 4000, &mut live).unwrap();
     assert_eq!(live, vec![0xEE; 100]);
-    // the volume is whole after the swaps
     assert_clean(&mut v);
-    // deleting the snapshot invalidates the view; nothing stale is served
     v.snapshot_delete(id).unwrap();
     assert_eq!(view.lookup(&mut v, 1, b"big").err(), Some(Error::NoSnapshot));
     assert_eq!(v.snapshot_open(id).err(), Some(Error::NoSnapshot));
     assert_clean(&mut v);
 }
 
-/// Scenario for the reference counts: one file rewritten three times with a
-/// snapshot taken before the second and before the third rewrite.
+/// Reference counts: one file rewritten three times, a snapshot taken before the second and before the third rewrite.
 struct Rounds {
     v: Volume<MemDev>,
     ino: u64,
@@ -572,7 +523,6 @@ fn blocks_are_freed_when_the_last_snapshot_naming_them_goes() {
         assert_eq!((st.snapshots, st.blocks_retained), (0, 0));
         assert_eq!(st.blocks_used, reference, "order {order:?}: blocks leaked or lost");
         assert_clean(&mut r.v);
-        // live data is the last version, and a remount agrees
         let mut v = remount(r.v);
         assert_eq!(dump(&mut v)["/f"].as_deref(), Some(&r.versions[2][..]));
         assert_eq!(v.statfs().blocks_used, reference);
@@ -607,8 +557,7 @@ fn a_block_both_snapshots_name_is_freed_with_the_second_one() {
 
 #[test]
 fn snapshots_keep_their_tree_nodes_too() {
-    // interleaved appends give two files many extents (index and leaf nodes);
-    // a later rewrite of the extent list releases the old nodes
+    // Interleaved appends give two files many extents (index and leaf nodes); a later rewrite of the extent list releases the old nodes.
     let mut v = fresh(8192);
     let a = v.create(1, b"a", Kind::File, 0o644).unwrap();
     let b = v.create(1, b"b", Kind::File, 0o644).unwrap();
@@ -693,7 +642,6 @@ fn deleting_every_snapshot_returns_the_volume_to_the_plain_format() {
     v.snapshot_delete(a).unwrap();
     assert_eq!(incompat(&v), layout::INCOMPAT_SNAPSHOTS);
     v.snapshot_delete(b).unwrap();
-    // no snapshot, no dead list: the feature bit and both records are gone
     assert_eq!(incompat(&v), 0);
     let img = &v.device().img;
     let newest = SB_SLOTS.iter().map(|s| (layout::rd64(img, *s as usize * BLOCK_SIZE + sbo::GENERATION), *s)).max().unwrap().1;
@@ -743,8 +691,6 @@ fn refs_counts_the_generations_between_born_and_died() {
     assert_eq!(refs(&s, 10, 100), 0);
     assert_eq!(refs(&[], 1, 100), 0);
 }
-
-// ── power cuts ────────────────────────────────────────────────────
 
 #[test]
 fn power_cut_during_snapshot_create_leaves_the_old_state_or_the_snapshot() {
@@ -819,8 +765,6 @@ fn power_cut_during_writes_after_a_snapshot_never_touches_the_snapshot() {
     }
 }
 
-/// The write set of one change group, over `populate`: replace one file,
-/// shrink another, create across directories, unlink, make a directory.
 fn group_work(v: &mut Volume<MemDev>) {
     let big = ino_of(v, "/big");
     replace(v, big, &pattern(70, 25 * BLOCK_SIZE + 17));
@@ -853,8 +797,7 @@ fn a_change_group_is_atomic_across_files_and_directories() {
         assert_ne!(old.live, new.live);
         assert_eq!(old.snaps, new.snaps);
         let log = v.device().log.clone();
-        // the writes of the group come before its commit, so cuts inside the
-        // group show the old state and cuts inside the commit old or new
+        // The group's writes come before its commit, so a cut in the group shows the old state and a cut in the commit shows old or new.
         sweep(&base, &log, &[old, new]);
         assert_clean(&mut v);
     }
@@ -905,8 +848,6 @@ fn power_cut_during_a_group_that_runs_over_a_deep_tree_and_a_snapshot() {
     sweep(&base, &log, &[old, new]);
 }
 
-// ── change groups ─────────────────────────────────────────────────
-
 #[test]
 fn abort_gives_everything_back() {
     let mut v = fresh(2048);
@@ -925,7 +866,6 @@ fn abort_gives_everything_back() {
     assert_eq!((st.blocks_used, st.blocks_pending_free, st.inode_slots), (used.blocks_used, 0, used.inode_slots));
     assert_eq!(v.generation(), gen, "an abort committed something");
     assert_clean(&mut v);
-    // the same work again, committed this time, lands
     v.begin_group().unwrap();
     group_work(&mut v);
     v.commit_group().unwrap();
@@ -948,8 +888,7 @@ fn abort_restores_the_free_inode_list_and_the_blocks_of_a_snapshot() {
     let before = full(&mut v);
     let used = v.statfs().blocks_used;
     v.begin_group().unwrap();
-    // reuses the freed inode slot, drops blocks the snapshot names (they go
-    // to the dead list inside the group), allocates fresh ones
+    // Reuses the freed inode slot, drops blocks the snapshot names (they go to the dead list inside the group) and allocates fresh ones.
     put(&mut v, d, "reborn", &pattern(80, 5000));
     let big = ino_of(&mut v, "/big");
     replace(&mut v, big, &pattern(81, 10 * BLOCK_SIZE));
@@ -998,7 +937,6 @@ fn a_group_that_runs_out_of_space_is_aborted_cleanly() {
     assert_eq!(full(&mut v), before);
     assert_eq!(v.statfs().blocks_used, used);
     assert_clean(&mut v);
-    // all the space is usable again
     put(&mut v, 1, "after", &pattern(91, 100 * BLOCK_SIZE));
     v.commit().unwrap();
     assert_clean(&mut v);
@@ -1028,7 +966,6 @@ fn a_group_excludes_what_would_end_it_early() {
     v.begin_group().unwrap();
     v.commit_group().unwrap();
     assert_eq!(v.generation(), gen);
-    // reads inside a group see its own writes
     v.begin_group().unwrap();
     let ino = put(&mut v, 1, "c", b"seen");
     let mut b = [0u8; 4];
@@ -1037,8 +974,6 @@ fn a_group_excludes_what_would_end_it_early() {
     v.commit_group().unwrap();
     assert_clean(&mut v);
 }
-
-// ── a model-checked mix of everything ──────────────────────────────
 
 struct Rng(u64);
 impl Rng {
@@ -1169,9 +1104,7 @@ fn random_mixes_of_writes_snapshots_and_groups_match_a_model() {
     }
 }
 
-/// The engine asks the delete gate before it drops a snapshot (`storage_delete`
-/// of the effect gate): a refusal is `Error::Denied` and the snapshot stays,
-/// whole and openable; an answer of yes drops it as before. **Canary.**
+/// The engine asks the delete gate before it drops a snapshot (`storage_delete` of the effect gate). **Canary.**
 /// `envelope-delete-canary`: the engine never asks, the drop goes, red.
 #[test]
 fn a_refused_snapshot_drop_leaves_the_snapshot() {

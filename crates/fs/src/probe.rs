@@ -1,58 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Two probes live here.
-//!
-//! * [`probe_volume`]: what a partition holds (an azvol volume, a FAT32 volume,
-//!   or neither), which the native-volume mount asks before it believes a
-//!   topology row (`azvol/mount.rs`, `kernel/src/boot/azvol.rs`).
-//! * [`inode_leak_probe`], the U09-1 QEMU/board proof: `MAX_FILES + 1`
-//!   create+unlink cycles on `/` — the same path `sys_open(O_CREAT)` on any
-//!   name outside `/fat`, followed by `sys_unlink`, drives from ring 3. The
-//!   host test in `tests/host/fs-tests/src/lib.rs` (`inode_leak` module)
-//!   proves the same property; this prints one line so the gate can also
-//!   observe it on a live boot, not just on the host.
-//!
-//! The inode probe is opt-in via `feature = "fs-inode-probe"`
-//! (`crates/fs/Cargo.toml`). Its one caller is a one-line hook in
-//! `kernel/src/main.rs`'s boot path, delivered as a diff — `main.rs` is not
-//! this front's file to edit directly.
+//! What the first blocks say a partition holds. The bytes decide; a blank partition is `Unknown`.
 
 #[cfg(feature = "fs-inode-probe")]
 use crate::vfs;
 
-// ─── Volume probe (L15) ───────────────────────────────────────────────────────
-//
-// What does a partition hold? The topology's `[volume.NAME]` row says a
-// partition is an azvol volume; the row is the owner's statement, the bytes
-// are the medium's, and a mount that believed the row without looking would
-// hand a FAT32 volume, a blank partition or a stranger's data to the azvol
-// engine. The probe reads the two places a superblock can be (blocks 0 and
-// 64) and one FAT boot sector, and says which it is. It never writes and never
-// formats: a blank partition is `Unknown` and the mount refuses it.
-
 use super::azvol::layout::{Superblock, SB_SLOTS};
 use super::azvol::{Error, BLOCK_SIZE};
 
-/// What a partition's first blocks say it holds ([`probe_volume`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolumeKind {
-    /// An azvol superblock that checks out (magic, checksum, version, geometry
-    /// derived from the block count): the volume's size in blocks and the
-    /// newest valid copy's commit generation.
+    /// Size in blocks, and the generation of the newest copy that checks out.
     Azvol { blocks: u64, generation: u64 },
-    /// The azvol magic is there but no copy is usable: damaged, or a feature
-    /// this build does not have. The error is the newest copy's.
+    /// Magic matched, but no copy is usable: damaged, or a feature this build does not have.
     AzvolRefused(Error),
-    /// A FAT32 boot sector (what the boot, latch and CRASH.LOG volume holds).
     Fat32,
-    /// Neither: blank, or something else.
+    /// Blank, or something else.
     Unknown,
 }
 
-/// A FAT32 BIOS parameter block, as far as telling it from other data needs:
-/// the 0x55AA signature, a sector size and cluster size that are powers of
-/// two in range, no fixed root directory and a 32-bit FAT size (the fields
-/// FAT12/16 and exFAT use differently).
+/// 0x55AA, a power-of-two sector and cluster size in range, no fixed root, and a 32-bit FAT size. FAT12/16 and exFAT use those fields differently.
 fn looks_like_fat32(s: &[u8]) -> bool {
     if s.len() < 512 || s[510] != 0x55 || s[511] != 0xAA {
         return false;
@@ -70,9 +37,7 @@ fn looks_like_fat32(s: &[u8]) -> bool {
         && fat32 != 0
 }
 
-/// Classify the medium behind `read`, which reads one azvol block (4096 bytes)
-/// by number and answers whether it could. The newest of the two superblock
-/// copies that decode wins, as the mount picks them.
+/// `read` fetches one 4096-byte block by number and says whether it could.
 pub fn probe_volume(read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> VolumeKind {
     let mut buf = alloc::vec![0u8; BLOCK_SIZE];
     let mut best: Option<Superblock> = None;
@@ -103,13 +68,6 @@ pub fn probe_volume(read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> VolumeKind 
     }
 }
 
-/// Run `MAX_FILES + 1` create/unlink cycles on `/`.
-///
-/// A leaked inode or entry makes the `(MAX_FILES + 1)`th cycle's `vfs_open`
-/// fail with the pool exhausted; when every cycle frees what it took, all
-/// `MAX_FILES + 1` complete. Either outcome is printed — this probe never
-/// panics on failure, so a regression shows up as a grep-able line instead of
-/// a silent hang.
 #[cfg(not(feature = "fs-inode-probe"))]
 pub fn inode_leak_probe() {}
 

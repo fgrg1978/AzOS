@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Whether a device may bind a class driver (decision rule `usb-authorize`).
-//!
-//! A USB device names its own class: a flash stick posing as a keyboard types what its firmware
-//! says, with the user's rights. So the driver binds on [`decide`], from the build's [`Policy`]
-//! and the core's [`Facts`], and records the answer ([`record`]), checking the class (1), the
-//! hubs above the device (2), then its other interfaces (3). The `[device.*]` topology rows
-//! cannot name a USB device yet, so `HWBUS_AUTOBIND_TOPOLOGY` defaults `USB_HID_ADMIT` to n.
+//! A device names its own class, so a flash stick posing as a keyboard types with the user's rights (`usb-authorize`).
+//! Class, then the hubs above it, then its other interfaces. `[device.*]` rows cannot name USB yet, so `HWBUS_AUTOBIND_TOPOLOGY` defaults `USB_HID_ADMIT` to n.
 
 use azos_decision::{Rule, Verdict};
 

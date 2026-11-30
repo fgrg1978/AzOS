@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The NTB-16 parser and builder, and the class-specific descriptor parser,
-//! on bytes: no controller, no device.
+//! NTB-16 parser and builder, and the class-specific descriptor parser, on bytes: no controller, no device.
 
 use azos_usb::class::cdc::ntb::{
     NtbError, Params, Rx16, Tx16, TxParams, NDP16_SIG, NTH16_SIG, TX_MAX_DATAGRAMS,
@@ -9,8 +8,6 @@ use azos_usb::class::cdc::ntb::{
 use azos_usb::class::cdc::{mac_from_string, parse_comm, CommInfo};
 
 use crate::fixtures::{cs, ep, iface, AcmFn, NetFn};
-
-// ---- Blocks as a device builds them ----
 
 fn nth(seq: u16, block: usize, ndp: usize) -> Vec<u8> {
     let mut h = Vec::new();
@@ -34,8 +31,7 @@ fn ndp(sig: u32, len: usize, next: usize, entries: &[(usize, usize)]) -> Vec<u8>
     n
 }
 
-/// The layout the reference host's peers use: the NTH, the NDP right after
-/// it, then the datagrams on 4-byte boundaries.
+/// The layout the reference host's peers use: the NTH, the NDP right after it, then the datagrams on 4-byte boundaries.
 fn block(dgs: &[&[u8]]) -> Vec<u8> {
     let ndp_len = 8 + 4 * (dgs.len() + 1);
     let mut off = 12 + ndp_len;
@@ -60,8 +56,7 @@ fn frame(n: usize, tag: u8) -> Vec<u8> {
     (0..n).map(|i| tag.wrapping_add(i as u8)).collect()
 }
 
-/// Every datagram of `b` (of which `actual` bytes arrived), or the error that
-/// ended the block, with what was yielded before it.
+/// Every datagram of `b` (of which `actual` bytes arrived), or the error that ended the block, with what was yielded before it.
 fn read(b: &[u8], actual: usize) -> (Vec<Vec<u8>>, Option<NtbError>) {
     let mut r = match Rx16::open(b, actual) {
         Ok(r) => r,
@@ -76,8 +71,6 @@ fn read(b: &[u8], actual: usize) -> (Vec<Vec<u8>>, Option<NtbError>) {
         }
     }
 }
-
-// ---- Receive ----
 
 #[test]
 fn a_block_with_several_datagrams_is_read_in_order() {
@@ -120,13 +113,11 @@ fn a_block_longer_than_what_arrived_is_refused() {
 fn headers_that_lie_are_refused() {
     let blk = block(&[&frame(60, 1)]);
     let n = blk.len();
-    // Shorter than an NTH.
     assert_eq!(read(&blk[..8], 8).1, Some(NtbError::Short));
     // Not an NTH16 (an NTH32 is "ncmh").
     let mut b = blk.clone();
     b[0] = b'n';
     assert_eq!(read(&b, n).1, Some(NtbError::Signature));
-    // wHeaderLength.
     let mut b = blk.clone();
     b[4] = 16;
     assert_eq!(read(&b, n).1, Some(NtbError::HeaderLength));
@@ -157,7 +148,6 @@ fn a_datagram_past_the_end_of_the_block_ends_the_block() {
     let e2 = 12 + 8 + 4;
     blk[e2 + 2..e2 + 4].copy_from_slice(&200u16.to_le_bytes());
     let (got, err) = read(&blk, n);
-    // The first datagram stands; the bad one ends the block.
     assert_eq!(got, vec![a]);
     assert_eq!(err, Some(NtbError::Datagram));
 }
@@ -191,7 +181,6 @@ fn an_entry_table_without_a_terminator_ends_with_the_ndp() {
 
 #[test]
 fn chained_ndps_are_followed_in_order() {
-    // NTH, NDP 1 at 12 (one datagram, next = 36), NDP 2 at 36, datagrams.
     let (a, b) = (frame(60, 1), frame(60, 2));
     let mut blk = nth(1, 0, 12);
     blk.extend(ndp(NDP16_SIG, 16, 36, &[(60, 60), (0, 0)]));
@@ -229,8 +218,6 @@ fn an_ndp_chain_that_loops_or_runs_on_is_cut() {
     assert!(got.len() <= 5, "the chain is cut after a few NDPs, not read to the end");
 }
 
-// ---- Build ----
-
 fn build(p: TxParams, frames: &[Vec<u8>]) -> (Vec<u8>, usize) {
     let mut t = Tx16::new(p);
     let mut buf = vec![0xeeu8; 65536];
@@ -250,7 +237,6 @@ fn plain() -> TxParams {
 fn one_frame_makes_the_block_the_wire_expects() {
     let f = frame(60, 9);
     let (b, n) = build(plain(), std::slice::from_ref(&f));
-    // NTH (12), the frame at 12, the NDP at 72 (aligned), 16 bytes of it.
     let mut want = nth(0, 88, 72);
     want.extend(&f);
     want.extend(ndp(NDP16_SIG, 16, 0, &[(12, 60), (0, 0)]));
@@ -259,7 +245,6 @@ fn one_frame_makes_the_block_the_wire_expects() {
 
 #[test]
 fn the_divisor_and_the_remainder_place_each_datagram() {
-    // Datagrams start at 2 modulo 8; the NDP at a multiple of 16.
     let p = TxParams { divisor: 8, remainder: 2, ndp_align: 16, ..plain() };
     let frames = vec![frame(61, 1), frame(77, 2), frame(60, 3)];
     let (b, _) = build(p, &frames);
@@ -300,18 +285,15 @@ fn a_block_does_not_outgrow_its_limits() {
     assert_eq!(n, 3);
     let total = t.finish(&mut |o, b| buf[o..o + b.len()].copy_from_slice(b));
     assert!(total <= 400, "{total}");
-    // The datagram limit of the device.
     let mut t = Tx16::new(TxParams { max_datagrams: 2, ..plain() });
     assert!(t.add(&frame(60, 0), &mut |_, _| {}));
     assert!(t.add(&frame(60, 0), &mut |_, _| {}));
     assert!(!t.can_add(60));
-    // Ours.
     let mut t = Tx16::new(TxParams { max_size: 60000, ..plain() });
     for _ in 0..TX_MAX_DATAGRAMS {
         assert!(t.add(&frame(14, 0), &mut |_, _| {}));
     }
     assert!(!t.can_add(14));
-    // A frame that is nothing, or more than a block holds.
     assert!(!t.can_add(0));
     assert!(!Tx16::new(plain()).can_add(70000));
 }
@@ -330,8 +312,6 @@ fn the_sequence_counts_blocks_and_a_block_after_a_block_starts_clean() {
     }
 }
 
-// ---- GET_NTB_PARAMETERS ----
-
 #[test]
 fn the_parameters_are_parsed_and_the_odd_ones_normalized() {
     let raw = crate::fixtures::ntb_params(3, 16384, 8192, 8, 2, 16, 5);
@@ -343,23 +323,18 @@ fn the_parameters_are_parsed_and_the_odd_ones_normalized() {
     // The device's limit counts the pad byte the host may add after a block.
     let tx = p.tx(60000);
     assert_eq!(tx, TxParams { max_size: 8191, ndp_align: 16, divisor: 8, remainder: 2, max_datagrams: 5 });
-    // Our buffer is the smaller limit.
     assert_eq!(p.tx(4000).max_size, 4000);
-    // An alignment that is not a power of two, a divisor of 0, a remainder
-    // past the divisor: the reference host's defaults.
+    // An alignment that is not a power of two, a divisor of 0, a remainder past the divisor: the reference host's defaults.
     let odd = Params { out_align: 6, out_divisor: 0, out_remainder: 9, ..p };
     let tx = odd.tx(60000);
     assert_eq!((tx.ndp_align, tx.divisor, tx.remainder), (4, 4, 0));
     // A device that states no size takes ours; blocks count in 16 bits.
     assert_eq!(Params { out_max: 0, ..p }.tx(100_000).max_size, 65535);
-    // Too short a table.
     assert_eq!(Params::parse(&raw[..27]), None);
     let mut short = raw.clone();
     short[0] = 12;
     assert_eq!(Params::parse(&short), None);
 }
-
-// ---- Class-specific descriptors ----
 
 fn cfg(body: Vec<u8>) -> Vec<u8> {
     crate::fixtures::config(2, body)
@@ -403,7 +378,6 @@ fn the_union_wins_over_the_next_interface_and_its_absence_falls_back_to_it() {
 
 #[test]
 fn descriptors_of_another_interface_are_not_this_ones() {
-    // Two functions: the second's descriptors do not leak into the first.
     let mut body = NetFn::ecm().bytes();
     body.extend(NetFn { comm: 2, data: 3, union_data: 3, mac_idx: 9, segment: 1500, base: 4, ..NetFn::ncm() }.bytes());
     let c = crate::fixtures::config(4, body);
@@ -416,7 +390,6 @@ fn descriptors_of_another_interface_are_not_this_ones() {
 #[test]
 fn a_damaged_descriptor_ends_the_walk_without_a_panic() {
     let mut c = cfg(NetFn::ecm().bytes());
-    // Truncate in the middle of the Ethernet descriptor, then lie about a length.
     let i = parse_comm(&c[..30], 0);
     assert_eq!(i.mac_string, 0);
     let at = c.iter().position(|w| *w == 0x0f).unwrap() - 2;
@@ -426,7 +399,6 @@ fn a_damaged_descriptor_ends_the_walk_without_a_panic() {
     let _ = parse_comm(&c[..], 0);
     assert_eq!(parse_comm(&[][..], 0).data_iface, 1);
     assert_eq!(parse_comm(&c[..5], 0).data_iface, 1);
-    // Anything else in there is skipped.
     let mut body = iface(0, 0, 0, 2, 6);
     body.extend(cs(0x99, &[1, 2, 3]));
     body.extend(ep(0x81, 3, 16, 8));

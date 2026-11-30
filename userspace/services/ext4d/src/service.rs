@@ -1,29 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The file protocol (`azos_devif::fs`) over a read-only ext4 volume.
-//!
-//! The kernel's capability on the endpoint, which carries [`DIR_BADGE`], is
-//! the volume's root [`Dir`]; no other caller is answered as a directory. An
-//! open file is a [`Node`]: a capability on the same endpoint derived with a
-//! badge of its own ([`Host::derive`]) and lent to the opener. The badge is
-//! the slot in its low bits and an open sequence above, which starts at the
-//! server's incarnation ([`Host::incarnation`]): a badge an earlier server or
-//! an earlier open of the slot lent reaches nothing. Names and data
-//! are in the region the server shares with its client: an [`Extent`] is an
-//! offset and a length in it, checked before it is touched.
-//!
-//! Every change of the tree is refused [`READ_ONLY`]: this is the read-only
-//! stage of the format. Symlinks are followed beneath the volume's root, so a
-//! client sees the file a link names, as on a file system without links; an
-//! open or a stat that names a `floor` is rooted at the directory its first
-//! components make, and a link that leads out of it, or that is one of those
-//! components, is refused `DENIED`.
-//!
-//! The slots are few ([`NODES`]); an open past them takes the slot used
-//! longest ago and revokes what was lent from it, so a client that kept a
-//! capability it no longer uses finds it stale and opens again. A slot whose
-//! revoke failed keeps serving its badge and is never used again: its copy
-//! may still be out there.
+//! Read-only ext4 behind the `azos_devif::fs` protocol.
 
 use azos_abi::syscall_nr::{
     READDIR_NAME_BYTES, STATFS_BYTES, STATFS_OFF_BFREE, STATFS_OFF_BLOCKS, STATFS_OFF_BSIZE, STATFS_OFF_FFREE,
@@ -47,25 +24,17 @@ pub const STATFS_TYPE_EXT4: u32 = 6;
 /// What an opener is lent: the call right on the endpoint (`CapPerms::WRITE`).
 pub const NODE_RIGHTS: u16 = azos_abi::cap::CapPerms::WRITE.bits() as u16;
 
-/// What the service needs of the system it runs in.
 pub trait Host {
     /// The region shared with the client.
     fn region(&mut self) -> &mut [u8];
     /// A capability on this server's endpoint carrying `badge`, to lend.
     fn derive(&mut self, badge: u32) -> Option<u32>;
-    /// Withdraw a capability [`Host::derive`] made, and what was lent of it:
-    /// `false` when the copies could not be revoked.
+    /// Withdraw a capability [`Host::derive`] made and what was lent of it. `false` when the copies could not be revoked.
     fn revoke(&mut self, handle: u32) -> bool;
-    /// A number this run of the server has and the previous one had not:
-    /// where its open sequence starts.
+    /// A number this run has and the previous one had not, where the open sequence starts.
     fn incarnation(&mut self) -> u32;
-    /// Directory steps (blocks walked, holes skipped) one request may spend
-    /// before it answers busy: one request cannot hold the single-threaded
-    /// server. A step that has to read a block through the ring costs about a
-    /// millisecond (the server polls it at that grain), so the client's reply
-    /// budget in milliseconds is the allowance that keeps the server from
-    /// still walking long after the client stopped waiting; steps served from
-    /// the metadata cache are cheaper. An estimate, not a deadline.
+    /// Directory steps (blocks walked, holes skipped) before busy: one request cannot hold the single-threaded server.
+    /// An uncached step is about a millisecond (the poll grain), so this is the client's reply budget in milliseconds. An estimate, not a deadline.
     fn call_steps(&mut self) -> u32;
 }
 
@@ -76,8 +45,7 @@ struct Open {
     handle: u32,
     badge: u32,
     used: u64,
-    /// Its revoke failed: it keeps serving its badge, and the slot is never
-    /// handed out again.
+    /// Revoke failed: it keeps serving its badge, and the slot is never handed out again.
     pinned: bool,
 }
 
@@ -87,10 +55,8 @@ enum Slot {
     Open(Open),
 }
 
-/// What a block completion popped while waiting for entry `want` is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Completion {
-    /// The entry's own: its result.
     Mine(i32),
     /// An earlier entry's, which came after its waiter gave up: dropped.
     Stale,
@@ -98,8 +64,7 @@ pub enum Completion {
     Stray,
 }
 
-/// Classify the completion `(tag, result)` popped while waiting for `want`
-/// (tags are handed out increasing, one entry in flight at a time).
+/// Tags are handed out increasing, one entry in flight at a time.
 pub fn completion(want: u64, tag: u64, result: i32) -> Completion {
     if tag == want {
         Completion::Mine(result)
@@ -110,25 +75,20 @@ pub fn completion(want: u64, tag: u64, result: i32) -> Completion {
     }
 }
 
-/// The service: the volume, the open files, the call being served.
 pub struct Service<S: BlockSource, H: Host> {
     pub vol: Volume<S>,
     pub host: H,
     nodes: [Slot; NODES],
-    /// The badge of the call being served: [`DIR_BADGE`] the root
-    /// directory, else an open file's.
+    /// [`DIR_BADGE`] is the root directory. Any other badge is an open file.
     pub badge: u32,
     /// The open sequence: the high bits of the next badge.
     seq: u32,
     clock: u64,
-    /// Where the last listing stopped: directory, index of the next entry,
-    /// its position.
+    /// Where the last listing stopped: directory, index of the next entry, its position.
     cursor: Option<(u32, u32, u64)>,
-    /// Directory steps one request may spend ([`Host::call_steps`]).
     pub call_steps: u32,
 }
 
-/// The parser's refusal as the protocol's code.
 pub fn code(e: Error) -> u32 {
     match e {
         Error::NotFound => NOT_FOUND,
@@ -143,15 +103,12 @@ pub fn code(e: Error) -> u32 {
     }
 }
 
-/// The bytes of `e` in `region`, or `None` when it reaches outside.
 fn span(region: &[u8], e: Extent) -> Option<core::ops::Range<usize>> {
     let off = usize::try_from(e.off).ok()?;
     let end = off.checked_add(e.len as usize)?;
     (end <= region.len()).then_some(off..end)
 }
 
-/// The name `e` holds (up to its first NUL), copied out of the region and
-/// checked: relative, and never above the directory it names from.
 fn name_of(region: &[u8], e: Extent, out: &mut [u8; PATH_MAX]) -> Result<usize, u32> {
     let r = span(region, e).ok_or(outcome::BAD_ARGUMENT)?;
     let raw = &region[r];
@@ -174,8 +131,6 @@ fn name_of(region: &[u8], e: Extent, out: &mut [u8; PATH_MAX]) -> Result<usize, 
     Ok(n)
 }
 
-/// Where the `n`th component of `name` ends (empty components do not count),
-/// `None` when it has fewer.
 fn components_end(name: &[u8], n: usize) -> Option<usize> {
     let mut seen = 0;
     let mut start = 0;
@@ -211,11 +166,7 @@ impl<S: BlockSource, H: Host> Service<S, H> {
         }
     }
 
-    /// The inode `e` names, symlinks followed, with the first `floor` components
-    /// of the name as the directory the caller is rooted at: what is below it is
-    /// resolved beneath it, and no symlink leads out. A symlink among the
-    /// floor's own components is refused too, so a grant made through a link
-    /// (`lib` -> `usr/lib`) is refused rather than followed.
+    /// Rooted at the first `floor` components. No symlink leads out, and a symlink among them is refused (`lib` -> `usr/lib`).
     fn resolve_beneath(&mut self, e: Extent, floor: u32) -> Result<Inode, u32> {
         if self.badge != DIR_BADGE {
             return Err(outcome::DENIED);
@@ -226,10 +177,7 @@ impl<S: BlockSource, H: Host> Service<S, H> {
         self.resolve_path(&buf[..n], floor, true).map_err(code)
     }
 
-    /// The inode `name` names, rooted at the directory its first `floor`
-    /// components make (the volume's root for 0).
-    /// Spends the allowance the request began with: a request that resolves
-    /// several paths shares one.
+    /// `floor` of 0 is the volume's root. The step allowance begun for this request is shared across every path it resolves.
     fn resolve_path(&mut self, name: &[u8], floor: u32, follow_last: bool) -> Result<Inode, Error> {
         if cfg!(feature = "seen-budget-canary") {
             self.vol.begin_call(self.call_steps);
@@ -242,7 +190,6 @@ impl<S: BlockSource, H: Host> Service<S, H> {
         self.vol.resolve_beneath(&base, &name[end..], follow_last)
     }
 
-    /// The open file of the call's badge.
     fn node(&mut self) -> Result<&mut Open, u32> {
         if self.badge == DIR_BADGE || self.badge == 0 {
             return Err(outcome::DENIED);
@@ -264,7 +211,6 @@ impl<S: BlockSource, H: Host> Service<S, H> {
         }
     }
 
-    /// Write `bytes` to the region at `e`, which must hold them.
     fn put(&mut self, e: Extent, bytes: &[u8]) -> Result<(), u32> {
         let region = self.host.region();
         let r = span(region, e).ok_or(outcome::BAD_ARGUMENT)?;
@@ -275,8 +221,7 @@ impl<S: BlockSource, H: Host> Service<S, H> {
         Ok(())
     }
 
-    /// The entry `index` of directory `dir`, from the cursor when it stopped
-    /// right before it.
+    /// Entry `index`, resumed from the cursor when the listing stopped right before it.
     fn entry(&mut self, dir: &Inode, index: u32, e: &mut DirEntry) -> Result<bool, u32> {
         let (mut i, mut pos) = match self.cursor {
             Some((d, ci, cp)) if d == dir.ino && ci <= index => (ci, cp),
@@ -300,8 +245,7 @@ impl<S: BlockSource, H: Host> Service<S, H> {
         }
     }
 
-    /// What a client sees of entry `e` of the directory `dir` names: the
-    /// file a symlink names, or the link itself when it names nothing.
+    /// The file a symlink names, or the link itself when the link names nothing.
     fn seen(&mut self, dir: &[u8], floor: u32, e: &DirEntry) -> Result<Inode, Error> {
         let own = self.vol.inode(e.ino)?;
         if !own.is_symlink() && !cfg!(feature = "seen-resolve-canary") {
@@ -347,7 +291,6 @@ fn done<T: Default>(r: Result<T, u32>) -> Out<T> {
 
 impl<S: BlockSource, H: Host> Dir for Service<S, H> {
     fn openat(&mut self, name: Extent, flags: u32, floor: u32) -> Out<Lent<OpenNode>> {
-        // A read-only volume: an open that asks for anything but `READ` is refused.
         if flags as u64 != azos_abi::fs::OpenFlags::READ.bits() {
             return Out::new(READ_ONLY, Lent::none());
         }
@@ -356,9 +299,7 @@ impl<S: BlockSource, H: Host> Dir for Service<S, H> {
             Ok(i) => i,
             Err(c) => return Out::new(c, Lent::none()),
         };
-        // A free slot, else the one used longest ago, whose lent copy goes; a
-        // slot whose copy could not be revoked is dead, and the next oldest is
-        // tried.
+        // A free slot, else the one used longest ago. Revoke failure pins it, and the next oldest is tried.
         let slot = loop {
             if let Some(s) = self.nodes.iter().position(|o| matches!(o, Slot::Free)) {
                 break s;

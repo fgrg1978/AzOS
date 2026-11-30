@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for `azos_ethercat`.
-//!
-//! `model` is a scripted slave chain (reusable by the cyclic master's tests);
-//! `Harness` plays the master's side of one exchange over it.
+//! Scripted slave chain, and the master's side of one exchange.
 
 #[cfg(test)]
 mod model;
@@ -37,8 +34,7 @@ mod harness {
             Harness { bus, now: 1_000_000, idx: 0 }
         }
 
-        /// One datagram in one frame; returns the working counter and the data
-        /// as the last slave left it. The index must come back unchanged.
+        /// Working counter, and the data the last slave left.
         pub fn single(&mut self, cmd: Cmd, addr: Addr, data: &[u8]) -> (u16, Vec<u8>) {
             let mut buf = [0xAAu8; frame::MAX_FRAME];
             let mut fb = FrameBuilder::new(&mut buf, BROADCAST_MAC, MASTER_MAC).unwrap();

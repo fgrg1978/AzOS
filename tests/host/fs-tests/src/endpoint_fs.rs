@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A mount served from ring 3 (`crates/fs/src/endpoint.rs`) behind the real
-//! VFS: a client opens, reads, stats and lists it as any volume, and what
-//! the server answers out of contract is refused, not served.
-//!
-//! The server here is a small in-memory one that answers the file protocol
-//! (`azos_devif::fs`) through its generated dispatchers; the real one, over
-//! ext4, is `tests/host/ext4-tests` (`protocol`).
+//! Out-of-contract answers from a ring-3 file server are refused, not served.
 
 use super::{endpoint, serial, vfs};
 use azos_abi::syscall_nr::{READDIR_NAME_BYTES, STAT_BYTES};
@@ -159,18 +153,13 @@ impl Node for Server {
 
 /// The server answers half of each read and never says the file ended.
 static LIAR: AtomicBool = AtomicBool::new(false);
-/// Reads the server answered; from `LIE_FROM` on it lies as `LIAR` does.
 static READS: AtomicU32 = AtomicU32::new(0);
 static LIE_FROM: AtomicU32 = AtomicU32::new(u32::MAX);
-/// A name the server lists in place of every entry's.
 static BAD_NAME: Mutex<Option<Vec<u8>>> = Mutex::new(None);
-/// The server's incarnation, as the kernel's link reports it.
 static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-/// Ops that would change the tree, as the server saw them.
 static CHANGES: AtomicU32 = AtomicU32::new(0);
 static CLOSED: AtomicU32 = AtomicU32::new(0);
-/// The floor of every open and stat the server saw (an open whose file the mount
-/// already holds open reaches it as a stat only).
+/// An open whose file the mount already holds open reaches the server as a stat only.
 static FLOORS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 struct TestLink(Mutex<Server>);
@@ -247,8 +236,7 @@ fn read_path(path: &str, chunk: usize) -> Option<Vec<u8>> {
     let mut b = vec![0u8; chunk];
     loop {
         let n = vfs::vfs_read(&mut t, fd, b.as_mut_ptr(), chunk);
-        // An error ends the read as the end of the file does; what was read
-        // is what the caller compares.
+        // An error ends the read as the end of the file does. The caller sees the bytes gathered.
         if n <= 0 {
             break;
         }
@@ -258,8 +246,6 @@ fn read_path(path: &str, chunk: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// **A client reads the mount as it reads any volume**: whole files at any
-/// read size, sizes and types by stat, entries by listing.
 #[test]
 fn a_client_reads_the_mount_as_any_volume() {
     let _g = serial();
@@ -287,8 +273,6 @@ fn a_client_reads_the_mount_as_any_volume() {
     );
 }
 
-/// **A change is refused before it reaches the server**: the mount is
-/// read-only, so neither a writable open nor a tree change asks it.
 #[test]
 fn changes_are_refused_before_the_server() {
     let _g = serial();
@@ -303,12 +287,7 @@ fn changes_are_refused_before_the_server() {
     assert_eq!(CHANGES.load(Ordering::SeqCst), before);
 }
 
-/// **A short read the server does not call the end is not served as the
-/// file**: the client gets nothing rather than a truncated file it would
-/// take for the whole one, and its size from stat says it is missing bytes.
-///
-/// **Canary.** `endpoint-short-read-canary`: the mount takes the server's
-/// count as it comes, and the client reads a prefix of the file.
+/// **Canary.** `endpoint-short-read-canary`: the mount takes the server's count as it comes, and the client reads a prefix of the file.
 #[test]
 fn a_short_read_is_never_served_as_the_file() {
     let _g = serial();
@@ -322,8 +301,6 @@ fn a_short_read_is_never_served_as_the_file() {
     assert_eq!(read_path("/ep/hello.txt", 64).unwrap(), b"hello from ring 3\n");
 }
 
-/// **A capability the server took back is opened again**: the read after
-/// it still answers the file.
 #[test]
 fn a_node_the_server_dropped_is_opened_again() {
     let _g = serial();
@@ -336,10 +313,6 @@ fn a_node_the_server_dropped_is_opened_again() {
     assert_eq!(read_path("/ep/hello.txt", 64).unwrap(), b"hello from ring 3\n");
 }
 
-/// **A read that fails in the middle of a file is an error, not the end of
-/// it**: the client's `vfs_read` answers -1 (Io), so `cat` or `cp` never
-/// end cleanly with a truncated file.
-///
 /// **Canary.** `endpoint-eof-canary`: the failure reads as 0 bytes again.
 #[test]
 fn a_read_that_fails_mid_file_is_an_error_not_the_end() {
@@ -351,7 +324,6 @@ fn a_read_that_fails_mid_file_is_an_error_not_the_end() {
     assert!(fd >= 0);
     let mut b = vec![0u8; 4096];
     assert_eq!(vfs::vfs_read(&mut t, fd, b.as_mut_ptr(), 4096), 4096);
-    // From the next read on, the server lies.
     LIE_FROM.store(READS.load(Ordering::SeqCst), Ordering::SeqCst);
     let n = vfs::vfs_read(&mut t, fd, b.as_mut_ptr(), 4096);
     LIE_FROM.store(u32::MAX, Ordering::SeqCst);
@@ -359,10 +331,7 @@ fn a_read_that_fails_mid_file_is_an_error_not_the_end() {
     assert!(n < 0, "a read refused after 4096 of 10000 bytes answered {n}, which a client takes for the end");
 }
 
-/// **A listed name is one component**: an empty name, `.` or `..`, a `/` or
-/// a NUL with bytes after it is refused, whatever the server says (Linux's
-/// `verify_dirent_name`).
-///
+/// Linux `verify_dirent_name`: empty, `.`, `..`, a `/`, or a NUL with bytes after it.
 /// **Canary.** `endpoint-name-canary`.
 #[test]
 fn a_listed_name_that_is_not_one_component_is_refused() {
@@ -379,10 +348,6 @@ fn a_listed_name_that_is_not_one_component_is_refused() {
     assert!(vfs::vfs_readdir(b"/ep", 0, &mut e).is_ok());
 }
 
-/// **A server that restarted is asked again**: the opens the mount kept from
-/// the earlier one are dropped, even where the new server has the same
-/// handle in use for another file.
-///
 /// **Canary.** `endpoint-epoch-canary`: the cached open is kept.
 #[test]
 fn a_restarted_server_is_opened_again() {
@@ -393,8 +358,7 @@ fn a_restarted_server_is_opened_again() {
     {
         let mut s = link().0.lock().unwrap();
         s.open.clear();
-        // Other clients' opens take the new server's handles, whichever the
-        // mount kept from the earlier one.
+        // Other clients hold the new server's handles, including any the mount kept.
         let n = s.open.capacity().max(64);
         s.open.clear();
         s.open.resize(n, Some((big(), 0)));
@@ -403,12 +367,7 @@ fn a_restarted_server_is_opened_again() {
     assert_eq!(read_path("/ep/hello.txt", 64).unwrap(), b"hello from ring 3\n");
 }
 
-/// **An open through a directory capability tells the server where the
-/// caller is rooted**: the components of the path that the capability's
-/// directory covers, so the server can refuse a link that leads out of it.
-///
-/// **Canary.** `endpoint-floor-canary`: every key is rooted at the mount, and
-/// both opens below say 0.
+/// **Canary.** `endpoint-floor-canary`: every key is rooted at the mount, and both opens below say 0.
 #[test]
 fn an_open_beneath_a_directory_names_its_floor_to_the_server() {
     let _g = serial();
@@ -433,13 +392,7 @@ fn an_open_beneath_a_directory_names_its_floor_to_the_server() {
     assert!(seen.contains(&0), "an open beneath the mount or above it is rooted at the mount: {seen:?}");
 }
 
-/// **A server's refusal of a link that leaves the caller's directory is an
-/// open that fails, with the refusal's own code from the mount**: no
-/// descriptor, and nothing of the target's size. The same link opened by a
-/// caller rooted at the mount is the file it names.
-///
-/// **Canary.** `endpoint-floor-canary`: the server is never told the floor, and
-/// the first open succeeds.
+/// **Canary.** `endpoint-floor-canary`: the server is never told the floor, and the first open succeeds.
 #[test]
 fn a_link_out_of_the_callers_directory_is_not_opened() {
     let _g = serial();
@@ -451,14 +404,8 @@ fn a_link_out_of_the_callers_directory_is_not_opened() {
     vfs::vfs_close(&mut t, fd);
 }
 
-/// **A link out of the caller's directory is refused by stat, listing and
-/// statfs as it is by open**: the three tell the server the floor, and what
-/// it refuses (`DENIED`) is the mount's `Denied`, not an absent file or an
-/// empty listing. The same link from a caller rooted at the mount is the
-/// directory it names.
-///
-/// **Canary.** `endpoint-floor-canary`: none of the three says it, and each
-/// refusal below becomes an answer.
+/// The server's `DENIED` is the mount's `Denied`, not an absent file or an empty listing.
+/// **Canary.** `endpoint-floor-canary`: none of the three says it, and each refusal below becomes an answer.
 #[test]
 fn stat_listing_and_statfs_refuse_a_link_out_of_the_callers_directory() {
     let _g = serial();
@@ -472,16 +419,7 @@ fn stat_listing_and_statfs_refuse_a_link_out_of_the_callers_directory() {
     assert!(vfs::vfs_statfs_beneath(b"/ep", b"/ep/dir/link").is_ok());
 }
 
-/// **An op that changes the tree beneath a directory is refused by the
-/// read-only mount before the server is asked anything**: an unlink, a
-/// truncate, a rename, a mkdir and an rmdir of the link that leaves the
-/// caller's directory answer `ReadOnly`, and no stat reaches the server
-/// (nothing is learnt about what the link names). Rooted at the mount the
-/// answer is the same: the floor is not what refuses, the volume is.
-///
-/// **Canary.** `mutate-floor-canary`: the stat before the refusal reaches the
-/// server through a key rooted at the mount, and the unlink answers for what
-/// the link names (`Io`, the server's own refusal, not `ReadOnly`).
+/// **Canary.** `mutate-floor-canary`: the stat before the refusal reaches the server through a key rooted at the mount, and the unlink answers for what the link names (`Io`, the server's own refusal, not `ReadOnly`).
 #[test]
 fn a_change_beneath_a_directory_is_refused_before_the_server_is_asked() {
     let _g = serial();

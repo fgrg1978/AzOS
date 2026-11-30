@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Links rustls (rustls-rustcrypto provider) and quinn-proto into a std program
-//! for `*-unknown-azos` and runs them: the first flight of a TLS 1.3 client, a
-//! full client-to-server handshake over memory (certificate chain verified,
-//! application data echoed), and the QUIC transport types.
-//!
-//! With `tls-probe <ip:port> [server-name]` it also dials a TLS server over a
-//! `TcpStream` (the std port's sockets), handshakes against it with the test CA
-//! as the only trust anchor and prints the first line of the reply; that is the
-//! first on-device check of the whole path (socket, clock, rustls) for the
-//! testing week. Entropy is the kernel pool: getrandom 0.2 (rand_core's `OsRng`,
-//! used by the provider) and getrandom 0.4 (quinn-proto) both reach it through
-//! the std port's random source, so the program's row needs the `entropy`
-//! capability.
+//! `tls-probe <ip:port> [server-name]` dials a TLS server with the test CA as the only trust anchor.
+//! Entropy is the kernel pool: getrandom 0.2 (rand_core's `OsRng`, used by the provider) and getrandom 0.4 (quinn-proto) both reach it through the std port's random source, so the program's row needs the `entropy` capability.
 
 #![cfg_attr(target_os = "azos", feature(random))]
 

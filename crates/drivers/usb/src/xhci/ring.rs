@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! xHCI rings (xHCI 1.2, section 4.9). One page is one ring: [`RING_TRBS`]
-//! entries, the last a Link TRB that toggles the cycle bit. A TRB is the
-//! consumer's while its cycle matches the consumer's state. The producer starts
-//! at cycle 1 on a zeroed page and flips on each wrap, so a stale lap never
-//! looks valid.
+//! xHCI rings (xHCI 1.2, section 4.9). One page, the last TRB a Link that toggles the cycle bit. A TRB is the consumer's while its cycle matches the consumer's state.
+//! The producer starts at cycle 1 on a zeroed page and flips on each wrap, so a stale lap never looks valid.
 
 use super::trb::{Trb, C_CYCLE, TRB_BYTES};
 use crate::hw::{DmaBuf, Memory, PAGE};
@@ -58,13 +55,11 @@ impl ProducerRing {
         self.cycle
     }
 
-    /// Index of the TRB at bus address `bus`, if it lies in this ring.
     pub fn index_of(&self, bus: u64) -> Option<usize> {
         let off = bus.checked_sub(self.buf.bus())? as usize;
         (off < RING_TRBS * TRB_BYTES && off % TRB_BYTES == 0).then_some(off / TRB_BYTES)
     }
 
-    /// Most TRBs one transfer descriptor may take. Longer than this cannot be queued.
     pub const MAX_TD: usize = RING_TRBS - 4;
 
     fn advance<M: Memory>(&mut self, m: &M) {
@@ -109,7 +104,6 @@ impl ProducerRing {
                 last_at = self.push(m, *t);
             }
         }
-        // Publish: flip the first TRB's cycle bit to the real one.
         let o = first_idx * TRB_BYTES + 12;
         azos_dma::order::dma_wmb();
         let c = self.buf.r32(o);
@@ -143,7 +137,6 @@ impl EventRing {
         self.buf.bus()
     }
 
-    /// Empty the ring as a reset controller writes it: page zeroed, dequeue at the start, cycle 1.
     pub fn reset<M: Memory>(&mut self, m: &M) {
         self.buf.zero();
         m.to_device(self.buf.cpu(), PAGE);
@@ -151,7 +144,6 @@ impl EventRing {
         self.ccs = true;
     }
 
-    /// The next event, if the controller has written one.
     pub fn pop<M: Memory>(&mut self, m: &M) -> Option<Trb> {
         m.from_device(self.buf.cpu().wrapping_add(self.deq * TRB_BYTES), TRB_BYTES);
         let t = get(&self.buf, self.deq);

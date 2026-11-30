@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The validity window of an X.509 certificate.
-//!
-//! rustls-webpki checks a chain's dates but a pinned client builds no chain,
-//! and no X.509 parser is vendored, so this walks the DER of
-//! `Certificate -> TBSCertificate` as far as `validity`: definite lengths up to
-//! four bytes, nothing else is read. (The key is not read here: the pin hashes
-//! webpki's own SubjectPublicKeyInfo, [`crate::pin`].) Every read is
-//! bounds-checked; malformed input is `None`.
+//! `(notBefore, notAfter)` of a certificate. Definite lengths up to four bytes. Malformed input is `None`.
+//! rustls-webpki checks a chain's dates but a pinned client builds no chain, and no X.509 parser is vendored, so this walks the DER of `Certificate -> TBSCertificate` as far as `validity` and nothing else is read.
+//! The key is not read here: the pin hashes webpki's own SubjectPublicKeyInfo, [`crate::pin`].
 
 const SEQUENCE: u8 = 0x30;
 const INTEGER: u8 = 0x02;
@@ -15,7 +10,6 @@ const CONTEXT_0: u8 = 0xA0;
 const UTC_TIME: u8 = 0x17;
 const GENERALIZED_TIME: u8 = 0x18;
 
-/// One tag-length-value: the tag, its content, what follows.
 struct Tlv<'a> {
     tag: u8,
     content: &'a [u8],
@@ -62,8 +56,7 @@ fn digits(s: &[u8]) -> Option<u64> {
     s.iter().try_fold(0u64, |a, c| c.is_ascii_digit().then(|| a * 10 + (c - b'0') as u64))
 }
 
-/// A UTCTime (`YYMMDDHHMMSSZ`, 1950..2049) or GeneralizedTime
-/// (`YYYYMMDDHHMMSSZ`) as seconds since the Unix epoch.
+/// A UTCTime (`YYMMDDHHMMSSZ`, 1950..2049) or GeneralizedTime (`YYYYMMDDHHMMSSZ`) as seconds since the Unix epoch.
 fn time(t: &Tlv<'_>) -> Option<u64> {
     let (year, rest) = match t.tag {
         UTC_TIME if t.content.len() == 13 => {

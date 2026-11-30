@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Synopsys DesignWare Ethernet QoS MAC (dwmac 4.x/5.x): one DMA channel, one
-//! MTL queue, MDIO and the PHY. The VisionFive 2 `gmac0` is [`board`].
-//! [`Config::JH7110_GMAC0`] is the DTS (2048-byte FIFOs, threshold DMA, PBL 16,
-//! AXI burst 256..32, OSR 15, RGMII-ID, PHY 0). `MAC_VERSION` is checked at init.
-//!
-//! The JH7110 DMA masters are not coherent. Four 16-byte descriptors share a
-//! cache line, so each sits alone in a [`DESC_STRIDE`] line and the channel
-//! skips the rest (`DSL`, [`dsl_words`]). Buffers are whole lines. Hand-over
-//! is bracketed by [`DmaOps`] syncs.
-//!
-//! Clocks, resets and the YT8531 delay registers belong to `azos_drv_soc` and
-//! a PHY driver. Until then this relies on firmware and the PHY's straps.
+//! Synopsys DesignWare Ethernet QoS MAC (dwmac 4.x/5.x), one DMA channel.
+//! JH7110 DMA is not coherent: one descriptor per cache line, and the channel skips the rest (`DSL`).
 
 use azos_dma::Direction;
 use azos_drvkit::{Mmio, Ticks};
@@ -55,7 +45,6 @@ pub mod reg {
     pub const WINDOW: usize = 0x2000;
 }
 
-/// MAC configuration, filter, queue, version and MDIO bits.
 pub mod mac {
     pub const CFG_RE: u32 = 1 << 0;
     pub const CFG_TE: u32 = 1 << 1;
@@ -85,7 +74,6 @@ pub mod mac {
     pub const MDIO_PA_SHIFT: u32 = 21;
 }
 
-/// MTL queue and DMA channel fields.
 pub mod dma {
     pub const MODE_SWR: u32 = 1 << 0;
 
@@ -117,7 +105,6 @@ pub mod dma {
     pub const INT_FBE: u32 = 1 << 12;
     pub const INT_AIS: u32 = 1 << 14;
     pub const INT_NIS: u32 = 1 << 15;
-    /// A received frame, the RX ring running dry, a fatal bus error, and the summaries that carry them.
     pub const INT_ENABLED: u32 = INT_RI | INT_RBU | INT_FBE | INT_NIS | INT_AIS;
 
     /// `MTL_TXQ0_OPERATION_MODE`: queue enabled, threshold mode, 64-byte threshold (`snps,force_thresh_dma_mode`).
@@ -128,10 +115,8 @@ pub mod dma {
 
 /// Descriptor word bits (`dwmac4_descs.h`).
 pub mod desc {
-    /// TX, driver to device: `des2`.
     pub const TDES2_B1_LEN_MASK: u32 = 0x3FFF;
     pub const TDES2_IOC: u32 = 1 << 31;
-    /// TX, driver to device: `des3`.
     pub const TDES3_LEN_MASK: u32 = 0x7FFF;
     pub const TDES3_LD: u32 = 1 << 28;
     pub const TDES3_FD: u32 = 1 << 29;
@@ -140,10 +125,8 @@ pub mod desc {
     /// TX write-back: error summary.
     pub const TDES3_ES: u32 = 1 << 15;
 
-    /// RX, driver to device: `des3`.
     pub const RDES3_BUF1V: u32 = 1 << 24;
     pub const RDES3_IOC: u32 = 1 << 30;
-    /// RX write-back: `des3`.
     pub const RDES3_LEN_MASK: u32 = 0x7FFF;
     pub const RDES3_ES: u32 = 1 << 15;
     pub const RDES3_LD: u32 = 1 << 28;
@@ -152,30 +135,23 @@ pub mod desc {
     pub const RDES3_OWN: u32 = 1 << 31;
 }
 
-/// Bytes the hardware reads per descriptor.
 pub const DESC_BYTES: usize = 16;
 /// One descriptor per cache line (the JH7110's U74 line is 64 bytes).
 pub const DESC_STRIDE: usize = 64;
 /// One receive buffer: a whole frame (1518, 1522 tagged), a multiple of the cache line and the AXI width.
 pub const BUF_SIZE: usize = 1536;
-/// RX descriptors (Kconfig `DWMAC_RX_DESCS`). One stays unposted so the tail never equals the head.
+/// One stays unposted so the tail never equals the head.
 pub const RX_N: usize = azos_limits::DWMAC_RX_DESCS as usize;
-/// Receive buffers: one per posted descriptor.
 pub const RX_BUFS: usize = RX_N - 1;
-/// Descriptors per TX ring (Kconfig `DWMAC_TX_DESCS`).
 pub const TX_N: usize = azos_limits::DWMAC_TX_DESCS as usize;
-/// Frames one [`Dwmac::rx_harvest`] hands out.
 pub const RX_BATCH: usize = 16;
 
-/// One descriptor, alone in its cache line.
 #[repr(C, align(64))]
 pub struct Desc(pub [u32; 4]);
 
-/// One frame buffer, line-aligned.
 #[repr(C, align(64))]
 pub struct Buf(pub [u8; BUF_SIZE]);
 
-/// Both rings and every buffer. One static in the kernel, one allocation in a test.
 #[repr(C, align(64))]
 pub struct DmaMem {
     rx_desc: [Desc; RX_N],
@@ -214,7 +190,6 @@ pub const fn tx_words(buf_bus: u64, len: usize, ioc: bool) -> [u32; 4] {
     ]
 }
 
-/// RX descriptor words handing a buffer to the device.
 pub const fn rx_words(buf_bus: u64) -> [u32; 4] {
     [
         buf_bus as u32,
@@ -224,14 +199,11 @@ pub const fn rx_words(buf_bus: u64) -> [u32; 4] {
     ]
 }
 
-/// What the device wrote back into an RX descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RxStatus {
-    /// Still the device's.
     Device,
     /// A context descriptor (timestamps): nothing to deliver.
     Context,
-    /// A frame, or a piece of one.
     Frame { len: usize, first: bool, last: bool, error: bool },
 }
 
@@ -251,7 +223,7 @@ pub const fn rx_status(des3: u32) -> RxStatus {
     }
 }
 
-/// Clause 22 registers and the YT8531 id (`PHY_ID_YT8531` in `motorcomm.c`).
+/// Clause 22 registers and the YT8531 id (`PHY_ID_YT8531`).
 pub mod phy {
     pub const BMCR: u8 = 0;
     pub const BMSR: u8 = 1;
@@ -282,7 +254,6 @@ pub enum Speed {
     M1000,
 }
 
-/// The negotiated link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
     pub up: bool,
@@ -296,8 +267,7 @@ impl Link {
 
 /// Clause 28/40 resolution: 1000FD, 1000HD, 100FD, 100HD, 10FD, 10HD. `None` if nothing is common.
 pub const fn resolve_link(adv: u16, lpa: u16, ctrl1000: u16, stat1000: u16) -> Option<(Speed, bool)> {
-    // STAT1000 reports the partner's 1000BASE-T abilities at bits 11:10,
-    // CTRL1000 holds ours at bits 9:8.
+    // STAT1000 bits 11:10 are the partner's 1000BASE-T abilities, CTRL1000 bits 9:8 ours.
     let g = ctrl1000 & (stat1000 >> 2);
     if g & (1 << 9) != 0 {
         return Some((Speed::M1000, true));
@@ -331,7 +301,6 @@ pub const fn config_bits(speed: Speed, full_duplex: bool) -> u32 {
 
 /// DMA mapping and cache maintenance for a non-coherent master (a no-op when coherent).
 pub trait DmaOps: Copy {
-    /// Map `len` bytes at the kernel address `ptr`; the bus address.
     fn map(&self, ptr: *const u8, len: usize, dir: Direction) -> Result<u64, ()>;
     /// Start the domain enforcing; after every buffer is mapped.
     fn enable(&self) -> Result<(), ()>;
@@ -361,7 +330,6 @@ impl DmaOps for azos_drv_virtio::virtio::Dma {
 /// Per-board parameters the silicon does not fix.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// MDIO address of the PHY.
     pub phy_addr: u8,
     /// Used when the firmware left no valid station address in the MAC.
     pub fallback_mac: [u8; 6],
@@ -416,7 +384,6 @@ pub enum Error {
     BadStride,
 }
 
-/// Counters, for the link-change log line.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Stats {
     pub tx_frames: u64,
@@ -428,7 +395,6 @@ pub struct Stats {
     pub rx_dropped: u64,
 }
 
-/// What an interrupt found, after acknowledging it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct IrqCause {
     /// A frame arrived, or the RX ring ran dry: look at the ring.
@@ -464,28 +430,22 @@ pub struct Dwmac<M: Mmio, T: Ticks, D: DmaOps> {
     mac: [u8; 6],
     link: Link,
     last_link_us: u64,
-    /// Producer index and count of the TX ring: `tx_tail` is the oldest frame
-    /// the device may still own.
+    /// `tx_tail` is the oldest frame the device may still own.
     tx_head: usize,
     tx_tail: usize,
     tx_inflight: usize,
     tx_unannounced: bool,
-    /// Next RX descriptor the device fills, and the first one not posted
-    /// (the tail pointer). The posted descriptors are `rx_next..rx_post`,
-    /// always `RX_N - 1` of them.
+    /// Posted descriptors are `rx_next..rx_post`, always `RX_N - 1` of them. `rx_post` is the tail.
     rx_next: usize,
     rx_post: usize,
-    /// Which buffer each posted descriptor carries. Descriptors must be
-    /// posted in ring order, so a buffer returns to whichever descriptor is
-    /// next, not to the one it came out of.
+    /// Buffer of each posted descriptor. Ring order means a buffer returns to the next slot, not its old one.
     rx_buf_of: [u8; RX_N],
     /// Dropping the rest of a frame that spilled over its first buffer.
     rx_skipping: bool,
     stats: Stats,
 }
 
-// SAFETY: `mem` points at the `DmaMem` the owner of the `Dwmac` was given
-// exclusively for its lifetime.
+// SAFETY: `mem` points at the `DmaMem` the owner of the `Dwmac` was given exclusively for its lifetime.
 unsafe impl<M: Mmio + Send, T: Ticks + Send, D: DmaOps + Send> Send for Dwmac<M, T, D> {}
 
 /// MDC is idle between frames; give a transaction this long.
@@ -707,8 +667,7 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
         self.hw.write32(reg::DMA_CH0_RXDESC_TAIL, tail as u32);
     }
 
-    /// Up to `out.len()` frames, in order. Each entry is `(descriptor, length)`; the bytes stay valid until [`Self::rx_release`].
-    /// Returns `(frames, descriptors)` — the second includes drops and is what `rx_release` consumes.
+    /// Up to `out.len()` frames. Each entry is `(descriptor, length)`, valid until [`Self::rx_release`]. Returns `(frames, descriptors)`, drops included.
     /// The status word is untrusted: only one whole, error-free buffer of at least a header is delivered, length clamped to the buffer.
     pub fn rx_harvest(&mut self, out: &mut [(u16, u16)]) -> (usize, usize) {
         let mut frames = 0;
@@ -744,14 +703,12 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
         (frames, used)
     }
 
-    /// The bytes of a harvested frame.
     pub fn rx_frame(&self, desc: u16, len: u16) -> &[u8] {
         let buf = self.rx_buf_of[desc as usize] as usize;
         // SAFETY: `desc`/`len` came from `rx_harvest`: the buffer is in `mem` and stays the CPU's until `rx_release`.
         unsafe { core::slice::from_raw_parts(self.rx_buf(buf), len as usize) }
     }
 
-    /// The descriptor the next harvest starts at.
     pub fn rx_first(&self) -> usize {
         self.rx_next
     }
@@ -954,7 +911,7 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
     }
 }
 
-/// VF2 `gmac0` statics, interrupt hook and [`NetQueue`]. Board-only: the rings are ~75 KiB of `.bss`.
+/// VF2 `gmac0`. The rings are ~75 KiB of `.bss`.
 #[cfg(feature = "starfive")]
 pub mod board {
     use super::*;
@@ -965,13 +922,11 @@ pub mod board {
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-    /// The `gmac0` window the device tree's node gives ([`init`]).
     static BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
     #[inline(always)]
     fn registers() -> Window {
-        // SAFETY: the kernel mapped `[BASE, BASE + reg::WINDOW)` before
-        // `init` stored it; nothing calls this before `READY`.
+        // SAFETY: the kernel mapped `[BASE, BASE + reg::WINDOW)` before `init` stored it; nothing calls this before `READY`.
         unsafe { Window::new(BASE.load(Ordering::Relaxed)) }
     }
 
@@ -1030,7 +985,6 @@ pub mod board {
         true
     }
 
-    /// Whether the receive path is woken by interrupts.
     #[inline]
     pub fn irq_driven() -> bool {
         IRQ_LINE.load(Ordering::Acquire) != u32::MAX
@@ -1075,7 +1029,6 @@ pub mod board {
         );
     }
 
-    /// The `NetQueue` face; zero-sized, every method forwards to the static.
     pub struct DwmacNetQueue;
 
     impl NetQueue for DwmacNetQueue {

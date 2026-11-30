@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The tree walk: the set of blocks every tree names (used to rebuild a
-//! free-space map that does not match) and the consistency check built on
-//! it (`Volume::check`, what `fsck` for this format will call).
-//!
-//! "Every tree" is the live one plus the tree of each retained snapshot
-//! ([`super::snap`]) plus the two auxiliary files. Trees share blocks on
-//! purpose, so a block named twice is a fault only inside one tree; the
-//! union of the trees is what the free-space map must equal.
+//! Blocks named by the live tree, each retained snapshot ([`super::snap`]) and the two auxiliary files.
+//! Trees share blocks on purpose. A block named twice is a fault only inside one tree. The free-space map must equal the union.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -56,8 +50,7 @@ fn mark(map: &mut FreeMap, conflicts: &mut u64, exts: &[Extent], nodes: &[(u64, 
     }
 }
 
-/// Blocks named by the trees of a volume, kept apart so `check` can tell
-/// which tree names what.
+/// Blocks the trees name, split so `check` can tell which tree.
 pub(super) struct Used {
     /// Static regions, the live tree and the auxiliary files.
     pub live: FreeMap,
@@ -70,9 +63,7 @@ pub(super) struct Used {
 }
 
 impl<D: BlockDev> Volume<D> {
-    /// Mark every block of the tree whose inode table has these extents
-    /// (the table's own blocks and each inode's tree) into `map`; returns
-    /// the number of blocks that tree names twice.
+    /// Mark the tree's blocks into `map`. Returns how many that tree names twice.
     fn mark_tree(&mut self, itable: &[Extent], inodes_nodes: &[(u64, u64)], slots: u64, map: &mut FreeMap) -> Result<u64, Error> {
         let mut conflicts = 0u64;
         mark(map, &mut conflicts, itable, inodes_nodes);
@@ -125,10 +116,8 @@ impl<D: BlockDev> Volume<D> {
         Ok(Used { live, snap, all, conflicts })
     }
 
-    /// Commit, then verify the volume: block ownership against the stored
-    /// free-space map, the free-inode list, directory structure and link
-    /// counts (every inode but the root named exactly once). With `scrub`,
-    /// also read every data block against its checksum.
+    /// Commit, then check ownership, the free-inode list, directories and link counts.
+    /// Every inode but the root is named once. `scrub` also reads every data block against its checksum.
     pub fn check(&mut self, scrub: bool) -> Result<CheckReport, Error> {
         self.commit()?;
         let mut rep = CheckReport::default();
@@ -145,8 +134,6 @@ impl<D: BlockDev> Volume<D> {
             rep.problems.push(Problem { ino: 0, what: "block marked used but named by nothing" });
         }
         rep.blocks_used = map.count();
-        // the dead list: runs a snapshot names and the live tree does not,
-        // each once
         let mut seen = FreeMap::new(&self.core.geo);
         for e in &self.core.dead {
             for b in e.disk_blk..e.disk_blk + e.nblocks as u64 {
@@ -177,7 +164,6 @@ impl<D: BlockDev> Volume<D> {
             }
         }
         rep.inodes = live.len() as u64;
-        // free-inode list: acyclic, only free slots, all of them
         let (mut at, mut seen) = (self.sb.free_head, 0u64);
         while at != 0 && seen <= slots {
             let d = self.read_slot(at)?;
@@ -195,7 +181,6 @@ impl<D: BlockDev> Volume<D> {
         if seen != free_slots {
             rep.problems.push(Problem { ino: 0, what: "free list does not cover the free slots" });
         }
-        // directories
         let mut refs: BTreeMap<u64, u32> = BTreeMap::new();
         match live.get(&ROOT_INO) {
             Some(Kind::Dir) => {}

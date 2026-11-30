@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Key exchange: the algorithm lists, `curve25519-sha256` (RFC 8731), the
-//! exchange hash and the key derivation of RFC 4253 section 7.2.
-//!
-//! One choice per list, and no fallback: the key exchange is
-//! `curve25519-sha256` (also under its `@libssh.org` name), the host key
-//! `ssh-ed25519`, the cipher `chacha20-poly1305@openssh.com` (an AEAD: the MAC
-//! lists carry a name and are ignored), compression `none`. A client that
-//! offers none of them is refused; there is nothing older to fall back to.
-//!
-//! Strict key exchange (`kex-strict-s-v00@openssh.com`, the Terrapin
-//! countermeasure) is offered, and enforced when the client offers
-//! `kex-strict-c-v00@openssh.com`: see `server.rs`.
+//! `curve25519-sha256` (RFC 8731, also `@libssh.org`), host key `ssh-ed25519`, cipher `chacha20-poly1305@openssh.com`, compression `none`. No fallback.
+//! Key derivation is RFC 4253 section 7.2. Strict key exchange (`kex-strict-s-v00@openssh.com`, the Terrapin countermeasure) is offered.
 
 use crate::packet::Key;
 use crate::wire::{list_first, list_has, Reader, Writer, MSG_KEXINIT};
@@ -27,11 +17,9 @@ pub const KEX_STRICT_SERVER: &str = "kex-strict-s-v00@openssh.com";
 pub const KEX_STRICT_CLIENT: &str = "kex-strict-c-v00@openssh.com";
 pub const HOSTKEY_ALG: &str = "ssh-ed25519";
 pub const CIPHER_ALG: &str = "chacha20-poly1305@openssh.com";
-/// Named in the MAC lists only because the lists may not be empty; the AEAD
-/// cipher carries its own tag and no MAC is ever computed.
+/// Named in the MAC lists only because the lists may not be empty. The AEAD cipher carries its own tag and no MAC is ever computed.
 pub const MAC_ALG: &str = "hmac-sha2-256";
 
-/// The server's SSH_MSG_KEXINIT payload.
 pub fn server_kexinit(cookie: &[u8; 16]) -> Vec<u8> {
     let mut w = Writer::new(MSG_KEXINIT);
     w.raw(cookie);
@@ -50,18 +38,14 @@ pub fn server_kexinit(cookie: &[u8; 16]) -> Vec<u8> {
     w.buf
 }
 
-/// What a client's KEXINIT came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Proposal {
-    /// The client offered `kex-strict-c-v00@openssh.com`: both sides enforce
-    /// strict key exchange.
+    /// The client offered `kex-strict-c-v00@openssh.com`: both sides enforce strict key exchange.
     pub strict: bool,
-    /// The client sent a guessed key-exchange packet right behind its KEXINIT
-    /// and the guess is wrong: that packet is dropped, unread.
+    /// The client sent a guessed key-exchange packet right behind its KEXINIT and the guess is wrong: that packet is dropped, unread.
     pub skip_next: bool,
 }
 
-/// Why a client's KEXINIT was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KexError {
     Malformed,
@@ -116,9 +100,7 @@ pub fn negotiate(payload: &[u8]) -> Result<Proposal, KexError> {
     if !list_has(comp_c2s, "none") || !list_has(comp_s2c, "none") {
         return Err(KexError::NoCompression);
     }
-    // RFC 4253 section 7: the guess is right when the client's first kex name
-    // and first host key name are the ones the server chose (the server's
-    // choice is the client's first name the server also has).
+    // RFC 4253 section 7: the guess is right when the client's first kex name and first host key name are the ones the server chose (the server's choice is the client's first name the server also has).
     let first_kex = list_first(kex);
     let kex_right = first_kex == KEX_ALG.as_bytes() || first_kex == KEX_ALG_LIBSSH.as_bytes();
     let host_right = list_first(host) == HOSTKEY_ALG.as_bytes();
@@ -141,8 +123,7 @@ pub fn signature_blob(sig: &[u8; 64]) -> Vec<u8> {
     w.buf
 }
 
-/// The OpenSSH fingerprint of a host key, `SHA256:` and the unpadded base64
-/// of the hash of its blob: what `ssh` shows the user to compare.
+/// OpenSSH fingerprint of a host key: `SHA256:` and the unpadded base64 of the hash of its blob, what `ssh` shows the user to compare.
 pub fn fingerprint(pk: &[u8; 32]) -> Vec<u8> {
     let mut h = Sha256::new();
     h.update(&host_key_blob(pk));
@@ -172,8 +153,7 @@ pub fn exchange_hash(x: &Exchange, shared: &[u8; 32]) -> [u8; 32] {
     w.string(x.host_key);
     w.string(x.client_public);
     w.string(x.server_public);
-    // OpenSSH (and so every client) puts the 32 output bytes of X25519 into
-    // the mpint as they are, most significant first.
+    // OpenSSH (and so every client) puts the 32 output bytes of X25519 into the mpint as they are, most significant first.
     w.mpint(shared);
     let mut h = Sha256::new();
     h.update(&w.buf);
@@ -213,8 +193,7 @@ fn derive(shared: &[u8; 32], h: &[u8; 32], letter: u8, session_id: &[u8; 32], ou
 pub fn derive_keys(shared: &[u8; 32], h: &[u8; 32], session_id: &[u8; 32]) -> (Key, Key) {
     let mut c2s = [0u8; 64];
     let mut s2c = [0u8; 64];
-    // "C" is the client-to-server encryption key, "D" the other direction
-    // (the letters A and B are the IVs, which this cipher does not use).
+    // "C" is the client-to-server encryption key, "D" the other direction (A and B are the IVs, which this cipher does not use).
     derive(shared, h, b'C', session_id, &mut c2s);
     derive(shared, h, b'D', session_id, &mut s2c);
     let keys = (Key::new(&c2s), Key::new(&s2c));

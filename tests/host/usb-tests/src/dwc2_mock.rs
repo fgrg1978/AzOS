@@ -1,26 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A register-level DesignWare USB 2.0 OTG core in host mode, buffer DMA.
-//!
-//! Behind the register window is a core that does what the databook says the
-//! hardware does with what the driver programs: the global registers (soft
-//! reset, forced host mode, FIFO sizes), the root port (`HPRT0`: power,
-//! connect detect, a reset the software times, enable, the write-1-to-clear
-//! bits), and host channels that run a control stage or a bulk/interrupt
-//! transfer to the device at the address `HCCHAR` names, move the data by DMA
-//! from and to `HCDMA`, keep the data toggle in `HCTSIZ.PID`, and halt with
-//! the reason in `HCINT`. A NAKed bulk transfer stays on the channel (the core
-//! retries it); a NAKed interrupt one halts. The devices are the fake devices
-//! of [`crate::devices`], found by address; address 0 is the device whose port
-//! was reset last.
-//!
-//! It is strict where hardware is: a DMA address that is not 4-byte aligned
-//! or not memory, an IN transfer size that is not whole packets, a data PID
-//! that is not the endpoint's toggle, a port reset shorter than 10 ms, the
-//! port enable bit written back as read (which disables the port), a
-//! full-speed device behind a high-speed hub reached without a split: each
-//! one is recorded as a fault (`Hw2::fault`), and the canary for the matching
-//! driver bug turns a test red.
+//! Strictness violations are recorded as a fault (`Hw2::fault`), and the canary for the matching driver bug turns a test red.
 
 use std::alloc::{alloc_zeroed, Layout};
 use std::cell::{Cell, RefCell};
@@ -41,8 +22,7 @@ pub struct Config2 {
 
 impl Default for Config2 {
     fn default() -> Config2 {
-        // The BCM2835's core: 8 channels, 19-bit transfer size, 10-bit packet
-        // count, 4080 words of FIFO.
+        // The BCM2835's core: 8 channels, 19-bit transfer size, 10-bit packet count, 4080 words of FIFO.
         Config2 { channels: 8, hwcfg3: 0x0ff0_00e8, snpsid: 0x4f54_280a }
     }
 }
@@ -65,7 +45,6 @@ struct Channel {
     pending: bool,
 }
 
-/// A control transfer in progress at one address.
 #[derive(Default)]
 struct Ctl {
     setup: [u8; 8],
@@ -85,7 +64,6 @@ pub struct St2 {
     host_mode: bool,
     soft_resets: u32,
     chans: Vec<Channel>,
-    // The root port.
     root: Option<DevRef>,
     pwr: bool,
     ena: bool,
@@ -94,21 +72,18 @@ pub struct St2 {
     enchng: bool,
     rst: bool,
     rst_at: u64,
-    /// Devices by address; address 0 is `default_dev`.
+    /// Devices by address. Address 0 is `default_dev`.
     addrs: HashMap<u8, DevRef>,
     default_dev: Option<DevRef>,
-    /// Is a device high speed behind a high-speed hub (no split needed), or
-    /// low/full speed behind one (a split is)? Keyed by device pointer.
+    /// High speed behind a high-speed hub needs no split. Low or full speed behind one does. Keyed by device pointer.
     behind_hs_hub: Vec<DevRef>,
     ctl: HashMap<u8, Ctl>,
     /// Data toggles by (address, endpoint address).
     toggles: HashMap<(u8, u8), u8>,
-    /// Injected: the next transfer to (address, endpoint address) stalls, or
-    /// fails with a transaction error (`n` times).
+    /// Next transfer to (address, endpoint address) stalls, or fails with a transaction error (`n` times).
     pub stall_next: Vec<(u8, u8)>,
     pub xacterr_next: Vec<(u8, u8)>,
     pub fault: Option<String>,
-    /// A channel told to halt keeps running.
     halts_stuck: bool,
     /// `free_region` keeps the memory from now on ([`Memory::quarantine`]).
     quarantined: bool,
@@ -313,7 +288,6 @@ impl St2 {
             if self.halts_stuck {
                 return;
             }
-            // Halt a running channel.
             let c = &mut self.chans[ch];
             c.hcchar = val & !(HCCHAR_CHENA | HCCHAR_CHDIS);
             c.hcint |= HCINT_CHHLTD;
@@ -336,7 +310,6 @@ impl St2 {
         c.pending = false;
     }
 
-    /// Run what channel `ch` was programmed with.
     fn execute(&mut self, ch: usize) {
         let c = self.chans[ch];
         let mps = (c.hcchar & HCCHAR_MPS_MASK).max(1);
@@ -384,7 +357,6 @@ impl St2 {
             self.halt(ch, HCINT_STALL);
             return;
         }
-        // The endpoint's toggle.
         let t = *self.toggles.entry((addr, ep_addr)).or_insert(0);
         let want_pid = if t == 0 { PID_DATA0 } else { PID_DATA1 };
         if pid != want_pid {
@@ -439,8 +411,7 @@ impl St2 {
             let wlen = u16::from_le_bytes([setup[6], setup[7]]) as usize;
             let mut st = Ctl { setup, ..Ctl::default() };
             if (setup[0], setup[1]) == (0x00, 5) {
-                // SET_ADDRESS is the bus's: every device takes it (the xHCI
-                // mock's controller sends it itself). Logged like the rest.
+                // SET_ADDRESS is the bus's: every device takes it (the xHCI mock's controller sends it itself). Logged like the rest.
                 dev.borrow_mut().requests.push((setup, Vec::new()));
                 st.resp = Some(Ok(Vec::new()));
             } else if setup[0] & 0x80 != 0 || wlen == 0 {
@@ -462,7 +433,6 @@ impl St2 {
         let wlen = u16::from_le_bytes([st.setup[6], st.setup[7]]) as usize;
         let status = size == 0 && (wlen == 0 || dir_in != req_in);
         if !status {
-            // Data stage.
             if dir_in != req_in {
                 self.fault(format!("addr {addr}: data stage the wrong way"));
             }
@@ -492,7 +462,6 @@ impl St2 {
             }
             return;
         }
-        // Status stage.
         if pid != PID_DATA1 {
             self.fault(format!("addr {addr}: status stage PID {pid}, not DATA1"));
         }
@@ -601,7 +570,6 @@ impl Hw2 {
         st.gintsts |= GINTSTS_DISCONNINT;
     }
 
-    /// Plug `child` into port `port` of `hub` (its status bitmap shows it).
     pub fn hub_attach(&self, hub: &DevRef, port: usize, child: DevRef) {
         let mut h = hub.borrow_mut();
         let psiv = child.borrow().speed_psiv;
@@ -618,7 +586,6 @@ impl Hw2 {
         dev.borrow_mut().in_queue[ep].push_back(data.to_vec());
     }
 
-    /// The address the core has given `dev`.
     pub fn address_of(&self, dev: &DevRef) -> Option<u8> {
         self.st.borrow().addrs.iter().find(|(_, d)| Rc::ptr_eq(d, dev)).map(|(a, _)| *a)
     }

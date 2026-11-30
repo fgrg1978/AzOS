@@ -10,7 +10,6 @@ fn enc(v: u64) -> Vec<u8> {
 
 #[test]
 fn spec_examples() {
-    // From the specification's primitives page.
     assert_eq!(enc(300), crate::hex("AC 02"));
     assert_eq!(enc(u32::MAX as u64), crate::hex("FF FF FF FF 0F"));
     // u64::MAX: eight continuation bytes of 7 bits, then the whole ninth byte
@@ -43,7 +42,6 @@ fn round_trip_around_every_group_boundary() {
 
 #[test]
 fn malformed() {
-    // Cut inside the integer.
     assert_eq!(Reader::new(&[0x80]).vle(), Err(Error::Truncated));
     assert_eq!(Reader::new(&[]).vle(), Err(Error::Truncated));
     // Nine bytes are the most: the ninth is a whole byte, bit 7 included.
@@ -52,12 +50,10 @@ fn malformed() {
     // Cut inside the ninth byte.
     let b = crate::hex("80 80 80 80 80 80 80 80");
     assert_eq!(Reader::new(&b).vle(), Err(Error::Truncated));
-    // A tenth byte is not part of the integer.
     let b = crate::hex("FF FF FF FF FF FF FF FF FF 01");
     let mut r = Reader::new(&b);
     assert_eq!(r.vle(), Ok(u64::MAX));
     assert_eq!(r.u8(), Ok(0x01));
-    // Narrow reads refuse what does not fit.
     let b = enc(1 << 32);
     assert_eq!(Reader::new(&b).vle32(), Err(Error::Overflow));
     let b = enc(65536);
@@ -75,13 +71,11 @@ fn length_prefixed_arrays() {
     assert_eq!(r.z16(), Ok(&b"abc"[..]));
     assert_eq!(r.z32(), Ok(&b""[..]));
     assert_eq!(r.z8(), Ok(&b"xy"[..]));
-    // A length that runs past the input.
     assert_eq!(Reader::new(&[0x05, 1, 2]).z16(), Err(Error::Truncated));
-    // z16 and z8 limits on the writing side.
     assert_eq!(Writer::new().z16(&[0u8; 65536]), Err(Error::TooLong));
     assert_eq!(Writer::new().z8(&[0u8; 256]), Err(Error::TooLong));
     assert!(Writer::new().z16(&[0u8; 65535]).is_ok());
-    // And on the reading side: a z8 length of 256 is refused.
+    // A z8 length of 256 is refused.
     let mut r = Reader::new(&[0x80, 0x02]);
     assert_eq!(r.z8(), Err(Error::Overflow));
 }

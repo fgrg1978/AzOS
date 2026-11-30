@@ -14,7 +14,6 @@ fn req(text: &str) -> Request {
 
 #[test]
 fn initialize() {
-    // The request of the lifecycle page.
     let r = req(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{
             "protocolVersion":"2025-06-18","capabilities":{"elicitation":{}},
@@ -37,11 +36,9 @@ fn initialize() {
             "serverInfo":{"name":"mcpd","version":"0.1.0"},
             "instructions":"AzOS tools"}}"#,
     );
-    // Without instructions the member is absent.
     let res = InitializeResult::new(Implementation { name: "n".into(), version: "v".into() }, None);
     assert!(res.to_value().get("instructions").is_none());
 
-    // Missing pieces.
     for bad in [
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"x","capabilities":{}}}"#,
@@ -71,7 +68,6 @@ fn initialized_notification_and_ping() {
         McpRequest::from_rpc(&req(r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#)),
         Ok(McpRequest::Ping)
     );
-    // The result of a ping is an empty object.
     assert_json(
         &Message::response(Id::Str("p".into()), Value::Object(vec![])).to_json(),
         r#"{"jsonrpc":"2.0","id":"p","result":{}}"#,
@@ -85,13 +81,11 @@ fn tools_list() {
         McpRequest::from_rpc(&r),
         Ok(McpRequest::ToolsList(ToolsListParams { cursor: Some("optional-cursor-value".into()) }))
     );
-    // No params at all: the first page.
     let r = req(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
     assert_eq!(McpRequest::from_rpc(&r), Ok(McpRequest::ToolsList(ToolsListParams { cursor: None })));
     let r = req(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":5}}"#);
     assert_eq!(McpRequest::from_rpc(&r).unwrap_err().code, INVALID_PARAMS);
 
-    // The response of the tools page.
     let res = ToolsListResult {
         tools: vec![Tool {
             name: "get_weather".into(),
@@ -110,7 +104,6 @@ fn tools_list() {
             "inputSchema":{"type":"object","properties":{"location":{"type":"string","description":"City name or zip code"}},"required":["location"]}}],
             "nextCursor":"next-page-cursor"}}"#,
     );
-    // The last page has no cursor; a tool with the bare minimum.
     let res = ToolsListResult {
         tools: vec![Tool {
             name: "t".into(),
@@ -135,7 +128,6 @@ fn tools_call() {
     let McpRequest::ToolsCall(c) = McpRequest::from_rpc(&r).unwrap() else { panic!() };
     assert_eq!(c.name, "get_weather");
     assert_eq!(c.arguments.unwrap().get("location").and_then(Value::as_str), Some("New York"));
-    // No arguments.
     let r = req(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"now"}}"#);
     assert_eq!(
         McpRequest::from_rpc(&r),
@@ -151,7 +143,6 @@ fn tools_call() {
         assert_eq!(McpRequest::from_rpc(&req(bad)).unwrap_err().code, INVALID_PARAMS, "{bad}");
     }
 
-    // The result of the tools page.
     let res = ToolCallResult::text("Current weather in New York:\nTemperature: 72°F\nConditions: Partly cloudy");
     assert_json(
         &Message::response(Id::Num(2), res.to_value()).to_json(),
@@ -164,7 +155,6 @@ fn tools_call() {
         &res.to_value().to_json(),
         r#"{"content":[{"type":"text","text":"Failed to fetch weather data: API rate limit exceeded"}],"isError":true}"#,
     );
-    // Structured content and an image block.
     let res = ToolCallResult {
         content: vec![
             Content::text("{\"temperature\":22.5}"),
@@ -193,8 +183,6 @@ fn unknown_methods_are_method_not_found() {
 
 #[test]
 fn a_whole_session_in_text() {
-    // initialize -> initialized -> tools/list -> tools/call, each message
-    // decoded and its reply written, as the daemon will.
     let lines = [
         r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,

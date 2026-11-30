@@ -1,40 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Key expressions: what a subscriber or a queryable declares and what a
-//! PUSH or a REQUEST names.
-//!
-//! A key expression is chunks separated by `/`. A chunk is:
-//!
-//! * `*`: exactly one non-empty chunk;
-//! * `**`: zero or more whole chunks;
-//! * text, in which `$*` stands for any run of bytes (empty too): `a$*`,
-//!   `$*b$*`. `$` is allowed only as part of `$*`, and a chunk that is just
-//!   `$*` must be written `*`;
-//! * **verbatim** when it starts with `@`: no wildcard of any kind (`*`, `**`
-//!   or `$*`) matches it or is part of it; only the identical chunk does.
-//!   (`@` chunks carry administrative names such as `@/router/...`.)
-//!
-//! Well-formed means canonical, as zenoh-rust checks it: no empty chunk (no
-//! leading, trailing or doubled `/`), no `#` or `?`, `*` only as a whole
-//! chunk, and no `**/**` or `**/*` (the second is written `*/**`).
-//!
-//! The two questions a router asks are [`intersects`] (does a PUSH on `key`
-//! reach a subscriber on `sub`: some concrete key matches both) and
-//! [`includes`] (is everything `b` matches also matched by `a`). Both are
-//! `false` for a malformed argument, and a key longer than [`MAX_KEY_LEN`] is
-//! malformed.
+//! What a subscriber or a queryable declares, and what a PUSH or a REQUEST names.
+//! Chunks separated by `/`. `*` is exactly one non-empty chunk, `**` is zero or more whole chunks, and `$*` in text is any run of bytes (empty too).
+//! `$` is allowed only as part of `$*`, and a chunk that is just `$*` must be written `*`. A chunk that starts with `@` is verbatim. No wildcard (`*`, `**` or `$*`) matches it or is part of it. Only the identical chunk does.
+//! Well-formed means canonical, as zenoh-rust checks it: no empty chunk (no leading, trailing or doubled `/`), no `#` or `?`, `*` only as a whole chunk, and no `**/**` or `**/*` (the second is written `*/**`).
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Longest key expression accepted, in bytes. Keys arrive from remote peers
-/// and the matchers keep a table of (length x length) cells, so the bound is
-/// what keeps a hostile key from asking for gigabytes: at most 1 MiB for one
-/// `$*` text chunk pair and 512 chunks (257 K cells) for a whole key.
+/// Longest key expression accepted, in bytes.
+/// Keys arrive from remote peers and the matchers keep a table of (length x length) cells, so the bound keeps a hostile key from asking for gigabytes: at most 1 MiB for one `$*` text chunk pair and 512 chunks (257 K cells) for a whole key.
 pub const MAX_KEY_LEN: usize = 1024;
 
-/// Is `s` a well-formed (canonical) key expression no longer than
-/// [`MAX_KEY_LEN`]?
+/// Is `s` a well-formed (canonical) key expression no longer than [`MAX_KEY_LEN`]?
 pub fn is_valid(s: &str) -> bool {
     if s.is_empty() || s.len() > MAX_KEY_LEN {
         return false;
@@ -113,7 +91,6 @@ fn verbatim(c: &str) -> bool {
     c.as_bytes().first() == Some(&b'@')
 }
 
-/// Do two text chunks (with `$*`) match a common string?
 fn glob_intersects(a: &[Tok], b: &[Tok]) -> bool {
     let (n, m) = (a.len(), b.len());
     let w = m + 1;
@@ -142,8 +119,7 @@ fn glob_intersects(a: &[Tok], b: &[Tok]) -> bool {
     t[0]
 }
 
-/// Does every string `b` matches also match `a`? (`b`'s stars stand for
-/// arbitrary strings, so only a star of `a` can cover one.)
+/// Does every string `b` matches also match `a`? `b`'s stars stand for arbitrary strings, so only a star of `a` can cover one.
 fn glob_includes(a: &[Tok], b: &[Tok]) -> bool {
     let (n, m) = (a.len(), b.len());
     let w = m + 1;
@@ -228,8 +204,7 @@ pub fn intersects(a: &str, b: &str) -> bool {
     t[0]
 }
 
-/// Is everything `b` matches also matched by `a`? For a concrete `b` (no
-/// wildcard) this is "does the pattern `a` match the key `b`".
+/// Is everything `b` matches also matched by `a`? For a concrete `b` (no wildcard) this is "does the pattern `a` match the key `b`".
 pub fn includes(a: &str, b: &str) -> bool {
     if !is_valid(a) || !is_valid(b) {
         return false;

@@ -1,23 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The secure-attention prompt: a user name and a passphrase, typed to the
-//! terminal server and to no one else.
-//!
-//! The terminal server owns console input, so what is typed after the
-//! secure-attention key goes here and nowhere else: not the line discipline,
-//! not the shell, not a program the user was running (the session is ended
-//! before the prompt is drawn). The user name is echoed; the passphrase is
-//! not. The passphrase is wiped as soon as it has been made a credential.
-//!
-//! Pure: [`Prompt::feed`] takes one byte and says what to echo and what comes
-//! next. `tests/host/term-tests` pulls this file in with `#[path]`.
+//! User name and passphrase. The name is echoed; the passphrase is not.
 
 use azos_login::{NAME_MAX, PASSPHRASE_MAX};
 
 /// Bytes of echo one input byte can make.
 pub const ECHO_MAX: usize = 64;
 
-/// What [`Prompt::feed`] wants shown.
 pub struct Echo {
     buf: [u8; ECHO_MAX],
     len: usize,
@@ -34,45 +23,35 @@ impl Echo {
         self.len += n;
     }
 
-    /// The bytes to show, and forget them.
     pub fn take(&mut self) -> &[u8] {
         let n = core::mem::take(&mut self.len);
         &self.buf[..n]
     }
 }
 
-/// What the prompt is asking for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     User,
     Passphrase,
 }
 
-/// What one byte did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Nothing to act on yet.
     More,
-    /// The user name is complete: ask for the passphrase.
     Passphrase,
-    /// The passphrase is complete: [`Prompt::user`] and [`Prompt::passphrase`].
     Submit,
-    /// The person gave up (^C, or ^D on an empty field).
+    /// Gave up: ^C, or ^D on an empty field.
     Cancel,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Esc {
     None,
-    /// After ESC.
     Seen,
-    /// In a CSI sequence, until its final byte.
     Csi,
-    /// After `ESC O`: one more byte.
     Ss3,
 }
 
-/// The prompt.
 pub struct Prompt {
     stage: Stage,
     user: [u8; NAME_MAX],
@@ -120,7 +99,6 @@ impl Prompt {
         }
     }
 
-    /// What the prompt is asking for, for the host tests.
     #[cfg(test)]
     pub fn stage(&self) -> Stage {
         self.stage
@@ -134,14 +112,12 @@ impl Prompt {
         &self.pass[..self.plen]
     }
 
-    /// Forget everything typed and start again at the user name.
     pub fn reset(&mut self) {
         wipe(&mut self.user);
         wipe(&mut self.pass);
         *self = Prompt::new();
     }
 
-    /// Take one byte typed at the prompt.
     pub fn feed(&mut self, b: u8, echo: &mut Echo) -> Step {
         // Escape sequences (arrow keys, function keys) are not text.
         match self.esc {

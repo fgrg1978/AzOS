@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Fake devices for the xHCI mock: descriptor builders and the device model
-//! (what a device answers on endpoint 0, what a hub reports on its ports).
+//! Descriptor builders and the fake device model for the xHCI mock.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -9,7 +8,6 @@ use std::rc::Rc;
 
 pub type DevRef = Rc<RefCell<MockDev>>;
 
-/// A device descriptor.
 #[allow(clippy::too_many_arguments)]
 pub fn device_desc(bcd: u16, class: u8, sub: u8, proto: u8, mps0: u8, vid: u16, pid: u16, imfr: u8, iprod: u8) -> Vec<u8> {
     let mut d = vec![18, 1];
@@ -22,8 +20,7 @@ pub fn device_desc(bcd: u16, class: u8, sub: u8, proto: u8, mps0: u8, vid: u16, 
     d
 }
 
-/// One endpoint: address, attributes, max packet, interval, and an optional
-/// SuperSpeed companion (max burst, bytes per interval).
+/// `companion`, when set, is the SuperSpeed companion (max burst, bytes per interval).
 pub struct Ep {
     pub addr: u8,
     pub attrs: u8,
@@ -36,7 +33,6 @@ pub fn ep(addr: u8, attrs: u8, mps: u16, interval: u8) -> Ep {
     Ep { addr, attrs, mps, interval, companion: None }
 }
 
-/// One interface with its endpoints.
 pub struct Iface {
     pub number: u8,
     pub class: u8,
@@ -98,8 +94,6 @@ pub fn string_desc(s: &str) -> Vec<u8> {
     d
 }
 
-// ---- The device model ----
-
 #[derive(Clone, Copy, Default)]
 pub struct PortModel {
     pub connected: bool,
@@ -117,7 +111,6 @@ pub struct HubModel {
     pub ports: Vec<PortModel>,
     pub children: Vec<Option<DevRef>>,
     pub depth: Option<u16>,
-    /// A multi-TT hub (bDeviceProtocol 2).
     pub power_good_2ms: u8,
 }
 
@@ -138,19 +131,14 @@ pub struct MockDev {
     pub out_log: Vec<(u8, Vec<u8>)>,
     /// Stall the control request with this bRequest.
     pub stall_requests: Vec<u8>,
-    /// NAK control requests with this (bmRequestType, bRequest), until a test
-    /// clears them.
+    /// NAK control requests with this (bmRequestType, bRequest), until a test clears them.
     pub nak_requests: Vec<(u8, u8)>,
     /// HID report descriptors by interface number.
     pub report_descs: Vec<(u8, Vec<u8>)>,
     pub fail_everything: bool,
-    /// Requests answered with fixed bytes, looked up before the generic arms:
-    /// (bmRequestType, bRequest, answer). A class request the model has no
-    /// arm for (GET_NTB_PARAMETERS) or a standard one it has none for
-    /// (SET_INTERFACE) is given here by the test that needs it.
+    /// Fixed answers, checked before the generic arms: (bmRequestType, bRequest, answer).
     pub canned: Vec<(u8, u8, Vec<u8>)>,
-    /// Vendor requests (bmRequestType type 2), answered by the test's model
-    /// of the chip (a USB Ethernet function's register file).
+    /// Vendor requests (bmRequestType type 2), answered by the test's chip model.
     #[allow(clippy::type_complexity)]
     pub vendor: Option<Box<dyn FnMut([u8; 8], &[u8]) -> Result<Vec<u8>, ()>>>,
 }
@@ -196,7 +184,6 @@ impl MockDev {
         Some(bits.to_le_bytes()[..n].to_vec())
     }
 
-    /// Answer a control request: `Ok(data)` (IN) or `Err(())` for a stall.
     pub fn naks(&self, request_type: u8, request: u8) -> bool {
         self.nak_requests.contains(&(request_type, request))
     }
@@ -240,7 +227,6 @@ impl MockDev {
                 self.configuration = value as u8;
                 Ok(vec![])
             }
-            // Hub class requests.
             (0xa0, 6) => {
                 let h = self.hub.as_ref().ok_or(())?;
                 let n = h.ports.len() as u8;
@@ -321,7 +307,6 @@ impl MockDev {
         }
     }
 
-    /// The next data an IN endpoint (number `ep`) has, if any.
     pub fn poll_in(&mut self, ep: u8, is_hub_status: bool) -> Option<Vec<u8>> {
         if is_hub_status {
             return self.hub_status_bitmap();
@@ -330,7 +315,6 @@ impl MockDev {
     }
 }
 
-/// A hub model with `n` ports.
 pub fn hub(ss: bool, n: usize) -> HubModel {
     HubModel {
         ss,
@@ -341,8 +325,6 @@ pub fn hub(ss: bool, n: usize) -> HubModel {
     }
 }
 
-/// A USB 2 hub device (high speed): class 9, one interface, one interrupt IN
-/// endpoint 1.
 pub fn hub_device(ss: bool, ports: usize, speed_psiv: u32, multi_tt: bool) -> DevRef {
     hub_device_with(ss, ports, speed_psiv, multi_tt, vec![ep(0x81, 3, 2, if ss { 8 } else { 12 })])
 }
@@ -372,8 +354,6 @@ pub fn keyboard() -> DevRef {
     d.into_ref()
 }
 
-/// A high speed mass-storage stick: bulk-only interface with bulk IN 1 and
-/// bulk OUT 2, and a vendor interface with an interrupt IN endpoint 3.
 pub fn stick() -> DevRef {
     let dd = device_desc(0x0210, 0, 0, 0, 64, 0x0781, 0x5567, 1, 2);
     let cfg = config_desc(
@@ -389,7 +369,6 @@ pub fn stick() -> DevRef {
     d.into_ref()
 }
 
-/// A SuperSpeed drive: bulk endpoints with companions.
 pub fn ss_drive() -> DevRef {
     let dd = device_desc(0x0300, 0, 0, 0, 9, 0x1058, 0x2621, 1, 2);
     let mut e1 = ep(0x81, 2, 1024, 0);

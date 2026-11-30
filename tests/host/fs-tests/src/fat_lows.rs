@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Hardening of the FAT32 mount check, journal replay and directory listing
-//! against volumes a foreign or hostile writer made.
-//!
 //! Canary: `--features fat-low-hardening-canary` turns all of it off; each
 //! test here fails alone (the limit verdict is
 //! `the_check_verdict_follows_the_policy`).
@@ -36,10 +33,6 @@ fn mount(img: Vec<u8>) {
     assert_eq!(fat32::fat32_mount(), Ok(()), "the fixture must mount");
 }
 
-/// **A directory named `.X` is a child.** The mount check skipped every
-/// directory whose short name started with a dot, then gave the clusters of
-/// its subtree back as lost. Here `.X` (cluster 3) holds `F.DAT` (cluster 4);
-/// the volume reads unclean, so the check runs and repairs.
 #[test]
 fn the_mount_check_walks_a_directory_whose_name_starts_with_a_dot() {
     let _g = serial();
@@ -61,11 +54,6 @@ fn the_mount_check_walks_a_directory_whose_name_starts_with_a_dot() {
     assert_eq!((fat_of(&fat, 3), fat_of(&fat, 4)), (EOC, EOC), "the subtree's clusters stay allocated");
 }
 
-/// **A journal offset that is not a dirent boundary is not replayed.** The
-/// record's offset is 16: the "dirent" it names straddles two real ones, and
-/// the bytes it reads as a start cluster (0) match the record's own. Replayed,
-/// recovery wrote a cluster and a size across both entries and freed the
-/// chain the record names.
 #[test]
 fn an_overwrite_record_with_a_misaligned_offset_is_discarded() {
     let _g = serial();
@@ -75,8 +63,7 @@ fn an_overwrite_record_with_a_misaligned_offset_is_discarded() {
     set_fat(&mut img, &g, 3, EOC);
     let root = cluster_sector(&g, 2);
     raw_dirent(&mut img, root, 0, b"A       DAT", 0x20, 3, 1);
-    // The bytes the offset-16 "dirent" reads its start cluster from (B's
-    // name[4..6], its last extension byte and attribute) are zero.
+    // Offset 16 reads its start cluster from B's name[4..6], the last extension byte and the attribute, all zero.
     raw_dirent(&mut img, root, 1, b"BBBB\0\0  DA\0", 0, 0, 0);
     let before = img[root * SECTOR..(root + 1) * SECTOR].to_vec();
     let j = fat32::JOURNAL_SECTOR as usize * SECTOR;
@@ -95,9 +82,6 @@ fn an_overwrite_record_with_a_misaligned_offset_is_discarded() {
     assert_eq!(fat_of(&fat, 3), EOC, "the chain the record named was freed");
 }
 
-/// **A name a caller would misread is not listed.** A short name holding `/`
-/// reads as two components and one holding a NUL as a shorter name; a crafted
-/// directory can carry both, beside an honest entry.
 #[test]
 fn a_name_with_a_slash_or_a_nul_is_not_listed() {
     let _g = serial();
@@ -120,12 +104,6 @@ fn a_name_with_a_slash_or_a_nul_is_not_listed() {
     assert_eq!(root_ls, vec![b"OK.TXT".to_vec()]);
 }
 
-/// **A mount that fails after it published its geometry is not a mount.**
-/// Journal recovery of the first medium fails (its journal sector cannot be
-/// read) after the mount has set `mounted`; the next medium, with another
-/// geometry and put in without an unmount (a stick swapped after a failed
-/// attach), must be read afresh, not through the first one's geometry and
-/// cached sectors.
 #[test]
 fn a_mount_that_fails_in_recovery_leaves_nothing_for_the_next_medium() {
     let _g = serial();
@@ -146,10 +124,6 @@ fn a_mount_that_fails_in_recovery_leaves_nothing_for_the_next_medium() {
     assert_eq!(fat32::fat32_lookup_root(b"C       TXT"), Ok((3, 5)), "the second medium was read with the first one's geometry");
 }
 
-/// **A failed write frees what it linked, not what a size says.** Two handles
-/// of one file: B extends the file by a cluster and has not recorded the size;
-/// A, whose size is older, writes past the end of a full volume and fails. A
-/// linked nothing, so B's cluster stays in the chain.
 #[test]
 fn a_failed_write_does_not_free_the_clusters_another_handle_added() {
     let _g = serial();
@@ -179,11 +153,6 @@ fn a_failed_write_does_not_free_the_clusters_another_handle_added() {
     assert_eq!(fat_of(&after, c1), EOC, "B's cluster was freed");
 }
 
-/// **A handle does not outlive its entry, whatever the entry's name becomes.**
-/// F is unlinked and created again: the new entry takes the old one's slot
-/// under the same name, which a name check alone cannot tell apart. The old
-/// handle is closed by the removal; its writes and close fail, and the new
-/// file keeps its own cluster and size.
 #[test]
 fn a_handle_of_a_removed_entry_is_closed_even_when_the_name_comes_back() {
     let _g = serial();

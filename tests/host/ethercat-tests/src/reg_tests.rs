@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! FMMU and sync-manager records: register images and register addresses.
 
 use azos_ethercat::reg::*;
 
@@ -18,14 +17,14 @@ fn fmmu_image_matches_etg_1000_4_table_57() {
     assert_eq!(
         f.encode(),
         [
-            0x00, 0x00, 0x01, 0x00, // logical start
-            0x06, 0x00, // length
-            0x00, // logical start bit
-            0x07, // logical stop bit
-            0x00, 0x11, // physical start
-            0x00, // physical start bit
-            0x01, // read
-            0x01, // enabled
+            0x00, 0x00, 0x01, 0x00,
+            0x06, 0x00,
+            0x00,
+            0x07,
+            0x00, 0x11,
+            0x00,
+            0x01,
+            0x01,
             0x00, 0x00, 0x00,
         ]
     );

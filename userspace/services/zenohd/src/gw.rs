@@ -1,64 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The gateway engine: one Zenoh client session over a stream link, the
-//! queryables it declares from the topology's exports, the op each query turns
-//! into, and the decision records it publishes.
-//!
-//! Pure: no socket, no clock, no capability of its own. The kernel host
-//! (`main.rs`) and the host tests (`tests/host/zenohd-tests`, a scripted
-//! router) implement [`Host`] (time, the two kinds of call) and [`Link`]
-//! (bytes out); the engine is fed the bytes that come in.
-//!
-//! # A query is one op
-//!
-//! A `REQUEST` whose key names an op of an export ([`crate::route`]) is turned
-//! into one IDL call. **The gateway holds the authority of its row and no more:**
-//! for each query it asks the kernel for a warrant (`Host::invoke`: an
-//! attenuated copy of the export's endpoint, call right only, badged with the
-//! gateway's own id of the query, lapsing with the query), calls the op
-//! through it and drops it.
-//! What the kernel admits or refuses is the kernel's: the gateway checks no
-//! right of its own, so it cannot grant one. It never lends and never forwards
-//! a warrant (the warrant transport between nodes is `rpcsrv`).
-//!
-//! The query's body is the op's arguments, one little-endian `u64` per request
-//! word after the header (the interface's own wire form, no schema: the op
-//! table says how many). The answer is a `REPLY` when the op ran and an `ERR`
-//! when it did not, with the same payload, little-endian `u64` words:
-//!
-//! | word | meaning |
-//! |------|---------|
-//! | 0 | [`code`]: `SERVED`, `REFUSED` (the kernel refused the warrant or the call), `BAD_REQUEST` (arguments do not fit the op), `FAILED` (the server answered with an IDL error status), `BUSY` (over the query rate) |
-//! | 1 | **the receipt**: the id of the newest decision record the kernel wrote for this gateway while the op ran (`why <id>`), 0 when it wrote none |
-//! | 2 | the receipt's rule (bits 0..8) and verdict (bits 8..16) |
-//! | 3 | the IDL reply status (`SERVED`/`FAILED`), or the kernel's negative code as a two's-complement word (`REFUSED`) |
-//! | 4.. | the op's reply words after the status (`SERVED`) |
-//!
-//! The receipt of a refusal is the kernel's own record of it (a capability
-//! denial, a refused effect), written under the gateway's task id. The receipt
-//! of an admitted op is the derive record of its warrant when the kernel keeps
-//! admissions (Kconfig `DECISION_RECORDS_DEV`), otherwise 0; that record is
-//! written under the gateway's Domain, not its task id, so it is told by the
-//! expiry the gateway gave the warrant (a nanosecond clock reading, no other
-//! task's derive carries it). Both are found through the `Decisions` object,
-//! among the records after the decision total read before the call; the newest
-//! is the receipt. The gateway handles one query at a time, so a refusal under
-//! its task id is the query's own.
-//!
-//! # Decisions as topics
-//!
-//! With a topic prefix configured, every decision record the `Decisions` object
-//! holds is published, as it appears, under `<prefix>/<rule>/<verdict>`
-//! (`azos/decisions/cap-denial/deny`), the payload the record's fixed-size
-//! binary form (`ProvenanceRecord::to_bytes`, the one the admin
-//! introspection region publishes). At most [`PUBLISH_BURST`] per [`PUBLISH_PERIOD_NS`]; records that were
-//! overwritten before they could be read are counted, not hidden.
-//!
-//! # What is not done
-//!
-//! Fragmented messages (a query or a declaration over one batch), scouting,
-//! multicast, authentication extensions and liveliness are not handled; the
-//! codec (`userspace/lib/zenoh`) does not decode them either.
+//! One Zenoh client session over a stream link: the queryables of the topology's exports, the op each query turns into, and the decision records it publishes.
 
 use crate::route::{route, Export, NoRoute};
 use alloc::format;
@@ -87,19 +29,16 @@ pub mod code {
     pub const BUSY: u64 = 4;
 }
 
-/// The batch size the gateway offers: the most it will read or write in one
-/// link message. A query over it never reaches the engine.
+/// The most the gateway will read or write in one link message. A query over it never reaches the engine.
 pub const BATCH: u16 = 2048;
 /// Decision records published per period, at most.
 pub const PUBLISH_BURST: usize = 8;
-/// The period of publishing.
 pub const PUBLISH_PERIOD_NS: u64 = 100_000_000;
 /// Key-expression ids the router may define for itself.
 const KEYS_MAX: usize = 64;
 /// Pages of one receipt search (each holds [`QUERY_IDS`] ids).
 const RECEIPT_PAGES: usize = 8;
 
-/// The settings, from Kconfig and the entropy pool.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub zid: Zid,
@@ -120,11 +59,8 @@ pub struct Config {
 /// The authority of one op, relative to the moment the host mints it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Warrant {
-    /// The gateway's id of this query: a counter it assigns, never 0. The
-    /// server sees it as the badge of the call, so a call is told from the
-    /// next and a receipt is matched to it. **It does not name the requester**:
-    /// the ZenohID a query carries (`source_info`) is written by the querier,
-    /// the link authenticates nobody, and so the gateway vouches for none.
+    /// Query id the gateway assigns, never 0. The server sees it as the badge of the call, so a call is told from the next and a receipt is matched to it.
+    /// It does not name the requester: the ZenohID a query carries (`source_info`) is written by the querier, the link authenticates nobody, and so the gateway vouches for none.
     pub badge: u32,
     /// The warrant lapses this long after it is minted.
     pub life_ns: u64,
@@ -132,24 +68,20 @@ pub struct Warrant {
     pub deadline_ns: u64,
 }
 
-/// What the engine needs from its surroundings.
 pub trait Host {
     fn now_ns(&mut self) -> u64;
     fn log(&mut self, line: &str);
-    /// Call `req` on the export endpoint `endpoint` through a warrant minted for
-    /// the call and dropped after it; the reply replaces `req`.
+    /// Call `req` on the export endpoint `endpoint` through a warrant minted for the call and dropped after it. The reply replaces `req`.
+    /// Call right only, an attenuated copy. The gateway checks no right of its own, so it cannot grant one. It never lends and never forwards a warrant (`rpcsrv` carries those between nodes).
     fn invoke(&mut self, endpoint: u32, req: &mut MsgDesc, w: &Warrant) -> Invoked;
-    /// One call on the `Decisions` endpoint.
     fn decisions(&mut self, req: &mut MsgDesc) -> Result<(), i64>;
 }
 
-/// What [`Host::invoke`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Invoked {
     /// `Err` is the kernel's negative code: the warrant or the call was refused.
     pub result: Result<(), i64>,
-    /// The expiry the warrant was minted with, absolute nanoseconds; 0 when
-    /// none was minted.
+    /// The expiry the warrant was minted with, absolute nanoseconds. 0 when none was minted.
     pub expiry_ns: u64,
 }
 
@@ -158,7 +90,6 @@ pub trait Link {
     fn send(&mut self, bytes: &[u8]) -> bool;
 }
 
-/// Where a session is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     /// Nothing sent: [`Gw::start`] has not run.
@@ -173,7 +104,6 @@ pub enum State {
     Dead,
 }
 
-/// What the engine counted: the tests read it, the host logs it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub queries: u32,
@@ -189,7 +119,6 @@ pub struct Stats {
     pub ignored: u32,
 }
 
-/// The session.
 pub struct Gw {
     cfg: Config,
     exports: Vec<Export>,
@@ -227,7 +156,6 @@ fn total<C: DecisionsCall>(c: &C) -> Option<u64> {
     Some(azos_decisions::unpack_count(r[0]).1)
 }
 
-/// The newest decision of `subject` after `mark`.
 fn newest_of<C: DecisionsCall>(c: &C, subject: u32, mark: u64) -> Option<ProvenanceRecord> {
     let mut f = Filter { subject: Some(subject), after: mark, ..Filter::ANY };
     let mut newest = 0;
@@ -249,7 +177,8 @@ fn newest_of<C: DecisionsCall>(c: &C, subject: u32, mark: u64) -> Option<Provena
     azos_decisions::fetch(c, newest).ok().flatten()
 }
 
-/// The derive record of the warrant minted with `expiry_ns`, after `mark`.
+/// Derive record of the warrant minted with `expiry_ns`, after `mark`.
+/// Written under the gateway's Domain, not its task id. The expiry is a nanosecond clock reading, and no other task's derive carries it.
 fn derive_of<C: DecisionsCall>(c: &C, mark: u64, expiry_ns: u64) -> Option<ProvenanceRecord> {
     let mut f = Filter {
         rule: Some(Rule::CapDerive as u8),
@@ -275,8 +204,8 @@ fn derive_of<C: DecisionsCall>(c: &C, mark: u64, expiry_ns: u64) -> Option<Prove
     None
 }
 
-/// The receipt of an op: the newest of the gateway's own decisions and its
-/// warrant's derive record.
+/// Newest of the gateway's own decisions and its warrant's derive record.
+/// A refusal is the kernel's record under the task id. The derive record exists when the kernel keeps admissions (Kconfig `DECISION_RECORDS_DEV`).
 fn receipt<C: DecisionsCall>(c: &C, me: u32, mark: u64, expiry_ns: u64) -> Option<ProvenanceRecord> {
     let own = newest_of(c, me, mark);
     let derive = if expiry_ns != 0 { derive_of(c, mark, expiry_ns) } else { None };
@@ -329,8 +258,6 @@ impl Gw {
         self.stats = stats;
     }
 
-    // ── sending ─────────────────────────────────────────────────────────────
-
     fn send_batch<H: Host, L: Link>(&mut self, host: &mut H, link: &mut L, batch: &[u8]) -> bool {
         let Ok(prefix) = stream_prefix(batch.len()) else { return false };
         if batch.len() > self.batch {
@@ -373,8 +300,6 @@ impl Gw {
         self.state = State::Dead;
     }
 
-    // ── the session ─────────────────────────────────────────────────────────
-
     /// Send InitSyn: the first message of a new link.
     pub fn start<H: Host, L: Link>(&mut self, host: &mut H, link: &mut L) {
         self.last_rx = host.now_ns();
@@ -392,7 +317,6 @@ impl Gw {
         }
     }
 
-    /// Bytes read from the link.
     pub fn on_bytes<H: Host, L: Link>(&mut self, host: &mut H, link: &mut L, bytes: &[u8]) {
         if self.state == State::Dead {
             return;
@@ -525,8 +449,7 @@ impl Gw {
             NetworkMsg::Declare(Declare { body: Declaration::UndeclareKeyExpr { id }, .. }) => {
                 self.keys.retain(|(i, _)| *i != id);
             }
-            // The router asks what this side has declared. Queryables are all it
-            // has; any other kind is answered with the end of the (empty) list.
+            // The router asks what this side has declared. Queryables are all it has. Any other kind is answered with the end of the (empty) list.
             NetworkMsg::Interest(Interest { id, mode: InterestMode::Current | InterestMode::CurrentFuture, options, .. }) => {
                 if options.is_some_and(|o| o.queryables) {
                     self.declare_all(host, link, Some(id));
@@ -544,8 +467,6 @@ impl Gw {
             _ => {}
         }
     }
-
-    // ── queries ─────────────────────────────────────────────────────────────
 
     /// May another query be served in this second?
     fn admit_rate(&mut self, now: u64) -> bool {
@@ -582,7 +503,7 @@ impl Gw {
             self.stats.busy += 1;
             return self.reply(host, link, r, &key, code::BUSY, None, &[0]);
         }
-        // The arguments: the request words after the header, one per word.
+        // Arguments: one little-endian `u64` per request word after the header.
         let args: &[u8] = r.query.body.map_or(&[], |(_, b)| b);
         let want = op.req_words as usize - 1;
         if args.len() != want * 8 || op.req_caps != 0 || op.req_words as usize > azos_idl::MSG_WORDS_MAX {
@@ -601,8 +522,7 @@ impl Gw {
             life_ns,
             deadline_ns: if op.deadline_ns != 0 { op.deadline_ns.min(life_ns) } else { life_ns },
         };
-        // The decision total before the op: whatever the kernel writes for this
-        // subject after it is this query's.
+        // The decision total before the op. One query at a time, so whatever the kernel writes for this subject after it is this query's.
         let mark = total(&DecisionsClient::new(Dec(core::cell::RefCell::new(&mut *host)))).unwrap_or(0);
         let inv = host.invoke(endpoint, &mut msg, &warrant);
         let receipt = receipt(&DecisionsClient::new(Dec(core::cell::RefCell::new(&mut *host))), self.cfg.me, mark, inv.expiry_ns);
@@ -626,7 +546,8 @@ impl Gw {
         self.reply(host, link, r, &key, code, receipt.as_ref(), &words);
     }
 
-    /// Answer `r`: the payload of the module's table, then the end of the replies.
+    /// Answer `r`, then the end of the replies. Little-endian words: 0 [`code`], 1 the receipt id (`why <id>`, 0 when none), 2 rule (bits 0..8) and verdict (bits 8..16).
+    /// Word 3 is the IDL reply status (`SERVED`/`FAILED`), or the kernel's negative code as a two's-complement word (`REFUSED`). Words 4.. are the op's reply words after the status (`SERVED`).
     fn reply<H: Host, L: Link>(
         &mut self,
         host: &mut H,
@@ -670,8 +591,6 @@ impl Gw {
     fn finish<H: Host, L: Link>(&mut self, host: &mut H, link: &mut L, id: u32) {
         self.send_net(host, link, &[NetworkMsg::ResponseFinal(ResponseFinal { id, qos: None, timestamp: None })]);
     }
-
-    // ── time ────────────────────────────────────────────────────────────────
 
     fn start_topics<H: Host>(&mut self, host: &mut H) {
         if self.cfg.topic.is_empty() {
@@ -721,8 +640,7 @@ impl Gw {
         }
     }
 
-    /// Housekeeping: the keep-alive, the lease, the topics. Call it at least
-    /// every few milliseconds.
+    /// Keep-alive, the lease, and the topics. Call it at least every few milliseconds.
     pub fn tick<H: Host, L: Link>(&mut self, host: &mut H, link: &mut L) {
         let now = host.now_ns();
         match self.state {

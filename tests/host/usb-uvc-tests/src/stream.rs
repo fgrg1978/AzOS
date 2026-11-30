@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The driver over the xHCI mock: a camera is plugged in, negotiated, started
-//! by a reader of the ring and made to send frames, payload by payload, the
-//! way a UVC firmware does.
+//! The UVC driver over the xHCI mock. Frames are sent payload by payload, the way a UVC firmware does.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,8 +38,7 @@ impl<const SZ: usize> UsbClass for Handle<'_, SZ> {
     }
 }
 
-/// The payload data a frame carries: derived from its number, so a frame that
-/// comes out wrong can be told from one that comes out right.
+/// Payload bytes derived from the frame number, so a wrong frame is obvious.
 pub fn jpeg(n: u8, len: usize) -> Vec<u8> {
     let mut v = vec![0xff, 0xd8];
     v.extend((0..len - 4).map(|i| (i as u8).wrapping_mul(7).wrapping_add(n)));
@@ -62,8 +59,7 @@ pub struct Bench<const SZ: usize> {
 pub const CONSUMER: usize = 0;
 
 impl<const SZ: usize> Bench<SZ> {
-    /// A camera whose probe answer is the block for `payload` bytes per
-    /// interval, of the first MJPEG frame of 160x120.
+    /// Probe answer is the block for `payload` bytes per interval, of the first MJPEG frame of 160x120.
     pub fn answered(cam: Cam, psiv: u32, payload: u32) -> Bench<SZ> {
         Bench::answered_for(cam, psiv, 1, 2, payload)
     }
@@ -126,12 +122,10 @@ impl<const SZ: usize> Bench<SZ> {
         done(self)
     }
 
-    /// Plugged in and negotiated.
     pub fn negotiate(&mut self) {
         assert!(self.until(|b| matches!(b.state(), State::Ready | State::Failed(_)), 3000), "never negotiated: {:?}", self.state());
     }
 
-    /// A reader attaches to the ring and the stream starts.
     pub fn start(&mut self) {
         self.ring.attach(CONSUMER);
         assert!(self.until(|b| matches!(b.state(), State::Streaming | State::Failed(_)), 200), "never started: {:?}", self.state());
@@ -147,7 +141,6 @@ impl<const SZ: usize> Bench<SZ> {
         self.requests().into_iter().filter(|(s, _)| s[1] == request).collect()
     }
 
-    /// Queue payloads on the camera's streaming endpoint.
     pub fn send(&mut self, payloads: &[Vec<u8>]) {
         let ep = (self.cam.endpoint & 0x0f) as usize;
         for p in payloads {
@@ -158,8 +151,7 @@ impl<const SZ: usize> Bench<SZ> {
         self.run(PIPE_DEPTH as u32 + 2);
     }
 
-    /// One frame as payloads of `chunk` data bytes: FID toggled per frame,
-    /// EOF on the last unless `eof` is false.
+    /// One frame as payloads of `chunk` data bytes. FID toggles per frame. EOF on the last unless `eof` is false.
     pub fn frame_payloads(&mut self, data: &[u8], chunk: usize, eof: bool) -> Vec<Vec<u8>> {
         let fid = self.fid;
         self.fid = !self.fid;
@@ -200,8 +192,7 @@ fn a_camera_is_negotiated_and_left_idle_until_somebody_reads() {
     let c = b.uvc.borrow().stream_choice().unwrap();
     assert_eq!((c.pixels, c.width, c.height, c.fps()), (Pixels::Mjpeg, 160, 120, 10));
     assert_eq!(b.uvc.borrow().mode(), Some(Mode::Isoch { alt: 2, endpoint: 0x81, bytes: 512 }));
-    // PROBE was set (34 bytes: UVC 1.1) and read; nothing was committed, no
-    // setting selected.
+    // 34 bytes is UVC 1.1. Nothing was committed and no setting was selected.
     let set = b.requests_of(0x01);
     let probe = set.iter().find(|(s, _)| s[3] == 1 && s[0] == 0x21).expect("SET_CUR(PROBE)");
     assert_eq!(probe.0[4], 1, "to the streaming interface");
@@ -227,7 +218,6 @@ fn a_reader_starts_the_stream_with_commit_and_the_smallest_setting_that_carries_
     let mut b = bench();
     b.negotiate();
     b.start();
-    // COMMIT carries the block the camera answered PROBE with.
     let commit = b.requests_of(0x01).into_iter().find(|(s, _)| s[3] == 2).expect("SET_CUR(COMMIT)");
     assert_eq!(commit.1, probe_block(34, 1, 1, 2, 1_000_000, 38_400, 400));
     // 400 bytes per interval: setting 1 carries 192, setting 2 512.
@@ -241,8 +231,7 @@ fn a_reader_starts_the_stream_with_commit_and_the_smallest_setting_that_carries_
     assert_eq!(c[1] >> 16, 512);
 }
 
-/// A stream running with the first frame (the partial one the stream starts
-/// in) already behind it, so the next frame sent is whole for the driver.
+/// The partial frame the stream starts in is already behind us, so the next frame is whole.
 fn streaming() -> Bench<8192> {
     let mut b = bench();
     b.negotiate();
@@ -258,7 +247,6 @@ fn frames_are_assembled_from_payloads_and_committed_whole() {
     let mut b = streaming();
     for n in 1..=4u8 {
         let f = jpeg(n, 250 + 40 * n as usize);
-        // Payloads of 100 data bytes: a frame is 3 to 5 of them.
         b.send_frame(&f, 100);
         let (got, info, _) = b.take().unwrap_or_else(|| panic!("frame {n} not delivered"));
         assert_eq!(got, f, "frame {n}");
@@ -306,7 +294,6 @@ fn a_lost_interval_drops_the_frame_it_was_part_of() {
     assert!(b.take().is_none(), "a frame with a hole must not reach the ring");
     let s = b.uvc.borrow().stats();
     assert_eq!(s.lost, 1);
-    // The stream goes on: the next frame is whole.
     let g = jpeg(2, 300);
     b.send_frame(&g, 100);
     assert_eq!(b.take().map(|t| t.0), Some(g));
@@ -317,8 +304,7 @@ fn a_stream_that_starts_mid_frame_delivers_nothing_of_that_frame() {
     let mut b = bench();
     b.negotiate();
     b.start();
-    // The camera was in the middle of a frame: payloads 3 and 4 of it, FID
-    // 0, then whole frames. Its tail happens to start like a JPEG would.
+    // Payloads 3 and 4 of a frame already in progress. The tail happens to start like a JPEG would.
     let mut f = jpeg(9, 400);
     f[200..202].copy_from_slice(&[0xff, 0xd8]);
     let p = b.frame_payloads(&f, 100, true);
@@ -330,8 +316,6 @@ fn a_stream_that_starts_mid_frame_delivers_nothing_of_that_frame() {
 
 #[test]
 fn a_stream_that_starts_on_a_flipped_fid_mid_frame_still_waits_for_a_real_start() {
-    // The first payload seen has FID 1 (the camera was in a frame with FID
-    // 1): it is not a toggle, and the frame is not taken for a whole one.
     let mut b = bench();
     b.negotiate();
     b.start();
@@ -357,7 +341,6 @@ fn a_frame_longer_than_the_slot_is_dropped_and_counted() {
 
 #[test]
 fn a_jpeg_the_consumer_cannot_carry_is_dropped_and_counted_though_the_slot_holds_it() {
-    // Slots are 8192, the consumer carries 1000.
     let cam = Cam::new();
     let dev = cam.device(3);
     dev.borrow_mut().canned.push((0xa1, 0x81, probe_block(34, 1, 1, 2, 1_000_000, 38_400, 400)));
@@ -432,15 +415,13 @@ fn a_camera_that_never_sets_eof_ends_its_frames_at_the_toggle() {
     let mut b = bench();
     b.negotiate();
     b.start();
-    // No EOF anywhere: frame n is complete when frame n+1 starts. Frame 0 is
-    // the one the stream started in.
+    // No EOF anywhere, so frame n is complete when frame n+1 starts. Frame 0 is the one the stream started in.
     let f: Vec<Vec<u8>> = (0..4).map(|n| jpeg(n, 300)).collect();
     for fr in &f {
         let p = b.frame_payloads(fr, 100, false);
         b.send(&p);
     }
-    // Frame 1 ended at the first payload of frame 2, frame 2 at the first of
-    // frame 3; frame 3 is still open.
+    // Frame 1 ended at the first payload of frame 2, frame 2 at the first of frame 3. Frame 3 is still open.
     assert_eq!(b.ring.produced(), 2);
     assert_eq!(b.take().map(|t| t.0), Some(f[2].clone()));
 }
@@ -485,11 +466,9 @@ fn the_stream_stops_when_nobody_has_read_for_a_while_and_restarts_when_somebody_
     assert_eq!(b.state(), State::Streaming);
     b.run((IDLE_STOP_US / 1000) as u32 + 50);
     assert_eq!(b.state(), State::Ready);
-    // Setting 0 again, the endpoint gone.
     let alts = b.requests_of(11);
     assert_eq!((alts.len(), alts[1].0[2]), (2, 0), "SET_INTERFACE(0) after the stream");
     assert_eq!(b.rig.hw.ep_info(slot, 3).3, 0, "endpoint disabled");
-    // A reader again: committed again, streaming again.
     b.ring.attach(CONSUMER);
     assert!(b.until(|b| b.state() == State::Streaming, 200));
     assert_eq!(b.requests_of(0x01).iter().filter(|(s, _)| s[3] == 2).count(), 2, "COMMIT at each start");
@@ -517,7 +496,6 @@ fn unplugging_a_streaming_camera_frees_the_driver_for_the_next() {
     b.rig.hw.detach_root(1);
     assert!(b.until(|b| b.state() == State::Idle, 400), "{:?}", b.state());
     assert!(b.uvc.borrow().claim().is_none());
-    // The same driver takes the next camera.
     let dev = b.cam.device(3);
     dev.borrow_mut().canned.push((0xa1, 0x81, probe_block(34, 1, 1, 2, 1_000_000, 38_400, 400)));
     b.dev = dev.clone();
@@ -540,8 +518,6 @@ fn a_second_camera_is_declined_while_one_is_driven() {
     assert_eq!(b.state(), State::Ready, "the first camera is not disturbed");
 }
 
-// ---- Other cameras: bulk, raw pixels, UVC 1.0, super speed ----
-
 /// A frame of YUY2 pixels for frame number `n`: every byte tells which.
 fn yuyv(n: u8, w: usize, h: usize) -> Vec<u8> {
     (0..w * h * 2).map(|i| (i as u8).wrapping_mul(3).wrapping_add(n)).collect()
@@ -554,8 +530,7 @@ fn a_bulk_camera_streams_over_the_bulk_endpoint_with_no_setting_to_select() {
     assert_eq!(b.uvc.borrow().mode(), Some(Mode::Bulk { endpoint: 0x82, mps: 512 }));
     b.start();
     assert!(b.requests_of(11).is_empty(), "a bulk camera has one setting");
-    // Transfers of the payload size rounded up to the packet size, as Normal
-    // TRBs.
+    // Transfers of the payload size rounded up to the packet size, as Normal TRBs.
     b.send_frame(&jpeg(0, 300), 100);
     let slot = b.rig.slot_of(&b.dev) as usize;
     let first = b.rig.hw.first_trbs(slot, 5);
@@ -593,11 +568,9 @@ fn a_stalled_bulk_stream_is_cleared_on_the_device_and_goes_on() {
     let slot = b.rig.slot_of(&b.dev) as usize;
     b.rig.hw.inject_error(slot, 5, 6);
     b.send_frame(&jpeg(1, 300), 100);
-    // CLEAR_FEATURE(ENDPOINT_HALT) on endpoint 0x82 reached the camera.
     let clears: Vec<_> = b.requests_of(1).into_iter().filter(|(s, _)| s[0] == 0x02).collect();
     assert_eq!(clears.len(), 1);
     assert_eq!(clears[0].0[4], 0x82);
-    // Whatever frame the stall cost, the next ones arrive.
     for n in 2..=3 {
         b.send_frame(&jpeg(n, 300), 100);
     }
@@ -699,8 +672,6 @@ fn a_full_speed_camera_streams_on_a_millisecond_interval() {
     assert_eq!(b.take().map(|t| t.0), Some(jpeg(1, 300)));
 }
 
-// ---- A camera that cannot be driven ----
-
 #[test]
 fn a_camera_that_answers_probe_with_another_frame_is_failed() {
     let cam = Cam::new();
@@ -726,10 +697,6 @@ fn a_camera_that_stalls_probe_or_asks_for_no_payload_is_failed() {
     assert_eq!(b.state(), State::Failed(Fail::Negotiation));
 }
 
-/// **A camera the driver gives up on because it broke the negotiation or never
-/// streamed charges its port**, once. One whose descriptors the driver cannot
-/// drive (no format, no endpoint, more bandwidth than any setting) does not.
-///
 /// **Canary** (`canary-give-up-uncharged`): the driver does not note the strike.
 #[test]
 fn a_camera_that_stalls_probe_is_charged_to_its_port() {
@@ -808,11 +775,9 @@ fn a_stream_that_delivers_nothing_is_restarted_and_then_given_up() {
     let mut b = bench();
     b.negotiate();
     b.start();
-    // Nothing arrives. After the stall limit: stop, setting 0, commit,
-    // setting 2 again.
+    // Nothing arrives. After the stall limit: stop, setting 0, commit, setting 2 again.
     assert!(b.until(|b| b.uvc.borrow().stats().restarts == 1 && b.state() == State::Streaming, 8000));
     assert_eq!(b.requests_of(11).iter().map(|(s, _)| s[2]).collect::<Vec<_>>(), [2, 0, 2]);
-    // And again, until the camera is given up on.
     assert!(b.until(|b| matches!(b.state(), State::Failed(_)), 40_000));
     assert_eq!(b.state(), State::Failed(Fail::NoFrames));
     assert_eq!(b.uvc.borrow().stats().restarts, 5);

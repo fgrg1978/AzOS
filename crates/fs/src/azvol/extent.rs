@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The in-memory extent list of one file, sorted by file block and
-//! non-overlapping, and the operations on it. A hole is the absence of an
-//! extent. Pure functions: the volume decides what to do with the blocks
-//! they report as freed.
+//! One file's extents, sorted by file block and non-overlapping. A hole is no extent.
+//! The volume frees the blocks these functions report.
 
 use alloc::vec::Vec;
 
@@ -15,7 +13,6 @@ pub fn first_after(exts: &[Extent], fb: u64) -> usize {
     exts.partition_point(|e| e.file_end() <= fb)
 }
 
-/// The extent containing file block `fb`, if any.
 pub fn containing(exts: &[Extent], fb: u64) -> Option<usize> {
     let i = first_after(exts, fb);
     match exts.get(i) {
@@ -24,8 +21,7 @@ pub fn containing(exts: &[Extent], fb: u64) -> Option<usize> {
     }
 }
 
-/// Check a list read from disk: known flags, ranges inside the data area,
-/// ordered, non-overlapping, generations not from the future.
+/// Known flags, inside the data area, ordered, non-overlapping, generation at most `max_gen`.
 pub fn validate(exts: &[Extent], geo: &Geometry, max_gen: u64) -> Result<(), Error> {
     let mut prev_end = 0u64;
     for e in exts {
@@ -59,8 +55,7 @@ pub struct Freed {
     pub gen: u64,
 }
 
-/// Remove the mapping of file blocks `[start, end)`, splitting extents at
-/// the edges (the remainders keep their generation). Returns what to free.
+/// Unmap `[start, end)`, splitting at the edges. Remainders keep their generation.
 pub fn punch(exts: &mut Vec<Extent>, start: u64, end: u64, freed: &mut Vec<Freed>) {
     if start >= end {
         return;
@@ -102,8 +97,7 @@ fn mergeable(a: &Extent, b: &Extent) -> bool {
         && (a.nblocks as u64 + b.nblocks as u64) <= u32::MAX as u64
 }
 
-/// Insert an extent into a range that was punched (no overlap), merging it
-/// with a neighbour that continues it on disk in the same generation.
+/// Insert into a punched range (no overlap) and merge a neighbour that continues it on disk at the same generation.
 pub fn insert(exts: &mut Vec<Extent>, e: Extent) {
     let i = first_after(exts, e.file_blk);
     exts.insert(i, e);

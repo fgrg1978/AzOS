@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Storage L12: every open is relative to a directory and cannot leave it
-//! (`vfs::join_beneath`, `vfs::vfs_open_at`).
-//!
-//! The directory is a `Cap<Dir>` for ring 3 (a tree capability's root path);
-//! here it is a path, which is all the VFS ever sees of one. What these tests
-//! pin is the VFS half: the join refuses every escape before the filesystem
-//! sees a name, an escape creates nothing, and the kernel's own root-relative
-//! open is the same call.
+//! `join_beneath` refuses every escape before the filesystem sees the name.
 
 use super::{serial, tmpfs, tmpfs_h, vfs};
 use vfs::{FsErr, MAX_PATH, O_CREAT, O_RDONLY, O_RDWR, O_WRONLY};
@@ -17,11 +10,7 @@ fn join(root: &[u8], rel: &[u8]) -> Result<Vec<u8>, FsErr> {
     vfs::join_beneath(root, rel, &mut out).map(|n| out[..n].to_vec())
 }
 
-/// **Relative names join onto the directory and are normalised.** `//` and
-/// `.` vanish, and a `..` that stays inside is resolved.
-///
-/// **Canary.** Make `join_beneath` keep `.` components: `./a` joins as
-/// `/fat/./a`.
+/// **Canary.** Make `join_beneath` keep `.` components: `./a` joins as `/fat/./a`.
 #[test]
 fn a_relative_name_joins_beneath_its_directory() {
     assert_eq!(join(b"/fat", b"CONFIG.INI").unwrap(), b"/fat/CONFIG.INI");
@@ -35,12 +24,7 @@ fn a_relative_name_joins_beneath_its_directory() {
     assert_eq!(join(b"/", b"a/..").unwrap(), b"/", "the root itself");
 }
 
-/// **Nothing climbs out.** `..` at the top, after cancelling, or hidden in a
-/// longer name's neighbourhood: all refused, as is a sibling that merely
-/// shares the directory's name as a prefix.
-///
-/// **Canary.** Let `..` at depth 0 pop the root: `../fatx/F` joins as
-/// `/fatx/F`, and the first assert fails.
+/// **Canary.** Let `..` at depth 0 pop the root: `../fatx/F` joins as `/fatx/F`, and the first assert fails.
 #[test]
 fn no_dotdot_escapes_the_directory() {
     for rel in [&b".."[..], b"../fatx/F", b"a/../..", b"a/../../fat/F", b"../", b"./..", b"a/b/../../..", b".//.."] {
@@ -53,10 +37,7 @@ fn no_dotdot_escapes_the_directory() {
     assert_eq!(join(b"/fat", b"..a").unwrap(), b"/fat/..a");
 }
 
-/// **No absolute names, no empty names, no NULs, no `..` in the directory.**
-///
-/// **Canary.** Strip a leading `/` instead of refusing it: `/etc/x` joins as
-/// `/fat/etc/x` and the first assert fails.
+/// **Canary.** Strip a leading `/` instead of refusing it: `/etc/x` joins as `/fat/etc/x` and the first assert fails.
 #[test]
 fn an_absolute_or_malformed_name_is_refused() {
     assert_eq!(join(b"/fat", b"/etc/x"), Err(FsErr::Invalid), "absolute");
@@ -69,8 +50,7 @@ fn an_absolute_or_malformed_name_is_refused() {
     assert_eq!(join(b"/fat/./x", b"y"), Err(FsErr::Invalid), "`.` in the directory");
 }
 
-/// **A join that does not fit is refused, not truncated.** A truncated path
-/// would name a different (shorter) file.
+/// A truncated path would name a different file.
 #[test]
 fn a_join_past_the_path_limit_is_refused() {
     let long = vec![b'a'; MAX_PATH];
@@ -83,8 +63,7 @@ fn a_join_past_the_path_limit_is_refused() {
     assert_eq!(join(b"/fat", &over), Err(FsErr::NameTooLong));
 }
 
-/// A streaming backend to open against, mounted at its own point: `/cd` is
-/// the mount other suites of this crate assert is absent until they mount it.
+/// `/cd` is the mount other suites assert is absent until they mount it.
 fn mount_tmp() {
     super::vfs_open_close::vfs_once();
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -97,14 +76,7 @@ fn clear_tmp() {
     tmpfs_h::clear();
 }
 
-/// **An open relative to a directory opens the file beneath it; the same file
-/// is not reachable by climbing out of a sibling directory.** The root `/cd`
-/// reaches `live`; the root `/` reaches `cd/live`; neither reaches it from
-/// `/fat`.
-///
-/// **Canary.** Skip `join_beneath` in `vfs_open_at` (open `root` + `/` + `rel`
-/// by plain concatenation): `../cd/live` from `/fat` opens, and the escape
-/// assert fails.
+/// **Canary.** Skip `join_beneath` in `vfs_open_at` (open `root` + `/` + `rel` by plain concatenation): `../cd/live` from `/fat` opens, and the escape assert fails.
 #[test]
 fn an_open_at_a_directory_stays_beneath_it() {
     let _g = serial();
@@ -129,10 +101,6 @@ fn an_open_at_a_directory_stays_beneath_it() {
         "a `..` out and back in is still an escape");
 }
 
-/// **An escape creates nothing.** The refusal comes before the filesystem is
-/// asked, so `O_CREAT` through a name that leaves the directory leaves no file
-/// behind in the directory it named.
-///
 /// **Canary.** As above: with the join skipped the create lands in `/cd`.
 #[test]
 fn an_escaping_create_leaves_no_file() {
@@ -148,14 +116,7 @@ fn an_escaping_create_leaves_no_file() {
     assert_eq!(tmpfs_h::size(b"made"), Some(0));
 }
 
-/// **A directory does not open as a file.** The directory a `Cap<Dir>`
-/// names (`.`, or a name that joins back to it) and a directory beneath it
-/// are refused for every access and every create, truncate or append, and
-/// the refusal changes nothing: the directory and what it holds stay.
-///
-/// **Canary** `dir-opens-as-file-canary`: the backends' directory check is
-/// skipped, an open of the directory answers a descriptor, and the first
-/// assert fails.
+/// **Canary** `dir-opens-as-file-canary`: the backends' directory check is skipped, an open of the directory answers a descriptor, and the first assert fails.
 #[test]
 fn a_directory_beneath_a_cap_dir_never_opens_as_a_file() {
     use vfs::{O_APPEND, O_TRUNC};
@@ -178,10 +139,6 @@ fn a_directory_beneath_a_cap_dir_never_opens_as_a_file() {
     assert_eq!(tmpfs_h::size(b"keep"), Some(4), "and what it holds");
 }
 
-/// **The kernel's own open is the open at the root.** `vfs_open(path)` and
-/// `vfs_open_at("/", path without its slash)` answer alike for files that
-/// exist and for files that do not, and an escape from the root is refused on
-/// both.
 #[test]
 fn the_kernel_open_is_the_open_at_the_root() {
     let _g = serial();
@@ -203,10 +160,7 @@ fn the_kernel_open_is_the_open_at_the_root() {
     assert_eq!(vfs::vfs_open(&mut t, b"/", O_RDONLY), -1, "no name");
 }
 
-/// **No ambient path open is left in the VFS.** The only public opens are
-/// `vfs_open_at` and the kernel's root-relative `vfs_open`; the resolved-path
-/// opens under them are private, so nothing outside the module can reach the
-/// filesystem with a path that skipped the join.
+/// Resolved-path opens stay private, so nothing outside can skip the join.
 #[test]
 fn only_the_joined_opens_are_public() {
     let src = [
@@ -224,10 +178,6 @@ fn only_the_joined_opens_are_public() {
     assert!(src.contains("\nfn vfs_open_inner<"), "vfs_open_inner must stay private");
 }
 
-/// **A native open reaches the VFS with exactly the bits it asked for.**
-/// `READ`, `WRITE` and both are the three access modes; `CREATE`,
-/// `TRUNCATE` and `APPEND` are `O_CREAT`, `O_TRUNC` and `O_APPEND`, in every
-/// combination.
 #[test]
 fn the_native_open_flags_become_the_vfs_word() {
     use azos_abi::fs::OpenFlags as F;
@@ -247,9 +197,7 @@ fn the_native_open_flags_become_the_vfs_word() {
     }
 }
 
-/// **The native record of an entry says what it is**: a directory is
-/// `Dir`, a character device node `Stream`, anything else `File`; the size
-/// and times carry over, and no rights (the caller's trees fill them).
+/// No rights on the record: the caller's trees fill them.
 #[test]
 fn an_entry_becomes_its_native_record() {
     use azos_abi::fs::NodeKind;

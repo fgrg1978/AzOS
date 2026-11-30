@@ -3,88 +3,19 @@
 
 use super::*;
 
-// ─── The page cache seam (storage L11, part B) ──────────────────────────────
-//
-// File data of a [`FileSystem::page_cached`] backend goes through the unified
-// page cache: one `MemKind::Paged` MemObj per window of a file
-// (`azos_ipc::memobj`), filled and written back through `FsPageBacking`
-// (`pagecache.rs`) over the backend's `read_at`/`write_at`. This crate does not
-// depend on the object table, so the kernel installs the cache as a table of
-// function pointers ([`PageCacheHooks`], the idiom of `pi_owner::set_graph_id`), and with
-// none installed every path below is the one this file had before: `read_at` /
-// `write_at` on the backend.
-//
-// **The backing stays raw.** The cache's fill and write-back are `read_at` /
-// `write_at`; making those cache-aware would recurse. The cache layer is the
-// two streaming branches of `vfs_read`/`vfs_write` and the coherence rules
-// below, nothing else.
-//
-// **A write inside the file dirties pages; a write that reaches past the end
-// of the file does not go through the cache.** A cached object clamps to the
-// size it was made with and never lengthens the file, so an extension takes
-// the backend's own ordered path (data and chain, then the directory entry in
-// a later epoch: the FAT32 power-loss order, unchanged): the file's dirty
-// pages are written back first and the extension is a plain `write_at`. The
-// cache is told the new length by the next call and re-attaches the file at
-// it, keeping every page but the one that held the old end. An append is thus
-// written through, as it was before the cache: it holds no dirty page, so it
-// has nothing to charge to a Domain's budget or to age, and it costs the
-// backend's write plus the refill of one page, not a flush or a refill of the
-// whole file (`appends_write_through_and_do_not_refill_the_file`). What it does
-// not get is write-behind: caching an append in the cache needs the object
-// table to lengthen an object, and the directory entry's epoch to be held
-// back, which is the object table's change to make.
-//
-// **Coherence.** Everything that reads or discards a file's bytes behind the
-// cache settles it first: `fsync` and the volume's `sync` write back; unlink,
-// truncate, rename, replace and O_TRUNC write back or drop (a dirty page left
-// behind would be written back by `write_at(CREATE)` into a file that was
-// removed, or into the file that replaced it); the content stamp of an image
-// is only given for bytes that are on the backend.
-//
-// **Policy.** This file keeps, per file with dirty pages and per Domain that
-// dirtied them, the pages dirtied and when the first one was (`DIRTY`). The
-// flusher (`page_cache_writeback_due`, run by `fat32_writeback_tick`) writes a
-// file back when its oldest dirty page is `FS_WRITEBACK_MAX_AGE_MS` old or
-// when the dirty pages are `FS_WRITEBACK_WATERMARK_PCT` of the cache; a writer
-// whose Domain is over its budget writes back its own files before the write
-// returns. A file whose write-back fails stays tracked and is left aside for
-// the rest of the pass, so the files behind it are still written; the failure
-// is kept (`WB_FAILED`) and is the next `fsync` or `sync`'s verdict, once. A
-// file several Domains write has one entry per Domain, so each is charged its
-// own pages. Pages dirtied through a writable mapping are the cache's to
-// track: they reach the backend at the file's `fsync` and at `sync`.
-
-/// The kernel's page cache, as this crate calls it. Every call is made in task
-/// context with no lock of this crate held, and may wait for the medium.
-/// `fs` and `key` name the file; `size` is the file's length now.
+/// Called in task context, with no lock of this crate held. May wait for the medium. Fill and write-back use raw `read_at` / `write_at`. Making those cache-aware would recurse.
+/// `fs` and `key` name the file. `size` is the file's length now.
 pub struct PageCacheHooks {
-    /// Up to `dst.len()` bytes of the file from byte `off`, filling the pages
-    /// it does not hold from the file. `size` is the file's length: the cache
-    /// serves nothing past it and re-attaches a window it holds at another
-    /// size, and a file it holds at another length than `size` (the file grew
-    /// or shrank through the backend) is re-attached at `size`: dirty pages
-    /// written back at the old length first. A SHORTER file has its pages
-    /// dropped; a LONGER one (an append, which this layer sends to the backend,
-    /// see the module note) keeps them except the page that held the old end,
-    /// which has zeros after it that are bytes now, so a file that is appended
-    /// to and read is not refilled whole at every append. `None`: the cache
-    /// cannot serve this file now (no object, no frame) and the caller reads
-    /// the backend.
+    /// Bytes from `off`, nothing past `size`, filling pages it does not hold. Re-attach at `size` if the length differs, writing dirty pages back at the old length first.
+    /// A shorter file drops its pages. A longer one keeps them except the page of the old end, whose trailing zeros are file bytes now. `None` (no object, no frame): the caller reads the backend.
     pub read: fn(fs: &'static dyn FileSystem, key: &InodeKey, size: u64, off: u64, dst: &mut [u8]) -> Option<usize>,
-    /// Write `src` at `off`, all of it inside `size`: the bytes written and the
-    /// pages that were clean before. `None`: the caller writes the backend.
+    /// `src` at `off`, all inside `size`: bytes written, and pages that were clean. `None`: the caller writes the backend.
     pub write: fn(fs: &'static dyn FileSystem, key: &InodeKey, size: u64, off: u64, src: &[u8]) -> Option<(usize, usize)>,
-    /// Write every dirty page of the file back through `write_at`; they are
-    /// clean when it answers `Ok`, whoever dirtied them (a mapping included).
-    /// Its cost is the file's dirty pages, none for a clean file: this layer
-    /// calls it before every extension and every raw read or discard.
+    /// Every dirty page back through raw `write_at`, a mapping's included. Clean on `Ok`.
     pub writeback: fn(fs: &'static dyn FileSystem, key: &InodeKey) -> Result<(), FsErr>,
     /// [`writeback`](Self::writeback) for every file of the filesystem.
     pub flush_fs: fn(fs: &'static dyn FileSystem) -> Result<(), FsErr>,
-    /// Forget the pages of the file that hold a byte at or after `from`,
-    /// dirty or not (the file changed under them, or is gone); `key: None`:
-    /// every file of the filesystem (an unmount).
+    /// Forget pages from byte `from`, dirty or not. `key: None` is every file (an unmount).
     pub drop: fn(fs: &'static dyn FileSystem, key: Option<&InodeKey>, from: u64),
     /// Pages the cache can hold: what the dirty share is a share of.
     pub capacity_pages: fn() -> usize,
@@ -92,19 +23,15 @@ pub struct PageCacheHooks {
     pub domain: fn() -> u32,
     /// Dirty pages `domain` may hold before its writers write back.
     pub domain_budget: fn(domain: u32) -> usize,
-    /// Milliseconds, the clock a dirty page's age is read on (the same one
-    /// `fat32_writeback_tick` is called with).
+    /// Milliseconds. A dirty page's age is read on this clock.
     pub now_ms: fn() -> u64,
-    /// Wake the flusher (the `fs-wb` task): the dirty share crossed its
-    /// watermark.
+    /// Wake the flusher (`fs-wb`). The dirty share crossed its watermark.
     pub wake: fn(),
 }
 
 static CACHE_HOOKS: SpinLock<Option<&'static PageCacheHooks>> = SpinLock::new(None);
 
-/// Install the kernel's page cache (boot, once, after the object table is up),
-/// or remove it (`None`: a host suite between rows). Removing forgets what this
-/// file tracked of the cache's dirty pages.
+/// Install the cache once the object table is up, or `None` to remove it and forget the dirty-page tracking.
 pub fn vfs_page_cache_hooks(h: Option<&'static PageCacheHooks>) {
     *CACHE_HOOKS.lock() = h;
     if h.is_none() {
@@ -116,27 +43,21 @@ fn page_hooks() -> Option<&'static PageCacheHooks> {
     *CACHE_HOOKS.lock()
 }
 
-/// Is a page cache installed? The FAT32 block cache then stops retaining the
-/// file data it reads for the cache's fills (`fat32_read_with`): the bytes are
-/// held once, in the page cache.
+/// Whether a page cache is installed. The file bytes are then held once.
 pub fn page_cache_installed() -> bool {
     page_hooks().is_some()
 }
 
-/// The hooks, when `b`'s data goes through the cache.
 fn cached(b: &dyn FileSystem) -> Option<&'static PageCacheHooks> {
     if b.streaming() && b.page_cached() { page_hooks() } else { None }
 }
 
-/// Dirty pages one Domain holds in a file of the cache. A file several
-/// Domains write has one entry per Domain, so each is charged its own pages
-/// against its own budget; a write-back is per file and clears all of them.
+/// Dirty pages one Domain holds in one file. A write-back is per file and clears every Domain.
 #[derive(Clone, Copy)]
 struct DirtyFile {
     fs: Option<&'static dyn FileSystem>,
     key: InodeKey,
-    /// Pages dirtied by writes of `domain` through this file layer since the
-    /// last write-back; 0 = the slot is free.
+    /// Pages `domain` dirtied since the last write-back. 0 means the slot is free.
     pages: u32,
     since_ms: u64,
     domain: u32,
@@ -144,9 +65,7 @@ struct DirtyFile {
 
 const NO_DIRTY: DirtyFile = DirtyFile { fs: None, key: ZEROED_KEY, pages: 0, since_ms: 0, domain: 0 };
 
-/// One slot per file and Domain that has dirty pages; `MAX_FILES` of them. A
-/// write that finds no slot for its file and Domain is not tracked (see
-/// `dirty_note`): it is made durable at once, as a write-through build would.
+/// One slot per file and Domain. A write with no free slot is written through at once.
 static DIRTY: SpinLock<[DirtyFile; MAX_FILES]> = SpinLock::new([NO_DIRTY; MAX_FILES]);
 
 fn dirty_is(e: &DirtyFile, fs: &dyn FileSystem, key: Option<&InodeKey>) -> bool {
@@ -157,7 +76,6 @@ fn dirty_is(e: &DirtyFile, fs: &dyn FileSystem, key: Option<&InodeKey>) -> bool 
         })
 }
 
-/// Forget the tracking of the file (`key`) or of every file (`None`) of `fs`.
 fn dirty_clear(fs: &dyn FileSystem, key: Option<&InodeKey>) {
     for e in DIRTY.lock().iter_mut() {
         if dirty_is(e, fs, key) {
@@ -166,8 +84,7 @@ fn dirty_clear(fs: &dyn FileSystem, key: Option<&InodeKey>) {
     }
 }
 
-/// Count `newly` pages of a file as dirty at `now` for `dom`. `false` when the
-/// table has no slot for a new file.
+/// `false` when there is no free slot for a new file.
 fn dirty_note(fs: &'static dyn FileSystem, key: &InodeKey, newly: usize, now: u64, dom: u32) -> bool {
     let mut t = DIRTY.lock();
     let newly = u32::try_from(newly).unwrap_or(u32::MAX);
@@ -175,8 +92,7 @@ fn dirty_note(fs: &'static dyn FileSystem, key: &InodeKey, newly: usize, now: u6
         e.pages = e.pages.saturating_add(newly);
         return true;
     }
-    // A write over pages that were already dirty (a mapping dirtied them)
-    // still makes the file known: a slot holds at least one page.
+    // A mapping may have dirtied the pages already. The slot still records at least one, so the file stays known.
     match t.iter_mut().find(|e| e.pages == 0) {
         Some(e) => {
             *e = DirtyFile { fs: Some(fs), key: *key, pages: newly.max(1), since_ms: now, domain: dom };
@@ -200,12 +116,9 @@ fn dirty_totals(dom: u32) -> (usize, usize) {
     (all, mine)
 }
 
-/// Slots a write-back pass gave up on (the file's write-back failed): it moves
-/// on to the next file instead of meeting the same one again.
+/// Slots this pass gave up on, so a failed file is not met again.
 type Skip = [bool; MAX_FILES];
 
-/// The entry whose oldest dirty page is oldest, among those of `only` Domain
-/// when given and not in `skip`, with its slot.
 fn dirty_oldest(only: Option<u32>, skip: &Skip) -> Option<(usize, DirtyFile)> {
     DIRTY.lock().iter().enumerate()
         .filter(|(i, e)| e.pages != 0 && !skip[*i] && only.map_or(true, |d| e.domain == d))
@@ -213,7 +126,6 @@ fn dirty_oldest(only: Option<u32>, skip: &Skip) -> Option<(usize, DirtyFile)> {
         .map(|(i, e)| (i, *e))
 }
 
-/// Give up on every entry of `v`'s file for this pass.
 fn skip_file(skip: &mut Skip, v: &DirtyFile) {
     let Some(fs) = v.fs else { return };
     for (i, e) in DIRTY.lock().iter().enumerate() {
@@ -223,11 +135,8 @@ fn skip_file(skip: &mut Skip, v: &DirtyFile) {
     }
 }
 
-/// Filesystems (bit `fs_type()`) with a write-back no caller waited for that
-/// failed (the flusher's, or a writer's throttle): the next
-/// [`page_cache_fsync`] or volume flush of THAT filesystem answers `Io` once,
-/// the way `fsync` reports an earlier write-back error. The pages stay dirty
-/// and tracked, so they are tried again.
+/// Bit `fs_type()`: a write-back nobody waited for failed. The next fsync or volume flush of that filesystem answers `Io` once.
+/// The pages stay dirty and are tried again.
 static WB_FAILED: AtomicU32 = AtomicU32::new(0);
 
 fn wb_failed(fs: &dyn FileSystem) {
@@ -239,19 +148,15 @@ fn wb_take_failed(fs: &dyn FileSystem) -> Result<(), FsErr> {
     if WB_FAILED.fetch_and(!bit, Ordering::Relaxed) & bit != 0 { Err(FsErr::Io) } else { Ok(()) }
 }
 
-/// Is `dirty` of `cap` pages over the `FS_WRITEBACK_WATERMARK_PCT` share?
 fn over_watermark(dirty: usize, cap: usize) -> bool {
     cap != 0 && dirty as u64 * 100 >= cap as u64 * azos_limits::FS_WRITEBACK_WATERMARK_PCT as u64
 }
 
-/// Is the file a key of a [`FileSystem::keys_follow_file`] backend named
-/// destroyed? Its dirty pages have nowhere to go.
+/// Gone on a backend whose keys follow the file, so the dirty pages have nowhere to go.
 fn file_is_gone(b: &'static dyn FileSystem, key: &InodeKey) -> bool {
     b.keys_follow_file() && b.stat(key).is_err()
 }
 
-/// Drop the pages of every file of `b` the cache tracks as dirty whose file is
-/// destroyed ([`file_is_gone`]).
 fn drop_dead_files(b: &'static dyn FileSystem) {
     if !b.keys_follow_file() { return; }
     let mut from = 0;
@@ -277,9 +182,7 @@ fn drop_dead_files(b: &'static dyn FileSystem) {
     }
 }
 
-/// Write the cache's dirty pages of `v`'s file back (every Domain's: a
-/// write-back is per file); the file is clean in the tracking when it answers
-/// `Ok`, minus what each Domain dirtied since the rows were read.
+/// Write the file's dirty pages back. On `Ok`, drop what was counted, not what landed while the write-back ran.
 fn dirty_flush(h: &PageCacheHooks, v: &DirtyFile, now: u64) -> Result<(), FsErr> {
     let Some(fs) = v.fs else { return Ok(()) };
     // The rows now: (domain, pages). More Domains than rows are cleared whole.
@@ -295,8 +198,7 @@ fn dirty_flush(h: &PageCacheHooks, v: &DirtyFile, now: u64) -> Result<(), FsErr>
         if !file_is_gone(fs, &v.key) {
             return Err(e);
         }
-        // Its file was destroyed with the pages dirty (evicted, or unlinked
-        // and closed): they are not worth writing, and not a failure.
+        // Destroyed with dirty pages (evicted, or unlinked and closed): drop them. This is not a failure.
         page_cache_drop(fs, Some(&v.key), 0);
         return Ok(());
     }
@@ -314,8 +216,7 @@ fn dirty_flush(h: &PageCacheHooks, v: &DirtyFile, now: u64) -> Result<(), FsErr>
     Ok(())
 }
 
-/// Write the file's dirty pages back (all of them, a mapping's included), the
-/// settling every raw reader or discarder of the file's bytes needs first.
+/// Dirty pages back, a mapping's included, before a raw read or discard of the bytes.
 pub(crate) fn page_cache_flush_file(b: &'static dyn FileSystem, key: &InodeKey) -> Result<(), FsErr> {
     let Some(h) = cached(b) else { return Ok(()) };
     (h.writeback)(b, key)?;
@@ -323,16 +224,14 @@ pub(crate) fn page_cache_flush_file(b: &'static dyn FileSystem, key: &InodeKey) 
     Ok(())
 }
 
-/// [`page_cache_flush_file`] as an `fsync` needs it: a write-back no caller
-/// waited for that failed since (`WB_FAILED`) is this call's verdict too.
+/// [`page_cache_flush_file`], plus a write-back nobody waited for since then.
 pub(crate) fn page_cache_fsync(b: &'static dyn FileSystem, key: &InodeKey) -> Result<(), FsErr> {
     page_cache_flush_file(b, key)?;
     if cached(b).is_none() { return Ok(()); }
     wb_take_failed(b)
 }
 
-/// Write every dirty page of `b` back: the volume's `sync` and unmount. An
-/// earlier write-back nobody waited for that failed is reported once.
+/// Every dirty page of `b`. An earlier write-back nobody waited for is reported once.
 pub(crate) fn page_cache_flush_fs(b: &'static dyn FileSystem) -> Result<(), FsErr> {
     let Some(h) = cached(b) else { return Ok(()) };
     drop_dead_files(b);
@@ -341,17 +240,14 @@ pub(crate) fn page_cache_flush_fs(b: &'static dyn FileSystem) -> Result<(), FsEr
     wb_take_failed(b)
 }
 
-/// The name `key` stood for changed hands: forget its cached pages, unless
-/// the key names the file ([`FileSystem::keys_follow_file`]) and they go on
-/// being its own.
+/// The name changed hands. Drop its pages unless the key follows the file and the pages are still its own.
 pub(super) fn forget_name(b: &'static dyn FileSystem, key: &InodeKey) {
     if !b.keys_follow_file() {
         page_cache_drop(b, Some(key), 0);
     }
 }
 
-/// Forget the file's pages from byte `from` (`key: None`: every file of `b`),
-/// dirty ones too: the file changed under them or is gone.
+/// Drop pages from byte `from`, dirty ones included. The bytes under them changed, or the file is gone. `key: None` is every file of `b`.
 pub(crate) fn page_cache_drop(b: &'static dyn FileSystem, key: Option<&InodeKey>, from: u64) {
     let Some(h) = cached(b) else { return };
     (h.drop)(b, key, from);
@@ -360,12 +256,7 @@ pub(crate) fn page_cache_drop(b: &'static dyn FileSystem, key: Option<&InodeKey>
     }
 }
 
-/// The flusher's pass at `now_ms`: write back the files whose oldest dirty
-/// page is `FS_WRITEBACK_MAX_AGE_MS` old, and, over `FS_WRITEBACK_WATERMARK_PCT`
-/// of the cache, the oldest ones until under it. Whether it wrote. A file whose
-/// write-back fails stays tracked (the next pass tries it again) and is left
-/// aside for the rest of this one, so it cannot starve the files behind it; the
-/// failure is kept for the next fsync or sync (`WB_FAILED`).
+/// Aged files, then past the watermark the oldest until under it. A failure is skipped for the rest of the pass so it cannot starve the files behind it. Returns whether it wrote.
 pub(crate) fn page_cache_writeback_due(now_ms: u64) -> bool {
     let Some(h) = page_hooks() else { return false };
     let cap = (h.capacity_pages)();
@@ -389,11 +280,7 @@ pub(crate) fn page_cache_writeback_due(now_ms: u64) -> bool {
     wrote
 }
 
-/// After a cached write: the dirty share of the cache wakes the flusher, and a
-/// Domain over its budget writes its own files back before its write returns.
-/// A file that cannot be written back is left aside and the next one is tried;
-/// the write itself was buffered, so it succeeds, and the failure is kept for
-/// the next fsync or sync (`WB_FAILED`).
+/// Wake the flusher past the watermark. Over budget, write this Domain's files back first. A failed write-back is remembered. The buffered write still succeeds.
 fn page_cache_throttle(h: &PageCacheHooks, dom: u32, now: u64) {
     let budget = (h.domain_budget)(dom);
     let cap = (h.capacity_pages)();
@@ -414,13 +301,8 @@ fn page_cache_throttle(h: &PageCacheHooks, dom: u32, now: u64) {
     }
 }
 
-/// A `read_at` of the file through the cache. `None`: the file is not cached
-/// (no cache, a backend that does not use one, no entry, the cache declined).
-///
-/// `handle` is the read handle of a read-only stream: when the name no longer
-/// stands for the file the stream opened ([`FileSystem::handle_names`]) the
-/// cache is not asked, and the dirty pages of the file under the name go to
-/// the backend first, for the stream's own read to see them.
+/// `None` when the cache does not serve this read.
+/// If `handle` no longer names the opened file, skip the cache and write the dirty pages back first.
 pub(super) fn cache_read(
     b: &'static dyn FileSystem,
     key: &InodeKey,
@@ -449,8 +331,7 @@ pub(super) fn cache_read(
     got
 }
 
-/// A `write_at` of the file through the cache. `None`: not cached, the caller
-/// does the plain `write_at`.
+/// `None`: not cached, so the caller does the plain `write_at`.
 pub(super) fn cache_write(b: &'static dyn FileSystem, key: &InodeKey, offset: u64, src: &[u8]) -> Option<Result<usize, FsErr>> {
     let h = cached(b)?;
     let (size, is_dir, _) = b.stat_brief(key).ok()?;
@@ -459,17 +340,14 @@ pub(super) fn cache_write(b: &'static dyn FileSystem, key: &InodeKey, offset: u6
     }
     let end = offset.checked_add(src.len() as u64)?;
     if end > size {
-        // An extension: the backend's own ordered path (module note). The
-        // file's dirty pages go first, so the extension and the write-back of
-        // the page that holds the old end cannot disagree.
+        // Past the end: the backend's ordered path. Dirty pages go first, so they cannot disagree with the old end's page.
         if page_cache_flush_file(b, key).is_err() {
             return Some(Err(FsErr::Io));
         }
         return Some(b.write_at(key, offset, src));
     }
     let Some((n, newly)) = (h.write)(b, key, size, offset, src) else {
-        // Declined: the write goes to the backend, so the file's dirty pages
-        // go first and the pages the write overlaps are forgotten after.
+        // Declined: dirty pages go to the backend first, then the pages this write overlaps are dropped.
         if page_cache_flush_file(b, key).is_err() {
             return Some(Err(FsErr::Io));
         }
@@ -480,8 +358,7 @@ pub(super) fn cache_write(b: &'static dyn FileSystem, key: &InodeKey, offset: u6
     let now = (h.now_ms)();
     let dom = (h.domain)();
     if !azos_limits::FS_WRITEBACK || !dirty_note(b, key, newly, now, dom) {
-        // No flusher (write-through build) or no slot to track it in: the
-        // write is made durable-ish now, as a raw write would have been.
+        // No flusher, or no slot to track it: the write is made durable-ish now, as a raw write would have been.
         if page_cache_flush_file(b, key).is_err() {
             return Some(Err(FsErr::Io));
         }
@@ -491,15 +368,11 @@ pub(super) fn cache_write(b: &'static dyn FileSystem, key: &InodeKey, offset: u6
     Some(Ok(n))
 }
 
-// ─── Filesystem initialisation ────────────────────────────────────────────────
-
-/// Mount the RAM file systems: tmpfs at `/` and at `/tmp`.
-/// Must be called after the heap is initialised.
+/// Mount tmpfs at `/` and `/tmp`. Call after the heap is up.
 pub fn init() {
     const FULL: &str = "[FS] mount table or root tmpfs full at boot";
     vfs_mount_fs(b"/", &crate::tmpfs::TMPFS_ROOT).expect(FULL);
-    // `/tmp` is an entry of `/`, so a listing of it shows it; the mount
-    // shadows the entry.
+    // `/tmp` is an entry of `/`, so a listing shows it. The mount shadows the entry.
     vfs_mkdir(b"/tmp").expect(FULL);
     vfs_mount_fs(b"/tmp", &crate::tmpfs::TMPFS_TMP).expect(FULL);
 }

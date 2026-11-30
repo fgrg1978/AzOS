@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A device or hub that never answers costs a bounded number of enumeration
-//! attempts, not one per connection event.
+//! A device or hub that never answers costs a bounded number of enumeration attempts, not one per connection event.
 
 use azos_usb::class::UsbDevice;
 use azos_usb::usbcore::desc::REQ_GET_DESCRIPTOR;
@@ -10,8 +9,7 @@ use crate::devices::*;
 use crate::harness::Rig;
 
 const ENABLE_SLOT: u8 = 9;
-/// The limits as the Kconfig gives them, read here and not from the core that
-/// is under test.
+/// The limits as the Kconfig gives them, read here and not from the core that is under test.
 const STRIKES: usize = azos_limits::USB_FAULT_STRIKES;
 const WINDOW_US: u64 = azos_limits::USB_FAULT_WINDOW_S as u64 * 1_000_000;
 const BAN_US: u64 = azos_limits::USB_FAULT_BAN_S as u64 * 1_000_000;
@@ -22,7 +20,6 @@ fn enable_slots(rig: &Rig) -> usize {
     rig.hw.commands().iter().filter(|&&c| c == ENABLE_SLOT).count()
 }
 
-/// A device that is plugged, never answers, and is plugged again.
 fn replug_a_deaf_device(rig: &mut Rig, port: usize, times: usize) {
     for _ in 0..times {
         let deaf = keyboard();
@@ -144,7 +141,6 @@ fn a_hub_that_never_answers_for_its_ports_is_dropped() {
 fn a_full_failure_table_keeps_the_ports_being_ignored() {
     use azos_usb::usbcore::budget::{key, Failed, PortBudget};
     let mut b = PortBudget::new();
-    // Port 1 is ignored for a long while.
     for _ in 0..3 {
         b.failed(key(1, 0), 0);
     }
@@ -170,7 +166,6 @@ fn a_replugged_hub_starts_its_ports_with_a_clean_budget() {
         rig.hw.hub_detach(&h, 1);
         rig.run(50);
     }
-    // Port 1 of the hub is being ignored. Unplug the hub, plug another one.
     rig.hw.detach_root(1);
     rig.run(200);
     let h2 = hub_device(false, 4, 3, false);
@@ -181,7 +176,6 @@ fn a_replugged_hub_starts_its_ports_with_a_clean_budget() {
     assert_eq!(rig.usb.devices().count(), 2, "a keyboard on port 1 of the new hub comes up at once");
 }
 
-/// A keyboard is plugged, its driver gives up on it, it is unplugged.
 fn plug_and_wear_out(rig: &mut Rig) -> u32 {
     let kb = keyboard();
     rig.hw.attach_root(1, kb.clone());

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Distributed clocks: the arithmetic alone, then the whole procedure against
-//! a chain whose skews and hop delay are known.
 
 use crate::harness::Harness;
 use crate::model::{Bus, Esc, Script};
@@ -66,15 +64,13 @@ fn line_delays_edge_cases() {
 #[test]
 fn line_delays_refuse_a_total_that_does_not_fit_32_bits() {
     // Every hop passes the step check on its own (a gap difference just under
-    // 2^31, a hop of just under 2^30), and five of them add up past 2^32: the
-    // sum used to wrap and come back as delays that fall along the line.
+    // 2^31, a hop of just under 2^30), and five of them add up past 2^32.
     let step = (1u32 << 31) - 2;
     let times: Vec<PortTimes> = (0..6u32)
         .map(|i| PortTimes { p0: 0, p1: step.wrapping_mul(5 - i) })
         .collect();
     let mut out = [0u32; 6];
     assert_eq!(line_delays(&times, &mut out), Err(Error::BadTimestamps));
-    // Control: four hops of the same size still fit.
     let mut four = [0u32; 5];
     line_delays(&times[1..], &mut four).unwrap();
     assert_eq!(four[4], 4 * (step / 2));
@@ -96,12 +92,10 @@ fn full_procedure_recovers_hop_delay_and_aligns_system_time() {
     h.now = 0xFFFF_FF00 - 10 * hop;
     let n = skews.len();
 
-    // 1. One broadcast write latches every slave.
     let t_latch = h.now;
     let (wkc, _) = h.single(Cmd::Bwr, Addr::broadcast(reg::RX_TIME_P0), &[0; 4]);
     assert_eq!(usize::from(wkc), n);
 
-    // 2. Read each slave's receive times back.
     let mut pu = Vec::new();
     let mut ports = Vec::new();
     for i in 0..n as u16 {
@@ -117,7 +111,7 @@ fn full_procedure_recovers_hop_delay_and_aligns_system_time() {
         });
     }
 
-    // 3. The reference clock is slave 0; the master wants system time 42 s at its latch.
+    // Slave 0 is the reference clock. The master wants system time 42 s at its latch.
     let target = 42_000_000_000u64;
     let mut delays = vec![0u32; n];
     line_delays(&ports, &mut delays).unwrap();
@@ -133,8 +127,6 @@ fn full_procedure_recovers_hop_delay_and_aligns_system_time() {
         assert_eq!(w, 1);
     }
 
-    // 4. All slaves now read the same system time at the same true instant,
-    //    and the reference reads `target` at its latch.
     assert_eq!(h.bus.slaves[0].sys_time_at(t_latch), target);
     for t in [t_latch, t_latch + 3_000_000, t_latch + 9_999_999_999] {
         let reference = h.bus.slaves[0].sys_time_at(t);
@@ -147,8 +139,6 @@ fn full_procedure_recovers_hop_delay_and_aligns_system_time() {
 
 #[test]
 fn without_the_delay_term_slaves_lag_by_their_delay() {
-    // The same chain, offsets computed ignoring the propagation delay: this is
-    // what the delay argument buys.
     let skews = [10, 20, 30];
     let mut h = chain(&skews, 500);
     let t0 = h.now;

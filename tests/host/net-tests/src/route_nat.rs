@@ -1,17 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Forwarding between interfaces and NAPT (`crates/net/stack/src/ip.rs`
-//! `forward`, `nat.rs`).
-//!
-//! **The real `ip.rs`, `arp.rs`, `filter.rs` and `nat.rs` are in the loop.** The
-//! model is a gateway with two interfaces, eth0 on the LAN (`10.1.0.1/24`, a
-//! host at `10.1.0.9`) and eth1 on the uplink (`192.0.2.2/24`, its lease gateway
-//! at `192.0.2.1`, a remote host at `198.51.100.7`). A test hands a packet to
-//! `ip::handle` as the interface it arrives on would and reads the frames the
-//! stack put on the recorded wire: which link a frame left by is its source MAC,
-//! where it goes next is its destination MAC, and every packet is parsed back
-//! and its IP, UDP, TCP and ICMP checksums recomputed here (`rfc1071`, not the
-//! kernel's), so a rewrite that leaves a stale checksum fails.
+//! Checksums are recomputed here with `rfc1071`, not the kernel's, so a stale checksum fails.
 //!
 //! **Canary discipline.** Every translation or refusal has its mirror: the same
 //! packet from a different port, remote or interface, with the mapping expired,
@@ -46,8 +35,6 @@ const FIN: u8 = 0x01;
 const PORT_MIN: u16 = azos_limits::NAT_PORT_MIN as u16;
 const PORT_MAX: u16 = azos_limits::NAT_PORT_MAX as u16;
 
-/// Holds the suite's lock and, on the way out, puts the stack back to what the
-/// other modules expect: one host interface, no filter, forwarding and NAT off.
 struct Session(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl Drop for Session {
@@ -59,8 +46,7 @@ impl Drop for Session {
     }
 }
 
-/// The gateway: eth0 (1) on the LAN, eth1 (2) on the uplink with a lease
-/// gateway, so eth1 is the uplink. Forwarding and the masquerade on.
+/// The lease gateway is on eth1, so eth1 is the uplink.
 fn begin() -> Session {
     begin_mtu(1500)
 }
@@ -94,8 +80,6 @@ fn at(secs: u64) {
 fn now() -> u64 {
     azos_time::now()
 }
-
-// ── Packets ─────────────────────────────────────────────────────────────────
 
 /// RFC 1071, independent of the kernel's `ip::checksum`.
 fn rfc1071(parts: &[&[u8]]) -> u16 {
@@ -131,7 +115,6 @@ fn ip_packet(proto: u8, src: [u8; 4], dst: [u8; 4], ttl: u8, df: bool, l4: &[u8]
     h
 }
 
-/// Set the TTL of an IPv4 packet and fix its header checksum.
 fn set_ttl(p: &mut [u8], ttl: u8) {
     p[8] = ttl;
     p[10] = 0;
@@ -185,7 +168,6 @@ fn echo(src: [u8; 4], dst: [u8; 4], typ: u8, id: u16, seq: u16) -> Vec<u8> {
     ip_packet(1, src, dst, 64, false, &icmp_msg(typ, 0, rest, b"ping"))
 }
 
-/// An IP packet's header fields and a check that every checksum in it holds.
 struct Pkt {
     raw: Vec<u8>,
 }
@@ -202,8 +184,7 @@ impl Pkt {
     fn icmp_code(&self) -> u8 { self.l4()[1] }
     fn echo_id(&self) -> u16 { u16::from_be_bytes([self.l4()[4], self.l4()[5]]) }
 
-    /// The IP header sums to zero, and so does the transport segment with its
-    /// pseudo-header (a UDP checksum of 0 is "none").
+    /// A UDP checksum of 0 is none.
     fn checksums_hold(&self) -> bool {
         if rfc1071(&[&self.raw[..20]]) != 0 {
             return false;
@@ -217,20 +198,17 @@ impl Pkt {
         }
     }
 
-    /// For an ICMP error: the packet it quotes.
     fn quoted(&self) -> Pkt {
         Pkt { raw: self.l4()[8..].to_vec() }
     }
 }
 
-/// One frame the stack put on the wire.
 struct Frame {
     dst_mac: [u8; 6],
     src_mac: [u8; 6],
     pkt: Pkt,
 }
 
-/// The IPv4 frames on the wire that left with source MAC `mac`, oldest first.
 fn sent_by(mac: [u8; 6]) -> Vec<Frame> {
     raw::all()
         .into_iter()
@@ -246,17 +224,14 @@ fn sent_by(mac: [u8; 6]) -> Vec<Frame> {
         .collect()
 }
 
-/// A packet arrives on the LAN interface.
 fn from_lan(pkt: &[u8]) {
     ip::handle(pkt, &MAC_L, &IP_L);
 }
 
-/// A packet arrives on the uplink.
 fn from_wan(pkt: &[u8]) {
     ip::handle(pkt, &MAC_W, &IP_W);
 }
 
-/// Send `pkt` from the LAN and return the one frame that left the uplink.
 fn out_via_wan(pkt: &[u8]) -> Frame {
     raw::reset();
     from_lan(pkt);
@@ -269,13 +244,6 @@ fn nothing_on_the_wire() -> bool {
     sent_by(MAC_L).is_empty() && sent_by(MAC_W).is_empty()
 }
 
-// ── Forwarding ──────────────────────────────────────────────────────────────
-
-/// **Discriminates.** Without NAT a packet for another network leaves by the
-/// route's interface, unchanged but for TTL and the header checksum, to the next
-/// hop's MAC; one for the uplink's own subnet goes to the host on-link. A stack
-/// that kept dropping packets not for it (the mirror: forwarding off) puts
-/// nothing on the wire.
 #[test]
 fn a_packet_for_another_network_is_routed_between_interfaces() {
     let _g = begin();
@@ -290,22 +258,18 @@ fn a_packet_for_another_network_is_routed_between_interfaces() {
     assert!(f.pkt.checksums_hold(), "header checksum rewritten, UDP checksum untouched");
     assert!(sent_by(MAC_L).is_empty(), "and nothing went back out where it came from");
 
-    // On-link host of the uplink: the destination's own MAC.
     arp::insert_on(2, [192, 0, 2, 50], [0x02, 0x50, 0x50, 0x50, 0x50, 0x50]);
     raw::reset();
     from_lan(&udp(HOST, [192, 0, 2, 50], 5000, 53, b"q"));
     let f = sent_by(MAC_W);
     assert_eq!(f[0].dst_mac, [0x02, 0x50, 0x50, 0x50, 0x50, 0x50]);
 
-    // Mirror: forwarding off.
     ip::set_forwarding_for_test(false);
     raw::reset();
     from_lan(&p);
     assert!(nothing_on_the_wire(), "a host drops a packet that is not for it");
 }
 
-/// Put `opts` (a multiple of four bytes) into the header of `p` and fix the
-/// lengths and the header checksum.
 fn with_options(p: &[u8], opts: &[u8]) -> Vec<u8> {
     assert_eq!(opts.len() % 4, 0);
     let mut q = p[..20].to_vec();
@@ -321,10 +285,8 @@ fn with_options(p: &[u8], opts: &[u8]) -> Vec<u8> {
     q
 }
 
-/// **Discriminates.** A router does not relay a source route, a record route
-/// or a timestamp request: the packet is refused and counted. Padding and
-/// Router Alert go on. **Canary** `forward-ip-options-canary`: the source
-/// route is relayed, red.
+/// No source route, record route or timestamp request. Padding and Router Alert go on.
+/// **Canary** `forward-ip-options-canary`: the source route is relayed, red.
 #[test]
 fn a_forwarded_packet_carries_no_source_route() {
     let _g = begin();
@@ -346,8 +308,6 @@ fn a_forwarded_packet_carries_no_source_route() {
     assert_eq!(f.pkt.dst(), REMOTE, "nor does Router Alert");
 }
 
-/// **Discriminates.** The reverse direction routes too: a packet from the
-/// uplink for a LAN host (no NAT) leaves on eth0 to the host's MAC.
 #[test]
 fn a_packet_from_the_uplink_is_routed_to_the_lan() {
     let _g = begin();
@@ -362,10 +322,6 @@ fn a_packet_from_the_uplink_is_routed_to_the_lan() {
     assert_eq!(filter::stats().refused, 0, "a router with no masquerade refuses nothing here");
 }
 
-/// **Discriminates.** Behind the masquerade a packet from the uplink that
-/// answers no mapping is not routed to the LAN: it is refused, counted and
-/// recorded (nothing from outside opens a flow). Mirrors: the answer to a
-/// mapping still gets in; with the masquerade off the same packet is routed.
 #[test]
 fn an_unsolicited_packet_from_the_uplink_is_refused_behind_the_masquerade() {
     let _g = begin();
@@ -375,7 +331,6 @@ fn an_unsolicited_packet_from_the_uplink_is_refused_behind_the_masquerade() {
     let s = filter::stats();
     assert_eq!((s.refused, s.recorded), (1, 1), "refused through the filter path");
 
-    // Also with a mapping present: another port, and another remote, answer nothing.
     let sent = out_via_wan(&udp(HOST, REMOTE, 5000, 53, b"q"));
     let wan = sent.pkt.sport();
     raw::reset();
@@ -384,13 +339,11 @@ fn an_unsolicited_packet_from_the_uplink_is_refused_behind_the_masquerade() {
     assert!(nothing_on_the_wire());
     assert_eq!(filter::stats().refused, 2, "the first is refused; the second is addressed to this host, a local delivery that matches no socket");
 
-    // Mirror: the real answer is translated back and delivered.
     from_wan(&udp(REMOTE, IP_W, 53, wan, b"answer"));
     let f = sent_by(MAC_L);
     assert_eq!((f.len(), f[0].pkt.dst(), f[0].pkt.dport()), (1, HOST, 5000));
     assert_eq!(filter::stats().refused, 2, "an answer is not a refusal");
 
-    // Mirror: masquerade off, the unsolicited packet is routed.
     nat::reset_for_test(false);
     raw::reset();
     from_wan(&udp(REMOTE, HOST, 53, 5000, b"unasked"));
@@ -398,9 +351,6 @@ fn an_unsolicited_packet_from_the_uplink_is_refused_behind_the_masquerade() {
     assert_eq!(filter::stats().refused, 2);
 }
 
-/// **Discriminates.** TTL 1 is not forwarded and draws ICMP "time exceeded" to
-/// the sender from the interface it came in on, quoting the packet. Mirror: TTL
-/// 2 is forwarded with TTL 1 and draws nothing.
 #[test]
 fn ttl_expiry_is_answered_not_forwarded() {
     let _g = begin();
@@ -424,14 +374,10 @@ fn ttl_expiry_is_answered_not_forwarded() {
     assert!(sent_by(MAC_L).is_empty());
 }
 
-/// **Discriminates.** A destination no route covers draws ICMP "network
-/// unreachable"; one the egress link cannot carry draws "fragmentation needed"
-/// carrying that link's MTU. Mirrors: a covered destination and a packet that
-/// fits go through.
 #[test]
 fn unroutable_and_oversize_packets_are_answered() {
     let _g = begin_mtu(600);
-    // The lease gateway is the only default; take it away.
+    // The lease gateway is the only default. Take it away.
     assert!(ip::iface_configure(2, IP_W, [255, 255, 255, 0], [0; 4]));
     raw::reset();
     from_lan(&udp(HOST, REMOTE, 5000, 53, b"q"));
@@ -455,9 +401,6 @@ fn unroutable_and_oversize_packets_are_answered() {
     assert!(sent_by(MAC_L).is_empty());
 }
 
-/// **Discriminates.** A packet that would leave by the interface it arrived on
-/// (hairpin) is refused, counted and recorded, and nothing is sent. Mirror: the
-/// same host's packet for the uplink is forwarded.
 #[test]
 fn a_packet_that_would_leave_by_the_way_it_came_is_refused() {
     let _g = begin();
@@ -472,9 +415,6 @@ fn a_packet_that_would_leave_by_the_way_it_came_is_refused() {
     assert_eq!(filter::stats().refused, 1);
 }
 
-/// **Discriminates.** Broadcast, multicast, loopback and directed-broadcast
-/// destinations are never forwarded; a packet for another address of the gateway
-/// is not either (it is not delivered locally: weak host model is not used).
 #[test]
 fn only_unicast_for_other_hosts_is_forwarded() {
     let _g = begin();
@@ -483,9 +423,8 @@ fn only_unicast_for_other_hosts_is_forwarded() {
         from_lan(&udp(HOST, dst, 5000, 53, b"q"));
     }
     assert!(nothing_on_the_wire());
-    // Refused and recorded: loopback, the uplink's directed broadcast, the
-    // gateway's own uplink address, class E. Not refused: multicast (routine on
-    // a LAN, dropped quietly) and the limited broadcast (the stack's own).
+    // Refused and recorded: loopback, the uplink's directed broadcast, the gateway's own uplink address, class E.
+    // Not refused: multicast (routine on a LAN, dropped quietly) and the limited broadcast (the stack's own).
     let s = filter::stats();
     assert_eq!((s.refused, s.recorded), (4, 4));
     // An unroutable source is refused too.
@@ -494,19 +433,10 @@ fn only_unicast_for_other_hosts_is_forwarded() {
     }
     assert!(nothing_on_the_wire());
     assert_eq!(filter::stats().refused, 7);
-    // Mirror: a unicast destination goes.
     from_lan(&udp(HOST, REMOTE, 5000, 53, b"q"));
     assert_eq!(sent_by(MAC_W).len(), 1);
 }
 
-// ── NAT: translate and reverse ──────────────────────────────────────────────
-
-/// **Discriminates.** A UDP flow out is masqueraded: the uplink's address, a
-/// port of the NAT range, valid checksums; the same flow keeps its port, another
-/// flow of the same host gets another. The answer from the remote to that port
-/// is put back to the LAN host and its port, with valid checksums. Mirrors: the
-/// answer from another remote port, another remote address or to another port
-/// is not forwarded.
 #[test]
 fn udp_is_masqueraded_and_the_answer_is_translated_back() {
     let _g = begin();
@@ -518,12 +448,10 @@ fn udp_is_masqueraded_and_the_answer_is_translated_back() {
     assert!(f.pkt.checksums_hold(), "UDP checksum updated, not stale");
     assert_eq!(&f.pkt.l4()[8..], b"query");
 
-    // Same flow, same port; another flow, another port.
     assert_eq!(out_via_wan(&udp(HOST, REMOTE, 5000, 53, b"again")).pkt.sport(), wan_port);
     let other = out_via_wan(&udp(HOST, REMOTE, 5001, 53, b"second")).pkt.sport();
     assert_ne!(other, wan_port);
 
-    // Mirrors first: nothing that is not the remote's answer to that port.
     raw::reset();
     from_wan(&udp(REMOTE, IP_W, 54, wan_port, b"x"));
     from_wan(&udp(REMOTE2, IP_W, 53, wan_port, b"x"));
@@ -541,8 +469,6 @@ fn udp_is_masqueraded_and_the_answer_is_translated_back() {
     assert_eq!(&back[0].pkt.l4()[8..], b"answer");
 }
 
-/// A port the stack itself holds (a UDP socket, a TCP listener) is never
-/// handed out as a translated source port.
 #[test]
 fn nat_avoids_local_ports() {
     use crate::socket::{self, SockAddr};
@@ -571,7 +497,6 @@ fn nat_avoids_local_ports() {
     }
 }
 
-/// **Discriminates.** A UDP datagram with no checksum keeps having none.
 #[test]
 fn a_udp_datagram_without_checksum_stays_without() {
     let _g = begin();
@@ -584,10 +509,6 @@ fn a_udp_datagram_without_checksum_stays_without() {
     assert!(f.pkt.checksums_hold());
 }
 
-/// **Discriminates.** A TCP connection: only the SYN opens a mapping (an ACK
-/// with nothing behind it is refused and recorded), the SYN-ACK is translated
-/// back, data flows both ways with valid checksums, and the flow hook is told
-/// its phase.
 #[test]
 fn tcp_is_masqueraded_and_only_a_syn_opens_a_mapping() {
     let _g = begin();
@@ -615,9 +536,6 @@ fn tcp_is_masqueraded_and_only_a_syn_opens_a_mapping() {
     assert!(d.pkt.checksums_hold());
 }
 
-/// **Discriminates.** Other protocols (here GRE) and an ICMP error from the LAN
-/// with no flow behind it are refused and recorded, not forwarded in the clear.
-/// Mirror: with the masquerade off the same GRE packet is routed.
 #[test]
 fn a_protocol_without_ports_is_refused() {
     let _g = begin();
@@ -638,9 +556,6 @@ fn a_protocol_without_ports_is_refused() {
     assert_eq!(sent_by(MAC_W).len(), 1, "no NAT: routed as is");
 }
 
-/// **Discriminates.** ICMP echo: the identifier is mapped, the reply's is put
-/// back, checksums hold. Mirror: a reply with another identifier, or an echo
-/// request from the remote, is not forwarded.
 #[test]
 fn icmp_echo_is_masqueraded_by_identifier() {
     let _g = begin();
@@ -663,18 +578,10 @@ fn icmp_echo_is_masqueraded_by_identifier() {
     assert!(r[0].pkt.checksums_hold());
 }
 
-// ── NAT: ICMP errors ────────────────────────────────────────────────────────
-
-/// An ICMP error from `ROUTER` to the uplink quoting the first 28 bytes of `quoted`.
 fn error_about(quoted: &[u8], typ: u8, code: u8) -> Vec<u8> {
     ip_packet(1, ROUTER, IP_W, 60, false, &icmp_msg(typ, code, [0; 4], &quoted[..28]))
 }
 
-/// **Discriminates.** An ICMP error about a translated UDP flow reaches the LAN
-/// host with everything it quotes put back: outer destination, quoted source
-/// address and port, quoted header checksum, quoted UDP checksum (it is in the
-/// eight bytes) and its own checksum, so the host recognises the packet it sent.
-/// Mirror: an error quoting a port nobody holds is not forwarded.
 #[test]
 fn an_icmp_error_about_a_udp_flow_is_translated_back() {
     let _g = begin();
@@ -703,10 +610,7 @@ fn an_icmp_error_about_a_udp_flow_is_translated_back() {
     }
 }
 
-/// **Discriminates.** The quoted header's length is the one `parse_in` checked
-/// and `rewrite_error` indexes with (not a fixed 20): a quote that carries IP
-/// options (IHL 6) is translated at its real offsets, header checksum over 24
-/// bytes and UDP header behind them.
+/// The quote is translated at its IHL (here 6, 24 bytes), not a fixed 20.
 #[test]
 fn an_icmp_error_quoting_a_header_with_options_is_translated_at_its_own_length() {
     let _g = begin();
@@ -735,8 +639,6 @@ fn an_icmp_error_quoting_a_header_with_options_is_translated_at_its_own_length()
     assert_eq!(r[24..32], original[20..28], "the quoted UDP header behind the options is the one the host sent");
 }
 
-/// **Discriminates.** The same for a TCP flow (the quote holds ports and
-/// sequence number only) and for an ICMP echo (the identifier is in the quote).
 #[test]
 fn an_icmp_error_about_a_tcp_or_echo_flow_is_translated_back() {
     let _g = begin();
@@ -763,8 +665,6 @@ fn an_icmp_error_about_a_tcp_or_echo_flow_is_translated_back() {
     assert_eq!(q.raw[20..28], req[20..28], "the quoted ICMP header, checksum included");
 }
 
-/// **Discriminates.** An error does not renew or answer the mapping it is
-/// about: after the flow's idle time the same error is no longer forwarded.
 #[test]
 fn an_icmp_error_does_not_keep_a_mapping_alive() {
     let _g = begin();
@@ -780,11 +680,6 @@ fn an_icmp_error_does_not_keep_a_mapping_alive() {
     assert!(nothing_on_the_wire(), "the error did not renew it");
 }
 
-// ── NAT: hairpin and the filter ─────────────────────────────────────────────
-
-/// **Discriminates.** A LAN host aiming at the uplink's own address and a mapped
-/// port is not translated back (hairpin refused): nothing goes out. Mirror: the
-/// same datagram from the remote, on the uplink, is.
 #[test]
 fn a_lan_host_cannot_reach_a_mapping_through_the_uplink_address() {
     let _g = begin();
@@ -800,7 +695,6 @@ fn a_lan_host_cannot_reach_a_mapping_through_the_uplink_address() {
     assert_eq!(filter::stats().refused, 1, "the real answer is no refusal");
 }
 
-/// What the forward hook was asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Call {
     hook: Hook,
@@ -832,12 +726,6 @@ impl PacketFilter for Probe {
     }
 }
 
-/// **Discriminates.** The forward hook sees the LAN's addresses on both legs: an
-/// outbound packet before the source is rewritten (flow phase New), the answer
-/// after the destination is put back (Established, reply). Not the ingress or
-/// egress hook. A `Drop` there stops the packet before a mapping is made: the
-/// table is empty and the answer is not forwarded (the mirror, with an accepting
-/// filter, makes the mapping).
 #[test]
 fn the_forward_hook_sees_lan_addresses_and_runs_before_the_mapping() {
     let _g = begin();
@@ -869,11 +757,6 @@ fn the_forward_hook_sees_lan_addresses_and_runs_before_the_mapping() {
     assert_eq!(sent_by(MAC_L).len(), 1);
 }
 
-// ── NAT: table, timeouts ────────────────────────────────────────────────────
-
-/// **Discriminates.** UDP mappings expire after `NAT_UDP_TIMEOUT_S` without a
-/// packet in either direction, and every packet renews them. Mirror: the answer
-/// just inside the timeout passes.
 #[test]
 fn a_udp_mapping_expires_when_idle_and_is_renewed_by_traffic() {
     let _g = begin();
@@ -885,13 +768,13 @@ fn a_udp_mapping_expires_when_idle_and_is_renewed_by_traffic() {
     from_wan(&udp(REMOTE, IP_W, 53, wan, b"a"));
     assert_eq!(sent_by(MAC_L).len(), 1, "inside the timeout");
 
-    // That answer renewed it: a second one the same distance later still passes ...
+    // That answer renewed it, so the same gap later still passes.
     at(2 * life - 2);
     raw::reset();
     from_wan(&udp(REMOTE, IP_W, 53, wan, b"a"));
     assert_eq!(sent_by(MAC_L).len(), 1, "renewed by the previous packet");
 
-    // ... and one a whole timeout after the last does not.
+    // A full timeout after that last packet does not.
     at(3 * life - 1);
     raw::reset();
     from_wan(&udp(REMOTE, IP_W, 53, wan, b"a"));
@@ -899,21 +782,15 @@ fn a_udp_mapping_expires_when_idle_and_is_renewed_by_traffic() {
     assert_eq!(nat::tracked(now()), 0);
 }
 
-/// **Discriminates.** TCP timeouts by state: a SYN nobody answered and a flow
-/// that has carried a FIN are held `NAT_TCP_TRANSIENT_S`, an answered one
-/// `NAT_TCP_TIMEOUT_S`. Mirror: just inside each passes.
 #[test]
 fn tcp_mappings_expire_by_state() {
     let _g = begin();
     let transient = azos_limits::NAT_TCP_TRANSIENT_S as u64;
     let established = azos_limits::NAT_TCP_TIMEOUT_S as u64;
 
-    // An unanswered SYN, retransmitted once.
     let p1 = out_via_wan(&tcp(HOST, REMOTE, 40001, 80, SYN, b"")).pkt.sport();
-    // An answered flow that then sees a FIN.
     let p2 = out_via_wan(&tcp(HOST, REMOTE, 40002, 80, SYN, b"")).pkt.sport();
     from_wan(&tcp(REMOTE, IP_W, 80, p2, SYN | ACK, b""));
-    // An answered flow.
     let p3 = out_via_wan(&tcp(HOST, REMOTE, 40003, 80, SYN, b"")).pkt.sport();
     from_wan(&tcp(REMOTE, IP_W, 80, p3, SYN | ACK, b""));
     let _ = out_via_wan(&tcp(HOST, REMOTE, 40002, 80, FIN | ACK, b""));
@@ -929,8 +806,7 @@ fn tcp_mappings_expire_by_state() {
     raw::reset();
     from_wan(&tcp(REMOTE, IP_W, 80, p1, ACK, b""));
     from_wan(&tcp(REMOTE, IP_W, 80, p2, ACK, b""));
-    // (The local TCP answers a segment for no connection with an RST to the
-    // remote: what must be absent is the LAN-side frame.)
+    // The local TCP answers a segment for no connection with an RST to the remote. What must be absent is the LAN-side frame.
     assert!(sent_by(MAC_L).is_empty(), "unanswered and closing mappings are gone after a transient timeout");
 
     from_wan(&tcp(REMOTE, IP_W, 80, p3, ACK, b""));
@@ -942,11 +818,6 @@ fn tcp_mappings_expire_by_state() {
     assert!(sent_by(MAC_L).is_empty(), "and expires after the established timeout");
 }
 
-/// **Discriminates.** The table is bounded: with every flow answered, the
-/// mappings never exceed `NAT_SLOTS`, the flows that do not fit are refused
-/// (nothing on the wire, a refusal recorded) and the ones already there keep
-/// translating. Mirror: the same number of flows nobody answers all get through,
-/// because an unanswered mapping is evicted before an answered one.
 #[test]
 fn the_table_is_bounded_and_answered_flows_are_not_evicted() {
     let _g = begin();
@@ -971,7 +842,6 @@ fn the_table_is_bounded_and_answered_flows_are_not_evicted() {
     assert!(answered.len() <= nat::NAT_SLOTS);
     assert_eq!(filter::stats().refused as usize, refused_flows, "each refusal went through the filter path");
     assert_eq!(nat::tracked(now()), answered.len());
-    // The answered ones still translate.
     for &(sport, wan) in &answered {
         raw::reset();
         from_wan(&udp(REMOTE, IP_W, 53, wan, b"again"));
@@ -992,9 +862,7 @@ fn unanswered_flows_are_evicted_before_answered_ones() {
     assert_eq!(filter::stats().refused, 0);
 }
 
-/// **Discriminates.** The translated port is never one this node's own TCP
-/// connections use, and two live mappings of one protocol never share one. (Every
-/// flow is answered, so none is evicted and every port issued is still live.)
+/// Every flow is answered, so none is evicted and every issued port stays live.
 #[test]
 fn translated_ports_stay_in_range_and_are_unique() {
     let _g = begin();
@@ -1015,14 +883,6 @@ fn translated_ports_stay_in_range_and_are_unique() {
     assert!(seen.len() > 1);
 }
 
-// ── The uplink comes from the route table ──────────────────────────────────
-
-/// **Discriminates.** The uplink is the interface of the best default route, a
-/// `[route.NAME]` row beating a lease; what is masqueraded follows it. With a
-/// static default on eth0 the LAN side is the other one: a packet from eth1's
-/// network leaves by eth0 with eth0's address, and one that arrives on eth0
-/// (outside now) unasked is refused. Mirror: with the masquerade off the same
-/// packet is routed as is.
 #[test]
 fn the_uplink_is_the_interface_of_the_default_route() {
     let _g = begin();
@@ -1047,7 +907,6 @@ fn the_uplink_is_the_interface_of_the_default_route() {
     assert!(nothing_on_the_wire());
     assert_eq!(filter::stats().refused, 1);
 
-    // Mirror: no masquerade, the same packet is routed as is.
     nat::reset_for_test(false);
     raw::reset();
     from_lan(&udp(HOST, [192, 0, 2, 50], 6000, 53, b"q"));
@@ -1057,8 +916,6 @@ fn the_uplink_is_the_interface_of_the_default_route() {
     assert_eq!(filter::stats().refused, 1);
 }
 
-/// **Discriminates.** With no default route at all there is no uplink and
-/// nothing is masqueraded (the mirror of the test above on the lease gateway).
 #[test]
 fn without_a_default_route_there_is_no_uplink() {
     let _g = begin();
@@ -1072,13 +929,7 @@ fn without_a_default_route_there_is_no_uplink() {
     assert_eq!(f[0].pkt.src(), HOST, "routed, not masqueraded");
 }
 
-// ── NAT: closing flows, zero checksums ──────────────────────────────────────
-
-/// **Discriminates.** A SYN on the 4-tuple of a flow that is closing is a new
-/// connection, and the forward hook is told so: it asks before the mapping is
-/// touched, and the mapping is what resets, so a "state: new" rule must see the
-/// SYN as `New` and not as the old answered flow. Mirror: the same packet while
-/// the flow is open (an ACK, or a repeated SYN) is `Established`.
+/// The hook runs before the mapping resets, so a closing flow's SYN is `New`.
 /// Canary `nat-closing-syn-canary` (gate row): the hook is told what the
 /// mapping said before the reset.
 #[test]
@@ -1100,10 +951,8 @@ fn a_syn_on_a_closing_flow_is_a_new_connection_to_the_forward_hook() {
         "a SYN on a closing flow was reported as part of the old connection");
 }
 
-/// A quoted UDP checksum of 0 means "none" (RFC 768), so a translation that
-/// computes one writes 0xFFFF, as `rewrite_l4` does for the datagram itself.
-/// Every quoted checksum a sender could have used is tried, since which
-/// values the adjustment turns into 0 depends on the addresses and ports.
+/// A quoted UDP checksum of 0 means none (RFC 768). A translation that computes one writes 0xFFFF, as `rewrite_l4` does.
+/// Every quoted checksum is tried. Which values adjust to 0 depends on the addresses and ports.
 /// Canary `nat-zero-checksum-canary` (gate row): the adjusted sum is stored as is.
 #[test]
 fn an_icmp_error_never_quotes_a_udp_checksum_of_zero() {
@@ -1127,10 +976,8 @@ fn an_icmp_error_never_quotes_a_udp_checksum_of_zero() {
     assert_eq!(zero_at, None, "a quoted UDP checksum became 0, which says there is none");
 }
 
-/// The adjustment of RFC 1624 eqn. 3 gives 0x0000 where only 0xFFFF verifies:
-/// an all-zero message sums to zero, and a checksum field holding zero then
-/// sums to zero too, not to 0xFFFF. An echo reply with identifier 0 that
-/// carries nothing else is that message once its identifier is put back.
+/// RFC 1624 eqn. 3 gives 0x0000 where only 0xFFFF verifies. An all-zero message with a checksum field of zero sums to zero, not to 0xFFFF.
+/// An echo reply with identifier 0 that carries nothing else is that message once its identifier is put back.
 /// Canary `nat-zero-checksum-canary` (gate row).
 #[test]
 fn an_all_zero_echo_reply_keeps_a_checksum_that_verifies() {

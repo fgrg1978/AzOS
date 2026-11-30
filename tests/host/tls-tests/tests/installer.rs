@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The installer's `fetch` (`Packages::fetch`, what `pkg fetch` asks of `pkgd`)
-//! over the HTTPS source (`azos_tls::remote::HttpsRemote`) against a pinned
-//! server on loopback: the code path `pkgd` runs, with a volume that keeps its
-//! files in memory. A package that arrives through the connection is judged by
-//! the installer exactly as one a client hands over (here the volume holds no
-//! signed topology, so the installer refuses it with its own step); a
-//! connection that fails is a `step::FETCH` status and records nothing.
+//! `Packages::fetch` over `HttpsRemote` on loopback, the path `pkgd` runs, volume held in memory.
+//! A package that arrives is judged as a client upload. A failed connection is `step::FETCH` and records nothing.
 
 mod common;
 
@@ -19,8 +14,7 @@ use azos_topology::Topology;
 use azos_tls::remote::HttpsRemote;
 use common::*;
 
-/// The files of the volume the installer reads its source rows from and
-/// writes its journal to; everything a fetch does not touch is out of reach.
+/// Source rows and the journal. Anything a fetch does not touch is out of reach.
 #[derive(Default)]
 struct Mem {
     files: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -101,10 +95,8 @@ impl Volume for Mem {
     }
 }
 
-/// The installer's buffers (1.4 MB), zero-filled on the heap: `Box::new(Work::new())`
-/// builds the value on the stack first, which a 2 MiB test thread cannot hold
-/// next to a TLS handshake in a debug build. The installer's own design is a
-/// static in `.bss`; all-zero is `Work::new()`.
+/// 1.4 MB, zeroed on the heap. `Box::new(Work::new())` builds on the stack first, and a 2 MiB test thread cannot hold that next to a TLS handshake in a debug build.
+/// The installer itself is a static in `.bss`. All-zero is `Work::new()`.
 fn zeroed_work() -> Box<Work> {
     let layout = std::alloc::Layout::new::<Work>();
     // SAFETY: `Work` is byte arrays and an integer, all zero in `Work::new()`;
@@ -116,9 +108,7 @@ fn zeroed_work() -> Box<Work> {
     }
 }
 
-/// The installer over `vol`, fetching through TLS with the clock at `NOW`; its
-/// reply and the volume it left. The signers' key is a stand-in: no package
-/// here gets as far as being checked against it.
+/// Reply and the volume left. The signers' key is a stand-in: no package here gets as far as being checked against it.
 fn fetch(vol: Mem) -> ([u64; 4], Mem) {
     let mut work = zeroed_work();
     let mut topo = Box::new(Topology::empty());
@@ -134,8 +124,6 @@ fn volume_with(rows: &str) -> Mem {
     vol
 }
 
-/// The bytes come through the pinned connection into the installer's own
-/// pipeline: what is refused is the package, not the fetch.
 #[test]
 fn a_fetched_package_is_judged_by_the_installer() {
     let (addr, server) = serve(GOOD, GOOD_KEY, at(NOW), Reply::Ok(body(2000)));
@@ -147,8 +135,6 @@ fn a_fetched_package_is_judged_by_the_installer() {
     assert_eq!(step_of(reply[0]), step::NO_TOPOLOGY as usize, "{}", step_name(reply[0]));
 }
 
-/// A server whose key is not pinned gives the installer nothing, and nothing
-/// is recorded: not a package, not a journal line.
 #[test]
 fn a_server_that_is_not_pinned_is_a_fetch_status() {
     let (addr, server) = serve(OTHER, OTHER_KEY, at(NOW), Reply::Ok(body(2000)));
@@ -158,7 +144,6 @@ fn a_server_that_is_not_pinned_is_a_fetch_status() {
     assert!(!vol.files.contains_key(azos_packages::service::JOURNAL));
 }
 
-/// Without rows there is no source and the network is not touched.
 #[test]
 fn without_source_rows_nothing_is_dialled() {
     let (reply, vol) = fetch(Mem::default());

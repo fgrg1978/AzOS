@@ -1,33 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The driver of quinn-proto over a `std::net::UdpSocket`.
-//!
-//! quinn-proto is a state machine with no I/O: datagrams go in, datagrams and
-//! timer deadlines come out. [`Pump`] is the loop around it for **one peer**: it
-//! reads the socket, feeds the endpoint, moves the application's frames in and out
-//! of QUIC streams, runs the timers and writes what the connection wants to send.
-//! It is synchronous (no executor is vendored) and uses only what the std port of
-//! `UdpSocket` has: `bind`, `recv_from` with a read timeout, `send_to`,
-//! `set_nonblocking`.
-//!
-//! **A frame is a stream.** Each frame goes out on a fresh unidirectional stream
-//! that is finished with it, so a lost packet delays the frames in it and no
-//! others (one long-lived ordered stream would stall every later frame behind one
-//! loss), and the receiver needs no framing: the end of the stream is the end of
-//! the frame. QUIC retransmits what is lost, so the RPC engine's own resends are
-//! duplicates the far node already dedupes.
-//!
-//! **Roles.** The two ends of a link are not symmetric in QUIC. [`Role::Dial`]
-//! connects to the peer's address and reconnects after a loss; [`Role::Listen`]
-//! answers the one peer address it is configured with (a datagram from any other
-//! source address is dropped before QUIC sees it, like the plain UDP link) and
-//! validates the peer's address with a Retry before it spends any state on it.
-//! The RPC layer picks them by node id as it does for Noise: the lower id dials.
-//!
-//! **Threads.** [`Sender`] is the part other threads hold: a frame from the
-//! local socket pushes onto its bounded queue and returns. The pump moves the queue
-//! into streams the next time it runs, so a frame waits at most one `wait` (the
-//! caller's poll interval, the way `rpcsrv`'s link thread polls).
+//! quinn-proto over a `UdpSocket`, for one peer. Synchronous, because no executor is vendored.
+//! Each frame goes out on a fresh unidirectional stream finished with it, so a lost packet delays the frames in it and no others. One long-lived ordered stream would stall every later frame behind one loss. The receiver needs no framing: the end of the stream is the end of the frame.
+//! QUIC retransmits what is lost, so the RPC engine's own resends are duplicates the far node already dedupes.
+//! [`Role::Dial`] connects to the peer and reconnects after a loss. [`Role::Listen`] answers the one peer it is configured with (any other source is dropped before QUIC sees it) and validates that address with a Retry before it spends any state.
+//! [`Sender`] is what other threads hold. A frame pushes onto its bounded queue and returns. The pump moves the queue into streams the next time it runs.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -45,35 +22,24 @@ use quinn_proto::{
 use crate::crypto::{ResetKey, TokenKey};
 use crate::identity::{self, Identity};
 
-/// The most a frame carries: the RPC engine's `FRAME_MAX`.
 pub const FRAME_MAX: usize = azos_rpc::wire::FRAME_MAX;
 
-/// QUIC datagram size the connection starts at (and stays at: path MTU
-/// discovery needs the don't-fragment bit, which the socket port does not
-/// expose). A frame of [`FRAME_MAX`] bytes, a stream header and the packet
-/// protection fit in one packet at this size on any Ethernet path.
+/// QUIC datagram size the connection starts at and stays at. Path MTU discovery needs the don't-fragment bit, which the socket port does not expose.
+/// A frame of [`FRAME_MAX`] bytes, a stream header and the packet protection fit in one packet at this size on any Ethernet path.
 const MTU: u16 = 1350;
 
-/// Which end of the connection this pump is.
 pub enum Role {
     /// Connect to `remote` (the RPC session authenticates the peer, see [`identity`]).
     Dial { remote: SocketAddr },
-    /// Answer the peer at `peer`, presenting `identity`.
     Listen { peer: IpAddr, identity: Identity },
 }
 
-/// Tunables.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// Silence after which a connection is lost (QUIC's idle timeout); a
-    /// keep-alive at a third of it keeps a quiet link open. The caller is told
-    /// [`Event::Down`] when it expires.
+    /// Silence after which a connection is lost (QUIC's idle timeout). A keep-alive at a third of it keeps a quiet link open, and the caller is told [`Event::Down`] when it expires.
     pub idle_timeout: Duration,
-    /// Time between attempts to connect (the dialing role).
     pub redial: Duration,
-    /// Frames the outgoing queue holds; a full queue refuses the next one.
     pub queue: usize,
-    /// Frames in flight at once in each direction (concurrent streams).
     pub streams: u32,
 }
 
@@ -83,15 +49,11 @@ impl Default for Settings {
     }
 }
 
-/// What the pump tells its owner.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
-    /// The connection to the peer is established: frames can go.
     Up,
-    /// The connection is gone (idle timeout, close from the peer, a failed
-    /// handshake): everything queued to send was dropped (the RPC engine resends).
+    /// The connection is gone (idle timeout, close from the peer, a failed handshake). Everything queued to send was dropped (the RPC engine resends).
     Down,
-    /// A frame from the peer.
     Frame(Vec<u8>),
 }
 
@@ -107,14 +69,11 @@ impl Shared {
     }
 }
 
-/// The handle other threads send frames through.
 #[derive(Clone)]
 pub struct Sender(Arc<Shared>);
 
 impl Sender {
-    /// Queue `frame` for the peer. `false` when there is no connection, the
-    /// queue is full or the frame is larger than [`FRAME_MAX`]: the RPC engine
-    /// treats it as a lost datagram and resends.
+    /// Queue `frame` for the peer. `false` when there is no connection, the queue is full or the frame is larger than [`FRAME_MAX`]: the RPC engine treats it as a lost datagram and resends.
     pub fn send(&self, frame: &[u8]) -> bool {
         if frame.is_empty() || frame.len() > FRAME_MAX || !self.0.up.load(Ordering::Acquire) {
             return false;
@@ -131,11 +90,9 @@ impl Sender {
 struct Conn {
     ch: ConnectionHandle,
     c: Connection,
-    /// The handshake finished.
     up: bool,
     /// Lost or closed: no frame goes through it any more; it stays until it drains.
     dead: bool,
-    /// Frames being received, by stream.
     readers: HashMap<StreamId, Vec<u8>>,
     /// Frames whose stream could not take them whole yet: (stream, frame, written).
     writes: Vec<(StreamId, Vec<u8>, usize)>,
@@ -148,7 +105,6 @@ pub struct Pump {
     dial: Option<(SocketAddr, ClientConfig)>,
     allowed: IpAddr,
     conns: Vec<Conn>,
-    /// The connection frames go through.
     active: Option<ConnectionHandle>,
     shared: Arc<Shared>,
     events: VecDeque<Event>,
@@ -185,8 +141,6 @@ fn entropy_error(e: getrandom04::Error) -> io::Error {
 }
 
 impl Pump {
-    /// Bind `local` and set up `role`. The returned [`Sender`] is the handle
-    /// for the threads that feed frames in.
     pub fn bind(local: SocketAddr, role: Role, settings: Settings) -> io::Result<(Pump, Sender)> {
         let socket = UdpSocket::bind(local)?;
         let transport = transport(&settings)?;
@@ -226,12 +180,10 @@ impl Pump {
         Ok((pump, Sender(shared)))
     }
 
-    /// The address the socket is bound to.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
 
-    /// The next thing that happened, oldest first.
     pub fn pop(&mut self) -> Option<Event> {
         self.events.pop_front()
     }
@@ -245,9 +197,7 @@ impl Pump {
         self.flush(now);
     }
 
-    /// Run once: send what is queued, wait up to `wait` for datagrams (less, if a
-    /// timer is due sooner), feed them in, run the timers and write what the
-    /// connection wants to send. Results are read with [`Pump::pop`].
+    /// One iteration. Results are read with [`Pump::pop`].
     pub fn drive(&mut self, wait: Duration) -> io::Result<()> {
         let now = Instant::now();
         self.maybe_dial(now);
@@ -258,8 +208,6 @@ impl Pump {
         Ok(())
     }
 
-    /// How long the socket may be waited on: the caller's `wait`, cut to the next
-    /// timer, and nothing while frames are queued behind a stream limit.
     fn wait_for(&mut self, now: Instant, wait: Duration) -> Duration {
         let mut wait = wait;
         for c in &mut self.conns {
@@ -274,7 +222,6 @@ impl Pump {
         wait.max(Duration::from_millis(1))
     }
 
-    /// The dialing role connects when it has no live connection.
     fn maybe_dial(&mut self, now: Instant) {
         let Some((remote, cfg)) = &self.dial else { return };
         if self.conns.iter().any(|c| !c.dead) || now < self.next_dial {
@@ -345,16 +292,14 @@ impl Pump {
                     let t = self.endpoint.refuse(incoming, &mut self.scratch);
                     self.send_one(&t, &self.scratch);
                 } else if !incoming.remote_address_validated() && incoming.may_retry() {
-                    // Not yet proven to receive at that address: a Retry costs the
-                    // server nothing and a spoofed source never answers it.
+                    // Not yet proven to receive at that address: a Retry costs the server nothing and a spoofed source never answers it.
                     if let Ok(t) = self.endpoint.retry(incoming, &mut self.scratch) {
                         self.send_one(&t, &self.scratch);
                     }
                 } else {
                     match self.endpoint.accept(incoming, now, &mut self.scratch, None) {
                         Ok((ch, c)) => {
-                            // The peer connecting again means the old connection is gone
-                            // (it restarted): the new one replaces it.
+                            // The peer connecting again means the old connection is gone (it restarted): the new one replaces it.
                             for old in self.conns.iter_mut().filter(|o| !o.dead) {
                                 old.c.close(now, VarInt::from_u32(0), bytes::Bytes::from_static(b"replaced"));
                             }
@@ -372,8 +317,6 @@ impl Pump {
         }
     }
 
-    /// A new connection takes over from the active one: the old one's frames are
-    /// gone, which the owner hears as a Down.
     fn go_down_if_active_replaced(&mut self, new: ConnectionHandle) {
         if self.active.is_some_and(|a| a != new) && self.shared.up.swap(false, Ordering::AcqRel) {
             self.shared.queue().clear();
@@ -382,9 +325,6 @@ impl Pump {
         self.active = Some(new);
     }
 
-    /// Everything that can move without waiting: timers, the endpoint's events,
-    /// the connection's events, the queued frames into streams, and the
-    /// connection's datagrams out.
     fn flush(&mut self, now: Instant) {
         for _ in 0..64 {
             let mut moved = false;
@@ -410,7 +350,6 @@ impl Pump {
         }
     }
 
-    /// One pass over connection `i`; whether anything moved.
     fn step(&mut self, i: usize, now: Instant) -> bool {
         let mut moved = false;
         let conn = &mut self.conns[i];
@@ -501,8 +440,6 @@ fn read_frame(conn: &mut Conn, id: StreamId, events: &mut VecDeque<Event>) {
     }
 }
 
-/// Put queued frames on fresh streams, and finish the writes that were blocked.
-/// Whether anything moved.
 fn write_frames(conn: &mut Conn, shared: &Shared) -> bool {
     let mut moved = false;
     let mut pending = std::mem::take(&mut conn.writes);

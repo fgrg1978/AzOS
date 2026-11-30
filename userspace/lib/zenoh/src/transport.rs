@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The transport messages of a unicast session: INIT and OPEN (the handshake),
-//! CLOSE, KEEP_ALIVE, and FRAME / FRAGMENT, which carry the network messages.
-//!
-//! Every message starts with one header byte: the message id in bits 4..0 and
-//! three flags in bits 7..5 (Z, the last one, always says "an extension chain
-//! follows"). OAM and JOIN (multicast) are not decoded: [`Error::Unsupported`].
-//!
-//! A *batch* is what one link write carries: one or more transport messages
-//! back to back. FRAME and FRAGMENT run to the end of their batch, so they are
-//! always the last message of it. On a stream link (TCP) a batch is preceded by
-//! its length as two little-endian bytes ([`stream_prefix`], [`split_stream`]);
-//! on a datagram link the datagram is the batch.
+//! Unicast transport messages. The header byte holds the id in bits 4..0 and three flags in bits 7..5. Z, the last flag, means an extension chain follows.
+//! FRAME and FRAGMENT run to the end of the batch, so they are last. On a stream the batch is preceded by its length as two little-endian bytes.
 
 use crate::codec::{read_exts, Error, ExtBody, ExtWriter, Reader, Result, Writer, Zid, Z};
 use crate::network::NetworkMsg;
@@ -77,8 +67,7 @@ impl Bits {
     }
 }
 
-/// The resolution byte of INIT: the width of frame sequence numbers (bits 1..0)
-/// and of request ids (bits 3..2).
+/// INIT resolution byte: frame sequence numbers in bits 1..0, request ids in bits 3..2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resolution {
     pub fsn: Bits,
@@ -97,8 +86,7 @@ impl Resolution {
         Resolution { fsn: Bits::from_bits(b), rid: Bits::from_bits(b >> 2) }
     }
 
-    /// The narrower of each field: what a responder may answer (it may lower
-    /// the resolution, never raise it).
+    /// Narrower of each field: a responder may lower the resolution, never raise it.
     pub fn narrowest(self, other: Resolution) -> Resolution {
         Resolution {
             fsn: if (self.fsn as u8) < (other.fsn as u8) { self.fsn } else { other.fsn },
@@ -119,12 +107,8 @@ impl SizeParams {
         SizeParams { resolution: Resolution::DEFAULT, batch_size: DEFAULT_BATCH_SIZE };
 }
 
-/// INIT (0x01). Flag A makes it the answer (InitAck), which carries the cookie
-/// the initiator must return in OPEN.
-///
-/// Extensions: QoS (id 1, unit) and Patch (id 7, z64) are decoded; any other
-/// optional extension is skipped (so a feature the peer offers and we do not
-/// answer stays off), a mandatory unknown one is refused.
+/// INIT. Flag A makes it the answer (InitAck), which carries the cookie the initiator must return in OPEN.
+/// QoS (id 1, unit) and Patch (id 7, z64) are decoded. Any other optional extension is skipped, so a feature the peer offers and we do not answer stays off. A mandatory unknown one is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Init<'a> {
     pub version: u8,
@@ -167,8 +151,7 @@ impl Lease {
     }
 }
 
-/// OPEN (0x02). Flag A makes it the answer (OpenAck); the request (OpenSyn)
-/// returns the cookie of InitAck.
+/// OPEN. Flag A makes it the answer (OpenAck). The request (OpenSyn) returns the cookie of InitAck.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Open<'a> {
     pub lease: Lease,
@@ -203,28 +186,24 @@ pub struct Close {
     pub reason: u8,
 }
 
-/// FRAME (0x05): a sequence number and the network messages that fill the rest
-/// of the batch, left undecoded in `body` ([`Frame::messages`]).
+/// FRAME. A sequence number and the network messages that fill the rest of the batch, left undecoded in `body`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame<'a> {
     /// Flag R: the reliable channel (otherwise best effort).
     pub reliable: bool,
     pub sn: u64,
-    /// The QoS extension (id 1, mandatory): the priority 0..=7 of every
-    /// message in the frame.
+    /// QoS extension (id 1, mandatory): the priority 0..=7 of every message in the frame.
     pub priority: Option<u8>,
     pub body: &'a [u8],
 }
 
 impl<'a> Frame<'a> {
-    /// The network messages of the body, decoded one at a time.
     pub fn messages(&self) -> Messages<'a> {
         Messages { r: Reader::new(self.body) }
     }
 }
 
-/// The network messages of a frame body. An error ends the iteration (the
-/// messages have no length of their own, so nothing after a bad one can be found).
+/// An error ends the iteration. The messages have no length of their own, so nothing after a bad one can be found.
 pub struct Messages<'a> {
     r: Reader<'a>,
 }
@@ -244,10 +223,7 @@ impl<'a> Iterator for Messages<'a> {
     }
 }
 
-/// FRAGMENT (0x06): one piece of a network message too large for a batch.
-/// The pieces share the sequence-number space of FRAME on the channel; they are
-/// joined in order until one has `more == false`, and the result is one network
-/// message.
+/// FRAGMENT: one piece of a network message too large for a batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fragment<'a> {
     pub reliable: bool,
@@ -262,7 +238,6 @@ pub struct Fragment<'a> {
     pub data: &'a [u8],
 }
 
-/// One transport message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transport<'a> {
     Init(Init<'a>),
@@ -285,7 +260,6 @@ fn read_priority(e: &crate::codec::Ext<'_>) -> Option<u8> {
 }
 
 impl<'a> Transport<'a> {
-    /// Decode one message from the front of `r`.
     pub fn decode(r: &mut Reader<'a>) -> Result<Transport<'a>> {
         let h = r.u8()?;
         let z = h & Z != 0;
@@ -405,7 +379,7 @@ impl<'a> Transport<'a> {
         }
     }
 
-    /// Append the message to `w`. FRAME and FRAGMENT must be last in their batch.
+    /// FRAME and FRAGMENT must be last in their batch.
     pub fn encode(&self, w: &mut Writer) -> Result<()> {
         match self {
             Transport::Init(m) => {
@@ -483,7 +457,6 @@ impl<'a> Transport<'a> {
     }
 }
 
-/// Encode a FRAME that carries `msgs`.
 pub fn encode_frame(
     w: &mut Writer,
     reliable: bool,
@@ -498,12 +471,10 @@ pub fn encode_frame(
     Transport::Frame(Frame { reliable, sn, priority, body: body.as_slice() }).encode(w)
 }
 
-/// The transport messages of one batch, decoded in order. An error ends the iteration.
 pub struct Batch<'a> {
     r: Reader<'a>,
 }
 
-/// Decode a batch.
 pub fn decode_batch(batch: &[u8]) -> Batch<'_> {
     Batch { r: Reader::new(batch) }
 }
@@ -529,8 +500,7 @@ pub fn stream_prefix(batch_len: usize) -> Result<[u8; 2]> {
     u16::try_from(batch_len).map(u16::to_le_bytes).map_err(|_| Error::TooLong)
 }
 
-/// Cut the first batch off the bytes read from a stream link: `Some((batch,
-/// rest))`, or `None` when more bytes are needed.
+/// First batch and the unread tail, or `None` when more bytes are needed.
 pub fn split_stream(buf: &[u8]) -> Option<(&[u8], &[u8])> {
     if buf.len() < 2 {
         return None;

@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Path MTU discovery (RFC 1191) as this TCP does it: every segment leaves with
-//! Don't Fragment, an ICMP Fragmentation Needed lowers the MSS of the one
-//! connection it provably names (RFC 5927), and a path that drops full-sized
-//! segments without saying so is found by its timeouts.
-//!
-//! **The path is a script.** A router with a smaller MTU sits between the
-//! stack and a receiver that acknowledges cumulatively; both are played here.
-//! ICMP comes in through the real `ip::handle`, and every segment goes out
-//! through the real `ip.rs`, so the DF bit and the lengths asserted are the
-//! ones on the wire.
+//! ICMP enters through `ip::handle` and segments leave through `ip.rs`, so DF and the lengths are what was on the wire.
+//! A Fragmentation Needed names one connection (RFC 5927). A silent drop of a full-sized segment is found by its timeouts.
 
 use super::tcp_rx::{begin, deliver, slot_in, st, OUR_IP, OUR_MAC, PEER_IP};
 use super::{ip, tcp, wire};
@@ -22,7 +14,6 @@ const TICKS_PER_MS: u64 = 10_000;
 /// The clock `begin()` sets.
 const T0: u64 = 10_000;
 
-/// A router on the path.
 const ROUTER_IP: [u8; 4] = [10, 0, 0, 1];
 
 // `tcp::pmtu_stats`, as an array so a whole outcome can be compared at once.
@@ -50,7 +41,6 @@ fn pattern(off: usize, n: usize) -> Vec<u8> {
     (off..off + n).map(|i| (i % 251) as u8).collect()
 }
 
-/// A segment from the peer, with options, and a valid checksum.
 fn seg(
     src_port: u16, dst_port: u16, seq: u32, ack: u32,
     flags: u8, window: u16, opts: &[u8], payload: &[u8],
@@ -73,7 +63,6 @@ fn seg(
     s
 }
 
-/// SACK option bytes for `blocks`, or nothing.
 fn sack(blocks: &[(u32, u32)]) -> Vec<u8> {
     let mut o = Vec::new();
     if !blocks.is_empty() {
@@ -86,8 +75,6 @@ fn sack(blocks: &[(u32, u32)]) -> Vec<u8> {
     o
 }
 
-/// Every IPv4 datagram put on the wire since the last call; the record is
-/// emptied.
 fn take_datagrams() -> Vec<Vec<u8>> {
     let frames = std::mem::take(&mut *crate::raw::FRAMES.lock().unwrap());
     frames
@@ -100,7 +87,6 @@ fn take_datagrams() -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// A TCP segment the stack sent, with the datagram it went in.
 struct Tx {
     datagram: Vec<u8>,
     seq: u32,
@@ -130,14 +116,12 @@ fn take_tcp() -> Vec<Tx> {
         .collect()
 }
 
-/// Passive open on `port` from a peer advertising `mss` (and SACK-Permitted
-/// with `sack`). Returns (idx, our SND.NXT, the peer's next sequence).
+/// Returns (idx, our SND.NXT, the peer's next sequence).
 fn open(port: u16, peer_port: u16, peer_isn: u32, mss: u16, sack_ok: bool) -> (usize, u32, u32) {
     assert!(tcp::listen(port) >= 0, "no free slot for the listener");
     handshake(port, peer_port, peer_isn, mss, sack_ok)
 }
 
-/// `open`, on a port already listening.
 fn handshake(port: u16, peer_port: u16, peer_isn: u32, mss: u16, sack_ok: bool) -> (usize, u32, u32) {
     let mut opts = vec![2, 4, (mss >> 8) as u8, mss as u8];
     if sack_ok {
@@ -156,7 +140,6 @@ fn handshake(port: u16, peer_port: u16, peer_isn: u32, mss: u16, sack_ok: bool) 
     (idx, ours, theirs)
 }
 
-/// An IPv4 datagram from `src` to us, through the real `ip::handle`.
 fn inbound(src: [u8; 4], proto: u8, body: &[u8]) {
     let mut p = vec![0u8; 20];
     p[0] = 0x45;
@@ -171,8 +154,7 @@ fn inbound(src: [u8; 4], proto: u8, body: &[u8]) {
     ip::handle(&p, &OUR_MAC, &OUR_IP);
 }
 
-/// ICMP Destination Unreachable, Fragmentation Needed (RFC 792, RFC 1191 §4),
-/// reporting `mtu` and quoting `quote`.
+/// ICMP Destination Unreachable, Fragmentation Needed (RFC 792, RFC 1191 §4).
 fn frag_needed(mtu: u16, quote: &[u8]) -> Vec<u8> {
     let mut m = vec![3, 4, 0, 0, 0, 0];
     m.extend_from_slice(&mtu.to_be_bytes());
@@ -182,8 +164,7 @@ fn frag_needed(mtu: u16, quote: &[u8]) -> Vec<u8> {
     m
 }
 
-/// What a router quotes of a datagram it could not forward: the IPv4 header and
-/// what follows it, here the whole TCP header.
+/// What a router quotes of a datagram it could not forward: the IPv4 header and the whole TCP header.
 fn quote(datagram: &[u8]) -> Vec<u8> {
     datagram[..datagram.len().min(40)].to_vec()
 }
@@ -192,10 +173,7 @@ fn from_router(msg: &[u8]) {
     inbound(ROUTER_IP, ip::IP_PROTO_ICMP, msg);
 }
 
-// ── Don't Fragment ──────────────────────────────────────────────────────────
-
-/// TCP asks the path to refuse rather than fragment (RFC 1191 §3); nothing
-/// else this host sends changes.
+/// RFC 1191 §3: TCP sets DF. Nothing else this host sends does.
 #[test]
 fn tcp_segments_leave_with_dont_fragment_and_other_datagrams_without() {
     let _g = begin();
@@ -217,12 +195,7 @@ fn tcp_segments_leave_with_dont_fragment_and_other_datagrams_without() {
     assert_eq!(&d[0][6..8], &[0, 0], "an echo reply must not carry DF: only TCP sets it");
 }
 
-// ── What a Fragmentation Needed must prove ──────────────────────────────────
-
-/// Every way a Fragmentation Needed can fail to name a segment of ours in
-/// flight, or fail to lower anything, is counted and changes nothing: no
-/// resend, and the next segment is still a full 1460 bytes. Past ten messages
-/// in 100 ms the rest are not even examined.
+/// Past ten messages in 100 ms the rest are not examined, and the MSS stays 1460.
 #[test]
 fn forged_or_useless_frag_needed_messages_change_nothing() {
     let _g = begin();
@@ -287,16 +260,7 @@ fn forged_or_useless_frag_needed_messages_change_nothing() {
     assert_eq!(take_tcp().last().map(|o| o.datagram.len()), Some(1500));
 }
 
-// ── Karn ────────────────────────────────────────────────────────────────────
-
-/// The resend of a flight at a lowered MSS carries the timed segment again, so
-/// the ACK that follows cannot time it (RFC 6298 §3). No resend before this
-/// one ended the measurement.
-///
-/// Two 1460-byte segments leave, the first timed; a valid report of a
-/// 1280-byte path resends both at the new size. Their ACK, 300 ms later, must
-/// take no sample. The clock is moved a minute on first, so the report falls
-/// in a budget window of its own.
+/// The resend carries the timed segment, so its ACK is not a sample (RFC 6298 §3). No resend before this one ended the measurement. The clock jumps a minute first so the report has its own budget window.
 #[test]
 fn the_resend_at_a_lowered_mss_ends_the_measurement() {
     let _g = begin();
@@ -324,17 +288,6 @@ fn the_resend_at_a_lowered_mss_ends_the_measurement() {
     assert_eq!(estimate(), before, "an ACK of a resent segment gave an RTT sample");
 }
 
-// ── A genuine smaller path ──────────────────────────────────────────────────
-
-/// A router with a 1280-byte MTU refuses the first 1500-byte datagram. The
-/// flight — two 1460-byte segments, 2920 bytes — is resent at once as 1240 +
-/// 1240 + 440, the bytes unchanged, and the report for the second datagram,
-/// or one claiming 1400, raises nothing.
-///
-/// No congestion response: cwnd is still the initial window, 14600, and the
-/// ACK of the flight grows it in slow start. A sender that treated the report
-/// as a loss would have cut cwnd to one segment, and could resend only the
-/// first 1240 bytes.
 #[test]
 fn a_valid_frag_needed_resends_the_flight_at_the_new_size_without_a_congestion_response() {
     let _g = begin();
@@ -378,14 +331,11 @@ fn a_valid_frag_needed_resends_the_flight_at_the_new_size_without_a_congestion_r
         k += 1;
         assert!(k < 20);
     }
-    // Slow start counts bytes (RFC 3465, L = 2 SMSS): the ACK of 2920 bytes
-    // grows 14600 by 2 x 1240, to 17080 -- thirteen segments of the new MSS.
+    // Slow start counts bytes (RFC 3465, L = 2 SMSS): the ACK of 2920 bytes grows 14600 by 2 x 1240, to 17080, thirteen segments of the new MSS.
     assert_eq!(k, 13, "cwnd must be 17080 after the flight's ACK, not one segment");
 }
 
-/// The lowered MSS is one connection's (the owner's rule: per connection, no
-/// destination cache): another connection keeps 1460, and a connection that
-/// later takes the same slot starts again from 1460.
+/// Per connection, no destination cache: another connection keeps 1460, and one that later takes the same slot starts again from 1460.
 #[test]
 fn a_lowered_mss_belongs_to_one_connection() {
     let _g = begin();
@@ -406,7 +356,6 @@ fn a_lowered_mss_belongs_to_one_connection() {
     assert_eq!(tcp::send_data(c, &pattern(0, 1460)), 1460, "a new connection must start from the full MSS");
 }
 
-/// Delivered in order through the scripted path.
 struct Path {
     delivered: usize,
     largest: usize,
@@ -414,20 +363,9 @@ struct Path {
     elapsed_ms: u64,
 }
 
-/// Send `total` bytes over a connection whose path has an `mtu`-byte hop. The
-/// router drops every larger datagram and, with `report`, answers each with a
-/// Fragmentation Needed quoting it. The receiver holds what arrives beyond a
-/// hole, as a receiver does, and acknowledges what it has in order after
-/// every burst: the initial window puts ten segments in flight, and new data
-/// leaves behind a resend of the old flight. The clock moves 1 ms per round
-/// and `tcp_tick` runs every round, until everything is delivered or
-/// `limit_ms` pass.
 fn transfer(port: u16, peer_port: u16, peer_isn: u32, mtu: usize, report: bool,
             total: usize, limit_ms: u64) -> Path {
-    // On a stretch of clock of its own, ten minutes past T0: the reports an
-    // initial window of ten oversized segments draws spend the global budget
-    // (`PMTU_ICMP_BUDGET_PER_WINDOW`) for their window, and the next test,
-    // back at T0, must find it fresh.
+    // Ten minutes past T0, on a clock of its own: an initial window of ten oversized segments spends `PMTU_ICMP_BUDGET_PER_WINDOW` for that window, and the next test at T0 must find it fresh.
     azos_drv_irqchip::clint::set_test_time(T0 + 600_000 * TICKS_PER_MS);
     let (idx, ours, theirs) = open(port, peer_port, peer_isn, 1460, false);
     let start = azos_time::now();
@@ -483,10 +421,7 @@ fn transfer(port: u16, peer_port: u16, peer_isn: u32, mtu: usize, report: bool,
     p
 }
 
-/// End to end through a 1280-byte hop that reports: every byte arrives in
-/// order, every segment delivered is the largest that fits, and the repair
-/// takes milliseconds — the first timeout on a fresh connection is a second
-/// away, so a stream that waited for one could not finish in 200 ms.
+/// A fresh connection's first timeout is a second away, so finishing inside 200 ms means the report repaired it.
 #[test]
 fn a_stream_through_a_smaller_mtu_arrives_intact() {
     let _g = begin();
@@ -500,11 +435,7 @@ fn a_stream_through_a_smaller_mtu_arrives_intact() {
     assert!(p.elapsed_ms < 200, "repaired by a timeout, not by the report: {} ms", p.elapsed_ms);
 }
 
-// ── A path that says nothing ────────────────────────────────────────────────
-
-/// A 1280-byte hop that drops larger datagrams in silence. The first flight
-/// times out at 1 s, 2 s more and 4 s more; the third timeout of a full
-/// segment halves the MSS to 730, which fits, and the stream completes.
+/// Timeouts at 1 s, 2 s more and 4 s more. The third timeout of a full segment halves the MSS to 730, which fits.
 #[test]
 fn a_path_that_silently_drops_full_segments_is_survived_by_halving_the_mss() {
     let _g = begin();
@@ -519,8 +450,7 @@ fn a_path_that_silently_drops_full_segments_is_survived_by_halving_the_mss() {
         "the fallback belongs at the third timeout, 7 s in; finished at {} ms", p.elapsed_ms);
 }
 
-/// The fallback needs a full-sized segment to time out: a 100-byte segment
-/// lost four times says nothing about what a 1460-byte one would do.
+/// A 100-byte segment lost four times says nothing about what a 1460-byte one would do.
 #[test]
 fn timeouts_of_a_segment_shorter_than_the_mss_do_not_lower_it() {
     let _g = begin();
@@ -537,15 +467,7 @@ fn timeouts_of_a_segment_shorter_than_the_mss_do_not_lower_it() {
     assert_eq!(since(before)[BLACKHOLE], 0, "a short segment must not lower the MSS");
 }
 
-// ── With SACK recovery in progress ──────────────────────────────────────────
-
-/// A Fragmentation Needed during SACK recovery (RFC 6675) ends that recovery
-/// and resends from SND.UNA at the new size, skipping what the peer SACKed:
-/// the scoreboard is byte ranges, so nothing in it was cut for the old size.
-///
-/// Four 1000-byte segments S0..S3 in flight; S1..S3 SACKed start recovery,
-/// which resends S0 whole. A 576-byte hop reports: MSS 536. S0 goes again as
-/// 536 + 464, and nothing from S1..S3.
+/// SACK recovery (RFC 6675) ends on the report and resends from SND.UNA, skipping what the peer SACKed. The scoreboard is byte ranges, so nothing in it was cut for the old size.
 #[test]
 fn frag_needed_during_sack_recovery_resends_at_the_new_size_and_skips_sacked_bytes() {
     let _g = begin();

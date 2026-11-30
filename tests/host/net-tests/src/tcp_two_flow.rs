@@ -1,47 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Two flows from this stack through one drop-tail bottleneck: a bulk
-//! transfer and a small periodic control message, each on its own connection.
-//! Measured: how long each control message takes from the application's write
-//! to delivery at the receiver, and what the bulk flow delivers.
-//!
-//! **Topology.** Both connections dial `PEER_IP` from this stack. Every
-//! segment this stack sends, of either flow, enters one forward
-//! `tcp_throughput::Pipe` (the model of that bench's bottleneck row): a
-//! 10 Mbit/s bottleneck with a 32-frame drop-tail queue, then 10 ms of delay.
-//! ACKs come back over 10 ms with no bottleneck, so the RTT is 20 ms plus
-//! queueing. Each receiver is a model: it reassembles without limit and
-//! acknowledges every segment at once with SACK blocks (MSS 1460, Window
-//! Scale 7, a window that never closes), as a Linux peer without delayed ACKs
-//! would. This stack's own receive path is not in the measurement.
-//!
-//! **The control flow.** `CONTROL_MSG` = 31 B written every
-//! `CONTROL_PERIOD_MS` = 100 ms. 31 B is a diff-drive ActuatorCmd sealed for
-//! the companion link: a 13 B frame (payload 3 + 2 x 2 channels, `FRAME_OVERHEAD`
-//! 6, in `crates/domains/robot/behavior/src/companion_protocol.rs`) in one Noise transport
-//! frame of `secure_channel::FRAME_OVERHEAD` 18 (`crates/core/crypto/src/secure_channel.rs`).
-//! 100 ms is the order of the behaviour engine's period (`SENSOR_PERIOD_MS` in
-//! `userspace/services/companion_client/src/main.rs`), which sends one sensor frame per pass. On the robot
-//! the actuator command travels companion to robot, and the telemetry this stack
-//! sends shares one socket with the camera; here both flows are this stack's
-//! senders on separate connections, because this stack's congestion response
-//! is what is measured. TCP, as the companion link is.
-//!
-//! **Loss.** Queue drops always. In the lossy runs, also each data segment of
-//! either flow, new or resent, independently with probability 2% before the
-//! queue, drawn from `SplitMix64`. The seed also sets the control flow's
-//! phase within its period, so the lossless runs differ by seed too.
-//!
-//! **Run.** `WARMUP_MS` (10 s) from both connections being established, not
-//! measured: slow start overshoots the queue once. Then `WINDOW_MS` (120 s)
-//! measured: the control messages written in it, and the bulk bytes delivered
-//! in it. Then `DRAIN_MS` (10 s) with no new control message, for those in
-//! flight to arrive; one still undelivered after it is counted, not given a
-//! delay. `tcp_tick` every 5 ms; the clock is the test clock. None of this is
-//! a wire figure.
-//!
-//! **Asserted** is only harness soundness: both streams arrive intact, the
-//! control connection takes every message whole, and both flows deliver.
+//! Both flows are this stack's senders: the measurement is the congestion response. The peer is a model, not this stack's receive path. 31 B is a diff-drive ActuatorCmd: a 13 B frame (payload 3 + 2 x 2 channels, `FRAME_OVERHEAD` 6) in one Noise frame of `FRAME_OVERHEAD` 18.
+//! 100 ms is the order of `SENSOR_PERIOD_MS`, one sensor frame per pass. ACKs have no bottleneck, so the RTT is 20 ms plus queueing. Lossy runs drop each data segment, new or resent, at 2% before the queue. Warmup is not measured: slow start overshoots the queue once. A control message still out after the drain is counted, not timed. Not a wire figure.
 
 use super::tcp_rx::{begin, OUR_IP, PEER_IP};
 use super::tcp_throughput::{spread, Pipe, SplitMix64};
@@ -52,7 +12,6 @@ const SYN: u8 = 0x02;
 const ACK: u8 = 0x10;
 
 const TICKS_PER_MS: u64 = azos_time::TIMER_FREQ / 1000;
-/// How often the simulation calls `tcp_tick`.
 const TICK: u64 = 5 * TICKS_PER_MS;
 
 const BULK_A: u16 = 47600;
@@ -70,7 +29,6 @@ const WINDOW_MS: u64 = 120_000;
 const DRAIN_MS: u64 = 10_000;
 /// 2%, in a million.
 const LOSS_PPM: u64 = 20_000;
-/// One run per seed, per loss model.
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
 fn bulk_byte(off: u64) -> u8 {
@@ -101,7 +59,6 @@ fn ms(ticks: u64) -> f64 {
     ticks as f64 / TICKS_PER_MS as f64
 }
 
-/// Everything the stack sent since the last call, as TCP segments.
 fn take_segments() -> Vec<Vec<u8>> {
     let frames = std::mem::take(&mut *crate::raw::FRAMES.lock().unwrap());
     frames
@@ -117,9 +74,7 @@ fn take_segments() -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// A receiver on `port` for a sender on `peer`: holds everything,
-/// acknowledges every segment, and SACKs what it holds with the most recent
-/// range first (RFC 2018 §4).
+/// SACK blocks, most recent range first (RFC 2018 §4).
 struct Model {
     port: u16,
     peer: u16,
@@ -218,16 +173,13 @@ impl Model {
 
 #[derive(Default)]
 struct Report {
-    /// Write-to-delivery time of each control message written in the window,
-    /// in ticks.
+    /// Write-to-delivery, in ticks.
     delays: Vec<u64>,
-    /// Control messages written in the window and not delivered by the end.
     undelivered: usize,
-    /// Bulk bytes delivered in order during the window.
     bulk_bytes: u64,
     bulk_lost: u64,
     control_lost: u64,
-    /// Control data segments that carried a byte already sent once.
+    /// Data segments that carried a byte already sent once.
     control_resent: u64,
     queue_drops: usize,
     /// Retransmission timeouts over the whole run.
@@ -261,8 +213,7 @@ fn run(seed: u64, lossy: bool) -> Report {
     let mut marks: Option<(u64, u64, u64)> = None;
     let mut next_write = 0u64;
     let (mut bulk_offered, mut control_offered) = (0u64, 0u64);
-    // (end offset, written at) of each control message written in the window
-    // and not yet delivered.
+    // (end offset, written at) of a control message in the window, not yet delivered.
     let mut pending: VecDeque<(u64, u64)> = VecDeque::new();
     let mut control_iss: Option<u32> = None;
     let mut control_highest = 0u64;
@@ -300,8 +251,6 @@ fn run(seed: u64, lossy: bool) -> Report {
             }
         }
 
-        // Off the wire: the random loss is drawn for each data segment of
-        // either flow, and the rest enter the bottleneck.
         for s in take_segments() {
             let sp = src_port(&s);
             if sp != BULK_A && sp != CONTROL_A {
@@ -405,10 +354,6 @@ fn quantile(v: &[u64], q: f64) -> u64 {
     v[rank - 1]
 }
 
-/// Control-message delay (p50, p99, max) and bulk throughput with the
-/// congestion response of the tree it runs in, per seed and pooled over the
-/// seeds, with queue drops only and with 2% random loss as well. Printed;
-/// asserted only that the harness is sound.
 #[test]
 fn control_message_delay_beside_a_bulk_flow_through_one_queue() {
     for lossy in [false, true] {

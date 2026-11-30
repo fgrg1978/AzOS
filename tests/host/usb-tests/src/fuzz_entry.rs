@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Entry of `tests/fuzz/usb-fuzz` (`usb_desc`) and its replay in this suite:
-//! every USB descriptor parser of `azos_usb::usbcore::desc` over one byte
-//! string, with the invariants the core relies on when it indexes the result.
+//! Fuzz entry `usb_desc` for every `azos_usb::usbcore::desc` parser, and the invariants used when a config is indexed.
 
 use azos_usb::usbcore::desc::{
     bos_total_len, config_total_len, parse_bos, parse_config, parse_config_lenient, parse_device, parse_hub,

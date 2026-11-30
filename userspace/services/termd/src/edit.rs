@@ -1,61 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The cooked-mode line editor: echo, editing and history,
-//! in ring 3. The kernel hands the console's owner raw bytes
-//! (`LOG_CONSOLE_WAIT`) and never echoes; this module turns them into a line
-//! and into the bytes to write back. It was the shell's until the Terminal
-//! object (`userspace/lib/term`) moved the line discipline into `termd`;
-//! `disc.rs` drives it.
-//!
-//! Pure: no syscalls. [`Editor::feed`] takes one byte and appends what the
-//! terminal must show to an output buffer the caller writes in one `write`.
-//! `tests/host/term-tests` pulls this file in with `#[path]`.
-//!
-//! Keys: printable ASCII inserts at the cursor; BS/DEL deletes before it;
-//! `^A`/`^E` or Home/End move to the ends; Left/Right move; `^U` kills the
-//! line, `^W` the word before the cursor; Up/Down walk the history; `^L`
-//! redraws; `^C` and `^D` are reported to the caller, which decides (`disc.rs` turns
-//! them into the Terminal's typed events).
+//! Cooked-mode line editor in ring 3. The kernel hands the console owner raw bytes (`LOG_CONSOLE_WAIT`) and never echoes.
 
-/// Longest line, in bytes. A byte that would go past it is dropped.
 pub const LINE_MAX: usize = 255;
-/// Lines the history keeps.
 pub const HIST_N: usize = 32;
-/// Output a single [`Editor::feed`] can produce, at most: a full redraw.
+/// Output one [`Editor::feed`] can produce, at most: a full redraw.
 pub const OUT_MAX: usize = 2 * LINE_MAX + 64;
-/// Longest prompt.
 pub const PROMPT_MAX: usize = 32;
 
-/// What a byte did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// Nothing for the caller beyond the output.
     None,
-    /// Enter: [`Editor::line`] is complete. The newline was echoed.
     Line,
-    /// `^C`. The line is kept; the caller decides (clear it, or stop a job).
+    /// `^C`. The line is kept.
     Interrupt,
     /// `^D` on an empty line.
     Eof,
 }
 
-/// The history ring: the last [`HIST_N`] distinct non-empty lines.
 pub struct History {
     lines: [[u8; LINE_MAX]; HIST_N],
     lens: [u8; HIST_N],
-    /// Lines stored, at most `HIST_N`.
     n: usize,
-    /// Slot the next line goes into.
     next: usize,
 }
 
 impl History {
-    /// An empty history.
     pub const fn new() -> Self {
         Self { lines: [[0; LINE_MAX]; HIST_N], lens: [0; HIST_N], n: 0, next: 0 }
     }
 
-    /// Forget every line, its bytes too.
     pub fn clear(&mut self) {
         for l in &mut self.lines {
             l.fill(0);
@@ -65,12 +39,10 @@ impl History {
         self.next = 0;
     }
 
-    /// Lines stored.
     pub fn len(&self) -> usize {
         self.n
     }
 
-    /// Is it empty?
     pub fn is_empty(&self) -> bool {
         self.n == 0
     }
@@ -84,7 +56,6 @@ impl History {
         Some(&self.lines[i][..self.lens[i] as usize])
     }
 
-    /// Remember `line`, unless it is empty, all blanks, or repeats the newest.
     pub fn push(&mut self, line: &[u8]) {
         if line.iter().all(|&b| b == b' ' || b == b'\t') || line.len() > LINE_MAX {
             return;
@@ -108,17 +79,14 @@ impl Default for History {
     }
 }
 
-/// Escape-sequence state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Esc {
     None,
-    /// Saw ESC.
     Esc,
     /// Saw ESC `[` (or ESC `O`), collecting a parameter digit.
     Csi(u8),
 }
 
-/// The line being edited, its cursor, and the output to send.
 pub struct Editor {
     line: [u8; LINE_MAX],
     len: usize,
@@ -136,7 +104,6 @@ pub struct Editor {
 }
 
 impl Editor {
-    /// A fresh editor with prompt `prompt` (cut to [`PROMPT_MAX`]).
     pub const fn new() -> Self {
         Self {
             line: [0; LINE_MAX],
@@ -153,14 +120,12 @@ impl Editor {
         }
     }
 
-    /// Set the prompt [`Editor::start`] and redraws print.
     pub fn set_prompt(&mut self, p: &[u8]) {
         let n = p.len().min(PROMPT_MAX);
         self.prompt[..n].copy_from_slice(&p[..n]);
         self.prompt_len = n;
     }
 
-    /// Begin a new line: clear it and queue the prompt.
     pub fn start(&mut self) {
         self.len = 0;
         self.cur = 0;
@@ -170,17 +135,14 @@ impl Editor {
         self.emit(&p[..n]);
     }
 
-    /// The line typed so far (complete after [`Event::Line`]).
     pub fn line(&self) -> &[u8] {
         &self.line[..self.len]
     }
 
-    /// Cursor position within the line.
     pub fn cursor(&self) -> usize {
         self.cur
     }
 
-    /// The bytes to write, and forget them.
     pub fn take_output(&mut self) -> &[u8] {
         let n = self.out_len;
         self.out_len = 0;
@@ -208,7 +170,6 @@ impl Editor {
         self.emit(&d[i..]);
     }
 
-    /// Move the terminal cursor left by `n` columns.
     fn left(&mut self, n: usize) {
         if n == 0 {
             return;
@@ -224,9 +185,6 @@ impl Editor {
         }
     }
 
-    /// The line changed from position `from` on (`erased` columns were
-    /// removed): rewrite the tail, blank what was removed, put the cursor
-    /// back.
     fn redraw_tail(&mut self, from: usize, erased: usize) {
         let tail = self.line;
         self.emit(&tail[from..self.len]);
@@ -236,8 +194,6 @@ impl Editor {
         self.left(self.len - self.cur + erased);
     }
 
-    /// Redraw the whole line: carriage return, prompt, text, clear to the end
-    /// of the line, cursor.
     pub fn redraw(&mut self) {
         let (p, n) = (self.prompt, self.prompt_len);
         let line = self.line;
@@ -264,7 +220,6 @@ impl Editor {
         }
     }
 
-    /// Delete `n` bytes before the cursor.
     fn delete_back(&mut self, n: usize) {
         let n = n.min(self.cur);
         if n == 0 {
@@ -278,7 +233,6 @@ impl Editor {
         self.redraw_tail(from, n);
     }
 
-    /// Delete the byte at the cursor.
     fn delete_at(&mut self) {
         if self.cur >= self.len {
             return;
@@ -328,7 +282,6 @@ impl Editor {
         self.set_line(&copy[..n]);
     }
 
-    /// Feed one byte from the console.
     pub fn feed(&mut self, b: u8, hist: &History) -> Event {
         match self.esc {
             Esc::Esc => {
@@ -340,8 +293,8 @@ impl Editor {
                     self.esc = Esc::Csi(p.saturating_mul(10).saturating_add(b - b'0'));
                     return Event::None;
                 }
-                // Other parameter bytes (`;`, `?`, ...): the sequence goes on,
-                // and only the last number is kept. A final byte is 0x40..=0x7e.
+                // Parameter bytes (`;`, `?`, ...) keep the sequence going, and only the last number is kept.
+                // A final byte is 0x40..=0x7e.
                 if (0x20..0x40).contains(&b) {
                     self.esc = Esc::Csi(0);
                     return Event::None;
@@ -366,9 +319,8 @@ impl Editor {
                     (b'H', _) | (b'~', 1) | (b'~', 7) => self.home(),
                     (b'F', _) | (b'~', 4) | (b'~', 8) => self.end(),
                     (b'~', 3) => self.delete_at(),
-                    // A cursor-position report (`ESC [ r ; c R`) and anything
-                    // else: ignored. `;` ends the first number, which is fine:
-                    // the next digits restart it and `R` is dropped.
+                    // A cursor-position report (`ESC [ r ; c R`) is ignored, like anything else.
+                    // `;` ends the first number. The next digits restart it and `R` is dropped.
                     _ => {}
                 }
                 return Event::None;
@@ -405,7 +357,6 @@ impl Editor {
                 self.delete_at();
             }
             0x0b => {
-                // ^K: kill to the end of the line.
                 let erased = self.len - self.cur;
                 self.len = self.cur;
                 self.redraw_tail(self.cur, erased);

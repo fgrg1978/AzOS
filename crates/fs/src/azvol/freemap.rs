@@ -1,17 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The free-space map: one bit per volume block, kept in memory as a flat
-//! byte vector and stored in the static bitmap region (blocks
-//! `bitmap_start..+bitmap_blocks`), each block `4092` bytes of bits plus a
-//! crc32c trailer.
-//!
-//! The map is a cache of what the trees reference, not a source of truth:
-//! a bitmap block that fails its checksum, or a map whose population count
-//! disagrees with the superblock's `used_blocks`, is rebuilt by walking the
-//! trees at mount (`Volume::mount`). That is what lets the map be updated in
-//! place without a journal; the commit ordering only has to keep the stored
-//! map a SUPERSET of the live blocks (allocations reach the disk before the
-//! superblock that names them, frees after).
+//! One bit per volume block, in `bitmap_start..+bitmap_blocks`. Each block is `4092` bytes of bits plus a crc32c trailer.
+//! A cache of the trees, not the source of truth. Rebuilt at mount (`Volume::mount`) on a bad checksum or a `used_blocks` mismatch.
+//! No journal. Commit keeps the stored map a SUPERSET of the live blocks: allocations hit disk before the superblock that names them, frees after.
 
 use alloc::collections::BTreeSet;
 use alloc::vec;
@@ -38,7 +29,6 @@ impl FreeMap {
         }
     }
 
-    /// Mark the static regions (everything below `data_start`) as used.
     pub fn set_static(&mut self, geo: &Geometry) {
         for b in 0..geo.data_start {
             self.bits[(b / 8) as usize] |= 1 << (b % 8);
@@ -75,13 +65,11 @@ impl FreeMap {
         was_set
     }
 
-    /// Set bits in the whole map.
     pub fn count(&self) -> u64 {
         self.bits.iter().map(|b| b.count_ones() as u64).sum()
     }
 
-    /// Next-fit: the first free run at or after the hint (wrapping to
-    /// `data_start`), at most `want` blocks long. The run is NOT marked.
+    /// First free run at or after the hint, wrapping to `data_start`, at most `want` long. Not marked.
     pub fn find_run(&mut self, want: u32, data_start: u64) -> Option<(u64, u32)> {
         let start = if self.hint >= data_start && self.hint < self.blocks { self.hint } else { data_start };
         let (a, b) = (start, self.blocks);
@@ -137,8 +125,7 @@ impl FreeMap {
         wr32(out, BITMAP_PAYLOAD, crc);
     }
 
-    /// Load bitmap block `idx` from `data`; false if its checksum is bad
-    /// (the block is then left clear).
+    /// Load bitmap block `idx`. False if its checksum is bad.
     pub fn decode_block(&mut self, idx: u64, data: &[u8]) -> bool {
         if rd32(data, BITMAP_PAYLOAD) != crc32c(&data[..BITMAP_PAYLOAD]) {
             return false;
@@ -160,7 +147,6 @@ impl FreeMap {
         true
     }
 
-    /// Set every bit that is set in `other` (same geometry).
     pub fn union_with(&mut self, other: &FreeMap) {
         for (a, b) in self.bits.iter_mut().zip(other.bits.iter()) {
             *a |= *b;

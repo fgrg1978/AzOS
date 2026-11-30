@@ -1,30 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `MCPD.ELF`: the AzOS MCP bridge.
-//!
-//! A ring-3 program whose topology row is its whole authority: a call
-//! capability with the lend right (`WRITE` + `transfer`) on each endpoint it
-//! fronts (the bridge derives an attenuated, badged, expiring, one-use copy for
-//! every call), on `endpoint.decisions` (the receipts), `READ` on `entropy`
-//! (this boot's epoch and the heap's randomness) and the stream socket its
-//! profile lists, and its view of the topology (`MemObj inspect.mcp`). What it
-//! serves are the endpoints of that view the row can call and lend. The engine, the tool catalog, the warrant rules and the answer format
-//! are `bridge.rs`, `catalog.rs`, `warrant.rs` and `receipt.rs`, tested on the
-//! host over a scripted MCP client (`tests/host/mcpd-tests`); this file is the
-//! host they run on and the loop around them.
-//!
-//! One thread. The bridge **dials out** (`MCP_PEER_ADDR`:`MCP_PORT`) and
-//! serves the MCP server role over the stream: a relay or the agent's host
-//! listens, the bridge connects, and the JSON-RPC lines flow as the stdio transport frames them.
-//! A lost link is redialled with a growing wait.
-//!
-//! The root of the warrants is the image's own DICE key (`LinkKey::node_key`,
-//! the board seed measured with this image), the way `RPCSRV.ELF` gets its
-//! node identity: it never leaves this task, so this task is the only issuer.
-//! With Kconfig `MCP_OPERATOR_WARRANT_CONSOLE` (the development profile) it
-//! prints an operator's warrant on the console at boot; with it the operator
-//! issues the others through the bridge itself (`azos.grant_agent`). Without a
-//! board seed the bridge refuses to run: it could sign nothing.
+//! Dials the MCP peer and fronts the endpoints this row can call and lend.
+//! The warrant root is this image's DICE key. Without a board seed it refuses to run.
 
 #![no_std]
 #![no_main]
@@ -50,19 +27,15 @@ use azos_ualloc::UserAlloc;
 use bridge::{Bridge, Config, Host, Invoked, Link, Warrant};
 use catalog::Iface;
 
-/// The interfaces the bridge can front: the endpoint name a row uses for each,
-/// its id and level, and its op table. One more interface is one more line.
 static CATALOG: [Iface; 1] =
     [Iface { name: "decisions", id: DECISIONS_ID, level: DecisionsIdl::LEVEL, ops: &DecisionsIdl::OPS }];
 
-/// The heap (the codec allocates): the hardened allocator, like every ring-3
-/// program that has one (`azos_ualloc`, Kconfig `USER_ALLOC_*`).
 #[global_allocator]
 static ALLOC: UserAlloc = UserAlloc::new();
 
 /// The principal id the operator's warrant is issued to: the console.
 const OPERATOR: u32 = 1;
-/// The call right a warrant carries: `WRITE`, nothing else.
+/// The call right a warrant carries: `WRITE` only.
 const CALL: u64 = CapPerms::WRITE.bits() as u64;
 /// Longest wait between redials, ms.
 const REDIAL_MAX_MS: u64 = 5_000;
@@ -73,7 +46,6 @@ fn put(line: &str) {
     let _ = sys::console_write(sys::STDOUT, line.as_bytes());
 }
 
-/// The kernel as the engine sees it.
 struct Kernel {
     /// Pool index -> handle, looked up once.
     handles: Vec<(u32, u32)>,
@@ -106,14 +78,10 @@ impl Host for Kernel {
     fn invoke(&mut self, endpoint: u32, req: &mut MsgDesc, w: &Warrant) -> Invoked {
         let refused = |rc: i64, expiry_ns| Invoked { result: Err(rc), expiry_ns };
         let Some(ep) = self.handle(endpoint) else { return refused(-1, 0) };
-        // The warrant: the interface's endpoint, call right only, badged with
-        // the principal's Domain id, lapsing with the client's warrant, one
-        // use (`QUOTA` 1: the copy answers one call and the handle is closed
-        // after it). The op mask is not on it: an endpoint call names no op for
-        // the kernel to test it against, and a copy that carries one refuses
-        // every call. The bridge tested the mask before it got here. The kernel
-        // decides whether the row may derive it; the call through it, whether
-        // the server is reached; both leave their decision records.
+        // Call right only, badged with the principal's Domain id, lapsing with the client's warrant.
+        // `QUOTA` 1: the copy answers one call and the handle is closed after it.
+        // No op mask: an endpoint call names no op, and a copy that carries one refuses every call. The bridge tested the mask already.
+        // The kernel decides whether the row may derive it. The call decides whether the server is reached. Both leave their decision records.
         let expiry_ns = sys::vdso_now_ns() + w.life_ns;
         let mut d = MsgDesc { version: azos_idl::MSG_VERSION, n_words: 4, ..MsgDesc::default() };
         d.words[0] = CALL | 1 << 8 | (w.badge as u64) << 32;
@@ -138,7 +106,6 @@ impl Host for Kernel {
     }
 }
 
-/// The peer link: one stream socket.
 struct Tcp(u32);
 
 impl Link for Tcp {
@@ -150,8 +117,7 @@ impl Link for Tcp {
                 at += n as usize;
                 waited = 0;
             } else {
-                // A full window answers 0 (and a segment that did not leave
-                // -1); a dead connection stays so and the wait gives up.
+                // A full window answers 0. A segment that did not leave answers -1. A dead connection stays so, and the wait gives up.
                 waited += 1;
                 if waited > 200 {
                     return false;
@@ -163,16 +129,11 @@ impl Link for Tcp {
     }
 }
 
-/// The endpoints of the bridge's view of the topology (`MemObj inspect.mcp`,
-/// `endpoints/<name>/index`) this task holds with the call and the lend right
-/// (`WRITE` + `DUP` + `TRANSFER`), matched to the catalog. Nothing when the
-/// view cannot be read.
+/// Endpoints in `inspect.mcp` (`endpoints/<name>/index`) held with `WRITE` + `DUP` + `TRANSFER`, matched to the catalog. Empty when the view cannot be read.
 fn read_view() -> catalog::View {
     let Ok(m) = sys::inspect_map(azos_abi::cap::SHM_INSPECT_MCP) else { return catalog::View::default() };
-    // SAFETY: the mapping lives as long as the task, read-only, and the kernel
-    // writes it only with aligned 64-bit stores.
-    // The pool index of an endpoint this task's spawn created is in the view
-    // already: the kernel writes it where the endpoint is made.
+    // SAFETY: the mapping lives as long as the task, read-only, and the kernel writes it only with aligned 64-bit stores.
+    // The pool index of an endpoint this task's spawn created is already in the view. The kernel writes it where the endpoint is made.
     let Ok(mut tree) = (unsafe { Inspector::from_mapped(m, None) }) else { return catalog::View::default() };
     let lends = CapPerms::WRITE.union(CapPerms::DELEGATE);
     let held = tree
@@ -195,7 +156,6 @@ fn read_view() -> catalog::View {
 }
 
 
-/// `a.b.c.d` as its four bytes.
 fn ipv4(s: &str) -> Option<[u8; 4]> {
     let mut out = [0u8; 4];
     let mut it = s.split('.');
@@ -205,7 +165,6 @@ fn ipv4(s: &str) -> Option<[u8; 4]> {
     it.next().is_none().then_some(out)
 }
 
-/// A TCP connection to `ip:port`, or `None`.
 fn dial(ip: [u8; 4], port: u16) -> Option<u32> {
     let cap = sys::socket_typed(sys::SocketKind::TCP4, None);
     if cap < 0 {
@@ -314,8 +273,7 @@ fn main() -> ! {
     }
 }
 
-/// The descriptor-form call on the endpoint word `ep`: 0, or the failed call's
-/// negative errno (`CapKind` for a word that is no endpoint).
+/// Descriptor-form call on the endpoint word `ep`: 0, or the failed call's negative errno (`CapKind` for a word that is no endpoint).
 fn call_word(ep: u32, msg: &mut MsgDesc) -> isize {
     match sys::CapRef::from_raw(ep) {
         Some(ep) => sys::ipc::call_msg(ep, msg).map_or_else(|e| -(e.code() as isize), |()| 0),

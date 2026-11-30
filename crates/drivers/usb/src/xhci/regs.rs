@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! xHCI register layout (xHCI 1.2, section 5). Capability offsets are from the
-//! window; operational, runtime and port offsets are from their own bases.
+//! xHCI register layout (xHCI 1.2, section 5). Capability offsets are from the window; operational, runtime and port offsets are from their own bases.
 
 pub const CAPLENGTH: usize = 0x00; // 8 bits; HCIVERSION is bits 31:16 of the same word
 pub const HCSPARAMS1: usize = 0x04;
@@ -77,11 +76,9 @@ pub const PORTSC_WPR: u32 = 1 << 31;
 /// RW1C bits: the change bits, and PED (a 1 disables the port).
 pub const PORTSC_W1C: u32 =
     PORTSC_PED | PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC;
-/// Every change bit.
 pub const PORTSC_CHANGES: u32 = PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC;
-/// Bits a PORTSC read-modify-write may write back. Never a RW1C bit: that would
-/// disable the port or ack a change nobody has seen. Link state is RWS but
-/// taken only with LWS, so it is carried like the rest.
+/// Bits a PORTSC read-modify-write may write back. Never a RW1C bit: that would disable the port or ack a change nobody has seen.
+/// Link state is RWS but taken only with LWS, so it is carried like the rest.
 pub const PORTSC_NEUTRAL: u32 = PORTSC_CCS | PORTSC_OCA | PORTSC_PLS_MASK | PORTSC_PP | PORTSC_SPEED_MASK
     | PORTSC_PIC_MASK | PORTSC_WAKE | PORTSC_DR;
 
@@ -99,7 +96,6 @@ pub const LEGSUP_OS_OWNED: u32 = 1 << 24;
 pub const LEGCTL_SMI_ENABLES: u32 = 1 << 0 | 1 << 4 | 1 << 13 | 1 << 14 | 1 << 15;
 pub const LEGCTL_SMI_STATUS: u32 = 7 << 29;
 
-/// Capability registers, read once at start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
     /// Length of the capability registers: where the operational ones start.
@@ -108,7 +104,6 @@ pub struct Caps {
     pub max_slots: u32,
     pub max_intrs: u32,
     pub max_ports: u32,
-    /// Scratchpad buffers the controller wants.
     pub scratchpads: u32,
     /// 64-bit addressing capability (HCCPARAMS1.AC64).
     pub ac64: bool,
@@ -124,8 +119,7 @@ pub struct Caps {
 
 impl Caps {
     pub fn decode(cap0: u32, hcs1: u32, hcs2: u32, hcc1: u32, dboff: u32, rtsoff: u32) -> Caps {
-        // Max Scratchpad Buffers is split: bits 25:21 are the high five,
-        // bits 31:27 the low five.
+        // Max Scratchpad Buffers is split: bits 25:21 are the high five, bits 31:27 the low five.
         let hi = (hcs2 >> 21) & 0x1f;
         let lo = (hcs2 >> 27) & 0x1f;
         #[cfg(feature = "canary-scratchpad")]
@@ -161,7 +155,6 @@ impl Caps {
         if self.csz64 { 64 } else { 32 }
     }
 
-    /// Operational registers' base, runtime registers' base, doorbell base.
     pub fn op_base(&self) -> usize {
         self.caplength
     }
@@ -188,7 +181,6 @@ impl Speed {
             _ => return None,
         })
     }
-    /// The slot context's speed field.
     pub fn psiv(self) -> u32 {
         match self {
             Speed::Full => 1,

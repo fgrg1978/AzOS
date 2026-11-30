@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What toolbox's `host` and `ntp` print: the text modules
-//! (`userspace/services/toolbox/src/{host,ntp}.rs`), pulled in with `#[path]`
-//! so the code under test is the code `TOOLBOX.ELF` is built from. The calls
-//! that produce what they print are the `net` and `clock` interfaces
-//! (`tests/host/devif-tests`, `tests/host/syscall-tests`).
 
 #[path = "../../../../userspace/services/toolbox/src/host.rs"]
 mod host;
@@ -28,9 +23,7 @@ fn groups(g: [u16; 8]) -> [u8; 16] {
     a
 }
 
-/// RFC 5952 §4: lowercase, no leading zeros, the longest run of two or more
-/// zero groups becomes `::` (the first on a tie), and a lone zero group stays.
-///
+/// RFC 5952 §4: lowercase, no leading zeros, the longest run of two or more zero groups becomes `::` (the first on a tie), and a lone zero group stays.
 /// **Canary.** Compress a single zero group: the `2001:db8:0:1:...` line fails.
 #[test]
 fn an_ipv6_address_is_written_in_the_form_of_rfc_5952() {

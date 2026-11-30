@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Hub class (USB 3.2 chapter 10) inside the core. After configuration: hub
-//! descriptor, SuperSpeed depth, slot-context hub fields, an armed status-change
-//! endpoint, then port power. The bitmap says which ports changed; the core
-//! removes what left and enumerates what arrived. A class driver's claim cannot
-//! send hub or port class requests.
+//! Hub class (USB 3.2 chapter 10).
+//! A class driver's claim cannot send hub or port class requests.
 
 use super::budget;
 use super::desc::{
@@ -33,7 +30,6 @@ const ST_CONNECTION: u16 = 1 << 0;
 const ST_ENABLE: u16 = 1 << 1;
 const CH_CONNECTION: u16 = 1 << 0;
 const CH_RESET: u16 = 1 << 4;
-// USB 2 hub port status: speed.
 const ST2_LOW_SPEED: u16 = 1 << 9;
 const ST2_HIGH_SPEED: u16 = 1 << 10;
 
@@ -42,7 +38,6 @@ const RESET_TIMEOUT_US: u64 = 800_000;
 const RESET_RECOVERY_US: u32 = 10_000;
 
 impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
-    /// Finish a configured hub: descriptor, depth, status endpoint, port power.
     pub(crate) fn hub_bring_up(&mut self, slot: u8) -> Result<(), UsbError> {
         let d = *self.device(slot).ok_or(UsbError::NoDevice)?;
         let ss = d.speed.is_super();
@@ -65,7 +60,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
                 &mut [],
             )?;
         }
-        // Slot context: port count, think time, and a translator per port when bDeviceProtocol is 2.
+        // A translator per port when bDeviceProtocol is 2.
         self.hc.update_slot(
             slot,
             SlotParams {
@@ -82,7 +77,6 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             },
         )?;
 
-        // Status-change endpoint of the hub interface.
         let iface = d.config.interfaces().first().ok_or(UsbError::NoConfig)?;
         let ep = iface
             .endpoints()
@@ -111,19 +105,18 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             dev.hub = Some(hub);
         }
 
-        // Power the ports, wait until power is good, then look at every port: a device already plugged in changed before we listened.
         for p in 1..=ports {
             self.hub_set_feature(slot, p, PORT_POWER)?;
         }
         self.hc.clock().delay_us(1_000 * (hd.power_good_ms as u32).max(20));
         self.hub_arm(slot)?;
         if let Some(h) = self.devices[slot as usize - 1].as_mut().and_then(|d| d.hub.as_mut()) {
+            // A device already plugged in changed before we listened.
             h.changed = ((1u32 << ports) - 1) << 1;
         }
         Ok(())
     }
 
-    /// Queue the next status-change transfer.
     fn hub_arm(&mut self, slot: u8) -> Result<(), UsbError> {
         let Some(h) = self.device(slot).and_then(|d| d.hub) else { return Err(UsbError::NoDevice) };
         let mps = if cfg!(feature = "canary-hub-mps") {
@@ -145,7 +138,6 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         Ok(())
     }
 
-    /// A status-change transfer finished.
     pub(crate) fn hub_status_done(&mut self, slot: u8, done: Done) {
         let Some(h) = self.device(slot).and_then(|d| d.hub) else { return };
         let mut bits = 0u32;
@@ -167,7 +159,6 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
     }
 
-    /// Every hub with changes, or whose status transfer is no longer armed.
     pub(crate) fn hub_ports(&mut self, reg: &mut Registry<'_>) {
         for slot in 1..=MAX_DEVICES as u8 {
             let Some(h) = self.device(slot).and_then(|d| d.hub) else { continue };
@@ -222,9 +213,8 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             .map(|_| ())
     }
 
-    /// Clear each change bit by the feature that acknowledges it.
     fn hub_ack_changes(&mut self, hub: u8, port: u8, ss: bool, change: u16) {
-        // (change bit, feature). USB 2 and USB 3 share bits 0..=4 and differ above.
+        // USB 2 and USB 3 share bits 0..=4 and differ above.
         let table: &[(u16, u16)] = if ss {
             &[(0, C_PORT_CONNECTION), (3, 19), (4, C_PORT_RESET), (5, C_BH_PORT_RESET), (6, C_PORT_LINK_STATE), (7, C_PORT_CONFIG_ERROR)]
         } else {
@@ -237,7 +227,6 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
     }
 
-    /// One port of a hub changed.
     fn hub_port_event(&mut self, reg: &mut Registry<'_>, hub: u8, port: u8, forced: bool) {
         let Some(hd) = self.device(hub).copied() else { return };
         let ss = hd.speed.is_super();
@@ -310,7 +299,6 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
     }
 
-    /// Reset a hub port and read the speed the device came up at.
     fn hub_reset_port(&mut self, hub: u8, port: u8, ss: bool) -> Result<Speed, UsbError> {
         self.hub_set_feature(hub, port, PORT_RESET)?;
         let deadline = self.hc.clock().now_us() + RESET_TIMEOUT_US;

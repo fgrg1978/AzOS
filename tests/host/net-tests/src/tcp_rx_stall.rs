@@ -1,34 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A bulk TRANSFER INTO this stack by a BSD-style sender (the shape of QEMU's
-//! SLIRP, which is what `tools/dev/ota_send.py` reaches the guest through) while
-//! the application reads slowly, or stops reading for a while and then
-//! catches up: does the receive window reopen by itself when the reader
-//! consumes?
-//!
-//! The receiver under test is the real `tcp.rs`; the sender is a model,
-//! written to the rules that matter for a receive-window stall:
-//!
-//! * it sends only full-sized segments (or the tail of the stream): the BSD
-//!   sender silly-window rule, which is what makes a receiver that opens its
-//!   window by less than one MSS look like a closed one;
-//! * it never sends past the right edge the last ACK advertised;
-//! * when it has data and cannot send, it arms its persist timer (5 s, then
-//!   doubling up to 60 s: `TCPTV_PERSMIN`/`TCPTV_PERSMAX`) and probes with
-//!   the bytes the window allows (one byte at a zero window) when it fires.
-//!   That timer is the ONLY thing that recovers a window update the receiver
-//!   never sent, which is what makes a missed update cost whole seconds.
-//!
-//! The reader is `recv` in 4 KiB reads (`TCP_RECV_MAX_PER_CALL`, what the OTA
-//! task passes) once per `period_ms`, optionally not at all for a while.
-//!
-//! **What this showed (20-10, `tcp-rx-stall`).** The receive-side machine is
-//! sound in every case below, scaled and unscaled: the window reopens on the
-//! very first read after the reader resumes (0 ms, not the 40 ms of a delayed
-//! ACK), a slow reader never needs the sender's persist timer, and when the
-//! reopening ACK is lost the sender's next probe is answered with the open
-//! window. So a zero window that lasts for tens of seconds is a ring nobody
-//! reads, not a window update this stack forgot.
+//! Receive-window stall against a BSD sender (QEMU SLIRP's shape). A window under one MSS looks closed, so the sender sends a full segment or the tail.
+//! Persist is `TCPTV_PERSMIN`/`TCPTV_PERSMAX` (5 s, then doubling to 60 s): the only recovery when a window update was never sent.
 //!
 //! Canary (by hand, reverted): drop `free >= left.saturating_mul(2)` from
 //! `urgent` in `recv_inner` -> the paused-reader case reopens 7 ms late (the
@@ -78,7 +51,6 @@ fn seg(
     s
 }
 
-/// The window-scale shift our SYN-ACK carries (0 when it has no such option).
 fn synack_wscale(p: &[u8]) -> u32 {
     let off = ((p[12] >> 4) as usize) * 4;
     let mut i = 20;
@@ -99,38 +71,27 @@ fn synack_wscale(p: &[u8]) -> u32 {
 
 #[derive(Clone, Copy)]
 struct Reader {
-    /// One read every this many ms while running.
     period_ms: u64,
-    /// Not reading at all in `[from, to)` ms of the run (a starved task).
     pause: Option<(u64, u64)>,
 }
 
-/// Which acknowledgements the wire loses on the way to the sender.
 #[derive(Clone, Copy, PartialEq)]
 enum Loss {
     None,
-    /// Every pure ACK that reopens a window the sender last saw closed and
-    /// acknowledges nothing new -- the window update -- before this ms. A
-    /// probe's answer acknowledges the probed byte and is never lost.
+    /// Pure ACK that reopens a closed window and acks nothing new, before this ms. A probe's answer acks the probed byte and is kept.
     WindowUpdatesUntil(u64),
 }
 
 struct Out {
-    /// Virtual ms until the whole stream was read; `None`: not in the limit.
     done_ms: Option<u64>,
-    /// Probes the sender's persist timer sent.
     probes: u32,
-    /// The ms of each.
     probe_ms: Vec<u64>,
-    /// Times an ACK told the sender the window was (nearly) shut.
     closes: u32,
-    /// ms of the first ACK that reopened the window after the pause ended.
     first_reopen_ms: Option<u64>,
     bytes_read: u64,
     corrupted: bool,
 }
 
-/// The sender model and the wire between it and the stack.
 struct Sim {
     theirs0: u32,
     shift: u32,
@@ -148,8 +109,6 @@ struct Sim {
 }
 
 impl Sim {
-    /// Feed what the stack put on the wire to the sender: its ACK number and
-    /// window. `loss` decides which of them never arrive.
     fn feed(&mut self) {
         for s in wire::sent() {
             let p = &s.payload;
@@ -221,7 +180,6 @@ fn run(wscale: Option<u8>, rd: Reader, loss: Loss, limit_ms: u64) -> Out {
         let ms = sim.ms;
         clint::set_test_time(t0 + ms * TICKS_PER_MS);
 
-        // The application.
         let paused = matches!(rd.pause, Some((a, b)) if ms >= a && ms < b);
         if !paused && ms % rd.period_ms == 0 {
             let n = tcp::recv(idx, &mut buf);
@@ -235,11 +193,10 @@ fn run(wscale: Option<u8>, rd: Reader, loss: Loss, limit_ms: u64) -> Out {
         }
         sim.feed();
 
-        // The stack's own timers (a held ACK's deadline).
+        // A held ACK times out in `tcp_tick`.
         tcp::tcp_tick();
         sim.feed();
 
-        // The sender: whole segments, up to the advertised edge.
         loop {
             let remaining = TOTAL - sim.snd_nxt;
             let len = remaining.min(MSS as u64).min(sim.edge.saturating_sub(sim.snd_nxt));
@@ -251,13 +208,10 @@ fn run(wscale: Option<u8>, rd: Reader, loss: Loss, limit_ms: u64) -> Out {
             deliver(&seg(peer_port, port, seq, ours, flags, 65535, &[], &payload));
             sim.feed();
         }
-        // What the stack could not store was dropped and not acknowledged:
-        // the sender is back at what is acknowledged.
+        // Dropped tail was not stored, so it was not acked. Resume from what was acknowledged.
         if sim.snd_nxt > sim.snd_una + sim.edge.saturating_sub(sim.snd_una) { sim.snd_nxt = sim.snd_una; }
         sim.snd_nxt = sim.snd_nxt.max(sim.snd_una);
 
-        // The persist timer: data to send, nothing in flight, no whole
-        // segment of window.
         let room = sim.edge.saturating_sub(sim.snd_una);
         let rem = TOTAL - sim.snd_una;
         if sim.snd_una == sim.snd_nxt && rem > 0 && room < (MSS as u64).min(rem) {
@@ -287,9 +241,6 @@ fn run(wscale: Option<u8>, rd: Reader, loss: Loss, limit_ms: u64) -> Out {
 
 const ONE_WINDOW_OPTS: [Option<u8>; 2] = [None, Some(0)];
 
-/// A reader slower than the link: every read opens the window, nothing is
-/// ever left to the sender's persist timer, and the transfer takes what the
-/// reader's own pace takes.
 #[test]
 fn a_slow_reader_never_needs_the_senders_persist_timer() {
     for ws in ONE_WINDOW_OPTS {
@@ -306,10 +257,6 @@ fn a_slow_reader_never_needs_the_senders_persist_timer() {
     }
 }
 
-/// A reader that stops for 12 s (longer than the 5 s persist timer, so one
-/// probe is due and is answered with the closed window) and then resumes: the
-/// window reopens on the first read, at once, and the stream finishes in the
-/// time the remaining reads take.
 #[test]
 fn the_window_reopens_on_the_first_read_after_a_pause() {
     for ws in ONE_WINDOW_OPTS {
@@ -329,11 +276,6 @@ fn the_window_reopens_on_the_first_read_after_a_pause() {
     }
 }
 
-/// The reopening ACK is lost (the TX ring full, a frame dropped on the way:
-/// every window update before 14 s is). The reader is running again from 12 s,
-/// the ring is empty, and the only thing that can restart the sender is its
-/// persist probe, whose answer must carry the open window: the stream resumes
-/// at the first probe after 12 s, and from then on the updates get through.
 #[test]
 fn a_probe_restarts_a_sender_whose_window_update_was_lost() {
     for ws in ONE_WINDOW_OPTS {
@@ -342,7 +284,6 @@ fn a_probe_restarts_a_sender_whose_window_update_was_lost() {
         assert!(!r.corrupted, "wscale {ws:?}: stream corrupted");
         let done = r.done_ms.unwrap_or_else(|| panic!("wscale {ws:?}: stalled at {} of {TOTAL} bytes", r.bytes_read));
         println!("[tcp_rx_stall] lost window updates, wscale {ws:?}: done {done} ms, probes at {:?}", r.probe_ms);
-        // The probe that restarted it is the first after the reader resumed.
         let restart = *r.probe_ms.iter().find(|&&t| t >= 12_000)
             .unwrap_or_else(|| panic!("wscale {ws:?}: no probe after the pause, yet done at {done} ms"));
         assert!(done >= restart && done <= restart + (TOTAL / READ as u64) + 20,

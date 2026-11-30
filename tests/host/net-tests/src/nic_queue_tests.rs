@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A NIC queue taken from the stack by a ring-3 program
-//! (`crates/net/stack/src/nic_queue.rs`): who may take one, and that the stack
-//! does not see a taken one.
-//!
-//! **The real `nic_queue.rs` and `ip.rs` are in the loop.** The interfaces are
-//! the real registry's and the route to the link peer is the real route
-//! lookup; the receive pass's turn is `nic_queue::pass` driven with a scripted
-//! NIC (`reap_rx`'s shape). The kernel's own receive loop (`lib.rs`) that
-//! calls `pass` before its stack dispatch is not compiled here; it is the
-//! `nicq` QEMU row's.
+//! The kernel receive loop that calls `pass` is not compiled here.
 
 use crate::NET_SERIAL as SERIAL;
 use crate::{ip, nic_queue};
@@ -23,11 +14,8 @@ const IP_B: [u8; 4] = [192, 168, 7, 2];
 const COMPANION_ON_B: [u8; 4] = [192, 168, 7, 50];
 const COMPANION_ON_A: [u8; 4] = [10, 1, 0, 50];
 
-/// Frames the sink got: (interface, frame, stamp).
 static SUNK: Mutex<Vec<(u8, Vec<u8>, u64)>> = Mutex::new(Vec::new());
-/// Interfaces the sink's end was rung for.
 static ENDED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-/// The link peer the hook answers.
 static PEER: Mutex<Option<[u8; 4]>> = Mutex::new(None);
 
 fn sink(ifindex: u8, frame: &[u8], stamp: u64) {
@@ -53,8 +41,6 @@ impl Drop for Session {
     }
 }
 
-/// eth0 (index 1) `10.1.0.2/24` and eth1 (index 2) `192.168.7.2/24`, the hooks
-/// installed, no link peer.
 fn begin() -> Session {
     let g = Session { _g: SERIAL.lock().unwrap_or_else(|e| e.into_inner()) };
     azos_drv_irqchip::clint::set_test_time(70_000);
@@ -71,7 +57,6 @@ fn begin() -> Session {
     g
 }
 
-/// The NIC-queue refusal records written since `first`.
 fn refusals(first: u64) -> Vec<azos_decision::Record> {
     let mut v = Vec::new();
     azos_decision::for_each(|r| {
@@ -82,8 +67,7 @@ fn refusals(first: u64) -> Vec<azos_decision::Record> {
     v
 }
 
-/// A scripted NIC: hands out `frames` in batches of at most `batch`, the way
-/// `NetQueue::reap_rx` does, and counts its calls.
+/// Hands out frames in batches of at most `batch`, the way `NetQueue::reap_rx` does.
 struct Nic {
     frames: Vec<Vec<u8>>,
     batch: usize,
@@ -105,11 +89,6 @@ impl Nic {
     }
 }
 
-// ── Who may take a queue ────────────────────────────────────────────────────
-
-/// **Discriminates.** The pure rule: a queue needs an interface with a NIC
-/// and must exist; the primary interface and the link peer's egress are
-/// refused whatever else holds; a queue already held is busy.
 #[test]
 fn the_verdict_refuses_the_primary_the_link_path_a_missing_queue_and_a_held_one() {
     assert_eq!(nic_queue::verdict(2, 0, true, false, None), Ok(()));
@@ -121,9 +100,6 @@ fn the_verdict_refuses_the_primary_the_link_path_a_missing_queue_and_a_held_one(
     assert_eq!(nic_queue::verdict(2, 0, true, true, None), Err(Refusal::Taken));
 }
 
-/// **Discriminates.** eth1 is taken and answers its MAC; a second take is busy
-/// until it is given back; eth0, the primary interface, is refused and the
-/// refusal recorded with the task, the interface, the queue and why.
 /// Canary: drop the `PRIMARY_IF` arm of `verdict` and eth0 is handed over.
 #[test]
 fn eth1_is_taken_once_and_the_primary_interface_is_refused_and_recorded() {
@@ -146,10 +122,7 @@ fn eth1_is_taken_once_and_the_primary_interface_is_refused_and_recorded() {
     assert_eq!(nic_queue::take(8, 2, 0), Ok(MAC_B), "given back, it can be taken again");
 }
 
-/// **Discriminates.** With the link peer on eth1's subnet, the route to it
-/// leaves by eth1, so eth1 is refused (the e-stop arrives on that path) and
-/// recorded; with the peer on eth0's subnet, eth1 is free. Canary: drop the
-/// `LinkPath` arm, or ask the hook for nothing, and the first take succeeds.
+/// Canary: drop the `LinkPath` arm, or ask the hook for nothing, and the first take succeeds.
 #[test]
 fn the_interface_the_link_peer_is_reached_by_is_never_handed_over() {
     let _s = begin();
@@ -165,13 +138,7 @@ fn the_interface_the_link_peer_is_reached_by_is_never_handed_over() {
     assert_eq!(nic_queue::take(9, 2, 0), Ok(MAC_B), "the link leaves by eth0: eth1 may go");
 }
 
-// ── The stack does not see a taken queue ────────────────────────────────────
-
-/// **Discriminates.** While eth1 is taken, its turn of the receive pass drains
-/// the NIC into the sink, every frame with a stamp, in batches up to the
-/// budget, and rings the sink's end once; the stack's own drain is not asked
-/// for it (`pass` answers `Some`). eth0, not taken, is left to the stack
-/// (`None`) and its NIC is not touched. Canary `nic-queue-blind-canary`:
+/// Canary `nic-queue-blind-canary`:
 /// `pass` ignores the take, answers `None` for eth1 too, and this fails (the
 /// stack would get eth1's frames).
 #[test]
@@ -194,9 +161,6 @@ fn a_taken_queue_goes_to_the_sink_and_the_stack_sees_none_of_it() {
     assert!(nic_queue::stack_may_send(1));
 }
 
-/// **Discriminates.** The pass is bounded by its budget like the stack's
-/// drain: a flood on a taken queue leaves frames for the next pass, and the
-/// count says the budget ran out.
 #[test]
 fn a_taken_queue_is_drained_within_the_budget() {
     let _s = begin();

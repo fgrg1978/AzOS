@@ -1,23 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Intel igc (Kconfig `DRV_IGC`): I225/I226 2.5 GbE, and QEMU's `-device igb`
-//! (an 82576). Ids are in `hwbus.ids`. The wire format is e1000e's advanced
-//! descriptors; rings and bring-up are [`crate::pci_nic`], a second static
-//! copy so both drivers can be in one image.
-//!
-//! Queue registers are per-queue (`RDBAL` at `0xc000`, `TDBAL` at `0xe000`).
-//! [`family`] is the rest that differs: the I225 interrupt block is `0x1500`
-//! and its PHY is MDIO address 0; the 82576 kept e1000e's block at `0xc0` and
-//! answers at PHY 1. Receive write-back matches e1000e's extended format
-//! (header buffer 0, so a posted descriptor's bit 0 is not `DD`). Transmit is
-//! advanced (`DTYP` = 3, length again in `PAYLEN`); `DD` is bit 32 of the
-//! second word. `STATUS` bit 22 is 2.5 Gb/s. Reset is `CTRL.RST` after
-//! disabling PCIe master requests — not `CTRL.DEV_RST` (bit 29, the 82580) —
-//! then MDIC restarts auto-negotiation or the link stays down.
-//!
-//! Not here: `SW_FW_SYNC` around PHY access, advertisement (reset defaults,
-//! including 2.5G), `PBA`, flow control, I225 A errata, EEE, extra queues,
-//! offloads, MSI-X. A blank NVM has no station address and is refused.
+//! Intel igc (`DRV_IGC`): I225/I226 and QEMU's 82576 `igb`. Rings and bring-up are a second [`crate::pci_nic`], so both drivers can be in one image.
+//! Reset is `CTRL.RST` after disabling PCIe master requests, not `CTRL.DEV_RST` (bit 29, the 82580).
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("igc descriptors are little-endian words read as native u64s");
@@ -68,7 +52,6 @@ pub const fn srrctl(buf: usize) -> u32 {
 }
 
 /// Linux's thresholds with `WTHRESH` left 0, so a descriptor is written back as soon as it is done.
-/// Receive: `PTHRESH` 8, `HTHRESH` 8. Transmit: `PTHRESH` 8, `HTHRESH` 1.
 pub const RXDCTL_RUN: u32 = 8 | (8 << 8) | crate::e1000e::XDCTL_QUEUE_ENABLE;
 pub const TXDCTL_RUN: u32 = 8 | (1 << 8) | crate::e1000e::XDCTL_QUEUE_ENABLE;
 
@@ -101,7 +84,6 @@ pub const I225_DEVICE_IDS: [u16; 14] = [
 /// QEMU `-device igb`: an 82576 (`E1000_DEV_ID_82576`).
 pub const IGB_QEMU_DEVICE_ID: u16 = 0x10c9;
 
-/// Family of a vendor-8086 device id. `None` for an id this driver does not drive.
 pub const fn model_for(device: u16) -> Option<Model> {
     if device == IGB_QEMU_DEVICE_ID {
         return Some(Model::Igb);
@@ -116,16 +98,13 @@ pub const fn model_for(device: u16) -> Option<Model> {
     None
 }
 
-/// What the two families do not share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Family {
-    /// The interrupt registers.
     pub irq: crate::pci_nic::IrqRegs,
     /// The internal PHY's address on the MDIO bus (`MDIC.PHYADD`).
     pub phy_addr: u32,
 }
 
-/// Per-family interrupt block and PHY address.
 /// The I225 block is 0x1500; those offsets on an 82576 mask nothing (`E1000_GPIE` starts at 0x1514).
 /// The I225 PHY is address 0. The 82576's is 1, the only address QEMU answers.
 pub const fn family(model: Model) -> Family {
@@ -150,7 +129,6 @@ pub const MII_CR_RESTART_AUTO_NEG: u16 = 0x0200;
 pub const MII_CR_POWER_DOWN: u16 = 0x0800;
 pub const MII_CR_AUTO_NEG_EN: u16 = 0x1000;
 
-/// `MDIC` command: `op` on register `reg` of PHY `phy`, with `data` for a write.
 pub const fn mdic(op: u32, phy: u32, reg: u32, data: u16) -> u32 {
     op | (phy & 0x1f) << MDIC_PHY_SHIFT | (reg & 0x1f) << MDIC_REG_SHIFT | data as u32
 }
@@ -177,7 +155,6 @@ pub const ADVTXD_DCMD_EOP: u32 = 1 << 24;
 pub const ADVTXD_DCMD_IFCS: u32 = 1 << 25;
 pub const ADVTXD_DCMD_RS: u32 = 1 << 27;
 pub const ADVTXD_DCMD_DEXT: u32 = 1 << 29;
-/// `olinfo_status.PAYLEN` starts at bit 14.
 pub const ADVTXD_PAYLEN_SHIFT: u32 = 14;
 
 /// One whole frame: EOP, controller FCS, status write-back.
@@ -199,7 +176,6 @@ pub const fn tx_done(hi: u64) -> bool {
     crate::e1000e::tx_done(hi)
 }
 
-/// Link from `STATUS`: 10, 100, 1000 or 2500 Mb/s.
 pub const fn link_from_status(status: u32) -> Link {
     if status & STATUS_LU == 0 {
         return Link { up: false, mbps: 0 };
@@ -214,7 +190,6 @@ pub const fn link_from_status(status: u32) -> Link {
     Link { up: true, mbps }
 }
 
-/// igc's register map, descriptors and link decoding for [`crate::pci_nic`].
 pub struct IgcWire;
 
 impl crate::pci_nic::Wire for IgcWire {
@@ -274,10 +249,8 @@ mod device {
 
     const _: () = assert!(crate::e1000e::BUF_SIZE % (1 << SRRCTL_BSIZEPKT_SHIFT) == 0);
 
-    /// How long reset waits for PCIe master requests to drain.
     const MASTER_DISABLE_WAIT_US: u64 = 100_000;
 
-    /// How long one MDIC command may take.
     const MDIC_WAIT_US: u64 = 100_000;
 
     /// One MDIC command. The register once `READY`, or `None` on timeout or a PHY error.
@@ -316,9 +289,7 @@ mod device {
             family(model).irq
         }
 
-        /// Disable PCIe masters, mask, stop both engines, drain DMA, then `CTRL.RST` (self-clearing).
         /// A master that stays busy or a bit that does not clear is reported and not fatal: a controller still in reset reads all ones and is refused for want of a MAC.
-        /// Then the PHY is powered up and auto-negotiation restarted.
         fn reset(r: &Regs<Self>, info: &FunctionInfo, model: Model) -> Result<(), NicError> {
             r.wr(REG_CTRL, r.rd(REG_CTRL) | CTRL_GIO_MASTER_DISABLE);
             if !wait_for(MASTER_DISABLE_WAIT_US, || r.rd(REG_STATUS) & STATUS_GIO_MASTER_ENABLE == 0) {
@@ -330,7 +301,6 @@ mod device {
             }
             r.after_reset();
             r.link_setup();
-            // A driver owns the controller: the manageability firmware stands off.
             r.wr(REG_CTRL_EXT, r.rd(REG_CTRL_EXT) | CTRL_EXT_DRV_LOAD);
             let phy = family(model).phy_addr;
             if !phy_autoneg(r, phy) {
@@ -359,7 +329,6 @@ mod device {
         }
     }
 
-    /// Bring up the igc function `info` (see [`Nic::init_pci`]).
     pub fn init_pci<C, R>(
         cfg: &mut C,
         info: &FunctionInfo,
@@ -373,23 +342,19 @@ mod device {
         NIC.init_pci(cfg, info, window, route, &MEM)
     }
 
-    /// `true` when `token` is this NIC's vector (see [`Nic::msi_irq`]).
     #[inline]
     pub fn msi_irq(token: u32) -> bool {
         NIC.msi_irq(token)
     }
 
-    /// `true` once the NIC's MSI is programmed.
     pub fn irq_driven() -> bool {
         NIC.irq_driven()
     }
 
-    /// Receive interrupts taken so far.
     pub fn rx_irq_count() -> u32 {
         NIC.rx_irq_count()
     }
 
-    /// `NetQueue` over the shared NIC.
     pub struct IgcNetQueue;
 
     impl NetQueue for IgcNetQueue {

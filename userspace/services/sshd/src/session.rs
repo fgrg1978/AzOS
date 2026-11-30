@@ -1,57 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What runs behind the session channel: a command, or a prompt that runs
-//! one command per line.
-//!
-//! Pure: the process side is a [`Runner`] (`main.rs` implements it over
-//! `SYS_SPAWN_EX` and two pipes; `tests/host/sshd-tests` over a script).
-//! The line editing, echo, history, `^C` and `^D` are the terminal server's
-//! line discipline (`userspace/services/termd/src/disc.rs`), the same code
-//! that serves the console, fed with the bytes of the channel.
-//!
-//! A command is one image of the volume (an applet of `TOOLBOX.ELF`, or
-//! `/fat/NAME.ELF` if the server's row may start it) started with the channel as its stdio: its stdout and
-//! stderr are one pipe read here and sent on the channel, its stdin a pipe
-//! fed from the bytes the client sends. What `SH.ELF` adds (pipelines,
-//! redirections, variables, builtins, jobs) is not here: the shell is a client
-//! of the Terminal object served on the console, and a session does not own
-//! the console. A line that asks for any of it is refused with a message that
-//! says so, not run as something else.
-//!
-//! With a pty (`pty-req`) the channel is a terminal: typed bytes are echoed
-//! and line-edited, `^C` stops the command, `^D` on an empty line ends its
-//! input, and `\n` in the output is sent as `\r\n`. Without one the bytes
-//! pass through as they are.
+//! A command, or a prompt that runs one command per line. Pipelines, redirections, variables and jobs are refused, not run as something else: a session does not own the console.
+//! With a pty the channel is a terminal (`^C` stops the command, `^D` on an empty line ends its input, `\n` is sent as `\r\n`). Without one, bytes pass through.
 
 use crate::disc::{Discipline, Event as DEvent};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-/// The prompt of an interactive session.
 pub const PROMPT: &[u8] = b"azos-ssh$ ";
 /// Output held for the channel before the command is made to wait.
 pub const OUT_HIGH: usize = 32 * 1024;
 /// How long a stop request has before `^C` forces the command, in ms.
 pub const GRACE_MS: u64 = 300;
-/// The most arguments of a command.
 pub const MAX_ARGS: usize = 15;
 
 /// What reading the command's output came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Read {
-    /// This many bytes were read.
     Data(usize),
-    /// Nothing yet.
     Empty,
     /// The command closed its output.
     Eof,
 }
 
-/// The process side of a session.
 pub trait Runner {
-    /// Start the command `argv` for the user `user` (the login name the client
-    /// authenticated as) with stdin and stdout/stderr pipes. `Err` is the
-    /// message for the client (not found, not permitted, no pipe).
+    /// Start `argv` for the login name `user`, with stdin and stdout/stderr pipes.
+    /// `Err` is the message for the client (not found, not permitted, no pipe).
     fn spawn(&mut self, argv: &[Vec<u8>], user: &[u8]) -> Result<(), &'static str>;
     /// Write to the command's stdin without blocking; the bytes taken.
     fn write_stdin(&mut self, data: &[u8]) -> usize;
@@ -68,7 +42,6 @@ pub trait Runner {
 enum State {
     /// Nothing started: waiting for `shell` or `exec`.
     Idle,
-    /// At the prompt (interactive).
     Prompt,
     /// A command runs. `interactive` returns to the prompt after it.
     Running { interactive: bool, stdin_open: bool, stop_at: Option<u64>, forced: bool, status: Option<i32> },
@@ -76,13 +49,11 @@ enum State {
     Done(u32),
 }
 
-/// One session.
 pub struct Session<R: Runner> {
     runner: R,
     /// The login name the client authenticated as, handed to every command.
     user: Vec<u8>,
-    /// On the heap: the discipline holds the history and the type-ahead (about
-    /// 10 KiB), and a ring-3 stack is 16 KiB.
+    /// On the heap: the discipline holds the history and the type-ahead (about 10 KiB), and a ring-3 stack is 16 KiB.
     disc: Box<Discipline>,
     state: State,
     pty: bool,
@@ -96,7 +67,6 @@ pub struct Session<R: Runner> {
     cmd_eof: bool,
 }
 
-/// Why a command line cannot run.
 fn parse(line: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
     let mut args: Vec<Vec<u8>> = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
@@ -210,7 +180,6 @@ impl<R: Runner> Session<R> {
         }
     }
 
-    /// Bytes the client sent.
     pub fn on_data(&mut self, bytes: &[u8], now_ms: u64) {
         match &self.state {
             State::Idle | State::Done(_) => {}
@@ -229,7 +198,6 @@ impl<R: Runner> Session<R> {
         }
     }
 
-    /// The client sent EOF on the channel.
     pub fn on_eof(&mut self, now_ms: u64) {
         self.client_eof = true;
         if matches!(self.state, State::Prompt) {
@@ -244,7 +212,6 @@ impl<R: Runner> Session<R> {
         }
     }
 
-    /// Bytes ready for the channel.
     pub fn output(&self) -> &[u8] {
         &self.out
     }
@@ -262,12 +229,10 @@ impl<R: Runner> Session<R> {
         }
     }
 
-    /// Move the session on: feed the command's stdin, read its output, notice
-    /// its exit. Returns whether anything moved.
+    /// Feed stdin, read output, notice exit. Returns whether anything moved.
     pub fn pump(&mut self, now_ms: u64) -> bool {
         let mut moved = false;
         if let State::Running { .. } = &self.state {
-            // Stdin.
             if !self.stdin.is_empty() {
                 let n = self.runner.write_stdin(&self.stdin);
                 if n > 0 {
@@ -284,7 +249,6 @@ impl<R: Runner> Session<R> {
                     }
                 }
             }
-            // Output, while the channel is not backed up.
             let mut buf = [0u8; 1024];
             while self.out.len() < OUT_HIGH {
                 match self.runner.read_output(&mut buf) {
@@ -295,23 +259,20 @@ impl<R: Runner> Session<R> {
                     Read::Empty | Read::Eof => break,
                 }
             }
-            // The stop that waited out its grace.
             if let State::Running { stop_at: Some(t), forced, .. } = &mut self.state {
                 if !*forced && now_ms.saturating_sub(*t) >= GRACE_MS {
                     *forced = true;
                     self.runner.stop(true);
                 }
             }
-            // Exit.
             if let State::Running { status, .. } = &mut self.state {
                 if status.is_none() {
                     *status = self.runner.exit_status();
                 }
             }
             let ended = matches!(self.state, State::Running { status: Some(_), .. });
-            // What the command wrote is read before it is over: a command that
-            // exits leaves its output in the pipe. (Not to the pipe's end: a
-            // child of the command may hold it open.)
+            // Read what the command wrote before it is over: exit leaves output in the pipe.
+            // Not to the pipe's end: a child of the command may hold it open.
             if ended {
                 let mut drained = false;
                 while self.out.len() < OUT_HIGH {
@@ -331,8 +292,6 @@ impl<R: Runner> Session<R> {
         }
         moved
     }
-
-    // ── internals ───────────────────────────────────────────────────────────
 
     fn command_over(&mut self, now_ms: u64) {
         let State::Running { interactive, status, .. } = self.state else { return };
@@ -384,7 +343,6 @@ impl<R: Runner> Session<R> {
         self.flush_disc();
     }
 
-    /// Start `line` as a command.
     fn start(&mut self, line: &[u8], now_ms: u64, interactive: bool) -> Result<(), (&'static str, u32)> {
         let _ = now_ms;
         let args = parse(line).map_err(|m| (m, 2))?;
@@ -405,15 +363,13 @@ impl<R: Runner> Session<R> {
         Ok(())
     }
 
-    /// The prompt's bytes: complete lines run.
     fn drain_prompt(&mut self, now_ms: u64) {
         loop {
             let ev = self.disc.step();
             self.flush_disc();
             match ev {
                 None => {
-                    // Everything the client typed has run: if it is done
-                    // typing, so is the session.
+                    // Everything the client typed has run. If the client is done typing, so is the session.
                     if self.client_eof && matches!(self.state, State::Prompt) {
                         self.state = State::Done(0);
                     }
@@ -439,7 +395,7 @@ impl<R: Runner> Session<R> {
         }
     }
 
-    /// Handle one line at the prompt. True if the state changed.
+    /// True when the line changed the state.
     fn line(&mut self, line: &[u8], now_ms: u64) -> bool {
         let words = match parse(line) {
             Ok(w) => w,
@@ -475,8 +431,6 @@ impl<R: Runner> Session<R> {
         }
     }
 
-    /// Bytes typed while a command runs on a terminal: its lines (to its
-    /// stdin), `^C` (stop it), `^D` on an empty line (end of its input).
     fn drain_running(&mut self, now_ms: u64) {
         loop {
             let ev = self.disc.step();

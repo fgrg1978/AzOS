@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests of the azvol on-disk format and its read/write engine
-//! (`crates/fs/src/azvol/`), pulled whole with `#[path]` and driven over
-//! an in-memory device that can replay a power cut: the writes since the
-//! last `flush` land in any subset, any of them torn at a sector boundary.
-//!
-//! Wired into the suite by `mod azvol_format;` in `src/lib.rs`.
+//! Writes since the last flush land in any subset, any of them torn at a sector boundary.
 
 #![cfg(test)]
 
@@ -20,8 +15,6 @@ use std::collections::BTreeMap;
 
 const SECTOR: usize = 512;
 
-// ── the device ─────────────────────────────────────────────────────
-
 #[derive(Clone)]
 enum Op {
     /// One block written (multi-block writes are logged block by block).
@@ -33,7 +26,6 @@ enum Op {
 struct MemDev {
     img: Vec<u8>,
     log: Vec<Op>,
-    /// Fail every call from the `n`-th write on (`None` = never).
     fail_after_writes: Option<usize>,
     writes: usize,
 }
@@ -89,7 +81,6 @@ impl BlkUnit for MemDev {
 
 block_dev_of_units!(MemDev);
 
-/// How a block written but not yet covered by a flush looks after the cut.
 #[derive(Clone, Copy)]
 enum Fate {
     Lost,
@@ -98,9 +89,7 @@ enum Fate {
     Torn(usize),
 }
 
-/// The disk after a power cut at `cut` (the log index of the first op that
-/// did not happen): everything up to the last flush barrier before it is
-/// durable, the writes after that barrier get their `fate`.
+/// `cut` is the first op that did not happen. Writes after the last flush before it take `fate`.
 fn crash_image(base: &[u8], log: &[Op], cut: usize, fate: &dyn Fn(usize) -> Fate) -> Vec<u8> {
     let mut img = base.to_vec();
     let barrier = log[..cut].iter().rposition(|o| matches!(o, Op::Flush)).map_or(0, |i| i + 1);
@@ -120,8 +109,6 @@ fn crash_image(base: &[u8], log: &[Op], cut: usize, fate: &dyn Fn(usize) -> Fate
     }
     img
 }
-
-// ── helpers ────────────────────────────────────────────────────────
 
 fn opts(blocks: Option<u64>) -> FormatOptions<'static> {
     FormatOptions { block_count: blocks, label: b"testvol", uuid: [7; 16], time_ns: 1_000 }
@@ -191,8 +178,6 @@ fn assert_clean(v: &mut Volume<MemDev>) {
     assert!(r.is_clean(), "check found {:?}", r.problems);
 }
 
-// ── checksum, geometry, superblock ──────────────────────────────
-
 #[test]
 fn crc32c_known_vectors() {
     use azvol::crc32c::{crc32c, crc32c_update};
@@ -213,10 +198,10 @@ fn geometry_follows_the_block_count() {
     assert_eq!((g.bitmap_start, g.bitmap_blocks), (128, 1));
     assert_eq!((g.csum_start, g.csum_blocks), (129, 4));
     assert_eq!(g.data_start, 133);
-    // one bitmap block and one checksum block: data starts at 130
+    // One bitmap block and one checksum block, so data starts at 130.
     assert_eq!(layout::Geometry::new(146).unwrap().data_start, 130);
     assert!(layout::Geometry::new(145).is_none());
-    // a bitmap block holds 32736 bits
+    // A bitmap block holds 32736 bits.
     assert_eq!(layout::Geometry::new(32737 + 200).unwrap().bitmap_blocks, 2);
 }
 
@@ -265,7 +250,6 @@ fn a_blank_device_is_not_a_volume() {
 fn unknown_features_and_a_key_slot_without_its_geometry_are_refused() {
     let v = fresh(4096);
     let img = v.into_device().img;
-    // find the newest copy (generation 2 lives in slot 0)
     let patch = |f: &dyn Fn(&mut [u8])| -> Vec<u8> {
         let mut img = img.clone();
         for s in SB_SLOTS {
@@ -284,13 +268,10 @@ fn unknown_features_and_a_key_slot_without_its_geometry_are_refused() {
     assert_eq!(Volume::mount(MemDev::from_image(keyed)).err(), Some(Error::NoSuperblock));
     let geo = patch(&|b| layout::wr64(b, sbo::DATA_START, 134));
     assert_eq!(Volume::mount(MemDev::from_image(geo)).err(), Some(Error::NoSuperblock));
-    // and the decoder says why
     let mut blk = vec![0u8; BLOCK_SIZE];
     blk.copy_from_slice(&patch(&|b| layout::wr32(b, sbo::KEY_ALG, 2))[..BLOCK_SIZE]);
     assert_eq!(layout::Superblock::decode(&blk).err(), Some(Error::Unsupported("key algorithm")));
 }
-
-// ── create, write, read back ───────────────────────────────────────
 
 #[test]
 fn create_write_read_back_across_sizes() {
@@ -319,7 +300,6 @@ fn unaligned_overwrite_append_and_short_read() {
     let f = put(&mut v, 1, "f", &pattern(1, 10_000));
     v.commit().unwrap();
     let mut model = pattern(1, 10_000);
-    // overwrite across a block boundary, then append, then overwrite again
     for (off, len, seed) in [(4090usize, 20usize, 2u64), (10_000, 7000, 3), (3, 17_000, 4), (16_990, 9, 5)] {
         let d = pattern(seed, len);
         assert_eq!(v.write(f, off as u64, &d).unwrap(), len);
@@ -333,7 +313,6 @@ fn unaligned_overwrite_append_and_short_read() {
     let mut v = remount(v);
     let f = v.lookup_path(b"/f").unwrap();
     assert_eq!(read_all(&mut v, f), model);
-    // a read past the end is short, at the end empty
     let mut b = [0u8; 100];
     assert_eq!(v.read(f, model.len() as u64 - 10, &mut b).unwrap(), 10);
     assert_eq!(v.read(f, model.len() as u64, &mut b).unwrap(), 0);
@@ -366,8 +345,6 @@ fn truncate_shrinks_zeroes_the_tail_and_grows_with_zeros() {
     v.truncate(f, 5000).unwrap();
     assert_eq!(read_all(&mut v, f), pattern(9, 20_000)[..5000].to_vec());
     v.commit().unwrap();
-    // grow again: the bytes between 5000 and the new size are zeros, not
-    // the old tail of the block
     v.truncate(f, 12_000).unwrap();
     let all = read_all(&mut v, f);
     assert_eq!(&all[..5000], &pattern(9, 20_000)[..5000]);
@@ -399,7 +376,7 @@ fn directories_nest_grow_and_refuse_bad_names() {
     }
     assert_eq!(v.create(1, &[b'x'; 256], Kind::File, 0).err(), Some(Error::NameInvalid));
     v.create(1, &[b'y'; 255], Kind::File, 0).unwrap();
-    // 600 entries: the directory spans several blocks
+    // 600 entries, so the directory spans several blocks.
     let big = v.create(1, b"big", Kind::Dir, 0o755).unwrap();
     for i in 0..600 {
         put(&mut v, big, &format!("entry-with-a-longish-name-{i:05}"), format!("{i}").as_bytes());
@@ -412,7 +389,6 @@ fn directories_nest_grow_and_refuse_bad_names() {
         assert_eq!(read_all(&mut v, ino), format!("{i}").as_bytes());
     }
     assert_eq!(v.readdir(big).unwrap().len(), 600);
-    // remove two thirds and add some back: freed record slots are reused
     for i in 0..600 {
         if i % 3 != 0 {
             v.unlink(big, format!("entry-with-a-longish-name-{i:05}").as_bytes()).unwrap();
@@ -441,7 +417,6 @@ fn unlink_rules_and_inode_reuse() {
     v.unlink(1, b"d").unwrap();
     v.commit().unwrap();
     assert_clean(&mut v);
-    // the newest freed slot is handed out first, with a new igen
     let again = v.create(1, b"g", Kind::File, 0o600).unwrap();
     assert_eq!(again, d, "free list is LIFO: d was freed last");
     let next = v.create(1, b"h", Kind::File, 0o600).unwrap();
@@ -469,15 +444,12 @@ fn unlink_returns_every_block() {
     }
     v.unlink(1, b"d").unwrap();
     v.commit().unwrap();
-    // the inode table and root directory grew by a block or two; the data
-    // and the trees are all back
+    // The inode table and root directory grew by a block or two. The data and the trees are all back.
     let st = v.statfs();
     assert!(st.blocks_used <= base + 3, "used {} base {}", st.blocks_used, base);
     assert_eq!(st.blocks_pending_free, 0);
     assert_clean(&mut v);
 }
-
-// ── copy on write ──────────────────────────────────────────────────
 
 #[test]
 fn a_committed_block_is_never_overwritten() {
@@ -485,15 +457,12 @@ fn a_committed_block_is_never_overwritten() {
     let f = put(&mut v, 1, "f", &pattern(1, 64 * 1024));
     v.commit().unwrap();
     let snapshot = v.device().img.clone();
-    // rewrite every block and add more, without committing
     v.write(f, 0, &pattern(2, 96 * 1024)).unwrap();
     let after = v.into_device().img;
-    // the uncommitted state is invisible: mounting the device as it is now
-    // shows the committed file
+    // The uncommitted state is invisible. Mounting the device shows the committed file.
     let mut m = Volume::mount(MemDev::from_image(after.clone())).unwrap();
     let f = m.lookup_path(b"/f").unwrap();
     assert_eq!(read_all(&mut m, f), pattern(1, 64 * 1024));
-    // and none of the committed data blocks changed
     let g = layout::Geometry::new(4096).unwrap();
     let mut changed = 0;
     for b in g.data_start..4096 {
@@ -517,8 +486,7 @@ fn blocks_of_the_open_transaction_are_rewritten_in_place() {
         v.write(f, 1000, &pattern(round + 100, 30_000)).unwrap();
     }
     assert_eq!(v.statfs().blocks_used, used, "rewrites inside one transaction allocated");
-    // after the commit the same rewrite is copy on write, and the old
-    // blocks are only reusable once the commit is durable
+    // After the commit the same rewrite is copy on write. The old blocks are reusable only once the commit is durable.
     v.commit().unwrap();
     let base = v.statfs().blocks_used;
     v.write(f, 0, &pattern(77, 256 * 1024)).unwrap();
@@ -530,10 +498,6 @@ fn blocks_of_the_open_transaction_are_rewritten_in_place() {
     assert_clean(&mut v);
 }
 
-// ── checksums ──────────────────────────────────────────────────────
-
-/// Disk block holding the first data block of a file: found by scanning the
-/// image for the file's distinctive content.
 fn find_block(img: &[u8], needle: &[u8]) -> u64 {
     let g = layout::Geometry::new((img.len() / BLOCK_SIZE) as u64).unwrap();
     (g.data_start..(img.len() / BLOCK_SIZE) as u64)
@@ -554,11 +518,9 @@ fn a_flipped_data_byte_is_an_error_not_wrong_data() {
     let f = v.lookup_path(b"/f").unwrap();
     let mut buf = vec![0u8; 4 * BLOCK_SIZE];
     assert_eq!(v.read(f, 0, &mut buf).err(), Some(Error::Checksum(b)));
-    // the other blocks of the file still read
     let mut one = vec![0u8; BLOCK_SIZE];
     assert_eq!(v.read(f, BLOCK_SIZE as u64, &mut one).unwrap(), BLOCK_SIZE);
     assert_eq!(&one[..], &data[BLOCK_SIZE..2 * BLOCK_SIZE]);
-    // the scrub finds it
     let r = v.check(true).unwrap();
     assert!(r.problems.iter().any(|p| p.what == "data block fails its checksum"), "{:?}", r.problems);
 }
@@ -586,7 +548,6 @@ fn a_damaged_directory_or_inode_table_block_is_refused() {
     v.commit().unwrap();
     let img = v.into_device().img;
     let g = layout::Geometry::new(4096).unwrap();
-    // the root directory block is the one that holds the name
     let needle = b"marker-file-name";
     let dir_blk = (g.data_start..4096u64)
         .find(|&b| img[b as usize * BLOCK_SIZE..][..BLOCK_SIZE].windows(needle.len()).any(|w| w == needle))
@@ -595,7 +556,7 @@ fn a_damaged_directory_or_inode_table_block_is_refused() {
     bad[dir_blk as usize * BLOCK_SIZE + 40] ^= 0x40;
     let mut v = Volume::mount(MemDev::from_image(bad)).unwrap();
     assert!(matches!(v.lookup(1, needle), Err(Error::Checksum(_))));
-    // the inode table block holds the root's record (inode 1 at +256, kind 2)
+    // The inode table block holds the root's record (inode 1 at +256, kind 2).
     let tbl = (g.data_start..4096u64)
         .rev()
         .find(|&b| {
@@ -611,7 +572,7 @@ fn a_damaged_directory_or_inode_table_block_is_refused() {
 #[test]
 fn a_damaged_tree_node_is_detected_when_the_inode_loads() {
     let mut v = fresh(16384);
-    // two files appended alternately: one block extents, interleaved on disk
+    // Appended alternately, so each file is one-block extents interleaved on disk.
     let a = v.create(1, b"a", Kind::File, 0o644).unwrap();
     let b = v.create(1, b"b", Kind::File, 0o644).unwrap();
     for i in 0..40u64 {
@@ -622,7 +583,6 @@ fn a_damaged_tree_node_is_detected_when_the_inode_loads() {
     let st = v.stat(a).unwrap();
     assert_eq!((st.extents, st.tree_nodes), (40, 1));
     let img = v.into_device().img;
-    // the node is the block whose first word is the node magic
     let magic = 0x4E58_5A41u32.to_le_bytes();
     let nodes: Vec<u64> = (133..16384u64).filter(|&b| img[b as usize * BLOCK_SIZE..][..4] == magic).collect();
     assert_eq!(nodes.len(), 2, "one node per file");
@@ -635,8 +595,6 @@ fn a_damaged_tree_node_is_detected_when_the_inode_loads() {
 
 #[test]
 fn an_index_entry_pointing_at_another_files_node_is_refused() {
-    // Both nodes are intact and checksum-clean; the record of file b is made
-    // to name file a's node (a stale or misdirected pointer).
     let mut v = fresh(16384);
     let a = v.create(1, b"a", Kind::File, 0o644).unwrap();
     let b = v.create(1, b"b", Kind::File, 0o644).unwrap();
@@ -649,11 +607,10 @@ fn an_index_entry_pointing_at_another_files_node_is_refused() {
     let g = layout::Geometry::new(16384).unwrap();
     let magic = 0x4E58_5A41u32.to_le_bytes();
     let nodes: Vec<u64> = (g.data_start..16384u64).filter(|&b| img[b as usize * BLOCK_SIZE..][..4] == magic).collect();
-    // the node whose owner field is inode 2 is a's
     let owner = |blk: u64| u64::from_le_bytes(img[blk as usize * BLOCK_SIZE + 24..][..8].try_into().unwrap());
     let a_node = *nodes.iter().find(|&&n| owner(n) == a).unwrap();
     let a_gen = u64::from_le_bytes(img[a_node as usize * BLOCK_SIZE + 16..][..8].try_into().unwrap());
-    // the inode table block holding b's record: ino at +768, kind file, level 1
+    // b's inode-table record: ino at +768, kind file, level 1.
     let off = (b % layout::INODES_PER_BLOCK) as usize * layout::INODE_SIZE;
     let tbl = (g.data_start..16384u64)
         .find(|&t| {
@@ -665,7 +622,7 @@ fn an_index_entry_pointing_at_another_files_node_is_refused() {
     let base = tbl as usize * BLOCK_SIZE + off + 64;
     bad[base + 8..base + 16].copy_from_slice(&a_node.to_le_bytes());
     bad[base + 16..base + 24].copy_from_slice(&a_gen.to_le_bytes());
-    // keep the table block's checksum honest
+    // Keep the table block's checksum honest.
     let c = azvol::crc32c::crc32c(&bad[tbl as usize * BLOCK_SIZE..][..BLOCK_SIZE]);
     let o = (g.csum_start + tbl / layout::CSUMS_PER_BLOCK) as usize * BLOCK_SIZE + (tbl % layout::CSUMS_PER_BLOCK) as usize * 4;
     layout::wr32(&mut bad[o..], 0, c);
@@ -683,13 +640,12 @@ fn a_damaged_bitmap_is_rebuilt_from_the_trees() {
     v.commit().unwrap();
     let used = v.statfs().blocks_used;
     let mut img = v.into_device().img;
-    // checksum failure of the bitmap block
     img[128 * BLOCK_SIZE + 500] ^= 0xFF;
     let mut v = Volume::mount(MemDev::from_image(img.clone())).unwrap();
     assert!(v.report().bitmap_rebuilt);
     assert_eq!(v.statfs().blocks_used, used);
     assert_clean(&mut v);
-    // a bitmap that is self-consistent but disagrees with the superblock
+    // Checksum-clean, but the bitmap disagrees with the superblock.
     let mut img2 = img;
     img2[128 * BLOCK_SIZE + 500] ^= 0xFF; // undo
     let g = layout::Geometry::new(4096).unwrap();
@@ -703,11 +659,9 @@ fn a_damaged_bitmap_is_rebuilt_from_the_trees() {
     assert_clean(&mut v);
 }
 
-// ── superblocks ────────────────────────────────────────────────────
-
 #[test]
 fn the_newest_valid_superblock_wins_and_commits_alternate_slots() {
-    // generation 1 is in both copies; the root commit (2) replaced slot 0
+    // Generation 1 is in both copies. The root commit (2) replaced slot 0.
     let mut v = remount(fresh(4096));
     assert_eq!(v.report().slot, 0);
     for i in 0..4 {
@@ -729,7 +683,7 @@ fn a_torn_newest_superblock_falls_back_to_the_previous_generation() {
     put(&mut v, 1, "old", b"old content");
     v.commit().unwrap();
     let old_dump = dump(&mut v);
-    // the copy the next commit will overwrite holds generation - 1 now
+    // The copy the next commit will overwrite holds generation - 1.
     let prior_gen = v.generation();
     let prior_slot = SB_SLOTS[((prior_gen + 1) & 1) as usize];
     let prior_copy = v.device().img[prior_slot as usize * BLOCK_SIZE..][..BLOCK_SIZE].to_vec();
@@ -742,10 +696,7 @@ fn a_torn_newest_superblock_falls_back_to_the_previous_generation() {
     let newest = SB_SLOTS[(gen & 1) as usize];
     assert_eq!(newest, prior_slot);
     let img = v.into_device().img;
-    // Every way of tearing the newest copy. The superblock lives in the
-    // first sector (a sector is the unit a device writes atomically), so the
-    // tear is modelled inside it: the first `cut` bytes are the new
-    // superblock, the rest is what the slot held before.
+    // The superblock lives in the first sector, and a sector is what a device writes atomically. The tear is the first `cut` bytes of the new superblock, then what the slot held before.
     let o = newest as usize * BLOCK_SIZE;
     let (mut old_wins, mut new_wins) = (0, 0);
     for cut in (0..=SECTOR).step_by(4) {
@@ -755,7 +706,7 @@ fn a_torn_newest_superblock_falls_back_to_the_previous_generation() {
         let mut v = Volume::mount(MemDev::from_image(torn)).unwrap();
         let r = v.report();
         if whole {
-            // the tear fell after the last byte that differs
+            // The tear fell after the last byte that differs.
             assert_eq!(r.generation, gen, "cut {cut}");
             assert_eq!(dump(&mut v), new_dump);
             new_wins += 1;
@@ -767,26 +718,23 @@ fn a_torn_newest_superblock_falls_back_to_the_previous_generation() {
         assert_clean(&mut v);
     }
     assert!(old_wins > 50 && new_wins >= 1, "old {old_wins} new {new_wins}");
-    // a flipped bit in the newest copy
     let mut flip = img.clone();
     flip[newest as usize * BLOCK_SIZE + 3000] ^= 0x10;
     let mut v = Volume::mount(MemDev::from_image(flip)).unwrap();
     assert_eq!(v.report().generation, gen - 1);
     assert_eq!(dump(&mut v), old_dump);
-    // the older copy damaged instead: the newest still mounts
     let mut flip = img.clone();
     let other = SB_SLOTS[1 - (gen & 1) as usize];
     flip[other as usize * BLOCK_SIZE + 3000] ^= 0x10;
     let mut v = Volume::mount(MemDev::from_image(flip)).unwrap();
     assert_eq!(v.report().generation, gen);
     assert_eq!(dump(&mut v), new_dump);
-    // both damaged
     let mut both = img.clone();
     for s in SB_SLOTS {
         both[s as usize * BLOCK_SIZE + 3000] ^= 0x10;
     }
     assert_eq!(Volume::mount(MemDev::from_image(both)).err(), Some(Error::NoSuperblock));
-    // after the fallback the next commit takes the torn slot again
+    // After the fallback the next commit takes the torn slot again.
     let mut torn = img.clone();
     torn[newest as usize * BLOCK_SIZE + 3000] ^= 0x10;
     let mut v = Volume::mount(MemDev::from_image(torn)).unwrap();
@@ -800,11 +748,6 @@ fn a_torn_newest_superblock_falls_back_to_the_previous_generation() {
     assert!(!dump(&mut v).contains_key("/new"));
 }
 
-// ── power cuts ─────────────────────────────────────────────────────
-
-/// Replay a scenario's I/O log and cut it at every op, under several fates
-/// for the writes not yet behind a flush. Each crashed disk must mount, show
-/// exactly one of the `allowed` states, and check clean.
 fn sweep(base: &[u8], log: &[Op], allowed: &[BTreeMap<String, Option<Vec<u8>>>]) -> usize {
     let mut cases = 0;
     let fates: Vec<(&str, Box<dyn Fn(usize) -> Fate>)> = vec![
@@ -833,8 +776,6 @@ fn sweep(base: &[u8], log: &[Op], allowed: &[BTreeMap<String, Option<Vec<u8>>>])
     cases
 }
 
-/// Mutate a volume the way a busy day would: new files, overwrites,
-/// appends, an unlink, a directory.
 fn busy_day(v: &mut Volume<MemDev>, round: u64) {
     let root = v.root();
     let d = match v.lookup(root, b"dir") {
@@ -861,20 +802,18 @@ fn power_cut_at_every_write_leaves_the_old_or_the_new_state() {
     busy_day(&mut v, 2);
     v.commit().unwrap();
     let s2 = dump(&mut v);
-    // from here: log everything
     let mut dev = v.into_device();
     let base = dev.img.clone();
     dev.log.clear();
     let mut v = Volume::mount(dev).unwrap();
     busy_day(&mut v, 3);
-    // the state before the commit is still s2 on disk
     v.commit().unwrap();
     let s3 = dump(&mut v);
     let log = v.device().log.clone();
     assert!(log.iter().filter(|o| matches!(o, Op::Flush)).count() >= 2);
     let cases = sweep(&base, &log, &[s2.clone(), s3.clone()]);
     assert!(cases > 100, "swept only {cases} cases");
-    // a second day on top, so blocks freed by day 3 are reused on day 4
+    // Day 4 reuses blocks day 3 freed.
     let mut dev = v.into_device();
     let base = dev.img.clone();
     dev.log.clear();
@@ -888,8 +827,6 @@ fn power_cut_at_every_write_leaves_the_old_or_the_new_state() {
 
 #[test]
 fn power_cut_during_the_first_commit_of_a_file_tree_with_deep_extents() {
-    // interleaved appends give the files many extents, so the commit writes
-    // tree nodes too
     let mut v = fresh(16384);
     let a = v.create(1, b"a", Kind::File, 0o644).unwrap();
     let b = v.create(1, b"b", Kind::File, 0o644).unwrap();
@@ -923,8 +860,7 @@ fn a_cut_between_the_superblock_and_the_deferred_frees_is_repaired_at_mount() {
     v.write(f, 0, &pattern(2, 400_000)).unwrap();
     v.commit().unwrap();
     let log = v.device().log.clone();
-    // the last flush is the one after the superblock; what follows is the
-    // deferred bitmap write only
+    // The last flush is the one after the superblock. What follows is the deferred bitmap write only.
     let last_flush = log.iter().rposition(|o| matches!(o, Op::Flush)).unwrap();
     let img = crash_image(&base, &log, last_flush + 1, &|_| Fate::Lost);
     let mut m = Volume::mount(MemDev::from_image(img)).unwrap();
@@ -932,7 +868,7 @@ fn a_cut_between_the_superblock_and_the_deferred_frees_is_repaired_at_mount() {
     assert!(m.report().bitmap_rebuilt, "frees still pending in the stored bitmap must be noticed");
     assert_eq!(read_all(&mut m, f), pattern(2, 400_000));
     assert_clean(&mut m);
-    // the rebuilt map is persisted by the next commit; after it, no rebuild
+    // The next commit persists the rebuilt map, so the remount does not rebuild.
     m.create(1, b"g", Kind::File, 0).unwrap();
     m.commit().unwrap();
     let m = remount(m);
@@ -948,7 +884,7 @@ fn a_failed_commit_poisons_the_handle() {
     assert!(v.commit().is_err());
     assert_eq!(v.commit().err(), Some(Error::Poisoned));
     assert_eq!(v.create(1, b"g", Kind::File, 0).err(), Some(Error::Poisoned));
-    // the device holds the old state
+    // The device still holds the old state.
     let mut dev = v.into_device();
     dev.fail_after_writes = None;
     let mut m = Volume::mount(dev).unwrap();
@@ -956,21 +892,19 @@ fn a_failed_commit_poisons_the_handle() {
     assert_clean(&mut m);
 }
 
-// ── extent trees ───────────────────────────────────────────────────
-
 #[test]
 fn many_extents_build_index_levels_and_survive_a_remount() {
     let mut v = fresh(16384);
     let a = v.create(1, b"a", Kind::File, 0o644).unwrap();
     let b = v.create(1, b"b", Kind::File, 0o644).unwrap();
-    // 1 block at a time, alternating: no two blocks of a file are adjacent
+    // One block at a time, alternating, so no two blocks of a file are adjacent.
     let n = 2000u64;
     for i in 0..n {
         v.write(a, i * BLOCK_SIZE as u64, &pattern(i, BLOCK_SIZE)).unwrap();
         v.write(b, i * BLOCK_SIZE as u64, &pattern(5000 + i, BLOCK_SIZE)).unwrap();
     }
     v.commit().unwrap();
-    // 2000 extents: 16 leaves + 1 index node under an inline index entry
+    // 2000 extents: 16 leaves + 1 index node under an inline index entry.
     let st = v.stat(a).unwrap();
     assert_eq!((st.extents, st.blocks, st.tree_nodes), (n, n, 17));
     let mut v = remount(v);
@@ -984,7 +918,7 @@ fn many_extents_build_index_levels_and_survive_a_remount() {
         v.read(b, i * BLOCK_SIZE as u64, &mut buf).unwrap();
         assert_eq!(buf, pattern(5000 + i, BLOCK_SIZE));
     }
-    // overwrite in the middle: the tree is rewritten, the old nodes freed
+    // An overwrite in the middle rewrites the tree, and the old nodes are freed.
     v.write(a, 1000 * BLOCK_SIZE as u64, &pattern(99, 5 * BLOCK_SIZE)).unwrap();
     v.commit().unwrap();
     let used = v.statfs().blocks_used;
@@ -1014,8 +948,6 @@ fn a_file_with_more_than_six_extents_but_one_leaf() {
     assert_clean(&mut v);
 }
 
-// ── space ──────────────────────────────────────────────────────────
-
 #[test]
 fn a_full_volume_reports_no_space_and_can_still_delete() {
     let mut v = fresh(2048);
@@ -1042,7 +974,7 @@ fn a_full_volume_reports_no_space_and_can_still_delete() {
     };
     assert_eq!(err, Error::NoSpace);
     assert!(made.len() > 10);
-    // the commit of a full volume works (the reserve), and so does a delete
+    // Commit of a full volume works because of the reserve, and so does a delete.
     v.commit().unwrap();
     assert_clean(&mut v);
     for name in made.iter().take(made.len() / 2) {
@@ -1050,7 +982,6 @@ fn a_full_volume_reports_no_space_and_can_still_delete() {
     }
     v.commit().unwrap();
     assert_clean(&mut v);
-    // and the freed space is writable again
     let g = v.create(1, b"again", Kind::File, 0o644).unwrap();
     assert_eq!(v.write(g, 0, &pattern(1, 200_000)).unwrap(), 200_000);
     v.commit().unwrap();
@@ -1064,7 +995,7 @@ fn a_write_that_runs_out_of_space_is_short_and_leaves_the_file_sound() {
     v.write(f, 0, &pattern(1, 100_000)).unwrap();
     v.commit().unwrap();
     let old = pattern(1, 100_000);
-    // far more than the volume holds: the write reports how far it got
+    // Far more than the volume holds, so the write reports how far it got.
     let want = vec![7u8; 8 << 20];
     let got = v.write(f, 0, &want).unwrap();
     assert!(got > 0 && got < want.len(), "wrote {got}");
@@ -1074,10 +1005,9 @@ fn a_write_that_runs_out_of_space_is_short_and_leaves_the_file_sound() {
     if old.len() > got {
         assert_eq!(now[got..], old[got..]);
     }
-    // nothing is left half-allocated: the commit and the check are clean
     v.commit().unwrap();
     assert_clean(&mut v);
-    // a write that cannot place its first chunk is an error, not a short count
+    // A write that cannot place its first chunk is an error, not a short count.
     let hog = v.create(1, b"hog", Kind::File, 0o644).unwrap();
     loop {
         let at = v.stat(hog).unwrap().size;
@@ -1093,10 +1023,7 @@ fn a_write_that_runs_out_of_space_is_short_and_leaves_the_file_sound() {
 
 #[test]
 fn a_failed_write_leaves_nothing_mapped_past_the_size() {
-    // Core level: the state a multi-segment write can leave when a later
-    // segment fails after an earlier one was swapped in. A block of the
-    // open transaction sits at file block 8; the write spans 0..12 and the
-    // device fails on its third segment.
+    // A later segment fails after an earlier one was swapped in. File block 8 is already in the open transaction. The write spans 0..12 and the device fails on its third segment.
     use azvol::engine::{Core, Inode};
     use azvol::freemap::FreeMap;
     let geo = layout::Geometry::new(2048).unwrap();
@@ -1113,12 +1040,10 @@ fn a_failed_write_leaves_nothing_mapped_past_the_size() {
     let data = pattern(2, 12 * BLOCK_SIZE);
     assert!(core.write_range(&mut ino, 0, &data).is_err());
     core.dev.fail_after_writes = None;
-    // the earlier segments are mapped although the file size is still 0 and
-    // 2.5 blocks is the size it keeps: everything past it must go
+    // The earlier segments are mapped although the file size is still 0. 2.5 blocks is the size it keeps, so everything past it must go.
     assert!(ino.extents.iter().any(|e| e.file_end() > 3), "scenario did not reach the swapped segments");
     core.discard_past(&mut ino, 2 * bs + bs / 2).unwrap();
     assert!(ino.extents.iter().all(|e| e.file_end() <= 3), "{:?}", ino.extents);
-    // the kept block's tail reads as zeros
     let mut b = vec![0xAAu8; BLOCK_SIZE];
     core.read_range(&ino.extents, 2 * bs, &mut b).unwrap();
     assert!(b[BLOCK_SIZE / 2..].iter().all(|&x| x == 0));
@@ -1128,8 +1053,7 @@ fn a_failed_write_leaves_nothing_mapped_past_the_size() {
 
 #[test]
 fn a_write_that_fails_on_the_device_never_exposes_its_bytes_later() {
-    // Sweep the failure over every device write of a write that starts past
-    // the end, then grow the file: the gap must read as zeros.
+    // Fail each device write of a write that starts past the end, then grow the file. The gap must read as zeros.
     for fail in 0..24usize {
         let mut v = fresh(4096);
         let f = v.create(1, b"f", Kind::File, 0o644).unwrap();
@@ -1150,8 +1074,6 @@ fn a_write_that_fails_on_the_device_never_exposes_its_bytes_later() {
         v.truncate(f, end).unwrap();
         let now = read_all(&mut v, f);
         assert_eq!(now.len() as u64, end);
-        // below the kept size and below the bytes the call reports written,
-        // the content is the old or new data; every other byte is zero
         let written_to = if n > 0 { 3 * BLOCK_SIZE + 100 + n } else { 0 };
         for (i, b) in now.iter().enumerate() {
             if i >= 10_000 && i < 3 * BLOCK_SIZE + 100 && *b != 0 {
@@ -1168,8 +1090,7 @@ fn a_write_that_fails_on_the_device_never_exposes_its_bytes_later() {
 
 #[test]
 fn an_extent_or_node_from_the_open_generation_is_refused() {
-    // A committed tree never carries generation + 1: that generation names
-    // blocks the engine overwrites in place and frees at once.
+    // A committed tree never carries generation + 1. That generation names blocks the engine overwrites in place and frees at once.
     let g = layout::Geometry::new(16384).unwrap();
     let refresh = |img: &mut Vec<u8>, blk: u64| {
         let c = azvol::crc32c::crc32c(&img[blk as usize * BLOCK_SIZE..][..BLOCK_SIZE]);
@@ -1186,7 +1107,7 @@ fn an_extent_or_node_from_the_open_generation_is_refused() {
             .expect("inode table block");
         (t, off)
     };
-    // inline extent
+    // Inline extent.
     let mut v = fresh(16384);
     let a = v.create(1, b"a", Kind::File, 0o644).unwrap();
     v.write(a, 0, &pattern(1, 4 * BLOCK_SIZE)).unwrap();
@@ -1199,12 +1120,11 @@ fn an_extent_or_node_from_the_open_generation_is_refused() {
     refresh(&mut bad, tbl);
     let mut v = Volume::mount(MemDev::from_image(bad)).unwrap();
     assert_eq!(v.stat(a).err(), Some(Error::Corrupt("extent from the future")));
-    // the committed generation itself is fine
     let mut ok = img.clone();
     ok[tbl as usize * BLOCK_SIZE + off + 64 + 24..][..8].copy_from_slice(&(open - 1).to_le_bytes());
     refresh(&mut ok, tbl);
     assert!(Volume::mount(MemDev::from_image(ok)).unwrap().stat(a).is_ok());
-    // tree node: header generation and the index entry naming it
+    // Tree node: the header generation and the index entry that names it.
     let mut v = fresh(16384);
     let b = v.create(1, b"b", Kind::File, 0o644).unwrap();
     for i in 0..40u64 {
@@ -1226,8 +1146,6 @@ fn an_extent_or_node_from_the_open_generation_is_refused() {
     assert_eq!(v.stat(b).err(), Some(Error::Corrupt("tree node header")));
 }
 
-// ── hostile images ─────────────────────────────────────────────────
-
 fn xorshift(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -1235,9 +1153,6 @@ fn xorshift(state: &mut u64) -> u64 {
     *state
 }
 
-/// Flip bytes anywhere in the metadata and in the used blocks of a busy
-/// volume, then mount and walk it. Nothing may panic (this crate runs with
-/// overflow checks on); every outcome is a value.
 #[test]
 fn corrupted_images_never_panic() {
     let mut v = fresh(4096);
@@ -1257,8 +1172,7 @@ fn corrupted_images_never_panic() {
             let off = (xorshift(&mut rng) % BLOCK_SIZE as u64) as usize;
             let mask = (xorshift(&mut rng) % 255 + 1) as u8;
             bad[blk as usize * BLOCK_SIZE + off] ^= mask;
-            // half the time keep the block's checksum honest, so the damage
-            // reaches the parsers instead of the checksum gate
+            // Half the time, keep the block's checksum honest so the damage reaches the parsers instead of the checksum gate.
             if blk >= g.data_start && round % 2 == 0 {
                 let c = azvol::crc32c::crc32c(&bad[blk as usize * BLOCK_SIZE..][..BLOCK_SIZE]);
                 let o = (g.csum_start + blk / layout::CSUMS_PER_BLOCK) as usize * BLOCK_SIZE
@@ -1282,8 +1196,6 @@ fn corrupted_images_never_panic() {
     }
     assert!(mounted > 50 && refused > 5, "mounted {mounted} refused {refused}");
 }
-
-// ── tools/image/mkazvol.py ───────────────────────────────────────────────
 
 fn tool() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tools/image/mkazvol.py")
@@ -1337,7 +1249,6 @@ fn mkazvol_images_mount_and_hold_what_was_put_in() {
     assert_eq!(dump(&mut v), want);
     assert_eq!(v.stat(v.root()).unwrap().mtime_ns, 42);
     assert_clean(&mut v);
-    // it is a normal volume: write to it, commit, remount
     let extra = put(&mut v, 1, "added-by-the-kernel", b"later");
     v.commit().unwrap();
     assert_eq!(v.generation(), 2);
@@ -1346,7 +1257,7 @@ fn mkazvol_images_mount_and_hold_what_was_put_in() {
     let big = v.lookup_path(b"/etc/sub/big.bin").unwrap();
     assert_eq!(read_all(&mut v, big), want["/etc/sub/big.bin"].clone().unwrap());
     assert_clean(&mut v);
-    // the tool is deterministic
+    // The tool is deterministic.
     let img2 = t.0.join("vol2.img");
     python(&["create", img2.to_str().unwrap(), "--size", "16M", "--root", root.to_str().unwrap(), "--label", "built", "--time-ns", "42"]);
     assert!(std::fs::read(&img2).unwrap() == bytes, "same inputs, different image");
@@ -1359,7 +1270,7 @@ fn mkazvol_reads_back_what_the_engine_wrote() {
     let d = v.create(1, b"d", Kind::Dir, 0o755).unwrap();
     put(&mut v, d, "small", b"abc");
     put(&mut v, 1, "big", &pattern(3, 700_000));
-    // a file with a deep extent tree, for the tool's node walker
+    // A deep extent tree, for the tool's node walker.
     let a = v.create(1, b"a", Kind::File, 0o644).unwrap();
     let b = v.create(1, b"b", Kind::File, 0o644).unwrap();
     for i in 0..900u64 {
@@ -1416,8 +1327,7 @@ fn mkazvol_verify_rejects_a_damaged_image() {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    // The host suite has no hashing crate; ask the same tool (python's
-    // hashlib) through its own `sha256` helper command.
+    // The host suite has no hashing crate, so this asks the tool's own `sha256` command.
     use std::io::Write;
     let mut c = std::process::Command::new("python3")
         .arg(tool())
@@ -1431,18 +1341,9 @@ fn sha256_hex(data: &[u8]) -> String {
     String::from_utf8(o.stdout).unwrap().trim().to_string()
 }
 
-// ── verity: the hash tree over a read-only volume ───────────────────
-//
-// Three buckets, as everywhere. DISCRIMINATING (each turns red if
-// `VerityDev::read` stops comparing the block with its slot, or stops walking
-// the slot up to the header's top): every flip test, and the cross-check with
-// the tool. SHAPE (does not discriminate; pins the arithmetic both
-// implementations share): `the_tree_shape_follows_the_block_count_alone`.
-
 use azvol::verity::{self, Fail, Hash, OpenError, Record, Shape, Tamper, VerityDev};
 use std::sync::{Arc, Mutex};
 
-/// Where failures go in these tests.
 #[derive(Clone, Default)]
 struct Rec(Arc<Mutex<Vec<Tamper>>>);
 
@@ -1458,7 +1359,6 @@ impl Rec {
     }
 }
 
-/// A device that counts the calls the layer above makes.
 struct Counting {
     inner: MemDev,
     calls: Arc<Mutex<Vec<(u64, usize)>>>,
@@ -1504,9 +1404,7 @@ fn the_tree_shape_follows_the_block_count_alone() {
     assert!(Shape::new(0).is_none() && Shape::new((1 << 40) + 1).is_none());
 }
 
-/// A volume-shaped image of `n` blocks with a different content in every
-/// block and the tree after it: only the two things `open` reads before the
-/// header (the superblock magic and the block-count hint) are real.
+/// Each block's content differs and the tree follows the volume. Only the superblock magic and the block-count hint, what `open` reads before the header, are real.
 fn crafted(n: u64) -> (Vec<u8>, Hash) {
     let s = Shape::new(n).unwrap();
     let mut img = vec![0u8; (n + s.blocks_after()) as usize * BLOCK_SIZE];
@@ -1540,7 +1438,7 @@ fn a_three_level_tree_checks_every_level_and_names_the_one_that_failed() {
         (VerityDev::open(MemDev::from_image(i), &root, rec.clone()).expect("opens"), rec)
     };
     let mut buf = vec![0u8; BLOCK_SIZE];
-    // clean: the first, a block either side of a hash-block boundary, the last
+    // Clean reads: the first block, one either side of a hash-block boundary, and the last.
     let (mut d, rec) = open(None);
     assert_eq!(d.block_count(), N, "the engine sees the volume, not the tree");
     for b in [0, 5, 127, 128, 16383, 16384] {
@@ -1548,7 +1446,6 @@ fn a_three_level_tree_checks_every_level_and_names_the_one_that_failed() {
         assert_eq!(buf, block_of(&img, b), "block {b}");
     }
     assert!(rec.all().is_empty());
-    // a data block
     let (mut d, rec) = open(Some(16384));
     assert!(d.read_blocks(16384, &mut buf).is_err());
     assert!(buf.iter().all(|&x| x == 0), "a failed read returns no byte");
@@ -1556,21 +1453,20 @@ fn a_three_level_tree_checks_every_level_and_names_the_one_that_failed() {
     assert!(d.read_blocks(16384, &mut buf).is_err());
     assert_eq!(rec.all()[1].count, 2, "failures are counted, a bad block is not trusted twice");
     d.read_blocks(0, &mut buf).expect("a neighbour is untouched");
-    // a level-0 hash block: only the blocks it covers
+    // A level-0 hash block covers only its own blocks.
     let (mut d, rec) = open(Some(s.start[0] + 128));
     assert!(d.read_blocks(16384, &mut buf).is_err());
     assert_eq!(rec.all(), vec![Tamper { block: s.start[0] + 128, what: Fail::Hash(0), count: 1 }]);
     d.read_blocks(16383, &mut buf).expect("the blocks of other hash blocks read");
-    // a level-1 hash block: the 128 hash blocks under it
+    // A level-1 hash block covers the 128 hash blocks under it.
     let (mut d, rec) = open(Some(s.start[1] + 1));
     assert!(d.read_blocks(16384, &mut buf).is_err());
     assert_eq!(rec.all(), vec![Tamper { block: s.start[1] + 1, what: Fail::Hash(1), count: 1 }]);
     d.read_blocks(5, &mut buf).expect("the other level-1 block's subtree reads");
-    // the top: everything
     let (mut d, rec) = open(Some(s.start[2]));
     assert!(d.read_blocks(5, &mut buf).is_err() && d.read_blocks(16384, &mut buf).is_err());
     assert_eq!(rec.all()[0], Tamper { block: s.start[2], what: Fail::Hash(2), count: 1 });
-    // and the header, at open
+    // The header fails at open.
     let mut i = img.clone();
     i[N as usize * BLOCK_SIZE + 40] ^= 1;
     let rec = Rec::default();
@@ -1591,14 +1487,13 @@ fn a_run_with_one_bad_block_fails_whole_and_a_verified_hash_block_is_kept() {
     assert!(run.iter().all(|&x| x == 0), "the good blocks of a failed run are not returned either");
     assert_eq!(rec.all().len(), 1);
     assert_eq!(rec.all()[0].block, 700);
-    // a repeat costs the data block alone: its hash block was checked before
+    // A repeat costs the data block alone. Its hash block was checked before.
     let mut one = vec![0u8; BLOCK_SIZE];
     d.read_blocks(5, &mut one).unwrap();
     calls.lock().unwrap().clear();
     d.read_blocks(5, &mut one).unwrap();
     d.read_blocks(6, &mut one).unwrap();
     assert_eq!(*calls.lock().unwrap(), vec![(5, 1), (6, 1)]);
-    // out of range, empty, ragged, and write: refused, no record
     let before = rec.all().len();
     assert!(d.read_blocks(N, &mut one).is_err(), "the header is not the engine's block");
     assert!(d.read_blocks(N - 1, &mut run[..2 * BLOCK_SIZE]).is_err());
@@ -1617,25 +1512,23 @@ fn a_device_that_is_not_the_volume_of_the_root_is_not_opened() {
         let rec = Rec::default();
         (VerityDev::open(MemDev::from_image(img), root, rec.clone()).err(), rec.all())
     };
-    // another root
     let mut other = root;
     other[0] ^= 1;
     assert_eq!(open(img.clone(), &other), (Some(OpenError::RootMismatch), vec![Tamper { block: N, what: Fail::Header, count: 1 }]));
-    // no superblock to place the header
+    // No superblock, so the header has nowhere to sit.
     let mut i = img.clone();
     for slot in SB_SLOTS {
         i[slot as usize * BLOCK_SIZE] ^= 1;
     }
     assert_eq!(open(i, &root), (Some(OpenError::NoHeader), vec![Tamper { block: 0, what: Fail::Header, count: 1 }]));
-    // a plain volume, no tree after it
     let mut plain = img.clone();
     plain.truncate(N as usize * BLOCK_SIZE);
     assert_eq!(open(plain, &root).0, Some(OpenError::NoHeader), "a volume with no tree is not a verity volume");
-    // one superblock copy that lies about the size does not hide the other
+    // One superblock copy that lies about the size does not hide the other.
     let mut lie = img.clone();
     lie[sbo::BLOCK_COUNT..sbo::BLOCK_COUNT + 8].copy_from_slice(&100u64.to_le_bytes());
     assert_eq!(open(lie, &root).0, None);
-    // the tree cut short by the end of the device
+    // The tree is cut short by the end of the device.
     let s = Shape::new(N).unwrap();
     let mut short = img;
     short.truncate((N + s.blocks_after() - 1) as usize * BLOCK_SIZE);
@@ -1665,14 +1558,12 @@ fn mkazvol_builds_the_tree_the_engine_checks() {
     let after = Shape::new(n).unwrap().blocks_after();
     let tree = std::fs::read(&tree_p).unwrap();
     assert_eq!(tree.len() as u64, (n + after) * BLOCK_SIZE as u64, "--size stays the size of the volume");
-    // the Rust builder lays the same bytes down and names the same root
     let mut ours = std::fs::read(&plain_p).unwrap();
     assert_eq!(ours.len() as u64, n * BLOCK_SIZE as u64);
     ours.resize(tree.len(), 0);
     let root = verity::build::build_in(&mut ours, n);
     assert!(ours == tree, "the two builders disagree on the tree");
     assert_eq!(printed.trim(), format!("verity_root {}", hex(&root)));
-    // the engine mounts the tool's volume through it and reads what was put in
     let rec = Rec::default();
     let dev = VerityDev::open(MemDev::from_image(tree.clone()), &root, rec.clone()).expect("opens");
     let mut v = Volume::mount(dev).expect("mounts through the tree");
@@ -1683,7 +1574,6 @@ fn mkazvol_builds_the_tree_the_engine_checks() {
         assert!(&got == want, "{p}");
     }
     assert!(rec.all().is_empty());
-    // the tool checks a tree too, and a changed block fails it
     let ok = python(&["verify", tree_p.to_str().unwrap(), "--verity-root", &hex(&root)]);
     assert!(ok.contains("verity ok"), "{ok}");
     let mut bad = tree;

@@ -1,21 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! FAT32 files in subdirectories, through the VFS.
-//!
-//! The VFS names a FAT32 file by a key, and the key used to be the 8.3 name of
-//! a root-directory file: `key_for` refused any name with a `/`, so
-//! `/fat/PKG/SYS_B/KERN.BIN` (the staged half of a whole-system update),
-//! `/fat/PKG/JOURNAL.BIN` (the installer's journal) and the shell's
-//! `echo hi > /fat/D1/A.TXT` all failed (`Io(Write)`) while the reader, which
-//! walks paths, listed and read the same directories. The key is now the
-//! canonical path, and create, write, unlink, rename, truncate and the
-//! atomic replace all work below the root.
-//!
-//! Each row names what breaks it. The ones about the directory a file is in
-//! go red if the directory is dropped from a lookup or from the entry cache
-//! (a file of the same name in the root answers for it); the ones about the
-//! cut are in `subdirs_cut.rs`.
-
+//! The FAT32 key is the canonical path, so the directory is part of a file's identity.
 #![cfg(test)]
 
 use super::vfs_open_close::fresh_volume;
@@ -26,7 +11,6 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len).map(|i| seed.wrapping_add((i % 251) as u8)).collect()
 }
 
-/// What `echo data > path` does: create, truncate, write, close.
 fn put(path: &[u8], data: &[u8]) -> bool {
     let mut t = vfs::ScratchFds::new();
     let fd = vfs::vfs_open(&mut t, path, vfs::O_WRONLY | vfs::O_CREAT | vfs::O_TRUNC);
@@ -37,7 +21,6 @@ fn put(path: &[u8], data: &[u8]) -> bool {
     vfs::vfs_close(&mut t, fd) == 0 && wrote
 }
 
-/// The file's bytes through a read-only open, or `None` when it does not open.
 fn get(path: &[u8]) -> Option<Vec<u8>> {
     let mut t = vfs::ScratchFds::new();
     let fd = vfs::vfs_open(&mut t, path, vfs::O_RDONLY);
@@ -76,8 +59,6 @@ fn mkdir(path: &[u8]) {
     assert_eq!(vfs::vfs_mkdir(path), Ok(()), "mkdir {}", String::from_utf8_lossy(path));
 }
 
-/// **The shell's `echo hi > /fat/D1/A.TXT`.** Created in the directory and
-/// nowhere else, readable through a new open, sized by `stat`.
 #[test]
 fn a_file_is_created_written_and_read_in_a_subdirectory() {
     let _g = serial();
@@ -91,14 +72,10 @@ fn a_file_is_created_written_and_read_in_a_subdirectory() {
     assert!(vfs::vfs_stat(b"/fat/A.TXT").is_none(), "not in the root");
     assert_eq!(get(b"/fat/A.TXT"), None);
     assert_eq!(names(b"/fat/D1"), [".", "..", "A.TXT"]);
-    // The name is case-folded as in the root.
+    // FAT32 folds case, same as in the root.
     assert_eq!(get(b"/fat/d1/a.txt").as_deref(), Some(&b"hi\n"[..]));
 }
 
-/// **`/fat/PKG/SYS_B/KERN.BIN` and `/fat/PKG/JOURNAL.BIN`.** Directories
-/// nested, a file of several clusters, and the same name in the root: each is
-/// its own file (a lookup that dropped the directory would answer one for the
-/// other, as would an entry cache keyed by name alone).
 #[test]
 fn nested_directories_keep_same_named_files_apart() {
     let _g = serial();
@@ -115,7 +92,6 @@ fn nested_directories_keep_same_named_files_apart() {
         assert_eq!(get(b"/fat/PKG/KERN.BIN"), Some(mid.clone()));
     }
     assert_eq!(vfs::vfs_stat(b"/fat/PKG/SYS_B/KERN.BIN").map(|s| s.size), Some(5000));
-    // Rewriting one leaves the others.
     let again = pattern(2100, 9);
     assert!(put(b"/fat/PKG/SYS_B/KERN.BIN", &again));
     assert_eq!(get(b"/fat/PKG/SYS_B/KERN.BIN"), Some(again));
@@ -123,7 +99,6 @@ fn nested_directories_keep_same_named_files_apart() {
     assert_eq!(get(b"/fat/PKG/KERN.BIN"), Some(mid));
 }
 
-/// A name below a directory that is not there, or is a file, makes nothing.
 #[test]
 fn a_missing_or_file_parent_creates_nothing() {
     let _g = serial();
@@ -137,8 +112,6 @@ fn a_missing_or_file_parent_creates_nothing() {
     assert_eq!(vfs::vfs_unlink(b"/fat/NOPE/A.TXT"), Err(FsErr::NotFound));
 }
 
-/// Removing a file of a subdirectory frees its clusters and leaves the
-/// directory, and the same name elsewhere.
 #[test]
 fn unlink_in_a_subdirectory_frees_the_chain_and_only_that_file() {
     let _g = serial();
@@ -156,13 +129,10 @@ fn unlink_in_a_subdirectory_frees_the_chain_and_only_that_file() {
     assert_eq!(names(b"/fat/D1"), [".", ".."]);
     assert_eq!(vfs::vfs_unlink(b"/fat/D1/KEEP.BIN"), Err(FsErr::NotFound));
     assert_eq!(vfs::vfs_unlink(b"/fat/D1"), Err(FsErr::IsDir));
-    // And the root's file can go too.
     assert_eq!(vfs::vfs_unlink(b"/fat/KEEP.BIN"), Ok(()));
     assert_eq!(free_clusters(), before);
 }
 
-/// `rmdir` of a nested directory: refused while it holds a file, done once
-/// empty, and a file is `NotDir`.
 #[test]
 fn rmdir_of_a_nested_directory() {
     let _g = serial();
@@ -179,8 +149,6 @@ fn rmdir_of_a_nested_directory() {
     assert_eq!(vfs::vfs_rmdir(b"/fat/A"), Ok(()));
 }
 
-/// **Rename across directories**, to a free name and over a file: the content
-/// moves whole, the source name is gone, and nothing is left on the old chain.
 #[test]
 fn rename_across_directories_moves_the_file() {
     let _g = serial();
@@ -190,16 +158,13 @@ fn rename_across_directories_moves_the_file() {
     let before = free_clusters();
     let (a, b) = (pattern(1800, 6), pattern(700, 7));
     assert!(put(b"/fat/STAGE/IMG.BIN", &a));
-    // To a free name in another directory.
     assert_eq!(vfs::vfs_rename(b"/fat/STAGE/IMG.BIN", b"/fat/LIVE/NEW.BIN"), Ok(()));
     assert_eq!(get(b"/fat/STAGE/IMG.BIN"), None);
     assert_eq!(get(b"/fat/LIVE/NEW.BIN"), Some(a.clone()));
-    // Over a file of another directory: its old chain is freed.
     assert!(put(b"/fat/STAGE/IMG.BIN", &b));
     assert_eq!(vfs::vfs_rename(b"/fat/STAGE/IMG.BIN", b"/fat/LIVE/NEW.BIN"), Ok(()));
     assert_eq!(get(b"/fat/STAGE/IMG.BIN"), None);
     assert_eq!(get(b"/fat/LIVE/NEW.BIN"), Some(b.clone()));
-    // Up into the root, and back down.
     assert_eq!(vfs::vfs_rename(b"/fat/LIVE/NEW.BIN", b"/fat/TOP.BIN"), Ok(()));
     assert_eq!(get(b"/fat/TOP.BIN"), Some(b.clone()));
     assert_eq!(vfs::vfs_rename(b"/fat/TOP.BIN", b"/fat/STAGE/DOWN.BIN"), Ok(()));
@@ -207,16 +172,13 @@ fn rename_across_directories_moves_the_file() {
     assert_eq!(names(b"/fat/LIVE"), [".", ".."]);
     assert_eq!(vfs::vfs_unlink(b"/fat/STAGE/DOWN.BIN"), Ok(()));
     assert_eq!(free_clusters(), before, "no chain was leaked or lost");
-    // A missing source and a missing target directory.
     assert_eq!(vfs::vfs_rename(b"/fat/STAGE/NOPE.BIN", b"/fat/LIVE/X.BIN"), Err(FsErr::NotFound));
     assert!(put(b"/fat/STAGE/S.BIN", b"s"));
     assert!(vfs::vfs_rename(b"/fat/STAGE/S.BIN", b"/fat/GONE/X.BIN").is_err());
     assert_eq!(get(b"/fat/STAGE/S.BIN"), Some(b"s".to_vec()), "a refused rename moved nothing");
 }
 
-/// Within one subdirectory a rename is what it is in the root, and a
-/// directory renamed in place takes its files with it; moved to another
-/// directory it is refused (its `..` would have to follow).
+/// Moving a directory under another is refused: its `..` would have to follow.
 #[test]
 fn rename_within_a_directory_and_of_a_directory() {
     let _g = serial();
@@ -237,9 +199,6 @@ fn rename_within_a_directory_and_of_a_directory() {
     assert!(vfs::vfs_stat(b"/fat/E1").expect("still there").is_dir);
 }
 
-/// The atomic replace (`vfs_replace_file`: a temp file beside the target,
-/// fsync, rename over it) works in a subdirectory: `JOURNAL.BIN` of the
-/// installer is written this way, and no temp name is left.
 #[test]
 fn an_atomic_replace_in_a_subdirectory() {
     let _g = serial();
@@ -254,7 +213,6 @@ fn an_atomic_replace_in_a_subdirectory() {
     assert_eq!(get(b"/fat/JOURNAL.BIN"), None);
 }
 
-/// Truncate, append and an in-place overwrite below the root.
 #[test]
 fn truncate_append_and_overwrite_in_a_subdirectory() {
     let _g = serial();
@@ -262,7 +220,6 @@ fn truncate_append_and_overwrite_in_a_subdirectory() {
     mkdir(b"/fat/LOG");
     let first = pattern(1200, 30);
     assert!(put(b"/fat/LOG/L.TXT", &first));
-    // Append.
     let mut t = vfs::ScratchFds::new();
     let fd = vfs::vfs_open(&mut t, b"/fat/LOG/L.TXT", vfs::O_WRONLY | vfs::O_APPEND);
     assert!(fd >= 0);
@@ -271,18 +228,15 @@ fn truncate_append_and_overwrite_in_a_subdirectory() {
     let mut want = first.clone();
     want.extend_from_slice(b"tail");
     assert_eq!(get(b"/fat/LOG/L.TXT"), Some(want));
-    // Truncate to a shorter length, then to zero.
     assert_eq!(vfs::vfs_truncate(b"/fat/LOG/L.TXT", 700), Ok(()));
     assert_eq!(get(b"/fat/LOG/L.TXT"), Some(first[..700].to_vec()));
     assert_eq!(vfs::vfs_truncate(b"/fat/LOG/L.TXT", 0), Ok(()));
     assert_eq!(get(b"/fat/LOG/L.TXT"), Some(Vec::new()));
-    // Overwrite with a shorter file (O_TRUNC).
     assert!(put(b"/fat/LOG/L.TXT", b"short"));
     assert_eq!(get(b"/fat/LOG/L.TXT").as_deref(), Some(&b"short"[..]));
 }
 
-/// A subdirectory that outgrows its cluster (16 entries at one sector per
-/// cluster) extends itself like the root does, and every file stays readable.
+/// One-sector clusters hold 16 directory entries, so 30 files force a second cluster.
 #[test]
 fn a_subdirectory_grows_past_one_cluster() {
     let _g = serial();
@@ -305,8 +259,6 @@ fn a_subdirectory_grows_past_one_cluster() {
     assert_eq!(get(b"/fat/BIG/F01.DAT"), Some(vec![1; 40]));
 }
 
-/// The listing of a subdirectory carries `.` and `..`: the installer's
-/// directory walk (`clear_dir`) must skip them, as the kernel-side store does.
 #[test]
 fn a_subdirectory_listing_has_the_dot_entries() {
     let _g = serial();
@@ -315,12 +267,10 @@ fn a_subdirectory_listing_has_the_dot_entries() {
     mkdir(b"/fat/PKG/SYS_B");
     assert_eq!(names(b"/fat/PKG/SYS_B"), [".", ".."]);
     assert_eq!(names(b"/fat/PKG"), [".", "..", "SYS_B"]);
-    // The root has none.
     assert_eq!(names(b"/fat"), ["PKG"]);
 }
 
-/// The longest key is 63 bytes: a path that does not fit makes no file (and
-/// no panic), one that does is a file.
+/// The longest key is 63 bytes.
 #[test]
 fn a_path_longer_than_a_key_is_refused() {
     let _g = serial();
@@ -331,7 +281,6 @@ fn a_path_longer_than_a_key_is_refused() {
         dir.push_str(c);
         mkdir(dir.as_bytes());
     }
-    // 4 directories of 12 + 3 separators = 51; a 12-byte name needs 64.
     let long = format!("{dir}/ABCDEFGH.IJK");
     assert!(!put(long.as_bytes(), b"x"));
     let ok = format!("{dir}/A.B");

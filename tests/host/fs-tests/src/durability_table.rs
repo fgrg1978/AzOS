@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The durability table (`azos_drv_api::block::required_flags`), one row per
-//! line: each filesystem op on a device with native FUA and on one without,
-//! through `write_durable` into a device that records the flags of every
-//! write and every flush. Then azvol's commit, a consumer; FAT32's sync, the
-//! other, is `discard_fua`'s `a_fua_commit_run_replaces_the_flush_behind_the_fsync`
-//! and the `durability` rows.
-//!
-//! Canaries (gate rows): `sync-without-flush-canary` turns the sync rows of
-//! a device without FUA red; `fua-silently-dropped-canary` turns every row of
-//! a device with FUA that needs it red.
+//! Each op goes through `write_durable`, on a device with native FUA and on one without.
+//! `sync-without-flush-canary` turns the sync rows of a device without FUA red.
+//! `fua-silently-dropped-canary` turns every row of a device with FUA that needs it red.
 
 #![cfg(test)]
 
@@ -24,7 +17,6 @@ enum Rq {
     Flush,
 }
 
-/// A device that records what it is asked, with or without native FUA.
 struct Rec {
     fua: bool,
     sectors: u64,
@@ -58,14 +50,12 @@ impl BlockDev for Rec {
     }
 }
 
-/// What `op` sends to a device with (`fua`) or without native FUA.
 fn sent(op: FsOp, fua: bool) -> Vec<Rq> {
     let mut d = Rec::new(fua);
     write_durable(&mut d, op, 4, &[0u8; SECTOR]).expect("the row is accepted");
     d.log
 }
 
-/// Is a write followed by what `sent` recorded durable when it returns?
 fn durable(log: &[Rq]) -> bool {
     match log {
         [.., Rq::Flush] => true,
@@ -100,8 +90,6 @@ fn a_data_write_asks_for_nothing_on_either_device() {
     assert_eq!(sent(FsOp::DataWrite, false), [Rq::Write(0)]);
 }
 
-/// Every op but a data write is durable when it returns, on either device,
-/// and no device is sent a FUA it does not have.
 #[test]
 fn every_op_that_commits_is_durable_and_fua_goes_only_where_it_is_native() {
     for op in [FsOp::Sync, FsOp::MetaCommit] {
@@ -125,15 +113,10 @@ fn a_device_with_no_medium_is_refused_before_anything_is_written() {
     assert!(d.log.is_empty());
 }
 
-// ── The consumers ───────────────────────────────────────────────────────
-
 #[allow(dead_code, unused_imports)]
 #[path = "../../../../crates/fs/src/azvol/mod.rs"]
 mod azvol;
 
-/// azvol's commit writes its superblock with the `MetaCommit` row, after the
-/// barrier that orders what it names: a FUA write on a device with FUA, the
-/// write and a flush without.
 #[test]
 fn an_azvol_commit_ends_with_the_meta_commit_row() {
     use azvol::layout::Kind;
@@ -147,24 +130,18 @@ fn an_azvol_commit_ends_with_the_meta_commit_row() {
         v.device_mut().0.log.clear();
         v.commit().unwrap();
         let log = &v.device().0.log;
-        // The data barrier, then the superblock as the row says; the bitmap
-        // of what the commit freed follows it.
+        // The data barrier, then the superblock as the row says. The bitmap of what the commit freed follows it.
         let row: &[Rq] = if fua { &[Rq::Flush, Rq::Write(FLAG_FUA)] } else { &[Rq::Flush, Rq::Write(0), Rq::Flush] };
         assert!(log.windows(row.len()).any(|w| w == row), "fua={fua}: {log:?}");
         assert_eq!(log.iter().filter(|r| **r == Rq::Flush).count(), if fua { 1 } else { 2 }, "fua={fua}: {log:?}");
     }
 }
 
-/// A device with native FUA as the build reports it: `blkdev`'s geometry is
-/// `BLK_FUA && caps.fua`, so with Kconfig `BLK_FUA` off the table never sees
-/// the FUA.
+/// Native FUA as the build reports it. `blkdev` geometry is `BLK_FUA && caps.fua`, so `BLK_FUA` off hides FUA from the table.
 fn native_fua_device() -> Rec {
     Rec::new(azos_limits::BLK_FUA)
 }
 
-/// The rows on a device that has FUA, by Kconfig `BLK_FUA`: on, a commit is
-/// one FUA write; off (`blk-fua-off` cell), the write and a flush, and no FUA
-/// is sent. A data write asks for nothing either way.
 #[test]
 fn a_commit_on_a_fua_device_follows_blk_fua() {
     for op in [FsOp::Sync, FsOp::MetaCommit] {
@@ -181,9 +158,6 @@ fn a_commit_on_a_fua_device_follows_blk_fua() {
     assert_eq!(d.log, [Rq::Write(0)]);
 }
 
-/// azvol's commit on a device that has FUA, by Kconfig `BLK_FUA`: on, the
-/// superblock is one FUA write after the data barrier; off, the write and a
-/// flush, as on a device without FUA.
 #[test]
 fn an_azvol_commit_on_a_fua_device_follows_blk_fua() {
     use azvol::layout::Kind;
@@ -201,7 +175,6 @@ fn an_azvol_commit_on_a_fua_device_follows_blk_fua() {
     assert!(azos_limits::BLK_FUA || log.iter().all(|r| !matches!(r, Rq::Write(f) if f & FLAG_FUA != 0)), "no FUA with BLK_FUA off: {log:?}");
 }
 
-/// [`Rec`] with the bytes, so a volume can be formatted and read back.
 struct Img(Rec, Vec<u8>);
 
 impl BlockDev for Img {

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A UVC camera, built byte by byte the way a webcam's firmware does: its
-//! descriptors, and the PROBE answer of its streaming control.
+//! A UVC camera, built byte by byte the way a webcam's firmware does: its descriptors, and the PROBE answer of its streaming control.
 
 use azos_usb_tests::devices::{device_desc, string_desc, DevRef, MockDev};
 
@@ -34,7 +33,6 @@ pub const YUY2_GUID: [u8; 16] = [0x59, 0x55, 0x59, 0x32, 0x00, 0x00, 0x10, 0x00,
 
 pub const NV12_GUID: [u8; 16] = [0x4e, 0x56, 0x31, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71];
 
-/// One frame descriptor of a format.
 #[derive(Clone)]
 pub struct Frame {
     pub width: u16,
@@ -97,9 +95,7 @@ pub struct Format {
     pub frames: Vec<Frame>,
 }
 
-/// One alternate setting of the streaming interface: an isochronous IN
-/// endpoint with a max packet word (size in bits 10:0, extra transactions in
-/// 12:11), its interval, and a SuperSpeed companion.
+/// One alternate setting of the streaming interface: an isochronous IN endpoint with a max packet word (size in bits 10:0, extra transactions in 12:11), its interval, and a SuperSpeed companion.
 #[derive(Clone)]
 pub struct Alt {
     pub mps_word: u16,
@@ -128,9 +124,6 @@ pub struct Cam {
 }
 
 impl Cam {
-    /// A UVC 1.1 camera with MJPEG (160x120 and 320x240) and YUY2 (160x120)
-    /// at 5, 10 and 15 fps, streaming isochronously with three settings of
-    /// 192, 512 and 1024 bytes per service interval.
     pub fn new() -> Cam {
         let fps = |n: u32| 10_000_000 / n;
         let ivs = [fps(15), fps(10), fps(5)];
@@ -159,8 +152,6 @@ impl Cam {
         Cam { streaming: Streaming::Bulk(512), endpoint: 0x82, ..Cam::new() }
     }
 
-    /// The format descriptors of the streaming interface, and the input
-    /// header that opens them.
     fn vs_class_bytes(&self) -> Vec<u8> {
         let mut body = Vec::new();
         for (fi, f) in self.formats.iter().enumerate() {
@@ -216,7 +207,6 @@ impl Cam {
         h.extend(48_000_000u32.to_le_bytes());
         h.extend([1, self.vs]);
         b.extend(cs(1, &h));
-        // Video streaming.
         match &self.streaming {
             Streaming::Bulk(mps) => {
                 b.extend(iface(self.vs, 0, 1, 2));
@@ -243,8 +233,7 @@ impl Cam {
         c
     }
 
-    /// The device at speed `psiv` (1 full, 3 high, 4 super), with the
-    /// requests the model has no arm for answered.
+    /// The device at speed `psiv` (1 full, 3 high, 4 super), with the requests the model has no arm for answered.
     pub fn device(&self, psiv: u32) -> DevRef {
         let ss = psiv >= 4;
         let dd = device_desc(if ss { 0x0300 } else { 0x0200 }, 0xef, 2, 1, if ss { 9 } else { 64 }, 0x046d, 0x0825, 1, 2);
@@ -284,8 +273,7 @@ pub fn probe_block(len: usize, hint: u16, format: u8, frame: u8, interval: u32, 
     b
 }
 
-/// One UVC payload: header (length 2, 6 with a PTS, 12 with PTS and SCR) and
-/// data. `fid` toggles per frame, `eof` ends it, `err` flags a bad payload.
+/// One UVC payload: header (length 2, or 6 with a PTS) and data. `fid` toggles per frame, `eof` ends it, `err` flags a bad payload.
 pub fn payload(fid: bool, eof: bool, err: bool, pts: Option<u32>, data: &[u8]) -> Vec<u8> {
     let mut info = 0x80u8; // end of header
     info |= fid as u8;

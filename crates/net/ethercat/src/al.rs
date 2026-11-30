@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The application-layer (AL) state machine of an EtherCAT slave and the
-//! master-side sequence that walks one slave from INIT to a target state.
-//!
-//! [`Bringup`] is sans-I/O: [`Bringup::request`] names the one datagram to
-//! send next, [`Bringup::on_reply`] takes its answer. The caller frames the
-//! datagram (see [`crate::frame`]), sends it, and decides how long to wait
-//! between polls of the AL status; the sequencer only bounds how many it makes.
+//! EtherCAT application-layer state machine, and the master sequence from INIT to a target state.
+//! [`Bringup`] is sans-I/O: [`Bringup::request`] names the next datagram and [`Bringup::on_reply`] takes the answer. The caller frames, sends, and chooses how long to wait between status polls.
 
 use crate::frame::{Addr, Cmd};
 use crate::reg::{self, Fmmu, SyncManager};
 
-/// AL control/status bit 4: error acknowledge (control) or indication (status).
+/// AL control and status bit 4: error acknowledge, or the error indication.
 pub const AL_ERROR_BIT: u8 = 0x10;
 
 /// AL status codes the master acts on (ETG.1000.6 table 11).
@@ -38,7 +33,7 @@ pub enum AlState {
 }
 
 impl AlState {
-    /// Decode the low nibble of an AL status byte.
+    /// The low nibble of an AL status byte.
     pub fn from_status(b: u8) -> Option<AlState> {
         match b & 0x0F {
             0x01 => Some(AlState::Init),
@@ -51,9 +46,8 @@ impl AlState {
     }
 }
 
-/// Whether a master may request `to` while the slave is in `from`
-/// (ETG.1000.6 figure 8: forward one step at a time, back any number, BOOT only
-/// from and to INIT). Requesting the current state is a no-op and allowed.
+/// Whether the master may request `to` while the slave is in `from` (ETG.1000.6 figure 8).
+/// Forward one step at a time, back any number, BOOT only from and to INIT. Requesting the current state is a no-op and allowed.
 pub fn transition_allowed(from: AlState, to: AlState) -> bool {
     use AlState::*;
     if from == to {
@@ -72,18 +66,15 @@ pub fn transition_allowed(from: AlState, to: AlState) -> bool {
 pub enum BringupError {
     /// The target must be PRE-OP, SAFE-OP or OP.
     BadTarget,
-    /// A datagram came back with a working counter other than 1: the slave
-    /// does not answer at that station address.
+    /// Working counter was not 1: the slave does not answer at that station address.
     NoResponse,
-    /// The slave raised its error bit instead of entering `want`; `code` is the
-    /// AL status code it reported. The error was acknowledged.
+    /// The slave raised its error bit instead of entering `want`. `code` is the AL status code. The error was acknowledged.
     Refused { want: AlState, code: u16 },
     /// The slave neither entered `want` nor raised an error within the polls.
     Timeout { want: AlState },
 }
 
-/// The datagram [`Bringup::request`] asks the caller to send. Always a
-/// configured-address (FPRD or FPWR) command to the slave being brought up.
+/// The datagram [`Bringup::request`] asks the caller to send: a configured-address FPRD or FPWR to this slave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request {
     pub cmd: Cmd,
@@ -103,8 +94,7 @@ impl Request {
         Request { cmd: Cmd::Fprd, addr: Addr::node(station, ado), len, data: [0; reg::FMMU_LEN] }
     }
 
-    /// Bytes to put in the datagram: the payload of a write, zeros of the read
-    /// length for a read.
+    /// Payload of a write, or zeros of the read length.
     pub fn data(&self) -> &[u8] {
         &self.data[..usize::from(self.len)]
     }
@@ -124,7 +114,6 @@ pub enum Step {
 enum Phase {
     /// Write the AL control register asking for `want`.
     Write(AlState),
-    /// Read the AL status until it shows `want`.
     Poll(AlState),
     /// The slave flagged an error while we waited for `want`: read the code.
     ReadCode { want: AlState, seen: u8 },
@@ -137,9 +126,7 @@ enum Phase {
     Failed(BringupError),
 }
 
-/// Takes one slave, addressed by its configured station address, from whatever
-/// state it is in to `target`: INIT (with error acknowledge), PRE-OP, sync
-/// manager and FMMU configuration, SAFE-OP, OP, stopping at `target`.
+/// Walk the slave at its configured station address to `target`, stopping there: INIT (error acknowledge included), PRE-OP, sync managers and FMMUs, SAFE-OP, OP.
 pub struct Bringup<'a> {
     station: u16,
     target: AlState,
@@ -151,8 +138,7 @@ pub struct Bringup<'a> {
 }
 
 impl<'a> Bringup<'a> {
-    /// `sms` and `fmmus` pair a record with its index in the slave. They are
-    /// written once, in PRE-OP, only when `target` is SAFE-OP or OP.
+    /// `sms` and `fmmus` pair a record with its index. Written once, in PRE-OP, only when `target` is SAFE-OP or OP.
     /// `max_polls` bounds the AL status reads per state change.
     pub fn new(
         station: u16,
@@ -175,7 +161,7 @@ impl<'a> Bringup<'a> {
         })
     }
 
-    /// The datagram to send next. Idempotent until [`Bringup::on_reply`].
+    /// The next datagram. Idempotent until [`Bringup::on_reply`].
     pub fn request(&self) -> Step {
         let st = self.station;
         match self.phase {
@@ -202,7 +188,7 @@ impl<'a> Bringup<'a> {
         }
     }
 
-    /// Feed the answer to the datagram last returned by [`Bringup::request`].
+    /// The answer to the datagram last returned by [`Bringup::request`].
     pub fn on_reply(&mut self, wkc: u16, data: &[u8]) {
         if matches!(self.phase, Phase::Done | Phase::Failed(_)) {
             return;
@@ -261,7 +247,7 @@ impl<'a> Bringup<'a> {
         };
     }
 
-    /// The state the slave has been confirmed in, and what follows.
+    /// Next phase once the slave has been confirmed in `s`.
     fn reached(&self, s: AlState) -> Phase {
         if s == self.target {
             return Phase::Done;
@@ -271,7 +257,7 @@ impl<'a> Bringup<'a> {
             AlState::PreOp if !self.sms.is_empty() => Phase::ConfigSm(0),
             AlState::PreOp => self.after_sms(),
             AlState::SafeOp => Phase::Write(AlState::Op),
-            // Op is only ever the target; Boot is never requested.
+            // Op is only ever the target. Boot is never requested.
             AlState::Op | AlState::Boot => Phase::Done,
         }
     }

@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The test client and the world around the server.
-//!
-//! The client is written from the RFCs: the exchange hash and the key
-//! derivation below are built with `Vec` and `sha2`, not with the server's
-//! `Writer` and `Sha256`, so an error that the server's code shares with
-//! itself still shows.
+//! The exchange hash and the key derivation use `Vec` and `sha2`, not the server's `Writer` and `Sha256`, so an error the server's code shares with itself still shows.
 
 use crate::auth::AuthKey;
 use crate::packet::{Key, Rx, Tx};
@@ -40,7 +35,6 @@ pub fn pubkey(seed: &[u8; 32]) -> [u8; 32] {
     azos_crypto::ed25519::public_from_seed(seed)
 }
 
-/// A config that lets `user_seed()` in as `root`.
 pub fn config() -> Config {
     Config::new(pubkey(&host_seed()), vec![AuthKey { user: b"root".to_vec(), key: pubkey(&user_seed()) }])
 }
@@ -78,14 +72,12 @@ pub fn base64_decode(s: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Randomness from a counter, and the decisions kept for the test to read.
-/// The host key signs here as the keystore does in the kernel: the Ed25519
-/// signature of `host_seed()`, unless `no_host_key` says the keystore is gone.
+/// The host key signs as the kernel keystore does: Ed25519 of `host_seed()`, unless `no_host_key` says the keystore is gone.
 #[derive(Default)]
 pub struct TestEnv {
     pub ctr: u64,
     pub decisions: Vec<Decision>,
-    /// Unsigned queries for unauthorized keys the server reported through
-    /// `probe_refused`: the user and the key.
+    /// User and key from `probe_refused`, for an unauthorized key.
     pub probes: Vec<(Vec<u8>, [u8; 32])>,
     pub no_host_key: bool,
     /// The kernel refuses the report of an admitted login.
@@ -118,8 +110,6 @@ impl Env for TestEnv {
         (!self.no_host_key).then(|| azos_crypto::ed25519::sign_message(&host_seed(), msg))
     }
 }
-
-// ── The independent hash and derivation ─────────────────────────────────────
 
 fn put_string(v: &mut Vec<u8>, b: &[u8]) {
     v.extend_from_slice(&(b.len() as u32).to_be_bytes());
@@ -179,8 +169,6 @@ pub fn derive(k: &[u8; 32], h: &[u8; 32], letter: u8, sid: &[u8; 32], len: usize
     key
 }
 
-// ── The client ──────────────────────────────────────────────────────────────
-
 pub const CLIENT_VERSION: &[u8] = b"SSH-2.0-testclient_1";
 
 pub struct Kex {
@@ -206,7 +194,6 @@ pub struct Client {
     pub got: VecDeque<Vec<u8>>,
     pub disconnected: Option<u32>,
     eph_ctr: u8,
-    /// The sequence number of the next packet the client sends.
     pub seq_out: u32,
 }
 
@@ -295,7 +282,6 @@ impl Client {
         self.kex = Some(Kex { ours, theirs: None, eph, q_c, keys: None });
     }
 
-    /// Bytes from the server.
     pub fn feed(&mut self, bytes: &[u8]) {
         if self.server_version.is_none() {
             self.ver_buf.extend_from_slice(bytes);
@@ -320,8 +306,7 @@ impl Client {
     fn on_packet(&mut self, p: Vec<u8>) {
         match p[0] {
             MSG_KEXINIT => {
-                // A client that never sent a KEXINIT (a test of the server's
-                // refusals) has nothing to answer with.
+                // A client that never sent a KEXINIT (a test of the server's refusals) has nothing to answer with.
                 let Some(k) = self.kex.as_mut() else { return };
                 k.theirs = Some(p);
                 let mut w = Writer::new(MSG_KEX_ECDH_INIT);
@@ -347,7 +332,6 @@ impl Client {
                     q_s: &q_s,
                     k: &k,
                 });
-                // The host key blob: string "ssh-ed25519", string key.
                 let mut kr = Reader::new(&k_s);
                 assert_eq!(kr.string().unwrap(), b"ssh-ed25519");
                 let pk: [u8; 32] = kr.string().unwrap().try_into().unwrap();
@@ -397,8 +381,6 @@ impl Client {
         assert_eq!(p[0], t, "wanted message {t}, got {} ({:02x?})", p[0], p);
         p
     }
-
-    // ── Upper-layer requests ────────────────────────────────────────────────
 
     pub fn service_request(&mut self) {
         let mut w = Writer::new(MSG_SERVICE_REQUEST);
@@ -477,7 +459,6 @@ impl Client {
     }
 }
 
-/// Move bytes both ways until neither side has any.
 pub fn exchange(cl: &mut Client, srv: &mut Server, env: &mut TestEnv) {
     for _ in 0..64 {
         let mut moved = false;
@@ -499,7 +480,6 @@ pub fn exchange(cl: &mut Client, srv: &mut Server, env: &mut TestEnv) {
     panic!("the exchange did not settle");
 }
 
-/// A server and a client, through the key exchange.
 pub fn connected<'c>(cfg: &'c Config, env: &mut TestEnv, strict: bool) -> (Server<'c>, Client) {
     let mut srv = Server::new(cfg, env);
     let mut cl = Client::new(strict);
@@ -509,7 +489,6 @@ pub fn connected<'c>(cfg: &'c Config, env: &mut TestEnv, strict: bool) -> (Serve
     (srv, cl)
 }
 
-/// ... and logged in with the authorized key.
 pub fn logged_in<'c>(cfg: &'c Config, env: &mut TestEnv, strict: bool) -> (Server<'c>, Client) {
     let (mut srv, mut cl) = connected(cfg, env, strict);
     cl.service_request();
@@ -524,7 +503,7 @@ pub fn logged_in<'c>(cfg: &'c Config, env: &mut TestEnv, strict: bool) -> (Serve
     (srv, cl)
 }
 
-/// ... with a session channel open (the server's channel is 0).
+/// The server's channel is 0.
 pub fn with_channel<'c>(cfg: &'c Config, env: &mut TestEnv, strict: bool) -> (Server<'c>, Client) {
     let (mut srv, mut cl) = logged_in(cfg, env, strict);
     cl.open_session(5, 1 << 20, 32768);

@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Two RPC engines (`userspace/lib/rpc`, the engine `rpcsrv` runs) on QUIC.
-//!
-//! Each node is the engine, a fake kernel host (the warrant table and the
-//! service behind the exported endpoint), and a [`Pump`] on a real loopback UDP
-//! socket. The engines run on the wall clock, as on a device, and the nodes are
-//! polled in turn from one thread. The static Noise keys are the ones a topology
-//! would pin, so every session is the real handshake inside the QUIC
-//! connection and every frame is sealed twice.
+//! Two RPC engines on QUIC. Static Noise keys are the ones a topology would pin, so the handshake inside the connection is real and every frame is sealed twice.
 
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
@@ -28,17 +21,15 @@ use azos_rpc::{Config, Host, Link, NodeId, Policy, Rpc, Service, Started, State}
 const A: NodeId = 1;
 const B: NodeId = 2;
 const LO: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-/// Where the engine's frames come from: the relay, as in `rpcsrv` with `RPC_QUIC`.
+/// Where the engine's frames come from: the relay.
 const RELAY: &[u8] = &[2, 0, 0x1E, 0x15, 127, 0, 0, 1];
 /// The pool index of B's `echo` endpoint, as B's `inspect.rpc` view names it.
 const ECHO_INDEX: u32 = 7;
 
 #[azos_interface(id = 0x5155_4901, level = 1)]
 pub trait Echo {
-    /// Same answer however often it runs.
     #[idempotent]
     fn twice(&mut self, x: u32) -> u32;
-    /// Adds to a counter and answers it: running it twice shows.
     #[at_most_once]
     fn bump(&mut self, by: u32) -> u32;
 }
@@ -71,10 +62,7 @@ fn hex(k: &[u8; 32]) -> String {
     k.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A policy from the tests' short form: `peer <class> <node> <64 hex digits>`
-/// and `export <name> <index> <class>` lines, the facts the kernel's tree
-/// gives the server (`topology/peers`, `topology/exports`), added as the
-/// server adds them.
+/// `peer <class> <node> <64 hex digits>` and `export <name> <index> <class>` lines.
 fn policy_of(text: &str) -> Policy {
     let mut p = Policy::NONE;
     for l in text.lines() {
@@ -97,19 +85,14 @@ fn policy_of(text: &str) -> Policy {
     p
 }
 
-/// A's view: B is in `fleet`, pinned to the public half of node `b_key`'s key.
 fn policy_a(b_key: NodeId) -> String {
     format!("peer fleet {B} {}\n", hex(&chan::static_public_key(&sk(b_key))))
 }
 
-/// B's view: A is in `fleet`, pinned to the public half of node `a_key`'s key;
-/// `echo` is exported to the class.
 fn policy_b(a_key: NodeId) -> String {
     format!("peer fleet {A} {}\nexport echo {ECHO_INDEX} fleet\n", hex(&chan::static_public_key(&sk(a_key))))
 }
 
-/// What the kernel keeps for one node: the capability table (a root endpoint,
-/// the warrants derived from it) and the real service.
 struct Kern {
     node: NodeId,
     t0: Instant,
@@ -183,8 +166,6 @@ impl Host for Kern {
     }
 }
 
-/// Timings that make the engine's own loss detection slow or fast, so a test
-/// says which mechanism it is exercising.
 #[derive(Clone, Copy)]
 struct Timing {
     rto_ms: u64,
@@ -210,9 +191,7 @@ fn config(node: NodeId, epoch: u32, t: Timing) -> Config {
     }
 }
 
-/// The engine's link in this test: frames go to the peer's QUIC connection. (In the
-/// system the engine, `rpcsrv`, is `no_std` and sends datagrams to the `rpcquic`
-/// relay instead; what crosses QUIC is the same sealed frames.)
+/// Frames go to the peer's QUIC connection. The sealed bytes are what the relay path carries.
 struct PumpLink {
     sender: Sender,
     peer: NodeId,
@@ -233,7 +212,6 @@ struct Node {
     downs: u32,
 }
 
-/// How a node is built: what differs between the tests.
 struct Spec {
     node: NodeId,
     key: NodeId,
@@ -251,7 +229,6 @@ impl Node {
         Node { rpc, asm: Box::new(Asm::new()), pump: Some(pump), last_tick: Instant::now(), ups: 0, downs: 0 }
     }
 
-    /// What `rpcsrv`'s link thread does: read the link, hand frames to the engine, tick.
     fn step(&mut self) {
         if let Some(p) = self.pump.as_mut() {
             p.drive(Duration::from_millis(1)).unwrap();
@@ -322,9 +299,7 @@ impl Duo {
         assert!(self.until(8.0, |d| d.a.session_up(B) && d.b.session_up(A)), "the RPC session never came up over QUIC");
     }
 
-    /// A local caller on A calls the proxy endpoint: the way the server's accept
-    /// loop drives `begin` and `poll`. `after_begin` runs once the request is
-    /// begun and before the first poll.
+    /// `after_begin` runs once the request is begun and before the first poll.
     fn call_a(&mut self, msg: &mut MsgDesc, after_begin: impl FnOnce(&mut Duo)) {
         let mut call = match self.a.rpc.begin(msg, 0x77) {
             Started::Done(d) => {
@@ -346,7 +321,6 @@ impl Duo {
     }
 }
 
-/// The generated stub over the pair.
 struct Via<'a>(&'a RefCell<Duo>);
 
 impl Transport for Via<'_> {
@@ -360,8 +334,7 @@ fn echo(d: &RefCell<Duo>) -> EchoClient<Via<'_>> {
     EchoClient::new(Via(d))
 }
 
-/// The request the stub makes for `twice(x)`, so a test can hold the call open
-/// between `begin` and `poll`.
+/// The stub's request for `twice(x)`, so a test can hold the call open between `begin` and `poll`.
 fn request(x: u32) -> MsgDesc {
     struct Capture(Rc<RefCell<Option<MsgDesc>>>);
     impl Transport for Capture {
@@ -398,9 +371,6 @@ fn a_noise_session_comes_up_inside_the_quic_connection_and_a_call_is_served() {
     assert!(!d.b.rpc.host.warrants.is_empty() && d.b.rpc.host.warrants.values().all(|&badge| badge != 0), "the service is reached through a warrant badged with the session");
 }
 
-/// The authentication is Noise's, whatever QUIC lets through: B's topology pins
-/// another key for A, so A completes the QUIC handshake and never gets a session.
-///
 /// **Canary:** the same pair with the right key (the test above) is served.
 #[test]
 fn a_peer_with_the_wrong_noise_key_connects_quic_and_gets_no_session() {
@@ -412,9 +382,6 @@ fn a_peer_with_the_wrong_noise_key_connects_quic_and_gets_no_session() {
     assert_eq!(d.borrow().b.rpc.host.svc.ran, 0, "nothing was served");
 }
 
-/// A far node that goes away (the connection is lost, nothing tells the engine) is
-/// `NoConnection` for the caller after the engine's own resends: the relay cannot
-/// tell `rpcsrv` of a loss, so this is the behaviour of the system.
 #[test]
 fn a_far_node_that_goes_silent_is_no_connection_by_the_engines_own_retries() {
     let mut d = duo_with(A, B, FAST);
@@ -426,8 +393,6 @@ fn a_far_node_that_goes_silent_is_no_connection_by_the_engines_own_retries() {
     assert_eq!(m.words[0], IdlError::NoConnection.status());
 }
 
-/// The far node restarts at the same address: the pump redials, the engine
-/// dials its Noise session again over the new connection, and calls work.
 #[test]
 fn after_a_loss_the_link_and_the_session_come_back_and_calls_are_served_again() {
     let mut d = duo_with(A, B, FAST);

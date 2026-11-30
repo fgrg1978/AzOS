@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A buffer goes back only once the controller can no longer write it: a
-//! transfer the device has not finished is stopped before its pipe closes, a
-//! refused stop resets the controller, and a dead controller keeps what it
-//! was given. The mock faults on DMA to memory the driver freed, so a device
-//! that answers late turns the missing stop into a red test.
+//! A buffer goes back only once the controller can no longer write it.
+//! The mock faults on DMA to memory the driver freed.
 
 use azos_rings::Push;
 use azos_usb::class::Match;
@@ -62,7 +59,6 @@ fn closing_a_control_pipe_stops_what_it_has_queued() {
     rig.hw.kick_dev(&kb);
     assert!(rig.hw.fault().is_none(), "{:?}", rig.hw.fault());
 
-    // Endpoint 0 serves the next pipe.
     let id = rig.usb.open_pipe(claim, 0).unwrap();
     let mut end = rig.pipe_end(id);
     let buf = rig.buffer(4096);

@@ -18,7 +18,6 @@ fn enc(m: &Transport<'_>) -> Vec<u8> {
     w.into_vec()
 }
 
-/// Decode, check, and re-encode to the same bytes.
 fn canonical(b: &str) -> Transport<'static> {
     let bytes: &'static [u8] = Box::leak(hex(b).into_boxed_slice());
     let m = one(bytes);
@@ -28,9 +27,8 @@ fn canonical(b: &str) -> Transport<'static> {
 
 #[test]
 fn init_syn_of_a_client() {
-    // 41: id 1 | S (0x40); 09: version; 32: zid_len-1 = 3 in bits 7..4,
-    // whatami client = 2; zid; 0A: resolution fsn=32 bit, rid=32 bit;
-    // FF FF: batch size 65535 little-endian.
+    // 41 is id 1 | S (0x40). 09 is the version. 32 is zid_len-1 = 3 in bits 7..4 and whatami client = 2.
+    // 0A is resolution fsn=32 bit, rid=32 bit. FF FF is batch size 65535 little-endian.
     let m = canonical("41 09 32 01 02 03 04 0A FF FF");
     let Transport::Init(i) = m else { panic!() };
     assert_eq!(i.version, VERSION);
@@ -42,8 +40,7 @@ fn init_syn_of_a_client() {
 
 #[test]
 fn init_syn_without_size_block_and_with_extensions() {
-    // 81: id 1 | Z, no S: the defaults apply; 1-byte zid AA, peer = 1; chain:
-    // 81 = unit (QoS, id 1) with Z, then 27 = Z64 (0x20) | id 7 (patch), value 1.
+    // 81 is id 1 | Z, no S, so the defaults apply. 1-byte zid AA, peer = 1. Chain: 81 is unit (QoS, id 1) with Z, then 27 is Z64 (0x20) | id 7 (patch), value 1.
     let m = canonical("81 09 01 AA 81 27 01");
     let Transport::Init(i) = m else { panic!() };
     assert_eq!(i.whatami, WhatAmI::Peer);
@@ -59,7 +56,7 @@ fn init_syn_without_size_block_and_with_extensions() {
 
 #[test]
 fn init_syn_with_qos_extension() {
-    // C1: id 1 | S | Z; ... 0A FF FF; then ext 01: unit, id 1 (QoS), M=0, no Z.
+    // C1 is id 1 | S | Z. After 0A FF FF, ext 01 is a unit, id 1 (QoS), M=0, no Z.
     let m = canonical("C1 09 00 07 0A FF FF 01");
     let Transport::Init(i) = m else { panic!() };
     assert_eq!(i.whatami, WhatAmI::Router);
@@ -69,8 +66,8 @@ fn init_syn_with_qos_extension() {
 
 #[test]
 fn init_ack_of_a_router() {
-    // 61: id 1 | S | A; 70: zid_len-1 = 7, whatami router; 8-byte zid;
-    // 0A; 00 04: batch size 1024; cookie <u8;z16>: 03 AA BB CC.
+    // 61 is id 1 | S | A. 70 is zid_len-1 = 7 and whatami router, then an 8-byte zid.
+    // 0A, then 00 04 for batch size 1024. Cookie <u8;z16> is 03 AA BB CC.
     let m = canonical("61 09 70 01 02 03 04 05 06 07 08 0A 00 04 03 AA BB CC");
     let Transport::Init(i) = m else { panic!() };
     assert!(i.is_ack());
@@ -115,8 +112,7 @@ fn resolution_byte() {
 
 #[test]
 fn open_syn_and_ack() {
-    // 42: id 2 | T (lease in seconds); lease 10; initial_sn 300 = AC 02;
-    // cookie 03 AA BB CC (present: A flag clear).
+    // 42 is id 2 | T (lease in seconds). Lease 10. initial_sn 300 = AC 02. Cookie 03 AA BB CC (present: A flag clear).
     let m = canonical("42 0A AC 02 03 AA BB CC");
     let Transport::Open(o) = m else { panic!() };
     assert!(!o.is_ack());
@@ -125,8 +121,7 @@ fn open_syn_and_ack() {
     assert_eq!(o.initial_sn, 300);
     assert_eq!(o.cookie, Some(&[0xAA, 0xBB, 0xCC][..]));
 
-    // 22: id 2 | A (the ack: no cookie), no T: lease in milliseconds,
-    // 10000 = 0x2710 -> 90 4E; initial_sn 0.
+    // 22 is id 2 | A (the ack, so no cookie) and no T, so the lease is in milliseconds. 10000 = 0x2710 is 90 4E. initial_sn 0.
     let m = canonical("22 90 4E 00");
     let Transport::Open(o) = m else { panic!() };
     assert!(o.is_ack());
@@ -142,10 +137,10 @@ fn open_syn_and_ack() {
 
 #[test]
 fn close_and_keep_alive() {
-    // 23: id 3 | S (whole session); reason EXPIRED = 5.
+    // 23 is id 3 | S (whole session). Reason EXPIRED = 5.
     let m = canonical("23 05");
     assert_eq!(m, Transport::Close(Close { session: true, reason: reason::EXPIRED }));
-    // 03: link only; reason GENERIC.
+    // 03 is the link only. Reason GENERIC.
     let m = canonical("03 00");
     assert_eq!(m, Transport::Close(Close { session: false, reason: reason::GENERIC }));
     // 04: KEEP_ALIVE, nothing else.
@@ -158,13 +153,13 @@ fn close_and_keep_alive() {
 }
 
 const PUSH_HELLO: &str =
-    // 3D: PUSH | N; scope 00; suffix <u8;z16> "demo/example"
+    // 3D is PUSH | N, scope 00, suffix <u8;z16> "demo/example".
     "3D 00 0C 64 65 6D 6F 2F 65 78 61 6D 70 6C 65 \
-     41 02 05 68 65 6C 6C 6F"; // PUT | E; encoding id 1 (1<<1 = 02); payload "hello"
+     41 02 05 68 65 6C 6C 6F"; // PUT | E, encoding id 1 (1<<1 = 02), payload "hello"
 
 #[test]
 fn frame_carries_network_messages() {
-    // 25: FRAME | R; sn 1; then the PUSH.
+    // 25 is FRAME | R, sn 1, then the PUSH.
     let b = hex(&format!("25 01 {PUSH_HELLO}"));
     let Transport::Frame(f) = one(&b) else { panic!() };
     assert!(f.reliable);
@@ -192,7 +187,7 @@ fn frame_carries_network_messages() {
 
 #[test]
 fn frame_with_qos_priority_extension() {
-    // A5: FRAME | R | Z; sn 1; ext 31 = Z64 (0x20) | M (0x10) | id 1, value 5.
+    // A5 is FRAME | R | Z. sn 1. ext 31 is Z64 (0x20) | M (0x10) | id 1, value 5.
     let b = hex(&format!("A5 01 31 05 {PUSH_HELLO}"));
     let Transport::Frame(f) = one(&b) else { panic!() };
     assert_eq!(f.priority, Some(5));
@@ -211,14 +206,14 @@ fn frame_with_qos_priority_extension() {
 
 #[test]
 fn fragment() {
-    // 66: FRAGMENT | R (0x20) | M (0x40, more follow); sn 3; the raw bytes.
+    // 66 is FRAGMENT | R (0x20) | M (0x40, more follow). sn 3, then the raw bytes.
     let b = hex("66 03 DE AD BE EF");
     let Transport::Fragment(f) = one(&b) else { panic!() };
     assert!(f.reliable && f.more && !f.first && !f.drop);
     assert_eq!(f.sn, 3);
     assert_eq!(f.data, [0xDE, 0xAD, 0xBE, 0xEF]);
     assert_eq!(enc(&Transport::Fragment(f)), b);
-    // Last fragment (no M), reliable, with Z: A6; the patch-1 "first" marker is ext 02 (unit, id 2).
+    // Last fragment (no M), reliable, with Z is A6. The patch-1 "first" marker is ext 02 (unit, id 2).
     let b = hex("A6 04 02 11 22");
     let Transport::Fragment(f) = one(&b) else { panic!() };
     assert!(!f.more && f.first);

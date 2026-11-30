@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The ring-3 boundary of a class driver (`azos_usb::ring3`): the kernel's
-//! `Bridge` and the driver's `Port` over one shared region, against the xHCI
-//! mock. The class here is a vendor interface with a bulk pair, so what is
-//! under test is the boundary and not a class: what crosses, what is refused,
-//! and what the kernel does for a driver it no longer trusts.
+//! Ring-3 boundary (`azos_usb::ring3`) against the xHCI mock, through a vendor bulk interface so the boundary itself is under test.
 
 use azos_devif::outcome::{DENIED, OK};
 use azos_usb::class::{Claim, Host, Match, UsbDevice};
@@ -51,7 +47,6 @@ impl Fixture {
         Fixture { p, dev }
     }
 
-    /// Run until the driver is offered the device's interface.
     pub fn attach_event(&mut self) -> Event {
         for _ in 0..4_000 {
             self.turns(1);

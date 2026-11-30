@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! TCP Timestamps (RFC 7323, Kconfig `TCP_TIMESTAMPS`): the negotiation, the
-//! option on every segment after it, RTT measurement from the echo, PAWS, and
-//! the room the option leaves SACK.
+//! TCP Timestamps (RFC 7323, Kconfig `TCP_TIMESTAMPS`).
 //!
 //! **Canary**: built with `CONFIG_TCP_TIMESTAMPS=n` (a copy of the `.config`
 //! named by `KCONFIG_CONFIG`), every test here but the one for a peer that
@@ -29,16 +27,13 @@ fn ts(val: u32, ecr: u32) -> Vec<u8> {
     o
 }
 
-/// (TSval, TSecr) of a segment's Timestamps option.
 fn ts_of(opts: &[u8]) -> Option<(u32, u32)> {
     let v = option(opts, OPT_TS)?;
     assert_eq!(v.len(), 8, "a Timestamps option is 10 octets");
     Some((u32::from_be_bytes([v[0], v[1], v[2], v[3]]), u32::from_be_bytes([v[4], v[5], v[6], v[7]])))
 }
 
-/// A passive open from a peer whose SYN offers MSS 1460, Window Scale, SACK
-/// and Timestamps with TSval `peer_ts`. Returns (idx, our SND.NXT, the peer's
-/// next sequence, the TSval of our SYN-ACK).
+/// Returns (idx, our SND.NXT, the peer's next sequence, the TSval of our SYN-ACK).
 fn open_ts(port: u16, peer_port: u16, peer_isn: u32, peer_ts: u32) -> (usize, u32, u32, u32) {
     let opts = [mss(1460).to_vec(), WSCALE.to_vec(), SACK_PERM.to_vec(), ts(peer_ts, 0)].concat();
     let (idx, ours, theirs, synack) = establish_with(port, peer_port, peer_isn, &opts, u16::MAX);
@@ -47,8 +42,6 @@ fn open_ts(port: u16, peer_port: u16, peer_isn: u32, peer_ts: u32) -> (usize, u3
     (idx, ours, theirs, val)
 }
 
-/// Our SYN offers Timestamps, echo 0 (RFC 7323 §3.2), in Linux's 20-octet
-/// layout: MSS, SACK-Permitted + Timestamps, NOP + Window Scale.
 #[test]
 fn an_active_open_offers_timestamps() {
     let _g = begin();
@@ -62,9 +55,7 @@ fn an_active_open_offers_timestamps() {
     assert!(option(&syn.opts, 4).is_some() && option(&syn.opts, 3).is_some());
 }
 
-/// Both SYNs carried the option, so every segment after them does (§3.2):
-/// our data echoes the peer's newest clock, and its payload is the MSS less
-/// the option's 12 octets (RFC 6691).
+/// Payload is the MSS less the option's 12 octets (RFC 6691).
 #[test]
 fn a_negotiated_connection_stamps_every_segment_and_cuts_the_payload_by_the_option() {
     let _g = begin();
@@ -81,8 +72,6 @@ fn a_negotiated_connection_stamps_every_segment_and_cuts_the_payload_by_the_opti
     assert!(tcp::TcpHandle::find(7801, tcp::TcpState::Established).unwrap().negotiated().ts);
 }
 
-/// A peer that offers no Timestamps gets none, and the connection carries no
-/// options at all: the full MSS of payload.
 #[test]
 fn a_syn_without_timestamps_is_answered_without_them() {
     let _g = begin();
@@ -93,7 +82,6 @@ fn a_syn_without_timestamps_is_answered_without_them() {
     assert!(last().opts.is_empty(), "no options on the data of a connection that negotiated none");
 }
 
-/// An active open whose SYN-ACK carries Timestamps uses them; our ACK echoes it.
 #[test]
 fn an_active_open_uses_timestamps_when_the_syn_ack_carries_them() {
     let _g = begin();
@@ -112,9 +100,7 @@ fn an_active_open_uses_timestamps_when_the_syn_ack_carries_them() {
     assert!(last().opts.is_empty());
 }
 
-/// PAWS (§5): a segment inside the window whose clock is behind TS.Recent is
-/// an old duplicate. It is not delivered, and it is answered with an ACK of
-/// where we are; the same bytes with a current clock are taken.
+/// PAWS (§5): inside the window, a clock behind TS.Recent is an old duplicate.
 #[test]
 fn paws_refuses_a_segment_whose_clock_is_behind_and_takes_it_when_current() {
     let _g = begin();
@@ -136,17 +122,13 @@ fn paws_refuses_a_segment_whose_clock_is_behind_and_takes_it_when_current() {
     assert_eq!(&buf[..3], b"two");
 }
 
-/// TS.Recent follows §4.3: an out-of-order arrival does not move it (its
-/// clock is not the one a sender times the hole with), the segment that fills
-/// the hole does.
+/// §4.3: an out-of-order arrival does not move TS.Recent. That clock is not the one a sender times the hole with.
 #[test]
 fn the_echo_follows_the_segment_at_the_left_edge() {
     let _g = begin();
     let (_idx, ours, theirs, v) = open_ts(7804, 47809, 0x4500_0000, 100);
     deliver(&seg(47809, 7804, theirs, ours, PSH | ACK, u16::MAX, &ts(110, v), &[1; 100]));
     assert_eq!(ts_of(&last().opts).map(|t| t.1), Some(110));
-    // 100 bytes lost, the next 100 arrive with a later clock: the duplicate
-    // ACK still echoes 110.
     deliver(&seg(47809, 7804, theirs.wrapping_add(200), ours, PSH | ACK, u16::MAX,
                  &ts(130, v), &[3; 100]));
     assert_eq!(ts_of(&last().opts).map(|t| t.1), Some(110), "an out-of-order clock is not taken");
@@ -157,12 +139,7 @@ fn the_echo_follows_the_segment_at_the_left_edge() {
     assert_eq!(ts_of(&ack.opts).map(|t| t.1), Some(140), "the segment at the left edge sets the echo");
 }
 
-/// RTTM (§4): the ACK of a retransmitted segment is a sample, measured from
-/// the transmission it echoes — no Karn rule, and no segment timed.
-///
-/// Sent at T0, resent by the timer at T0 + 1 s; the peer's ACK at T0 + 1010
-/// ms echoes the FIRST transmission's clock: R = 1010 ms, the first sample, so
-/// SRTT = 1010 ms and RTTVAR = 505 ms.
+/// RTTM (§4). The sample is the transmission the ACK echoes: no Karn rule, and no segment timed.
 #[test]
 fn the_ack_of_a_retransmission_is_timed_from_the_transmission_it_echoes() {
     let _g = begin();
@@ -187,9 +164,7 @@ fn the_ack_of_a_retransmission_is_timed_from_the_transmission_it_echoes() {
     assert_eq!(e.rttvar, 505 * TICKS_PER_MS * 1_000);
 }
 
-/// Beside Timestamps a SACK option has room for three blocks (40 = 12 + 4 +
-/// 3 x 8), so the out-of-order queue holds three: every held range is
-/// reported, and a fourth arrival is left for the peer to resend.
+/// Beside Timestamps a SACK option has room for three blocks (40 = 12 + 4 + 3 x 8).
 #[test]
 fn beside_timestamps_three_held_ranges_are_held_and_all_reported() {
     let _g = begin();

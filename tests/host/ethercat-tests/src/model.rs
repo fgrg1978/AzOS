@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A scripted EtherCAT slave chain: enough of an ESC to run a master against.
-//!
-//! Each [`Esc`] is a 8 KiB register file plus process data RAM with the
-//! behaviours a master depends on: auto-increment, node and broadcast
-//! addressing, the working counter rules, FMMU-resolved logical access, the AL
-//! state machine (with scripted refusals and delayed transitions) and the DC
-//! receive-time latch. A [`Bus`] wires several in a line with a fixed hop
-//! delay and a per-slave clock skew, so a test can compare what the DC
-//! arithmetic computes with the delay and skew it was built with.
-//!
-//! Frames go in and out as bytes through the crate's own parser, so a test that
-//! uses the model also tests the codec against an independent reader of the
-//! same wire format.
+//! Frames go in and out as bytes through the crate's own parser, so a test that uses the model also tests the codec against an independent reader of the same wire format.
 
 use azos_ethercat::al::{status_code, transition_allowed, AlState, AL_ERROR_BIT};
 use azos_ethercat::frame::{self, Addressing, Cmd};
@@ -25,8 +14,7 @@ pub const MEM: usize = 0x2000;
 pub struct Script {
     /// Requests for these states are refused with the given AL status code.
     pub refuse: Vec<(AlState, u16)>,
-    /// SAFE-OP is refused (code 0x001D) unless all of these sync managers are
-    /// enabled with a non-zero length.
+    /// SAFE-OP is refused (code 0x001D) unless all of these sync managers are enabled with a non-zero length.
     pub require_sm: Vec<u8>,
     /// Polls of the AL status that still show the old state after a request.
     pub polls_before_change: u32,
@@ -38,8 +26,7 @@ pub struct Esc {
     /// Local clock = true time + skew (wrapping).
     pub skew: u64,
     pending: Option<(AlState, u32)>,
-    /// True time at which the frame reaches this slave going forward / coming
-    /// back, set by the bus before it runs the frame through.
+    /// True time at which the frame reaches this slave going forward / coming back, set by the bus before it runs the frame through.
     t_fwd: u64,
     t_ret: Option<u64>,
 }
@@ -208,7 +195,6 @@ pub struct Bus {
     pub slaves: Vec<Esc>,
     /// One-way wire plus forwarding time between neighbours, ns.
     pub hop_ns: u64,
-    /// Frames exchanged so far.
     pub frames: usize,
 }
 
@@ -217,8 +203,7 @@ impl Bus {
         Bus { slaves, hop_ns, frames: 0 }
     }
 
-    /// Run `frame` (a complete frame, `len` bytes) through the chain at true
-    /// time `now` and leave the reply in place.
+    /// Run `frame` (a complete frame, `len` bytes) through the chain at true time `now` and leave the reply in place.
     pub fn exchange(&mut self, frame: &mut [u8], len: usize, now: u64) {
         self.frames += 1;
         let n = self.slaves.len() as u64;
@@ -227,8 +212,7 @@ impl Bus {
             s.t_fwd = now + i * self.hop_ns;
             s.t_ret = (i + 1 < n).then(|| now + (2 * (n - 1) - i) * self.hop_ns);
         }
-        // (cmd, offset of the data, data length), collected first so the buffer
-        // can then be changed in place.
+        // (cmd, offset of the data, data length), collected first so the buffer can then be changed in place.
         let dgs: Vec<(Cmd, usize, usize)> = frame::parse(&frame[..len])
             .unwrap()
             .datagrams()
@@ -261,8 +245,7 @@ impl Bus {
                 }
                 let reads = cmd.reads();
                 let writes = cmd.writes();
-                // A read-write command writes what the master sent and returns
-                // what the slave held before.
+                // A read-write command writes what the master sent and returns what the slave held before.
                 let sent = frame[off..off + dlen].to_vec();
                 if reads {
                     let mut buf = sent.clone();

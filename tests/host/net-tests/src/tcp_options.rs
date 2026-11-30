@@ -1,24 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Window scaling (RFC 7323), SACK (RFC 2018) and the MSS option, read off
-//! the wire.
-//!
-//! **The rest of this suite negotiates nothing.** `tcp_rx::establish` sends a
-//! bare 20-byte SYN, so every other TCP module runs the unscaled, SACK-less
-//! path — which is also exactly what a peer that ignores both options gets.
-//! Every test here opens with a SYN that carries options, and checks one of
-//! the things a peer depends on:
-//!
-//! * an option is on only when BOTH SYNs carried it — a window we scale and
-//!   the peer reads raw is wrong by a factor of `2^shift`;
-//! * after the SYN exchange every window is shifted, the ones we write and the
-//!   ones we read, and the window of a SYN itself never is;
-//! * a SACK block names bytes we actually hold: never a range at or below the
-//!   cumulative ACK, never the tail of a segment we truncated, never a segment
-//!   left behind by a previous connection in the same slot.
-//!
-//! The RFC 5961 reset rule gets its own case at the edge of the scaled window,
-//! because "in window" is the one phrase scaling changes.
+//! Window scaling (RFC 7323), SACK (RFC 2018) and the MSS option, read off the wire.
 
 use super::tcp_rx::*;
 use super::{tcp, wire};
@@ -38,9 +20,7 @@ const OPT_SACK: u8 = 5;
 /// Restated from `tcp.rs` (`TCP_MSS`), as `tcp_reassembly` does.
 const OOO_SEGMENT_MAX_LEN: u32 = 1460;
 
-/// `RCV_WSCALE` is private to `tcp.rs`. Its definition is "the smallest shift
-/// that fits `TCP_BUF_SIZE - 1` in the 16-bit field", so that is what is
-/// written here, and the SYN-ACK test pins the value on the wire against it.
+/// `RCV_WSCALE` is private to `tcp.rs`: the smallest shift that fits `TCP_BUF_SIZE - 1` in the 16-bit field.
 const OUR_WSCALE: u8 = {
     let mut s = 0u8;
     while ((TCP_BUF_SIZE - 1) >> s) > u16::MAX as usize {
@@ -49,15 +29,12 @@ const OUR_WSCALE: u8 = {
     s
 };
 
-/// The largest window a scaled connection can advertise: 65535 shifted, and
-/// never more than the ring.
 const SCALED_WND: u32 = {
     let w = (u16::MAX as u32) << OUR_WSCALE;
     if w > TCP_BUF_SIZE as u32 { TCP_BUF_SIZE as u32 } else { w }
 };
 
-/// Linux's default shift, and large enough that a forgotten shift is not a
-/// near miss.
+/// Linux's default shift, large enough that a forgotten shift is not a near miss.
 const PEER_WSCALE: u8 = 7;
 
 pub(crate) fn mss(v: u16) -> [u8; 4] {
@@ -68,7 +45,6 @@ pub(crate) fn mss(v: u16) -> [u8; 4] {
 /// NOP + Window Scale, padded to a word the way Linux sends it.
 pub(crate) const WSCALE: [u8; 4] = [1, OPT_WSCALE, 3, PEER_WSCALE];
 
-/// NOP NOP + SACK-Permitted.
 pub(crate) const SACK_PERM: [u8; 4] = [1, 1, OPT_SACK_PERM, 2];
 
 /// What a Linux SYN offers, less timestamps.
@@ -76,8 +52,7 @@ fn all_options() -> Vec<u8> {
     [mss(1460), WSCALE, SACK_PERM].concat()
 }
 
-/// `tcp_rx::segment`, with TCP options. That builder hardcodes a 20-byte
-/// header, which is why nothing else in the suite can negotiate.
+/// `tcp_rx::segment` hardcodes a 20-byte header, so nothing else in the suite can negotiate.
 pub(crate) fn seg(
     src_port: u16, dst_port: u16, seq: u32, ack: u32,
     flags: u8, window: u16, opts: &[u8], payload: &[u8],
@@ -91,8 +66,8 @@ pub(crate) fn seg(
     s.push((((20 + opts.len()) / 4) as u8) << 4);
     s.push(flags);
     s.extend_from_slice(&window.to_be_bytes());
-    s.extend_from_slice(&[0, 0]); // checksum placeholder
-    s.extend_from_slice(&[0, 0]); // urgent
+    s.extend_from_slice(&[0, 0]);
+    s.extend_from_slice(&[0, 0]);
     s.extend_from_slice(opts);
     s.extend_from_slice(payload);
     let pseudo = wire::pseudo_checksum(&PEER_IP, &OUR_IP, wire::IP_PROTO_TCP, s.len() as u16);
@@ -101,7 +76,6 @@ pub(crate) fn seg(
     s
 }
 
-/// A segment the stack put on the wire, options included.
 #[derive(Debug, Clone)]
 pub(crate) struct Seg {
     pub(crate) seq: u32,
@@ -135,7 +109,6 @@ pub(crate) fn last() -> Seg {
     sent().pop().expect("a segment should have been sent")
 }
 
-/// The value bytes of the first option of `kind`, walking NOPs and lengths.
 pub(crate) fn option(opts: &[u8], kind: u8) -> Option<Vec<u8>> {
     let mut i = 0;
     while i < opts.len() {
@@ -157,7 +130,6 @@ pub(crate) fn option(opts: &[u8], kind: u8) -> Option<Vec<u8>> {
     None
 }
 
-/// The SACK blocks a segment carries, in the order it carries them.
 pub(crate) fn sack_blocks(s: &Seg) -> Vec<(u32, u32)> {
     option(&s.opts, OPT_SACK)
         .map(|v| {
@@ -171,9 +143,7 @@ pub(crate) fn sack_blocks(s: &Seg) -> Vec<(u32, u32)> {
         .unwrap_or_default()
 }
 
-/// Complete a passive open on a port that is already listening: a SYN carrying
-/// `syn_opts`, then a third leg advertising `ack_window`.
-/// Returns (idx, our snd.nxt, the peer's next sequence, the SYN-ACK).
+/// Passive open on a port already listening. Returns (idx, our snd.nxt, the peer's next sequence, the SYN-ACK).
 pub(crate) fn handshake(
     port: u16, peer_port: u16, peer_isn: u32, syn_opts: &[u8], ack_window: u16,
 ) -> (usize, u32, u32, Seg) {
@@ -201,8 +171,7 @@ pub(crate) fn establish_with(
     handshake(port, peer_port, peer_isn, syn_opts, ack_window)
 }
 
-/// Dial out, and answer our SYN with a SYN-ACK carrying `opts` and `window`.
-/// Returns (idx, our snd.nxt, the peer's next sequence).
+/// Active open. Returns (idx, our snd.nxt, the peer's next sequence).
 pub(crate) fn open_active(
     local_port: u16, peer_port: u16, peer_isn: u32, opts: &[u8], window: u16,
 ) -> (usize, u32, u32) {
@@ -221,10 +190,7 @@ pub(crate) fn open_active(
     (idx, iss.wrapping_add(1), peer_isn.wrapping_add(1))
 }
 
-/// Deliver `n` in-order bytes starting at `theirs`, in 1 KiB segments, and
-/// return the next sequence. Carries `ours` as the ACK (U06-1/U13-1: an
-/// unacceptable ACK now drops the whole segment, so `ack = 0` stopped being
-/// a convenience and became wrong).
+/// `n` in-order bytes from `theirs`, in 1 KiB segments, returning the next sequence. ACK is `ours`: an unacceptable ACK drops the whole segment.
 fn fill(port: u16, peer_port: u16, ours: u32, mut theirs: u32, n: usize) -> u32 {
     let chunk = [0x5Au8; 1024];
     let mut left = n;
@@ -237,8 +203,7 @@ fn fill(port: u16, peer_port: u16, ours: u32, mut theirs: u32, n: usize) -> u32 
     theirs
 }
 
-/// `fill`, reading connection `idx` empty after each segment, so the receive
-/// ring never holds more than one and every arrival sees the whole window.
+/// `fill`, draining `idx` after each segment so the ring never holds more than one and every arrival sees the whole window.
 fn fill_draining(idx: usize, port: u16, peer_port: u16, ours: u32, mut theirs: u32, n: usize) -> u32 {
     let chunk = [0x5Au8; 1024];
     let mut buf = [0u8; 4096];
@@ -253,26 +218,18 @@ fn fill_draining(idx: usize, port: u16, peer_port: u16, ours: u32, mut theirs: u
     theirs
 }
 
-/// The window field for `buffered` unread bytes on a scaled connection.
 fn scaled_window(buffered: usize) -> u16 {
     ((TCP_BUF_SIZE - buffered - 1) >> OUR_WSCALE).min(u16::MAX as usize) as u16
 }
 
-/// The window field for `buffered` unread bytes on an unscaled connection: the
-/// free space, saturated. 65535 at the 128 KiB ring, where a shift would show.
+/// Unscaled free space, saturated. 65535 at the 128 KiB ring, where a shift would show.
 fn raw_window(buffered: usize) -> u16 {
     (TCP_BUF_SIZE - buffered - 1).min(u16::MAX as usize) as u16
 }
 
-/// 10 KiB unread: enough to pull a scaled window below the 65535 an unscaled
-/// one still shows, which an empty buffer does not (both read 65535).
+/// 10 KiB unread pulls a scaled window below the 65535 an unscaled one still shows. An empty buffer does not: both read 65535.
 const BUFFERED: usize = 10 * 1024;
 
-// ── Negotiation ──────────────────────────────────────────────────────────────
-
-/// A SYN-ACK may carry Window Scale only if the SYN did (RFC 7323 §2.2), and
-/// SACK-Permitted likewise: an option one end never offered is one it will
-/// never honour. Every SYN-ACK carries our MSS, and its window is not scaled.
 #[test]
 fn a_syn_ack_carries_window_scale_and_sack_permitted_only_if_the_syn_did() {
     let _g = begin();
@@ -305,8 +262,7 @@ fn a_syn_ack_carries_window_scale_and_sack_permitted_only_if_the_syn_did() {
     }
 }
 
-/// An active open offers both options, and its SYN's window is not scaled —
-/// the shift it offers is not in force until the SYN-ACK agrees to it.
+/// The shift is not in force until the SYN-ACK agrees, so the SYN window is raw.
 #[test]
 fn an_active_open_offers_both_options_in_a_syn_whose_window_is_not_scaled() {
     let _g = begin();
@@ -322,17 +278,7 @@ fn an_active_open_offers_both_options_in_a_syn_whose_window_is_not_scaled() {
     assert_eq!(syn.window, EMPTY_WINDOW, "RFC 7323 §2.2: a SYN's window is never scaled");
 }
 
-// ── The configured ring size ─────────────────────────────────────────────────
-
-/// A connection is its two rings, each `TCP_BUF_SIZE` bytes from `.config`, and
-/// a fixed amount of state, so the static table follows the configured size
-/// byte for byte. `STATE` was measured at 6,088 B and grew by 24 B for delayed-ACK state and by 24 B for the IPv6
-/// endpoint addresses (`tcp::IpAddr`), by 24 B for Timestamps (RFC 7323) and by 8 B for ECN (RFC 3168): 268,312 B per connection
-/// at 131072 (edge, embedded) and 38,936 B at 16384 (fleet), the figures
-/// `config/limits/Kconfig.limits` quotes. `STATE` is exact on purpose:
-/// whoever adds or resizes a `TcpConn` field updates it here, together with
-/// those figures in `config/limits/Kconfig.limits` (also quoted in
-/// `config/subsys/Kconfig.net`).
+/// `STATE` is exact: resizing a `TcpConn` field fails here. Update the figures in `config/limits/Kconfig.limits` (also `config/subsys/Kconfig.net`) with it.
 #[test]
 fn a_connection_is_two_rings_of_the_configured_size_plus_fixed_state() {
     const STATE: usize = 6_168;
@@ -349,12 +295,7 @@ fn a_connection_is_two_rings_of_the_configured_size_plus_fixed_state() {
     );
 }
 
-/// The shift a SYN offers and the window it carries follow the configured ring.
-/// Stated independently of `OUR_WSCALE` and `EMPTY_WINDOW`, which restate the
-/// code's own expressions: for a power-of-two ring (`crates/core/limits/build.rs`)
-/// the smallest shift that fits `TCP_BUF_SIZE - 1` in 16 bits is
-/// `log2(TCP_BUF_SIZE) - 16`, never below 0 (1 at 131072, 0 at 16384), and a
-/// SYN's window is the empty ring's free space, `TCP_BUF_SIZE - 1`, saturated.
+/// Independent of `OUR_WSCALE` and `EMPTY_WINDOW`. Power-of-two ring (`crates/core/limits/build.rs`): shift is `log2(TCP_BUF_SIZE) - 16`, SYN window is `TCP_BUF_SIZE - 1` saturated.
 #[test]
 fn the_offered_shift_and_the_syn_window_follow_the_configured_ring() {
     let _g = begin();
@@ -372,15 +313,7 @@ fn the_offered_shift_and_the_syn_window_follow_the_configured_ring() {
         TCP_BUF_SIZE - 1);
 }
 
-/// Slow start lasts until the send ring is the bound. The initial ssthresh is
-/// `TCP_BUF_SIZE` and `cwnd` never exceeds the send ring of the same size, so
-/// every ACK of one full segment releases two until the next pair no longer
-/// fits in the ring. A threshold below the ring would end slow start early, and
-/// from there an ACK of one segment releases one. The peer's window,
-/// 65535 << 7, is larger than any ring `config/subsys/Kconfig.net` allows.
-///
-/// A threshold at or above the ring cannot be told apart from `TCP_BUF_SIZE`
-/// this way: `grow_cwnd` stops at the ring either way.
+/// Peer window 65535 << 7 is larger than any ring `config/subsys/Kconfig.net` allows. A threshold at or above the ring cannot be told from `TCP_BUF_SIZE`: `grow_cwnd` stops at the ring either way.
 #[test]
 fn slow_start_lasts_until_the_send_ring_is_full() {
     const SEG: usize = 1460;
@@ -424,9 +357,6 @@ fn slow_start_lasts_until_the_send_ring_is_full() {
     );
 }
 
-/// The options walk keeps the MSS answers the boot conformance block asserts
-/// (kernel/src/main.rs), and does not stop at the MSS: options after it must
-/// still be read, and a truncated Window Scale must not switch scaling on.
 #[test]
 fn the_option_walk_keeps_its_mss_answers_and_reads_past_the_mss() {
     let _g = begin();
@@ -452,8 +382,7 @@ fn the_option_walk_keeps_its_mss_answers_and_reads_past_the_mss() {
     }
 }
 
-/// A SYN-ACK retransmission repeats exactly the options of the first one. One
-/// that dropped Window Scale would leave the peer scaling windows we read raw.
+/// Dropping Window Scale on the retry would leave the peer scaling windows we read raw.
 #[test]
 fn a_syn_ack_retransmission_repeats_exactly_the_options_first_sent() {
     let _g = begin();
@@ -478,10 +407,6 @@ fn a_syn_ack_retransmission_repeats_exactly_the_options_first_sent() {
     assert_eq!(option(&bare.opts, OPT_SACK_PERM), None);
 }
 
-// ── Windows we read ──────────────────────────────────────────────────────────
-
-/// The third leg of a passive open is the first segment without SYN, so its
-/// window is scaled: window 10 at shift 7 is 1280 bytes.
 #[test]
 fn the_window_on_the_third_leg_is_scaled() {
     let _g = begin();
@@ -492,7 +417,6 @@ fn the_window_on_the_third_leg_is_scaled() {
     );
 }
 
-/// Every ACK after the handshake is scaled the same way.
 #[test]
 fn every_window_read_after_the_handshake_is_scaled() {
     let _g = begin();
@@ -504,8 +428,7 @@ fn every_window_read_after_the_handshake_is_scaled() {
     );
 }
 
-/// The window of a SYN-ACK is read raw even though the same segment agrees to
-/// a shift (RFC 7323 §2.2): 100 means 100.
+/// RFC 7323 §2.2: the SYN-ACK window is raw even though that segment agrees to the shift.
 #[test]
 fn a_syn_ack_window_is_read_unscaled_even_when_it_agrees_to_a_shift() {
     let _g = begin();
@@ -516,11 +439,7 @@ fn a_syn_ack_window_is_read_unscaled_even_when_it_agrees_to_a_shift() {
     );
 }
 
-// ── Windows we write ─────────────────────────────────────────────────────────
-
-/// With scaling on, the field is the free space shifted and rounded DOWN:
-/// 120831 free is 60415, and rounding up to 60416 would promise a byte the
-/// ring does not have.
+/// Rounding up would promise a byte the ring does not have.
 #[test]
 fn the_advertised_window_is_the_free_space_shifted_and_rounded_down() {
     let _g = begin();
@@ -532,8 +451,6 @@ fn the_advertised_window_is_the_free_space_shifted_and_rounded_down() {
     );
 }
 
-/// A passive open whose SYN did not offer Window Scale scales nothing, in
-/// either direction, even though we could have.
 #[test]
 fn a_passive_open_without_window_scale_in_the_syn_scales_nothing() {
     let _g = begin();
@@ -548,8 +465,6 @@ fn a_passive_open_without_window_scale_in_the_syn_scales_nothing() {
     );
 }
 
-/// An active open whose SYN-ACK does not carry Window Scale scales nothing,
-/// though our SYN offered it; one whose SYN-ACK does, scales.
 #[test]
 fn an_active_open_scales_only_if_the_syn_ack_carries_window_scale() {
     let _g = begin();
@@ -564,9 +479,7 @@ fn an_active_open_scales_only_if_the_syn_ack_carries_window_scale() {
         "a SYN-ACK carrying Window Scale turns scaling on for the active side too");
 }
 
-/// Every control segment a connection sends carries the scaled live window,
-/// not the 65535 constant: unshifted by the peer, the constant promises the
-/// whole ring on every duplicate ACK, keep-alive and FIN acknowledgement.
+/// Unshifted, a constant 65535 promises the whole ring on every duplicate ACK, keep-alive and FIN acknowledgement.
 #[test]
 fn control_segments_after_the_handshake_carry_the_scaled_window() {
     let _g = begin();
@@ -592,16 +505,7 @@ fn control_segments_after_the_handshake_carry_the_scaled_window() {
     assert_eq!(last().window, want, "the ACK of the peer's FIN");
 }
 
-// ── "In window" under scaling ────────────────────────────────────────────────
-
-/// A scaled connection offers the whole ring, so a segment 70 000 bytes ahead,
-/// past any unscaled window, is in its window and must be held.
-///
-/// Needs a scaled window above 70 004 B, which only a ring of 128 KiB or more
-/// has: at 64 KiB or less the shift is 0 and the scaled window is the unscaled
-/// one. Below that the test prints why it did not run (`cargo test --
-/// --nocapture` shows the line) and returns. The unscaled half of the property
-/// holds at every size and is the next test.
+/// Needs a scaled window above 70 004 B (a ring of 128 KiB or more). At 64 KiB or less the shift is 0 and this returns.
 #[test]
 fn data_past_the_unscaled_window_is_held_on_a_scaled_connection() {
     const FAR: u32 = 70_000;
@@ -626,17 +530,7 @@ fn data_past_the_unscaled_window_is_held_on_a_scaled_connection() {
     );
 }
 
-/// An unscaled connection offers `EMPTY_WINDOW` bytes, 65535 at the 128 KiB
-/// ring and 16383 at 16 KiB, whatever its ring holds: a segment whose first
-/// byte is one past that window is dropped, and one whose last byte is the
-/// window's last is held. The blind-injection cost of a peer that negotiated
-/// nothing does not move.
-///
-/// Both segments arrive on an empty ring, and the bytes before them are read
-/// as they arrive (`fill_draining`), so the ring never holds more than one
-/// segment: when the held one is delivered and RCV.NXT reaches the window's
-/// edge, the dropped one would have been delivered right after it had it been
-/// held. The final ACK tells the two apart at every ring size.
+/// Both segments arrive on an empty ring (`fill_draining`), so the final ACK shows whether the one past the window was held.
 #[test]
 fn data_past_the_unscaled_window_is_dropped_on_an_unscaled_connection() {
     let _g = begin();
@@ -659,9 +553,7 @@ fn data_past_the_unscaled_window_is_dropped_on_an_unscaled_connection() {
     );
 }
 
-/// RFC 5961 §3.2 under scaling: a reset must hit RCV.NXT exactly, however
-/// large the window. Resets just past the unscaled window, at the scaled edge
-/// and just beyond it change nothing; the exact one still closes.
+/// RFC 5961 §3.2: a reset must hit RCV.NXT exactly, however large the window.
 #[test]
 fn a_reset_at_the_edge_of_a_scaled_window_does_not_close_the_connection() {
     let _g = begin();
@@ -679,10 +571,7 @@ fn a_reset_at_the_edge_of_a_scaled_window_does_not_close_the_connection() {
         "a RST at exactly RCV.NXT must still close, got {}", st(tcp::conn_state(idx)));
 }
 
-// ── SACK ─────────────────────────────────────────────────────────────────────
-
-/// Each held segment is reported, the newest block first (RFC 2018 §4), and
-/// the ACK that fills one hole still reports what lies past the next.
+/// RFC 2018 §4. Filling one hole still reports what lies past the next.
 #[test]
 fn sack_blocks_name_what_is_held_with_the_newest_first() {
     let _g = begin();
@@ -707,7 +596,6 @@ fn sack_blocks_name_what_is_held_with_the_newest_first() {
         "the in-order ACK still reports the segment past the remaining hole");
 }
 
-/// Adjacent held segments are one block, not two.
 #[test]
 fn adjacent_held_segments_are_reported_as_one_block() {
     let _g = begin();
@@ -717,8 +605,7 @@ fn adjacent_held_segments_are_reported_as_one_block() {
     assert_eq!(sack_blocks(&last()), vec![(t.wrapping_add(10), t.wrapping_add(18))]);
 }
 
-/// A held segment is truncated to one slot, and its block must say so: SACKing
-/// the truncated tail tells the sender bytes we dropped are safe with us.
+/// SACKing the truncated tail tells the sender bytes we dropped are safe with us.
 #[test]
 fn a_sack_block_covers_the_bytes_stored_not_the_bytes_received() {
     let _g = begin();
@@ -731,11 +618,7 @@ fn a_sack_block_covers_the_bytes_stored_not_the_bytes_received() {
     );
 }
 
-/// A block once sent is never withdrawn while its bytes are above the
-/// cumulative ACK (no reneging, RFC 2018 §8). With four segments held, arrivals
-/// that do not fit (beyond every held segment, before them, across one) are
-/// dropped, and the ACK answering each still names exactly the four held
-/// segments. Asserted on the wire, where the sender reads it.
+/// RFC 2018 §8: no reneging while the bytes sit above the cumulative ACK.
 #[test]
 fn a_full_queue_never_withdraws_a_reported_sack_block() {
     let _g = begin();
@@ -763,7 +646,6 @@ fn a_full_queue_never_withdraws_a_reported_sack_block() {
     }
 }
 
-/// No SACK-Permitted in the SYN, no SACK option on any ACK.
 #[test]
 fn no_sack_option_without_sack_permitted_in_the_syn() {
     let _g = begin();
@@ -775,9 +657,7 @@ fn no_sack_option_without_sack_permitted_in_the_syn() {
     assert!(dup.opts.is_empty(), "an ACK carried options {:?} the peer never permitted", dup.opts);
 }
 
-/// A held segment the ring could only partly absorb is left AT RCV.NXT, and a
-/// block there would sit on the cumulative ACK — never reported. After a drain
-/// its remainder is taken up in order and nothing is lost.
+/// A block at RCV.NXT would sit on the cumulative ACK. After a drain the remainder is taken in order.
 #[test]
 fn a_held_remainder_at_rcv_nxt_is_never_reported_as_sacked() {
     let _g = begin();
@@ -813,9 +693,7 @@ fn a_held_remainder_at_rcv_nxt_is_never_reported_as_sacked() {
     assert_eq!(&buf[..n.max(0) as usize], b"YZ");
 }
 
-/// A retransmission routinely covers the front of a segment already held. The
-/// held tail must still be delivered — matching only a segment that starts
-/// exactly at RCV.NXT stranded it below RCV.NXT for good.
+/// Matching only a segment that starts exactly at RCV.NXT would strand the tail below it.
 #[test]
 fn a_retransmission_overlapping_a_held_segment_releases_its_tail() {
     let _g = begin();
@@ -829,9 +707,7 @@ fn a_retransmission_overlapping_a_held_segment_releases_its_tail() {
     assert_eq!(&buf[..n.max(0) as usize], b"0123456789AB");
 }
 
-/// A slot freed by a reset and reused must not carry the old connection's held
-/// segments: a flush would splice one peer's bytes into another's stream, and
-/// a SACK block would report them as received.
+/// A flush would splice one peer's bytes into the next stream, and a SACK would report them as received.
 #[test]
 fn a_reused_slot_does_not_inherit_the_previous_connections_held_segments() {
     let _g = begin();
@@ -841,8 +717,7 @@ fn a_reused_slot_does_not_inherit_the_previous_connections_held_segments() {
     deliver(&seg(45097, 7897, t, 0, RST, 0, &[], &[]));
     assert!(tcp::conn_state(idx) == tcp::TcpState::Closed, "precondition: reset");
 
-    // Same listener, another peer port, the same ISN: RCV.NXT lands exactly
-    // where the old connection's was.
+    // Same listener, another peer port, the same ISN: RCV.NXT lands where the old connection's was.
     let (idx2, ours2, t2, _) = handshake(7897, 45098, 0x1500_0000, &all_options(), 4096);
     assert_eq!(idx2, idx, "precondition: the freed slot is the one reused");
     assert_eq!(t2, t);
@@ -855,9 +730,6 @@ fn a_reused_slot_does_not_inherit_the_previous_connections_held_segments() {
     assert_eq!(tcp::recv(idx2, &mut buf), 10);
 }
 
-// ── MSS ──────────────────────────────────────────────────────────────────────
-
-/// The peer's MSS bounds every segment we send.
 #[test]
 fn the_peers_mss_bounds_the_segments_we_send() {
     let _g = begin();

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Shared by the suites: the fixtures, a clock, and a TLS server on loopback.
 #![allow(dead_code)]
 
 use std::io::{Read, Write};
@@ -21,8 +20,7 @@ pub const OTHER_KEY: &[u8] = include_bytes!("../../pki/other_key.der");
 pub const EXPIRED: &[u8] = include_bytes!("../../pki/expired.der");
 pub const EXPIRED_KEY: &[u8] = include_bytes!("../../pki/expired_key.der");
 
-/// The pins as `pki/gen.sh` prints them, from OpenSSL (`x509 -pubkey | pkey
-/// -pubin -outform DER | dgst -sha256`): an oracle that is not this code.
+/// Pins as `pki/gen.sh` prints them (`x509 -pubkey | pkey -pubin -outform DER | dgst -sha256`): an oracle that is not this code.
 pub const GOOD_PIN: &str = "82d7b7beae24051a8c8e1eff0f77c816547f45e1908c912eb82418f5a19531a2";
 pub const OTHER_PIN: &str = "e80a35476a947c49e8cb116a9d18d59e555458aa6147703a1e1ba9c5db945e24";
 pub const EXPIRED_PIN: &str = "59f282e437f47f18ea01280cbb789438bc32866b4614a9a7bcf07957e845d746";
@@ -37,7 +35,6 @@ pub fn pin_of(hex: &str) -> Pin {
     pin::from_hex(hex).expect("a pin")
 }
 
-/// A clock stuck at one instant.
 #[derive(Debug)]
 pub struct At(pub u64);
 
@@ -51,11 +48,8 @@ pub fn at(secs: u64) -> Arc<dyn TimeProvider> {
     Arc::new(At(secs))
 }
 
-/// What the loopback server does once the handshake is done.
 pub enum Reply {
-    /// Read the request, answer 200 with this body (and a Content-Length), then close_notify.
     Ok(Vec<u8>),
-    /// Answer with this status line and no body.
     Status(u16),
     /// Promise `claimed` bytes, send `sent` of them, and drop the TCP connection with no close_notify.
     Cut { claimed: usize, sent: usize },
@@ -128,7 +122,6 @@ fn serve_config(config: Arc<rustls::ServerConfig>, reply: Reply) -> (SocketAddr,
     (addr, handle)
 }
 
-/// The rows of a source at `addr` pinned to `pins`.
 pub fn rows(addr: SocketAddr, host: &str, pins: &[&str]) -> String {
     let mut text = format!("host={host}\naddr={addr}\npath=/azos/acme.pkg\n");
     for (i, p) in pins.iter().enumerate() {

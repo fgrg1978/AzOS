@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A directory's walk costs what it maps, not what it claims: a hole is
-//! skipped whole, and one call has a step allowance.
-//!
 //! **Canary.** `hole-walk-canary`: a hole is walked one block at a time.
 
 use azos_ext4::{DirEntry, Error, Inode, Volume};

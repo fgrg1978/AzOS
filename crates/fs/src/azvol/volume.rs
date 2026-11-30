@@ -1,36 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A mounted azvol volume: format, mount, the file and directory operations,
-//! and the commit protocol.
-//!
-//! **Transactions.** Everything between two commits is one transaction. The
-//! operations change the in-memory state and write new (never committed)
-//! blocks; `commit` makes the transaction durable in this order:
-//!
-//! 1. each changed inode's extent tree and record (the records are written
-//!    into the inode table, itself a file, through the same copy-on-write
-//!    path), then the inode table's own tree;
-//! 2. the checksum-table blocks and the bitmap blocks changed so far (the
-//!    bitmap still lists every block the OLD tree names: a superset);
-//! 3. **flush**, then the superblock into the copy slot that does not hold
-//!    the newest generation, then **flush**;
-//! 4. only now are the blocks the old tree gave up freed in the bitmap
-//!    (the ones a retained snapshot still names went to the dead list in 1
-//!    instead, see [`super::snap`]), and the device is told they hold
-//!    nothing ([`BlockDev::discard`], a hint whose answer changes nothing).
-//!
-//! The snapshot table and the dead list are written between 1 and 2, after
-//! the last tree that can add to the dead list. [`super::group`] scopes a
-//! transaction to a caller-chosen set of operations.
-//!
-//! A cut at any point leaves either the old superblock or the new one
-//! valid, and every block either of them names intact. A cut between 3 and
-//! 4 leaves blocks marked used that nothing names; the population count of
-//! the stored bitmap then differs from the superblock's `used_blocks` and
-//! the next mount rebuilds the map from the trees.
-//!
-//! A failed commit poisons the handle (the in-memory state no longer
-//! matches any state the disk can show); remount to continue.
+//! A mounted volume. `commit` writes new trees, then checksums and the bitmap (still a superset of the old tree), then the superblock, and only then frees blocks the old tree gave up.
+//! A cut leaves either superblock valid and every block it names intact. A cut before the frees leaves used blocks nothing names. The next mount rebuilds the map. A failed commit poisons the handle.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -67,7 +38,6 @@ pub struct FormatOptions<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MountReport {
-    /// Generation mounted.
     pub generation: u64,
     /// Superblock copy that was newest (0 or 1).
     pub slot: u8,
@@ -89,7 +59,6 @@ pub struct Stat {
     pub igen: u32,
     /// Volume blocks the file's data occupies.
     pub blocks: u64,
-    /// Extents and tree-node blocks holding the extent list.
     pub extents: u64,
     pub tree_nodes: u64,
 }
@@ -119,12 +88,11 @@ pub struct Volume<D: BlockDev> {
     pub(super) sb: Superblock,
     pub(super) itable: Inode,
     pub(super) inodes: BTreeMap<u64, Inode>,
-    /// The snapshot-table and dead-list files ([`super::snap`]).
+    /// Snapshot-table file. `deadf` is the dead list ([`super::snap`]).
     pub(super) snaptab: Inode,
     pub(super) deadf: Inode,
     pub(super) group: Option<GroupSaved>,
-    /// Per slot, the highest generation a discarded group handed out: the
-    /// next create of that slot goes past it.
+    /// Per slot, the highest generation a discarded group handed out. The next create of that slot goes past it.
     pub(super) reissued: BTreeMap<u64, u32>,
     pub(super) poisoned: bool,
     /// Asked before a snapshot is dropped; `None`: every drop goes ahead.
@@ -145,18 +113,13 @@ fn zero_blocks<D: BlockDev>(dev: &mut D, first: u64, n: u64) -> Result<(), Error
 }
 
 impl<D: BlockDev> Volume<D> {
-    // ---- format / mount ---------------------------------------------------
-
-    /// Lay out an empty volume on `dev` and return it mounted (the root
-    /// directory committed as generation 2).
+    /// Lay out an empty volume on `dev` and return it mounted, the root committed as generation 2.
     pub fn format(dev: D, opts: &FormatOptions) -> Result<Volume<D>, Error> {
         Volume::format_inner(dev, opts, None)
     }
 
-    /// Like [`Volume::format`], for a sealed volume: every block of the data
-    /// area is ChaCha20-Poly1305 under a key derived from `key` and the
-    /// volume's uuid ([`super::seal`]). `opts.uuid` must be fresh for every
-    /// format. The volume holds fewer than 2^32 blocks.
+    /// Like [`Volume::format`], with every data block ChaCha20-Poly1305 under a key derived from `key` and the volume's uuid.
+    /// `opts.uuid` must be fresh for every format. The volume holds fewer than 2^32 blocks.
     pub fn format_sealed(dev: D, opts: &FormatOptions, key: &VolumeKey) -> Result<Volume<D>, Error> {
         Volume::format_inner(dev, opts, Some(key))
     }
@@ -221,12 +184,8 @@ impl<D: BlockDev> Volume<D> {
         Volume::mount_inner(dev, true, None)
     }
 
-    /// Mount a sealed volume. [`Error::WrongKey`] when `key` is not the one
-    /// it was formatted with (nothing of the data is read), [`Error::Unsupported`]
-    /// when the volume is not sealed. The mount commits a new generation
-    /// before it returns, so the generation a sealed write is made in was
-    /// never used by an earlier mount, whatever that mount's cut left on the
-    /// medium (see [`super::seal`]).
+    /// Mount a sealed volume. [`Error::WrongKey`] when `key` does not match (nothing of the data is read), [`Error::Unsupported`] when it is not sealed.
+    /// Commits a new generation first, so a sealed write's generation was never used by an earlier mount, whatever that mount's cut left behind.
     pub fn mount_sealed(dev: D, key: &VolumeKey) -> Result<Volume<D>, Error> {
         let mut v = Volume::mount_inner(dev, true, Some(key))?;
         v.open_generation()?;
@@ -367,13 +326,12 @@ impl<D: BlockDev> Volume<D> {
         &mut self.core.dev
     }
 
-    /// Give the device back WITHOUT committing; uncommitted changes are lost.
+    /// Give the device back without committing. Uncommitted changes are lost.
     pub fn into_device(self) -> D {
         self.core.dev
     }
 
-    /// Wall-clock source for ctime/mtime: the caller supplies the time, the
-    /// format layer has no clock.
+    /// Caller-supplied clock for ctime and mtime. The format layer has none.
     pub fn set_time_ns(&mut self, ns: u64) {
         self.core.time_ns = ns;
     }
@@ -389,8 +347,6 @@ impl<D: BlockDev> Volume<D> {
             inode_slots: self.sb.inode_slots,
         }
     }
-
-    // ---- inode cache -------------------------------------------------------
 
     pub(super) fn begin(&mut self) -> Result<(), Error> {
         if self.poisoned {
@@ -457,10 +413,7 @@ impl<D: BlockDev> Volume<D> {
         inode.dirty = true;
     }
 
-    // ---- directories ---------------------------------------------------------
-
-    /// Run `f(file_block, block)` over a directory's blocks until it
-    /// returns `true`.
+    /// Call `f(file_block, block)` over the directory's blocks until it returns `true`.
     pub(super) fn dir_scan<F: FnMut(u64, &[u8]) -> Result<bool, Error>>(&mut self, dir: u64, mut f: F) -> Result<(), Error> {
         let Volume { core, inodes, .. } = self;
         let d = inodes.get(&dir).ok_or(Error::NotFound)?;
@@ -537,8 +490,6 @@ impl<D: BlockDev> Volume<D> {
         Ok(empty)
     }
 
-    // ---- public operations ------------------------------------------------------
-
     pub fn root(&self) -> u64 {
         ROOT_INO
     }
@@ -599,7 +550,6 @@ impl<D: BlockDev> Volume<D> {
         })
     }
 
-    /// Create a file or directory `name` in `dir`.
     pub fn create(&mut self, dir: u64, name: &[u8], kind: Kind, mode: u16) -> Result<u64, Error> {
         self.begin()?;
         if !matches!(kind, Kind::File | Kind::Dir) {
@@ -612,7 +562,6 @@ impl<D: BlockDev> Volume<D> {
         if self.dir_find(dir, name)?.is_some() {
             return Err(Error::Exists);
         }
-        // Which slot would the new inode take (free list first)?
         let (ino, next_free, igen, from_free) = if self.sb.free_head != 0 {
             let f = self.sb.free_head;
             self.load(f)?;
@@ -677,20 +626,15 @@ impl<D: BlockDev> Volume<D> {
         r
     }
 
-    /// The generation of in-use inode `ino`: it changes whenever the slot
-    /// is handed to a new file, so `(ino, igen)` names one file for the life
-    /// of the mount.
+    /// Generation of in-use inode `ino`. It changes when the slot is reused, so `(ino, igen)` names one file for this mount.
     pub fn igen(&mut self, ino: u64) -> Result<u32, Error> {
         self.begin()?;
         self.live(ino, None)?;
         Ok(self.inodes[&ino].igen)
     }
 
-    /// Move the entry `name` of `dir` to `to_name` of `to_dir`: the same
-    /// inode under the new name, so whoever holds it by `(ino, igen)` follows
-    /// it. An entry already at the target is unlinked first (a file by a
-    /// file, a directory by an empty directory). A directory cannot move
-    /// beneath itself.
+    /// Move `name` in `dir` to `to_name` in `to_dir`. Same inode, so `(ino, igen)` still finds it.
+    /// An existing target is unlinked first (a file by a file, an empty directory by a directory). A directory cannot move beneath itself.
     pub fn rename(&mut self, dir: u64, name: &[u8], to_dir: u64, to_name: &[u8]) -> Result<(), Error> {
         self.begin()?;
         if !dir::name_ok(to_name) {
@@ -721,12 +665,11 @@ impl<D: BlockDev> Volume<D> {
             Err(Error::NotFound) => {}
             Err(e) => return Err(e),
         }
-        // Loaded again: the lookups and the unlink may have dropped them from
-        // the cache.
+        // Look these up again. The earlier lookups and the unlink may have dropped them from the cache.
         self.live(to_dir, Some(Kind::Dir))?;
         self.dir_add(to_dir, to_name, src.ino, src.kind as u8)?;
         self.live(dir, Some(Kind::Dir))?;
-        // Found again: the add may have rewritten the block that holds it.
+        // Find the entry again. The add may have rewritten the block that holds it.
         let (fb, rec, mut blk) = self.dir_find(dir, name)?.ok_or(Error::NotFound)?;
         dir::remove(&mut blk, &rec);
         self.dir_write_block(dir, fb, &blk)?;
@@ -760,12 +703,10 @@ impl<D: BlockDev> Volume<D> {
             let at = off + done as u64;
             let take = (data.len() - done).min((WRITE_CHUNK - at % WRITE_CHUNK) as usize);
             if let Err(e) = core.write_range(f, at, &data[done..done + take]) {
-                // a failed chunk may have mapped blocks past the size the
-                // file keeps: unmap them and zero the tail (the bytes below
-                // that size that were written stay written)
+                // A failed chunk may have mapped blocks past the size the file keeps. Unmap them and zero the tail. Bytes below that size stay written.
                 let keep = f.size.max(off + done as u64);
                 if core.discard_past(f, keep).is_err() {
-                    // the file's tail can no longer be vouched for
+                    // The file's tail can no longer be vouched for.
                     self.poisoned = true;
                     return Err(Error::Io);
                 }
@@ -797,15 +738,8 @@ impl<D: BlockDev> Volume<D> {
         r
     }
 
-    /// The volume block runs `(first block, blocks)` under the first `len`
-    /// bytes of file `ino`, in file order, runs that follow each other joined.
-    /// For the swap file, whose blocks the caller writes directly: the file
-    /// must be fully allocated (a hole is `Unsupported`), longer than `len`,
-    /// and never written through the engine again, which would move its
-    /// blocks (copy on write). The checksum table and a sealed volume's tags
-    /// do not know about the direct writes, so the file must also be empty
-    /// when the swap area starts (the swap layer truncates it first). More
-    /// than `out.len()` runs is `NoSpace`.
+    /// Runs `(first block, blocks)` under the first `len` bytes, in file order, adjacent runs joined. More than `out.len()` runs is [`Error::NoSpace`].
+    /// A hole is [`Error::Unsupported`]. Direct writes miss checksums and seal tags, so the file must be fully allocated and empty where the swap area starts. Writing it through the engine again would move the blocks.
     pub fn file_runs(&mut self, ino: u64, len: u64, out: &mut [(u64, u64)]) -> Result<usize, Error> {
         self.begin()?;
         self.live(ino, Some(Kind::File))?;
@@ -841,8 +775,6 @@ impl<D: BlockDev> Volume<D> {
         Ok(n)
     }
 
-    // ---- commit ---------------------------------------------------------------------
-
     fn is_dirty(&self) -> bool {
         self.itable.dirty
             || self.inodes.values().any(|i| i.dirty)
@@ -850,8 +782,7 @@ impl<D: BlockDev> Volume<D> {
             || self.core.dead_from != usize::MAX
     }
 
-    /// Make the open transaction durable (see the module doc for the order).
-    /// Refused while a change group is open: `commit_group` ends it.
+    /// Make the open transaction durable. Refused while a change group is open (`commit_group` ends it).
     pub fn commit(&mut self) -> Result<(), Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
@@ -874,7 +805,6 @@ impl<D: BlockDev> Volume<D> {
     fn commit_inner(&mut self) -> Result<(), Error> {
         let Volume { core, sb, itable, inodes, .. } = self;
         let txn = core.txn_gen();
-        // 1. trees and records of the changed inodes
         let mut recs: Vec<(u64, [u8; INODE_SIZE])> = Vec::new();
         for (ino, inode) in inodes.iter_mut() {
             if !inode.dirty {
@@ -904,15 +834,14 @@ impl<D: BlockDev> Volume<D> {
         if itable.ext_dirty {
             core.store_tree(itable)?;
         }
-        // 1b. the snapshot table and the dead list: every release that can
-        // add to the list has happened (these two files are not versioned)
+        // Snapshot table and dead list, after every release that can add to the list. These two files are not versioned.
         self.store_aux()?;
         let Volume { core, sb, itable, inodes, snaptab, deadf, .. } = self;
-        // 2. checksum table and bitmap (still a superset of the old tree)
+        // Checksums and bitmap still name every block of the old tree.
         core.flush_csums()?;
         core.flush_bitmap()?;
         core.dev.barrier().map_err(|_| Error::Io)?;
-        // 3. the superblock, into the copy that is not the newest
+        // Superblock, into the copy that does not hold the newest generation.
         let mut new_sb = *sb;
         new_sb.generation = txn;
         new_sb.used_blocks = core.used - core.pending_total;
@@ -922,8 +851,7 @@ impl<D: BlockDev> Volume<D> {
         let mut buf = vec![0u8; BLOCK_SIZE];
         new_sb.encode(&mut buf);
         core.dev.commit_blocks(SB_SLOTS[(txn & 1) as usize], &buf).map_err(|_| Error::Io)?;
-        // 4. durable: the old tree's blocks may be reused, and the device may
-        // deallocate them (nothing is allocated before this returns)
+        // The superblock is durable, so the old tree's blocks may be reused and the device may deallocate them. Nothing is allocated before this returns.
         *sb = new_sb;
         core.gen = txn;
         let freed = core.apply_pending();

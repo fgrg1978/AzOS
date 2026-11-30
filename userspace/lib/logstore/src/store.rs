@@ -1,51 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The files a record sink keeps ([`Files`]): a ring of `KLOGn.TXT` for
-//! `logd`, of `SECn.TXT` for the reference auditor, appended to until one
-//! holds `limit` bytes, then the next is truncated and started (Kconfig
-//! `LOGD_FILE_KB`, `LOGD_FILES_KEEP`; `AUDREF_FILE_KB`, `AUDREF_FILES_KEEP`),
-//! so the files never take more than `keep x limit` of the volume. The
-//! store's own lines (each file's head, a seam) are under the module
-//! [`STORE_MODULE`] whoever writes the files, so one reader orders and reads
-//! both rings. Pure: the volume is a trait, the host tests run this file as
-//! it ships (`tests/host/libsys-tests`).
-//!
-//! **Order.** The kernel's sequence numbers start again at every boot, so the
-//! files cannot be ordered by them. Each file opens with a line `file N`
-//! (`wire::file_head`), N one more than the file before it: the newest file is
-//! the one with the highest N, and `log` reads them in that order.
-//!
-//! **Where to resume.** After a restart the sink must neither write a record
-//! twice nor skip one. The newest file's last line of the anchor source
-//! ([`Anchor`]: the kernel log for `logd`, the security records for the
-//! auditor) is compared, byte for byte, with the same sequence number rendered
-//! from that ring ([`Tail::matches`]): equal means the region still is the
-//! stream that line came from, and the sink resumes every ring after its own last line
-//! (the decisions', the telemetry's and the security records' by their
-//! sequence numbers); anything
-//! else (a new boot, a ring that lapped the line) restarts every ring at its
-//! oldest record. A restart that starts every ring afresh writes the line
-//! [`START_FRESH`]: a seam, the files before it belong to another boot, and
-//! resuming never looks across it (a record number of another boot would skip
-//! records of this one).
+//! Kernel sequence numbers restart each boot, so file order is the `file N` head, not those numbers.
+//! Resume matches the newest anchor line to the ring. A mismatch, or a [`START_FRESH`] seam, reads every ring from its oldest record.
+//! Across a seam the numbers belong to another boot and would skip records of this one.
 
 use crate::wire::{self, Lines, LINE_MAX};
 
-/// The module of the store's own lines (a file's head, a seam): the one the
-/// file order and the verifier read, whichever sink writes the files.
+/// Module of the store's own lines (a file head, a seam), whoever writes the files.
 pub const STORE_MODULE: &str = "logd";
 
-/// The source whose last line says where a sink resumes.
+/// Source whose last line says where a sink resumes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Anchor {
-    /// The kernel log's lines (`logd`, which reads every ring).
     KernelLog,
-    /// The security records' lines (a reader of the security ring alone).
     Security,
 }
 
-/// Which files a sink keeps: their name's stem (`KLOG`, `SEC`) and the source
-/// it resumes by.
 #[derive(Clone, Copy, Debug)]
 pub struct Files {
     pub stem: &'static [u8],
@@ -53,11 +23,10 @@ pub struct Files {
 }
 
 impl Files {
-    /// `logd`'s: `KLOGn.TXT`, resumed by the kernel log.
+    /// `KLOGn.TXT`, resumed by the kernel log.
     pub const KLOG: Files = Files { stem: b"KLOG", anchor: Anchor::KernelLog };
 
-    /// The name of file `slot`, NUL-terminated (`<stem><hex digit>.TXT`),
-    /// and its length.
+    /// NUL-terminated `<stem><hex digit>.TXT`, and its length.
     pub fn name(&self, slot: u8) -> ([u8; wire::FILE_NAME_BYTES], usize) {
         let mut n = [0u8; wire::FILE_NAME_BYTES];
         let k = self.stem.len().min(wire::FILE_NAME_BYTES - 6);
@@ -68,57 +37,43 @@ impl Files {
     }
 }
 
-/// The message of the start line of a run that read every ring from its oldest
-/// record: a new boot, or a ring the files no longer matched.
+/// Written when a run read every ring from its oldest record.
 pub const START_FRESH: &[u8] = b"start: from the oldest record in the ring";
 
-/// The volume: two operations, so a test can script it.
 pub trait Vol {
-    /// Stream the file `name` (NUL-terminated) to `f`; false when it cannot be
-    /// opened.
+    /// Stream NUL-terminated `name` to `f`. False when it cannot be opened.
     fn read_file(&mut self, name: &[u8], f: &mut dyn FnMut(&[u8])) -> bool;
-    /// Append `data` to the file `name` (NUL-terminated), creating it, after
-    /// emptying it when `truncate`; durable (`fsync`) when it returns true.
+    /// Append `data` to NUL-terminated `name`, emptying it when `truncate`. True means durable (`fsync`).
     fn append(&mut self, name: &[u8], truncate: bool, data: &[u8]) -> bool;
 }
 
-/// What the newest file ends with.
 pub struct Tail {
-    /// The last line a record of the anchor source made (not the store's
-    /// own, not another source's), without its newline, and its sequence
-    /// number.
+    /// Last anchor-source line (not the store's own, not another source's), without its newline, and its sequence number.
     rec: Option<(u64, [u8; LINE_MAX], usize)>,
-    /// The sequence number of the last decision record line.
     pub last_decision: Option<u64>,
-    /// The sequence number of the last telemetry line.
     pub last_telemetry: Option<u64>,
-    /// The sequence number of the last security record line.
     pub last_security: Option<u64>,
 }
 
 impl Tail {
     const EMPTY: Tail = Tail { rec: None, last_decision: None, last_telemetry: None, last_security: None };
 
-    /// Is `ring_line` (record `seq` of the ring, rendered) the line this file
-    /// last recorded for that sequence number?
     pub fn matches(&self, seq: u64, ring_line: &[u8]) -> bool {
         match &self.rec {
             Some((s, line, n)) => *s == seq && &line[..*n] == ring_line,
             None => false,
         }
     }
-    /// The sequence number of the last anchor record in the file.
     pub fn rec_seq(&self) -> Option<u64> {
         self.rec.as_ref().map(|r| r.0)
     }
 }
 
-/// What reading one file found.
 struct Scan {
     size: u64,
     serial: Option<u64>,
     tail: Option<Tail>,
-    /// The file holds a [`START_FRESH`] line; `tail` is what follows the last.
+    /// A [`START_FRESH`] line was seen. `tail` is what follows the last one.
     seam: bool,
 }
 
@@ -126,9 +81,7 @@ impl Scan {
     const EMPTY: Scan = Scan { size: 0, serial: None, tail: None, seam: false };
 }
 
-/// Read file `slot` of `files` into `s`; false when it cannot be opened. Into
-/// the caller's value, not a returned one: each holds a line, and the
-/// startup's frames are on the program's stack.
+/// False when `slot` cannot be opened. Fills `s` in place so the line buffer stays on the caller's stack.
 fn scan<V: Vol>(vol: &mut V, files: &Files, slot: u8, s: &mut Scan) -> bool {
     let mut lines = Lines::new();
     *s = Scan::EMPTY;
@@ -175,11 +128,10 @@ fn scan<V: Vol>(vol: &mut V, files: &Files, slot: u8, s: &mut Scan) -> bool {
     ok
 }
 
-/// The ring of files: which one is open, how full it is.
 pub struct Store {
     files: Files,
     slot: u8,
-    /// The serial of the open file; 0 before any file exists.
+    /// 0 before any file exists.
     serial: u64,
     size: u64,
     keep: u8,
@@ -187,12 +139,10 @@ pub struct Store {
 }
 
 impl Store {
-    /// Find the newest of `files` (the highest serial among the `keep` slots)
-    /// and what it ends with. A volume with no file starts at slot 0.
+    /// Newest of `files` (highest serial) and what it ends with. No file starts at slot 0.
     #[inline(never)]
     pub fn recover<V: Vol>(vol: &mut V, files: &Files, keep: u8, limit: u64) -> (Store, Option<Tail>) {
         let keep = keep.clamp(1, wire::FILE_SLOTS_MAX as u8);
-        // The newest file's scan in `s`, the one under way in `p`.
         let (mut s, mut p) = (Scan::EMPTY, Scan::EMPTY);
         let mut best: Option<(u8, u64)> = None;
         for slot in 0..keep {
@@ -208,10 +158,8 @@ impl Store {
         let Some((slot, serial)) = best else {
             return (Store { files: *files, slot: 0, serial: 0, size: 0, keep, limit }, None);
         };
-        // A source with no line in the newest file (it was rotated in a
-        // moment ago, or the source is rare) resumes by the files before it,
-        // newest first, not from its ring's oldest record, which would write
-        // its lines twice.
+        // A source with no line in the newest file (rotated a moment ago, or rare) is filled from older files, newest first.
+        // The ring's oldest record would write those lines twice.
         let tail = s.tail.get_or_insert(Tail::EMPTY);
         let mut crossed = s.seam;
         // Canary: look no further back than the file before the newest.
@@ -244,10 +192,8 @@ impl Store {
         (Store { files: *files, slot, serial, size: s.size, keep, limit }, if any { s.tail } else { None })
     }
 
-    /// Append `batch` (whole lines). Opens the next file first when it would
-    /// not fit the open one, writing that file's opening line with `ts` (the
-    /// timebase tick, in `hz`). False when the volume refused; the state then
-    /// says what is on it.
+    /// Append `batch`. Opens the next file when it would not fit, with the opening line at timebase tick `ts` (in `hz`).
+    /// False when the volume refused. The state then says what is on it.
     pub fn write<V: Vol>(&mut self, vol: &mut V, batch: &[u8], ts: u64, hz: u64) -> bool {
         if self.serial == 0 || (self.size > 0 && self.size + batch.len() as u64 > self.limit) {
             let slot = if self.serial == 0 { 0 } else { (self.slot + 1) % self.keep };

@@ -3,22 +3,19 @@
 
 use crate::*;
 
-/// The `fs-wb` task's TID once it runs (0 before): the watermark waker's target.
+/// `fs-wb`'s TID once it runs (0 before). The watermark waker's target.
 static FS_WB_TID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// Set by a writer that crossed the dirty watermark; ends the task's sleep.
+/// Set by a writer that crossed the dirty watermark. Ends the task's sleep.
 static FS_WB_KICK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// A system suspend holds the write-back: the task writes nothing while set.
+/// A system suspend holds write-back. The task writes nothing while set.
 static FS_WB_HOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// The task is in a write-back pass.
 static FS_WB_IN_PASS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Hold FAT32's write-back (`on`) or let it go on. Holding waits, bounded by
-/// `POWER_OFF_STEP_TIMEOUT_MS`, for a pass in progress to end; `false` when it
-/// did not (the hold is still set, and the pass's writes wait in the queue
-/// for the disk to come back).
+/// Hold FAT32 write-back (`on`) or let it go. A hold waits out a pass already running, bounded by `POWER_OFF_STEP_TIMEOUT_MS`.
+/// `false` if that wait expired. The hold stays set, and the pass's writes stay queued until the disk is back.
 #[cfg(any(feature = "system-suspend", feature = "ktest"))]
 pub(crate) fn fs_wb_hold(on: bool) -> bool {
     use core::sync::atomic::Ordering::SeqCst;
@@ -42,8 +39,7 @@ pub(crate) fn fs_wb_now_ms() -> u64 {
     azos_time::now() / (azos_time::TIMER_FREQ / 1000).max(1)
 }
 
-/// The watermark waker of FAT32's cache and of the page cache (any task
-/// context, no lock held).
+/// Wake `fs-wb` from task context, with no lock held.
 pub(crate) fn fs_wb_wake() {
     use core::sync::atomic::Ordering::SeqCst;
     if FS_WB_KICK.swap(true, SeqCst) { return; }
@@ -53,27 +49,18 @@ pub(crate) fn fs_wb_wake() {
     }
 }
 
-/// Kconfig `FS_WRITEBACK`: the task that writes the FAT32 cache's dirty lines
-/// back (`azos_fs::fat32_writeback_tick`) every quarter of
-/// `FS_WRITEBACK_MAX_AGE_MS`, or at once when a writer crosses
-/// `FS_WRITEBACK_WATERMARK_PCT`. Never RT (owner rule: an RT task never does
-/// block I/O). Created by `kernel_main` on every ISA once FAT32 is mounted;
-/// with the option off it is not created.
+/// Writes the FAT32 cache's dirty lines back. Never real-time: an RT task does no block I/O.
 fn fs_writeback_task(_: usize) {
     use core::sync::atomic::Ordering::SeqCst;
     FS_WB_TID.store(azos_sync::waitqueue::caller_tid(), SeqCst);
-    // Evidence for the interrupt-driven disk (`boot::blk_irq`): one
-    // read from task context, then the driver's counts. Taken > 0 and slept
-    // > 0: a waiter slept and the line woke it.
+    // One read from task context, then the driver's counts. `taken` > 0 and `slept` > 0: a waiter slept and the line woke it.
     if azos_drv_virtio::virtio::blk::irq_mode() {
         let mut s0 = [0u8; 512];
         let _ = azos_drv_block::blkdev::read_quiet(0, 1, &mut s0);
         let (taken, slept) = azos_drv_virtio::virtio::blk::blk_irq_counts();
         kprintln!("[VIRTIO-BLK] by interrupt: {} taken, {} waits slept", taken, slept);
     }
-    // The same evidence for an NVMe boot disk (Kconfig DRV_NVME): a read of
-    // sector 0 from task context, a flush, then the MSI counts. `taken` > 0
-    // and `slept` > 0 show the completion interrupt woke a sleeping waiter.
+    // Same check for an NVMe boot disk: a read of sector 0, a flush, then the MSI counts.
     #[cfg(feature = "nvme")]
     if azos_drv_block::nvme::irq_mode() {
         let mut s0 = [0u8; 512];
@@ -84,7 +71,7 @@ fn fs_writeback_task(_: usize) {
             taken, slept, if rd { "ok" } else { "FAILED" }, fl, s0[510], s0[511]);
         nvme_prp_selftest();
     }
-    // The same evidence for a SATA boot disk (Kconfig DRV_AHCI).
+    // Same check for a SATA boot disk.
     #[cfg(feature = "ahci")]
     if azos_drv_block::ahci::irq_mode() {
         let mut s0 = [0u8; 512];
@@ -99,12 +86,10 @@ fn fs_writeback_task(_: usize) {
     let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     loop {
         FS_WB_KICK.store(false, SeqCst);
-        // Set before the hold is read: a suspend that sets the hold then sees
-        // this pass and waits for it.
+        // Set before the hold is read, so a suspend that sets the hold sees this pass and waits for it.
         FS_WB_IN_PASS.store(true, SeqCst);
         if !FS_WB_HOLD.load(SeqCst) {
-            // io_ring OP_FSYNC (K1): a flush asked for runs now, whatever the
-            // age, and its completions are posted from here.
+            // io_ring OP_FSYNC: a flush asked for runs now, whatever the age, and its completions are posted from here.
             if azos_fs::fat32_flush_service() {
                 azos_ipc::io_ring::io_ring_flush_posted();
             }

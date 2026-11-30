@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the Terminal object (the owner's native answer to a
-//! pty): the interface and its codec (`userspace/lib/term`), and the pure
-//! modules of the terminal server (`userspace/services/termd/src/{edit,disc,
-//! service,keys,mouse,input}.rs`, pulled in with `#[path]` so the code under
-//! test is the code `TERMD.ELF` is built from).
-//!
-//! The service is driven through the generated client stub over a loopback
-//! transport, so the wire form the shell sends is the one under test.
+//! Host tests for the Terminal object. The `#[path]` modules are the sources `TERMD.ELF` is built from.
+//! Driven through the generated client stub over a loopback, so the wire form the shell sends is the one under test.
 
 #[allow(dead_code)]
 #[path = "../../../../userspace/services/termd/src/edit.rs"]
@@ -230,8 +224,7 @@ mod codec {
         let none = unpack_chunk(&pack_chunk(None, 0));
         assert!(!none.valid);
         assert_eq!(none.total, 0);
-        // An empty line exists: valid, length 0 (history keeps no blanks, but
-        // the last line may be empty).
+        // An empty line exists: valid, length 0. History keeps no blanks, but the last line may be empty.
         assert!(unpack_chunk(&pack_chunk(Some(b""), 0)).valid);
     }
 
@@ -267,7 +260,6 @@ mod codec {
 mod discipline {
     use crate::disc::{Discipline, Event, HELD_MAX, RAW_MAX};
 
-    /// Push `bytes` and collect every event they make, with the echo.
     fn run(d: &mut Discipline, bytes: &[u8]) -> (Vec<Event>, Vec<u8>) {
         d.push(bytes);
         let mut evs = Vec::new();
@@ -276,7 +268,7 @@ mod discipline {
             evs.push(e);
             out.extend_from_slice(d.take_output());
             if let Event::Line = e {
-                // keep going: a second line may follow
+                // A second line may follow.
             }
         }
         out.extend_from_slice(d.take_output());
@@ -327,7 +319,6 @@ mod discipline {
         let (evs, out) = run(&mut d, b"abc\x03");
         assert_eq!(evs, vec![Event::Interrupt(0)]);
         assert_eq!(out, b"abc^C\n");
-        // The line is gone: Enter now delivers an empty line.
         let (evs, _) = run(&mut d, b"\r");
         assert_eq!(evs, vec![Event::Line]);
         assert_eq!(d.line(), b"");
@@ -374,10 +365,6 @@ mod discipline {
         assert_eq!(evs, vec![Event::Bytes(2), Event::Interrupt(0), Event::Bytes(2)]);
     }
 
-    /// **In raw mode the interrupt key is the job's byte.** A job that holds
-    /// the terminal raw (an editor) reads 3 as data, in order with what is
-    /// typed around it, and no interrupt is counted for the client.
-    ///
     /// **Canary.** Count the key in `push` whatever the mode (drop `!self.raw_mode`):
     /// the job reads `ab` and `cd` with no byte 3 between them and the
     /// client's interrupt is pending, both assertions red.
@@ -394,9 +381,7 @@ mod discipline {
         assert_eq!(&d.raw()[..5], b"ab\x03cd");
     }
 
-    /// The same key typed while the job's terminal is cooked is the client's
-    /// interrupt, and one typed raw and read after the job went back to
-    /// cooked reaches the job's focus tag, not the client's (0).
+    /// One typed raw and read after the job went back to cooked reaches the job's focus tag, not the client's (0).
     #[test]
     fn a_cooked_job_still_leaves_the_interrupt_key_to_the_client() {
         let mut d = Discipline::new();
@@ -423,8 +408,7 @@ mod discipline {
     #[test]
     fn an_interrupt_typed_before_the_focus_moved_belongs_to_the_job() {
         let mut d = cooked();
-        // The shell is still spawning when ^C arrives; the type-ahead around
-        // it is kept, the interrupt is the job's.
+        // Type-ahead around the interrupt stays held.
         d.push(b"ab\x03c");
         d.set_foreground(9);
         assert_eq!(d.held(), 3, "ab and c stay held, the interrupt does not");
@@ -485,9 +469,7 @@ mod discipline {
         assert_eq!(got, vec![b'a'; HELD_MAX]);
     }
 
-    /// A login resets the discipline in place (`Service::submit`): the next
-    /// user starts where `Discipline::new` does, with none of the last one's
-    /// lines, size, mode, focus or held input.
+    /// A login resets the discipline in place (`Service::submit`).
     #[test]
     fn a_reset_discipline_is_a_new_one() {
         let mut d = cooked();
@@ -551,8 +533,7 @@ mod served {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
-    /// A console that types what the test scripted, one chunk per read, then
-    /// times out; it records what the server wrote.
+    /// Types what the test scripted, one chunk per read, then times out, and records what the server wrote.
     #[derive(Default)]
     struct Fake {
         typed: VecDeque<Vec<u8>>,
@@ -560,7 +541,6 @@ mod served {
         timeouts: Vec<Option<u64>>,
         /// Virtual time: a wait that finds nothing lasts its whole timeout.
         clock: u64,
-        /// The jobs a capability was minted for, and the handles revoked.
         minted: Vec<u32>,
         revoked: Vec<u32>,
     }
@@ -594,9 +574,7 @@ mod served {
         }
     }
 
-    /// The loopback: the request goes through the wire form to the server's
-    /// front door (`service::serve`), as the kernel would carry a v2 call
-    /// through the client's unbadged capability.
+    /// The request goes through the wire form to `service::serve`, as the kernel would carry a v2 call through the client's unbadged capability.
     struct Loop<'a>(&'a RefCell<Service<Fake>>);
 
     impl Transport for Loop<'_> {
@@ -729,16 +707,11 @@ mod served {
         assert_eq!(s.borrow().hung_up, Some(3), "the status travels, signed");
         c.hangup(-1).unwrap();
         assert_eq!(s.borrow().hung_up, Some(-1));
-        // A message that is not a Terminal request is refused by the dispatcher.
         let mut m = MsgDesc { version: azos_idl::MSG_VERSION, n_words: 1, ..MsgDesc::default() };
         m.words[0] = azos_idl::header(0x1234_5678, 1, 1);
         let mut rep = MsgDesc::default();
         assert_eq!(TerminalIdl::dispatch(&mut *s.borrow_mut(), &m, &mut rep), Err(IdlError::BadInterface));
     }
-    /// **A lent job reads its own terminal only while it has the focus**, and
-    /// only through the ops a program needs; when the focus comes back the
-    /// capability is revoked and the client's mode is back (cooked).
-    ///
     /// **Canaries.** Make `Service::admits` let any badge through: the
     /// refusals before the focus and after it go red. Drop the
     /// `set_raw(l.raw)` of `end_lend` ("mode not restored"): the cooked
@@ -761,7 +734,6 @@ mod served {
         j.set_echo(false).unwrap();
         let e = unpack_event(&j.read_event(0).unwrap()).unwrap();
         assert_eq!((e.kind, e.inline()), (Kind::Bytes, &b"ab"[..]), "the job reads what is typed");
-        // Not the client's ops, and not another job's badge.
         assert_eq!(j.history(0, 0), Err(IdlError::Refused));
         assert_eq!(j.set_foreground(0), Err(IdlError::Refused));
         assert_eq!(j.set_prompt(0, [0; PROMPT_WORDS]), Err(IdlError::Refused));
@@ -777,10 +749,6 @@ mod served {
         assert_eq!(j.size(), Err(IdlError::Refused), "answered after the focus came back");
     }
 
-    /// **The interrupt key is the client's while the job's terminal is
-    /// cooked**: a job reading lines gets a timeout (its read gives way), and
-    /// the client's read gets the interrupt tagged with the job.
-    ///
     /// **Canary.** Drop the give-way test in `read_event`: the job's read goes
     /// on past the interrupt key and returns the `x` typed after it, and the
     /// first assertion goes red.
@@ -801,9 +769,6 @@ mod served {
         assert_eq!((e.kind, e.inline()), (Kind::Line, &b"x"[..]), "what came after it is the job's");
     }
 
-    /// **A job in raw mode is handed the interrupt key as a byte**, through the
-    /// server: its read returns it, in order, and the client hears no interrupt.
-    ///
     /// **Canary.** Count the key for the client whatever the mode (`push`):
     /// the job's read gives way with a timeout and the client's read returns
     /// an interrupt, both assertions red.
@@ -821,9 +786,6 @@ mod served {
         assert!(!s.borrow().d.interrupt_pending(), "the client has an interrupt it was not owed");
     }
 
-    /// **A job's line is the job's**: in cooked mode it reads the line, and
-    /// the line is not in the client's history.
-    ///
     /// **Canary.** Record the job's line (`step_input(true)` in `step_job`):
     /// the history assertion goes red.
     #[test]
@@ -841,9 +803,7 @@ mod served {
         assert!(!unpack_chunk(&c.history(0, 0).unwrap()).valid, "the job's line is in the client's history");
     }
 
-    /// **A job waits at most `JOB_WAIT_MAX_MS` in one call**, whatever it asks:
-    /// a job's wait for ever would hold the one accept loop, and the client's
-    /// calls behind it. The client's own wait is its own.
+    /// A job's wait for ever would hold the one accept loop, and the client's calls behind it.
     ///
     /// **Canary.** Drop the clamp in `read_event`: the job's wait is `None`
     /// (for ever) and this goes red.
@@ -861,9 +821,6 @@ mod served {
         assert_eq!(s.borrow().con.timeouts[1], None, "the client's wait was cut");
     }
 
-    /// **A job's line editing recalls nothing of the client's**: Up in a job's
-    /// cooked read brings back no line the shell typed.
-    ///
     /// **Canary.** Feed the job's editor the client's history: the job reads
     /// `secret-cmd` and this goes red.
     #[test]
@@ -880,9 +837,6 @@ mod served {
         assert_eq!(e.inline(), b"", "the job's Up recalled the client's line");
     }
 
-    /// **A job lent the terminal reads nothing read before it**: the last line
-    /// the client got is not the new job's `line_chunk`.
-    ///
     /// **Canary.** Drop the `forget_delivered` of `lend_job`: the job reads the
     /// client's command line and this goes red.
     #[test]
@@ -898,11 +852,6 @@ mod served {
         assert_eq!(ch.total, 0, "the job read the client's last line");
     }
 
-    /// **One lend at a time**: a second lend, or the focus moving to another
-    /// job, revokes the last; the focus on the lent job revokes nothing; job 0
-    /// is lent nothing. A call with no badge word (the register form) is
-    /// refused whoever made it.
-    ///
     /// **Canary.** Skip the `end_lend` of `lend_job`: the first revoked
     /// assertion goes red. Let `serve` through an unbadged-form call: the
     /// last assertion goes red.

@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-port failure budget. A port is `(root port, route)`, independent of slot.
-//! Each failure backs off ([`BACKOFF_US`], doubled); the [`BUDGET`]th in a row
-//! ignores the port for [`BAN_US`]. Coming up clears failures. A class-driver
-//! give-up is a strike ([`PortBudget::strike`]) that survives replug: the
-//! [`STRIKES`]th within [`STRIKE_MEMORY_US`] bans the same way.
+//! A port is `(root port, route)`, independent of slot. Each failure backs off ([`BACKOFF_US`], doubled). The [`BUDGET`]th in a row ignores the port for [`BAN_US`].
+//! Coming up clears failures. A class-driver give-up ([`PortBudget::strike`]) survives replug: the [`STRIKES`]th within [`STRIKE_MEMORY_US`] bans the same way.
 
 pub const BUDGET: u8 = 3;
 /// The wait after the first failure; each further failure doubles it.
@@ -28,7 +25,6 @@ struct Entry {
     used: bool,
 }
 
-/// What a failure did to its port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failed {
     Retry,
@@ -56,7 +52,6 @@ impl PortBudget {
         self.entries.iter_mut().find(|e| e.used && e.key == key)
     }
 
-    /// May the port be tried now?
     pub fn allowed(&mut self, key: u64, now_us: u64) -> bool {
         if cfg!(feature = "canary-port-no-budget") {
             return true;

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! CDC-ECM and CDC-NCM functions (`azos_usb::class::cdc::CdcNet`) against a
-//! fake gadget behind the register-level xHCI mock.
+//! CDC-ECM and CDC-NCM functions (`azos_usb::class::cdc::CdcNet`) against a fake gadget behind the register-level xHCI mock.
 
 use std::cell::RefCell;
 
@@ -101,7 +100,6 @@ impl Bench {
         self.rig.hw.inject_in(&self.dev, ep, data);
     }
 
-    /// Everything received so far, frame by frame.
     pub fn drain(&mut self) -> Vec<Vec<u8>> {
         let mut out = vec![];
         let mut buf = vec![0u8; 2048];
@@ -163,8 +161,7 @@ pub fn ncm_block(seq: u16, dgs: &[&[u8]]) -> Vec<u8> {
     b
 }
 
-/// The datagrams of a block the host sent, read by hand (not by the
-/// parser under test): the NTH names the NDP, the NDP lists the datagrams.
+/// Datagrams of a host-sent block, read by hand, not by the parser under test.
 pub fn datagrams(b: &[u8]) -> Vec<Vec<u8>> {
     assert_eq!(&b[0..4], &NTH16_SIG.to_le_bytes(), "NTH signature");
     assert_eq!(u16::from_le_bytes([b[4], b[5]]), 12);
@@ -185,8 +182,6 @@ pub fn datagrams(b: &[u8]) -> Vec<Vec<u8>> {
 
 const BUFS: usize = azos_limits::USB_CDC_BUFS as usize;
 
-// ---- Bring-up ----
-
 #[test]
 fn an_ecm_function_comes_up_with_the_devices_mac() {
     let b = Bench::new(ecm_device());
@@ -202,8 +197,7 @@ fn setup_is_the_requests_a_cdc_host_makes_in_order() {
     let b = Bench::new(ecm_device());
     let r = b.setup_requests();
     let seq: Vec<(u8, u8)> = r.iter().map(|(s, _)| (s[0], s[1])).collect();
-    // The configuration again (for the class-specific descriptors), the MAC
-    // string, SET_INTERFACE on the data interface, the packet filter.
+    // Configuration again for the class-specific descriptors, then the MAC string, SET_INTERFACE on the data interface, and the packet filter.
     assert_eq!(seq, vec![(0x80, 6), (0x80, 6), (0x01, 11), (0x21, 0x43)]);
     let (s, _) = &r[0];
     assert_eq!((s[2], s[3]), (0, 2), "configuration descriptor 0");
@@ -231,8 +225,7 @@ fn an_ncm_function_reads_the_block_parameters_and_limits_the_devices_blocks() {
     assert_eq!(b.net.borrow().kind(), Some(Kind::Ncm));
     let r = b.setup_requests();
     let seq: Vec<(u8, u8)> = r.iter().map(|(s, _)| (s[0], s[1])).collect();
-    // ... GET_NTB_PARAMETERS, then SET_NTB_INPUT_SIZE because the device's
-    // blocks (32 KiB) are larger than our buffers.
+    // GET_NTB_PARAMETERS, then SET_NTB_INPUT_SIZE because the device's blocks (32 KiB) are larger than our buffers.
     assert_eq!(seq, vec![(0x80, 6), (0x80, 6), (0xa1, 0x80), (0x21, 0x86), (0x01, 11), (0x21, 0x43)]);
     assert_eq!(r[2].0[6], 28, "the whole table");
     let ntb = azos_limits::USB_CDC_NTB_KB as u32 * 1024;
@@ -276,9 +269,7 @@ fn a_function_that_is_not_what_it_says_is_failed_not_driven() {
     assert_eq!(failed(device(2, NetFn { union_data: 4, ..NetFn::ecm() }.bytes(), MAC)), Fail::Mismatch);
     // No MAC string.
     assert_eq!(failed(device(2, NetFn { mac_idx: 0, ..NetFn::ecm() }.bytes(), MAC)), Fail::Descriptor);
-    // A MAC string that is not twelve hex digits.
     assert_eq!(failed(device(2, NetFn::ecm().bytes(), "not a mac")), Fail::Descriptor);
-    // An NCM interface with no NCM descriptor.
     assert_eq!(failed(device(2, NetFn { ncm: None, ..NetFn::ncm() }.bytes(), MAC)), Fail::Descriptor);
     // An NCM device with no NTB-16 (NTB-32 only).
     let d = device(2, NetFn::ncm().bytes(), MAC);
@@ -307,7 +298,6 @@ fn a_setup_request_the_device_stalls_fails_the_function() {
 #[test]
 fn a_data_interface_with_no_bulk_pair_is_failed() {
     let mut body = NetFn::ecm().bytes();
-    // Replace the bulk pair of setting 1 with one endpoint.
     let n = body.len();
     body.truncate(n - 14);
     body.extend(ep(0x81, 2, 512, 0));
@@ -315,8 +305,6 @@ fn a_data_interface_with_no_bulk_pair_is_failed() {
     body[at + 4] = 1;
     assert_eq!(failed(device(2, body, MAC)), Fail::NoEndpoints);
 }
-
-// ---- ECM data path ----
 
 #[test]
 fn an_ecm_frame_arrives_whole() {
@@ -332,7 +320,6 @@ fn an_ecm_frame_arrives_whole() {
 fn frames_arrive_in_order_and_the_buffers_are_posted_again() {
     let mut b = Bench::new(ecm_device());
     let mut want = vec![];
-    // More frames than there are buffers: each taken buffer goes back to the device.
     for round in 0..4 {
         for k in 0..BUFS {
             let f = eth(60 + round * 7 + k, (round * 16 + k) as u8);
@@ -380,8 +367,7 @@ fn an_ecm_frame_is_sent_as_one_transfer() {
 
 #[test]
 fn a_frame_ending_on_a_packet_boundary_gets_a_pad_byte() {
-    // The core queues no zero-length packet, so a transfer of 512 bytes would
-    // never end at the device: one zero byte follows it.
+    // The core queues no zero-length packet, so a 512-byte transfer would never end at the device.
     let mut b = Bench::new(ecm_device());
     let f = eth(512, 5);
     b.net.borrow_mut().send(&f).unwrap();
@@ -391,7 +377,6 @@ fn a_frame_ending_on_a_packet_boundary_gets_a_pad_byte() {
     assert_eq!(sent[0].len(), 513, "padded");
     assert_eq!(&sent[0][..512], &f[..]);
     assert_eq!(sent[0][512], 0);
-    // One that does not end on a boundary is sent as it is.
     let g = eth(513, 6);
     b.net.borrow_mut().send(&g).unwrap();
     b.run(5);
@@ -403,7 +388,6 @@ fn sending_refuses_what_cannot_go_and_says_why() {
     let mut b = Bench::new(ecm_device());
     assert_eq!(b.net.borrow_mut().send(&[0; 10]), Err(SendError::BadLength), "under an Ethernet header");
     assert_eq!(b.net.borrow_mut().send(&eth(1515, 0)), Err(SendError::BadLength), "over the device's segment size");
-    // Every buffer in flight.
     for _ in 0..BUFS {
         assert_eq!(b.net.borrow_mut().send(&eth(60, 0)), Ok(()));
     }
@@ -433,15 +417,12 @@ fn a_halted_bulk_pipe_is_cleared_and_reception_goes_on() {
     b.run(20);
     let cleared = b.dev.borrow().requests.iter().any(|(s, _)| s[0] == 0x02 && s[1] == 1 && s[4] == 0x81);
     assert!(cleared, "CLEAR_FEATURE(ENDPOINT_HALT) on the IN endpoint");
-    // Reception continues afterwards.
     let f = eth(70, 2);
     b.inject(1, &f);
     b.run(10);
     assert!(b.drain().contains(&f));
     assert_eq!(b.state(), State::Ready);
 }
-
-// ---- NCM data path ----
 
 #[test]
 fn an_ncm_block_gives_its_frames_one_by_one() {
@@ -475,7 +456,6 @@ fn blocks_are_taken_in_order_and_each_buffer_goes_back_when_it_is_empty() {
 #[test]
 fn a_malformed_block_is_counted_and_the_frames_before_the_fault_are_kept() {
     let mut b = Bench::new(ncm_device(8192, 8192));
-    // Not a block at all.
     b.inject(1, &[0x55; 64]);
     // A block whose second datagram runs past its end.
     let (x, y) = (eth(60, 1), eth(60, 2));
@@ -483,7 +463,6 @@ fn a_malformed_block_is_counted_and_the_frames_before_the_fault_are_kept() {
     let e2 = 12 + 8 + 4;
     blk[e2 + 2..e2 + 4].copy_from_slice(&900u16.to_le_bytes());
     b.inject(1, &blk);
-    // A good one after them.
     let z = eth(61, 3);
     b.inject(1, &ncm_block(3, &[&z]));
     b.run(8);
@@ -526,7 +505,6 @@ fn a_batch_shares_one_block_and_the_sequence_counts_blocks() {
     assert_eq!(sent.len(), 1);
     assert_eq!(datagrams(&sent[0]), fs.to_vec());
     assert_eq!(u16::from_le_bytes([sent[0][6], sent[0][7]]), 0);
-    // The next block is number 1.
     b.net.borrow_mut().send(&fs[0]).unwrap();
     b.net.borrow_mut().flush().unwrap();
     b.run(5);
@@ -538,7 +516,7 @@ fn a_batch_shares_one_block_and_the_sequence_counts_blocks() {
 #[test]
 fn a_batch_is_cut_where_the_block_is_full() {
     let mut b = Bench::new(ncm_device(8192, 4000));
-    // 1514 + 1514 + header and table fit in 4000 - 1; a third does not.
+    // 1514 + 1514 plus the header and table fit in 4000 - 1. A third does not.
     for i in 0..3 {
         b.net.borrow_mut().send(&eth(1514, i)).unwrap();
     }
@@ -600,8 +578,6 @@ fn a_frame_over_the_segment_size_is_refused_before_it_is_batched() {
     assert!(b.sent(2).is_empty());
 }
 
-// ---- Unplug ----
-
 #[test]
 fn an_unplugged_function_is_cleaned_up_and_the_next_device_is_driven() {
     let mut b = Bench::new(ecm_device());
@@ -613,7 +589,6 @@ fn an_unplugged_function_is_cleaned_up_and_the_next_device_is_driven() {
     assert_eq!(b.state(), State::Idle);
     assert_eq!(b.net.borrow().mac(), [0; 6]);
     assert_eq!(b.net.borrow_mut().send(&eth(60, 0)), Err(SendError::NotReady));
-    // Another device on the same port: the pipes and the memory were given back.
     let second = ncm_device(8192, 8192);
     b.dev = second.clone();
     b.rig.hw.attach_root(1, second);
@@ -632,8 +607,6 @@ fn a_second_network_function_is_declined_busy() {
     body.extend(NetFn { comm: 2, data: 3, union_data: 3, base: 4, ..NetFn::ecm() }.bytes());
     let mut b = Bench::new(device(4, body, MAC));
     assert_eq!(b.state(), State::Ready);
-    // The first function is the driver's; the second is nobody's, and the
-    // first still works.
     let f = eth(60, 1);
     b.inject(1, &f);
     b.run(5);
@@ -659,8 +632,6 @@ fn a_dev_that_is_not_cdc_is_ignored() {
 
 #[test]
 fn the_rx_buffers_are_not_lost_while_the_stack_is_slow() {
-    // The stack takes nothing for a while: the device is throttled (its
-    // transfers wait), nothing is dropped, and everything is there later.
     let mut b = Bench::new(ecm_device());
     let fs: Vec<Vec<u8>> = (0..3 * BUFS).map(|i| eth(60 + i, i as u8)).collect();
     for f in &fs {
@@ -678,18 +649,14 @@ fn the_rx_buffers_are_not_lost_while_the_stack_is_slow() {
 #[allow(dead_code)]
 fn _uses(_: &Acm, _: Rx16) {}
 
-// ---- What the core keeps of alternate settings ----
-
 #[test]
 fn the_core_keeps_the_endpoints_of_the_first_alternate_setting_that_has_some() {
     use azos_usb::usbcore::desc::parse_config;
-    // ECM: setting 0 of the data interface has none, setting 1 has the pair.
     let c = parse_config(&config(2, NetFn::ecm().bytes())).unwrap();
     let (comm, data) = (&c.interfaces()[0], &c.interfaces()[1]);
     assert_eq!((comm.alt_setting, comm.num_endpoints, comm.alternates), (0, 1, 0));
     assert_eq!((data.alt_setting, data.num_endpoints, data.alternates), (1, 2, 1));
     assert_eq!(data.endpoints().iter().map(|e| e.address).collect::<Vec<_>>(), vec![0x81, 0x02]);
-    // Endpoints in setting 0: the later setting's are not merged in.
     let mut body = iface(0, 0, 1, 0x0a, 0);
     body.extend(ep(0x81, 2, 512, 0));
     body.extend(iface(0, 1, 1, 0x0a, 0));
@@ -697,7 +664,6 @@ fn the_core_keeps_the_endpoints_of_the_first_alternate_setting_that_has_some() {
     let c = parse_config(&config(1, body)).unwrap();
     let i = &c.interfaces()[0];
     assert_eq!((i.alt_setting, i.num_endpoints, i.alternates), (0, 1, 1));
-    // Settings 1 and 2 have none, 2 has endpoints and 3 more: the first with some.
     let mut body = iface(0, 0, 0, 0x0a, 0);
     body.extend(iface(0, 1, 0, 0x0a, 0));
     body.extend(iface(0, 2, 2, 0x0a, 0));
@@ -708,7 +674,6 @@ fn the_core_keeps_the_endpoints_of_the_first_alternate_setting_that_has_some() {
     let c = parse_config(&config(1, body)).unwrap();
     let i = &c.interfaces()[0];
     assert_eq!((i.alt_setting, i.num_endpoints, i.alternates), (2, 2, 3));
-    // No setting has any: it stays at 0.
     let mut body = iface(0, 0, 0, 0x0a, 0);
     body.extend(iface(0, 1, 0, 0x0a, 0));
     let c = parse_config(&config(1, body)).unwrap();
@@ -728,10 +693,6 @@ fn a_driver_is_told_which_setting_its_endpoints_belong_to() {
     assert_eq!(s.info(6).value, 0);
 }
 
-/// **Discriminates.** A block the endpoint refuses is kept, not dropped: the
-/// flush that met the refusal reports it, the next send retries that block
-/// first (so the frames leave in the order they were sent), and a second
-/// refusal during the retry leaves still exactly one block waiting. Canary:
 /// `canary-stuck-dropped` forgets the block without submitting it, and its
 /// frame never reaches the wire.
 #[test]
@@ -744,13 +705,11 @@ fn a_refused_ncm_block_is_kept_and_retried_first_in_order() {
     b.run(5);
     assert!(b.sent(2).is_empty(), "nothing left yet");
 
-    // The retry is refused too: the sender is told, and the one block is still waiting.
     b.net.borrow_mut().refuse_next_submits(1);
     assert_eq!(b.net.borrow_mut().send(&c), Err(SendError::QueueFull));
     b.run(5);
     assert!(b.sent(2).is_empty());
 
-    // The next send retries it first, then opens the block of its own frame.
     b.net.borrow_mut().send(&c).unwrap();
     b.net.borrow_mut().flush().unwrap();
     b.net.borrow_mut().send(&d).unwrap();

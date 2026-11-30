@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! UVC 1.0/1.1/1.5 camera: claims the video streaming interface (class 14, subclass 2) and
-//! pushes frames into `azos_cam_ring`. The video control interface is not claimed.
-//!
-//! [`survey`] walks the class descriptors the core skips and picks MJPEG over YUY2, then the
-//! frame closest to [`Want`]. PROBE/COMMIT is 26 bytes below UVC 1.1 and 34 after (what Linux sends).
-//! The stream runs only while [`FrameSink::wanted`] is set, and stops after [`IDLE_STOP_US`] so the
-//! isochronous bandwidth is released. A frame is the payloads between FID toggles, or up to EOF; the
-//! first after start is dropped. A camera that sets EOF loses a frame whose EOF never came; one that
-//! never does ends at the toggle. Buffers must not cross a 64 KiB boundary (a TRB may not).
-//!
-//! One camera, one stream, no stills, no frame-based formats, no bandwidth renegotiation. A failure
-//! sticks until unplug. A high-speed isochronous camera loses intervals the `usb` task sleeps through.
+//! UVC 1.0/1.1/1.5 streaming interface (class 14, subclass 2) into `azos_cam_ring`. The control interface is not claimed.
+//! One camera. A failure sticks until unplug. Stream buffers must not cross a 64 KiB boundary (a TRB may not).
 
 use azos_cam_ring::{FrameInfo, FrameSink};
 use azos_devif::outcome::{BAD_ARGUMENT, BUSY, OK, UNSUPPORTED};
@@ -27,11 +17,8 @@ use crate::usbcore::desc::{
 use crate::usbcore::pipe::{Completion, Dir, PipeEnd, PipeRings, Status, Transfer};
 use crate::PIPE_DEPTH;
 
-/// Interface class of the video class.
 pub const CLASS_VIDEO: u8 = 0x0e;
-/// Subclass of the video control interface.
 pub const SC_CONTROL: u8 = 1;
-/// Subclass of the video streaming interface.
 pub const SC_STREAMING: u8 = 2;
 
 const CS_INTERFACE: u8 = 0x24;
@@ -41,8 +28,7 @@ const VS_FORMAT_UNCOMPRESSED: u8 = 4;
 const VS_FRAME_UNCOMPRESSED: u8 = 5;
 const VS_FORMAT_MJPEG: u8 = 6;
 const VS_FRAME_MJPEG: u8 = 7;
-/// Format descriptors of frame-based and stream-based formats (H.264, VP8,
-/// MPEG-2 TS ...): their frames are not frames of this driver.
+/// Frame-based and stream-based formats (H.264, VP8, MPEG-2 TS, ...). Their frames are not frames of this driver.
 const VS_FORMAT_OTHER: [u8; 4] = [0x0a, 0x0b, 0x10, 0x12];
 
 /// GUID of the YUY2 format (packed 4:2:2, `Y0 U Y1 V`).
@@ -65,8 +51,7 @@ const HEADER_MAX: usize = 12;
 /// The largest probe/commit block (UVC 1.5).
 const BLOCK_MAX: usize = 48;
 
-/// Bytes of configuration descriptor read (a camera with many frame sizes
-/// has a few KB; the rest is cut and the walk stops at the cut).
+/// Bytes of configuration descriptor read. The rest is cut and the walk stops there.
 const CFG_MAX: usize = 4096;
 const OUT_OFF: usize = 0;
 const IN_OFF: usize = 64;
@@ -89,30 +74,25 @@ const BULK_XFER_MAX: u32 = 60 * 1024;
 /// A camera asking for more per interval than this is refused rather than clamped.
 const PAYLOAD_SANE_MAX: u32 = 1 << 24;
 
-/// The bulk transfer length for a payload size the camera named: whole packets,
-/// never past [`BULK_XFER_MAX`], whatever the camera said.
+/// Whole packets, never past [`BULK_XFER_MAX`], whatever payload size the camera named.
 fn bulk_len(max_payload: u32, mps: u16) -> u32 {
     if cfg!(feature = "canary-uvc-payload-overflow") {
         return max_payload.next_multiple_of(mps.max(1) as u32).clamp(mps as u32, BULK_XFER_MAX);
     }
     max_payload.min(BULK_XFER_MAX).next_multiple_of(mps.max(1) as u32).clamp(mps as u32, BULK_XFER_MAX)
 }
-/// Streaming endpoints of alternate settings kept by [`survey`].
 pub const MAX_ALTS: usize = 16;
 
-/// How the bytes of a frame are coded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pixels {
     Mjpeg,
     Yuyv,
 }
 
-/// What the stream should be like.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Want {
     pub width: u16,
     pub height: u16,
-    /// Frames per second.
     pub fps: u16,
     /// Most bytes a frame may be (the sink's slot). A raw format is offered only when one frame fits.
     pub max_frame: usize,
@@ -120,7 +100,6 @@ pub struct Want {
     pub max_jpeg: usize,
 }
 
-/// The format, frame and interval picked from the camera's descriptors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Choice {
     pub pixels: Pixels,
@@ -133,13 +112,11 @@ pub struct Choice {
 }
 
 impl Choice {
-    /// Frames per second, rounded.
     pub fn fps(&self) -> u32 {
         if self.interval == 0 { 0 } else { (10_000_000 + self.interval / 2) / self.interval }
     }
 }
 
-/// The streaming endpoint of one alternate setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AltInfo {
     pub alt: u8,
@@ -153,7 +130,6 @@ pub struct AltInfo {
 }
 
 impl AltInfo {
-    /// Bytes the endpoint carries per service interval.
     pub fn bytes_per_interval(&self) -> u32 {
         match self.companion {
             Some((_, _, bpi)) if bpi != 0 => bpi as u32,
@@ -166,16 +142,13 @@ impl AltInfo {
     }
 }
 
-/// What [`survey`] found in a configuration descriptor.
 #[derive(Clone, Copy, Debug)]
 pub struct Survey {
     /// `bcdUVC` of the video control header (0: none seen).
     pub bcd_uvc: u16,
     /// The streaming input header's `bEndpointAddress`.
     pub endpoint: u8,
-    /// The streaming interface's descriptors were seen.
     pub streaming: bool,
-    /// The best (format, frame, interval) for the [`Want`].
     pub best: Option<Choice>,
     pub alts: [AltInfo; MAX_ALTS],
     pub n_alts: usize,
@@ -199,7 +172,6 @@ impl Survey {
     }
 }
 
-/// How the stream reaches the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// A bulk endpoint of setting 0.
@@ -231,8 +203,7 @@ fn le32(d: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]])
 }
 
-/// The interval of frame descriptor `d` closest to `target` (100 ns units),
-/// or the default interval when the descriptor does not say.
+/// Interval in `d` closest to `target` (100 ns units), or the default when the descriptor does not say.
 fn pick_interval(d: &[u8], target: u32) -> u32 {
     let default = le32(d, 21);
     let kind = d[25] as usize;
@@ -339,7 +310,6 @@ pub fn survey(total: usize, read: &mut dyn FnMut(usize, &mut [u8]), vs_iface: u8
     s
 }
 
-/// Consider frame descriptor `d` (at least 26 bytes) of the format being listed.
 fn frame_candidate(s: &mut Survey, d: &[u8], pixels: Pixels, format_index: u8, want: &Want) {
     let (width, height) = (le16(d, 5), le16(d, 7));
     if width == 0 || height == 0 {
@@ -386,7 +356,6 @@ pub fn request_block(c: &Choice) -> [u8; BLOCK_MAX] {
     b
 }
 
-/// What the camera made of a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Negotiated {
     pub format_index: u8,
@@ -396,7 +365,6 @@ pub struct Negotiated {
     pub max_payload: u32,
 }
 
-/// Decode a probe/commit block (at least the 26 bytes every version has).
 pub fn parse_block(b: &[u8]) -> Option<Negotiated> {
     if b.len() < 26 {
         return None;
@@ -424,7 +392,6 @@ pub struct Header {
     pub still: bool,
 }
 
-/// Header at the start of `p`. `None` when shorter than it says, or under 2 bytes.
 pub fn parse_header(p: &[u8]) -> Option<Header> {
     if p.len() < 2 {
         return None;
@@ -453,37 +420,31 @@ pub enum Fail {
     NoFormat,
     /// The core refused a pipe.
     Pipe,
-    /// No DMA memory for the buffers.
     NoMemory,
     /// PROBE came back with another format or frame, a stall, or no payload size.
     Negotiation,
     /// No alternate setting carries the payload the camera asks for.
     Bandwidth,
-    /// A control step outlived its deadline.
     Timeout,
     /// A control transfer or the stream failed in a way a restart does not repair.
     Transport,
     /// The stream restarted `MAX_RESTARTS` times in a row and no frame came.
     NoFrames,
-    /// The device was unplugged.
     Gone,
 }
 
 impl Fail {
-    /// The camera failed: bad negotiation, a step past its deadline, a transfer error, or no frame.
     pub fn is_the_devices(self) -> bool {
         matches!(self, Fail::Negotiation | Fail::Timeout | Fail::Transport | Fail::NoFrames)
     }
 }
 
-/// Where the driver is in the life of one camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     /// No camera.
     Idle,
     /// Claimed; the `usb` task gives [`Uvc::service`] a session next.
     Claimed,
-    /// Reading descriptors and probing.
     Negotiating,
     /// Negotiated; the stream starts when the sink is wanted.
     Ready,
@@ -495,10 +456,8 @@ pub enum State {
     Failed(Fail),
 }
 
-/// Counters, for a status line and the tests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    /// Frames committed to the sink.
     pub frames: u32,
     /// Frames dropped: flagged, short, a lost payload, oversize, or the partial one the stream started in.
     pub dropped: u32,
@@ -506,7 +465,6 @@ pub struct Stats {
     pub refused: u32,
     /// Frames over the slot, or a JPEG over [`Want::max_jpeg`].
     pub oversize: u32,
-    /// Payloads whose header did not parse.
     pub bad_headers: u32,
     /// Intervals the bus lost (completions with an error code).
     pub lost: u32,
@@ -535,19 +493,15 @@ impl Step {
     }
 }
 
-/// Where the assembly of frames is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// Just started: what arrives is the tail of a frame whose start was missed, until FID or EOF toggles.
     Syncing,
-    /// Between frames: the next payload starts one.
     Between,
-    /// Inside a frame.
     InFrame,
 }
 
-/// The frame being assembled: a slot of the sink, or none when the sink
-/// refused it.
+/// A slot of the sink, or none when the sink refused one.
 struct Frame<'q> {
     slot: Option<&'q mut [u8]>,
     len: usize,
@@ -555,7 +509,6 @@ struct Frame<'q> {
     bad: bool,
 }
 
-/// The camera driver. `S` is the pool the frames go to.
 pub struct Uvc<'q, M: Memory, C: Clock, S: FrameSink> {
     mem: M,
     clock: C,
@@ -586,11 +539,9 @@ pub struct Uvc<'q, M: Memory, C: Clock, S: FrameSink> {
     /// The probe answer, committed at each start.
     neg_block: [u8; BLOCK_MAX],
     mode: Option<Mode>,
-    /// Transfers in flight, by buffer.
     inflight: [bool; BUFS],
     /// The bulk endpoint stalled: the buffers wait for the halt to be cleared.
     halted: bool,
-    /// The stream pipe is open.
     pipe_open: bool,
     /// SET_INTERFACE selected an alternate setting.
     alt_set: bool,
@@ -610,7 +561,6 @@ pub struct Uvc<'q, M: Memory, C: Clock, S: FrameSink> {
 }
 
 impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
-    /// A driver with no camera. `mask` is the DMA mask, `rings` the pipe rings, `sink` the pool, `stamp` the clock a frame's stamp is read from.
     pub fn new(mem: M, clock: C, mask: u64, rings: &'q [PipeRings], sink: &'q S, want: Want, stamp: fn() -> u64) -> Self {
         Uvc {
             mem,
@@ -654,7 +604,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         }
     }
 
-    /// The rule to register it under: video streaming interfaces.
     pub const fn rule() -> Match {
         Match { scope: Scope::Interface, vid_pid: None, class: Some(CLASS_VIDEO), subclass: Some(SC_STREAMING), protocol: None }
     }
@@ -667,23 +616,20 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         self.stats
     }
 
-    /// The format, frame and interval the camera agreed to, once it has.
     pub fn stream_choice(&self) -> Option<Choice> {
         self.choice
     }
 
-    /// How the stream reaches the host, once negotiated.
     pub fn mode(&self) -> Option<Mode> {
         self.mode
     }
 
-    /// The claim to open a session for, while there is a camera. The `usb` task passes that session in every turn.
+    /// While there is a camera. The `usb` task passes that session in every turn.
     pub fn claim(&self) -> Option<Claim> {
         if self.gone { None } else { self.claim }
     }
 
-    /// Take completions, run the next step, start or stop as the sink asks, and clean up an unplug.
-    /// `dev` is the session of [`Uvc::claim`]; steps that open or close pipes wait for it.
+    /// `dev` is the session of [`Uvc::claim`]. Steps that open or close pipes wait for it.
     pub fn service(&mut self, mut dev: Option<&mut dyn UsbDevice>) {
         if self.gone {
             self.cleanup();
@@ -767,7 +713,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         }
     }
 
-    /// A class request to the streaming interface for control `selector`.
     fn class_request(&self, set: bool, selector: u16, len: usize) -> Setup {
         Setup {
             request_type: if set { 0 } else { RT_DIR_IN } | RT_TYPE_CLASS | RT_RECIP_INTERFACE,
@@ -788,7 +733,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         }
     }
 
-    /// The completion of the control step in flight, if it is in.
     fn reap_ctl(&mut self) {
         let Some((step, _)) = self.step else { return };
         let Some(c) = self.ctl.as_mut().and_then(|e| e.cq.pop()) else { return };
@@ -919,7 +863,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         Ok(())
     }
 
-    /// The sink is wanted: commit what was negotiated.
     fn start(&mut self, now: u64) {
         let Some(buf) = self.ctlbuf else { return };
         self.state = State::Starting;
@@ -932,7 +875,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         self.ctl_submit(Step::CommitSet, setup, self.block_len);
     }
 
-    /// After the commit: open the streaming pipe, select the setting.
     fn starting(&mut self, dev: Option<&mut dyn UsbDevice>) {
         if self.step.is_some() || self.pipe_open {
             return;
@@ -957,7 +899,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         }
     }
 
-    /// Everything is set: put the transfers out.
     fn begin_streaming(&mut self) {
         self.reset_assembly();
         self.inflight = [false; BUFS];
@@ -969,7 +910,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         }
     }
 
-    /// Close the pipe, go back to setting 0, and be `Ready` again.
     fn stopping(&mut self, mut dev: Option<&mut dyn UsbDevice>) {
         self.abort_frame();
         if self.pipe_open {
@@ -1010,7 +950,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         }
     }
 
-    /// A stall in the stream: stop and start again, a few times.
     fn restart(&mut self, now: u64) {
         self.stats.restarts = self.stats.restarts.saturating_add(1);
         self.restarts_in_a_row += 1;
@@ -1034,7 +973,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         }
     }
 
-    /// Take stream completions. Each is one payload, or one lost interval, and its buffer goes out again.
     fn reap_stream(&mut self, now: u64) {
         loop {
             let Some(c) = self.stream.as_mut().and_then(|e| e.cq.pop()) else { break };
@@ -1073,7 +1011,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         }
     }
 
-    /// One payload, `actual` bytes in buffer `i`.
     fn payload(&mut self, i: usize, actual: usize) {
         let Some(buf) = self.bufs else { return };
         let at = self.offs[i] as usize;
@@ -1093,8 +1030,7 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         self.assemble(&h, &buf, at + h.len, actual - h.len);
     }
 
-    /// Stream data was lost (a dropped payload, a header that does not parse). The frame in progress is spoilt,
-    /// or, between frames, the next one is: its first payload may be the one that is gone.
+    /// A dropped payload or a header that does not parse spoils the frame in progress, or the next one: its first payload may be the one that is gone.
     fn lose_data(&mut self) {
         if self.phase == Phase::InFrame {
             self.frame.bad = true;
@@ -1111,7 +1047,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         self.eof_seen = false;
     }
 
-    /// Give the slot back, publishing nothing.
     fn abort_frame(&mut self) {
         if self.frame.slot.take().is_some() {
             self.sink.abort();
@@ -1119,7 +1054,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         self.frame = Frame { slot: None, len: 0, bad: false };
     }
 
-    /// Fold payload `h`, `len` data bytes at `data` of `buf`, into the frame being assembled.
     fn assemble(&mut self, h: &Header, buf: &DmaBuf, data: usize, len: usize) {
         // The first payload tells nothing: a stream that starts mid-frame has that frame's FID.
         let toggled = self.fid_known && h.fid != self.last_fid && !cfg!(feature = "canary-uvc-fid");
@@ -1193,7 +1127,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         f.len += len;
     }
 
-    /// The frame ends: committed if `complete` and whole, dropped otherwise.
     fn end_frame(&mut self, complete: bool) {
         let Some(slot) = self.frame.slot.take() else { return };
         let len = self.frame.len;
@@ -1234,7 +1167,6 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         self.state = State::Failed(f);
     }
 
-    /// The device is gone and the pipes are released: drain, drop the ring ends and the memory, forget the camera.
     fn cleanup(&mut self) {
         self.abort_frame();
         for mut e in [self.ctl.take(), self.stream.take()].into_iter().flatten() {
@@ -1267,8 +1199,7 @@ fn reborrow<'a>(dev: &'a mut Option<&mut dyn UsbDevice>) -> Option<&'a mut dyn U
     }
 }
 
-/// Open the pipe of endpoint `ep` (0: control; bits 15:8 the setting) and
-/// take the driver's ends of its rings.
+/// Open endpoint `ep` (0: control; bits 15:8 the setting) and take the driver's ring ends.
 fn open_one<'q>(dev: &mut dyn UsbDevice, rings: &'q [PipeRings], ep: u32) -> Option<PipeEnd<'q>> {
     let p = dev.pipe_open(ep);
     if p.code != OK {
