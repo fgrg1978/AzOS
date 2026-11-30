@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Admission: what a Domain may hold of a device.
-//!
-//! A reservation is device memory and a share of its time per period. The
-//! Domain's cap is checked before the device's room. A refusal is an
-//! `accel-admission` record in the packing the inference broker uses. What a
-//! job costs afterwards is metered against the share by [`Slice`].
 
 use crate::job::JobError;
 use azos_decision::{ProvenanceRecord, Rule, Verdict};
 
-/// Why a reservation was refused; 1, 2 and 5 are the broker's. The unit of
-/// the need and the room follows the reason (KiB, or microseconds).
 pub mod reason {
     pub const NO_BACKEND: u32 = 1;
     pub const DEVICE_MEMORY: u32 = 2;
@@ -19,11 +11,9 @@ pub mod reason {
     pub const DEVICE_TIME: u32 = 6;
     pub const DOMAIN_MEMORY: u32 = 7;
     pub const DOMAIN_TIME: u32 = 8;
-    /// The arena is not the size the context reserved.
     pub const ARENA: u32 = 9;
 }
 
-/// The numbers a ledger is built with.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub device_mem_bytes: u64,
@@ -73,7 +63,6 @@ fn kib_up(b: u64) -> u64 {
 }
 
 impl Refusal {
-    /// The room is rounded down and the need up: figures err towards refusing.
     pub fn record(&self, backend: u32) -> ProvenanceRecord {
         let memory = matches!(self.reason, reason::DEVICE_MEMORY | reason::DOMAIN_MEMORY);
         let (need, free) = if memory { (kib_up(self.need), self.free / 1024) } else { (self.need, self.free) };
@@ -102,7 +91,6 @@ struct Account {
     slice_us: u32,
 }
 
-/// The reservations of one device, `N` Domains at most.
 pub struct Ledger<const N: usize> {
     backend: u32,
     lim: Limits,
@@ -158,7 +146,6 @@ impl<const N: usize> Ledger<N> {
         Ok(Lease { domain: r.domain, mem_bytes: r.mem_bytes, slice_us: r.slice_us })
     }
 
-    /// [`admit`](Self::admit), the outcome's record handed to `sink`.
     pub fn admit_recorded(&mut self, r: &Request, mut sink: impl FnMut(ProvenanceRecord)) -> Result<Lease, Refusal> {
         let out = self.admit(r);
         match &out {
@@ -182,8 +169,6 @@ impl<const N: usize> Ledger<N> {
     }
 }
 
-/// A time share metered per period: a job's declared worst case is charged
-/// before it runs.
 #[derive(Clone, Copy, Debug)]
 pub struct Slice {
     period_ns: u64,

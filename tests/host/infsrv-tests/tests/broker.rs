@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The broker's admission against the signed cost table: which variant, when
-//! nothing fits and why, what each context may spend, and what an overrun
-//! costs.
 
 use azos_decision::{Rule, Verdict};
 use azos_decisions::{Filter, Source};
@@ -42,9 +39,6 @@ fn refused(r: Result<Admitted, Option<Refusal>>) -> Refusal {
     }
 }
 
-/// The first variant of the publisher's list whose signed worst case fits the
-/// time left is the one that runs; no deadline takes the first of all.
-///
 /// **Canary.** Compare `wcet_us` with `>=` in `admit`: the 800 us row (a worst
 /// case of exactly the budget) is red.
 #[test]
@@ -55,11 +49,6 @@ fn the_first_variant_whose_worst_case_fits_the_deadline_runs() {
     }
 }
 
-/// Nothing fits the time: refused now, `REFUSED`, with the reason and a
-/// receipt that is a decision record of Rule `accel-admission` naming the
-/// context, the model, the candidate and the numbers it was compared on. A
-/// deadline already passed (a budget of 0) is the same refusal.
-///
 /// **Canary.** Return `reason::ENERGY` for the deadline refusal: the reason
 /// row is red.
 #[test]
@@ -73,16 +62,12 @@ fn a_call_that_cannot_make_its_deadline_is_refused_with_a_receipt() {
         assert_eq!((rec.rule, rec.verdict, rec.subject), (Rule::AccelAdmission as u8, Verdict::Refuse as u8, 41));
         assert_eq!(rec.seq, f.receipt);
         assert_eq!(rec.image_hash_prefix, m, "the model");
-        // The candidate is the first variant that got as far as the time check.
         assert_eq!(f.candidate, Some((1, 1)));
         assert_eq!(rec.n, [1 << 32 | 1, 8, 16 | (reason::DEADLINE as u64) << 32]);
         assert_eq!(rec.clock_ns, T0);
     }
 }
 
-/// The energy hint takes the lowest signed energy among the variants that
-/// fit, the earlier of a tie; a deadline narrows the set first.
-///
 /// **Canary.** Ignore `low_energy` in `admit`: the first row takes id 1.
 #[test]
 fn the_low_energy_hint_takes_the_cheapest_variant_that_fits() {
@@ -91,7 +76,6 @@ fn the_low_energy_hint_takes_the_cheapest_variant_that_fits() {
     assert_eq!(ok(b.admit(&low(None))).slot.v.id, 3);
     assert_eq!(ok(b.admit(&low(Some(1000)))).slot.v.id, 3);
     assert_eq!(refused(b.admit(&low(Some(100)))).reason, reason::DEADLINE);
-    // A tie goes to the earlier of the list.
     let (file, k) = bundle("tie", &[gguf(5, 500, 50, 1024), gguf(6, 300, 50, 1024)], None);
     let mut b = Broker::new(limits());
     let model = model_of(&file, k);
@@ -100,9 +84,6 @@ fn the_low_energy_hint_takes_the_cheapest_variant_that_fits() {
     assert_eq!(ok(b.admit(&r)).slot.v.id, 5);
 }
 
-/// Working memory is the signed `mem_bytes` against what a run may use:
-/// variants that need more are passed over, and when every variant needs more
-/// the call is `BUSY` now.
 #[test]
 fn a_variant_that_needs_more_memory_than_a_run_may_use_is_passed_over() {
     let (mut b, m) = broker(Limits { work_bytes: 2048, ..limits() });
@@ -114,8 +95,6 @@ fn a_variant_that_needs_more_memory_than_a_run_may_use_is_passed_over() {
     assert_eq!(rec.n[2], 0 | (reason::NO_MEMORY as u64) << 32, "free_kib 0 at 512 bytes, then the reason");
 }
 
-/// A bundle none of whose variants has a backend or a blob is `UNSUPPORTED`,
-/// with a receipt, whatever the deadline.
 #[test]
 fn a_model_with_no_runnable_variant_is_unsupported() {
     let spirv = Var { backend: "spirv", id: 7, blob: vec![1; 64], wcet_us: 100, energy_uj: 10, mem_bytes: 1024 };
@@ -130,8 +109,6 @@ fn a_model_with_no_runnable_variant_is_unsupported() {
     }
 }
 
-/// A call for a model nobody holds is nobody's admission: no refusal record,
-/// nothing in the journal.
 #[test]
 fn an_unknown_model_is_no_decision() {
     let (mut b, m) = broker(limits());
@@ -139,11 +116,6 @@ fn an_unknown_model_is_no_decision() {
     assert_eq!(b.journal.total(), 0);
 }
 
-/// A context has a quota per window. Each admission reserves the signed
-/// energy; the broker degrades to a cheaper variant as the quota runs down,
-/// refuses when not even the cheapest fits, and the next window starts afresh.
-/// An admission is recorded when the variant changes, not on every call.
-///
 /// **Canary.** Reserve nothing in `admit` (drop the `charge`): the third call
 /// still takes id 1, the degrade row is red.
 #[test]
@@ -153,79 +125,55 @@ fn a_contexts_energy_quota_degrades_then_refuses_then_renews() {
     for _ in 0..5 {
         got.push(ok(b.admit(&req(m, 7, None))).slot.v.id);
     }
-    // 400, 400 (800), then 200 left: id 2 (120, 920), then 80 left: id 3
-    // (40, 960; 1000).
     assert_eq!(got, [1, 1, 2, 3, 3]);
     let f = refused(b.admit(&req(m, 7, None)));
     assert_eq!((f.code, f.reason), (REFUSED, reason::ENERGY));
     let rec = b.journal.view(Some(7)).lookup(f.receipt).unwrap();
     assert_eq!(rec.n[0], 1 << 32 | 1, "the publisher's first choice: the first to get as far as the energy check");
 
-    // Three admissions (first, two degrades) and one refusal were recorded.
     let verdicts: Vec<u8> = (1..=b.journal.total()).map(|i| b.journal.view(Some(7)).lookup(i).unwrap().verdict).collect();
     let a = Verdict::Admit as u8;
     assert_eq!(verdicts, [a, a, a, Verdict::Refuse as u8]);
 
-    // The window ends: the account is empty again, and the model goes back to
-    // its first choice (recorded: it is a change).
     let later = Request { now_ns: T0 + 1_000_000_000, ..req(m, 7, None) };
     assert_eq!(ok(b.admit(&later)).slot.v.id, 1);
     assert_eq!(b.journal.total(), 5);
 }
 
-/// Quotas are per context: one tenant spending its own does not touch another's.
-///
 /// **Canary.** Let `slot_of` match any live slot instead of the badge's: the
 /// second context is refused.
 #[test]
 fn contexts_do_not_share_a_quota() {
     let (mut b, m) = broker(Limits { quota_uj: 400, ..limits() });
     assert_eq!(ok(b.admit(&req(m, 1, None))).slot.v.id, 1);
-    // Context 1 has spent all 400; not even the cheapest (40) fits.
     assert_eq!(refused(b.admit(&req(m, 1, None))).reason, reason::ENERGY);
-    // Context 2 has its own.
     let a = ok(b.admit(&req(m, 2, None)));
     assert_eq!(a.slot.v.id, 1);
-    // And context 1's slot is still its own.
     assert_eq!(b.context(1), b.context(1));
     assert!(b.context(1) != b.context(2));
 }
 
-/// A run's cost is settled when it ends. On time it costs the signed energy;
-/// past its signed worst case it is charged for the excess at the variant's own
-/// rate, and the context's account shows it: the next call finds less left.
-///
 /// **Canary.** Return `extra = 0` from `settle`: the overrun row reports 120
 /// uJ and the second call takes id 2 instead of id 3.
 #[test]
 fn an_overrun_is_charged_back() {
-    // Quota 300. Id 2: wcet 800 us, 120 uJ.
     let (mut b, m) = broker(Limits { quota_uj: 300, ..limits() });
     let r = Request { low_energy: false, ..req(m, 1, Some(1000)) };
     let a = ok(b.admit(&r));
     assert_eq!(a.slot.v.id, 2);
-    // On time: the signed figure.
     let s = b.settle(&a, true, 500_000);
     assert_eq!((s.latency_us, s.overrun_us, s.energy_uj), (500, 0, 120));
-    // Rounded up to the microsecond, and the excess of one microsecond over 800
-    // costs 120 * 1 / 800 = 0 uJ at integer precision.
     let a = ok(b.admit(&r));
     let s = b.settle(&a, true, 800_001);
     assert_eq!((s.latency_us, s.overrun_us, s.energy_uj), (801, 1, 120));
-    // Twice its worst case: the signed energy again on top. Used so far: 240.
     let (mut b, m) = broker(Limits { quota_uj: 300, ..limits() });
     let r = req(m, 1, Some(1000));
     let a = ok(b.admit(&r));
     let s = b.settle(&a, true, 1_600_000);
     assert_eq!((s.latency_us, s.overrun_us, s.energy_uj), (1600, 800, 240));
-    // 300 - 240 = 60 left: the next call can only afford id 3. Without the
-    // charge it would still afford id 2.
     assert_eq!(ok(b.admit(&r)).slot.v.id, 3);
 }
 
-/// A run that did not happen gives its reservation back; one that did not
-/// even start does not leave the account short.
-///
 /// **Canary.** Skip the refund in `settle`: the second admission is refused.
 #[test]
 fn a_run_that_failed_costs_nothing() {
@@ -238,9 +186,6 @@ fn a_run_that_failed_costs_nothing() {
     assert_eq!(ok(b.admit(&r)).slot.v.id, 1, "the 400 uJ are back");
 }
 
-/// The context table never evicts: the badge after the last free slot is told
-/// `BUSY` with a receipt, and the badges in the table are served as before.
-///
 /// **Canary.** Let `slot_of` match any live slot: a new badge shares an old
 /// one's account instead of being refused, and the refusal row is red.
 #[test]
@@ -257,10 +202,6 @@ fn a_full_context_table_refuses_a_new_badge_and_keeps_the_others() {
     }
 }
 
-/// The journal keeps the last `DECISION_JOURNAL_ENTRIES` records; an id that
-/// has been overwritten reads back as nothing, ids ascend from 1 and a query
-/// pages by `after` through what is held, filtered by verdict.
-///
 /// **Canary.** Index the ring by `id` instead of `id - 1`: the first record
 /// held after a wrap is the wrong one.
 #[test]

@@ -1,25 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The slots of the two rings and the op set.
-//!
-//! A job names tensors by offset into its Domain's arena, never by address;
-//! [`Job::check`] is the one place offsets become ranges.
 
 use crate::SLOT_WORDS;
 
-/// Op numbers. Quantum ops start at [`crate::class::reserved::QPU_OP_BASE`].
 pub mod op {
-    /// `C[m,n] = A[m,k] * B[k,n]`, `i8` inputs, `i32` output. The input
-    /// tensor is `A` followed by `B`.
     pub const MATMUL_I8: u32 = 1;
-    /// `y[m-k+1] = sum x[i+j] * w[j]`: `m` samples, `k` taps (`n` is 1), `i8`
-    /// inputs, `i32` output. The input tensor is `x` followed by `w`.
     pub const CONV1D_I8: u32 = 2;
 }
 
 pub const ALIGN: u64 = 16;
 
-/// Outcome codes, equal to `azos_devif::outcome`.
 pub mod code {
     pub const OK: u32 = 0;
     pub const BAD_ARGUMENT: u32 = 2;
@@ -29,7 +19,6 @@ pub mod code {
     pub const TIMEOUT: u32 = 10;
 }
 
-/// Why a job did not complete.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JobError {
     BadArgument,
@@ -53,7 +42,6 @@ impl JobError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Job {
-    /// The caller's name for the job, echoed in its completion.
     pub tag: u64,
     pub op: u32,
     /// Zero: no flag exists yet.
@@ -65,8 +53,8 @@ pub struct Job {
     pub m: u32,
     pub n: u32,
     pub k: u32,
-    /// The worst case the caller declares, microseconds: what the Domain's
-    /// slice is charged and the time after which the job is stopped.
+    /// The worst case the caller declares, microseconds: what the Domain's slice is
+    /// charged and the time after which the job is stopped.
     pub wcet_us: u32,
 }
 
@@ -129,8 +117,8 @@ impl Job {
         }
     }
 
-    /// The extent of the job if both tensors lie inside an arena of
-    /// `arena_bytes`, aligned, and do not overlap.
+    /// The extent of the job if both tensors lie inside an arena of `arena_bytes`,
+    /// aligned, and do not overlap.
     pub fn check(&self, arena_bytes: u64) -> Result<Extent, JobError> {
         let e = self.footprint()?;
         if cfg!(feature = "check-canary") {

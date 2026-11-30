@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host-side tests for the ML library (`userspace/lib/ml`, the crate the
-//! ring-3 inference service links): the GGUF parser, the dequantisers and the
-//! GGUF MLP engine. The signed bundle is `tests/bundle.rs`.
 
 pub use azos_ml::{ggml_nano, gguf, quant};
 
@@ -10,14 +7,10 @@ pub use azos_ml::{ggml_nano, gguf, quant};
 mod tests {
     use super::gguf::{GgmlType, GgufFile, MAX_TENSORS};
 
-    // ── GGUF KV type constants — duplicated here so the tests
-    // don't depend on private items of gguf.rs.
     const GGUF_TYPE_UINT32: u32 = 4;
     const GGUF_TYPE_STRING: u32 = 8;
 
-    // ── Builder helpers ────────────────────────────────────────
 
-    /// 24-byte header: magic + version + n_tensors + n_kv.
     fn header(version: u32, n_tensors: u64, n_kv: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(24);
         out.extend_from_slice(b"GGUF");
@@ -32,7 +25,6 @@ mod tests {
         buf.extend_from_slice(s);
     }
 
-    /// Push one tensor-info entry: name + n_dims + dims[] + type + offset.
     fn push_tensor_info(
         buf: &mut Vec<u8>, name: &[u8], dims: &[u64],
         ggml_type: u32, data_offset: u64,
@@ -46,16 +38,11 @@ mod tests {
         buf.extend_from_slice(&data_offset.to_le_bytes());
     }
 
-    /// Pad `buf` to next 32-byte boundary (v3 data alignment).
     fn pad_to_32(buf: &mut Vec<u8>) {
         let pad = (32 - (buf.len() % 32)) % 32;
         buf.extend(core::iter::repeat(0u8).take(pad));
     }
 
-    /// Build a minimal 2-layer-MLP GGUF blob (`w1`, `b1`, `w2`, `b2`, all
-    /// F32, all-zero data — the dims tests below care only about shapes)
-    /// with `w1` declared `[w1_dims[0] x w1_dims[1]]` and `w2` declared
-    /// `[w2_dims[0] x w2_dims[1]]`, exactly as `gguf_mlp_infer` reads them.
     fn build_mlp_gguf(w1_dims: [u64; 2], w2_dims: [u64; 2]) -> Vec<u8> {
         let w1_elems = (w1_dims[0] * w1_dims[1]) as usize;
         let hid      = w1_dims[1] as usize;
@@ -76,24 +63,11 @@ mod tests {
         buf
     }
 
-    // ── Rejection cases ────────────────────────────────────────
 
-    // ── Malformed input must REFUSE, never abort ────────────────────────
-    //
-    // The kernel opens `/fat/POLICY.GGF` off the FAT32 partition and hands the
-    // bytes straight to `GgufFile::parse` at every boot
-    // (`kernel/src/main.rs`). The release profile is `panic = "abort"` with
-    // `overflow-checks = true`, so a panic in here is not a failed parse — it
-    // is a board that resets, and on a robot that is a physical-safety event.
-    // Both tests below were written from defects found.
 
-    /// **Checked multiply, unchecked add.** `skip_kv`'s array arm computed
-    /// `pos + count.checked_mul(esz)?`. `count` is a raw `u64` from the file,
-    /// so `u64::MAX` with a one-byte element type makes `checked_mul` answer
-    /// `Some(usize::MAX)` and the *add* overflow.
-    ///
-    /// **Canary.** Put the `+` back: this test aborts instead of failing,
-    /// which the runner reports as a failure either way.
+    /// **Canary.** Replace the `checked_add` in `skip_kv`'s array arm with `+`:
+    /// this test aborts instead of failing, which the runner reports as a
+    /// failure either way.
     #[test]
     fn an_array_count_of_u64_max_is_refused_not_overflowed() {
         const GGUF_TYPE_ARRAY: u32 = 9;
@@ -111,16 +85,9 @@ mod tests {
         }
     }
 
-    /// **The guard must count the slots the body writes.** `dequant_q4_0`
-    /// writes `out[elem]` and `out[elem + 1]`, so an odd-length slice used to
-    /// take the last iteration one past the end.
-    ///
-    /// Reached from a real file: an odd `dims[1]` on a Q4_0 tensor.
-    ///
     /// **Canary.** Restore `elem + 1 > n`: the odd lengths abort.
     #[test]
     fn an_odd_output_length_is_not_written_past() {
-        // One Q4_0 block: 2-byte f16 scale (1.0) + 16 packed bytes.
         let mut data = vec![0x00u8, 0x3C];
         data.extend_from_slice(&[0x21u8; 16]);
 
@@ -135,7 +102,6 @@ mod tests {
             );
         }
 
-        // And the clamp is a clamp, not a refusal: the even case still fills.
         let mut out = vec![0.0f32; 4];
         crate::quant::dequant_q4_0(&data, &mut out);
         assert!(out.iter().all(|v| *v != 0.0), "an even-length slice must be written");
@@ -143,7 +109,6 @@ mod tests {
 
     #[test]
     fn rejects_short_buffer() {
-        // Header is 24 bytes; anything less must fail.
         assert!(GgufFile::parse(&[]).is_none());
         assert!(GgufFile::parse(b"GGUF").is_none());
         assert!(GgufFile::parse(&[0u8; 23]).is_none());
@@ -182,12 +147,10 @@ mod tests {
 
     #[test]
     fn rejects_too_many_tensors() {
-        // MAX_TENSORS is 32; declare 33.
         let buf = header(3, (MAX_TENSORS + 1) as u64, 0);
         assert!(GgufFile::parse(&buf).is_none());
     }
 
-    // ── Happy-path parses ──────────────────────────────────────
 
     #[test]
     fn empty_blob_parses() {
@@ -200,7 +163,6 @@ mod tests {
     fn parses_one_tensor_metadata() {
         let mut buf = header(3, 1, 0);
         push_tensor_info(&mut buf, b"weights.0", &[4, 2], GgmlType::F32 as u32, 0);
-        // Tensor data: 4*2 f32 = 32 bytes, aligned to 32-byte boundary.
         pad_to_32(&mut buf);
         buf.extend(core::iter::repeat(0u8).take(32));
 
@@ -219,7 +181,6 @@ mod tests {
         let mut buf = header(3, 1, 0);
         push_tensor_info(&mut buf, b"w", &[4], GgmlType::F32 as u32, 0);
         pad_to_32(&mut buf);
-        // Write 4 f32s (16 bytes) of known data.
         let pattern: [u8; 16] = [
             1, 2, 3, 4,  5, 6, 7, 8,
             9,10,11,12, 13,14,15,16,
@@ -243,7 +204,6 @@ mod tests {
         assert!(f.tensor_data(b"absent").is_none());
     }
 
-    // ── Helper-method sanity ───────────────────────────────────
 
     #[test]
     fn ggml_type_byte_size_f32() {
@@ -254,20 +214,13 @@ mod tests {
 
     #[test]
     fn ggml_type_byte_size_f16() {
-        // F16 = 2 bytes per element.
         assert_eq!(GgmlType::F16.byte_size(10), 20);
     }
 
     #[test]
     fn ggml_type_byte_size_q4_0_quantised_block() {
-        // Q4_0 is block-quantised: 32 values pack into 18 bytes
-        // (2-byte f16 scale + 16 bytes of nibbles).  Asking for
-        // 32 elements ⇒ 1 block ⇒ 18 bytes.
         assert_eq!(GgmlType::Q4_0.byte_size(32), 18);
-        // 64 elements ⇒ 2 blocks ⇒ 36 bytes.
         assert_eq!(GgmlType::Q4_0.byte_size(64), 36);
-        // 33 elements: rounds up to 2 blocks (can't represent a
-        // partial block in this format).
         assert_eq!(GgmlType::Q4_0.byte_size(33), 36);
     }
 
@@ -276,19 +229,16 @@ mod tests {
         let mut buf = header(3, 1, 0);
         push_tensor_info(&mut buf, b"big", &[100], GgmlType::F32 as u32, 0);
         pad_to_32(&mut buf);
-        // Promise 100 f32s (400 bytes) but only provide 16.
         buf.extend(core::iter::repeat(0u8).take(16));
         let f = GgufFile::parse(&buf).unwrap();
         assert!(f.tensor_data(b"big").is_none(),
             "tensor_data must reject when declared size walks past EOF");
     }
 
-    // ── Skipping KV metadata ───────────────────────────────────
 
     #[test]
     fn skips_a_simple_kv_string_then_parses_zero_tensors() {
         let mut buf = header(3, 0, 1);
-        // KV: key (string) + type (u32) + value
         push_string(&mut buf, b"general.architecture");
         buf.extend_from_slice(&GGUF_TYPE_STRING.to_le_bytes());
         push_string(&mut buf, b"llama");
@@ -308,15 +258,6 @@ mod tests {
         assert_eq!(f.n_tensors, 0);
     }
 
-    // ── gguf_mlp_infer must refuse a dims mismatch, not misalign ──
-    //
-    // Before the fix, `gguf_mlp_infer` never checked `input.len()`
-    // against `w1.dims[0]`, `output.len()` against `w2.dims[1]`, or the two
-    // layers' hidden width against each other. `linear_layer` computes its
-    // per-row byte stride from the CALLER's slice length, so a mismatch did
-    // not panic — it silently dequantised the wrong byte ranges and returned
-    // logits computed from misaligned weights. These are fuzz-style
-    // dims tests.
 
     use super::ggml_nano::gguf_mlp_infer;
 

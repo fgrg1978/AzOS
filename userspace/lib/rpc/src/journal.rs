@@ -1,27 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Provenance of what a node minted for or over a link.
-//!
-//! A ring-3 server cannot write the kernel's journal, so each node keeps its own
-//! `ProvenanceRecord`s (`to_bytes`). The exporter records the warrant it derived;
-//! the importer records the authority its caller was given. Both name the peer
-//! (`node_id`) and the shared `session_id`.
+//! Bounded provenance records for authority exchanged over a link.
 
 use azos_decision::{ProvenanceRecord, Rule, Verdict};
 
 use crate::{NodeId, JOURNAL_CAP};
 
-/// A bounded ring of records, oldest overwritten.
 pub struct Journal {
     recs: [ProvenanceRecord; JOURNAL_CAP],
     total: u64,
 }
 
-/// All zeros, so an empty journal costs no image bytes.
 const BLANK: ProvenanceRecord = ProvenanceRecord { version: 0, ..ProvenanceRecord::new(0, 0, 0, [0; 3]) };
 
 impl Journal {
-    /// Empty.
+    /// Create an empty journal: all zeros, so a `static` one costs no image bytes.
     pub const fn new() -> Journal {
         Journal {
             recs: [BLANK; JOURNAL_CAP],
@@ -34,7 +27,6 @@ impl Journal {
         self.total
     }
 
-    /// The records held, oldest first.
     pub fn iter(&self) -> impl Iterator<Item = &ProvenanceRecord> {
         let held = (self.total as usize).min(JOURNAL_CAP);
         let first = self.total as usize - held;
@@ -59,7 +51,6 @@ impl Journal {
         self.push(r);
     }
 
-    /// Everything minted over the session with `peer` was revoked: `count` handles closed, `calls` abandoned.
     pub fn revoke(&mut self, now: u64, peer: NodeId, session: u32, count: u64, calls: u64) {
         let mut r = ProvenanceRecord::new(Rule::CapRevoke as u8, Verdict::Deny as u8, session, [0, calls, count]);
         r.node_id = peer;
@@ -68,9 +59,7 @@ impl Journal {
         self.push(r);
     }
 
-    /// `Rule::RemoteRevoke` once the revocation took effect. `n` is `[iface, handles closed, peer epoch]`;
-    /// `notice` matches on both nodes. Written when it runs, and by the withdrawing node when the ack arrives:
-    /// the clock is the instant after which no effect remains.
+    /// Record a confirmed remote revocation; `notice` identifies it on both nodes.
     pub fn remote_revoke(&mut self, now: u64, peer: NodeId, session: u32, notice: u64, n: [u64; 3]) {
         let mut r = ProvenanceRecord::new(Rule::RemoteRevoke as u8, Verdict::Admit as u8, peer, n);
         r.seq = notice;
@@ -80,7 +69,6 @@ impl Journal {
         self.push(r);
     }
 
-    /// The notice went unanswered for the whole bound: unconfirmed, and the session is broken.
     pub fn remote_revoke_unconfirmed(&mut self, now: u64, peer: NodeId, session: u32, notice: u64, n: [u64; 3]) {
         let mut r = ProvenanceRecord::new(Rule::RemoteRevoke as u8, Verdict::Refuse as u8, peer, n);
         r.seq = notice;
@@ -90,7 +78,6 @@ impl Journal {
         self.push(r);
     }
 
-    /// A call refused before it crossed or ran. `n` is `[iface, op, status]`.
     pub fn refuse(&mut self, now: u64, peer: NodeId, session: u32, seq: u64, subject: u32, n: [u64; 3]) {
         let mut r = ProvenanceRecord::new(Rule::CapDenial as u8, Verdict::Deny as u8, subject, n);
         r.seq = seq;
