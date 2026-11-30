@@ -41,9 +41,7 @@ The boot volume holds two kernel slots and one recovery slot:
 `sec_epoch_b`, `min_sec_epoch`, and a `bad_slots` mask. Each write goes to the
 older of the two files with an incremented sequence number and a CRC; a read
 takes the valid file with the higher sequence number. A power loss during a write
-leaves the other file intact, so a record is replaced atomically. When neither
-file is valid the kernel reads the plain `BOOTMETA` (`ota_read_boot_meta`), which
-is not authenticated, and warns once that its floor is not to be trusted.
+leaves the other file intact, so a record is replaced atomically.
 
 **Trial and confirmation.** A newly selected slot boots on trial:
 
@@ -85,8 +83,8 @@ which still describes the rollback target; the file is written as
 `KERN_<slot>.SIG` only after the image is promoted. A power cut between the two
 leaves the slot's image and sidecar apart, and the next boot's check brands it
 failed until the push is repeated. Without the flag (a build that does not
-require a signature) the staged image is checked against the live sidecar, as
-before. The image is written to `KERN_<slot>.TMP` and verified
+require a signature) the staged image is checked against the live sidecar.
+The image is written to `KERN_<slot>.TMP` and verified
 (`secure_boot_verify_staged_detailed`) before it replaces the slot: a present
 signature that fails is refused on every build, an image with no usable
 signature with `SECURE_BOOT_ENFORCED` or Kconfig `OTA_SIG_MANDATORY`; otherwise
@@ -121,13 +119,12 @@ A slot that verifies must also clear both floors (`ota_boot_floor_pure`): its
 signed `fw_version` against `min_fw_version`, and, when it holds a signed set,
 the set's epoch against `min_sec_epoch` as the backend lifts it. Below either, it
 is refused as a bad signature is (`BelowFloor`); the recovery slot is exempt.
-`min_fw_version` lives in BOOTMETA alone: no backend holds it.
 
 **The slot that ran.** `boot.cmd` appends `azos.slot=a|b|r` to the kernel command
 line for the slot it loads. The boot compares it with the record's
 `active_slot`: a disagreement is judged as the slot the loader ran, and that
 boot confirms nothing. A boot with no `azos.slot=` (a direct kernel boot) says so
-and takes the record, as before. The boot-good mark is a compare-and-confirm
+and takes the record. The boot-good mark is a compare-and-confirm
 against the mark this boot wrote: if an install moved the record in between,
 nothing is confirmed.
 
@@ -423,32 +420,29 @@ boot is never confirmed). Because the version in the kernel signature is the one
 into the manifest, a sender cannot claim a higher version for an old image to
 pin the floor.
 
-The epoch floor lives in BOOTMETA on the FAT volume, which anything that can
-write the volume can roll back. A **backend** is a second home for the same
-number that the volume cannot reach. The choice is Kconfig
+The epoch floor is held in BOOTMETA on the FAT volume; a **backend** holds the
+same number where the volume cannot reach it. The choice is Kconfig
 `OTA_FLOOR_BOOTMETA` (the volume only) or `OTA_FLOOR_TPM_NV`:
 
 | Backend | Where the floor is held | Behaviour |
 |---------|------------------------|-----------|
-| `OTA_FLOOR_BOOTMETA` | The `min_sec_epoch` field of the BOOTMETA records | Whoever can write the volume can write an older record back; the signature check is then the only gate |
+| `OTA_FLOOR_BOOTMETA` | The `min_sec_epoch` field of the BOOTMETA records | The floor in force is BOOTMETA's |
 | `OTA_FLOOR_TPM_NV` | BOOTMETA and an 8-byte TPM NV bit field | The floor in force is the higher of the two |
 
 The policy is in `floor.rs`, all of it pure:
 
 - **Read side.** `lift(stored)` returns the higher of BOOTMETA's value and the
   backend's. The backend's value is read once, when the backend is installed, so
-  reads cost nothing at run time and never wait on the hardware. Replacing or
-  deleting BOOTMETA can lower the floor only down to the backend's.
+  reads cost nothing at run time and never wait on the hardware. The floor in
+  force is never below the backend's.
 - **Write side.** The floor is raised at one point only, the boot confirmation
   (`floor::commit`). The backend is asked only for a value above the one it
   holds; a failed raise is counted (`raise_failures`) and retried at the next
   confirmation, and BOOTMETA's floor holds meanwhile.
 - **Only upward**, twice: `commit` never asks for a value at or below the known
   one, and the TPM driver reads before it writes (`Tpm::floor_raise`).
-- **The volume never sets the hardware value.** `commit` is given the confirmed
-  slot's own epoch, not BOOTMETA's `min_sec_epoch`, so a forged floor on the
-  volume cannot be ratcheted into the TPM, where only undefining the index
-  (or clearing the TPM) could undo it.
+- **The value comes from the slot, not from the floor field.** `commit` is given
+  the epoch the confirmed slot's record holds, not BOOTMETA's `min_sec_epoch`.
 - With no TPM found, or one that fails to provision or read, the backend is not
   installed and BOOTMETA's floor holds alone; the boot says so.
 
