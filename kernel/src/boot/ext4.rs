@@ -1,28 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! An ext4 volume served from ring 3 (Kconfig `FS_EXT4_RING3`).
-//!
-//! A `[volume.NAME]` row with `format = "ext4"` names a partition and a mount
-//! point. The image is parsed by `EXT4D.ELF` (`userspace/services/ext4d`),
-//! never here: its row holds `READ` on that partition and serves
-//! `endpoint.ext4`. The kernel mounts `azos_fs::endpoint::EndpointFs` at the
-//! row's path and gives it its [`Link`]:
-//!
-//! * the region the two share (`MemObj fs.share`, created here once and
-//!   granted to the server's row alone), read and written through the direct
-//!   map, and only between a call and its answer;
-//! * the calls, made by a kernel task of their own ([`CallTask`]) with
-//!   capabilities in its own table: the one on `endpoint.ext4`
-//!   (`kcall::endpoint_handle`) and the open files' the server lends. A
-//!   client that reads the mount blocks in its own system call until the
-//!   call task has the answer, for at most `FS_EXT4_RING3_REPLY_MS`; it never
-//!   holds a capability on the server, so it cannot call it directly.
-//!
-//! One call is in flight at a time (the mount serialises its operations and
-//! the region holds one request). A call the client stopped waiting for still
-//! runs to its end, and the next waits for it rather than share the region
-//! with it. One ext4 row is served per boot: there is one region and one
-//! endpoint.
+//! An ext4 volume served from ring 3 (`FS_EXT4_RING3`). `EXT4D.ELF` parses the image. The kernel mounts [`EndpointFs`].
+//! One call is in flight, and the shared region is used only between a call and its answer. One ext4 row per boot.
+//! A client blocks in its own call until the call task answers, and never holds a capability on the server.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -35,7 +15,6 @@ use azos_topology::VolumeFormat;
 
 use crate::call_task::CallTask;
 
-/// The endpoint the server serves.
 const ENDPOINT: &[u8] = b"ext4";
 /// How long a client waits for the server: Kconfig `FS_EXT4_RING3_REPLY_MS`.
 const REPLY_MS: u64 = azos_limits::FS_EXT4_RING3_REPLY_MS as u64;
@@ -45,9 +24,7 @@ static LINK: KernelLink = KernelLink;
 static REGION: AtomicUsize = AtomicUsize::new(0);
 static CALLS: CallTask<1, false, true> = CallTask::new("ext4-call", serve, close_in);
 
-/// Close the capabilities an answer carries beyond the `keep` its request
-/// expects (an open lends one, nothing else lends any), and take them off the
-/// answer: a server cannot fill the call task's table.
+/// Close answer capabilities past the `keep` the request expects, so a server cannot fill the call task's table.
 fn close_extra(msg: &mut MsgDesc, keep: usize) {
     let n = (msg.n_caps as usize).min(msg.caps.len());
     for c in &msg.caps[keep.min(n)..n] {
@@ -56,22 +33,20 @@ fn close_extra(msg: &mut MsgDesc, keep: usize) {
     msg.n_caps = keep.min(n) as u8;
 }
 
-/// Does `req` ask the server to open a file (the one call that lends)?
+/// The open call. It is the only one that lends a capability.
 fn lends(req: &MsgDesc) -> bool {
     let w = req.words[0];
     (w >> 32) as u32 == azos_devif::fs::DIR_ID && w as u16 == azos_abi::invoke::NODE_OPENAT
 }
 
-/// One call of the call task: the directory is the server's to answer for
-/// this capability alone (`DIR_BADGE`); an open file is the capability it lent.
+/// The directory is the server's for this capability (`DIR_BADGE`). An open file is the capability it lent.
 fn serve(node: Option<u32>, msg: &mut MsgDesc) -> IdlResult {
     let opens = lends(msg);
     let res = match node.or_else(|| kcall::endpoint_handle_badged(ENDPOINT, azos_devif::fs::DIR_BADGE)) {
         Some(h) => KernelEndpoint(h).call(msg),
         None => Err(IdlError::Transport(-1)),
     };
-    // A file the server lends is an endpoint capability: anything else is not
-    // kept, so a mount never holds what only the call task could close.
+    // A lent file is an endpoint capability. Anything else is dropped, so a mount never holds what only the call task can close.
     let lent = opens && res.is_ok() && msg.n_caps > 0 && is_endpoint(&msg.caps[0]);
     close_extra(msg, usize::from(lent));
     if opens && res.is_ok() && !lent {
@@ -80,9 +55,7 @@ fn serve(node: Option<u32>, msg: &mut MsgDesc) -> IdlResult {
     res
 }
 
-/// Give back capability `h` of task `tid`'s table, the call task's. In its own
-/// table whatever the kind; from another task only an endpoint, which is all
-/// `serve` lets an answer keep.
+/// Give back capability `h` of task `tid`. In the call task's own table, any kind. From another task, only an endpoint.
 fn close_in(tid: u32, h: u32) {
     if tid == azos_sched::current_task_tid() {
         let _ = azos_syscall::handlers::sys_close_typed(h as u64);
@@ -91,7 +64,6 @@ fn close_in(tid: u32, h: u32) {
     }
 }
 
-/// Is `c` a capability on an endpoint, the one kind a lent file is?
 fn is_endpoint(c: &azos_abi::ipc_msg::CapDesc) -> bool {
     azos_abi::cap::CapType::from_raw(azos_abi::cap::CapHandle::from_raw(c.handle).kind()) == Some(azos_abi::cap::ty::ENDPOINT)
 }
@@ -99,11 +71,7 @@ fn is_endpoint(c: &azos_abi::ipc_msg::CapDesc) -> bool {
 struct KernelLink;
 
 impl KernelLink {
-    /// Copy `len` bytes between the region at `off` and `buf` (`into_region`
-    /// says which way), refusing a range outside it.
-    ///
-    /// Raw copies, never a reference into the region: ring 3 may write it at
-    /// any time, so the kernel takes each byte once and checks only its copy.
+    /// Copy `len` bytes at `off`. Bytes are taken once: ring 3 may write the region at any time.
     fn copy(&self, off: usize, buf: *mut u8, len: usize, into_region: bool) -> bool {
         let base = REGION.load(Ordering::Acquire);
         if base == 0 || off.checked_add(len).is_none_or(|end| end > REGION_BYTES) {
@@ -136,8 +104,7 @@ impl Link for KernelLink {
     }
 
     fn epoch(&self) -> u64 {
-        // The task serving the endpoint now: a restarted server is another
-        // task, and what the earlier one lent names nothing in it.
+        // The task serving the endpoint. A restarted server is another task, and what the earlier one lent names nothing in it.
         azos_ipc::endpoint::endpoint_ref_by_name(ENDPOINT)
             .and_then(|r| azos_ipc::endpoint::endpoint_owner_ref(r).ok())
             .filter(|&t| t != azos_ipc::endpoint::UNCLAIMED)
@@ -153,8 +120,7 @@ impl Link for KernelLink {
     }
 }
 
-/// Create the shared region and publish it to the minter, before any task is
-/// seeded (the server's row is granted it at spawn).
+/// Create the shared region and publish it before any task is seeded. The server's row is granted it at spawn.
 pub(crate) fn install_region() {
     if !azos_topology::get().is_some_and(|t| t.volumes().iter().any(|v| v.format == VolumeFormat::Ext4)) {
         return;
@@ -169,9 +135,7 @@ pub(crate) fn install_region() {
     azos_ipc::kregion::publish(azos_ipc::kregion::Region::FsShare, obj);
 }
 
-/// Mount the topology's ext4 row (the first; one is served per boot) at its
-/// path. The server answers once its row has started; until then every
-/// operation on the mount fails as an unreachable volume does.
+/// Mount the first ext4 row. Until its server starts, operations fail the way an unreachable volume does.
 pub(crate) fn install_mounts() {
     let Some(topo) = azos_topology::get() else { return };
     let mut rows = topo.volumes().iter().filter(|v| v.format == VolumeFormat::Ext4);
@@ -200,7 +164,6 @@ pub(crate) fn install_mounts() {
     }
 }
 
-/// Start the call task, once, from a kernel context (`tasks::create`).
 pub(crate) fn start_call_task() {
     if REGION.load(Ordering::Acquire) != 0 {
         CALLS.start();

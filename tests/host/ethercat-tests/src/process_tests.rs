@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Process data over the scripted chain: auto-increment and node reads,
-//! working-counter arithmetic and LRW through the FMMUs.
 
 use crate::harness::{Harness, MASTER_MAC};
 use crate::model::{Bus, Esc, Script};
@@ -19,13 +17,12 @@ fn bus(n: usize) -> Harness {
 fn aprd_reaches_exactly_the_slave_at_that_position() {
     let mut h = bus(3);
     for (i, s) in h.bus.slaves.iter_mut().enumerate() {
-        s.mem[0x0E00] = 0xA0 + i as u8; // some register with a per-slave value
+        s.mem[0x0E00] = 0xA0 + i as u8;
     }
     for i in 0..3u16 {
         let (wkc, d) = h.single(Cmd::Aprd, Addr::position(i, 0x0E00), &[0]);
         assert_eq!((wkc, d[0]), (1, 0xA0 + i as u8));
     }
-    // Position 3 does not exist: nobody answers.
     let (wkc, _) = h.single(Cmd::Aprd, Addr::position(3, 0x0E00), &[0]);
     assert_eq!(wkc, 0);
 }
@@ -80,8 +77,6 @@ fn out_of_range_register_access_is_ignored() {
     assert_eq!(wkc, 0);
 }
 
-/// Two slaves with 4 output bytes and 4 input bytes each, outputs at logical
-/// 0x00..0x08, inputs at 0x10..0x18.
 fn running_pair(target: AlState) -> Harness {
     let mut h = bus(2);
     for i in 0..2u16 {

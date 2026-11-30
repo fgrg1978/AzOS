@@ -1,21 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The send side: several segments in flight under a congestion window that
-//! governs them, loss recovery that decides what is resent, and the RFC 793
-//! replies around a connection — resets for acknowledgements of nothing we
-//! sent, ACKs for segments outside the window, TIME-WAIT reuse, simultaneous
-//! open.
-//!
-//! **The peer is a script.** It decides what to acknowledge, what was lost and
-//! what to SACK; every segment still goes in through `handle_checked` and out
-//! through the real `ip.rs`, as in `tcp_rx`.
-//!
-//! **The arithmetic.** Each SYN here advertises an MSS (1000 unless a test
-//! says otherwise) and the peer's window is 65535 unscaled, so `cwnd` is the
-//! only bound on what is in flight and a window is a count of 1000-byte
-//! segments. The constants restated below are private to `tcp.rs`; restating
-//! them is deliberate — if one moves, a count here fails and someone looks at
-//! the congestion control rather than at the test.
+//! Congestion window, loss recovery, and the RFC 793 replies around a connection.
+//! MSS is 1000 unless a test says otherwise and the peer window is 65535 unscaled, so `cwnd` alone bounds the flight. The constants below restate private values from `tcp.rs`.
 
 use super::tcp_rx::{begin, clean, deliver, slot_in, st, OUR_IP, PEER_IP};
 use super::{tcp, wire};
@@ -36,30 +22,19 @@ const VAR_FLOOR: u64 = 200 * TICKS_PER_MS;
 const INVALID_ACK_INTERVAL: u64 = 500 * TICKS_PER_MS;
 /// `SYN_RETRY_INTERVAL_MS`: when an unanswered SYN-ACK is sent again.
 const SYN_RETRY: u64 = 1_000 * TICKS_PER_MS;
-/// The clock when `open` returns, and so when a test's first segment leaves:
-/// one SYN retry interval after the clock `begin()` sets, the instant an
-/// unanswered SYN-ACK is resent (`open_after_lost_synack`).
+/// Clock when `open` returns: one `SYN_RETRY` after `begin()`, when an unanswered SYN-ACK is resent.
 const T0: u64 = 10_000 + SYN_RETRY;
 
-/// The initial window in 1000-byte segments at an MSS of 1000: RFC 6928's
-/// min(10 * SMSS, max(2 * SMSS, 14600)) bytes.
+/// Initial window in 1000-byte segments at an MSS of 1000: RFC 6928's min(10 * SMSS, max(2 * SMSS, 14600)) bytes.
 const IW: usize = 10;
 
-/// Segment size in these tests, advertised as the peer's MSS.
 const SEG: usize = 1000;
 const WIN: u16 = 65535;
 
-/// This build's send ring, `TCP_SND_BUF_SIZE` = `TCP_BUF_SIZE` in `tcp.rs`. It
-/// bounds what is in flight twice: `send_data` never lets the flight pass it,
-/// and `grow_cwnd` never lets `cwnd` pass it.
+/// `TCP_SND_BUF_SIZE` = `TCP_BUF_SIZE` in `tcp.rs`. It bounds the flight twice: `send_data` never lets it pass, and `grow_cwnd` never lets `cwnd` pass it.
 const SEND_RING: usize = TCP_BUF_SIZE;
 
-/// Whether the send ring holds `needed` bytes: the flight a test builds and the
-/// segment it then offers. The arithmetic above takes `cwnd` as the only bound
-/// on what is in flight, which holds only while the ring is larger. Below that,
-/// a refusal the test reads as `cwnd`'s or a recovery rule's is the ring's, and
-/// the test has nothing to say at this size: it prints why it did not run
-/// (`cargo test -- --nocapture` shows the line) and returns.
+/// False when the ring, not `cwnd`, would bound the flight. The test then prints why and returns.
 fn send_ring_holds(test: &str, needed: usize, flight: &str) -> bool {
     if SEND_RING >= needed {
         return true;
@@ -71,7 +46,6 @@ fn send_ring_holds(test: &str, needed: usize, flight: &str) -> bool {
     false
 }
 
-/// `tcp_rx::segment`, with options.
 fn seg(
     src_port: u16, dst_port: u16, seq: u32, ack: u32,
     flags: u8, window: u16, opts: &[u8], payload: &[u8],
@@ -94,7 +68,6 @@ fn seg(
     s
 }
 
-/// A segment the stack put on the wire, payload bytes included.
 #[derive(Debug, Clone)]
 struct Out {
     seq: u32,
@@ -120,7 +93,6 @@ fn sent() -> Vec<Out> {
         .collect()
 }
 
-/// Only the segments that carried data.
 fn data_sent() -> Vec<Out> {
     sent().into_iter().filter(|o| !o.payload.is_empty()).collect()
 }
@@ -132,22 +104,17 @@ fn mss(v: u16) -> [u8; 4] {
 
 const SACK_PERM: [u8; 4] = [1, 1, 4, 2];
 
-/// The stream every test sends: byte `i` is `i % 251`, so a byte resent from
-/// the wrong place in the ring cannot pass for the right one.
+/// Byte `i` is `i % 251`, so a byte resent from the wrong place in the ring cannot pass for the right one.
 fn pattern(off: usize, n: usize) -> Vec<u8> {
     (off..off + n).map(|i| (i % 251) as u8).collect()
 }
 
-/// Passive open on `port` whose SYN advertises `mss_v` and, with `sack`,
-/// SACK-Permitted. Returns (idx, our SND.NXT, the peer's next sequence), with
-/// the clock at `T0` and the window at RFC 6928's initial window.
+/// Passive open. Returns (idx, our SND.NXT, the peer's next sequence), clock at `T0`, window at RFC 6928's initial window.
 fn open(port: u16, peer_port: u16, peer_isn: u32, mss_v: u16, sack: bool) -> (usize, u32, u32) {
     open_inner(port, peer_port, peer_isn, mss_v, sack, false)
 }
 
-/// `open`, with the first SYN-ACK lost: the peer's third leg answers the one
-/// resent at `T0`. The window then starts at one segment (RFC 5681 §3.1), and
-/// slow start from one reaches a flight of any size, one ACK at a time.
+/// `open` with the first SYN-ACK lost. The window then starts at one segment (RFC 5681 §3.1).
 fn open_after_lost_synack(
     port: u16, peer_port: u16, peer_isn: u32, mss_v: u16, sack: bool,
 ) -> (usize, u32, u32) {
@@ -185,8 +152,6 @@ fn open_inner(
     (idx, ours, theirs)
 }
 
-/// The application side of a bulk sender: offers whole segments of
-/// `pattern` until `send_data` refuses one.
 struct Stream {
     idx: usize,
     next: usize,
@@ -197,7 +162,6 @@ impl Stream {
         Stream { idx, next: 0 }
     }
 
-    /// Segments `send_data` took before it answered 0.
     fn fill(&mut self) -> usize {
         let mut k = 0;
         loop {
@@ -214,8 +178,7 @@ impl Stream {
     }
 }
 
-/// The peer's bare ACK: cumulative `ack`, `window`, and SACK `blocks` in the
-/// order given.
+/// The peer's bare ACK: cumulative `ack`, `window`, and SACK `blocks` in the order given.
 fn peer_ack(port: u16, peer_port: u16, theirs: u32, ack: u32, window: u16, blocks: &[(u32, u32)]) {
     let mut opts = Vec::new();
     if !blocks.is_empty() {
@@ -228,10 +191,7 @@ fn peer_ack(port: u16, peer_port: u16, theirs: u32, ack: u32, window: u16, block
     deliver(&seg(peer_port, port, theirs, ack, ACK, window, &opts, &[]));
 }
 
-/// Passive open, then slow start one acknowledged segment at a time until `n`
-/// 1000-byte segments are in flight: each ACK of one segment opens the window
-/// by one and releases two. Returns (the stream, SND.UNA, the peer's next
-/// sequence); the stream offset at SND.UNA is `stream.next - n * SEG`.
+/// Slow start until `n` 1000-byte segments are in flight. Returns (stream, SND.UNA, the peer's next sequence). The stream offset at SND.UNA is `stream.next - n * SEG`.
 fn in_flight(
     port: u16, peer_port: u16, peer_isn: u32, mss_v: u16, sack: bool, n: usize,
 ) -> (Stream, u32, u32) {
@@ -250,20 +210,13 @@ fn in_flight(
     (s, una, theirs)
 }
 
-/// Three segments in flight, the two before them acknowledged: the state
-/// every duplicate-ACK test starts from. Returns (idx, SND.UNA, peer's next
-/// sequence). SND.UNA sits at stream offset 2000.
+/// Three segments in flight. Returns (idx, SND.UNA, the peer's next sequence). SND.UNA sits at stream offset 2000.
 fn three_in_flight(port: u16, peer_port: u16, peer_isn: u32) -> (usize, u32, u32) {
     let (s, una, theirs) = in_flight(port, peer_port, peer_isn, SEG as u16, false, 3);
     assert_eq!(s.next - 3 * SEG, 2 * SEG);
     (s.idx, una, theirs)
 }
 
-// ── The send window ─────────────────────────────────────────────────────────
-
-/// The first flight is RFC 6928's initial window: min(10 * SMSS, max(2 * SMSS,
-/// 14600)) bytes, before any ACK. At an MSS of 1000 that is ten 1000-byte
-/// segments, and an eleventh waits.
 #[test]
 fn the_initial_window_is_ten_segments() {
     let _g = begin();
@@ -279,9 +232,6 @@ fn the_initial_window_is_ten_segments() {
     assert!(tcp::is_unacked(idx));
 }
 
-/// The byte term of RFC 6928's formula: at an MSS of 1460 the initial window
-/// is 14600 bytes, fourteen 1000-byte segments; at 536 it is 10 * 536 = 5360
-/// bytes, ten segments of 536.
 #[test]
 fn the_initial_window_follows_the_mss() {
     let _g = begin();
@@ -297,8 +247,6 @@ fn the_initial_window_follows_the_mss() {
     assert_eq!(k, 10, "ten segments of the peer's 536-byte MSS");
 }
 
-/// A SYN-ACK that had to be resent starts the window at one segment (RFC 5681
-/// §3.1): the path has already lost a segment of this connection.
 #[test]
 fn a_resent_synack_starts_the_window_at_one_segment() {
     let _g = begin();
@@ -306,8 +254,6 @@ fn a_resent_synack_starts_the_window_at_one_segment() {
     assert_eq!(Stream::new(idx).fill(), 1, "one segment after a lost SYN-ACK");
 }
 
-/// Slow start: every segment acknowledged opens the window by one, so each
-/// ACK of one segment releases two.
 #[test]
 fn slow_start_releases_two_segments_for_each_one_acknowledged() {
     let _g = begin();
@@ -320,22 +266,6 @@ fn slow_start_releases_two_segments_for_each_one_acknowledged() {
     }
 }
 
-/// Congestion avoidance: above ssthresh the window grows by SMSS*SMSS/cwnd
-/// per ACK (RFC 5681 eq. 3), about one segment per window.
-///
-/// Two segments in flight (S1, S2, after S0's ACK); a timeout with 2000 bytes
-/// in flight sets ssthresh to max(2000/2, 2*1000) = 2000 and cwnd to 1000; the
-/// ACK of both segments brings cwnd back to 2000, which is ssthresh. From
-/// there, one segment acknowledged per round:
-///
-/// | round | cwnd                     | in flight | fits |
-/// |-------|--------------------------|-----------|------|
-/// | 0     | 2000 + 1e6/2000 = 2500   | 1000      | 1    |
-/// | 1     | 2500 + 1e6/2500 = 2900   | 1000      | 1    |
-/// | 2     | 2900 + 1e6/2900 = 3244   | 1000      | 2    |
-/// | 3     | 3244 + 1e6/3244 = 3552   | 2000      | 1    |
-///
-/// Slow start would release two every round.
 #[test]
 fn congestion_avoidance_grows_by_about_one_segment_per_window() {
     let _g = begin();
@@ -358,9 +288,6 @@ fn congestion_avoidance_grows_by_about_one_segment_per_window() {
     assert_eq!(counts, vec![1, 1, 2, 1], "above ssthresh the window must grow by SMSS*SMSS/cwnd");
 }
 
-/// A timeout resends one segment from SND.UNA and collapses the window to
-/// one segment (RFC 5681 §3.1): nothing new goes out until the loss is
-/// repaired, and the window then regrows from one.
 #[test]
 fn a_timeout_resends_one_segment_and_collapses_the_window() {
     let _g = begin();
@@ -378,16 +305,11 @@ fn a_timeout_resends_one_segment_and_collapses_the_window() {
     assert_eq!(tcp::send_data(idx, &pattern(IW * SEG, SEG)), 0,
         "10000 bytes in flight against a one-segment window");
 
-    // The peer had every other segment: one ACK covers them all. ssthresh
-    // is max(10000 / 2, 2000) = 5000, and slow start from 1000 adds at most
-    // two segments for one ACK: 3000, room for three.
+    // ssthresh is max(10000 / 2, 2000) = 5000, and slow start from 1000 leaves room for three.
     peer_ack(7903, 46003, theirs, ours.wrapping_add((IW * SEG) as u32), WIN, &[]);
     assert_eq!(s.fill(), 3, "the window must regrow from one segment, not resume at ten");
 }
 
-// ── Duplicate ACKs and fast retransmit ──────────────────────────────────────
-
-/// The third duplicate ACK resends the first unacknowledged segment, once.
 #[test]
 fn the_third_duplicate_ack_resends_the_first_unacknowledged_segment() {
     let _g = begin();
@@ -404,8 +326,6 @@ fn the_third_duplicate_ack_resends_the_first_unacknowledged_segment() {
     assert_eq!(out[0].payload, pattern(2 * SEG, SEG), "the bytes at SND.UNA, from the ring");
 }
 
-/// An ACK that repeats SND.UNA with a different window is a window update, not
-/// a duplicate (RFC 5681 §2). A peer draining its buffer sends exactly these.
 #[test]
 fn window_updates_are_not_duplicate_acks() {
     let _g = begin();
@@ -417,15 +337,12 @@ fn window_updates_are_not_duplicate_acks() {
     assert!(data_sent().is_empty(),
         "four window updates were counted as duplicates and resent a segment nobody lost");
 
-    // Positive control: the same ACK three times with an unchanged window is a loss.
     for _ in 0..3 {
         peer_ack(7905, 46005, theirs, una, 30_000, &[]);
     }
     assert_eq!(data_sent().len(), 1, "three true duplicates must still resend");
 }
 
-/// An ACK that carries data is not a duplicate either: on a link that talks
-/// both ways, a peer with nothing new to acknowledge still sends.
 #[test]
 fn acks_carrying_data_are_not_duplicate_acks() {
     let _g = begin();
@@ -444,18 +361,7 @@ fn acks_carrying_data_are_not_duplicate_acks() {
     assert_eq!(data_sent().len(), 1, "three bare duplicates must still resend");
 }
 
-/// SACK (RFC 2018): a resend skips what the peer reported holding.
-///
-/// Six 1000-byte segments A..F are in flight; the peer lost A and C and SACKs
-/// B, D, E and F, one ACK per arrival, as a receiver does. The MSS is 1460
-/// here, so a resend that ignored the blocks would cut 1460 bytes from SND.UNA
-/// and carry 460 of B.
-///
-/// Each ACK carries SACK information the previous one did not, which is what
-/// makes it a duplicate under RFC 6675 §2. (This test used to repeat identical
-/// blocks: duplicates under RFC 5681, not under RFC 6675, and with 2000 SACKed
-/// bytes against 2 * 1460 `IsLost` never fires either — that sequence now
-/// recovers by the timer, as RFC 6675 specifies.)
+/// RFC 6675 §2: an ACK is a duplicate only when it carries SACK information the previous one did not. MSS is 1460, so a resend that ignored the blocks would carry 460 bytes of the next segment.
 #[test]
 fn a_resend_skips_the_ranges_the_peer_has_sacked() {
     let _g = begin();
@@ -475,7 +381,7 @@ fn a_resend_skips_the_ranges_the_peer_has_sacked() {
         "A only: the resend must stop where the SACKed B begins");
     assert_eq!(out[0].payload, pattern(off, 1000));
 
-    // D..F held: 3000 SACKed bytes above C prove it lost.
+    // 3000 SACKed bytes above C prove it lost.
     peer_ack(7907, 46007, theirs, una, WIN, &[(at(3), at(6)), b]);
     let out = data_sent();
     assert_eq!(out.len(), 2, "C is lost and the window has room for it");
@@ -489,17 +395,7 @@ fn a_resend_skips_the_ranges_the_peer_has_sacked() {
     assert!(!tcp::is_unacked(idx), "the whole flight is acknowledged");
 }
 
-// ── The retransmission timer (RFC 6298) ─────────────────────────────────────
-
-/// An ACK of new data restarts the timer for what is still in flight (§5.3):
-/// the second segment's clock starts when the first is acknowledged, not
-/// when the first was sent.
-///
-/// The initial window leaves at T0; the first segment is acknowledged 900 ms
-/// later. That ACK is also
-/// the connection's first RTT sample, so RTO becomes SRTT + 4 * RTTVAR =
-/// 900 + 4 * 450 = 2700 ms (§2.2). A timer still running from T0 expires at
-/// T0 + 2700 ms; one restarted by the ACK, at T0 + 3600 ms.
+/// RFC 6298 §2.2: that ACK is the first RTT sample, so RTO becomes 900 + 4 * 450 = 2700 ms. A timer restarted by it expires at T0 + 3600 ms, not T0 + 2700 ms.
 #[test]
 fn an_ack_of_new_data_restarts_the_retransmission_timer() {
     let _g = begin();
@@ -524,13 +420,7 @@ fn an_ack_of_new_data_restarts_the_retransmission_timer() {
     assert_eq!(out[0].seq, ours.wrapping_add(SEG as u32));
 }
 
-/// Karn's algorithm: an ACK that follows a retransmission cannot say which
-/// transmission it answers, so it gives no RTT sample, and the backed-off RTO
-/// stays until a segment sent once is acknowledged.
-///
-/// Sent at T0, resent at T0 + 1 s (RTO doubles to 2 s), acknowledged 10 ms
-/// later. Measuring from the first send would give 1010 ms and an RTO of
-/// 1010 + 4 * 505 = 3030 ms. The next segment must time out at 2 s.
+/// Measuring from the first send would give an RTO of 3030 ms. The backed-off RTO stays at 2 s.
 #[test]
 fn an_ack_after_a_retransmission_gives_no_rtt_sample() {
     let _g = begin();
@@ -562,16 +452,7 @@ fn timed(idx: usize) -> Option<u32> {
     tcp::conn_rtt(idx).expect("a valid slot").timed_seq
 }
 
-/// A sample of 0 ticks — the ACK arrives in the tick its segment left — is a
-/// measurement: the next sample is averaged into it (RFC 6298 §2.3), not taken
-/// as the first (§2.2).
-///
-/// S0 and its ACK at T0: SRTT 0, RTTVAR 0, RTO = 0 + max(4 * 0, 200 ms) =
-/// 200 ms, the variance term's floor. S1 at T0, its ACK at T0 + 100 ms,
-/// R = 100 ms: RTTVAR = 3/4 * 0 + 1/4 * 100 = 25 ms, SRTT = 7/8 * 0 + 1/8 *
-/// 100 = 12.5 ms, RTO = 12.5 + max(4 * 25, 200) = 212.5 ms. Taken as a first
-/// sample, R would make SRTT 100 ms, RTTVAR 50 ms and RTO 300 ms. The next
-/// segment must time out at 212.5 ms.
+/// RFC 6298 §2.3: a 0-tick sample is a measurement, so the next one is averaged in. Taken as a first sample it would make the RTO 300 ms, not 212.5 ms.
 #[test]
 fn a_sample_of_zero_ticks_counts_and_the_next_one_is_averaged_in() {
     let _g = begin();
@@ -601,19 +482,7 @@ fn a_sample_of_zero_ticks_counts_and_the_next_one_is_averaged_in() {
     assert_eq!(data_sent().len(), 1, "the RTO is 212.5 ms; a second sample taken as the first makes it 300 ms");
 }
 
-// ── The RTO's floors and when the timer restarts ────────────────────────────
-
-/// The variance term of the RTO never falls below 200 ms
-/// (`RTO_VAR_FLOOR_MS`). On a path whose round trip does not vary, RTTVAR
-/// decays towards 0, and RFC 6298 §2.3's max(G, 4 * RTTVAR) with G = 1 ms
-/// would leave the RTO a millisecond above SRTT, shorter than any resend's
-/// round trip.
-///
-/// Thirty segments, each acknowledged 300 ms after it left: SRTT 300 ms, and
-/// RTTVAR 150 ms after the first sample, three quarters of that after each
-/// further one — well under a millisecond by the thirtieth. The RTO is
-/// 300 + 200 = 500 ms, where G alone gives 301 ms: the next segment times out
-/// at 500 ms and not before.
+/// RFC 6298 §2.3 with G = 1 ms would leave the RTO a millisecond above SRTT once RTTVAR decays, shorter than any resend's round trip.
 #[test]
 fn on_a_steady_path_the_rto_stays_200_ms_above_srtt() {
     let _g = begin();
@@ -641,15 +510,7 @@ fn on_a_steady_path_the_rto_stays_200_ms_above_srtt() {
     assert_eq!(data_sent().len(), 1, "one timeout at SRTT + 200 ms");
 }
 
-/// During SACK recovery an ACK reporting bytes the peer had not SACKed before
-/// restarts the retransmission timer, as an ACK of new data does (RFC 6298
-/// §5.3): the recovery is making progress, and its resend may still be on its
-/// way.
-///
-/// Ten segments at T0, every sample 0 ticks, so the RTO is 200 ms. SACKs of
-/// S1..S3 start recovery and resend S0, all at T0. At +150 ms the SACK grows to
-/// S1..S4, with no room to resend anything. No timeout at +200 ms; one at
-/// +350 ms, from SND.UNA.
+/// RFC 6298 §5.3: new SACK information is progress, so the timer restarts while the resend may still be on its way.
 #[test]
 fn new_sack_information_during_recovery_restarts_the_retransmission_timer() {
     let _g = begin();
@@ -680,9 +541,6 @@ fn new_sack_information_during_recovery_restarts_the_retransmission_timer() {
     assert_eq!(seqs(), vec![una], "one RTO after the SACK, the timeout resends from SND.UNA");
 }
 
-/// A SACK that repeats what the peer already reported is no progress, and
-/// restarts nothing: the same recovery as above, but the ACK at +150 ms
-/// repeats S1..S3, and the timer fires at +200 ms.
 #[test]
 fn a_repeated_sack_report_during_recovery_does_not_restart_the_timer() {
     let _g = begin();
@@ -704,10 +562,7 @@ fn a_repeated_sack_report_during_recovery_does_not_restart_the_timer() {
     assert_eq!(seqs(), vec![una], "a repeated report restarted the timer");
 }
 
-/// Before recovery a new SACK restarts nothing either: one or two duplicates
-/// are all a tail loss may draw, and its timeout must still run from the last
-/// cumulative ACK. The first SACK, of S1 alone, arrives at +150 ms; the timer
-/// fires at +200 ms.
+/// A tail loss may draw only one or two duplicates, so its timeout still runs from the last cumulative ACK.
 #[test]
 fn a_new_sack_before_recovery_does_not_restart_the_timer() {
     let _g = begin();
@@ -723,10 +578,7 @@ fn a_new_sack_before_recovery_does_not_restart_the_timer() {
     assert_eq!(seqs(), vec![una], "a SACK before recovery restarted the timer");
 }
 
-/// RTO_MAX, 60 s (RFC 6298 §2.5), caps what a sample makes of the RTO. S0
-/// acknowledged 70 s after it left gives SRTT 70 s, RTTVAR 35 s and
-/// SRTT + 4 * RTTVAR = 210 s, which becomes 60 s: the next segment times out at
-/// 60 s and not before.
+/// RFC 6298 §2.5: SRTT + 4 * RTTVAR is 210 s and stops at RTO_MAX, 60 s.
 #[test]
 fn a_seventy_second_sample_gives_an_rto_of_sixty_seconds() {
     let _g = begin();
@@ -748,11 +600,7 @@ fn a_seventy_second_sample_gives_an_rto_of_sixty_seconds() {
     assert_eq!(data_sent().len(), 1, "one timeout at 60 s");
 }
 
-/// Backoff doubles the RTO at each timeout (RFC 6298 §5.5) and stops at
-/// RTO_MAX. From the initial 1 s, nothing measured: timeouts at +1, +3, +7,
-/// +15, +31 and +63 s leave the RTO at 2, 4, 8, 16, 32 and min(64, 60) = 60 s,
-/// so the seventh fires at +123 s, not +127 s. Seven attempts stay under
-/// `RETX_MAX_ATTEMPTS` (8); data in flight keeps keepalive out.
+/// RFC 6298 §5.5: doubling stops at 60 s, so the seventh timeout is at +123 s, not +127 s. Seven attempts stay under `RETX_MAX_ATTEMPTS` (8).
 #[test]
 fn backoff_stops_doubling_at_sixty_seconds() {
     let _g = begin();
@@ -773,21 +621,7 @@ fn backoff_stops_doubling_at_sixty_seconds() {
     assert_eq!(estimate(idx).3, 60 * s, "the RTO after seven timeouts");
 }
 
-// ── Karn on the resends an ACK, a send or a report triggers ─────────────────
-//
-// `retransmit` ends the measurement in progress for every segment it resends,
-// whichever caller asked. Each test makes the timed segment one of the bytes a
-// different caller resends, and asserts that the ACK covering it leaves the
-// estimate exactly as it was. The resend after a timeout is not among them:
-// the timeout ends the measurement itself, and what is timed after it is new
-// data above `recover`, which that resend never reaches. The report of a
-// smaller path is in `tcp_pmtu`.
-
-/// NewReno's fast retransmit (RFC 5681 §3.2) resends the timed segment.
-///
-/// S0 and S1 leave at T0, S0 timed. Three duplicates resend S0; the ACK of
-/// both, 300 ms later, must take no sample — from the first send it would read
-/// 300 ms.
+// Any resend ends the RTT measurement in progress. A timeout ends it itself, and what is timed after it is new data above `recover`, which that resend never reaches.
 #[test]
 fn a_fast_retransmission_of_the_timed_segment_ends_its_measurement() {
     let _g = begin();
@@ -809,15 +643,7 @@ fn a_fast_retransmission_of_the_timed_segment_ends_its_measurement() {
     assert_eq!(estimate(idx), before, "an ACK of a resent segment gave an RTT sample");
 }
 
-/// NewReno's partial-ACK resend (RFC 6582 §3.2 step 5) resends the timed
-/// segment when the fast retransmit resent nothing: the peer's window was
-/// closed.
-///
-/// S0 and S1 leave at T0; S0's ACK at +100 ms is a sample and S2 leaves,
-/// timed. The peer closes its window with SND.UNA at S1, and three duplicates
-/// start recovery with nothing resent. Its ACK of S1, the window open again, is
-/// partial: S2 is resent at once, and the ACK of S2 at +400 ms must take no
-/// sample.
+/// RFC 6582 §3.2 step 5: the partial ACK resends the timed segment because the fast retransmit sent nothing into a closed window.
 #[test]
 fn a_partial_ack_resend_of_the_timed_segment_ends_its_measurement() {
     let _g = begin();
@@ -852,13 +678,6 @@ fn a_partial_ack_resend_of_the_timed_segment_ends_its_measurement() {
     assert_eq!(estimate(idx), before, "an ACK of a resent segment gave an RTT sample");
 }
 
-/// The retransmission that starts SACK recovery (RFC 6675 §5 step 4.3)
-/// resends the timed segment at SND.UNA.
-///
-/// Eight 250-byte segments leave at T0, S0 timed; S1, S3 and S5 are SACKed,
-/// three ranges that prove S0 lost, as in
-/// `the_scoreboard_alone_proves_snd_una_lost_before_three_duplicates`. The ACK
-/// of S0 and S1, 300 ms later, must take no sample.
 #[test]
 fn the_retransmission_that_starts_sack_recovery_ends_the_measurement() {
     let _g = begin();
@@ -879,16 +698,6 @@ fn the_retransmission_that_starts_sack_recovery_ends_the_measurement() {
     assert_eq!(estimate(idx), before, "an ACK of a resent segment gave an RTT sample");
 }
 
-/// SACK recovery's rule (1), from an ACK (RFC 6675 §5 (C)), resends a new
-/// segment timed during recovery once SACKs above it prove it lost.
-///
-/// Ten segments S0..S9, S0 lost: recovery (cwnd 5000) resends S0, which ends
-/// the measurement then in progress. As S6..S9 are SACKed, new N0..N3 go out
-/// one per ACK, N0 timed (pipe 4000 each time, as in
-/// `during_sack_recovery_new_data_waits_for_the_pipe_not_the_flight`). N0 is
-/// lost: the SACK of N1..N3, 3000 bytes above it, proves it, and that ACK
-/// resends it (pipe 1000, room 4000). The ACK of everything, 500 ms later,
-/// must take no sample.
 #[test]
 fn a_sack_recovery_resend_from_an_ack_ends_the_measurement_of_new_data() {
     let _g = begin();
@@ -926,11 +735,7 @@ fn a_sack_recovery_resend_from_an_ack_ends_the_measurement_of_new_data() {
     assert_eq!(estimate(idx), before, "an ACK of a resent segment gave an RTT sample");
 }
 
-// ── The receiving end of a re-cut retransmission ────────────────────────────
-
-/// A sender that cuts retransmissions from SND.UNA may resend a held segment
-/// as a longer one at the same sequence. The longer copy is kept, so its tail
-/// is delivered with the rest rather than having to come round again.
+/// A sender that re-cuts from SND.UNA may resend a held segment longer, at the same sequence. The tail must not wait for another round.
 #[test]
 fn a_longer_resend_of_a_held_segment_replaces_the_shorter_copy() {
     let _g = begin();
@@ -945,11 +750,6 @@ fn a_longer_resend_of_a_held_segment_replaces_the_shorter_copy() {
     assert_eq!(&buf[..n.max(0) as usize], b"0123456789AB");
 }
 
-// ── Data in flight at close ─────────────────────────────────────────────────
-
-/// `close()` puts the FIN behind whatever is still in flight. If a data
-/// segment before it is lost, that segment must be resent — the peer cannot
-/// acknowledge the FIN until it has the bytes ahead of it.
 #[test]
 fn data_in_flight_when_close_runs_is_resent_before_the_fin() {
     let _g = begin();
@@ -975,10 +775,7 @@ fn data_in_flight_when_close_runs_is_resent_before_the_fin() {
         "and the FIN's ACK still moves on, got {}", st(tcp::conn_state(idx)));
 }
 
-/// `close()` does not restart the timer of data already in flight: a segment
-/// sent at T0 and closed on at T0 + 900 ms is still resent one RTO after T0.
-/// Restarting it at the close would also hand a peer that stopped answering a
-/// fresh budget of backed-off retries.
+/// Restarting the timer at `close` would hand a peer that stopped answering a fresh budget of backed-off retries.
 #[test]
 fn close_does_not_restart_the_timer_of_data_in_flight() {
     let _g = begin();
@@ -998,13 +795,7 @@ fn close_does_not_restart_the_timer_of_data_in_flight() {
     assert_eq!(out[0].seq, ours);
 }
 
-// ── Resets (RFC 793 §3.9) ───────────────────────────────────────────────────
-//
-// Each test runs at its own clock so the global reset budget (10 per 100 ms)
-// starts fresh and no other test's resets are counted against it.
-
-/// SYN-SENT: an ACK that does not acknowledge our SYN draws a reset at
-/// SEG.ACK, and the connection attempt is left alone.
+// Each test sets its own clock so the reset budget (10 per 100 ms) starts fresh.
 #[test]
 fn syn_sent_answers_an_ack_of_something_else_with_a_reset() {
     let _g = begin();
@@ -1029,8 +820,6 @@ fn syn_sent_answers_an_ack_of_something_else_with_a_reset() {
         "the genuine SYN-ACK still establishes it");
 }
 
-/// SYN-RECEIVED: the third leg must acknowledge our SYN-ACK; any other ACK
-/// draws a reset and leaves the half-open slot waiting for the real one.
 #[test]
 fn syn_received_answers_an_ack_of_something_else_with_a_reset() {
     let _g = begin();
@@ -1052,9 +841,6 @@ fn syn_received_answers_an_ack_of_something_else_with_a_reset() {
     assert!(tcp::conn_state(idx) == tcp::TcpState::Established);
 }
 
-/// LISTEN: a segment carrying an ACK acknowledges nothing this port sent. It
-/// draws a reset — a SYN-ACK too, which must not open a connection — and the
-/// resets share the closed-port budget.
 #[test]
 fn a_listening_port_answers_an_ack_with_a_reset_within_the_budget() {
     let _g = begin();
@@ -1084,11 +870,6 @@ fn a_listening_port_answers_an_ack_with_a_reset_within_the_budget() {
     assert!((1..=10).contains(&rsts), "1000 ACKs in one instant drew {rsts} resets");
 }
 
-// ── ACKs to unacceptable segments (RFC 793 §3.9) ────────────────────────────
-
-/// A retransmission of data we already hold is answered: the peer's copy of
-/// our ACK was lost, and without another it retransmits until it gives up.
-/// The answers are bounded per connection.
 #[test]
 fn a_segment_already_received_is_acknowledged_again_at_a_bounded_rate() {
     let _g = begin();
@@ -1115,8 +896,7 @@ fn a_segment_already_received_is_acknowledged_again_at_a_bounded_rate() {
     assert_eq!(sent().len(), 1, "after the interval, one more answer");
 }
 
-/// A retransmission that overlaps what arrived and carries new bytes past it
-/// is acceptable (RFC 793 §3.3, last case) and delivers only the new bytes.
+/// RFC 793 §3.3, last case: an overlap that also carries new bytes is acceptable, and only the new bytes are delivered.
 #[test]
 fn an_overlapping_retransmission_delivers_only_its_new_bytes() {
     let _g = begin();
@@ -1129,8 +909,7 @@ fn an_overlapping_retransmission_delivers_only_its_new_bytes() {
     assert_eq!(&buf[..n.max(0) as usize], b"helloworld");
 }
 
-/// A keep-alive probe — no data, one byte behind RCV.NXT — asks for an ACK,
-/// and gets one. Accepting it in silence did not keep anyone alive.
+/// A keep-alive is no data, one byte behind RCV.NXT.
 #[test]
 fn a_keep_alive_probe_is_answered() {
     let _g = begin();
@@ -1141,11 +920,6 @@ fn a_keep_alive_probe_is_answered() {
     assert_eq!((out[0].flags, out[0].seq, out[0].ack), (ACK, ours, theirs));
 }
 
-// ── TIME-WAIT and port reuse ────────────────────────────────────────────────
-
-/// Reconnecting from the port of a connection still in TIME-WAIT — what the
-/// companion link does after closing from Established — reclaims the old slot,
-/// starts past every sequence number it used, and establishes.
 #[test]
 fn a_connect_from_a_4_tuple_in_time_wait_establishes() {
     let _g = begin();
@@ -1173,15 +947,13 @@ fn a_connect_from_a_4_tuple_in_time_wait_establishes() {
         "the SYN-ACK went to the old TIME-WAIT slot instead, got {}", st(tcp::conn_state(again)));
     assert!(slot_in(tcp::TcpState::TimeWait).is_none(), "the old slot is reclaimed");
 
-    // Same 4-tuple and the same clock, so the ISN generator gives the same
-    // number as before: only the floor puts the new ISS past the old FIN.
+    // Same 4-tuple and the same clock, so the ISN generator gives the same number as before: only the floor puts the new ISS past the old FIN.
     let past = iss2.wrapping_sub(ours.wrapping_add(1));
     assert!(past != 0 && past < 1 << 31,
         "the new ISS {iss2} must lie past the old FIN at {ours}");
 }
 
-/// Active open from `port` to the peer's `peer_port`, through to Established.
-/// Returns (idx, our SND.NXT, the peer's next sequence).
+/// Active open through to Established. Returns (idx, our SND.NXT, the peer's next sequence).
 fn dial(port: u16, peer_port: u16, peer_isn: u32) -> (usize, u32, u32) {
     wire::clear_sent();
     let idx = tcp::connect(PEER_IP, peer_port, port);
@@ -1195,10 +967,7 @@ fn dial(port: u16, peer_port: u16, peer_isn: u32) -> (usize, u32, u32) {
     (idx, ours, peer_isn.wrapping_add(1))
 }
 
-/// Dials the 4-tuple slot `old` still holds and expects a refusal with nothing
-/// on the wire. If a second slot is handed out instead, the peer answers its
-/// SYN the way a new incarnation would, and the failure reports where that
-/// answer went.
+/// Dials the 4-tuple slot `old` still holds. A second slot is a failure, and the peer's SYN-ACK shows where it landed.
 fn expect_refused(old: usize, port: u16, peer_port: u16) {
     wire::clear_sent();
     let again = tcp::connect(PEER_IP, peer_port, port);
@@ -1218,9 +987,7 @@ fn expect_refused(old: usize, port: u16, peer_port: u16) {
     );
 }
 
-/// A 4-tuple is one connection (RFC 793 §2.7). While the old one is still
-/// closing, dialling it again is refused, as Linux refuses it; the refusal
-/// lasts only until TIME-WAIT, which a connect reclaims.
+/// RFC 793 §2.7: a 4-tuple is one connection, so a dial is refused until TIME-WAIT, which a connect reclaims.
 #[test]
 fn a_connect_on_a_4_tuple_still_closing_is_refused_until_time_wait() {
     let _g = begin();
@@ -1247,9 +1014,6 @@ fn a_connect_on_a_4_tuple_still_closing_is_refused_until_time_wait() {
         "got {}", st(tcp::conn_state(again)));
 }
 
-/// The same rule from the other side of a close: an established connection,
-/// one the peer has closed (CLOSE-WAIT) and one waiting for the ACK of our FIN
-/// (LAST-ACK) each keep their 4-tuple until they are gone.
 #[test]
 fn a_connect_on_a_4_tuple_that_is_open_or_in_last_ack_is_refused() {
     let _g = begin();
@@ -1278,9 +1042,7 @@ fn a_connect_on_a_4_tuple_that_is_open_or_in_last_ack_is_refused() {
         "got {}", st(tcp::conn_state(again)));
 }
 
-/// A peer reconnecting to our listener from the port of a connection we hold
-/// in TIME-WAIT gets in when its SYN is past the old RCV.NXT (RFC 1122
-/// §4.2.2.13); an old duplicate SYN does not.
+/// RFC 1122 §4.2.2.13: a SYN past the old RCV.NXT opens a connection. An old duplicate SYN does not.
 #[test]
 fn a_new_syn_for_a_4_tuple_in_time_wait_opens_a_connection() {
     let _g = begin();
@@ -1303,10 +1065,6 @@ fn a_new_syn_for_a_4_tuple_in_time_wait_opens_a_connection() {
     assert!(slot_in(tcp::TcpState::TimeWait).is_none());
 }
 
-// ── Simultaneous open (RFC 793 §3.4) ────────────────────────────────────────
-
-/// Both ends dial at once: each SYN is answered with a SYN-ACK from the ISS
-/// already sent, and the peer's SYN-ACK completes the connection.
 #[test]
 fn a_simultaneous_open_reaches_established() {
     let _g = begin();
@@ -1336,16 +1094,7 @@ fn a_simultaneous_open_reaches_established() {
     assert_eq!(data_sent()[0].seq, iss.wrapping_add(1));
 }
 
-// ── SACK loss recovery (RFC 6675) ───────────────────────────────────────────
-//
-// Every connection below negotiated SACK (except the NewReno control) and
-// advertised an MSS of 1000, so SMSS is 1000 and `IsLost` needs DupThresh (3)
-// SACKed ranges, or more than 2 * SMSS = 2000 SACKed bytes, above a sequence
-// number. Recovery starts with cwnd = max(FlightSize / 2, 2 * SMSS), and
-// pipe = bytes not SACKed - lost bytes not SACKed + bytes resent in this
-// recovery; each test works its figures out in its comment.
-
-/// `n` segments of `len` bytes on `idx`, the stream starting at offset 0.
+// MSS 1000, so `IsLost` needs DupThresh (3) SACKed ranges, or more than 2 * SMSS = 2000 SACKed bytes.
 fn send_small(idx: usize, len: usize, n: usize) {
     for k in 0..n {
         assert_eq!(tcp::send_data(idx, &pattern(k * len, len)), len as i32, "precondition: segment {k}");
@@ -1353,11 +1102,7 @@ fn send_small(idx: usize, len: usize, n: usize) {
     wire::clear_sent();
 }
 
-/// DupThresh duplicate ACKs start recovery on their own (RFC 6675 §5 step 1),
-/// even when the SACKed bytes are too few for `IsLost`: eight 250-byte
-/// segments, the first lost, the next three SACKed one ACK at a time — one
-/// range of 750 bytes. An ACK repeating a block already reported is not a
-/// duplicate under RFC 6675 §2, however many times it comes.
+/// RFC 6675 §2: an ACK that repeats a block already reported is not a duplicate, however many times it comes.
 #[test]
 fn three_acks_with_new_sack_information_start_recovery_and_repeats_do_not_count() {
     let _g = begin();
@@ -1381,16 +1126,7 @@ fn three_acks_with_new_sack_information_start_recovery_and_repeats_do_not_count(
     assert_eq!(out[0].payload, pattern(0, 250));
 }
 
-/// The scoreboard alone can prove SND.UNA lost before three duplicates arrive
-/// (RFC 6675 §5 step 2, `IsLost(HighACK + 1)`), by either count:
-///
-/// * bytes: 1000-byte segments, the first lost, the next three SACKed in two
-///   ACKs. 2000 SACKed bytes are not more than 2 * SMSS; 3000 are.
-/// * ranges: 250-byte segments, the even ones lost, the odd ones SACKed. Two
-///   ranges are not DupThresh; three are, with only 750 bytes SACKed.
-///
-/// Either way recovery starts on the second duplicate, with one resend: cwnd
-/// 2500 against pipe 2000 in the first case, 2000 against 1250 in the second.
+/// RFC 6675 §5 step 2, `IsLost(HighACK + 1)`: either more than 2 * SMSS SACKed bytes, or DupThresh ranges, on the second duplicate.
 #[test]
 fn the_scoreboard_alone_proves_snd_una_lost_before_three_duplicates() {
     let _g = begin();
@@ -1417,22 +1153,7 @@ fn the_scoreboard_alone_proves_snd_una_lost_before_three_duplicates() {
     assert_eq!(out[0].payload, pattern(0, 250));
 }
 
-/// During recovery new data waits for `cwnd - pipe`, not `cwnd - flight`
-/// (RFC 6675 §5 (C)): SACKed and lost bytes have left the network.
-///
-/// Ten segments S0..S9 in flight, S0 lost, S1.. SACKed one ACK at a time.
-/// FlightSize is 10000, so recovery starts with cwnd 5000 and resends S0.
-/// pipe = not SACKed - S0 (lost) + S0 (resent):
-///
-/// | SACKed | pipe | cwnd - pipe | new segments |
-/// |--------|------|-------------|--------------|
-/// | S1..S3 | 7000 | < 0         | 0            |
-/// | S1..S4 | 6000 | < 0         | 0            |
-/// | S1..S5 | 5000 | 0           | 0            |
-/// | S1..S6 | 4000 | 1000        | 1            |
-///
-/// The flight never falls below 10000, so a sender still counting it sends
-/// nothing new; one that did not count S0's resend sends at S1..S5 already.
+/// RFC 6675 §5 (C): new data waits for `cwnd - pipe`. The flight stays at 10000, so a sender still counting it would send nothing.
 #[test]
 fn during_sack_recovery_new_data_waits_for_the_pipe_not_the_flight() {
     let _g = begin();
@@ -1461,20 +1182,6 @@ fn during_sack_recovery_new_data_waits_for_the_pipe_not_the_flight() {
     assert_eq!(tcp::send_data(idx, &pattern(s.next + SEG, SEG)), 0, "and it filled the room");
 }
 
-/// NextSeg rule (1) before rule (2) (RFC 6675 §4): lost ranges are resent
-/// before any new data, and never a byte the peer SACKed.
-///
-/// Ten segments S0..S9; S0, S2 and S4 lost. SACKs arrive for S1, S3, S5, then
-/// for S6, S7 and S8, extending S5's range. Three ranges above S0 prove S0
-/// lost and start recovery (cwnd 5000); S2 is lost once more than 2000 SACKed
-/// bytes lie above it, S4 once 3000 do.
-///
-/// | SACKed        | lost     | pipe                    | sent       |
-/// |---------------|----------|-------------------------|------------|
-/// | S1 S3 S5      | S0       | 7000 - 1000 + 1000 = 7000 | S0       |
-/// | S1 S3 S5..S6  | S0 S2    | 6000 - 2000 + 1000 = 5000 | nothing  |
-/// | S1 S3 S5..S7  | S0 S2 S4 | 5000 - 3000 + 1000 = 3000 | S2, S4   |
-/// | S1 S3 S5..S8  | S0 S2 S4 | 4000 - 3000 + 3000 = 4000 | new data |
 #[test]
 fn lost_ranges_are_resent_before_new_data_and_sacked_bytes_never_are() {
     let _g = begin();
@@ -1521,18 +1228,7 @@ fn lost_ranges_are_resent_before_new_data_and_sacked_bytes_never_are() {
     }
 }
 
-/// Rule (1) before rule (2) holds for the application's send too. One ACK
-/// releases at most `RECOVERY_RETX_BURST` (four) segments; when more lost
-/// bytes fit in `cwnd - pipe`, `send_data` resends them and takes no new data
-/// until none is left.
-///
-/// Twenty segments S0..S19, S0..S15 lost, S16..S19 SACKed in one ACK: 4000
-/// SACKed bytes prove all sixteen lost, and cwnd is 10000. The ACK resends
-/// S0..S3 (pipe 4000); the next send resends S4..S7 (pipe 8000), the one
-/// after S8 and S9 (pipe 10000), each answering 0; the last finds no room.
-///
-/// Needs a send ring of 21 segments: below it the new segment is refused by
-/// the ring, not by rule (1).
+/// One ACK releases at most `RECOVERY_RETX_BURST` (four). `send_data` resends what is still lost before it takes new data.
 #[test]
 fn a_send_during_sack_recovery_resends_lost_ranges_before_taking_new_data() {
     if !send_ring_holds(
@@ -1564,16 +1260,7 @@ fn a_send_during_sack_recovery_resends_lost_ranges_before_taking_new_data() {
     assert!(seqs().is_empty());
 }
 
-/// Recovery ends at the first cumulative ACK at or past RecoveryPoint, SND.NXT
-/// when it began (RFC 6675 §5 (A)), and not at a partial ACK below it.
-///
-/// Eight segments S0..S7; S0 and S4 lost. S1..S3 SACKed prove S0 lost:
-/// recovery, cwnd 4000, RecoveryPoint the end of S7. S0's resend draws a
-/// partial ACK to S4. There, still in recovery, an ACK SACKing S5 frees a
-/// segment of room (pipe 3000) and S4 goes by rule (3). The ACK of everything
-/// through S7 ends recovery: new data N0..N3 fills cwnd 4000, and one SACK of
-/// N1 above a lost N0 is one duplicate, not a resend. Two more duplicates
-/// start the next recovery.
+/// RFC 6675 §5 (A): recovery ends at the first cumulative ACK at or past RecoveryPoint, not at a partial ACK below it.
 #[test]
 fn sack_recovery_ends_at_the_recovery_point_and_not_before() {
     let _g = begin();
@@ -1604,14 +1291,7 @@ fn sack_recovery_ends_at_the_recovery_point_and_not_before() {
     assert_eq!(seqs(), vec![(at(8), 1000)], "the third duplicate starts the next recovery");
 }
 
-/// A peer that did not negotiate SACK keeps NewReno (RFC 6582): three RFC 5681
-/// duplicates resend SND.UNA with cwnd = ssthresh + 3 segments, every further
-/// duplicate inflates cwnd by a segment, and a partial ACK resends the next
-/// hole at once.
-///
-/// Eight segments in flight: ssthresh 4000, cwnd 7000 against a flight of
-/// 8000. The fourth duplicate makes cwnd 8000, still no room; the fifth 9000,
-/// room for one.
+/// RFC 6582: cwnd starts at ssthresh + 3 segments and each further duplicate adds one. The fifth, not the fourth, is the first with room.
 #[test]
 fn a_peer_without_sack_still_recovers_by_newreno() {
     let _g = begin();
@@ -1639,25 +1319,7 @@ fn a_peer_without_sack_still_recovers_by_newreno() {
         "a partial ACK resends the next hole at once");
 }
 
-/// SACK recovery's rule (1), from `send_data`, resends a new segment timed
-/// during recovery: the ACK that proves it lost spent its burst of
-/// `RECOVERY_RETX_BURST` (four) on older lost segments below it.
-///
-/// Eighteen segments S0..S17, S0 lost: recovery (cwnd 9000) resends S0. With
-/// S1..S13 SACKed, pipe is 5000 — S0's resend and S14..S17, not yet lost — and
-/// new N0..N3 fill cwnd, N0 timed. The SACK of N1..N3 proves S14..S17 and N0
-/// lost (pipe 1000): the ACK resends S14..S17, and the next `send_data`
-/// resends N0 instead of taking new data. The ACK of everything, 500 ms later,
-/// must take no sample.
-///
-/// The ACK's resends end N0's measurement before the send resends it, as any
-/// resend does; this fails only if neither path ends it. A send's resend comes
-/// first only when an ACK has already decided what to resend and another hart
-/// sends before it does — nothing a single-threaded test can arrange, because
-/// the send finds exactly the room, window and lost range the ACK found.
-///
-/// Needs a send ring of 23 segments: below it "cwnd is full" at N4 is the
-/// ring's refusal, not `cwnd`'s.
+/// The ACK's burst spends `RECOVERY_RETX_BURST` on older holes, so `send_data` is what resends the timed segment. A single thread cannot make the send go first.
 #[test]
 fn a_sack_recovery_resend_from_a_send_ends_the_measurement_of_new_data() {
     if !send_ring_holds(
@@ -1703,14 +1365,7 @@ fn a_sack_recovery_resend_from_a_send_ends_the_measurement_of_new_data() {
     assert_eq!(estimate(idx), before, "an ACK of a resent segment gave an RTT sample");
 }
 
-/// RFC 6582 §3.2 step 1: after a NewReno recovery ends at `recover`,
-/// duplicates still at that SND.UNA may answer the recovery's own resends and
-/// start nothing; once an ACK passes it, three duplicates do.
-///
-/// S0..S3 in flight; three duplicates resend S0 with `recover` at the end of S3
-/// and cwnd 2000 + 3000, which admits N0. The ACK of S0..S3 ends recovery
-/// exactly at `recover`, N0 in flight: three duplicates there resend nothing.
-/// N1 leaves; the ACK of N0 passes `recover`, and three duplicates resend N1.
+/// RFC 6582 §3.2 step 1: duplicates still at `recover` may answer that recovery's own resends. Three duplicates start a new one only once an ACK passes it.
 #[test]
 fn duplicates_at_the_recovery_point_start_nothing_until_an_ack_passes_it() {
     let _g = begin();
@@ -1742,16 +1397,7 @@ fn duplicates_at_the_recovery_point_start_nothing_until_an_ack_passes_it() {
         "past the recovery point, three duplicates must resend");
 }
 
-/// RFC 6582's guard compares `recover` with SND.UNA in sequence space, which
-/// is circular. Left where it was last set — here the initial sequence number,
-/// as no recovery ever ran — `recover` reads as ahead of SND.UNA once SND.UNA
-/// is 2^31 bytes past it, and three duplicates would then resend nothing for
-/// the next 2^31 bytes.
-///
-/// A little more than 2^31 bytes (2^31 + 2^20, rounded up to a window) go
-/// through the real send and ACK paths in 1460-byte segments, 44 to the
-/// peer's unscaled 65535-byte window, with no loss; then a full flight is out
-/// and three duplicates must resend SND.UNA.
+/// `recover` left at the ISN reads as ahead of SND.UNA once SND.UNA is 2^31 bytes past it, and three duplicates would then resend nothing for the next 2^31 bytes.
 #[test]
 fn fast_retransmit_still_works_after_2_31_bytes_without_a_recovery() {
     let _g = begin();
@@ -1791,23 +1437,7 @@ fn fast_retransmit_still_works_after_2_31_bytes_without_a_recovery() {
         "three duplicates after 2^31 bytes without a recovery must resend SND.UNA");
 }
 
-/// A timeout during SACK recovery ends it (RFC 6675 §5.1): RecoveryPoint moves
-/// to HighData, the scoreboard is forgotten (RFC 2018 §8), the resend starts
-/// at SND.UNA, and no new recovery begins until SND.UNA reaches the new
-/// RecoveryPoint, however much the peer SACKs meanwhile.
-///
-/// Eight segments S0..S7, S0 and S1 lost. SACKs of S2..S4 start recovery;
-/// S2..S6 prove S1 lost too, resend it, and leave room for one new segment N0,
-/// so HighData becomes N0's end. The timer fires: S0 once, cwnd one segment.
-/// Then:
-/// * S5..S7 are SACKed afresh in three ACKs — three duplicates, 3000 bytes
-///   above SND.UNA — and nothing goes: a timeout's recovery is not left for a
-///   SACK one.
-/// * The ACK of S0 lets the collapsed window (2000) resend S1 and S2. S2 was
-///   SACKed before the timeout only, so it is resent: that report was
-///   forgotten.
-/// * An ACK through S7 reaches the old RecoveryPoint, not the new one: the
-///   timeout's recovery goes on and resends N0.
+/// RFC 6675 §5.1 and RFC 2018 §8: a timeout forgets the scoreboard and moves RecoveryPoint to HighData. A segment SACKed only before the timeout is resent.
 #[test]
 fn a_timeout_ends_sack_recovery_and_none_restarts_before_the_new_recovery_point() {
     let _g = begin();
@@ -1847,16 +1477,7 @@ fn a_timeout_ends_sack_recovery_and_none_restarts_before_the_new_recovery_point(
         "an ACK through S7 is not past HighData at the timeout; N0 must still be resent");
 }
 
-/// NextSeg rule (4), the rescue retransmission: a loss at the tail of the
-/// flight, with nothing SACKed above it, is resent before the timer, once per
-/// recovery.
-///
-/// Six segments S0..S5; S0 and S5 lost. S1..S3 SACKed start recovery (cwnd
-/// 3000) and resend S0. S4's SACK leaves room (pipe 2000) but no rule
-/// applies: nothing is lost above HighRxt, nothing unSACKed lies below the
-/// highest SACK, and SND.UNA has not passed S0's resend. The ACK of S0..S4
-/// does pass it: S5, the highest byte not SACKed, goes as the rescue — once,
-/// although `cwnd - pipe` (2000) would admit two.
+/// NextSeg rule (4) sends the tail once. `cwnd - pipe` would admit two.
 #[test]
 fn the_tail_of_a_flight_is_rescued_once_before_the_timer() {
     let _g = begin();
@@ -1878,9 +1499,7 @@ fn the_tail_of_a_flight_is_rescued_once_before_the_timer() {
     assert_eq!(out[0].payload, pattern(off + 5 * SEG, SEG));
 }
 
-// ── Retransmissions never leave the written stream, at any ISN ─────────────
-
-/// A deterministic generator (xorshift64*), so a failing seed replays.
+/// xorshift64*, so a failing seed replays.
 struct Rng(u64);
 
 impl Rng {
@@ -1895,9 +1514,7 @@ impl Rng {
     }
 }
 
-/// Our ISN for the 4-tuple (`port`, `peer_port`) when the SYN arrives at clock
-/// `t`: the keyed part is fixed by the tuple, the clock is added, so one probe
-/// gives the offset to any ISN wanted.
+/// ISN for (`port`, `peer_port`) at clock `t`: the tuple fixes the key and the clock is added, so one probe gives the offset to any ISN.
 fn isn_at(port: u16, peer_port: u16, t: u64) -> u32 {
     clean();
     assert!(tcp::listen(port) >= 0);
@@ -1907,17 +1524,12 @@ fn isn_at(port: u16, peer_port: u16, t: u64) -> u32 {
     sent().pop().expect("a SYN-ACK").seq
 }
 
-/// One run: a bulk sender with SACK on a connection whose ISN is `iss`, against
-/// a peer that acknowledges, SACKs, closes its window, repeats itself and lets
-/// the timer fire, in an order drawn from `seed`. Every data segment that
-/// leaves must lie inside the written stream and carry its bytes. Returns the
-/// first violation.
+/// One seeded run at ISN `iss`. Returns the first segment that leaves the written stream.
 fn replay(seed: u64, iss: u32) -> Result<(usize, usize), String> {
     const PORT: u16 = 7970;
     const PEER: u16 = 46510;
     const T: u64 = 1 << 32;
-    // One hold of the lock across the probe and the run: the key the probe
-    // measures must be the key the run uses.
+    // One hold of the lock across the probe and the run: the key the probe measures must be the key the run uses.
     let _g = begin();
     let h = isn_at(PORT, PEER, 20_000).wrapping_sub(20_000);
     let t_syn = T + u64::from(iss.wrapping_sub(h));
@@ -2015,7 +1627,6 @@ fn nothing_leaves_past_the_written_stream_at_any_isn() {
             }
         }
         if !failures.is_empty() { continue; }
-        // The runs must have sent, and resent, enough to mean something.
         println!("isn {iss:#010x}: {segs} data segments, {repeats} of them resent");
         assert!(segs > 5_000 && repeats > 500, "isn {iss:#010x}: the replay barely exercised the sender");
     }

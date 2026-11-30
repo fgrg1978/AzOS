@@ -121,7 +121,6 @@ fn inclusion() {
 
 #[test]
 fn a_subscription_receives_a_concrete_key() {
-    // The router's question: a PUSH on a concrete key, subscribers with patterns.
     let key = "demo/example/temp";
     assert!(includes("demo/**", key));
     assert!(includes("demo/*/temp", key));
@@ -149,8 +148,7 @@ fn long_keys_do_not_blow_up() {
 
 #[test]
 fn oversized_keys_are_refused_before_any_table_is_built() {
-    // Remote peers choose the key: a 64 KiB run of `$*` pairs would ask the
-    // glob matcher for a 4 G cell table, 32 K one-byte chunks for 1 G cells.
+    // Remote peers choose the key: a 64 KiB run of `$*` pairs would ask the glob matcher for a 4 G cell table, 32 K one-byte chunks for 1 G cells.
     let stars = "a$*".repeat(1 << 15);
     let chunks = vec!["a"; 1 << 15].join("/");
     for k in [stars.as_str(), chunks.as_str()] {
@@ -158,7 +156,6 @@ fn oversized_keys_are_refused_before_any_table_is_built() {
         assert!(!intersects(k, k) && !includes(k, k));
         assert!(!intersects("**", k) && !includes("**", k) && !includes(k, "a"));
     }
-    // The bound is exact: MAX_KEY_LEN bytes pass, one more does not.
     let at = "a".repeat(MAX_KEY_LEN);
     assert!(is_valid(&at) && includes(&at, &at));
     let over = "a".repeat(MAX_KEY_LEN + 1);

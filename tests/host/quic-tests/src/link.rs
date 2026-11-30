@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The driver over real UDP sockets on the loopback: two pumps in one thread,
-//! polled in turn the way `rpcsrv`'s link thread polls.
+//! Two pumps over real UDP on the loopback, polled in one thread the way `rpcsrv`'s link thread polls.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -52,7 +51,6 @@ pub fn dialer(remote: SocketAddr, s: Settings) -> End {
     End { pump: Some(pump), send, events: vec![] }
 }
 
-/// Poll every live end in turn until `done` or `secs` pass.
 pub fn spin(ends: &mut [&mut End], secs: f64, mut done: impl FnMut(&[&mut End]) -> bool) -> bool {
     let end = Instant::now() + Duration::from_secs_f64(secs);
     while Instant::now() < end {
@@ -81,7 +79,6 @@ fn pair() -> (End, End) {
     (a, b)
 }
 
-/// A frame whose content says which one it is, of a length that varies from 1 to the maximum.
 fn frame(i: usize) -> Vec<u8> {
     let len = 1 + (i * 37) % FRAME_MAX;
     let mut f = vec![(i % 251) as u8; len];
@@ -122,7 +119,6 @@ fn frames_cross_both_ways_each_on_its_own_stream() {
     assert!(spin(&mut [&mut a, &mut b], 5.0, |e| e[0].frames().len() == from_b.len() && e[1].frames().len() == from_a.len()), "frames missing");
     assert_eq!(b.frames(), from_a, "what B received is not what A sent");
     assert_eq!(a.frames(), from_b, "what A received is not what B sent");
-    // Each frame arrived once.
     let received = |e: &End| e.events.iter().filter(|x| matches!(x, Event::Frame(_))).count();
     assert_eq!(received(&b), n);
     assert_eq!(received(&a), n);

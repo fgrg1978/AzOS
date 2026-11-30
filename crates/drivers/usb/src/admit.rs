@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Which interfaces may bind a class driver (`usb-authorize`).
-//!
-//! A device names its own class, so that class is not a reason to hand it a
-//! driver. [`Admission::decide`] takes the first `[usb.NAME]` row whose root
-//! port, vid, pid and interface class all match; no match refuses. With no
-//! rows the build decides (`USB_ADMIT_WITHOUT_ROWS`). Hubs are not offered.
-//! The decision record's subject is the root port; its numbers are vid/pid,
-//! the interface class triple and the [`Reason`].
+//! A device names its own class, so that class is not a reason to hand it a driver.
 
 use azos_decision::{Rule, Verdict};
 
@@ -28,15 +21,11 @@ pub struct Row {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Reason {
-    /// A row admits it.
     Row = 4,
-    /// A row refuses it.
     RowRefuses = 5,
     /// There are rows and none matches.
     NoRow = 6,
-    /// There are no rows and the build does not admit without them.
     NoRows = 7,
-    /// There are no rows and the build admits without them.
     OpenWithoutRows = 8,
     /// Too many failures: the port is ignored for a while (the record's class triple is the route).
     PortIgnored = 9,
@@ -48,7 +37,6 @@ impl Reason {
     }
 }
 
-/// The admission rows of the USB core.
 #[derive(Clone, Copy, Debug)]
 pub struct Admission {
     rows: [Row; MAX_ROWS],
@@ -59,7 +47,6 @@ pub struct Admission {
 }
 
 impl Admission {
-    /// No rows, and what the build does with none.
     pub const fn build() -> Self {
         Self::with_default(azos_limits::USB_ADMIT_WITHOUT_ROWS)
     }
@@ -73,8 +60,7 @@ impl Admission {
         }
     }
 
-    /// Append the next row, in file order. A row that does not fit makes the
-    /// whole set refuse everything.
+    /// Append the next row, in file order. A row that does not fit makes the whole set refuse everything.
     pub fn push(&mut self, row: Row) {
         if self.len == MAX_ROWS {
             self.overflow = true;
@@ -88,8 +74,6 @@ impl Admission {
         &self.rows[..self.len]
     }
 
-    /// May the interface of `class` of the device `vid`:`pid` below root port
-    /// `port` bind a driver?
     pub fn decide(&self, port: u8, vid: u16, pid: u16, class: u8) -> Reason {
         #[cfg(feature = "canary-admit-all")]
         let _ = (port, vid, pid, class, self.open_without_rows);
@@ -113,8 +97,7 @@ impl Admission {
     }
 }
 
-/// Write the decision record: `triple` is the interface's class, subclass and
-/// protocol. Returns the record's id (0 when it was stored nowhere).
+/// `triple` is the interface's class, subclass and protocol. Returns the record's id (0 when it was stored nowhere).
 pub fn record(root_port: u8, vid_pid: u32, triple: u32, reason: Reason) -> u64 {
     let verdict = if reason.admitted() { Verdict::Admit } else { Verdict::Refuse };
     azos_decision::record_receipt(Rule::UsbAuthorize, verdict, root_port as u32, [vid_pid as u64, triple as u64, reason as u64])

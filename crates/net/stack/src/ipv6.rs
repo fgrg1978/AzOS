@@ -1,126 +1,90 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! IPv6: one link-local and one SLAAC /64, ICMPv6 (ND, RA, echo), UDP and TCP
-//! framing. No extension headers, no neighbour cache (a unicast destination
-//! leaves as Ethernet broadcast), no DHCPv6, no DAD of the link-local.
-//! Link-local is `FE80::/64` plus EUI-64 (RFC 4291 §2.5.1). The packet filter
-//! sees every packet this file takes or sends, Neighbour Discovery included
-//! (`filter::ND_TYPES` lets it through the inbound default).
+//! Link-local `FE80::/64` plus EUI-64 (RFC 4291 §2.5.1), one SLAAC /64, ICMPv6, UDP and TCP.
+//! No extension headers, no neighbour cache (unicast leaves as Ethernet broadcast), no DHCPv6, no DAD of the link-local.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use azos_rings::{Log, Writer};
 use azos_sync::SpinLock;
 
-/// EtherType for IPv6 frames (IEEE 802.3).
 pub const ETH_TYPE_IPV6:    u16 = 0x86DD;
 
-/// IPv6 version nibble (always 6).
 pub const IPV6_VERSION:     u8  = 6;
-/// Minimum IPv6 header size (no extension headers).
 pub const IPV6_HDR_SIZE:    usize = 40;
 
-/// Ethernet II header length, ahead of the IPv6 header in a built frame.
 pub const ETH_HDR_LEN:      usize = 14;
-/// UDP header length.
 pub const UDP_HDR_LEN:      usize = 8;
-/// Largest UDP payload that still fits one 1500-byte-MTU IPv6 datagram:
-/// `1500 - 40 (IPv6) - 8 (UDP)`.  This stack does no fragmentation, so it is
-/// a hard bound, and `udpv6_send`'s frame buffer is sized from it.
+/// No fragmentation, so a payload past this is dropped.
 pub const IPV6_UDP_MAX_PAYLOAD: usize = 1500 - IPV6_HDR_SIZE - UDP_HDR_LEN;
-/// Default Hop Limit (analogous to IPv4 TTL).
 pub const IPV6_HOP_LIMIT:   u8  = 64;
 
-/// Next-header values (protocol numbers, same as IPv4 protocol field).
 pub const NEXTHDR_ICMPV6:   u8  = 58;
 pub const NEXTHDR_UDP:      u8  = 17;
 pub const NEXTHDR_TCP:      u8  = 6;
 
 /// Destination Unreachable (RFC 4443 §3.1), the answer to a refused packet.
 pub const ICMPV6_DEST_UNREACHABLE: u8 = 1;
-/// ICMPv6 type codes.
 pub const ICMPV6_ECHO_REQ:  u8  = 128;
 pub const ICMPV6_ECHO_REPLY:u8  = 129;
-pub const ICMPV6_NS:        u8  = 135; // Neighbor Solicitation
-pub const ICMPV6_NA:        u8  = 136; // Neighbor Advertisement
-pub const ICMPV6_RA:        u8  = 134; // Router Advertisement
-pub const ICMPV6_RS:        u8  = 133; // Router Solicitation
-pub const ICMPV6_REDIRECT:  u8  = 137; // Redirect (last of the ND types, 133-137)
+pub const ICMPV6_NS:        u8  = 135;
+pub const ICMPV6_NA:        u8  = 136;
+pub const ICMPV6_RA:        u8  = 134;
+pub const ICMPV6_RS:        u8  = 133;
+pub const ICMPV6_REDIRECT:  u8  = 137; // Last of the ND types, 133-137
 
-/// ICMPv6 header size (type + code + checksum = 4 bytes) + Echo fields (4 bytes).
 pub const ICMPV6_ECHO_HDR:  usize = 8;
-/// Neighbor Solicitation message size (type+code+checksum+reserved+target = 24 bytes).
 pub const ICMPV6_NS_SIZE:   usize = 24;
-/// Neighbor Advertisement message size, fixed part (no options).
+/// Fixed part, options not included.
 pub const ICMPV6_NA_SIZE:   usize = 24;
 
-/// Neighbor Discovery option: Source Link-Layer Address (RFC 4861 §4.6.1).
 pub const ND_OPT_SOURCE_LLA: u8 = 1;
-/// Neighbor Discovery option: Target Link-Layer Address (RFC 4861 §4.6.1).
 pub const ND_OPT_TARGET_LLA: u8 = 2;
-/// Prefix Information option (RFC 4861 §4.6.2).
 pub const ND_OPT_PREFIX_INFO: u8 = 3;
-/// A link-layer address option for a 6-byte MAC: type, length (1, in units of
-/// 8 octets), address.
+/// Type, length (1, in units of 8 octets), and a 6-byte MAC.
 pub const ND_OPT_LLA_SIZE:   usize = 8;
-/// ND hop limit (RFC 4861 §7.1): 255 on every message sent, so a receiver can
-/// tell the message was not forwarded by a router.
+/// RFC 4861 §7.1. 255 on every message sent, so a receiver can tell a router did not forward it.
 pub const ND_HOP_LIMIT:      u8  = 255;
 
-/// NA flag: Solicited (S bit).
 pub const NA_FLAG_SOLICITED: u32 = 1 << 30;
-/// NA flag: Override (O bit).
 pub const NA_FLAG_OVERRIDE:  u32 = 1 << 29;
 
-/// All-nodes multicast address (`FF02::1`).
 pub const MCAST_ALL_NODES: [u8; 16] = [
     0xFF, 0x02, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0x01,
 ];
-/// The loopback address, `::1`: never the source a refusal is answered to.
+/// `::1`. Never the source a refusal is answered to.
 pub const LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-/// All-routers multicast address (`FF02::2`).
 pub const MCAST_ALL_ROUTERS: [u8; 16] = [
     0xFF, 0x02, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0x02,
 ];
 
-/// Our link-local IPv6 address (FE80::/64 + EUI-64).
 static LINK_LOCAL: Log<[u8; 16], 1> = Log::new([0u8; 16]);
-/// `LINK_LOCAL`'s one writer, taken on the first `ipv6_init`; the lock orders
-/// the writers, so a reader on another hart never sees half an address.
+/// One writer, taken on the first `ipv6_init`. The lock keeps another hart from reading half an address.
 static LINK_LOCAL_TX: SpinLock<Option<Writer<'static, [u8; 16], 1>>> = SpinLock::new(None);
-/// True once `ipv6_init()` has been called.
 static IPV6_READY: AtomicBool = AtomicBool::new(false);
 
-/// What Router Advertisements told us (SLAAC, RFC 4862). One global address
-/// from one /64 prefix: this host has one interface and one default router.
+/// One global address from one /64 (RFC 4862). One interface, one default router.
 struct Slaac {
-    /// Global address (prefix + our interface id); all-zero when none.
+    /// All-zero means none.
     global:        [u8; 16],
-    /// Tick the global address stops being valid; `u64::MAX` is infinite.
+    /// `u64::MAX` means the address does not expire.
     global_expiry: u64,
-    /// The prefix is on-link (PIO `L` flag): its neighbours are reached
-    /// directly, everything else goes through the router.
+    /// PIO `L` flag. On-link neighbours are reached directly. Everything else goes through the router.
     onlink:        bool,
-    /// The default router's link-layer address (the RA's Source Link-Layer
-    /// Address option); `router_expiry == 0` when there is none.
+    /// `router_expiry == 0` means there is no default router.
     router_mac:    [u8; 6],
     router_expiry: u64,
-    /// Where Duplicate Address Detection of `global` stands.
     dad:           Dad,
 }
 
-/// Duplicate Address Detection of the global address (RFC 4862 §5.4), one
-/// probe (`DupAddrDetectTransmits` 1, the RFC's default and Linux's).
+/// One probe (`DupAddrDetectTransmits` 1, RFC 4862 §5.4).
 #[derive(Clone, Copy)]
 enum Dad {
-    /// The probe is out; the address is tentative until this tick: neither a
-    /// source nor a destination, and a solicitation for it draws no answer.
+    /// Tentative until this tick: not a source, not a destination, and a solicitation for it draws no answer.
     Tentative(u64),
-    /// No other node claimed it in time: the address is ours.
     Assigned,
-    /// Another node holds it (§5.4.5): never used, and an advertisement that
-    /// refreshes it does not try again; it goes when its valid lifetime ends.
+    /// §5.4.5: another node holds it. A later advertisement does not try again. It goes when the valid lifetime ends.
     Duplicate,
 }
 
@@ -130,7 +94,6 @@ impl Slaac {
                 router_mac: [0; 6], router_expiry: 0, dad: Dad::Assigned }
     }
 
-    /// `addr` is our global address and still tentative at `now`.
     fn tentative(&self, addr: &[u8; 16], now: u64) -> bool {
         self.global == *addr && *addr != [0u8; 16]
             && matches!(self.dad, Dad::Tentative(until) if now < until)
@@ -139,20 +102,15 @@ impl Slaac {
 
 static SLAAC: SpinLock<Slaac> = SpinLock::new(Slaac::new());
 
-/// The tick the pending Duplicate Address Detection wait ends, 0 when none:
-/// [`ipv6_tick`]'s work, read without the lock by the poller's
-/// [`next_deadline`] on every pass.
+/// Tick the DAD wait ends. 0 means none. Read without the SLAAC lock.
 static DAD_DUE: AtomicU64 = AtomicU64::new(0);
 
-/// `RetransTimer` when a Router Advertisement leaves it unspecified (RFC 4861
-/// §10, `RETRANS_TIMER`): how long a Duplicate Address Detection probe waits.
+/// `RetransTimer` when a Router Advertisement leaves it unspecified (RFC 4861 §10, `RETRANS_TIMER`).
 const RETRANS_TIMER_MS: u32 = 1000;
 
-/// RFC 4862 §5.5.3 (e): a refresh may not shorten the remaining valid
-/// lifetime below two hours, or an off-path forged RA could expire the
-/// address.
+/// RFC 4862 §5.5.3 (e): a refresh may not shorten the remaining valid lifetime below two hours, or an off-path forged RA could expire the address.
 const SLAAC_TWO_HOURS_S: u64 = 7200;
-/// Valid lifetime meaning "forever" (RFC 4861 §4.6.2).
+/// Forever (RFC 4861 §4.6.2).
 const LIFETIME_INFINITE: u32 = 0xFFFF_FFFF;
 
 fn secs_to_expiry(now: u64, secs: u32) -> u64 {
@@ -160,22 +118,14 @@ fn secs_to_expiry(now: u64, secs: u32) -> u64 {
     now.saturating_add((secs as u64).saturating_mul(azos_time::TIMER_FREQ))
 }
 
-/// Fixed IPv6 header (40 bytes, no extension headers).
-///
-/// All multi-byte fields are big-endian (network byte order).
+/// Multi-byte fields are big-endian.
 #[repr(C, packed)]
 pub struct Ipv6Hdr {
-    /// Version (4b) | Traffic Class (8b) | Flow Label (20b).
     pub vcf:        [u8; 4],
-    /// Payload length (bytes after this header).
     pub payload_len: [u8; 2],
-    /// Next header (protocol).
     pub next_hdr:   u8,
-    /// Hop limit (decremented by each router).
     pub hop_limit:  u8,
-    /// Source address (128-bit).
     pub src:        [u8; 16],
-    /// Destination address (128-bit).
     pub dst:        [u8; 16],
 }
 
@@ -184,17 +134,11 @@ impl Ipv6Hdr {
     pub fn payload_length(&self) -> u16 { u16::from_be_bytes(self.payload_len) }
 }
 
-/// Compute the EUI-64 link-local address from a 48-bit MAC address.
-///
-/// Algorithm (RFC 4291 §2.5.6):
-/// 1. Insert `FF:FE` in the middle of the MAC.
-/// 2. Flip the Universal/Local bit (bit 6 of the first octet).
-/// 3. Prepend `FE80::/64`.
+/// EUI-64 link-local from a MAC (RFC 4291 §2.5.6).
 pub fn eui64_link_local(mac: &[u8; 6]) -> [u8; 16] {
     let mut addr = [0u8; 16];
     addr[0] = 0xFE;
     addr[1] = 0x80;
-    // Interface ID (EUI-64): bytes 8..15
     addr[8]  = mac[0] ^ 0x02; // flip U/L bit
     addr[9]  = mac[1];
     addr[10] = mac[2];
@@ -206,10 +150,6 @@ pub fn eui64_link_local(mac: &[u8; 6]) -> [u8; 16] {
     addr
 }
 
-/// Initialize the IPv6 stack with the given MAC address.
-///
-/// Computes the link-local address, marks the stack ready and solicits a
-/// Router Advertisement for SLAAC.
 pub fn ipv6_init(mac: &[u8; 6]) {
     let ll = eui64_link_local(mac);
     LINK_LOCAL_TX
@@ -219,26 +159,20 @@ pub fn ipv6_init(mac: &[u8; 6]) {
     *SLAAC.lock() = Slaac::new();
     DAD_DUE.store(0, Ordering::Release);
     IPV6_READY.store(true, Ordering::Release);
-    // Ask for a Router Advertisement now rather than wait for the router's
-    // next unsolicited one (RFC 4861 §6.3.7). Once: a lost solicitation
-    // costs one router interval, and the router repeats its advertisement.
+    // RFC 4861 §6.3.7. Once: a lost solicitation costs one router interval, and the router repeats its advertisement.
     send_router_solicitation(mac);
 }
 
-/// Our link-local address.  Returns all-zero if not initialized.
+/// All-zero until `ipv6_init`.
 #[inline]
 pub fn ipv6_link_local() -> [u8; 16] {
     LINK_LOCAL.latest().1
 }
 
-/// Returns `true` if the IPv6 stack has been initialized.
 #[inline]
 pub fn ipv6_ready() -> bool { IPV6_READY.load(Ordering::Acquire) }
 
-/// Our SLAAC global address, while it is valid and Duplicate Address
-/// Detection has not found it tentative or taken (RFC 4862 §5.4: a tentative
-/// address is not assigned to the interface). Past the probe's wait the
-/// address is ours whether or not [`ipv6_tick`] has run yet.
+/// `None` while tentative, duplicate, or expired (RFC 4862 §5.4). Past the probe's wait the address is ours even if [`ipv6_tick`] has not run.
 pub fn ipv6_global() -> Option<[u8; 16]> {
     let s = SLAAC.lock();
     if s.global == [0u8; 16] { return None; }
@@ -251,56 +185,39 @@ pub fn ipv6_global() -> Option<[u8; 16]> {
     }
 }
 
-/// Check if `addr` is one of our unicast addresses: link-local or global.
 #[inline]
 pub fn is_our_addr(addr: &[u8; 16]) -> bool {
     let ll = LINK_LOCAL.latest().1;
     *addr == ll || ipv6_global() == Some(*addr)
 }
 
-/// Link-local unicast, `FE80::/10` (RFC 4291 §2.5.6).
+/// `FE80::/10` (RFC 4291 §2.5.6).
 #[inline]
 pub fn is_link_local(addr: &[u8; 16]) -> bool {
     addr[0] == 0xFE && addr[1] & 0xC0 == 0x80
 }
 
-/// The source address for a datagram to `dst`: link-local for a link-local
-/// or multicast destination (a global source would not be valid on a
-/// scoped one), our SLAAC global address for anything else. `None` for a
-/// global destination before an advertisement gave us an address: a packet
-/// from `fe80::` to a global address is one no router forwards.
+/// Link-local for a link-local or multicast destination. `None` for a global destination before SLAAC: a router will not forward `fe80::` to a global address.
 pub fn ipv6_source_for(dst: &[u8; 16]) -> Option<[u8; 16]> {
     if is_link_local(dst) || is_multicast(dst) { return Some(ipv6_link_local()); }
     ipv6_global()
 }
 
-/// Check if `addr` is the all-nodes multicast address `FF02::1`.
 #[inline]
 pub fn is_all_nodes(addr: &[u8; 16]) -> bool { addr == &MCAST_ALL_NODES }
 
-/// Check if `addr` is a multicast address (starts with `FF`).
-///
-/// This is a *format* test, not a membership test — it says the address is
-/// some multicast group, not that we are in it.  Do not use it as a receive
-/// filter; use [`is_joined_group`].
+/// Format only, not membership. A receive filter wants [`is_joined_group`].
 #[inline]
 pub fn is_multicast(addr: &[u8; 16]) -> bool { addr[0] == 0xFF }
 
-/// True for `::`, the unspecified address.
 #[inline]
 pub fn is_unspecified(addr: &[u8; 16]) -> bool { addr == &[0u8; 16] }
 
-/// The solicited-node multicast group for `addr` (RFC 4291 §2.7.1):
-/// `FF02::1:FFXX:XXXX`, where `XX:XXXX` are the low 24 bits of `addr`.
-///
-/// Neighbor Solicitations for one of our addresses are sent to this group
-/// rather than to all-nodes, so an interface that does not accept it cannot be
-/// resolved by its neighbours.
+/// `FF02::1:FFXX:XXXX` from the low 24 bits (RFC 4291 §2.7.1).
 pub fn solicited_node(addr: &[u8; 16]) -> [u8; 16] {
     let mut g = [0u8; 16];
     g[0]  = 0xFF;
     g[1]  = 0x02;
-    // bytes 2..11 stay zero
     g[11] = 0x01;
     g[12] = 0xFF;
     g[13] = addr[13];
@@ -309,41 +226,26 @@ pub fn solicited_node(addr: &[u8; 16]) -> [u8; 16] {
     g
 }
 
-/// True if `addr` is a multicast group this interface has actually joined.
-///
-/// The joined set for a host with one auto-configured link-local address is
-/// exactly two groups (RFC 4291 §2.8): all-nodes `FF02::1`, and the
-/// solicited-node group of that address. The SLAAC global address shares the
-/// interface id, so it shares the group.  Accepting `addr[0] == 0xFF` instead
-/// — i.e. every group that exists — meant any remote host could pick an
-/// arbitrary destination and still have the datagram parsed and dispatched to
-/// an upper layer, which is how a forged source reached the shared UDP socket
-/// table.  Membership, not format, is the filter.
+/// All-nodes and the link-local's solicited-node group (RFC 4291 §2.8). The SLAAC address shares that interface id.
 #[inline]
 pub fn is_joined_group(addr: &[u8; 16]) -> bool {
     is_all_nodes(addr) || *addr == solicited_node(&ipv6_link_local())
 }
 
-/// The pseudo-header's running 32-bit sum (RFC 8200 §8.1): both addresses,
-/// the upper-layer length and the next-header value. Unfolded, like
-/// `ip::pseudo_checksum`, so `tcp::tcp_checksum` can add the segment to it.
+/// Unfolded 32-bit sum (RFC 8200 §8.1), so a TCP checksum can add the segment to it.
 pub fn pseudo_sum(src: &[u8; 16], dst: &[u8; 16], proto: u8, len: u32) -> u32 {
     let mut sum: u32 = 0;
     for i in (0..16).step_by(2) {
         sum += u16::from_be_bytes([src[i], src[i+1]]) as u32;
         sum += u16::from_be_bytes([dst[i], dst[i+1]]) as u32;
     }
-    // The pseudo-header length is 32 bits wide; a payload here is under 64 KiB.
     sum += len >> 16;
     sum += len & 0xFFFF;
     sum += proto as u32;
     sum
 }
 
-/// Compute the ICMPv6 / UDP-over-IPv6 pseudo-header checksum.
-///
-/// RFC 2460 §8.1: the pseudo-header contains src, dst, upper-layer length,
-/// zeros, and the next-header value.
+/// ICMPv6 and UDP checksum over the pseudo-header (RFC 2460 §8.1).
 pub fn pseudo_checksum(
     src:      &[u8; 16],
     dst:      &[u8; 16],
@@ -361,9 +263,6 @@ pub fn pseudo_checksum(
     !(sum as u16)
 }
 
-/// Fill a 40-byte IPv6 header into `buf`.
-///
-/// `buf` must be at least `IPV6_HDR_SIZE` bytes.  Payload starts at buf[40].
 pub fn ipv6_build_header(
     buf:         &mut [u8],
     next_hdr:    u8,
@@ -382,48 +281,24 @@ pub fn ipv6_build_header(
     buf[24..40].copy_from_slice(dst);
 }
 
-/// Process an incoming ICMPv6 message. `payload` starts at the type byte.
-/// `true` when handled.
+/// `payload` starts at the type byte. `true` when handled.
 pub fn icmpv6_rx(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> bool {
     if payload.len() < 4 { return false; }
-    // RFC 4443 §2.3: the checksum is compulsory. A bad one is dropped before
-    // any type is dispatched, including echo and Neighbour Solicitation.
+    // RFC 4443 §2.3: the checksum is compulsory.
     if pseudo_checksum(src, dst, NEXTHDR_ICMPV6, payload) != 0 { return false; }
     match payload[0] {
         ICMPV6_ECHO_REQ => {
-            // Unicast only. A multicast echo is optional (RFC 4443 §4.1); answering
-            // `ff02::1` reflects a spoofed source to every host, and with no
-            // neighbour cache that reply is an Ethernet broadcast. A unicast
-            // echo still leaves as Ethernet broadcast until there is a neighbour
-            // cache: the request carries no link address to answer.
+            // A multicast echo is optional (RFC 4443 §4.1). Answering `ff02::1` would broadcast a spoofed source: there is no neighbour cache.
             if is_our_addr(dst) && !is_unspecified(src) && !is_multicast(src) {
                 icmpv6_echo_reply(dst, src, payload);
                 return true;
             }
         }
         ICMPV6_NS => {
-            // Not refusable, unlike echo: answering a solicitation for our
-            // own address is what makes the address reachable at all.
-            //
-            // Answered at the solicitor's link-layer address. `send_ipv6` puts a
-            // unicast IPv6 destination on the Ethernet broadcast address, so
-            // the reply would reach every host. The solicitation names the
-            // sender's MAC in the Source Link-Layer Address option (RFC 4861
-            // §4.3). Without one, or with a group MAC, nothing is sent.
-            //
-            // RFC 4861 §7.1.1 validation before any option is read: code 0, a
-            // target that is not a group, a destination that is the target or
-            // its solicited-node group (anything else is not a solicitation
-            // for it), and a source that is a unicast address — the
-            // unspecified source is Duplicate Address Detection, which carries
-            // no link-layer option and is never answered here.
+            // Answer at the solicitor's MAC (RFC 4861 §4.3). A unicast IPv6 reply would otherwise leave as Ethernet broadcast.
             if payload.len() >= ICMPV6_NS_SIZE && payload[1] == 0 {
                 let target: [u8; 16] = payload[8..24].try_into().unwrap_or([0u8; 16]);
-                // Our own address still under Duplicate Address Detection (RFC
-                // 4862 §5.4.3): never answered. A probe for it from another
-                // node — the unspecified source, to the target's solicited-node
-                // group, with no link-layer option — means that node wants it
-                // too, and neither may have it.
+                // RFC 4862 §5.4.3: a tentative address is never answered. An unspecified-source probe for it means another node wants it too.
                 if dad_tentative(&target) {
                     if is_unspecified(src) && *dst == solicited_node(&target)
                         && nd_options(&payload[ICMPV6_NS_SIZE..]) == Some(None)
@@ -444,11 +319,7 @@ pub fn icmpv6_rx(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> bool {
             }
         }
         ICMPV6_NA => {
-            // No neighbour cache takes advertisements; Duplicate Address
-            // Detection does (RFC 4862 §5.4.4): one for our tentative address
-            // says another node already holds it. RFC 4861 §7.1.2 first: code
-            // 0, a target that is not a group, and the Solicited flag clear on
-            // one sent to a group.
+            // No neighbour cache consumes these. DAD does (RFC 4862 §5.4.4): one for our tentative address means another node holds it.
             if payload.len() >= ICMPV6_NA_SIZE && payload[1] == 0 {
                 let target: [u8; 16] = payload[8..24].try_into().unwrap_or([0u8; 16]);
                 let solicited = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]])
@@ -462,8 +333,7 @@ pub fn icmpv6_rx(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> bool {
             return true;
         }
         ICMPV6_RA => {
-            // The hop limit (255) was checked by `ipv6_rx`, which still has
-            // the header; the source and the options are checked here.
+            // Hop limit was checked in `ipv6_rx`, which still has the header.
             ra_process(src, payload);
             return true;
         }
@@ -472,14 +342,10 @@ pub fn icmpv6_rx(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> bool {
     false
 }
 
-/// Send an ICMPv6 Echo Reply in response to an Echo Request.
-///
-/// `local` is the address the request was sent to and the reply comes from: a
-/// ping of our global address is answered from it, not from the link-local.
+/// `local` is the address the request was sent to. A ping of the global address is answered from it.
 fn icmpv6_echo_reply(local: &[u8; 16], dst: &[u8; 16], request: &[u8]) {
     if request.len() < ICMPV6_ECHO_HDR { return; }
 
-    // Build reply: same identifier + sequence, type=129.
     let payload_len = request.len();
     let frame_len   = 14 + IPV6_HDR_SIZE + payload_len;
 
@@ -494,7 +360,6 @@ fn icmpv6_echo_reply(local: &[u8; 16], dst: &[u8; 16], request: &[u8]) {
     icmp.copy_from_slice(request);
     icmp[0] = ICMPV6_ECHO_REPLY;
     icmp[1] = 0;
-    // Zero checksum before computing.
     icmp[2] = 0; icmp[3] = 0;
     let csum = pseudo_checksum(&src, dst, NEXTHDR_ICMPV6, icmp);
     icmp[2] = (csum >> 8) as u8;
@@ -503,29 +368,15 @@ fn icmpv6_echo_reply(local: &[u8; 16], dst: &[u8; 16], request: &[u8]) {
     emit(&mut frame, frame_len, dst);
 }
 
-/// The unicast MAC in a Neighbour Solicitation's Source Link-Layer Address
-/// option, or `None` if the solicitation must draw no reply.
-///
-/// `options` is everything after the 24-byte fixed part. `None` when:
-/// - the options do not walk ([`nd_options`]);
-/// - there is no Source Link-Layer Address option;
-/// - the address in it is a group address (broadcast or multicast): replying
-///   there is the broadcast this path exists to avoid.
+/// Unicast MAC from the Source Link-Layer Address option. `None` when the solicitation must not be answered. A group MAC would make the reply an Ethernet broadcast.
 pub fn nd_source_lla(options: &[u8]) -> Option<[u8; 6]> {
     let mac = nd_options(options)??;
-    // Group bit set (broadcast, 33:33:… multicast) or all-zero: no reply.
+    // Group bit (broadcast, 33:33:… multicast) or all-zero: replying there is a broadcast.
     if mac[0] & 0x01 != 0 || mac == [0u8; 6] { return None; }
     Some(mac)
 }
 
-/// Walk a Neighbour Discovery message's `options`: `None` when the message
-/// must be discarded — an option of length 0, which RFC 4861 §4.6 says
-/// discards the whole packet and which would otherwise never advance the
-/// walk, or one that runs past the end — else the address in the first
-/// Source Link-Layer Address option, if there is one.
-///
-/// Every option is walked, not just up to the first match, so a malformed
-/// option after a good one still discards the packet.
+/// `None` discards the message: a length of 0 never advances the walk (RFC 4861 §4.6), or an option runs past the end. A later bad option still discards the packet.
 fn nd_options(options: &[u8]) -> Option<Option<[u8; 6]>> {
     let mut found: Option<[u8; 6]> = None;
     let mut i = 0usize;
@@ -535,8 +386,7 @@ fn nd_options(options: &[u8]) -> Option<Option<[u8; 6]>> {
         let octets = options[i + 1] as usize * 8;
         if octets == 0 { return None; }
         if octets > options.len() - i { return None; }
-        // Exactly one unit: that is the option's length for a 6-octet MAC
-        // (RFC 2464 §6); a longer one is not an Ethernet address.
+        // One unit is the length for a 6-octet MAC (RFC 2464 §6). A longer option is not an Ethernet address.
         if kind == ND_OPT_SOURCE_LLA && found.is_none() && octets == ND_OPT_LLA_SIZE {
             let mut mac = [0u8; 6];
             mac.copy_from_slice(&options[i + 2..i + 8]);
@@ -547,17 +397,8 @@ fn nd_options(options: &[u8]) -> Option<Option<[u8; 6]>> {
     Some(found)
 }
 
-/// Send a Neighbor Advertisement for `target` with `flags`.
-///
-/// In response to a Neighbor Solicitation, `dst` is the solicitor's IPv6
-/// source and `dst_mac` the link-layer address its Source Link-Layer Address
-/// option named; unsolicited ([`ipv6_tick`]) `dst` is a group and `dst_mac`
-/// `None`, its group MAC. The advertisement carries our own MAC in a Target
-/// Link-Layer Address option: RFC 4861 §7.2.4 requires it when the
-/// solicitation was sent to a multicast group, which is how a solicitation
-/// for an unresolved neighbour arrives, and it is sent always.
+/// `dst_mac` is the solicitor's link address. Unsolicited ([`ipv6_tick`]) passes `None`. RFC 4861 §7.2.4 wants our MAC when the solicitation was multicast, so it is always sent.
 fn icmpv6_neighbor_advertisement(dst: &[u8; 16], dst_mac: Option<&[u8; 6]>, target: &[u8; 16], flags: u32) {
-    // Advertised from the address that was solicited: link-local or global.
     let src = *target;
     let payload_len = ICMPV6_NA_SIZE + ND_OPT_LLA_SIZE;
     let frame_len   = 14 + IPV6_HDR_SIZE + payload_len;
@@ -565,20 +406,18 @@ fn icmpv6_neighbor_advertisement(dst: &[u8; 16], dst_mac: Option<&[u8; 6]>, targ
     let mut frame = [0u8; 1500];
     ipv6_build_header(&mut frame[14..], NEXTHDR_ICMPV6, &src, dst,
         payload_len as u16);
-    // RFC 4861 §7.1.2: a receiver discards an advertisement whose hop limit
-    // is not 255 — Linux among them — so the default 64 made it unusable.
+    // RFC 4861 §7.1.2: a receiver discards an advertisement whose hop limit is not 255.
     frame[14 + 7] = ND_HOP_LIMIT;
 
     let na = &mut frame[14 + IPV6_HDR_SIZE..14 + IPV6_HDR_SIZE + payload_len];
     na[0] = ICMPV6_NA;
     na[1] = 0;
-    na[2] = 0; na[3] = 0; // checksum (computed below)
+    na[2] = 0; na[3] = 0;
     na[4] = (flags >> 24) as u8;
     na[5] = (flags >> 16) as u8;
     na[6] = (flags >> 8)  as u8;
     na[7] = flags as u8;
     na[8..24].copy_from_slice(&src);
-    // Target Link-Layer Address option: type 2, length 1 (8 octets), our MAC.
     na[24] = ND_OPT_TARGET_LLA;
     na[25] = 1;
     na[26..32].copy_from_slice(&super::net_get_mac());
@@ -590,14 +429,9 @@ fn icmpv6_neighbor_advertisement(dst: &[u8; 16], dst_mac: Option<&[u8; 6]>, targ
     emit_to(&mut frame, frame_len, dst, dst_mac);
 }
 
-/// Parse and dispatch an incoming IPv6 frame (no extension headers: a packet
-/// with one has a next-header value no arm below takes, and is dropped).
-///
-/// `frame` starts at the Ethernet payload (byte 14 of the raw Ethernet frame).
-/// `frame_len` is the Ethernet payload length.
+/// `frame` is the Ethernet payload. A next-header this stack does not handle, including an extension header, is dropped.
 pub fn ipv6_rx(frame: &[u8], frame_len: usize) {
-    // `frame_len` is the caller's claim about `frame`; the slices below trust
-    // it, so it may not exceed what the slice actually holds.
+    // `frame_len` is the caller's claim. The slices below trust it.
     if frame_len < IPV6_HDR_SIZE || frame_len > frame.len() { return; }
     if (frame[0] >> 4) != IPV6_VERSION { return; }
 
@@ -606,15 +440,9 @@ pub fn ipv6_rx(frame: &[u8], frame_len: usize) {
 
     let src: &[u8; 16] = frame[8..24].try_into().unwrap();
     let dst: &[u8; 16] = frame[24..40].try_into().unwrap();
-    // RFC 4291 §2.7: a multicast address is never a source. Every reply this
-    // stack builds is addressed to the packet's source, so one would be sent
-    // to a group.
+    // RFC 4291 §2.7: a multicast source would be the destination of every reply this stack builds.
     if is_multicast(src) { return; }
-    // RFC 4291 §2.5.2: `::` is a source only for a host that has no address
-    // yet, and the only such traffic taken here is Neighbor Discovery over
-    // ICMPv6 (a Duplicate Address Detection probe, a Router Solicitation). A
-    // TCP or UDP packet from it is answered to nowhere and, for a SYN, holds a
-    // half-open slot.
+    // RFC 4291 §2.5.2: `::` is a source only for ND (DAD, RS). TCP or UDP from it is answered nowhere, and a SYN holds a half-open slot.
     if is_unspecified(src)
         && frame[6] != NEXTHDR_ICMPV6
         && !cfg!(feature = "ipv6-unspecified-src-canary")
@@ -622,28 +450,16 @@ pub fn ipv6_rx(frame: &[u8], frame_len: usize) {
         return;
     }
 
-    // Destination filter: our unicast address, or a group we have joined
-    // (all-nodes + solicited-node).  The trailing `|| is_multicast(dst)` this
-    // replaces admitted every multicast address in existence, which made the
-    // whole filter a no-op for anyone who bothered to set the first byte to
-    // 0xFF — including traffic aimed at the UDP dispatcher below.
     if !is_our_addr(dst) && !is_joined_group(dst) { return; }
 
     let next_hdr = frame[6];
     let payload  = &frame[IPV6_HDR_SIZE..IPV6_HDR_SIZE + payload_len];
 
-    // RFC 4861 §6.1.2, §7.1.1: a Router Solicitation, Router or Neighbor
-    // Solicitation or Advertisement, or Redirect (types 133 to 137) whose hop
-    // limit is not 255 has crossed a router, so it did not come from this
-    // link. Without this any host on the Internet could set our address (RA)
-    // or have a frame sent to a MAC of its choosing (NS option).
+    // RFC 4861 §6.1.2, §7.1.1: types 133 to 137 with a hop limit other than 255 crossed a router. An off-link RA could set our address. An off-link NS option could name the MAC.
     let off_link_nd = next_hdr == NEXTHDR_ICMPV6
         && payload.first().is_some_and(|t| (ICMPV6_RS..=ICMPV6_REDIRECT).contains(t))
         && frame[7] != ND_HOP_LIMIT;
-    // Packet filter, ingress hook: after every check above and only for what
-    // an arm below takes (a connection is to one of our unicast addresses,
-    // never to a group), so a filter sees only datagrams this stack would
-    // otherwise have delivered, as on the IPv4 path.
+    // After the checks above, and only for an arm below. A filter sees datagrams this stack would have delivered.
     let taken = match next_hdr {
         NEXTHDR_ICMPV6 => !off_link_nd,
         NEXTHDR_UDP => true,
@@ -651,8 +467,7 @@ pub fn ipv6_rx(frame: &[u8], frame_len: usize) {
         _ => false,
     };
     if !taken { return; }
-    // Canary (host suite `net-tests`): IPv6 skips the filter, as it did
-    // before the filter covered it.
+    // Canary (host suite `net-tests`): IPv6 skips the filter.
     if !cfg!(feature = "fw-ipv6-canary")
         && !super::filter::ingress_v6(&frame[..IPV6_HDR_SIZE + payload_len])
     {
@@ -662,8 +477,7 @@ pub fn ipv6_rx(frame: &[u8], frame_len: usize) {
     match next_hdr {
         NEXTHDR_ICMPV6 => { icmpv6_rx(src, dst, payload); }
         NEXTHDR_UDP    => { super::udp::udpv6_rx(src, dst, payload); }
-        // The ECN field is the low two bits of the Traffic Class (RFC 3168 §5,
-        // RFC 8200 §7): bits 4..5 of the header's second octet.
+        // ECN is the low two bits of Traffic Class (RFC 3168 §5, RFC 8200 §7): bits 4..5 of the second octet.
         NEXTHDR_TCP    => {
             let ce = (frame[1] >> 4) & super::ip::ECN_MASK == super::ip::ECN_CE;
             super::tcp::handle_checked_v6(src, dst, payload, ce);
@@ -672,19 +486,14 @@ pub fn ipv6_rx(frame: &[u8], frame_len: usize) {
     }
 }
 
-/// Send a UDP datagram over IPv6.
-///
-/// `src_port` and `dst_port` are host-byte-order.
-/// Returns `true` on success.
+/// Ports are host byte order.
 pub fn udpv6_send(
     dst_addr: &[u8; 16],
     src_port: u16,
     dst_port: u16,
     data:     &[u8],
 ) -> bool {
-    // The copy below panics (board reset) if this bound and the frame disagree.
-    // Both come from the same MTU: 1500 = 40 IPv6 + 8 UDP + payload. The
-    // length check below keeps that an enforced bound.
+    // The copy below resets the board if this bound and the frame disagree.
     if data.len() > IPV6_UDP_MAX_PAYLOAD { return false; }
     let Some(src_addr) = ipv6_source_for(dst_addr) else { return false };
 
@@ -706,9 +515,7 @@ pub fn udpv6_send(
 
     let frame_len = ETH_HDR_LEN + IPV6_HDR_SIZE + udp_len as usize;
     let mut frame = [0u8; super::ethernet::ETH_FRAME_MAX];
-    // Belt and braces: the admission bound above already guarantees this, but
-    // the guarantee is arithmetic in another place, and the cost of being
-    // wrong is a reset rather than a dropped packet.
+    // The bound above is arithmetic elsewhere. A miss resets the board.
     if frame_len > frame.len() { return false; }
     ipv6_build_header(&mut frame[ETH_HDR_LEN..], NEXTHDR_UDP, &src_addr, dst_addr, udp_len);
     frame[ETH_HDR_LEN + IPV6_HDR_SIZE..frame_len]
@@ -717,22 +524,15 @@ pub fn udpv6_send(
     emit(&mut frame, frame_len, dst_addr)
 }
 
-/// Fixed part of a Router Advertisement: type, code, checksum, current hop
-/// limit, flags, router lifetime, reachable time, retransmit timer.
 const ICMPV6_RA_SIZE: usize = 16;
-/// Prefix Information option length in octets (length field 4).
+/// Length field 4, in units of 8 octets.
 const ND_OPT_PIO_SIZE: usize = 32;
-/// PIO flags: on-link (`L`) and autonomous address configuration (`A`).
+/// On-link (`L`) and autonomous configuration (`A`).
 const PIO_FLAG_ONLINK: u8 = 0x80;
 const PIO_FLAG_AUTO: u8 = 0x40;
-/// SLAAC forms an address from a 64-bit prefix and a 64-bit interface id.
 const SLAAC_PREFIX_LEN: u8 = 64;
 
-/// Send a Router Solicitation to `FF02::2` from the link-local address.
-///
-/// Builds and hands over the whole Ethernet frame itself, with the MAC it was
-/// given: `ethernet::send_ipv6_to_mac` asks `net_get_mac()`, which takes the
-/// lock `net_init` holds around `ipv6_init`.
+/// Built here, with the MAC we were given. `send_ipv6_to_mac` calls `net_get_mac()`, and `net_init` holds that lock around `ipv6_init`.
 fn send_router_solicitation(mac: &[u8; 6]) {
     const RS_LEN: usize = 8 + ND_OPT_LLA_SIZE;
     let src = ipv6_link_local();
@@ -747,7 +547,6 @@ fn send_router_solicitation(mac: &[u8; 6]) {
     frame[ETH_HDR_LEN + 7] = ND_HOP_LIMIT;
     let rs = &mut frame[ETH_HDR_LEN + IPV6_HDR_SIZE..];
     rs[0] = ICMPV6_RS;
-    // rs[1..8]: code, checksum (below), reserved.
     rs[8] = ND_OPT_SOURCE_LLA;
     rs[9] = 1;
     rs[10..16].copy_from_slice(mac);
@@ -757,27 +556,18 @@ fn send_router_solicitation(mac: &[u8; 6]) {
     let _ = super::net_raw_send(&frame[..frame_len]);
 }
 
-/// Act on a Router Advertisement (RFC 4861 §6.1.2 validation, then §6.3.4 and
-/// RFC 4862 §5.5.3). `src` is the IPv6 source; the hop limit was checked
-/// by `ipv6_rx`.
-///
-/// Takes from it: the default router's link-layer address, and one SLAAC
-/// address from a /64 Prefix Information option with the autonomous flag.
-/// An advertisement with any option of length 0, or running past the message,
-/// is discarded whole.
+/// RFC 4861 §6.1.2, then §6.3.4 and RFC 4862 §5.5.3. Hop limit was checked in `ipv6_rx`. A length of 0, or an option past the end, discards the advertisement.
 fn ra_process(src: &[u8; 16], ra: &[u8]) {
     if !ipv6_ready() || !is_link_local(src) { return; }
     if ra.len() < ICMPV6_RA_SIZE || ra[1] != 0 { return; }
     let router_lifetime = u16::from_be_bytes([ra[6], ra[7]]) as u32;
-    // Retrans Timer (RFC 4861 §6.3.4): 0 leaves the default. It is the
-    // Duplicate Address Detection wait for an address this advertisement forms.
+    // Retrans Timer (RFC 4861 §6.3.4): 0 leaves the default. It is the DAD wait for an address this advertisement forms.
     let retrans_ms = match u32::from_be_bytes([ra[12], ra[13], ra[14], ra[15]]) {
         0 => RETRANS_TIMER_MS,
         ms => ms,
     };
     let opts = &ra[ICMPV6_RA_SIZE..];
 
-    // One walk validates every option and keeps what is wanted.
     let mut slla: Option<[u8; 6]> = None;
     let mut pio: Option<&[u8]> = None;
     let mut i = 0usize;
@@ -788,7 +578,7 @@ fn ra_process(src: &[u8; 16], ra: &[u8]) {
         if opts[i] == ND_OPT_SOURCE_LLA && slla.is_none() && octets == ND_OPT_LLA_SIZE {
             let mut mac = [0u8; 6];
             mac.copy_from_slice(&opts[i + 2..i + 8]);
-            // A group or all-zero address cannot be a router's unicast MAC.
+            // A group or all-zero address is not a router's unicast MAC.
             if mac[0] & 0x01 == 0 && mac != [0u8; 6] { slla = Some(mac); }
         }
         if opts[i] == ND_OPT_PREFIX_INFO && pio.is_none()
@@ -816,9 +606,7 @@ fn ra_process(src: &[u8; 16], ra: &[u8]) {
     let preferred = u32::from_be_bytes([p[8], p[9], p[10], p[11]]);
     let mut prefix = [0u8; 16];
     prefix[..8].copy_from_slice(&p[16..24]);
-    // A prefix in ::/8 (unspecified, loopback, IPv4-compatible), link-local or
-    // multicast is not for SLAAC; a preferred lifetime beyond the valid one is
-    // an error (§5.5.3 c); a zero valid lifetime offers nothing.
+    // ::/8 (unspecified, loopback, IPv4-compatible), link-local, or multicast is not for SLAAC. Preferred past valid is an error (§5.5.3 c). A zero valid lifetime offers nothing.
     if is_link_local(&prefix) || is_multicast(&prefix) || prefix[0] == 0x00
         || valid == 0 || preferred > valid
     {
@@ -832,9 +620,8 @@ fn ra_process(src: &[u8; 16], ra: &[u8]) {
     if !held {
         st.global = addr;
         st.global_expiry = secs_to_expiry(now, valid);
-        // §5.4: the new address is tentative until Duplicate Address
-        // Detection has waited one RetransTimer for a claim to it. Canary
-        // (host suite `net-tests`): it is ours at once, with no probe.
+        // §5.4: tentative until one RetransTimer passes with no claim.
+        // Canary (host suite `net-tests`): it is ours at once, with no probe.
         if cfg!(feature = "slaac-no-dad-canary") {
             st.dad = Dad::Assigned;
         } else {
@@ -845,12 +632,8 @@ fn ra_process(src: &[u8; 16], ra: &[u8]) {
             probe = true;
         }
     } else if st.global == addr {
-        // §5.5.3 (e): a refresh takes a valid lifetime over two hours, or
-        // over what remains, as it is; a shorter one may lower what remains
-        // only to two hours, so a forged advertisement cannot expire an
-        // address that is in use, and is ignored when two hours or less
-        // remain. Canary (host suite `net-tests`): any valid lifetime up to
-        // what remains is lowered to two hours, a three-hour one included.
+        // §5.5.3 (e): a shorter lifetime may lower what remains only to two hours, so a forged RA cannot expire an address in use.
+        // Canary (host suite `net-tests`): any valid lifetime up to what remains is lowered to two hours, a three-hour one included.
         let remaining_s = if st.global_expiry == u64::MAX { u64::MAX } else {
             (st.global_expiry - now) / azos_time::TIMER_FREQ
         };
@@ -862,23 +645,19 @@ fn ra_process(src: &[u8; 16], ra: &[u8]) {
             st.global_expiry = secs_to_expiry(now, SLAAC_TWO_HOURS_S as u32);
         }
     } else {
-        // A second prefix while the first is valid: one address per host.
+        // One address per host while the first is still valid.
         return;
     }
     st.onlink = p[3] & PIO_FLAG_ONLINK != 0;
     drop(st);
     if probe {
         dad_probe(&addr);
-        // An advertisement taken outside the poller (an inline `net_poll`)
-        // must wake it for the end of the wait.
+        // An inline `net_poll` is not the poller. Wake it for the end of the wait.
         super::tcp::note_deadline(next_deadline());
     }
 }
 
-/// Send the Duplicate Address Detection probe for `target` (RFC 4862
-/// §5.4.2): a Neighbour Solicitation from the unspecified address to the
-/// target's solicited-node group, hop limit 255, with no Source Link-Layer
-/// Address option (RFC 4861 §4.3 forbids one from `::`).
+/// RFC 4862 §5.4.2. RFC 4861 §4.3 forbids a Source Link-Layer Address option from `::`.
 fn dad_probe(target: &[u8; 16]) {
     let dst = solicited_node(target);
     let frame_len = ETH_HDR_LEN + IPV6_HDR_SIZE + ICMPV6_NS_SIZE;
@@ -888,21 +667,17 @@ fn dad_probe(target: &[u8; 16]) {
     frame[ETH_HDR_LEN + 7] = ND_HOP_LIMIT;
     let ns = &mut frame[ETH_HDR_LEN + IPV6_HDR_SIZE..];
     ns[0] = ICMPV6_NS;
-    // ns[1..8]: code, checksum (below), reserved.
     ns[8..24].copy_from_slice(target);
     let csum = pseudo_checksum(&[0u8; 16], &dst, NEXTHDR_ICMPV6, ns);
     ns[2..4].copy_from_slice(&csum.to_be_bytes());
     emit(&mut frame, frame_len, &dst);
 }
 
-/// `addr` is our global address and still tentative.
 fn dad_tentative(addr: &[u8; 16]) -> bool {
     SLAAC.lock().tentative(addr, azos_time::now())
 }
 
-/// Another node claimed `addr` while it was tentative (RFC 4862 §5.4.5): it
-/// is not assigned, and the console says so (the RFC's "log a system
-/// management error").
+/// RFC 4862 §5.4.5. The console line is the RFC's "log a system management error".
 fn dad_duplicate(addr: &[u8; 16]) {
     {
         let mut st = SLAAC.lock();
@@ -918,8 +693,7 @@ fn dad_duplicate(addr: &[u8; 16]) {
     );
 }
 
-/// When [`ipv6_tick`] next has work: the end of a Duplicate Address
-/// Detection wait. Folded into the poller's deadline (`tcp::next_deadline`).
+/// End of the DAD wait, folded into `tcp::next_deadline`.
 pub fn next_deadline() -> Option<u64> {
     match DAD_DUE.load(Ordering::Acquire) {
         0 => None,
@@ -927,13 +701,7 @@ pub fn next_deadline() -> Option<u64> {
     }
 }
 
-/// The IPv6 timers, run by the net poll task next to `tcp::tcp_tick`: a
-/// Duplicate Address Detection wait that ended with no claim assigns the
-/// address. The console says so, and the routers on the link are told with
-/// one unsolicited Neighbour Advertisement to all-routers (RFC 9131 §4.1),
-/// so the first packet a router forwards to the new address does not wait
-/// on, or get dropped behind, its own address resolution. Solicited and
-/// Override clear: it creates a router's entry, never replaces one.
+/// A finished DAD wait assigns the address and tells all-routers (RFC 9131 §4.1). Solicited and Override stay clear, so the advertisement creates a router entry and does not replace one.
 pub fn ipv6_tick() {
     let due = DAD_DUE.load(Ordering::Acquire);
     if due == 0 { return; }
@@ -959,10 +727,7 @@ pub fn ipv6_tick() {
     icmpv6_neighbor_advertisement(&MCAST_ALL_ROUTERS, None, &addr, 0);
 }
 
-/// The link-layer address for a unicast `dst` when it is not on this link's
-/// own segment: the default router's. `None` means send it the way
-/// `ethernet::send_ipv6` does — multicast to its group MAC, unicast to
-/// broadcast, because there is no neighbour cache to look the host up in.
+/// The default router's MAC for an off-link unicast. `None` leaves unicast as Ethernet broadcast: there is no neighbour cache.
 fn next_hop_mac(dst: &[u8; 16]) -> Option<[u8; 6]> {
     if is_multicast(dst) || is_link_local(dst) { return None; }
     let st = SLAAC.lock();
@@ -973,20 +738,11 @@ fn next_hop_mac(dst: &[u8; 16]) -> Option<[u8; 6]> {
     Some(st.router_mac)
 }
 
-/// Hand a finished IPv6 frame (`frame[14..]` holds header and payload) to the
-/// link: to the router's MAC for an off-link destination, otherwise by
-/// `ethernet::send_ipv6`.
 fn emit(frame: &mut [u8], frame_len: usize, dst: &[u8; 16]) -> bool {
     emit_to(frame, frame_len, dst, None)
 }
 
-/// [`emit`] to `mac` when the caller knows the link-layer address. Every IPv6
-/// packet this host sends leaves here, so the packet filter's egress hook is
-/// asked once, before the link sees it; the Router Solicitation, built whole
-/// (see [`send_router_solicitation`]), asks it itself. `true` when the frame was
-/// handed to the driver or the filter dropped it (lost "on the wire"),
-/// `false` when it could not leave or the filter rejected it: the caller's
-/// error, as `ip::send` reports it.
+/// `true` when the driver took the frame or the filter dropped it. `false` when it could not leave or the filter rejected it. The Router Solicitation asks the filter itself.
 fn emit_to(frame: &mut [u8], frame_len: usize, dst: &[u8; 16], mac: Option<&[u8; 6]>) -> bool {
     if frame_len > frame.len() || frame_len < ETH_HDR_LEN { return false; }
     if let Some(v) = egress_refused(&frame[..frame_len]) {
@@ -998,8 +754,6 @@ fn emit_to(frame: &mut [u8], frame_len: usize, dst: &[u8; 16], mac: Option<&[u8;
     }
 }
 
-/// The packet filter's egress verdict on a whole IPv6 frame, `None` when it
-/// may leave.
 fn egress_refused(frame: &[u8]) -> Option<super::filter::Verdict> {
     // Canary (host suite `net-tests`): see `ipv6_rx`.
     if cfg!(feature = "fw-ipv6-canary") { return None; }
@@ -1009,13 +763,10 @@ fn egress_refused(frame: &[u8]) -> Option<super::filter::Verdict> {
     }
 }
 
-/// Largest ICMPv6 error message: the whole packet within the minimum IPv6
-/// MTU, 1280 (RFC 4443 §2.4 (c)).
+/// Minimum IPv6 MTU, 1280, minus the header (RFC 4443 §2.4 (c)).
 const ICMPV6_ERROR_MAX: usize = 1280 - IPV6_HDR_SIZE;
 
-/// Send an ICMPv6 error of `kind` and `code` from `src` to `dst` about
-/// `invoking` (the whole offending packet, header first), quoting as much of
-/// it as fits [`ICMPV6_ERROR_MAX`]. `true` when it left.
+/// `invoking` is the offending packet, header first. `true` when the error left.
 pub fn icmpv6_send_error(src: &[u8; 16], dst: &[u8; 16], kind: u8, code: u8, invoking: &[u8]) -> bool {
     let quoted = invoking.len().min(ICMPV6_ERROR_MAX - 8);
     let msg_len = 8 + quoted;
@@ -1025,24 +776,19 @@ pub fn icmpv6_send_error(src: &[u8; 16], dst: &[u8; 16], kind: u8, code: u8, inv
     let msg = &mut frame[ETH_HDR_LEN + IPV6_HDR_SIZE..frame_len];
     msg[0] = kind;
     msg[1] = code;
-    // msg[2..4] checksum (below), msg[4..8] unused (zero).
     msg[8..].copy_from_slice(&invoking[..quoted]);
     let csum = pseudo_checksum(src, dst, NEXTHDR_ICMPV6, msg);
     msg[2..4].copy_from_slice(&csum.to_be_bytes());
     emit(&mut frame, frame_len, dst)
 }
 
-/// Send one TCP segment (`segment`: header, options, payload, checksum
-/// already filled) from `src` to `dst`. `0` when the frame was handed to the
-/// driver, `-1` otherwise — the convention `ip::send` has, which TCP's send
-/// path relies on to know whether the bytes left.
+/// `segment` already includes its checksum. `0` when the driver took it, `-1` otherwise, the same convention as `ip::send`.
 pub fn tcp_send(src: &[u8; 16], dst: &[u8; 16], segment: &[u8], ecn: u8) -> i32 {
     let frame_len = ETH_HDR_LEN + IPV6_HDR_SIZE + segment.len();
     let mut frame = [0u8; super::ethernet::ETH_FRAME_MAX];
     if frame_len > frame.len() { return -1; }
     ipv6_build_header(&mut frame[ETH_HDR_LEN..], NEXTHDR_TCP, src, dst, segment.len() as u16);
-    // ECN in the Traffic Class's low bits (RFC 3168 §5): `ip::ECN_ECT0` on the
-    // data of a connection that negotiated it.
+    // ECN in the Traffic Class's low bits (RFC 3168 §5).
     frame[ETH_HDR_LEN + 1] |= (ecn & super::ip::ECN_MASK) << 4;
     frame[ETH_HDR_LEN + IPV6_HDR_SIZE..frame_len].copy_from_slice(segment);
     if emit(&mut frame, frame_len, dst) { 0 } else { -1 }

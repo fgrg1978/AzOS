@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Key exchange: the primitives against their standards, the exchange hash and
-//! the key derivation against the test client's own, and the negotiation.
-
 use crate::harness::*;
 use crate::kex::*;
 use crate::wire::*;
 use sha2::{Digest, Sha256};
-
-// ── The primitives ──────────────────────────────────────────────────────────
 
 #[test]
 fn ed25519_signatures_of_rfc8032() {
@@ -74,8 +69,6 @@ fn sha256_agrees_with_the_reference_on_every_length_around_the_blocks() {
     }
 }
 
-// ── The exchange ────────────────────────────────────────────────────────────
-
 fn sample_exchange() -> ([u8; 32], Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32], [u8; 32]) {
     let k = hex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
     let i_c = good_kexinit(true);
@@ -111,9 +104,7 @@ fn exchange_hash_ref(k: &[u8; 32], i_c: &[u8], i_s: &[u8], blob: &[u8], q_c: &[u
 
 #[test]
 fn the_shared_secret_is_an_mpint_of_the_bytes_as_they_are() {
-    // The RFC 7748 secret has its top bit clear in the first byte (0x4a): no
-    // sign byte. A secret starting 0x80.. gets one, and one starting 00 00
-    // loses them. The hash must follow.
+    // The RFC 7748 secret starts 0x4a, top bit clear, so no sign byte. One starting 0x80 gets one, one starting 00 00 loses them, and the hash must follow.
     let (_, i_c, i_s, blob, q_c, q_s) = sample_exchange();
     for first in [[0x80u8, 1], [0x7f, 1], [0, 1], [0, 0x80]] {
         let mut k = [0x11u8; 32];
@@ -142,8 +133,7 @@ fn keys_are_derived_as_rfc4253_section_7_2() {
     let sid: [u8; 32] = Sha256::digest(b"session id").into();
     // The first exchange: the session id is H itself.
     let (c2s, s2c) = derive_keys(&k, &h, &h);
-    // Seal a packet with each key and compare with ring keyed by the test's
-    // own derivation: the same bytes come out only if the 64 key bytes match.
+    // Seal with each key and with ring keyed by this derivation: the bytes match only if all 64 key bytes do.
     for (key, letter) in [(&c2s, b'C'), (&s2c, b'D')] {
         let m: [u8; 64] = derive(&k, &h, letter, &h, 64).try_into().unwrap();
         let mut ours = Vec::new();
@@ -161,8 +151,7 @@ fn keys_are_derived_as_rfc4253_section_7_2() {
         buf.extend_from_slice(&tag);
         assert_eq!(ours, buf, "letter {}", letter as char);
     }
-    // A later exchange keeps the first session id in the hash, and the keys
-    // differ from the first exchange's.
+    // A later exchange keeps the first session id, so the keys differ.
     let (c2, s2) = derive_keys(&k, &h, &sid);
     let mut a = Vec::new();
     let mut b = Vec::new();
@@ -197,8 +186,6 @@ fn the_fingerprint_is_openssh_s() {
     assert_eq!(&sb[..4], 11u32.to_be_bytes());
     assert_eq!(sb.len(), 4 + 11 + 4 + 64);
 }
-
-// ── The lists ───────────────────────────────────────────────────────────────
 
 #[test]
 fn the_server_kexinit_is_well_formed_and_offers_one_of_each() {

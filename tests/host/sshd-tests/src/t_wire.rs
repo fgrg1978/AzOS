@@ -38,8 +38,7 @@ fn string_and_name_list_round_trip() {
 
 #[test]
 fn reader_never_reads_past_the_end() {
-    // A string whose length claims more than is there, and one whose length
-    // wraps the offset arithmetic.
+    // A length past the buffer, and one that wraps the offset arithmetic.
     for bad in [&[0u8, 0, 0, 5, 1, 2][..], &[0xff, 0xff, 0xff, 0xff, 1][..], &[0, 0, 0][..]] {
         let mut r = Reader::new(bad);
         assert_eq!(r.string(), None);

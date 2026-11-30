@@ -4,26 +4,7 @@
 
 use crate::*;
 
-/// Apply the configured network address (`net_ip`/`net_mask`/`net_gateway`
-/// from CONFIG.INI, or the compiled QEMU-SLIRP-compatible defaults —
-/// `crates/core/config`'s `CFG_NET_IP`/`CFG_NET_MASK`/`CFG_NET_GATEWAY` statics,
-/// 10.0.2.15/24 gw 10.0.2.2 — if nothing set them) to the network stack.
-///
-/// Must run before `azos_net::net_init()`: that call caches the address
-/// into the TCP layer, so a later `net_set_ip` would update `NET_CFG` but
-/// leave TCP answering on the old one (the same ordering constraint
-/// `net-smoke`'s own comment states for its MAC-derived override).
-///
-/// Shared between both `kernel_main`s: riscv64 had this inlined directly in
-/// its own body until this hoist; aarch64 never called `azos_net::
-/// net_set_ip` at all (same class of gap `install_topology`'s doc
-/// describes — code nobody ported, not a deliberate omission), so its
-/// stack ran with whatever `crates/net/stack` itself defaults to instead of
-/// these config-driven atomics.
-///
-/// `#[inline(always)]`: riscv64's call site had this inlined directly;
-/// forcing the inline keeps that codegen unchanged (see
-/// `install_ring3_seams`'s doc for the same rule applied there).
+/// Before `azos_net::net_init`. That call caches the address into TCP, so a later `net_set_ip` leaves TCP on the old one.
 #[inline(always)]
 pub(crate) fn install_net_config() {
     let ip  = azos_config::unpack_ip(
@@ -38,14 +19,7 @@ pub(crate) fn install_net_config() {
         ip[0], ip[1], ip[2], ip[3], gw[0], gw[1], gw[2], gw[3]);
 }
 
-/// Start the `net-clients` task: the SNTP client that steers the wall clock
-/// (Kconfig `NTP_CLIENT`) and the keeper of the DHCP lease (`dhcp=1` in
-/// CONFIG.INI). After the net-poll task is created, whose receive path its
-/// exchanges wait on.
-///
-/// Shared between both `kernel_main`s: nothing in it is per ISA. Best-effort
-/// priority, no hart pin: it sleeps for minutes and for an exchange waits on
-/// the receive path like any caller.
+/// SNTP (`NTP_CLIENT`) and the DHCP lease (`dhcp=1`). After the net-poll task, whose receive path these exchanges wait on.
 pub(crate) fn start_net_clients() {
     if !azos_limits::NTP_CLIENT && azos_config::CFG_NET_DHCP.load(Ordering::Relaxed) == 0 {
         return;
@@ -53,20 +27,7 @@ pub(crate) fn start_net_clients() {
     azos_sched::task_create("net-clients", net_clients_task, 0, azos_sched::DEFAULT_PRIORITY);
 }
 
-/// Compile the topology's `[firewall.NAME]` rows into the built-in packet
-/// filter and install it (`azos_net::filter::Firewall`: first match wins, the
-/// default policy is Kconfig `FIREWALL_INBOUND_DROP`, a flow table lets the
-/// answer to an accepted flow through).
-///
-/// After `install_topology` (the rows live in the installed topology), before
-/// any traffic that matters: the stack asks the filter at three hooks and, with
-/// none installed, pays one branch. The filter is installed only if it could
-/// refuse something: no row that refuses and an accepting default leaves the
-/// stack as it was. A row with an IPv6 prefix judges IPv6 packets, one with an
-/// IPv4 prefix IPv4 packets, one with no prefix both; a `forward` row with an
-/// IPv6 prefix never matches (the stack does not route IPv6).
-///
-/// Shared between both `kernel_main`s: nothing in it is per ISA.
+/// Installed only when a row can refuse something. An IPv6 `forward` row never matches: the stack does not route IPv6.
 pub(crate) fn install_firewall() {
     use azos_net::filter::{self, FwRule, Hook, Verdict};
     use azos_topology::{FwAction, FwDir, FwProto};
@@ -98,14 +59,11 @@ pub(crate) fn install_firewall() {
         },
     });
 
-    // The flow table's hash key: pool bytes when a seeded source exists, the
-    // clock otherwise.
     let mut key = [0u8; 8];
     if !azos_net::net_random_fill(&mut key) {
         key = azos_time::now().to_le_bytes();
     }
     let inbound = if azos_limits::FIREWALL_INBOUND_DROP { Verdict::Drop } else { Verdict::Accept };
-    // `rows` holds at most `MAX_FIREWALL_ROWS`, the size of the rule table.
     let Some(n) = FIREWALL.load(inbound, rules, u64::from_le_bytes(key)) else {
         azos_records::kerr!("[FW] more rules than the table holds: no firewall installed");
         return;
@@ -118,14 +76,7 @@ pub(crate) fn install_firewall() {
         if filter::active() { "installed" } else { "nothing to refuse, not installed" });
 }
 
-/// Install the topology's `[route.NAME]` rows (CAPS.TOML format 7) in the
-/// routing table of `crates/net/stack` (`ip.rs`, "Interfaces and routes").
-///
-/// Runs once the topology is installed, which is after `net_init()` has
-/// numbered the interfaces: a row's `dev` names one (`eth0`, `eth1`, ...), and
-/// a row for an interface this board does not have is refused and reported,
-/// not skipped silently. IPv6 rows are counted and left out: IPv6 egress is
-/// not routed yet (`ipv6.rs` is single-interface and broadcasts).
+/// IPv6 rows are counted and left out. Egress is not routed yet.
 pub(crate) fn install_static_routes() {
     let Some(topo) = azos_topology::get() else { return };
     let (mut added, mut v6) = (0usize, 0usize);
@@ -146,33 +97,10 @@ pub(crate) fn install_static_routes() {
     }
 }
 
-/// Bring up the VirtIO-MMIO network device the hardware bus admits (feature
-/// negotiation, queue setup, MAC read-back, DRIVER_OK) and the NIC's wiring.
-/// Returns whether a NIC is up, this one, the virtio-pci one or the Intel one.
-///
-/// Shared between both `kernel_main`s. `azos_drv_virtio::virtio::net` has
-/// never had a `target_arch` cfg in it — the driver itself is ISA-neutral,
-/// only `crate::virtio::VIRTIO_MMIO_BASE`/`STRIDE`/`COUNT` (picked in
-/// `virtio/mod.rs` from `platform::hw` on aarch64) differ per board. What
-/// was missing was a CALLER on the aarch64 side: this function's body is
-/// exactly what riscv64's `kernel_main` ran in place until this hoist,
-/// aarch64's never ran any of it, and its own comments said so directly
-/// ("no network bring-up on aarch64" — see the autorun/gpio-smoke hart
-/// placement comments this task corrects alongside this call).
-///
-/// `#[inline(always)]`: same codegen-preservation rule as
-/// `install_net_config` above.
+/// True when a NIC is up: virtio-mmio, virtio-pci, or Intel.
 #[inline(always)]
 pub(crate) fn install_net() -> bool {
-    // Remembered, not just printed: the conformance probe further down the
-    // boot log has three checks that put bytes on the wire (limited
-    // broadcast, subnet broadcast, multicast). With no NIC those cannot
-    // pass, and a probe that counted them as FAILURES would make
-    // every diskless/NIC-less boot printed `RFC 791 FAIL mask=0x40600000`
-    // and nothing in the gate read the line, in either direction. A check
-    // that cannot run is not a check that failed.
-    // The hardware bus brings up the virtio-mmio NIC it admits (a virtio-pci
-    // one came up in the PCI stage and owns the interface).
+    // A virtio-pci NIC came up in the PCI stage and already owns the interface.
     super::hwbus::bind(&["virtio-net"]);
     let virtio_up = azos_drv_virtio::virtio::net::is_ready();
     // Kconfig DRV_E1000E / DRV_IGC: an Intel NIC the PCI stage brought up is a NIC too.
@@ -180,9 +108,7 @@ pub(crate) fn install_net() -> bool {
     let nic_present = virtio_up || intel_up;
     if virtio_up {
         kprintln!("[NET] VirtIO net OK");
-        // Runtime canary: a doorbell per frame again (batching and the
-        // device's NO_NOTIFY ignored), so the doorbell count can be seen to
-        // move back to one per frame.
+        // Runtime canary: a doorbell per frame again (batching and the device's NO_NOTIFY ignored).
         if canary!("net-kick-per-frame") {
             azos_drv_net::net_queue::set_kick_every_frame(true);
             kprintln!("[CANARY] net-kick-per-frame: one doorbell per frame");
@@ -192,7 +118,7 @@ pub(crate) fn install_net() -> bool {
             azos_drv_net::net_queue::set_batch_end_silent(true);
             kprintln!("[CANARY] net-no-end-ring: a batch's end rings no doorbell");
         }
-        // Runtime canary: two receive passes may run at once again (N8).
+        // Runtime canary: two receive passes may run at once again.
         if canary!("net-rx-two-consumers") {
             azos_net::set_rx_owner_bypass(true);
             kprintln!("[CANARY] net-rx-two-consumers: every net_poll drains on its own");
@@ -219,20 +145,13 @@ pub(crate) fn install_net() -> bool {
     nic_present
 }
 
-/// Kconfig `NET_TX_BATCH_SELFCHECK`: three frames inside one TX batch must
-/// take no doorbell decision until the batch ends, and exactly one there
-/// (with `NET_TX_BATCH_MAX` >= 3; a smaller bound decides every MAX frames)
-/// (a decision is a doorbell rung, or one skipped because the device
-/// reported NO_NOTIFY — which of the two depends on the device's timing,
-/// the count of decisions does not). Under `canary=net-kick-per-frame`
-/// every frame decides: FAIL. The frames are broadcasts of the local
-/// experimental EtherType 0x88B5, which every receiver drops.
+/// Three 0x88B5 broadcasts. Doorbell decisions are a ring or a skip for NO_NOTIFY. Inside the batch that count is `FRAMES / NET_TX_BATCH_MAX`, plus one at the flush when the remainder is nonzero.
+/// Under `canary=net-kick-per-frame` every frame decides: FAIL.
 #[inline(never)]
 fn net_tx_batch_selfcheck() {
     use azos_drv_net::net_queue;
     use azos_drv_virtio::virtio::net as vnet;
-    // The stack numbers the NICs in `net_init`, later; the table answers the
-    // same numbers when asked again.
+    // `net_init` numbers the NICs later. `select` here uses the same numbers.
     net_queue::select();
     let Some(nic) = net_queue::virtio_nic() else { return };
     const FRAMES: u64 = 3;
@@ -261,12 +180,7 @@ fn net_tx_batch_selfcheck() {
         sent, inside, at_end, if ok { "PASS" } else { "FAIL" });
 }
 
-/// The JH7110's `gmac0` (Synopsys DesignWare QoS, `azos_drv_net::dwmac`): the
-/// device tree's first `starfive,jh7110-dwmac` node, its window mapped; bring
-/// the MAC and its PHY up, and with Kconfig `NET_RX_IRQ` wire the node's first
-/// interrupt (`macirq`), switching the driver to interrupt mode BEFORE the
-/// line is unmasked. With no node, or a NIC that does not come up, the stack
-/// runs on whatever else it finds.
+/// JH7110 `gmac0`. With `NET_RX_IRQ`, interrupt mode is on before `macirq` is unmasked.
 #[cfg(feature = "starfive")]
 pub(crate) fn install_dwmac() {
     let Some(dev) = super::hwbus::dt_device("dt:starfive,jh7110-dwmac", 0) else { return };
@@ -290,12 +204,7 @@ pub(crate) fn install_dwmac() {
     }
 }
 
-/// Kconfig `NET_RX_IRQ`: wire the virtio-mmio NIC's interrupt line, so the
-/// net poll task is woken by traffic instead of a 1 ms timer. The line is
-/// per ISA (`boot_hooks::virtio_mmio_line`: PLIC/APLIC source, GIC SPI,
-/// IOAPIC GSI); the driver is switched to IRQ mode BEFORE the line is
-/// unmasked, so the first interrupt finds its handler armed. A virtio-pci
-/// NIC (MSI) has no MMIO slot and is left as it is.
+/// `NET_RX_IRQ`: IRQ mode before the line is unmasked, so the first interrupt finds its handler. A virtio-pci NIC has no MMIO slot and stays as it is.
 #[inline(always)]
 fn install_net_irq() {
     if !azos_limits::NET_RX_IRQ {

@@ -1,20 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Power cuts in a subdirectory: the same protocols as the root's
-//! (`power_cut`), run on files below it, cut at every flush boundary and in
-//! every subset of the writes between two (`cut_everywhere`), then the volume
-//! is mounted (recovery and the check) and judged.
-//!
-//! The judge reads through the driver (`read_back`), not the fixture's own
-//! root-only helpers, so a file below the root is judged as the reader sees
-//! it. The tree-soundness and leak checks of `cut_everywhere` walk every
-//! directory.
-//!
-//! A cross-directory rename onto a free name is the case the root never has:
-//! the target is first made an empty entry, and the one rename record then
-//! moves the chain onto it. Its legal outcomes are the source whole with the
-//! target absent or empty, or the target whole with the source gone; never
-//! both names on one chain, never neither.
+//! A cross-directory rename onto a free name first makes an empty target entry, then one rename record moves the chain: source whole with the target absent or empty, or target whole with the source gone. Never both names on one chain, never neither.
 
 use super::*;
 use vfs::FileSystem as _;
@@ -25,8 +11,6 @@ fn key(sub: &[u8]) -> vfs::InodeKey {
     fat32::FAT32_FS.key_for(sub).expect("a legal path")
 }
 
-/// A volume whose directories `/D1` and `/D2` exist and whose files are
-/// durable: `files` are `(path below the mount, bytes)`.
 fn image_with(files: &[(&[u8], &[u8])]) -> Vec<u8> {
     remount(fresh_image());
     for d in [&b"/D1"[..], b"/D2"] {
@@ -39,8 +23,6 @@ fn image_with(files: &[(&[u8], &[u8])]) -> Vec<u8> {
     disk_durable_image()
 }
 
-/// The root directory's clusters, so the first remount can tell the fixture
-/// from what a cut leaves.
 fn got(path: &[u8]) -> Option<Vec<u8>> {
     read_back(path)
 }
@@ -104,9 +86,6 @@ fn a_rename_over_a_file_in_a_subdirectory_cut_anywhere_never_loses_the_source() 
     println!("rename over a file in a subdirectory: {flushes} flushes");
 }
 
-/// **The staged image becomes the live one in another directory**: the target
-/// name is free. Legal: the source whole and the target absent or empty, or
-/// the target whole and the source gone.
 #[test]
 fn a_rename_to_a_free_name_in_another_directory_cut_anywhere_has_one_name_on_the_chain() {
     let _g = serial();
@@ -128,7 +107,6 @@ fn a_rename_to_a_free_name_in_another_directory_cut_anywhere_has_one_name_on_the
     println!("rename across directories to a free name: {flushes} flushes");
 }
 
-/// Up into the root, the other direction of the same.
 #[test]
 fn a_rename_from_a_subdirectory_to_the_root_cut_anywhere_has_one_name_on_the_chain() {
     let _g = serial();

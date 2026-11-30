@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! UDP fetch loop over a caller-supplied [`UdpTransport`].
-//!
-//! TFTP authenticates nothing, so the bytes are only a candidate for the
-//! caller to verify. Stop-and-wait, one 512-byte block in flight, no RFC 2347
-//! options. Each iteration pumps the transport and reads one datagram.
-//! [`Pacing`] bounds the iterations, the silence before a resend (RFC 1350 §4),
-//! and how many resends. The server's TID is the source port of the first DATA.
+//! Stop-and-wait TFTP over a caller-supplied [`UdpTransport`]. Nothing is authenticated, so the bytes are only a candidate to verify.
+//! One 512-byte block in flight, no RFC 2347 options. [`Pacing`] bounds the iterations, the silence before a resend (RFC 1350 §4), and the resends. The server's TID is the source port of the first DATA.
 
 use azos_tftp::{
     build_ack, build_error, build_rrq, parse_packet, ClientAction, RxOutcome, TftpClient,
@@ -15,92 +10,59 @@ use azos_tftp::{
     TFTP_RRQ_MAX_BYTES,
 };
 
-/// The UDP operations the fetch loop needs, and the reason this crate has no
-/// network dependency: the datagram socket is passed in.
-///
-/// The transport picks its own local port (`bind` takes none): the loop only
-/// needs the server's replies to come back to it. The socket must NOT be
-/// connected to the server: the server answers from a fresh port (its TID), so
-/// a connected socket would filter every DATA out.
+/// UDP the fetch loop needs, passed in so this crate does not link the stack.
+/// `bind` picks the local port and returns a negative handle on failure. The socket stays unconnected: the server's TID is a fresh port, and a connected socket would drop every DATA.
 pub trait UdpTransport {
-    /// Open a datagram socket on a local port of the transport's choosing:
-    /// its handle, or negative.
     fn bind(&self) -> i32;
     fn unbind(&self, sock: usize);
     fn sendto(&self, sock: i32, dst_ip: &[u8; 4], dst_port: u16, data: &[u8]) -> i32;
-    /// One datagram into `buf` and its source: the length, or `<= 0` when
-    /// nothing arrived. A transport that blocks may wait a bounded time here;
-    /// that wait is the unit [`Pacing`] counts in.
+    /// One datagram into `buf` and its source. `<= 0` means nothing arrived. A blocking wait here is one unit [`Pacing`] counts.
     fn recvfrom(&self, sock: i32, buf: &mut [u8],
                 src_ip: &mut [u8; 4], src_port: &mut u16) -> i32;
-    /// Pump the stack so a reply can arrive. Called once per iteration, and
-    /// between send retries.
+    /// Pump the stack so a reply can arrive. Once per iteration, and between send retries.
     fn poll(&self);
 }
 
-/// How long the fetch loop waits, in iterations of its poll loop (one
-/// `recvfrom` each), and what it does while the server is silent.
+/// How long the fetch waits, in poll iterations (one `recvfrom` each): the whole transfer, the silence before a resend, and resends with no progress.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Pacing {
-    /// Iterations across the whole transfer, received datagrams included. The
-    /// bound on a fetch whatever the server does: a hung server, or one that
-    /// keeps repeating a block, still ends it in finite time.
+    /// Iterations across the whole transfer, received datagrams included. A hung server, or one that repeats a block, still ends.
     pub max_polls: u32,
-    /// Consecutive iterations without a datagram from the server before the
-    /// last datagram sent (the RRQ, then each ACK) is sent again (RFC 1350 §4:
-    /// the receiver of a lost block times out and asks again).
+    /// Silent iterations before the last RRQ or ACK is sent again (RFC 1350 §4: the side that lost a block times out and asks again).
     pub resend_after: u32,
-    /// Resends in a row, without any progress, before the fetch gives up.
     pub max_resends: u32,
 }
 
-/// Receive buffer for one UDP datagram (header + payload): one DATA carries at
-/// most `TFTP_DATA_HEADER_BYTES + TFTP_BLOCK_SIZE` bytes, and one more is
-/// room for a server that sends more. A datagram that long is read whole and
-/// `parse_packet` refuses it; in an exact-size buffer it would be truncated to
-/// a full block and taken for one.
+/// One byte past a full DATA block, so an oversize datagram is read whole and `parse_packet` refuses it. An exact-size buffer would truncate it into a block and accept it.
 const TFTP_RX_BUF_BYTES: usize = TFTP_DATA_HEADER_BYTES + TFTP_BLOCK_SIZE + 1;
 
-/// Transmit buffer for one ERROR: opcode, code, message, terminator. The
-/// longest message below is 32 octets, so 37 are used; `build_error` refuses
-/// rather than truncates if a message ever outgrows it.
+/// Opcode, code, message, and the NUL. Longer than any message below. `build_error` refuses a message that does not fit, rather than truncating it.
 const TFTP_ERROR_TX_BYTES: usize = 64;
 
-/// ERROR messages this client sends (RFC 1350 §5: netascii, zero-terminated
-/// by `build_error`). Codes 3 and 5 carry the RFC's own wording for them.
+/// ERROR text this client sends (RFC 1350 §5, netascii, terminated by `build_error`). Codes 3 and 5 use the RFC's own wording.
 const MSG_UNKNOWN_TID: &str = "Unknown transfer ID";
 const MSG_DISK_FULL: &str = "Disk full or allocation exceeded";
 const MSG_OUT_OF_ORDER: &str = "Block out of order";
 const MSG_GAVE_UP: &str = "Timed out";
 
-/// Retries of a `sendto` that returned nonzero. Each try pumps the transport.
-///
-/// An unresolved destination is queued (rc 0), so a cold ARP cache does not
-/// land here.
+/// Retries of a `sendto` that returned nonzero, pumping the transport between tries. A queued ARP resolution returns 0 and does not land here.
 pub const TFTP_SEND_RETRY_POLLS: u32 = 200_000;
 
-/// Failure modes of [`tftp_fetch`].
+/// Why [`tftp_fetch`] stopped.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TftpFetchError {
-    /// Filename rejected by [`build_rrq`].
     Encode(TftpEncodeError),
-    /// `dst` is too small for the transferred file.
     BufferOverflow,
-    /// Could not allocate a UDP socket (table full).
     SocketBindFailed,
     /// `sendto` of the RRQ or an ACK returned a hardware error.
     SendFailed,
-    /// The server never answered the request: nothing arrived from it before
-    /// the [`Pacing`] ran out.
+    /// The server never answered: nothing arrived before [`Pacing`] ran out.
     NoReply,
-    /// Block jumped past the expected number: the server skipped one, and this
-    /// client does not reorder.
+    /// The block number jumped. The server skipped one, and this client does not reorder.
     OutOfOrderBlock { expected: u16, received: u16 },
-    /// Server returned an ERROR packet; the contained `code` is
-    /// the RFC 1350 error code.
+    /// The server sent an ERROR packet. `code` is the RFC 1350 error code.
     ServerError(u16),
-    /// The transfer started and then stalled, or went on longer than
-    /// [`Pacing::max_polls`] allows.
+    /// The transfer started, then stalled, or ran past [`Pacing::max_polls`].
     PollBudgetExhausted,
 }
 
@@ -110,12 +72,8 @@ impl From<TftpEncodeError> for TftpFetchError {
     }
 }
 
-/// Fetch `filename` from `server_ip:server_port` into `dst`. Returns the
-/// number of bytes written. `server_port` is the server's listener (69 unless
-/// it runs unprivileged).
-///
-/// Blocks the caller for up to [`Pacing::max_polls`] iterations of the
-/// transport.
+/// Fetch `filename` from `server_ip:server_port` into `dst`. Returns the number of bytes written.
+/// `server_port` is the server's listener (69 unless it runs unprivileged). Blocks for up to [`Pacing::max_polls`] iterations.
 pub fn tftp_fetch(
     net: &dyn UdpTransport,
     server_ip: [u8; 4],
@@ -132,56 +90,37 @@ pub fn tftp_fetch(
     let mut server_tid: Option<u16> = None;
     let result = fetch_inner(net, server_ip, server_port, filename, dst, sock, pacing, &mut server_tid);
 
-    // RFC 1350 §7: a transfer this client ends early is ended with an ERROR,
-    // so the server stops retransmitting instead of timing out. Sent here,
-    // once, rather than at each `return Err` in `fetch_inner`: every early
-    // end passes this point, including any added later. Only once the server's
-    // TID is known -- before the first DATA there is no transfer on the server
-    // side to end, and port 69 is its listener, not a TID.
+    // RFC 1350 §7: end a transfer this client stops early with one ERROR, so the server stops retransmitting. Only once the TID is known. Before the first DATA there is nothing to end, and port 69 is the listener, not a TID.
     if let (Err(e), Some(tid)) = (result, server_tid) {
         if let Some((code, msg)) = abort_error(e) {
             send_error(net, sock, &server_ip, tid, code, msg);
         }
     }
 
-    // Every return above, including a later one, passes through here.
     net.unbind(sock as usize);
     result
 }
 
-/// The ERROR code and message that end a transfer on `e`, or `None` when no
-/// ERROR is owed. RFC 1350's table (Appendix, "Error Codes"):
-/// 0 not defined (see message), 1 file not found, 2 access violation,
-/// 3 disk full or allocation exceeded, 4 illegal TFTP operation,
-/// 5 unknown transfer ID, 6 file already exists, 7 no such user.
-///
+/// The ERROR owed for `e`, or `None` when none is. RFC 1350's table: 0 not defined, 3 disk full, 5 unknown transfer ID.
 /// No wildcard arm: a new failure mode has to be decided here.
 fn abort_error(e: TftpFetchError) -> Option<(u16, &'static str)> {
     match e {
-        // The destination cannot hold the file: the table's code 3, verbatim.
+        // Code 3, the table's own wording: the destination cannot hold the file.
         TftpFetchError::BufferOverflow => Some((TFTP_ERR_DISK_FULL, MSG_DISK_FULL)),
-        // Code 0 with a message, not 4. `TftpClient::on_data` reports
-        // OutOfOrder for any block that is neither the next nor the previous
-        // one. A block ahead is a server fault, but one further behind is a
-        // late duplicate, which RFC 1350 §2 counts among packets "explained by
-        // a delay or duplication in the network", not as an illegal operation.
-        // What ends the transfer is this client not reordering, and the table
-        // has no entry for that.
+        // Not code 4. A block ahead is a server fault. One further behind is a late duplicate (RFC 1350 §2), which that section counts as delay or duplication, not an illegal operation.
+        // The table has no entry for this client refusing to reorder.
         TftpFetchError::OutOfOrderBlock { .. } => Some((TFTP_ERR_NOT_DEFINED, MSG_OUT_OF_ORDER)),
-        // The client gives up on a transfer the server may still be running:
-        // an ACK that could not be sent, or the poll budget. No table entry.
+        // The server may still be sending: an ACK that could not be sent, or the poll budget. The table has no entry for giving up.
         TftpFetchError::NoReply
         | TftpFetchError::SendFailed
         | TftpFetchError::PollBudgetExhausted => Some((TFTP_ERR_NOT_DEFINED, MSG_GAVE_UP)),
-        // RFC 1350 §7: an ERROR is neither acknowledged nor retransmitted.
-        // Answering one with another is how two peers loop.
+        // RFC 1350 §7: an ERROR is not acknowledged or retransmitted. Answering one with another is how two peers loop.
         TftpFetchError::ServerError(_) => None,
-        // No transfer exists: nothing sent, or no socket to send from.
+        // Nothing was sent, or there is no socket to send from.
         TftpFetchError::Encode(_) | TftpFetchError::SocketBindFailed => None,
     }
 }
 
-/// The last datagram sent to the server, kept to be sent again.
 struct LastTx {
     buf: [u8; TFTP_RRQ_MAX_BYTES],
     len: usize,
@@ -215,24 +154,17 @@ fn fetch_inner(
 
     let mut client = TftpClient::new();
     let mut written: usize = 0;
-    // The server picks a fresh ephemeral port (RFC 1350 calls it
-    // the TID) and replies from it. We learn it from the first
-    // DATA and direct subsequent ACKs there; `server_tid` stays
-    // `None` until then.
+    // The server replies from a fresh port (RFC 1350's TID). Learned from the first DATA. ACKs go there, and `server_tid` stays `None` until then.
     let mut rx = [0u8; TFTP_RX_BUF_BYTES];
     let mut from_ip = [0u8; 4];
     let mut from_port: u16 = 0;
 
-    // Iterations since the server last said anything, and resends since it
-    // last made progress.
     let (mut idle, mut resends) = (0u32, 0u32);
     for _poll in 0..pacing.max_polls {
         net.poll();
 
         let n = net.recvfrom(sock, &mut rx, &mut from_ip, &mut from_port);
         if n <= 0 {
-            // Nothing yet. After enough silence say the last thing again: the
-            // request or the ACK that was lost, or the block it asked for was.
             idle += 1;
             if idle >= pacing.resend_after {
                 if resends >= pacing.max_resends {
@@ -240,32 +172,23 @@ fn fetch_inner(
                 }
                 resends += 1;
                 idle = 0;
-                // Best effort: if this send fails too, the next silence sends
-                // it again, until the resends run out.
                 let _ = net.sendto(sock, &server_ip, last.port, &last.buf[..last.len]);
             }
             continue;
         }
         let pkt = &rx[..n as usize];
 
-        // Defensive: drop packets from unrelated peers. The first
-        // accepted DATA locks the server's TID for the rest of
-        // the transfer.
+        // Not our server. The first accepted DATA locks the TID for the rest of the transfer.
         let from_server = from_ip == server_ip
             && server_tid.map_or(true, |tid| from_port == tid);
         if !from_server {
-            // RFC 1350 §4: "An error packet should be sent to the source of
-            // the incorrect packet, while not disturbing the transfer." To
-            // its source address and port, from this transfer's socket.
-            // Not when the stray is itself an ERROR (§7): two endpoints that
-            // each answer an ERROR with an ERROR never stop.
+            // RFC 1350 §4: send an ERROR to the source of the incorrect packet, and do not touch the transfer. Not when the stray is itself an ERROR (§7), or the two peers never stop.
             if !is_error_opcode(pkt) {
                 send_error(net, sock, &from_ip, from_port, TFTP_ERR_UNKNOWN_TID, MSG_UNKNOWN_TID);
             }
             continue;
         }
-        // The server spoke. Only its datagrams end a silence: a stranger's
-        // (above) neither resets the wait nor counts as part of it.
+        // Only the server's datagrams end a silence. A stranger's neither resets the wait nor counts toward it.
         idle = 0;
 
         match parse_packet(pkt) {
@@ -318,21 +241,12 @@ fn fetch_inner(
     }
 }
 
-/// Does `pkt` carry the ERROR opcode, well-formed or not?
 fn is_error_opcode(pkt: &[u8]) -> bool {
     pkt.len() >= 2 && u16::from_be_bytes([pkt[0], pkt[1]]) == TFTP_OPCODE_ERROR
 }
 
-/// Send one ERROR, once.
-///
-/// Best effort on purpose, and never through `sendto_with_arp_retry`. RFC
-/// 1350 §7 calls an ERROR "only a courtesy", never acknowledged. For a stray
-/// packet the retry loop would be the disturbance §4 forbids: a stranger's
-/// ARP miss would spend `TFTP_SEND_RETRY_POLLS` pumping the stack without
-/// reading the socket, while the real server's blocks pile up behind it. For
-/// an abort the fetch has already failed, and a retry budget would only delay
-/// reporting that. The send's result is ignored for the same reason: it must
-/// not change what the fetch returns.
+/// One ERROR, best effort, and never through [`sendto_with_arp_retry`].
+/// RFC 1350 §7 calls an ERROR a courtesy, never acknowledged. Retrying a stray would stall the socket on that host's ARP miss while the real server's blocks pile up (§4). An abort has already failed, and the send's result must not change what the fetch returns.
 fn send_error(
     net: &dyn UdpTransport,
     sock: i32,
@@ -361,8 +275,7 @@ fn send_ack(
     sendto_with_arp_retry(net, sock, server_ip, server_tid, &ack)
 }
 
-/// Retry `sendto` until it returns 0, or [`TftpFetchError::NoReply`] after
-/// [`TFTP_SEND_RETRY_POLLS`].
+/// Retry `sendto` until it returns 0, or [`TftpFetchError::NoReply`] after [`TFTP_SEND_RETRY_POLLS`].
 fn sendto_with_arp_retry(
     net: &dyn UdpTransport,
     sock: i32,
@@ -381,6 +294,6 @@ fn sendto_with_arp_retry(
             return Ok(());
         }
     }
-    // `sendto` does not say why it failed, so the budget is one error.
+    // `sendto` does not say why it failed, so the exhausted budget is one error.
     Err(TftpFetchError::NoReply)
 }

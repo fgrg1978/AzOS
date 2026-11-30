@@ -2,12 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host tests for the USB host (crates/drivers/usb).
 //!
-//! The driver is built exactly as the kernel builds it, over the three traits
-//! of `azos_usb::hw`; behind them is a register-level xHCI controller and a
-//! tree of fake devices and hubs ([`mock`], [`devices`]), or a register-level
-//! DWC2 core over the same devices ([`dwc2_mock`]; its suite is `dwc2`). [`harness::Rig`]
-//! wires the pieces; the suites are in `tests`.
-//!
 //! Every behaviour that has a canary (a feature of this crate that puts the
 //! matching driver bug back) is covered by a test that goes red with it:
 //!
@@ -46,9 +40,6 @@
 //! | `canary-dead-hc-frees` | the buffers of a dead controller are freed | `abort::a_dead_controller_keeps_the_memory_it_was_given` |
 //! | `canary-dwc2-halt-ignored` | a DWC2 channel that never halted is taken for halted | `dwc2::a_channel_that_will_not_halt_kills_the_controller` |
 //! | `canary-arena-clean` | an arena page zeroed and never cleaned for a non-coherent controller | `a_noncoherent_controller_enumerates_through_a_hub_and_reuses_its_pages` |
-//!
-//! `tests/chaos.rs` drives the kernel's injection point (`azos_chaos`,
-//! `xhci-command-drop`) instead of the mock, in a process of its own.
 
 pub mod devices;
 #[cfg(any(test, fuzzing))]

@@ -1,83 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Panic record in reserved RAM that survives a warm reboot (pstore/ramoops
-//! shape). Kconfig `PSTORE_SIZE_KB`; 0 compiles the region out.
-//!
-//! **Where.** The top `PSTORE_SIZE_KB` KiB of the RAM range the boot found
-//! (DTB `/memory`, or the fallback size), taken out of the page allocator
-//! by [`reserve`] before anything else allocates. Not a linker section: on a
-//! guest-initiated reset QEMU re-copies every loaded ELF segment (and the
-//! riscv64 DTB), so a slot inside the image would be overwritten. Measured
-//! on QEMU 11.0 with a bare-metal probe on both ISAs: a pattern written
-//! outside those blobs survives SBI `SRST` (cold and warm types) and PSCI
-//! `SYSTEM_RESET`; the riscv64 DTB page did not. The region stays inside the
-//! kernel's linear map (`vmm::init` maps the whole range).
-//!
-//! **Write.** [`panic_record`] runs in the panic handler: no lock, no
-//! allocation, one atomic claim so a second panicking hart (or a panic
-//! inside the handler) cannot tear the first record. Format and checksum:
-//! `azos_fs::pstore`.
-//!
-//! **Contained panics (RT7).** Under `PANIC_POLICY_CONTAIN` a panic that
-//! passes the containment predicate keeps the machine running, so its record
-//! must not hold the region for the rest of the boot: [`contained_record`]
-//! stores it, and [`contained_record_persisted`] clears it again once
-//! `/fat/CRASH.LOG` has the entry. A reset-path panic always wins the region:
-//! it replaces a contained record still pending (one whose file write
-//! failed), and waits — bounded — for a contained hart that is writing or
-//! clearing the region, so the two never interleave inside it.
-//!
-//! **Read.** [`recover`] runs once `/fat` is mounted and the flight recorder
-//! is up (a rotation of the log is an effect it records): a valid record is
-//! appended to `/fat/CRASH.LOG` through the normal file path, a damaged one
-//! is reported and noted there, and the region is cleared.
-//!
-//! **Boards.** The region needs a reset that keeps DRAM contents and
-//! firmware that leaves the top of RAM alone. Default off outside
-//! `BOARD_QEMU`.
+//! Panic record in reserved RAM that survives a warm reboot (`PSTORE_SIZE_KB`, 0 compiles the region out).
+//! The top of the RAM the boot found, taken out of the page allocator by [`reserve`] before anything else allocates.
+//! Not a linker section: a guest reset recopies every loaded ELF segment (and the riscv64 DTB), so a slot in the image is overwritten.
+//! A contained panic must not hold the region for the rest of the boot. A reset-path panic replaces a pending contained record and waits, bounded, while one is being written or cleared.
+//! Needs a reset that keeps DRAM and firmware that leaves the top of RAM alone. Default off outside `BOARD_QEMU`.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use azos_records::kprintln;
 use azos_console::uart;
 use azos_fs::pstore::{self as fmt, Record};
 
-/// Region size in bytes; 0 = off.
+/// Region size in bytes. 0 means off.
 pub const SIZE: usize = azos_limits::PSTORE_SIZE_KB * 1024;
 const PAGE: usize = 4096;
-/// Longest line [`recover`] appends to `/fat/CRASH.LOG`. A panic entry is at
-/// most 512 bytes (`CRASH_ENTRY_MAX` in panic.rs); the rest is the prefix.
+/// Longest line [`recover`] appends. A panic entry is at most 512 bytes (`CRASH_ENTRY_MAX` in panic.rs).
 const LINE_MAX: usize = 640;
 
-/// Physical base, set by [`reserve`]. `.bss`: zero on every boot.
+/// Physical base, set by [`reserve`].
 static REGION_PA: AtomicUsize = AtomicUsize::new(0);
-/// Kernel virtual base, set by [`arm`]; the only address the panic path
-/// uses. 0 = not armed (panic before `arm`, or no region).
+/// Kernel virtual base, set by [`arm`]. The panic path uses only this. 0 means not armed.
 static REGION_VA: AtomicUsize = AtomicUsize::new(0);
-/// Who holds the region this boot: [`FREE`], [`HELD_CONTAINED`] (a contained
-/// panic's record that `/fat/CRASH.LOG` does not have yet) or [`HELD_RESET`]
-/// (the first reset-path panic's record, kept for the next boot).
+/// Who holds the region: [`FREE`], [`HELD_CONTAINED`], or [`HELD_RESET`].
 static CLAIMED: AtomicU8 = AtomicU8::new(FREE);
 const FREE: u8 = 0;
 const HELD_CONTAINED: u8 = 1;
 const HELD_RESET: u8 = 2;
-/// A contained panic is writing or clearing the region (with this hart's
-/// interrupts masked, so it cannot be halted half-way by the panic flag).
-/// Raised BEFORE its claim changes, so a reset-path panic whose claim lands
-/// after that change sees it and waits.
+/// A contained panic is writing or clearing the region. Raised before its claim changes, so a reset-path panic that lands after that change waits.
 static CONTAINED_BUSY: AtomicBool = AtomicBool::new(false);
-/// How long a reset-path panic waits for [`CONTAINED_BUSY`] to drop before
-/// writing anyway. The contained section writes at most a few KiB; it can
-/// only outlast this if it is this same hart, panicking inside it.
+/// How long a reset-path panic waits for [`CONTAINED_BUSY`] before writing anyway. The section writes a few KiB, so only this same hart panicking inside it outlasts that.
 const BUSY_WAIT_MS: u64 = 10;
 /// What [`recover`] found: 0 nothing, 1 a valid record, 2 a rejected one.
 static FOUND: AtomicU8 = AtomicU8::new(0);
 
-/// Take the region out of the page allocator. Call right after
-/// `pmm::init` (and after any DTB reservation), before the heap.
-/// `image` is the kernel image's physical `[start, end)` and `dtb` the blob's
-/// `[start, end)`, when there is one. The region is the top of RAM, or the
-/// RAM just below the image when the image (x86_64: wherever the loader put
-/// it) occupies the top.
+/// Take the region out of the page allocator, right after `pmm::init` and any DTB reservation, before the heap.
+/// Top of RAM, or the RAM just below the image when the image occupies the top.
 pub fn reserve(mem_start: usize, mem_size: usize, image: (usize, usize), dtb: Option<(usize, usize)>) {
     if SIZE == 0 {
         kprintln!("[PSTORE] off (PSTORE_SIZE_KB = 0)");
@@ -102,8 +59,7 @@ pub fn reserve(mem_start: usize, mem_size: usize, image: (usize, usize), dtb: Op
     }
     let managed_end = mem_start + azos_mm::pmm::total_pages() * PAGE;
     if base >= managed_end {
-        // Past the end of the managed RAM: nobody else can be handed these
-        // pages.
+        // Past the end of the managed RAM: nobody else can be handed these pages.
     } else if azos_mm::pmm::range_is_free(base, SIZE) {
         azos_mm::pmm::reserve_range(base, SIZE);
     } else {
@@ -115,8 +71,7 @@ pub fn reserve(mem_start: usize, mem_size: usize, image: (usize, usize), dtb: Op
     kprintln!("[PSTORE] region reserved: {:#x} - {:#x} ({} KiB)", base, base + SIZE, SIZE / 1024);
 }
 
-/// Publish the region's kernel virtual address to the panic path. Call once
-/// the kernel's own page table (which maps all RAM) is live.
+/// Publish the region's kernel virtual address once the kernel page table maps all RAM.
 pub fn arm() {
     let pa = REGION_PA.load(Ordering::Acquire);
     if pa != 0 {
@@ -139,8 +94,7 @@ unsafe fn region() -> Option<&'static mut [u8]> {
     Some(unsafe { core::slice::from_raw_parts_mut(va as *mut u8, SIZE) })
 }
 
-/// Push the region out of this hart's data cache to memory, so a reset
-/// that does not write back dirty lines still finds the record.
+/// Push the region out to memory. A reset that skips dirty writeback must still find the record.
 fn make_durable(r: &[u8]) {
     core::sync::atomic::fence(Ordering::SeqCst);
     #[cfg(target_arch = "aarch64")]
@@ -164,10 +118,7 @@ fn put_hex(v: usize) {
     uart::puts(unsafe { core::str::from_utf8_unchecked(&b) });
 }
 
-/// Panic path: store `entry` as this boot's record. Lock-free, no
-/// allocation, UART output through the lock-free `uart::puts` only.
-/// Returns true if THIS call wrote the record (only then may the caller
-/// clear it with [`panic_record_persisted`]).
+/// Store `entry` for this boot. Lock-free, no allocation. True only if this call wrote it.
 pub fn panic_record(entry: &[u8]) -> bool {
     if SIZE == 0 {
         return false;
@@ -208,9 +159,7 @@ pub fn panic_record(entry: &[u8]) -> bool {
     true
 }
 
-/// Run `f` on the region as the contained-panic writer: interrupts masked on
-/// this hart, [`CONTAINED_BUSY`] raised before the claim moves (see
-/// [`panic_record`] for the reader of that order).
+/// Run `f` as the contained-panic writer. Interrupts stay masked on this hart, so the panic flag cannot halt it half-way, and [`CONTAINED_BUSY`] is raised before the claim moves.
 fn contained_section<R>(f: impl FnOnce() -> R) -> R {
     use azos_arch::Interrupts;
     let irq = azos_arch::ARCH.disable_all();
@@ -221,9 +170,7 @@ fn contained_section<R>(f: impl FnOnce() -> R) -> R {
     out
 }
 
-/// Contained-panic path (task context, no lock held): store `entry` while
-/// the region is free. Returns true if THIS call wrote it; only then may the
-/// caller clear it with [`contained_record_persisted`].
+/// Store `entry` while the region is free. True only if this call wrote it.
 pub fn contained_record(entry: &[u8]) -> bool {
     if SIZE == 0 {
         return false;
@@ -255,9 +202,7 @@ pub fn contained_record(entry: &[u8]) -> bool {
     }
 }
 
-/// Contained-panic path, after `/fat/CRASH.LOG` confirmed the entry: clear
-/// the RAM copy and free the region for the next panic. A no-op if a
-/// reset-path panic has taken the region over in the meantime.
+/// After `/fat/CRASH.LOG` has the entry, clear the RAM copy. A no-op if a reset-path panic has taken the region.
 pub fn contained_record_persisted() {
     let Some(r) = (unsafe { region() }) else { return };
     let cleared = contained_section(|| {
@@ -276,8 +221,7 @@ pub fn contained_record_persisted() {
     }
 }
 
-/// Panic path, after `/fat/CRASH.LOG` confirmed the same entry: drop the RAM
-/// copy so the next boot does not append it a second time.
+/// After `/fat/CRASH.LOG` has the same entry, drop the RAM copy so the next boot does not append it again.
 pub fn panic_record_persisted() {
     if let Some(r) = unsafe { region() } {
         fmt::clear(r);
@@ -299,8 +243,7 @@ fn fmt_usize(mut v: usize, buf: &mut [u8; 20]) -> &str {
     unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
 }
 
-/// Boot path, with `/fat` mounted: copy a record left by the previous boot
-/// into `/fat/CRASH.LOG` and clear it.
+/// Copy a record left by the previous boot into `/fat/CRASH.LOG` and clear it.
 pub fn recover() {
     let Some(r) = (unsafe { region() }) else { return };
     let rec = fmt::decode(r);
@@ -343,15 +286,13 @@ pub fn recover() {
     make_durable(r);
 }
 
-/// What [`recover`] found this boot: 0 nothing, 1 valid, 2 rejected.
 #[cfg(feature = "pstore-smoke")]
 fn found_this_boot() -> u8 {
     FOUND.load(Ordering::Acquire)
 }
 
-/// Gate rows `pstore: ...`: panic with the VFS lock held, once. A boot that
-/// found a record (valid or rejected) is the second boot and carries on.
-/// Sets the panic reboot delay itself: `CONFIG.INI` is read after this.
+/// Gate rows `pstore: ...`: panic once with the VFS lock held. A boot that already found a record carries on.
+/// The reboot delay is set here. `CONFIG.INI` is read after this.
 #[cfg(feature = "pstore-smoke")]
 pub fn smoke() {
     if found_this_boot() != 0 {

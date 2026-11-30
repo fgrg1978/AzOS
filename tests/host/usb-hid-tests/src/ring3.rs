@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The HID class driver in its two placements, one scenario each: in the
-//! kernel (registered with the core, `UsbClassDirect`) and in ring 3 (behind
-//! the kernel's `Proxy`, over a region, with the driver's `Port`). The class
-//! logic is the same `HidClass`; what a scenario sees is the sink's events and
-//! the driver's states, which must be the same in both.
+//! The same HID scenarios in the kernel and in ring 3. Both must see the same events and states.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -44,7 +40,6 @@ impl Sink for Collect {
     }
 }
 
-/// What a scenario drives, whichever side the class driver is on.
 trait Place {
     fn new(policy: Policy) -> Self;
     fn hw(&self) -> Rc<Hw>;
@@ -108,8 +103,6 @@ impl Place for Direct {
     }
 }
 
-/// The kernel's side: the core, the proxy registered for HID, the sink its
-/// events end in.
 struct Kernel {
     rig: Rig,
     proxy: UsbClassDirect<Proxy<'static>>,

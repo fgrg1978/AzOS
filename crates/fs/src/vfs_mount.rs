@@ -3,11 +3,7 @@
 
 use super::*;
 
-// ─── The inode pool ───────────────────────────────────────────────────────────
-
-/// Take a free inode from the pool and install `backing` under the same lock
-/// hold. Returns its index, or `NO_IDX` when the pool is full. It is freed
-/// when its last descriptor closes.
+/// Install `backing` under the pool lock. `NO_IDX` when the pool is full. Freed on the last close.
 fn inode_alloc(backing: InodeBacking) -> u32 {
     let mut fs = FS.lock();
     for i in 0..MAX_FILES {
@@ -23,21 +19,19 @@ fn inode_alloc(backing: InodeBacking) -> u32 {
     NO_IDX
 }
 
-/// Free an inode and release its proxy buffer.
 pub(super) fn inode_free(idx: u32) {
     if idx == NO_IDX || idx as usize >= MAX_FILES { return; }
 
-    // Atomically zero the inode slot and capture what to free.
     let (data, cap, backing) = {
         let mut fs = FS.lock();
         let n = &mut fs.inodes[idx as usize];
-        if n.ino == 0 { return; }   // Already free
+        if n.ino == 0 { return; }
         let taken = (n.data, n.capacity, n.backing);
         *n = ZEROED_INODE;
         taken
     };
 
-    // Free heap memory after releasing the lock.
+    // The heap free waits until the pool lock is released.
     unsafe { dealloc_raw(data, cap as usize); }
     if let (Some(fs), true) = (backing.fs, backing.streaming && !backing.ro_stream) {
         if fs.released(&backing.key) {
@@ -47,8 +41,7 @@ pub(super) fn inode_free(idx: u32) {
     }
 }
 
-/// Resize a proxy inode's data buffer.
-/// Only grows the allocation; shrinking is only done when `new_size == 0`.
+/// Grow the proxy buffer. The allocation shrinks only when `new_size` is 0.
 pub(super) fn inode_resize(idx: u32, new_size: u32) -> Result<(), ()> {
     if idx == NO_IDX || idx as usize >= MAX_FILES { return Err(()); }
 
@@ -69,21 +62,17 @@ pub(super) fn inode_resize(idx: u32, new_size: u32) -> Result<(), ()> {
     }
 
     if new_size <= old_cap {
-        // Buffer already large enough — just update the logical size.
         FS.lock().inodes[idx as usize].size = new_size;
         return Ok(());
     }
 
-    // Need to grow: allocate a new buffer.
     let new_data = unsafe { alloc_raw(new_size as usize) };
     if new_data.is_null() { return Err(()); }
 
     unsafe {
-        // Copy existing content.
         if !old_data.is_null() && old_size > 0 {
             ptr::copy_nonoverlapping(old_data, new_data, old_size as usize);
         }
-        // Zero the newly added region.
         if new_size > old_size {
             ptr::write_bytes(
                 new_data.add(old_size as usize),
@@ -102,23 +91,12 @@ pub(super) fn inode_resize(idx: u32, new_size: u32) -> Result<(), ()> {
     Ok(())
 }
 
-/// Register a filesystem mount point by type tag.
-///
-/// Unchanged in behaviour: an unknown `fs_type` still registers an active
-/// mount and returns `Ok`, exactly as before — it simply has no backend, and
-/// so behaves as it always did (nothing was ever served through it).
+/// Register a mount by type tag. An unknown tag still registers, with no backend.
 pub fn vfs_mount(path: &[u8], fs_type: u32) -> Result<(), ()> {
     vfs_mount_inner(path, fs_type, backend_for_type(fs_type))
 }
 
-/// Register a mount point served by `fs`.
-///
-/// The entry point: which filesystem answers for a path becomes an
-/// argument. A backend that reached its storage over IPC rather than over the
-/// block driver would be mounted through this call and nothing else in this
-/// file would change.
-///
-/// [`init`], the azvol mount (`azvol::mount`) and the tests mount with it.
+/// Register a mount served by `fs`.
 pub fn vfs_mount_fs(path: &[u8], fs: &'static dyn FileSystem) -> Result<(), ()> {
     let fs_type = fs.fs_type();
     vfs_mount_inner(path, fs_type, Some(fs))
@@ -131,18 +109,13 @@ fn vfs_mount_inner(
 ) -> Result<(), ()> {
     let mut fs = FS.lock();
     let count = fs.mount_count.min(MAX_MOUNTS);
-    // A path that does not fit used to be truncated into a DIFFERENT mount
-    // point; refused now. So is a second mount on a path already mounted:
-    // `backend_for_path` answers with the first match, so the second would
-    // be unreachable while counting against `MAX_MOUNTS`.
+    // A second mount on a taken path is unreachable (`backend_for_path` keeps the first) and still uses a slot.
     let path = trim_nul(path);
     if path.is_empty() || path.len() > 63 { return Err(()); }
     for m in &fs.mounts[..count] {
         if m.active && trim_nul(&m.path) == path { return Err(()); }
     }
-    // A path [`vfs_unmount`] retired takes its slot back (a stick plugged in
-    // again is the same mount, with the same index), so plugging and
-    // unplugging does not run the table out.
+    // A path [`vfs_unmount`] retired takes its slot back, so the table does not fill with dead mounts.
     let idx = match fs.mounts[..count].iter().position(|m| !m.active && trim_nul(&m.path) == path) {
         Some(i) => i,
         None if count >= MAX_MOUNTS => return Err(()),
@@ -162,10 +135,8 @@ fn vfs_mount_inner(
     Ok(())
 }
 
-/// What the inodes of a retired mount are served by ([`vfs_unmount`]):
-/// nothing. Every call fails, and a read or write of a descriptor on it
-/// returns an error rather than an end of file. Not zero-sized, so its
-/// address is its own.
+/// Backend of a retired mount. Calls fail. A read or write is an error, not end of file.
+/// Not zero-sized, so its address is its own.
 struct GoneFs { _not_zero_sized: u8 }
 static GONE_FS: GoneFs = GoneFs { _not_zero_sized: 0 };
 /// [`FileSystem::fs_type`] of [`GONE_FS`]: no backend's.
@@ -184,22 +155,12 @@ impl FileSystem for GoneFs {
     fn write_at(&self, _key: &InodeKey, _offset: u64, _src: &[u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
 }
 
-/// Is `b` the backend of a retired mount?
 pub(super) fn is_gone(b: &dyn FileSystem) -> bool {
     b.fs_type() == FS_TYPE_GONE
 }
 
-/// Retire the mount at `path`: a removable volume that went away (a USB stick
-/// pulled out) or one being ejected. The path names nothing from now on, and
-/// every inode the mount's backend serves (an open descriptor, a proxy) is
-/// handed to [`GONE_FS`], so its reads and writes fail. They must not reach
-/// the backend again: a path-keyed backend would answer them from whatever
-/// medium is mounted next. Then the page cache drops the backend's pages:
-/// with `writeback` (an orderly eject) its dirty ones are written to the
-/// backend first, after the retirement, so no write can dirty another page
-/// behind it; without (the medium is gone) they are lost. `Err` when no
-/// backend is mounted at `path`, or the write-back failed (the mount is
-/// retired either way).
+/// Retire the mount at `path`. Its inodes go to [`GONE_FS`], so a path-keyed backend cannot answer them from the next medium.
+/// Dirty pages are written first when `writeback` is set, after the retirement. `Err` if nothing is mounted there or the write-back failed. The mount is retired either way.
 pub fn vfs_unmount(path: &[u8], writeback: bool) -> Result<(), ()> {
     let backend = {
         let mut fs = FS.lock();
@@ -220,32 +181,27 @@ pub fn vfs_unmount(path: &[u8], writeback: bool) -> Result<(), ()> {
     r
 }
 
-/// The same backend: the one value, and the same tag (the page cache's test).
+/// Same value and same tag.
 pub(super) fn same_backend(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
     core::ptr::addr_eq(a as *const dyn FileSystem, b as *const dyn FileSystem) && a.fs_type() == b.fs_type()
 }
 
-/// [`FileSystem::content_stamp`] of the file at `path`, through the same
-/// mount match an open uses. `None` for a backend with no stamps.
+/// [`FileSystem::content_stamp`] of `path`, through the mount an open uses. `None` when the backend has no stamps.
 pub fn vfs_content_stamp(path: &[u8]) -> Option<ContentStamp> {
     if cfg!(feature = "content-stamp-off-canary") { return None; }
     let mut moved = [0u8; OVERLAY_PATH_MAX];
     let path = overlaid(path, &mut moved);
     let (backend, sub) = backend_for_path(path)?;
     let key = backend.key_for(sub)?;
-    // A stamp names the bytes on the backend: dirty pages go there first, or
-    // an image digest cached under the stamp would outlive its bytes.
+    // A stamp names the bytes on the backend. Dirty pages go there first, or a cached digest would outlive them.
     page_cache_flush_file(backend, &key).ok()?;
     backend.content_stamp(&key)
 }
 
-// ─── The root overlay: a system set's files under their root names ──────────
-
-/// The longest set directory the overlay takes (`/fat/PKG/SYS_B` is 14).
+/// Longest set directory the overlay takes (`/fat/PKG/SYS_B` is 14).
 pub const OVERLAY_DIR_MAX: usize = 32;
 /// The longest name the overlay takes: an 8.3 name.
 pub const OVERLAY_NAME_MAX: usize = 12;
-/// How many names the overlay takes.
 pub const OVERLAY_NAMES_MAX: usize = 32;
 /// Where the overlay applies: a file directly under `/fat`.
 const OVERLAY_ROOT: &[u8] = b"/fat/";
@@ -264,23 +220,11 @@ static OVERLAY: SpinLock<Overlay> = SpinLock::new(Overlay {
     names: [[0; OVERLAY_NAME_MAX]; OVERLAY_NAMES_MAX],
     count: 0,
 });
-/// Whether `OVERLAY` names anything: the whole cost of the overlay on a boot
-/// that has none is this load.
+/// Whether `OVERLAY` names anything. A boot with none pays this load and nothing else.
 static OVERLAY_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Make the files of a system set (an atomic whole-system update, `azos_ota`)
-/// the ones the root of the FAT volume names: from now on `/fat/<NAME>` opens,
-/// stats and stamps `<dir>/<NAME>` for every `NAME` in `names`, and every other
-/// path is what it was. Reads, stats and stamps are the set's, so the image the
-/// shell starts, the topology the boot reads and the configuration it loads are
-/// the set's, and the files of the previous system, still at the root, are not
-/// seen; an open that may write is not redirected, so a write to a root name can
-/// never rewrite a file the set signed. Names are compared as FAT does: by
-/// 8.3 key, so case and a trailing dot do not tell two names apart.
-///
-/// Called once, by the boot, after the volume is mounted and before any file of
-/// the set is read; no names switches the overlay off. Returns `false`, and
-/// changes nothing, when the directory or the names do not fit.
+/// Serve `/fat/<NAME>` reads, stats and stamps from `<dir>/<NAME>`. An open that may write is not redirected, so it cannot rewrite a signed file.
+/// Names match as an 8.3 key. No names turns the overlay off. `false`, and no change, when the directory or a name does not fit.
 pub fn vfs_set_root_overlay<'a>(dir: &[u8], names: impl Iterator<Item = &'a [u8]>) -> bool {
     let mut next = Overlay {
         dir: [0; OVERLAY_DIR_MAX],
@@ -308,21 +252,19 @@ pub fn vfs_set_root_overlay<'a>(dir: &[u8], names: impl Iterator<Item = &'a [u8]
     true
 }
 
-/// `path` with the overlay applied: the set's file when it is `/fat/<NAME>` for
-/// a `NAME` the set carries, `path` itself otherwise. Rewritten into `buf`.
+/// `path` with the overlay applied, rewritten into `buf`. Anything but a carried `/fat/<NAME>` is unchanged.
 pub(super) fn overlaid<'a>(path: &'a [u8], buf: &'a mut [u8; OVERLAY_PATH_MAX]) -> &'a [u8] {
     if !OVERLAY_ON.load(core::sync::atomic::Ordering::Acquire) {
         return path;
     }
     let trimmed = trim_nul(path);
     let Some(name) = trimmed.strip_prefix(OVERLAY_ROOT) else { return path };
-    // Doubled slashes name the same root file.
+    // Doubled slashes name the same file.
     let name = &name[name.iter().position(|&b| b != b'/').unwrap_or(name.len())..];
     if name.is_empty() || name.contains(&b'/') {
         return path;
     }
-    // FAT names a file by its 8.3 key, so two spellings of one key (a trailing
-    // dot, another case) are one file: the set's own spelling is the target.
+    // FAT names a file by its 8.3 key, so case and a trailing dot are the same file. The set's spelling is the target.
     let key = crate::fat32::component_to_83(name);
     let o = OVERLAY.lock();
     let carried = o.names[..o.count].iter().find_map(|n| {
@@ -345,29 +287,17 @@ pub(super) fn overlaid<'a>(path: &'a [u8], buf: &'a mut [u8; OVERLAY_PATH_MAX]) 
     &buf[..o.dir_len + 1 + set_name.len()]
 }
 
-/// The mounted backend serving `path` (the one a write of it lands on), or
-/// [`GONE_FS`] when no mount does: a backend whose every call fails, so a
-/// caller that syncs it is told so.
+/// Backend a write of `path` lands on, or [`GONE_FS`] when no mount does.
 pub fn vfs_backend(path: &[u8]) -> &'static dyn FileSystem {
     backend_for_path(path).map_or(&GONE_FS, |(b, _)| b)
 }
 
-/// Find the mounted backend serving `path`, and the backend's own name for the
-/// file: `path` with the mount prefix and its slash removed.
-///
-/// One function where there were two identical copies of the same scan, one
-/// inside the open path and one inside the create path — with the FAT32 tag
-/// hard-coded in both.
+/// Backend for `path`, and the path with the mount prefix removed.
 pub(super) fn backend_for_path(path: &[u8]) -> Option<(&'static dyn FileSystem, &[u8])> {
     let path = trim_nul(path);
 
-    // Scanned in place under the lock: the loop only compares
-    // paths and never calls into a backend, and copying the whole mount
-    // table out first was most of what matching a mount cost. The result
-    // borrows `path` and a `'static` backend, never the table.
-    //
-    // The longest mount prefix wins; `/` matches every absolute path, so it
-    // answers only when no other mount does.
+    // Compared under the lock. The loop never calls a backend, and the result borrows `path`, not the table.
+    // The longest prefix wins. `/` matches every absolute path, so it answers only when nothing else does.
     let fs = FS.lock();
     let mut best: Option<(&'static dyn FileSystem, usize, usize)> = None;
     for i in 0..fs.mount_count.min(MAX_MOUNTS) {
@@ -391,10 +321,8 @@ pub(super) fn backend_for_path(path: &[u8]) -> Option<(&'static dyn FileSystem, 
     })
 }
 
-/// Where the mount `mp` ends in `path`, `None` when `path` is not under it.
-/// Compared component by component with empty ones skipped, as the tree
-/// check does (`azos_caps::file_cap`): `//tmp/x` is under `/tmp`, `/tmpx` is
-/// not. `/` is under no component, so it ends at 0 for any absolute path.
+/// Where `mp` ends in `path`. Empty components are skipped: `//tmp/x` is under `/tmp`, `/tmpx` is not.
+/// `/` has no component, so it ends at 0 for any absolute path.
 fn mount_end(path: &[u8], mp: &[u8]) -> Option<usize> {
     if path.first() != Some(&b'/') { return None; }
     let mut at = 0;
@@ -407,18 +335,13 @@ fn mount_end(path: &[u8], mp: &[u8]) -> Option<usize> {
     Some(at)
 }
 
-/// Try to open a file from a mounted backend as a proxy inode.
-///
-/// Creates a temporary inode with the file content loaded from the backend;
-/// it is freed when its last descriptor closes.
+/// Open `path` as a proxy inode with the file loaded in. Freed on the last close.
 pub(super) fn try_backend_open(path: &[u8], floor: usize) -> u32 {
     let (backend, sub) = match backend_for_path(path) {
         Some(v) => v,
         None    => return NO_IDX,
     };
 
-    // The backend's naming rules — 8.3 conversion, path depth — used to be
-    // open-coded here. They are now the backend's own business.
     let key = match backend.key_for_beneath(sub, floor) {
         Some(k) => k,
         None    => return NO_IDX,
@@ -433,25 +356,14 @@ pub(super) fn try_backend_open(path: &[u8], floor: usize) -> u32 {
     crate::census::add(crate::census::STAT, t_stat, t_alloc);
     let file_size = st.size;
 
-    // The size comes from the backend's directory entry, which for FAT32 is
-    // attacker-writable (the volume is on a removable card), and
-    // it reaches `alloc_raw` below with nothing between. A single ring-3
-    // `open("/fat/NAME.EXT")` on an entry claiming ~4 GiB asked the kernel
-    // heap for ~4 GiB — the allocator returns null and the open fails, so it
-    // is not a reset, but every other subsystem's allocations fail while it is
-    // attempted. Refusing an impossible size costs one comparison.
-    //
-    // The bound is the proxy-inode cap, not a filesystem limit: a larger file
-    // is simply not loadable through this whole-file proxy path, which is what
-    // `MAX_FAT32_PROXY_BYTES`'s own doc says. It stays on this side of the
-    // seam because it bounds the VFS's allocation, not the backend's file.
+    // The size comes from the directory entry. On FAT32 that entry is attacker-writable and reaches `alloc_raw` with nothing between.
+    // The cap bounds this allocation, not the file. A larger file is not loaded through the proxy.
     if file_size > MAX_FAT32_PROXY_BYTES as u64 {
         return NO_IDX;
     }
-    // Fits: the ceiling is 8 MiB.
     let file_size = file_size as u32;
 
-    // Tagged with the backing filesystem so writes are flushed to it on close.
+    // The backing filesystem is what close flushes the writes to.
     let inode_idx = inode_alloc(InodeBacking {
         fs: Some(backend), dirty: false, key, streaming: false, size: 0,
         ro_stream: false, handle: 0,
@@ -474,13 +386,7 @@ pub(super) fn try_backend_open(path: &[u8], floor: usize) -> u32 {
     inode_idx
 }
 
-/// Does a mounted backend already hold a file at `path`?
-///
-/// One directory scan, and the only thing that separates "there is no such
-/// file" from "there is one, and the proxy could not load it" — a distinction
-/// [`vfs_open`]'s `O_CREAT|O_APPEND` path has to make before it is allowed to
-/// create anything. Deliberately does NOT allocate: it is called on the paths
-/// where the allocation is what failed.
+/// Whether a backend already holds `path`. One stat, no allocation, so a failed proxy load is not mistaken for a missing file.
 pub(super) fn backend_file_exists(path: &[u8], floor: usize) -> bool {
     match backend_for_path(path) {
         Some((backend, sub)) => {
@@ -490,26 +396,14 @@ pub(super) fn backend_file_exists(path: &[u8], floor: usize) -> bool {
     }
 }
 
-/// The size of the file at `path` under a mounted backend, or `None` if it
-/// does not exist (or the path is not under any mount).
-///
-/// The other half of [`backend_file_exists`]'s reason to exist: a caller that
-/// needs a SIZE, not a boolean, and must not pay for [`try_backend_open`]'s
-/// whole-file proxy load to get it. `FileSystem::stat` is one directory scan
-/// with no allocation — `crates/fs/src/crash_log.rs` calls this on every
-/// panic to decide whether `/fat/CRASH.LOG` needs to rotate before an
-/// `O_APPEND` open would load the file it is about to decide NOT to load.
+/// Size of `path`, or `None` if it is missing or under no mount. One stat, no proxy load.
 pub fn vfs_file_size(path: &[u8]) -> Option<u64> {
     let (backend, sub) = backend_for_path(path)?;
     let key = backend.key_for(sub)?;
     backend.stat(&key).ok().map(|st| st.size)
 }
 
-/// Try to create a new empty backend-backed proxy inode for a file under a
-/// mounted backend.  Used by `vfs_open` when `O_CREAT` is set.
-///
-/// Returns `Some(inode_idx)` if the path falls under a mounted backend and
-/// that backend can name the file; `None` otherwise.
+/// Empty proxy inode for a file a mounted backend can name. `None` otherwise.
 pub(super) fn try_backend_create(path: &[u8], floor: usize) -> Option<u32> {
     let (backend, sub) = backend_for_path(path)?;
     let key = backend.key_for_beneath(sub, floor)?;
@@ -522,13 +416,8 @@ pub(super) fn try_backend_create(path: &[u8], floor: usize) -> Option<u32> {
     Some(inode_idx)
 }
 
-/// Open `path` on a [`FileSystem::streaming`] backend: an inode that holds no
-/// data, whose reads and writes go to the backend at the descriptor's offset.
-/// Nothing is loaded on open and nothing is rewritten on
-/// close — the property the proxy path cannot have.
-///
-/// `None` when `path` is not under a streaming backend (the caller goes on
-/// to the proxy path); `Some(NO_IDX)` when it is and the open failed.
+/// Open on a [`FileSystem::streaming`] backend. The inode holds no data. Reads and writes hit the backend at the descriptor's offset.
+/// `None` when the backend does not stream. `Some(NO_IDX)` when the open failed.
 pub(super) fn try_backend_stream_open_at(
     (backend, sub): (&'static dyn FileSystem, &[u8]),
     flags: u32,
@@ -548,7 +437,7 @@ pub(super) fn try_backend_stream_open_at(
         None => {
             if flags & O_CREAT == 0 { return Some(NO_IDX); }
             if backend.create(&key).is_err() { return Some(NO_IDX); }
-            // The file is there now, under the key it keeps.
+            // The file exists now, under the key it keeps.
             key = match backend.key_for_beneath(sub, floor) {
                 Some(k) => k,
                 None => return Some(NO_IDX),
@@ -561,10 +450,9 @@ pub(super) fn try_backend_stream_open_at(
         Err(_) => return Some(NO_IDX),
     };
     let size = if flags & O_TRUNC != 0 && size != 0 {
-        // An open that truncates a file is a cut to zero like `vfs_truncate`'s.
+        // Truncating the open cuts the file to zero.
         if delete_ok(backend, DeleteOp::Truncate).is_err() { return Some(NO_IDX); }
-        // The truncated bytes are not the file's: their dirty pages are not
-        // written back over what is written next.
+        // Those bytes are not the file. Their dirty pages must not be written back over what is written next.
         page_cache_drop(backend, Some(&key), 0);
         if backend.truncate(&key, 0).is_err() { return Some(NO_IDX); }
         0
@@ -578,11 +466,8 @@ pub(super) fn try_backend_stream_open_at(
     Some(idx)
 }
 
-/// A read-only open on a [`FileSystem::stream_reads`] backend: an
-/// inode that holds no data and serves reads in place, so `open` + `read 64 B`
-/// costs the directory lookup and the bytes read, not a load of the whole
-/// file into the heap. `None` (the proxy path, as before) for any flag that
-/// may write, a directory, or a name the backend does not have.
+/// Read-only open on a [`FileSystem::stream_reads`] backend. The inode holds no bytes, so a short read does not load the file.
+/// `None` for a flag that may write, a directory, or a name the backend does not have.
 fn try_backend_ro_stream_open(backend: &'static dyn FileSystem, sub: &[u8], flags: u32, floor: usize) -> Option<u32> {
     if cfg!(feature = "ro-stream-off-canary") { return None; }
     if flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND) != 0 || !backend.stream_reads() {

@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The egress gate (`net_egress` of the effect gate): a socket owned by a task
-//! asks it at its first packet to a destination that is not this node, by
-//! `connect`, or by an unconnected `sendto` once per destination. The hook
-//! here records what it was asked and answers as told; the effect gate behind
-//! it (the Domain's `egress` row, the receipt) is tested in `actuation-tests`.
-//!
 //! **Canary.** `--features envelope-egress-canary` (the gate is never asked):
 //! the `*_is_refused` rows go red, and the datagram they assert never left is
 //! on the wire.
@@ -23,9 +17,7 @@ const PRIVATE: [u8; 4] = [10, 0, 0, 9];
 const LINK: [u8; 4] = [169, 254, 7, 7];
 const MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
 
-/// (owner, class, dest word, port) of every question.
 static ASKED: Mutex<Vec<(u32, u8, u32, u16)>> = Mutex::new(Vec::new());
-/// The classes the model Domain's row lets out (`DestClass::permitted(level)`).
 static LEVEL: Mutex<u8> = Mutex::new(0);
 
 fn gate(owner: u32, class: DestClass, dest: u32, port: u16) -> bool {
@@ -64,9 +56,7 @@ fn begin(level: u8) -> Session {
     }
     igmp::clear();
     wire::reset();
-    // A send to an off-link address waits for its gateway's MAC in the stack's
-    // four-slot ARP queue, and nothing here answers: left over from earlier
-    // tests it is full, and the next send answers -1.
+    // An off-link send waits in the four-slot ARP queue. Nothing here answers, so a queue left full makes the next send return -1.
     ip::arp_txq_reset_for_test();
     azos_drv_irqchip::clint::set_test_time(520_000);
     for ip in [PUBLIC, PRIVATE, LINK] {
@@ -104,8 +94,6 @@ fn datagrams_to(dst: [u8; 4]) -> usize {
     wire::sent().iter().filter(|s| s.dst_ip == dst && s.proto == crate::ip::IP_PROTO_UDP).count()
 }
 
-/// An unconnected `sendto` to a destination the row does not reach answers
-/// `Denied` and puts nothing on the wire; one it reaches goes out.
 /// **Canary.** `envelope-egress-canary`: the datagram goes out, red.
 #[test]
 fn a_sendto_past_the_rows_reach_is_refused_and_nothing_leaves() {
@@ -120,13 +108,9 @@ fn a_sendto_past_the_rows_reach_is_refused_and_nothing_leaves() {
     assert_eq!(log[1], (TASK, DestClass::Private as u8, u32::from_be_bytes(PRIVATE), 53));
 }
 
-/// The gate is asked at the first packet to a destination and not again: a
-/// new destination asks, the old one does not, and a refused one asks every
-/// time (nothing was cleared).
 #[test]
 fn the_first_packet_to_a_destination_asks_and_the_next_do_not() {
-    // What the stack does with a datagram after the gate (an ARP rate limit
-    // can refuse a repeat) is not this test's: it counts the questions.
+    // An ARP rate limit can refuse a repeat after the gate, so this counts questions.
     let _s = begin(0);
     let fd = udp_sock(TASK);
     for i in 0..3 {
@@ -152,8 +136,6 @@ fn the_first_packet_to_a_destination_asks_and_the_next_do_not() {
     assert_eq!(asked(), 6);
 }
 
-/// A connected UDP socket was cleared at the connect: its sends ask nothing.
-/// A refused connect connects nothing.
 #[test]
 fn a_connect_asks_once_for_the_peer_and_a_refused_one_connects_nothing() {
     let _s = begin(1);
@@ -170,9 +152,7 @@ fn a_connect_asks_once_for_the_peer_and_a_refused_one_connects_nothing() {
     assert_eq!(datagrams_to(PRIVATE), 4);
 }
 
-/// A TCP connect past the reach sends no SYN; inside it does. Through the
-/// yielding connect the syscall layer uses, which would otherwise wait out the
-/// handshake.
+/// The yielding connect the syscall layer uses. The plain one would wait out the handshake.
 #[test]
 fn a_tcp_connect_past_the_reach_sends_no_syn() {
     let _s = begin(1);
@@ -186,9 +166,7 @@ fn a_tcp_connect_past_the_reach_sends_no_syn() {
     assert!(wire::sent().iter().any(|s| s.dst_ip == PRIVATE && s.proto == wire::IP_PROTO_TCP), "no SYN to the private peer");
 }
 
-/// An IPv6 stream connect is classed by its address; the word the gate records
-/// is the address's last four bytes. (`::1` is classed as the node itself in
-/// `azos_common::envelope`'s tests.)
+/// The word the gate records is the address's last four bytes.
 #[test]
 fn an_ipv6_connect_is_classed_by_its_address() {
     let _s = begin(1);
@@ -205,9 +183,7 @@ fn an_ipv6_connect_is_classed_by_its_address() {
     assert_eq!(ASKED.lock().unwrap()[0], (TASK, DestClass::Public as u8, 1, 443));
 }
 
-/// A task's IPv6 address, as `std` encodes it (the native `SockAddr`),
-/// reaches the IPv6 connect, and an IPv4 one the IPv4 calls. **Canary.** Read
-/// the IPv6 form as an IPv4 address in `WireAddr::from_native`: -1, red.
+/// **Canary.** Read the IPv6 form as an IPv4 address in `WireAddr::from_native`: -1, red.
 #[test]
 fn a_ring3_ipv6_address_reaches_the_ipv6_connect() {
     let _s = begin(1);
@@ -228,8 +204,7 @@ fn a_ring3_ipv6_address_reaches_the_ipv6_connect() {
     assert!(matches!(socket::WireAddr::from_native(&native4), socket::WireAddr::V4(SockAddr { port: 53, addr: PRIVATE, .. })));
 }
 
-/// What is not gated: loopback, a kernel-owned socket (the companion link, OTA,
-/// TFTP belong to no Domain), and a build with no gate installed.
+/// A kernel-owned socket is the companion link, OTA and TFTP, which belong to no Domain.
 #[test]
 fn loopback_the_kernels_own_sockets_and_a_missing_gate_are_not_held() {
     let _s = begin(3); // contained: nothing off the node
@@ -245,9 +220,6 @@ fn loopback_the_kernels_own_sockets_and_a_missing_gate_are_not_held() {
 }
 
 
-/// A destination cleared at one envelope level is asked about again once the
-/// level is tighter; a looser one asks nothing new. A connected UDP socket
-/// and a stream follow the same rule at their sends.
 /// **Canary.** `egress-level-cache-canary`: the cleared destination stays
 /// cleared for the socket's life, red.
 #[test]
@@ -274,8 +246,6 @@ fn a_tighter_envelope_level_asks_the_gate_again() {
     assert_ne!(socket::socket_send(c, b"x"), EGRESS_REFUSED, "and a looser one lets it through again");
 }
 
-/// A connection a peer opens is held to the owner's envelope at `accept`, by
-/// the peer's class: refused, it is closed and `accept` answers `-EACCES`.
 /// **Canary.** `accept-ungated-canary`: the connection is handed over, red.
 #[test]
 fn an_accepted_connection_is_held_to_the_owners_envelope() {
@@ -300,8 +270,7 @@ fn an_accepted_connection_is_held_to_the_owners_envelope() {
     assert!(tcp::TcpHandle::accept(7740).is_none(), "the refused connection is not left to be accepted");
 }
 
-/// An IPv6 datagram socket cleared at one level is asked again when the level
-/// tightens, as an IPv4 one is. **Canary** `egress-level-cache-canary`.
+/// **Canary** `egress-level-cache-canary`.
 #[test]
 fn a_tighter_level_asks_again_for_an_ipv6_peer_too() {
     let _s = begin(0);
@@ -320,9 +289,7 @@ fn a_tighter_level_asks_again_for_an_ipv6_peer_too() {
     assert_eq!(socket::socket_send(fd, b"x"), EGRESS_REFUSED, "v6_level_tightened");
 }
 
-/// A moved socket's clearance was its old owner's envelope: the new owner is
-/// asked at its next packet, to a cleared IPv4 destination and to a connected
-/// IPv6 peer alike. **Canary** `socket-move-keeps-egress-canary`.
+/// **Canary** `socket-move-keeps-egress-canary`.
 #[test]
 fn moved_socket_asks_new_owner() {
     const NEW: u32 = 62;
@@ -355,8 +322,7 @@ fn exempt_everything(_fd: i32) -> bool {
     true
 }
 
-/// The companion link's send is not cut by a level that tightens mid-stream:
-/// the probe the syscall layer installs says so. **Canary**
+/// **Canary**
 /// `egress-exempt-canary`: the probe is ignored, red.
 #[test]
 fn an_exempt_socket_keeps_sending_when_the_level_tightens() {
@@ -370,10 +336,6 @@ fn an_exempt_socket_keeps_sending_when_the_level_tightens() {
     assert_ne!(socket::socket_send(fd, b"x"), EGRESS_REFUSED, "the exempt link was cut");
 }
 
-/// With no egress gate installed a Domain-owned socket's traffic is admitted
-/// (today's behaviour), and an `EnvelopeEgress` admission says once that nothing
-/// was asked: the owner, level `EGRESS_GATE_UNSET`. A second send writes none.
-///
 /// **Canary** `egress-gate-unset-silent-canary`: the admission is silent.
 #[test]
 fn a_domain_sending_with_no_gate_leaves_one_record_that_nothing_was_asked() {
@@ -392,9 +354,6 @@ fn a_domain_sending_with_no_gate_leaves_one_record_that_nothing_was_asked() {
     assert_eq!(got, vec![(azos_decision::Verdict::Admit as u8, TASK, [0, 0, socket::EGRESS_GATE_UNSET])]);
 }
 
-/// The "gate unset" admission is once per socket, not once per boot: two Domains
-/// each send and each leaves a record naming its owner.
-///
 /// **Canary** `egress-gate-unset-global-canary`: the flag is one for the boot, so
 /// only the first Domain's send is recorded.
 #[test]

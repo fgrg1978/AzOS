@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Input reports to evdev events, and the autorepeat USB keyboards lack.
-//!
-//! Keys and buttons of a report are collected into a set and compared with the previous report
-//! of the same ID, so bitmaps, six-key arrays and mixes all give presses and releases. Within a
-//! report modifiers go first, then releases, then presses: Shift and `a` together are `A`, and
-//! Shift up with a key down is `a`. Axes go out as read; `EV_ABS` is scaled to `0..=ABS_MAX`.
+//! Modifiers, then releases, then presses, so Shift and `a` together are `A` and Shift up with a key down is `a`.
 
 use azos_input_wire::event::{ABS_MAX, BTN_MOUSE, EV_ABS, EV_KEY, EV_REL};
 
@@ -122,11 +117,9 @@ impl Decoder {
                         if v < c.lmin || v > c.lmax {
                             continue;
                         }
-                        // Both limits are the device's: as wide as the field.
                         let Ok(usage) = u16::try_from(c.base as i64 + (v as i64 - c.lmin as i64)) else { continue };
                         if is_array_error(usage) {
-                            // The keyboard cannot tell which keys are down: the
-                            // report changes nothing.
+                            // The keyboard cannot tell which keys are down, so the report changes nothing.
                             self.drop_one();
                             return;
                         }
@@ -194,8 +187,7 @@ fn diff(prev: &CodeSet, now: &CodeSet, emit: &mut impl FnMut(u16, u16, u32)) {
     });
 }
 
-/// Typematic for a keyboard that reports on change only: the newest key down repeats after a
-/// delay, at a period, until a key changes. Modifiers and buttons do not repeat.
+/// Typematic for a change-only keyboard: the newest key repeats. Modifiers and buttons do not.
 #[derive(Clone, Copy, Debug)]
 pub struct Repeat {
     code: u16,
@@ -211,7 +203,7 @@ impl Repeat {
         code != 0 && code < BTN_MOUSE && !is_modifier_code(code)
     }
 
-    /// Note an emitted event; `delay_ms` comes before the first repeat of a new key.
+    /// `delay_ms` comes before the first repeat of a new key.
     pub fn observe(&mut self, ty: u16, code: u16, value: u32, now_ms: u64, delay_ms: u64) {
         if ty != EV_KEY {
             return;
@@ -224,8 +216,7 @@ impl Repeat {
         }
     }
 
-    /// The key to repeat now, if one is due; the next one is `period_ms` on
-    /// (from now: a service that ran late repeats once, not in a burst).
+    /// The next repeat is `period_ms` from now, so a late service repeats once, not in a burst.
     pub fn due(&mut self, now_ms: u64, period_ms: u64) -> Option<u16> {
         if self.code != 0 && now_ms >= self.next_ms {
             self.next_ms = now_ms + period_ms;

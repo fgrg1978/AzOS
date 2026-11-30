@@ -27,8 +27,6 @@ fn ids(rig: &Rig, dev: &DevRef) -> (u16, u16) {
     (d.desc.vendor, d.desc.product)
 }
 
-// ---- The hardware bus ----
-
 #[test]
 fn the_hardware_bus_binds_xhci_functions_and_device_tree_nodes_to_the_driver() {
     use azos_hwbus::{natural, Choice, Device, PciId, Policy, Rules, NATIVE};
@@ -51,9 +49,7 @@ fn the_hardware_bus_binds_xhci_functions_and_device_tree_nodes_to_the_driver() {
 #[test]
 fn a_dwc3_is_a_host_only_when_the_device_tree_says_so() {
     use azos_usb::dwc3::{is_host_only, set_host_mode, GCTL, GCTL_PRTCAPDIR_HOST};
-    // `dr_mode = "host"` only. A gadget port (`peripheral`), a dual-role one
-    // (`otg`) and a node without the property (the binding's default is otg)
-    // are not the xHCI driver's.
+    // `dr_mode = "host"` only. A gadget port (`peripheral`), a dual-role one (`otg`), and a node without the property (the binding's default is otg) are not the xHCI driver's.
     assert!(is_host_only(Some(b"host\0")));
     for v in [&b"peripheral\0"[..], b"otg\0", b"", b"hostile\0"] {
         assert!(!is_host_only(Some(v)), "{v:?}");
@@ -77,8 +73,6 @@ fn a_dwc3_is_a_host_only_when_the_device_tree_says_so() {
     set_host_mode(&r);
     assert_eq!(r.0.get(), GCTL_PRTCAPDIR_HOST | 0x0400_0001);
 }
-
-// ---- The controller ----
 
 #[test]
 fn controller_starts_and_runs_a_command() {
@@ -108,8 +102,7 @@ fn event_handler_busy_is_cleared_after_each_drain() {
     for _ in 0..5 {
         x.command(Trb::noop_cmd()).unwrap();
     }
-    // A controller raises an interrupt for an event only while Event Handler
-    // Busy is clear; the driver clears it when it writes the dequeue pointer.
+    // A controller raises an interrupt for an event only while Event Handler Busy is clear. The driver clears it when it writes the dequeue pointer.
     assert_eq!(hw.interrupts() - before, 5, "one interrupt per drained event");
 }
 
@@ -152,8 +145,6 @@ fn scratchpad_count_is_the_split_field() {
     assert_eq!(rig.unwrap().hw.fault(), None, "a scratchpad entry the controller asked for is missing");
 }
 
-// ---- Enumeration ----
-
 #[test]
 fn enumerates_a_device_behind_a_root_port() {
     let mut rig = Rig::new();
@@ -171,7 +162,6 @@ fn enumerates_a_device_behind_a_root_port() {
     assert_eq!(d.manufacturer.as_str(), "SanDisk");
     assert_eq!(d.product.as_str(), "Cruzer Blade");
     assert!(d.bos.unwrap().lpm);
-    // The device was configured.
     assert_eq!(st.borrow().configuration, 1);
     // The slot context the controller got: root port 2, high speed, no route.
     let sc = rig.hw.slot_ctx(slot as usize);
@@ -222,7 +212,6 @@ fn a_device_that_fails_enumeration_frees_its_slot() {
     assert_eq!(rig.usb.devices().count(), 0);
     assert_eq!(rig.hw.enabled_slots(), 0, "the slot of a failed device stays enabled");
     assert_eq!(rig.usb.stats().failed, 1);
-    // The next device is not held back.
     let kb = keyboard();
     rig.hw.attach_root(2, kb.clone());
     rig.settle();
@@ -298,8 +287,7 @@ fn port_changes_that_are_not_a_connection_start_no_enumeration() {
     rig.hw.attach_root(1, st.clone());
     rig.settle();
     let cmds = rig.hw.commands().len();
-    // Link state change (PLC), over-current change (OCC), reset change (PRC)
-    // events: acknowledged, and nothing else happens.
+    // Link state change (PLC), over-current change (OCC), and reset change (PRC): acknowledged, and nothing else happens.
     for bits in [1 << 22, 1 << 20, 1 << 21] {
         rig.hw.poke_port(1, bits);
         rig.settle();
@@ -347,13 +335,10 @@ fn hot_plug_events_wait_for_a_reader_and_keep_their_order() {
         rig.run(2);
     }
     let kinds: Vec<_> = got.iter().map(|e| e.kind).collect();
-    // Whatever was delivered alternates attach, detach, in order.
     assert!(kinds.windows(2).all(|w| w[0] != w[1]), "out of order: {kinds:?}");
     assert_eq!(kinds[0], EventKind::Attached);
     assert_eq!(got.len() as u32 + rig.usb.stats().events_lost, 24);
 }
-
-// ---- Hubs ----
 
 #[test]
 fn full_speed_device_behind_a_high_speed_hub_uses_its_translator() {
@@ -378,7 +363,6 @@ fn full_speed_device_behind_a_high_speed_hub_uses_its_translator() {
     assert_eq!((sc[2] >> 8) & 0xff, 3, "TT port");
     assert_eq!((sc[1] >> 16) & 0xff, 1, "root port");
     assert_eq!(ids(&rig, &kb), (0x046d, 0xc31c));
-    // The hub's ports were powered.
     let powered = h.borrow().hub.as_ref().unwrap().ports.iter().filter(|p| p.powered).count();
     assert_eq!(powered, 4);
 }
@@ -490,7 +474,6 @@ fn unplugging_one_device_from_a_hub_leaves_the_rest() {
     assert_eq!(rig.usb.devices().count(), 2);
     assert!(rig.hw.slot_of(&kb).is_none());
     assert_eq!(ids(&rig, &st), (0x0781, 0x5567));
-    // And the port takes a new device.
     let kb2 = keyboard();
     rig.hw.hub_attach(&h, 1, kb2.clone());
     rig.settle();
@@ -503,8 +486,7 @@ fn a_hub_nested_too_deep_is_refused() {
     let mut parent = hub_device(false, 2, 3, false);
     rig.hw.attach_root(1, parent.clone());
     rig.settle();
-    // Five hubs below the root are the most the route string addresses; the
-    // sixth is refused and the device it carried never appears.
+    // Five hubs below the root are the most the route string addresses. The sixth is refused and the device it carried never appears.
     for _ in 0..5 {
         let next = hub_device(false, 2, 3, false);
         rig.hw.hub_attach(&parent, 1, next.clone());
@@ -518,8 +500,6 @@ fn a_hub_nested_too_deep_is_refused() {
     assert!(rig.hw.slot_of(&st).is_none());
     assert!(rig.usb.stats().failed > before);
 }
-
-// ---- Pipes ----
 
 fn xfer(tag: u32, dir: Dir, buf: u64, len: u32) -> Transfer {
     Transfer { tag, dir, setup: [0; 8], buf, len }
@@ -596,8 +576,7 @@ fn interrupt_in_pipe_round_trip() {
     let slot = rig.slot_of(&kb);
     let claim = Claim(rig.driver(d).attached[0].0);
     let id = rig.usb.open_pipe(claim, 0x81).unwrap();
-    // The controller holds a full speed interrupt IN endpoint: DCI 3, 8-byte
-    // packets, 10 ms (2^6 x 125 us).
+    // The controller holds a full speed interrupt IN endpoint: DCI 3, 8-byte packets, 10 ms (2^6 x 125 us).
     assert_eq!(rig.hw.ep_info(slot as usize, 3), (7, 8, 6, 1));
     let mut end = rig.pipe_end(id);
     let buf = rig.buffer(4096);
@@ -696,7 +675,6 @@ fn a_device_that_sends_too_much_is_a_babble() {
     rig.hw.inject_in(&kb, 1, &[0xaa; 16]);
     rig.service();
     assert_eq!(end.cq.pop().map(|c| c.status), Some(Status::Babble));
-    // The pipe is usable again after the controller's reset of the endpoint.
     assert!(matches!(end.sq.push(xfer(2, Dir::In, buf.bus(), 8)), Push::Pushed));
     rig.service();
     rig.hw.inject_in(&kb, 1, &[1; 8]);
@@ -719,10 +697,7 @@ fn transaction_error_is_reported_as_such() {
 
 #[test]
 fn a_vendor_request_to_the_device_needs_the_claim_on_its_only_interface() {
-    // `control_allowed` itself: a vendor request to the device is the
-    // function's when the claim holds the device's only interface (a USB
-    // Ethernet chip's registers), the core's otherwise; a class request to
-    // the device stays the core's either way.
+    // A vendor request to the device is the function's when the claim holds the device's only interface (a USB Ethernet chip's registers), the core's otherwise. A class request to the device stays the core's either way.
     let vendor_in = Setup { request_type: 0xc0, request: 0xa1, value: 0, index: 0x14, length: 4 };
     let class_dev = Setup { request_type: 0xa0, request: 0x01, value: 0, index: 0, length: 4 };
     let (rig, _, slot, _) = with_stick();
@@ -750,9 +725,7 @@ fn control_requests_are_confined_to_the_claimed_interface() {
         (class_in(0), Status::Ok),
         // The other interface's.
         (class_in(1), Status::Denied),
-        // A device-wide standard request.
         (Setup::set_configuration(0), Status::Denied),
-        // A hub-style class request to the device.
         (Setup::hub_class(true, 0, 0, 1, 4, 3), Status::Denied),
         (Setup::get_descriptor(1, 0, 0, 18), Status::Ok),
     ];
@@ -777,18 +750,14 @@ fn opening_endpoints_outside_the_claim_is_denied() {
     let claim0 = rig.claim(slot, 0);
     // Endpoint 3 belongs to interface 1.
     assert_eq!(rig.usb.open_pipe(claim0, 0x83), Err(OpenError::Denied));
-    // An endpoint the device does not have.
     assert_eq!(rig.usb.open_pipe(claim0, 0x85), Err(OpenError::Denied));
-    // A device-scope claim holds no interface.
     let w = Claim::new(slot, azos_usb::class::WHOLE_DEVICE, claim0.generation());
     assert_eq!(rig.usb.open_pipe(w, 0x81), Err(OpenError::Denied));
-    // An interface nobody took.
     let mut rig2 = Rig::new();
     rig2.hw.attach_root(1, stick());
     rig2.settle();
     let s2 = rig2.usb.devices().next().unwrap().slot;
     assert_eq!(rig2.usb.open_pipe(rig2.claim(s2, 0), 0x81), Err(OpenError::Denied));
-    // The same endpoint twice.
     let _ = rig.usb.open_pipe(claim0, 0x81).unwrap();
     assert_eq!(rig.usb.open_pipe(claim0, 0x81), Err(OpenError::Busy));
 }
@@ -833,7 +802,6 @@ fn closing_a_pipe_drops_its_endpoint_and_it_can_be_reopened() {
     let claim = rig.claim(slot, 0);
     let id = rig.usb.open_pipe(claim, 0x81).unwrap();
     assert_eq!(rig.hw.ep_info(slot as usize, 3).3, 1);
-    // Another claim cannot close it.
     assert!(rig.usb.close_pipe(rig.claim(slot, 1), id).is_err());
     rig.usb.close_pipe(claim, id).unwrap();
     assert_eq!(rig.hw.ep_info(slot as usize, 3).3, 0, "endpoint still configured");
@@ -852,8 +820,7 @@ fn outstanding_transfers_never_exceed_the_ring_depth() {
     let mut end = rig.pipe_end(id);
     let buf = rig.buffer(4096);
     let depth = azos_usb::PIPE_DEPTH;
-    // Fill the submission ring, then keep feeding data: every transfer
-    // completes exactly once and none is lost.
+    // Fill the submission ring, then keep feeding data. Every transfer completes exactly once and none is lost.
     let mut next = 0u32;
     let mut done = Vec::new();
     for _ in 0..4 * depth {
@@ -872,8 +839,6 @@ fn outstanding_transfers_never_exceed_the_ring_depth() {
     assert!(done.windows(2).all(|w| w[1] == w[0] + 1), "out of order: {done:?}");
     assert_eq!(rig.usb.stats().completions_lost, 0);
 }
-
-// ---- The class-driver interface over the wire, and the listing ----
 
 struct Loop<F: Fn(&MsgDesc, &mut MsgDesc) -> azos_idl::Result>(F);
 
@@ -914,7 +879,6 @@ fn the_device_interface_serves_one_claim_over_messages() {
     let e = c.endpoint(0).unwrap().value;
     assert_eq!((e & 0xff, (e >> 8) & 0xff, (e >> 16) & 0xffff), (0x81, 2, 512));
     assert_eq!(c.endpoint(5).unwrap().code, azos_devif::outcome::BAD_ARGUMENT);
-    // Pipes: the other interface's endpoint is refused, ours opens and closes.
     assert_eq!(c.pipe_open(0x83).unwrap().code, azos_devif::outcome::DENIED);
     let p = c.pipe_open(0x81).unwrap();
     assert_eq!(p.code, azos_devif::outcome::OK);
@@ -974,11 +938,7 @@ fn lsusb_listing_is_published_through_the_inspection_tree() {
     assert_eq!(get(&format!("usb/dev{ks}/present")), 0);
 }
 
-// ---- A controller that does not snoop the CPU's caches ----
-
-/// Every ring, context and table the controller reads was cleaned after the
-/// CPU wrote it, and none it writes holds a dirty line (the mock faults
-/// otherwise: `Config::noncoherent`).
+/// Rings, contexts and tables the controller reads are clean, and nothing it writes is a dirty line. `Config::noncoherent` faults otherwise.
 fn noncoherent() -> Config {
     Config { noncoherent: true, ..cfg() }
 }
@@ -1001,8 +961,7 @@ fn a_noncoherent_controller_enumerates_through_a_hub_and_reuses_its_pages() {
     rig.hw.attach_root(1, h.clone());
     rig.settle();
     assert_eq!(rig.hw.fault(), None);
-    // Unplug and replug: the new device's context and rings are arena pages
-    // the last one used, zeroed again by the CPU.
+    // The new device's context and rings are arena pages the last one used, zeroed again by the CPU.
     for round in 0..3 {
         let st = stick();
         rig.hw.hub_attach(&h, 2, st.clone());

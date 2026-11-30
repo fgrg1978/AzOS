@@ -1,21 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Model Context Protocol (revision 2025-06-18) over JSON-RPC: the shapes
-//! a tools server needs.
-//!
-//! * `initialize` / `notifications/initialized`: the handshake. The server
-//!   answers with the protocol version it speaks and the one capability it has,
-//!   `tools`.
-//! * `ping`.
-//! * `tools/list`: [`Tool`]s with a JSON-Schema `inputSchema`, paged by cursor.
-//! * `tools/call`: a tool name and its `arguments`; the answer is a list of
-//!   [`Content`] blocks and an `isError` flag. **A tool that fails is a normal
-//!   result with `isError: true`**; a JSON-RPC error is for the protocol only
-//!   (unknown method, unknown tool, malformed params).
-//!
-//! [`McpRequest::from_rpc`] reads a request into one of these shapes (an
-//! unknown method is the Method-not-found error to send back); each result type
-//! has `to_value`, the `result` of the response.
+//! The Model Context Protocol (revision 2025-06-18) over JSON-RPC: the shapes a tools server needs.
+//! A tool that fails is a normal result with `isError: true`. A JSON-RPC error is for the protocol only (unknown method, unknown tool, malformed params).
 
 use crate::json::Value;
 use crate::jsonrpc::{Notification, Request, RpcError};
@@ -44,8 +30,7 @@ impl Implementation {
     }
 }
 
-/// `initialize` params. The client's capabilities are kept as they came: a
-/// tools server reads none of them.
+/// `initialize` params. The client's capabilities are kept as they came: a tools server reads none of them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InitializeParams {
     pub protocol_version: String,
@@ -53,20 +38,16 @@ pub struct InitializeParams {
     pub client_info: Implementation,
 }
 
-/// The `initialize` result: a tools server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitializeResult {
     pub protocol_version: String,
     pub server_info: Implementation,
     pub instructions: Option<String>,
-    /// `capabilities.tools.listChanged`: the server sends
-    /// `notifications/tools/list_changed`.
+    /// `capabilities.tools.listChanged`: the server sends `notifications/tools/list_changed`.
     pub tools_list_changed: bool,
 }
 
 impl InitializeResult {
-    /// The answer to any `initialize`: the revision we speak (the client
-    /// continues if it can speak it too, and disconnects if it cannot).
     pub fn new(server_info: Implementation, instructions: Option<&str>) -> InitializeResult {
         InitializeResult {
             protocol_version: String::from(PROTOCOL_VERSION),
@@ -95,7 +76,6 @@ impl InitializeResult {
     }
 }
 
-/// A tool the server offers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tool {
     pub name: String,
@@ -130,7 +110,6 @@ pub struct ToolsListParams {
     pub cursor: Option<String>,
 }
 
-/// The `tools/list` result: one page of tools, and where the next starts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolsListResult {
     pub tools: Vec<Tool>,
@@ -150,7 +129,6 @@ impl ToolsListResult {
     }
 }
 
-/// `tools/call` params.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolCallParams {
     pub name: String,
@@ -158,7 +136,6 @@ pub struct ToolCallParams {
     pub arguments: Option<Value>,
 }
 
-/// One block of a tool's output.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
     Text(String),
@@ -183,7 +160,6 @@ impl Content {
     }
 }
 
-/// The `tools/call` result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolCallResult {
     pub content: Vec<Content>,
@@ -216,7 +192,6 @@ impl ToolCallResult {
     }
 }
 
-/// A request a tools server answers.
 #[derive(Clone, Debug, PartialEq)]
 pub enum McpRequest {
     Initialize(InitializeParams),
@@ -233,8 +208,7 @@ fn need_str(p: &Value, key: &str) -> Result<String, RpcError> {
 }
 
 impl McpRequest {
-    /// Read a request. An unknown method is `Err` with Method-not-found, a
-    /// malformed `params` is `Err` with Invalid-params: send it as the response.
+    /// An unknown method is `Err` with Method-not-found, a malformed `params` is `Err` with Invalid-params: send it as the response.
     pub fn from_rpc(r: &Request) -> Result<McpRequest, RpcError> {
         let empty = Value::Object(Vec::new());
         // params may be absent, or an array (never valid for these methods).
@@ -282,8 +256,7 @@ impl McpRequest {
     }
 }
 
-/// Is this the client's `notifications/initialized`: the handshake is over and
-/// requests other than `ping` may follow?
+/// The client's `notifications/initialized`: the handshake is over, and requests other than `ping` may follow.
 pub fn is_initialized(n: &Notification) -> bool {
     n.method == NOTIFY_INITIALIZED
 }

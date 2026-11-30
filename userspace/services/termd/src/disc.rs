@@ -1,62 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The terminal's line discipline: modes, focus, type-ahead, and the typed
-//! events the Terminal interface delivers.
-//!
-//! Pure: no syscalls. The server feeds it the bytes the console produced
-//! ([`Discipline::push`]), asks for the next event ([`Discipline::step`]) and
-//! writes what it wants shown ([`Discipline::take_output`]).
-//! `tests/host/term-tests` pulls this file in with `#[path]`.
-//!
-//! * **Cooked** (the default): bytes go through the line editor
-//!   (`edit.rs`); the event is [`Event::Line`] when Enter completes a line.
-//! * **Raw**: no editing; the event is [`Event::Bytes`] with what was typed.
-//! * **Echo**: what the editor (or, in raw mode, the byte) would show is
-//!   dropped when off. The prompt of [`Discipline::begin_line`] is shown
-//!   either way; it is the client's text, not an echo.
-//! * **The interrupt key (0x03)** is an event: [`Event::Interrupt`] carrying
-//!   the foreground job. The line being edited is cleared and `^C` shown (if
-//!   echo is on). Nothing is signalled. While a job has the focus and the
-//!   terminal is raw, the key is not an event: it is the byte 3, the job's
-//!   like any other (an editor binds it); the system's way back from such a
-//!   job is the secure attention key, which the server takes before the
-//!   discipline sees a byte.
-//! * **Focus** ([`Discipline::set_foreground`]): job 0 is the client. While a
-//!   job has the focus the discipline delivers the client only interrupts;
-//!   every other byte is held (type-ahead, [`HELD_MAX`] bytes) and replayed
-//!   through the mode in force when the focus comes back, unless the job reads
-//!   the terminal itself ([`Discipline::step_job`]): then the bytes are its,
-//!   through the mode in force, and its lines stay out of the history.
-//! * **End of input** (0x04 on an empty line) is [`Event::Eof`], in cooked
-//!   mode only; raw mode passes the byte.
+//! Line discipline for the Terminal interface. Job 0 is the client.
 
 use crate::edit::{Editor, Event as EdEvent, History, LINE_MAX, OUT_MAX};
 
-/// What a job's line editor recalls: nothing. The client's history is the
-/// client's (the `history` op is refused to a job for the same reason).
+/// A job recalls nothing. The client's history is the client's (the `history` op is refused to a job for the same reason).
 static NO_HISTORY: History = History::new();
 
-/// Type-ahead kept, in bytes. A byte that does not fit is dropped.
+/// A byte that does not fit is dropped.
 pub const HELD_MAX: usize = 256;
-/// Most bytes one [`Event::Bytes`] carries.
 pub const RAW_MAX: usize = 48;
-/// Output the discipline can hold between two [`Discipline::take_output`].
 pub const OUTBUF_MAX: usize = OUT_MAX + 16;
 
-/// What [`Discipline::step`] produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A line is complete: [`Discipline::line`].
     Line,
     /// Raw bytes: [`Discipline::raw`], this many of them.
     Bytes(usize),
-    /// The interrupt key, addressed to this foreground job (0 = the client).
+    /// The interrupt key (0x03), for this foreground job (0 = the client). Nothing is signalled.
     Interrupt(u32),
-    /// End of input.
+    /// End of input (0x04 on an empty cooked line). Raw mode passes the byte.
     Eof,
 }
 
-/// The discipline.
 pub struct Discipline {
     ed: Editor,
     hist: History,
@@ -100,12 +67,8 @@ impl Discipline {
         }
     }
 
-    /// Back to what [`Discipline::new`] makes, in place: the next user gets
-    /// none of the last one's history, size or mode (`Service::submit`).
-    /// Assigning `Discipline::new()` built the whole value (about 10 KiB, the
-    /// history) on the caller's stack first, which took the login path past
-    /// termd's 16 KiB stack. Every field is named, so a new one cannot be
-    /// left out.
+    /// In place, so the next user gets none of the last history, size, or mode.
+    /// Assigning `Discipline::new()` built about 10 KiB (the history) on the caller's stack and took the login path past termd's 16 KiB stack. Every field is named, so a new one cannot be left out.
     pub fn reset(&mut self) {
         let Self { ed, hist, raw_mode, echo, cols, rows, fg, held, head, held_n, intr, line, line_len, raw, out, out_len } =
             self;
@@ -120,8 +83,6 @@ impl Discipline {
         out.fill(0);
         *out_len = 0;
     }
-
-    // ── state ───────────────────────────────────────────────────────────────
 
     pub fn size(&self) -> (u16, u16) {
         (self.cols, self.rows)
@@ -152,10 +113,8 @@ impl Discipline {
         self.fg
     }
 
-    /// Move the focus. Leaving the client for a job: the interrupt keys
-    /// already typed (they are in the type-ahead) were typed for that job, so
-    /// they become its interrupts. Returning to the client drops interrupts
-    /// not yet delivered: the job they were for is gone.
+    /// Leaving the client, interrupt keys already in the type-ahead become the job's.
+    /// Returning to the client drops interrupts not yet delivered. The job they were for is gone.
     pub fn set_foreground(&mut self, job: u32) {
         if job != 0 && self.fg == 0 {
             let mut keep = [0u8; HELD_MAX];
@@ -180,7 +139,7 @@ impl Discipline {
         self.ed.set_prompt(p);
     }
 
-    /// Print the prompt and clear the line being edited.
+    /// Show the prompt and clear the line being edited. The prompt is the client's text, not an echo.
     pub fn begin_line(&mut self) {
         self.ed.start();
         let mut tmp = [0u8; OUT_MAX];
@@ -190,9 +149,7 @@ impl Discipline {
         self.show(&tmp[..n]);
     }
 
-    /// Redraw the line being edited: prompt, text, cursor. For a client that
-    /// wrote over it (a finished background job). With echo off the typed
-    /// text must not reappear, so nothing is drawn.
+    /// Redraw after a client wrote over the line (a finished background job). With echo off the typed text must not reappear.
     pub fn redraw(&mut self) {
         if !self.echo {
             return;
@@ -205,12 +162,8 @@ impl Discipline {
         self.show(&tmp[..n]);
     }
 
-    // ── bytes in, events out ────────────────────────────────────────────────
-
-    /// Take typed bytes. While a job has the focus and the terminal is cooked
-    /// the interrupt key is counted (it is delivered first) and the rest
-    /// held; otherwise all of it is held for [`Discipline::step`], the key
-    /// of a raw job's terminal included.
+    /// Hold the bytes for [`Discipline::step`]. A cooked job counts 0x03, and it is delivered first.
+    /// The rest is held, a raw job's 0x03 included, and replayed in the mode in force when read.
     pub fn push(&mut self, bytes: &[u8]) {
         for &b in bytes {
             if b == 0x03 && self.fg != 0 && !self.raw_mode {
@@ -222,7 +175,6 @@ impl Discipline {
         }
     }
 
-    /// Bytes held (type-ahead).
     #[cfg(test)]
     pub fn held(&self) -> usize {
         self.held_n
@@ -242,7 +194,7 @@ impl Discipline {
         (self.held_n > 0).then(|| self.held[self.head])
     }
 
-    /// The next event the held bytes make, or `None` when they make none.
+    /// The client's next event. While a job has the focus, only a pending interrupt.
     pub fn step(&mut self) -> Option<Event> {
         if self.intr > 0 {
             self.intr -= 1;
@@ -255,17 +207,13 @@ impl Discipline {
         self.step_input(true)
     }
 
-    /// Interrupt keys typed for the job with the focus, not yet delivered to
-    /// the client.
+    /// Interrupt keys typed for the focused job, not yet delivered to the client.
     pub fn interrupt_pending(&self) -> bool {
         self.intr > 0
     }
 
-    /// The next event for the job with the focus, which reads the terminal
-    /// itself: what the held bytes make through the mode in force, as the
-    /// client's would. The interrupt key is not the job's (it is counted for
-    /// the client, [`Discipline::push`]), and a job's line is not kept in the
-    /// client's history. `None` with no job in focus.
+    /// The job's next event, through the mode in force. `None` with no job in focus.
+    /// A job's line is not kept in the client's history.
     pub fn step_job(&mut self) -> Option<Event> {
         if self.fg == 0 {
             return None;
@@ -273,8 +221,7 @@ impl Discipline {
         self.step_input(false)
     }
 
-    /// Raw bytes or the editor's next event; `record`: a line goes into the
-    /// history.
+    /// `record`: a finished line goes into the history.
     fn step_input(&mut self, record: bool) -> Option<Event> {
         if self.raw_mode {
             return self.step_raw();
@@ -296,8 +243,7 @@ impl Discipline {
                         let (copy, n) = (self.line, self.line_len);
                         self.hist.push(&copy[..n]);
                     }
-                    // The editor is ready for the next line, which may
-                    // already be held.
+                    // The next line may already be held.
                     self.clear_line();
                     return Some(Event::Line);
                 }
@@ -313,7 +259,6 @@ impl Discipline {
     }
 
     fn step_raw(&mut self) -> Option<Event> {
-        // The client's raw read hears the key; a job's does not (`push`).
         let key = self.fg == 0;
         if key && self.peek() == Some(0x03) {
             self.pop();
@@ -340,7 +285,6 @@ impl Discipline {
         Some(Event::Bytes(n))
     }
 
-    /// Drop the line being edited and its prompt output.
     fn clear_line(&mut self) {
         self.ed.start();
         let _ = self.ed.take_output();
@@ -350,10 +294,7 @@ impl Discipline {
         self.echo_out(b"^C\n");
     }
 
-    // ── what the last event holds ───────────────────────────────────────────
-
-    /// Forget the last line and raw bytes delivered: a job that is lent the
-    /// terminal reads none of what was read before it.
+    /// A job lent the terminal reads none of what was delivered before it.
     pub fn forget_delivered(&mut self) {
         self.line.fill(0);
         self.line_len = 0;
@@ -374,8 +315,6 @@ impl Discipline {
     pub fn history(&self, back: usize) -> Option<&[u8]> {
         self.hist.get(back)
     }
-
-    // ── output ──────────────────────────────────────────────────────────────
 
     fn show(&mut self, b: &[u8]) {
         let n = b.len().min(OUTBUF_MAX - self.out_len);

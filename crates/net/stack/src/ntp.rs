@@ -1,71 +1,54 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! SNTP client (RFC 4330): one UDP exchange, handed to `azos_syscall::clock`.
-//!
-//! The server is the lease's option 42 while the lease names one, else the
-//! address from Kconfig `NTP_SERVER`. Until one of those is set, nothing is sent.
+//! The server is the lease's option 42 while the lease names one, else Kconfig `NTP_SERVER`. Nothing is sent until one of those is set.
 
 use super::udp;
 use core::sync::atomic::{AtomicU32, Ordering};
 use azos_sync::SpinLock;
 
-/// UDP port for NTP.
 const NTP_PORT: u16 = 123;
 
-/// Client source port for NTP queries (ephemeral).
 const NTP_CLIENT_PORT: u16 = 1123;
 
-/// NTP packet size (48 bytes, no authentication).
 const NTP_PKT_SIZE: usize = 48;
 
-/// Offset of the transmit timestamp in an NTP packet (seconds, big-endian u32).
 const NTP_TRANSMIT_TS_OFFSET: usize = 40;
 
-/// Offset of the receive timestamp (T2) in an NTP packet (RFC 5905 §7.3).
+/// Receive timestamp, T2 (RFC 5905 §7.3).
 const NTP_RECEIVE_TS_OFFSET: usize = 32;
 
-/// Offset of the originate timestamp in an NTP packet (RFC 5905 §7.3).
-/// A server copies the client's transmit timestamp verbatim into this field,
-/// which is what makes it usable as an anti-spoofing nonce.
+/// Originate timestamp (RFC 5905 §7.3). The server copies our transmit timestamp here, which makes it a nonce.
 const NTP_ORIGINATE_TS_OFFSET: usize = 24;
 
-/// Length of an NTP timestamp (32-bit seconds + 32-bit fraction).
 const NTP_TS_LEN: usize = 8;
 
-/// Offset of the stratum byte.
 const NTP_STRATUM_OFFSET: usize = 1;
 
-/// FNV-1a constants for the transmit-timestamp nonce mixer.
+/// FNV-1a for the transmit-timestamp nonce.
 const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME:        u64 = 0x0000_0100_0000_01B3;
 
-/// NTP era offset: seconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
+/// Seconds between the NTP epoch (1900-01-01) and the Unix epoch (1970-01-01).
 const NTP_UNIX_EPOCH_OFFSET: u32 = 2_208_988_800;
 
-/// Earliest era-0 NTP timestamp we will accept: 2020-01-01 (Unix 1_577_836_800).
-/// No build of this kernel predates it, so an earlier "current time" is
-/// never legitimate. Era 0 only: every era-1 second is 2036 or later.
+/// Earliest era-0 stamp accepted: 2020-01-01 (Unix 1_577_836_800). No build predates it.
+/// Era 0 only. Every era-1 second is 2036 or later.
 const NTP_MIN_PLAUSIBLE_SEC: u32 = NTP_UNIX_EPOCH_OFFSET + 1_577_836_800;
 
 /// Bit 0 (the most significant bit) of the Transmit Timestamp seconds.
-/// RFC 4330 §3: set, the time is in 1968-2036, reckoned from 1900-01-01
-/// (era 0); clear, it is in 2036-2104, reckoned from 2036-02-07T06:28:16Z
-/// (era 1).
+/// RFC 4330 §3: set, the time is in 1968-2036, reckoned from 1900-01-01 (era 0). Clear, it is in 2036-2104, reckoned from 2036-02-07T06:28:16Z (era 1).
 const NTP_ERA0_BIT: u32 = 0x8000_0000;
 
 /// LI=0 (no leap), VN=4 (NTPv4), Mode=3 (client): byte 0 = 0b00_100_011.
 const NTP_FLAGS_CLIENT: u8 = 0b00_100_011;
 
-/// Timeout for the first NTP response poll, in seconds.
 const NTP_TIMEOUT_SECS: u64 = 2;
 
-/// Maximum retry attempts before giving up.
 const NTP_MAX_RETRIES: u32 = 3;
 
-/// Backoff multiplier between retries (ticks added per retry).
 const NTP_RETRY_BACKOFF_SECS: u64 = 1;
 
-/// Poll timeout of attempt `attempt` at a tick rate of `freq`.
 pub(crate) fn poll_timeout_ticks(freq: u64, attempt: u32) -> u64 {
     if cfg!(feature = "ntp-fixed-timeout-canary") {
         return 20_000_000 + attempt as u64 * NTP_RETRY_BACKOFF_SECS * freq;
@@ -74,31 +57,21 @@ pub(crate) fn poll_timeout_ticks(freq: u64, attempt: u32) -> u64 {
 }
 
 struct NtpState {
-    /// The server the configuration names (`set_ntp_server`).
     configured: Option<[u8; 4]>,
-    /// The server the lease names (`set_leased_server`); it wins.
+    /// The server the lease names. It wins over `configured`.
     leased: Option<[u8; 4]>,
-    /// Unix timestamp (seconds) at last successful sync.
+    /// Unix seconds at the last successful sync.
     synced_unix_sec: u32,
-    /// CLINT ticks at last successful sync.
     synced_clint_ticks: u64,
-    /// Whether we have a valid sync.
     valid: bool,
-    /// Syncs that succeeded since boot.
     exchanges: u32,
-    /// Syncs that gave up after every attempt since boot.
     failures: u32,
-    /// Pending response flag (set by handle_response).
     response_ready: bool,
-    /// Last received NTP packet.
     response_buf: [u8; NTP_PKT_SIZE],
-    /// True only while a request is outstanding.  A response arriving outside
-    /// that window is not an answer to anything and is discarded.
+    /// Set only while a request is outstanding. A response outside that window is discarded.
     awaiting: bool,
-    /// Nonce in the request's transmit timestamp. RFC 4330 §5: the server
-    /// echoes it as the originate timestamp, so a reply that lacks it did not
-    /// see this request. An all-zero transmit timestamp would make that check
-    /// impossible.
+    /// Nonce in the request's transmit timestamp. The server echoes it as the originate timestamp (RFC 4330 §5).
+    /// An all-zero transmit timestamp would make that check impossible.
     tx_nonce: [u8; NTP_TS_LEN],
 }
 
@@ -120,19 +93,11 @@ impl NtpState {
     }
 }
 
-/// Per-boot request counter — keeps two nonces minted in the same tick apart.
+/// Per-boot counter so two nonces minted in the same tick differ.
 static NONCE_SEQ: AtomicU32 = AtomicU32::new(0);
 
-/// Mint the 64-bit transmit-timestamp nonce for one request.
-///
-/// From the kernel entropy pool when a seeded source is installed.  Otherwise,
-/// entropy honesty as in `dhcp::counter_xid`: **counters, not a TRNG.**
-/// The value then mixes `rdcycle`, CLINT `mtime` and a per-boot counter through
-/// FNV-1a plus an avalanche.  It is not cryptographic randomness, but it is
-/// not recoverable from the binary, which is the bar blind off-path forgery
-/// has to clear.  Combined with the source-address pin in `handle_response`,
-/// an attacker must both be able to reach us from the server's address and
-/// guess 64 bits.
+/// Transmit-timestamp nonce. The entropy pool when seeded, otherwise counters through FNV-1a, not a TRNG.
+/// With the source-address pin, a blind off-path forgery has to guess 64 bits.
 fn new_tx_nonce() -> [u8; NTP_TS_LEN] {
     let mut pool = [0u8; NTP_TS_LEN];
     if crate::net_random_fill(&mut pool) {
@@ -142,8 +107,7 @@ fn new_tx_nonce() -> [u8; NTP_TS_LEN] {
     let mtime  = azos_time::now();
     let seq    = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
 
-    // Explicitly wrapping throughout: release builds run with
-    // `overflow-checks = true` and a panic here is a full board reset.
+    // Wrapping throughout. Release builds keep overflow checks, and a panic here resets the board.
     let mut h = FNV_OFFSET_BASIS;
     for b in cycles.to_le_bytes().iter()
         .chain(mtime.to_le_bytes().iter())
@@ -162,29 +126,22 @@ fn new_tx_nonce() -> [u8; NTP_TS_LEN] {
 
 static NTP: SpinLock<NtpState> = SpinLock::new(NtpState::new());
 
-/// One completed request/reply pair, the four timestamps of RFC 5905 §8: the
-/// client's transmit (T1) and receive (T4) on the monotonic clock, the
-/// server's receive (T2) and transmit (T3) as Unix nanoseconds.
+/// One exchange, the four timestamps of RFC 5905 §8. T1 and T4 are monotonic. T2 and T3 are Unix nanoseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exchange {
     /// Monotonic nanoseconds when the request was sent (T1).
     pub t1_mono_ns: u64,
     /// Monotonic nanoseconds when the reply was taken (T4).
     pub t4_mono_ns: u64,
-    /// The server's clock when it received the request (T2), Unix ns.
+    /// Server clock when it received the request (T2), Unix ns.
     pub t2_unix_ns: u64,
-    /// The server's clock when it sent the reply (T3), Unix ns.
+    /// Server clock when it sent the reply (T3), Unix ns.
     pub t3_unix_ns: u64,
 }
 
 impl Exchange {
-    /// `(offset_ns, delay_ns)` of the exchange against a wall clock that reads
-    /// the monotonic clock plus `real_offset_ns` (the real offset the vDSO
-    /// publishes). The offset is the server's time minus ours, positive when
-    /// we are behind: `((T2 - T1) + (T3 - T4)) / 2`. The delay is the round
-    /// trip less the server's holding time, `(T4 - T1) - (T3 - T2)`, never
-    /// negative (a server whose two stamps are not ordered, or a clock that
-    /// stepped under the exchange, has no negative travel time).
+    /// `(offset_ns, delay_ns)` against monotonic time plus `real_offset_ns`. Offset is `((T2 - T1) + (T3 - T4)) / 2`.
+    /// Delay is `(T4 - T1) - (T3 - T2)`, never negative.
     pub fn measure(&self, real_offset_ns: u64) -> (i64, u64) {
         let real = real_offset_ns as i128;
         let t1 = self.t1_mono_ns as i128 + real;
@@ -197,61 +154,47 @@ impl Exchange {
 }
 
 azos_common::ro_hook! {
-    /// Where a successful sync delivers its [`Exchange`]: the kernel installs the
-    /// clock discipline's feed (this crate has no view of the vDSO page, of the
-    /// discipline or of the topology's leap table).
+    /// Where a successful sync delivers its [`Exchange`]. This crate has no view of the vDSO page or the leap table.
     static EXCHANGE_SINK: fn(&Exchange);
 }
-/// Install the sink [`ntp_sync_with_yield`] calls after each sync. Called
-/// once at boot.
 pub fn set_exchange_sink(f: fn(&Exchange)) {
     EXCHANGE_SINK.set(f);
 }
 
-/// An NTP timestamp (seconds and 2^-32 fractions, big-endian) as one number.
+/// Seconds and 2^-32 fractions, big-endian, as one number.
 fn ntp_ts(buf: &[u8; NTP_PKT_SIZE], at: usize) -> u64 {
     let mut b = [0u8; NTP_TS_LEN];
     b.copy_from_slice(&buf[at..at + NTP_TS_LEN]);
     u64::from_be_bytes(b)
 }
 
-/// Set the NTP server the configuration names: the kernel's NTP client task
-/// calls this with the address of Kconfig `NTP_SERVER`. A server the lease
-/// names ([`set_leased_server`]) is preferred while there is one.
+/// Server named by Kconfig `NTP_SERVER`. A lease server ([`set_leased_server`]) wins while one is set.
 pub fn set_ntp_server(ip: [u8; 4]) {
     NTP.lock().configured = Some(ip);
 }
 
-/// Set the NTP server the lease names (DHCP option 42), or `None` when the
-/// lease names none: the configured one is used again.
+/// Server from DHCP option 42, or `None` to use the configured one again.
 pub fn set_leased_server(ip: Option<[u8; 4]>) {
     NTP.lock().leased = ip;
 }
 
-/// The server the lease names, if it names one.
 pub fn leased_server() -> Option<[u8; 4]> {
     NTP.lock().leased
 }
 
-/// The NTP server in use, if any: the lease's, else the configured one.
 pub fn get_ntp_server() -> Option<[u8; 4]> {
     let n = NTP.lock();
     n.leased.or(n.configured)
 }
 
-/// Seconds the NTP client task waits after its first failed exchange.
 pub const RETRY_FIRST_S: u64 = 16;
 
-/// How long the client task waits after a failed exchange when the failure
-/// before it waited `last_s`: twice as long, up to `interval_s` (the poll
-/// period of a synchronised client).
+/// Wait after a failure that last waited `last_s`: twice as long, at most `interval_s`.
 pub fn retry_after_s(last_s: u64, interval_s: u64) -> u64 {
     last_s.saturating_mul(2).min(interval_s)
 }
 
-/// `a.b.c.d` as four octets: decimal, 0..=255 each, no sign, no leading or
-/// trailing text. `None` for anything else, so a name is never taken for an
-/// address.
+/// `a.b.c.d` as four decimal octets, 0..=255, nothing else. A name is not an address.
 pub fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
     let mut out = [0u8; 4];
     let mut parts = text.split('.');
@@ -265,31 +208,23 @@ pub fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
     parts.next().is_none().then_some(out)
 }
 
-/// Forget the server and the counters. For host tests that must start from a
-/// client nobody has configured.
 #[cfg(not(target_os = "none"))]
 pub fn reset_for_tests() {
     *NTP.lock() = NtpState::new();
 }
 
-/// How the client stands, for the `Net` interface's `ntp_status` op.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Status {
-    /// The server in use; none until one is configured.
     pub server: Option<[u8; 4]>,
-    /// An exchange has succeeded since boot.
     pub synced: bool,
-    /// Unix seconds the server reported at the last success (0: none yet).
+    /// Unix seconds the server reported at the last success. 0 means none yet.
     pub last_unix_sec: u32,
-    /// Monotonic clock ticks since that success (0 while `!synced`).
+    /// Monotonic ticks since that success. 0 while `!synced`.
     pub age_ticks: u64,
-    /// Syncs that succeeded since boot.
     pub exchanges: u32,
-    /// Syncs that gave up after every attempt since boot.
     pub failures: u32,
 }
 
-/// [`Status`] now.
 pub fn status() -> Status {
     let n = NTP.lock();
     Status {
@@ -306,13 +241,8 @@ pub fn status() -> Status {
     }
 }
 
-/// Synchronize the kernel wall clock with the NTP server, calling `yield_fn`
-/// every poll instead of busy-spinning the hart for the whole timeout
-/// window.
-///
-/// Blocks the calling task for up to `NTP_MAX_RETRIES * (2 + retry)` seconds.
-/// Returns the Unix timestamp on success, or 0 on failure, and 0 at once while
-/// no server is configured. Caller: the kernel's NTP client task.
+/// Synchronize the wall clock, calling `yield_fn` each poll.
+/// Unix seconds on success, or 0 on failure and when no server is configured.
 pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
     let (mac, our_ip, server) = {
         let ntp = NTP.lock();
@@ -322,18 +252,15 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
 
     let mut pkt = [0u8; NTP_PKT_SIZE];
     pkt[0] = NTP_FLAGS_CLIENT;
-    // All other fields zero (valid for SNTP client request) except the
-    // transmit timestamp, filled per attempt below.
+    // Every other field stays zero, which is a valid SNTP client request. The transmit timestamp is filled per attempt.
 
     for attempt in 0..NTP_MAX_RETRIES {
-        // Fresh nonce per attempt: a late reply to attempt N must not be
-        // accepted as the reply to attempt N+1.
+        // A fresh nonce per attempt, so a late reply to attempt N is not accepted as the reply to N+1.
         let nonce = new_tx_nonce();
         pkt[NTP_TRANSMIT_TS_OFFSET..NTP_TRANSMIT_TS_OFFSET + NTP_TS_LEN]
             .copy_from_slice(&nonce);
 
-        // Arm before transmitting — the reply can land inside the first
-        // `net_poll()` below.  Scoped so the lock is never held across it.
+        // Arm before transmitting. The reply can land inside the first `net_poll()`, and the lock is not held across it.
         {
             let mut n = NTP.lock();
             n.response_ready = false;
@@ -341,13 +268,11 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
             n.awaiting       = true;
         }
 
-        // Send NTP request; T1 is read as late as it can be, just before the
-        // frame is handed to the stack.
+        // T1 is read as late as it can be, just before the frame is handed to the stack.
         let t1_ticks = azos_time::now();
         udp::send_raw(&mac, &our_ip, &server,
                       NTP_CLIENT_PORT, NTP_PORT, &pkt);
 
-        // Poll for response with timeout
         let timeout = poll_timeout_ticks(azos_time::TIMER_FREQ, attempt);
         let deadline = t1_ticks + timeout;
 
@@ -357,13 +282,10 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
 
             super::net_poll();
 
-            // Never hold NTP across `net_poll()`: that call reaches
-            // `handle_response`, which takes this same non-reentrant
-            // spinlock.  Each access is its own temporary.
+            // Never hold `NTP` across `net_poll()`. That path takes this same non-reentrant lock.
             let ready = NTP.lock().response_ready;
             if ready {
-                // Disarm first: whatever happens below, this request is done
-                // and nothing further may latch a response against its nonce.
+                // Disarm first. This request is done, and nothing further may latch a response against its nonce.
                 {
                     let mut n = NTP.lock();
                     n.awaiting = false;
@@ -375,39 +297,27 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
                     buf[NTP_TRANSMIT_TS_OFFSET + 2],
                     buf[NTP_TRANSMIT_TS_OFFSET + 3],
                 ]);
-                // RFC 4330 §3: the seconds field wraps on 2036-02-07, and
-                // bit 0 says which side of it the time is on.
+                // RFC 4330 §3: the seconds field wraps on 2036-02-07, and bit 0 says which side of it the time is on.
                 let era1 = ntp_sec & NTP_ERA0_BIT == 0;
-                // RFC 4330 §5: a reply with a zero Transmit Timestamp is
-                // discarded. All eight octets: seconds 0 with a nonzero
-                // fraction is a real instant, the first second of era 1.
+                // RFC 4330 §5: a zero Transmit Timestamp is discarded. All eight octets. Seconds 0 with a nonzero fraction is a real instant, the first second of era 1.
                 let zero = buf[NTP_TRANSMIT_TS_OFFSET..NTP_TRANSMIT_TS_OFFSET + NTP_TS_LEN]
                     == [0u8; NTP_TS_LEN];
-                // Era 0 only: a time before `NTP_MIN_PLAUSIBLE_SEC` is a broken
-                // server or a stale replay, and the clock is left alone. Era 1
-                // is exempt — the floor would refuse every time from 2036 on.
+                // Era 0 only. A time before `NTP_MIN_PLAUSIBLE_SEC` leaves the clock alone. Era 1 is exempt, or the floor would refuse every time from 2036 on.
                 if zero || (!era1 && ntp_sec < NTP_MIN_PLAUSIBLE_SEC) {
-                    break; // zero, implausible, or invalid
+                    break;
                 }
-                // Unix seconds are a u32 here (`synced_unix_sec`). Era 0 is
-                // `ntp_sec - offset`; era 1 is `ntp_sec + 2^32 - offset`,
-                // which is what the wrapping subtraction yields in u32. Era 1
-                // tops out at 0x7FFF_FFFF + 2^32 - offset = 4_233_462_143,
-                // below 2^32, so neither era wraps the result.
+                // Unix seconds are a u32 (`synced_unix_sec`). Era 0 is `ntp_sec - offset`. Era 1 is `ntp_sec + 2^32 - offset`, which wrapping subtraction yields.
+                // Era 1 tops out at 0x7FFF_FFFF + 2^32 - offset = 4_233_462_143, below 2^32, so neither era wraps the result.
                 let unix_sec = ntp_sec.wrapping_sub(NTP_UNIX_EPOCH_OFFSET);
                 {
                     let mut ntp = NTP.lock();
                     ntp.synced_unix_sec = unix_sec;
-                    // When the reply was taken out of the stack, not the
-                    // loop's `now` from before `net_poll` ran: that one is
-                    // older by however long the poll took.
+                    // When the reply was taken out of the stack, not the loop's `now` from before `net_poll`. That one is older by however long the poll took.
                     ntp.synced_clint_ticks = azos_time::now();
                     ntp.valid = true;
                     ntp.exchanges = ntp.exchanges.wrapping_add(1);
                 }
-                // Hand the exchange to the clock discipline. T4 is read now,
-                // as soon as the reply was taken out of the stack; the
-                // server's timestamps are the packet's.
+                // T4 is read as soon as the reply is out of the stack. The server's timestamps are the packet's.
                 let sink = EXCHANGE_SINK.get();
                 if let Some(deliver) = sink {
                     let frac = u32::from_be_bytes([
@@ -418,9 +328,7 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
                     ]);
                     let t3 = (unix_sec as u64) * azos_abi::time::NS_PER_SEC
                         + ((frac as u64 * azos_abi::time::NS_PER_SEC) >> 32);
-                    // The holding time T3 - T2 as a signed 32.32 difference, so
-                    // an era boundary between the two stamps cancels; a zero
-                    // Receive Timestamp (a server that sets none) holds 0.
+                    // Holding time T3 - T2 as a signed 32.32 difference, so an era boundary between the stamps cancels. A zero Receive Timestamp holds 0.
                     let rx = ntp_ts(&buf, NTP_RECEIVE_TS_OFFSET);
                     let hold_q32 = if rx == 0 { 0 } else { ntp_ts(&buf, NTP_TRANSMIT_TS_OFFSET).wrapping_sub(rx) as i64 };
                     let hold_ns = ((hold_q32 as i128 * azos_abi::time::NS_PER_SEC as i128) >> 32) as i64;
@@ -442,8 +350,7 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
             yield_fn();
         }
 
-        // Attempt over (timeout, or a response we rejected as implausible):
-        // disarm so a straggler cannot be matched against the next attempt.
+        // Attempt over. Disarm so a straggler cannot be matched against the next attempt.
         { NTP.lock().awaiting = false; }
 
         azos_records::kprintln!("[NTP] Timeout (attempt {}), retrying...", attempt + 1);
@@ -457,40 +364,13 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
     0
 }
 
-/// Handle an incoming NTP response (called from `udp::dispatch` for the client
-/// port), with the datagram's source endpoint.
-///
-/// The wall clock drives log timestamps, certificate/lease validity and
-/// anything else that reasons about "now", so letting an arbitrary host set it
-/// is a control-plane primitive, not a nuisance.  A datagram is accepted only
-/// if it:
-///   * arrives while a request is outstanding,
-///   * comes from the configured server's IP and port 123,
-///   * is a server-mode packet (mode 4) from a synchronised, non-KoD source,
-///   * echoes the exact 64-bit nonce we transmitted (RFC 4330 §5).
-///
-/// The endpoint arguments come from `udp::dispatch`: destination port 1123
-/// identifies nothing, being precisely what a forgery would aim at.
-/// Does this packet's header qualify as a usable server reply (RFC 5905 §7.3)?
-///
-/// Split out of `handle_response` so the boot-time conformance checks can drive
-/// it with hand-built bytes. The rest of `handle_response` is gated on live
-/// transaction state (`awaiting`, the nonce, the server address), which cannot
-/// be reached from a test without faking a sync in flight — and it is this
-/// header gate, not that state, that decides whether a *stranger's* packet is
-/// even looked at.
-///
-/// Rejects, in order: anything shorter than a packet; mode != 4, i.e. not a
-/// server reply; a version outside 1-4; LI = 3, the server declaring itself
-/// unsynchronised; stratum 0, which is a kiss-o'-death whose timestamp fields
-/// carry an ASCII code rather than a time; and stratum > 15, unsynchronised.
+/// A usable server reply (RFC 5905 §7.3): mode 4, version 1 to 4, LI not 3, stratum 1 to 15.
+/// Stratum 0 is a kiss-o'-death. Its timestamp fields carry an ASCII code, not a time.
 pub fn header_acceptable(data: &[u8]) -> bool {
     if data.len() < NTP_PKT_SIZE { return false; }
     let li   = (data[0] >> 6) & 0x03;
     let mode = data[0] & 0x07;
-    // Version 1 to 4 (RFC 4330 §4: a server answers in the client's version or
-    // lower). 0 and 5-7 are not a protocol this client speaks, and the rest of
-    // the packet means something else in them.
+    // RFC 4330 §4: a server answers in the client's version or lower. 0 and 5-7 mean something else.
     let vn = (data[0] >> 3) & 0x07;
     if mode != 4 || li == 3 || vn == 0 || vn > 4 { return false; }
     let stratum = data[NTP_STRATUM_OFFSET];
@@ -503,7 +383,7 @@ pub fn handle_response(src_ip: &[u8; 4], src_port: u16, data: &[u8]) {
 
     let mut ntp = NTP.lock();
 
-    if !ntp.awaiting { return; }        // nothing outstanding to answer
+    if !ntp.awaiting { return; }
     if ntp.response_ready { return; }   // first valid reply wins
     if ntp.leased.or(ntp.configured) != Some(*src_ip) { return; }
     if src_port != NTP_PORT { return; }

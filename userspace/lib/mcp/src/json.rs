@@ -1,15 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! JSON (RFC 8259), strict: the value tree, a parser and a writer.
-//!
-//! Strict means: the grammar and nothing else (no comments, no trailing commas,
-//! no leading zeros, no control characters in strings, no lone surrogates in
-//! `\u` escapes); one value and then end of input; an object with a repeated
-//! key is refused (JSON-RPC and MCP have no use for "last one wins", and two
-//! readers that pick differently are a confusion attack); nesting is limited
-//! to [`MAX_DEPTH`] so a hostile document cannot exhaust the stack; the text
-//! is limited to [`MAX_LEN`] bytes and an object to [`MAX_MEMBERS`] members,
-//! so the quadratic repeated-key check has a small constant bound.
+//! JSON (RFC 8259), strict: one value, the grammar only. A repeated key is refused (two readers that pick differently are a confusion attack). Nesting and size are capped so a hostile document cannot exhaust the stack.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -21,13 +12,11 @@ pub const MAX_DEPTH: usize = 32;
 /// The longest text [`Value::parse`] accepts, in bytes.
 pub const MAX_LEN: usize = 1 << 20;
 
-/// The most members one object may have. The repeated-key check compares each
-/// new key with the earlier ones, so this caps it at `MAX_MEMBERS^2 / 2`
-/// comparisons per object (and `MAX_LEN` bounds how many objects there are).
+/// The most members one object may have. The repeated-key check compares each new key with the earlier ones,
+/// so this caps it at `MAX_MEMBERS^2 / 2` comparisons per object (and `MAX_LEN` bounds how many objects there are).
 pub const MAX_MEMBERS: usize = 256;
 
-/// A JSON value. Numbers without a fraction or exponent that fit an `i64` are
-/// `Int`; every other number is `Float`. Objects keep their members in order.
+/// Numbers without a fraction or exponent that fit an `i64` are `Int`; every other number is `Float`. Objects keep their members in order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Null,
@@ -63,7 +52,6 @@ pub enum ParseError {
 }
 
 impl Value {
-    /// Parse one JSON document.
     pub fn parse(text: &str) -> Result<Value, ParseError> {
         if text.len() > MAX_LEN {
             return Err(ParseError::TooLong);
@@ -133,8 +121,7 @@ impl Value {
         matches!(self, Value::Object(_))
     }
 
-    /// The compact JSON text of the value. A `Float` that is not finite has no
-    /// JSON form and is written as `null`.
+    /// The compact JSON text of the value. A `Float` that is not finite has no JSON form and is written as `null`.
     pub fn to_json(&self) -> String {
         let mut s = String::new();
         self.write(&mut s);
@@ -180,8 +167,7 @@ impl Value {
     }
 }
 
-/// A JSON string literal: `"`, `\` and the control characters escaped,
-/// everything else (UTF-8 included) as it is.
+/// A JSON string literal: `"`, `\` and the control characters escaped, everything else (UTF-8 included) as it is.
 pub fn write_str(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
@@ -374,7 +360,6 @@ impl<'a> Parser<'a> {
     }
 
     fn string(&mut self) -> Result<String, ParseError> {
-        // Opening quote.
         self.i += 1;
         let mut out = String::new();
         loop {

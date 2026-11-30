@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The probe's TLS exchange on the host, which is the only place a handshake can
-//! run before a device has a network: client and server (rustls over the
-//! rustcrypto provider) over memory and over a loopback TCP connection, the
-//! certificate chain checked against the test CA, application data both ways,
-//! and the refusals a device will meet (a wrong name, an unknown CA, a clock
-//! that has not been set). Run with
-//! `python3 userspace/lib/tls-probe/vendor.py test`.
+//! The probe's TLS handshake on the host, the only place it can run before a device has a network. Run with `python3 userspace/lib/tls-probe/vendor.py test`.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -23,7 +17,6 @@ fn fixed() -> Arc<dyn TimeProvider> {
     Arc::new(FixedTime)
 }
 
-/// A clock stuck at the epoch: a device whose time source has not run.
 #[derive(Debug)]
 struct Unset;
 
@@ -64,8 +57,6 @@ fn a_chain_to_an_unknown_ca_is_refused() {
     assert!(err.contains("UnknownIssuer") || err.contains("unknown"), "{err}");
 }
 
-/// A device whose clock reads 1970 plus the uptime finds the certificate not
-/// valid yet: the handshake fails rather than trusting a wrong time.
 #[test]
 fn an_unset_clock_fails_the_validity_check() {
     let err = tls::loopback(tls::client_config(Arc::new(Unset)).unwrap(), tls::server_config(fixed()).unwrap(), SERVER_NAME, b"x")
@@ -73,8 +64,6 @@ fn an_unset_clock_fails_the_validity_check() {
     assert!(err.contains("NotValidYet") || err.contains("not valid yet"), "{err}");
 }
 
-/// The same exchange over a real TCP connection and `tls::fetch`, the path the
-/// device runs over a `TcpStream`.
 #[test]
 fn fetch_over_a_loopback_tcp_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

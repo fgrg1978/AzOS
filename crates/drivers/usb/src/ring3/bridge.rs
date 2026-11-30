@@ -34,8 +34,7 @@ pub struct Window {
 unsafe impl Send for Window {}
 
 impl Window {
-    /// The bus and CPU address of `len` bytes at `off`, if they lie inside the
-    /// window.
+    /// The bus and CPU address of `len` bytes at `off`, if they lie inside the window.
     pub fn translate(&self, off: u64, len: u32) -> Option<(u64, *mut u8)> {
         let inside = off <= self.len as u64 && len as u64 <= self.len as u64 - off;
         if !inside && !cfg!(feature = "canary-window-unchecked") {
@@ -75,7 +74,6 @@ struct PipeSlot<'q> {
     flights: [Option<Flight>; PIPE_DEPTH],
 }
 
-/// What a pass moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pump {
     pub requests: u32,
@@ -101,7 +99,7 @@ pub struct Bridge<'q> {
 }
 
 impl<'q> Bridge<'q> {
-    /// No window yet: nothing is served until [`Bridge::arm`]. The kernel keeps one in a static and arms it once the controller is up.
+    /// No window yet: nothing is served until [`Bridge::arm`].
     pub const fn unarmed(rings: &'q [PipeRings; MAX_PIPES]) -> Bridge<'q> {
         Bridge { rings, window: None, held: [None; MAX_HELD], pipes: [const { None }; MAX_PIPES], strikes: 0, cut: false }
     }
@@ -125,18 +123,15 @@ impl<'q> Bridge<'q> {
         self.strikes
     }
 
-    /// The driver has broken the contract often enough to be stopped.
     pub fn faulted(&self) -> bool {
         self.strikes >= MAX_STRIKES
     }
 
-    /// Claims the driver holds now.
     pub fn held(&self) -> usize {
         self.held.iter().flatten().filter(|h| h.1 != Held::Retire).count()
     }
 
-    /// The core offers `claim` to the driver (the proxy's `attach`, after the
-    /// kernel's own admission). `false`: no room, the next driver is asked.
+    /// The core offers `claim` after its own admission. `false`: no room, the next driver is asked.
     pub fn offer(&mut self, claim: Claim, vid_pid: u32, triple: u32, speed_port: u32) -> bool {
         match self.held.iter_mut().find(|h| h.is_none()) {
             Some(slot) => {
@@ -147,8 +142,7 @@ impl<'q> Bridge<'q> {
         }
     }
 
-    /// The core took `claim` away (the proxy's `detach`). Its pipes are
-    /// already gone from the core; the ends go back here.
+    /// Pipes are already gone from the core. The ends come back here.
     pub fn retire(&mut self, claim: Claim) {
         for p in self.pipes.iter_mut() {
             if p.as_ref().is_some_and(|s| s.claim == claim) {
@@ -171,7 +165,6 @@ impl<'q> Bridge<'q> {
             || self.held.iter().flatten().any(|h| h.0 == claim && h.1 == Held::Live)
     }
 
-    /// One pass: events out, requests answered, submissions in, completions out.
     /// If anything is left for the driver ([`Pump::to_driver`]), the caller rings its door once.
     pub fn pump<R: Regs, M: Memory, C: Clock>(
         &mut self,
@@ -365,14 +358,12 @@ impl<'q> Bridge<'q> {
         }
     }
 
-    /// The driver is not trusted: after [`Bridge::reset`], nothing is offered and a hello is not answered.
     pub fn cut_off(&mut self) {
         self.held = [None; MAX_HELD];
         self.cut = true;
     }
 
-    /// A new instance said hello, or the old one is stopping: close its pipes, return the ends, clear the
-    /// region and offer every claim again, so the instance waiting for the ack finds them.
+    /// A new instance said hello, or the old one is stopping: close its pipes, return the ends, clear the region, and offer every claim again for the ack.
     pub fn reset<R: Regs, M: Memory, C: Clock>(&mut self, usb: &mut Usb<'q, R, M, C>, view: &View) {
         for id in 0..MAX_PIPES {
             if let Some(mut s) = self.pipes[id].take() {

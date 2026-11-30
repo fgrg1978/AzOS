@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! No RSA private-key operation is reachable from the QUIC code.
-//!
-//! `deny.toml` ignores RUSTSEC-2023-0071 (Marvin: RSA private-key operations leak through timing) on the
-//! ground that the `rsa` crate, linked by the rustls-rustcrypto provider, only verifies signatures here. The
-//! provider's own key loader tries RSA first, and the QUIC identity loads its key through the provider's
-//! key provider, so the test is the behaviour: every provider this crate hands out refuses an RSA key and
-//! still takes the Ed25519 identity. The source scan is a tripwire for the names that would bypass the key
-//! provider. The fixture is the one `tests/host/tls-tests` refuses too.
+//! `deny.toml` ignores RUSTSEC-2023-0071 (Marvin: RSA private-key operations leak through timing) because `rsa` only verifies signatures here.
 
 use azos_quic::identity::Identity;
 use azos_quic::suite;
@@ -44,8 +38,7 @@ fn the_quic_sources_name_no_rsa_key_path() {
         files.push(e.unwrap().path());
     }
     assert!(files.len() > 5, "the scan found the crate");
-    // The provider's RSA-first loader, its RSA signer, the RSA crate itself, and the places where a private
-    // key enters a rustls configuration other than the provider's key provider.
+    // The provider's RSA-first loader, its RSA signer, the RSA crate itself, and private-key paths other than the key provider.
     let banned = ["any_supported_type", "RsaSigningKey", "RsaPrivateKey", "sign::rsa", "with_client_auth_cert", "with_single_cert", "rsa ="];
     for f in files {
         let text = std::fs::read_to_string(&f).unwrap();

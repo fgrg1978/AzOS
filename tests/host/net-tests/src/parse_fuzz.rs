@@ -1,34 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Hostile-input tests for the link and application parsers that read bytes a
-//! stranger on the segment (or a compromised server) chooses: ARP, IGMP, DHCP,
-//! DNS, NTP and the ICMPv6 Neighbour Discovery options.
-//!
-//! Each parser gets the same three kinds of input:
-//!
-//! * **hand-crafted** malformed packets, one per defect (truncated at every
-//!   length, an oversized length field, a compression loop, a zero-length
-//!   option, a wrong fixed field), each asserted REFUSED;
-//! * a **positive control** next to them, so a rejection cannot pass on a
-//!   parser that refuses everything;
-//! * **seeded random** packets (bit flips, truncations, tails, `0xFFFF`
-//!   fields over a valid packet, and pure noise) that must never panic and
-//!   whose every accepted result must satisfy the parser's own invariant.
-//!
-//! Deterministic: the generator is a fixed-seed xorshift, so a failure names
-//! its iteration and reproduces. With `panic = "abort"` in the kernel a
-//! reachable panic in any of these is a board reset an attacker can trigger.
-//!
-//! Checksums here are computed by `ocsum` below, never by the kernel's own
-//! functions: verifying the kernel's checksum with the kernel's checksum
-//! proves only that it agrees with itself.
+//! Checksums are `ocsum` here, not the kernel's: that would only prove it agrees with itself.
+//! With `panic = "abort"`, a reachable panic is a board reset.
 
 use crate::NET_SERIAL as SERIAL;
 use crate::{arp, dhcp, dns, igmp, inbound, ip, ipv6, netcfg, ntp, raw, tcp, wire};
 
-// ── Generator ────────────────────────────────────────────────────────────────
-
-/// xorshift64*: small, fixed, reproducible.
+/// xorshift64*, fixed seed.
 struct Rng(u64);
 
 impl Rng {
@@ -45,8 +23,6 @@ impl Rng {
     fn noise(&mut self, n: usize) -> Vec<u8> { (0..n).map(|_| self.next() as u8).collect() }
 }
 
-/// A damaged copy of `base`: one to four of {byte replaced, bit flipped, byte
-/// set to 0xFF or 0x00, truncation, random tail, a 16-bit field set to 0xFFFF}.
 fn mutate(r: &mut Rng, base: &[u8]) -> Vec<u8> {
     let mut v = base.to_vec();
     for _ in 0..1 + r.below(4) {
@@ -64,7 +40,7 @@ fn mutate(r: &mut Rng, base: &[u8]) -> Vec<u8> {
     v
 }
 
-/// RFC 1071 one's-complement sum of `parts` taken as one byte string.
+/// RFC 1071 one's-complement sum of `parts` as one byte string.
 fn ocsum(parts: &[&[u8]]) -> u16 {
     let bytes: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
     let mut acc: u64 = 0;
@@ -82,7 +58,7 @@ const OUR_IP: [u8; 4] = [10, 0, 0, 2];
 const PEER_IP: [u8; 4] = [10, 0, 0, 9];
 const PEER_MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
 
-/// Wrap a UDP payload in IPv4 (no checksum on the UDP, RFC 768) and queue it.
+/// UDP checksum left at 0. RFC 768 allows that on IPv4.
 fn push_udp(src_ip: [u8; 4], src_port: u16, dst_port: u16, payload: &[u8]) {
     let mut u = Vec::new();
     u.extend_from_slice(&src_port.to_be_bytes());
@@ -102,8 +78,6 @@ fn push_udp(src_ip: [u8; 4], src_port: u16, dst_port: u16, payload: &[u8]) {
     p.extend_from_slice(&u);
     inbound::push_ipv4(&p);
 }
-
-// ── ARP ──────────────────────────────────────────────────────────────────────
 
 fn arp_begin() -> std::sync::MutexGuard<'static, ()> {
     let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -132,7 +106,6 @@ fn arp_pkt(
     p
 }
 
-/// A well-formed request for our address from `sha`/`spa`.
 fn arp_request(sha: [u8; 6], spa: [u8; 4]) -> Vec<u8> {
     arp_pkt(1, 0x0800, 6, 4, 1, sha, spa, [0; 6], OUR_IP)
 }
@@ -141,7 +114,6 @@ fn arp_deliver(p: &[u8]) {
     arp::handle(p, &OUR_MAC, &OUR_IP);
 }
 
-/// A sender address the cache could represent as a neighbour.
 fn arp_sender_ok(spa: &[u8; 4], sha: &[u8; 6]) -> bool {
     spa[0] != 0 && *spa != [255; 4] && *spa != OUR_IP && spa[0] != 127 && spa[0] < 224
         && sha[0] & 1 == 0 && *sha != [0; 6] && *sha != OUR_MAC
@@ -177,7 +149,6 @@ fn arp_refuses_every_truncation_and_every_hostile_field() {
     let _g = arp_begin();
     let valid = arp_request(PEER_MAC, PEER_IP);
 
-    // Every proper prefix of a request is too short to be one.
     for n in 0..valid.len() {
         arp_deliver(&valid[..n]);
         assert_eq!(raw::count(), 0, "a {n}-octet packet drew a reply");
@@ -246,7 +217,6 @@ fn arp_random_input_never_panics_and_replies_only_to_a_valid_sender() {
         let frames = raw::all();
         assert!(frames.len() <= 2, "iteration {it}: {} frames from one packet", frames.len());
         for f in &frames {
-            // Whatever left is a canonical Ethernet/IPv4 ARP frame from us.
             assert_eq!(f.len(), 14 + 28, "iteration {it}");
             assert_eq!(u16::from_be_bytes([f[12], f[13]]), 0x0806, "iteration {it}");
             assert_eq!(&f[14..14 + 6], &[0, 1, 8, 0, 6, 4], "iteration {it}: header");
@@ -255,7 +225,6 @@ fn arp_random_input_never_panics_and_replies_only_to_a_valid_sender() {
             assert_eq!(&f[14 + 8..14 + 14], &OUR_MAC, "iteration {it}: sender MAC");
             assert_eq!(&f[14 + 14..14 + 18], &OUR_IP, "iteration {it}: sender IP");
             if op == 2 {
-                // A reply answers a request that passed every check.
                 assert!(p.len() >= 28, "iteration {it}: replied to a short packet");
                 let spa: [u8; 4] = p[14..18].try_into().unwrap();
                 let sha: [u8; 6] = p[8..14].try_into().unwrap();
@@ -265,8 +234,6 @@ fn arp_random_input_never_panics_and_replies_only_to_a_valid_sender() {
         }
     }
 }
-
-// ── IGMP ─────────────────────────────────────────────────────────────────────
 
 const GROUP: [u8; 4] = [239, 1, 2, 3];
 
@@ -279,8 +246,6 @@ fn igmp_begin() -> std::sync::MutexGuard<'static, ()> {
     g
 }
 
-/// An IGMP query of `len` octets (8, or 12 and more for v3) for `group`, with
-/// a correct checksum over the whole message.
 fn igmp_query(len: usize, max_resp: u8, group: [u8; 4]) -> Vec<u8> {
     let mut m = vec![0u8; len];
     m[0] = 0x11;
@@ -303,7 +268,6 @@ fn igmp_answers_only_a_query_of_a_length_the_rfc_defines() {
     assert_eq!(igmp::join(&GROUP), 0);
     raw::reset();
 
-    // Control: v2 (8 octets) and v3 (12, and longer) general queries are answered.
     for len in [8usize, 12, 16, 40] {
         raw::reset();
         igmp::handle(&igmp_query(len, 100, [0; 4]));
@@ -315,13 +279,11 @@ fn igmp_answers_only_a_query_of_a_length_the_rfc_defines() {
         igmp::handle(&igmp_query(len, 100, [0; 4]));
         assert_eq!(igmp_reports(), 0, "a {len}-octet query is malformed and must be ignored");
     }
-    // Shorter than a message: nothing, for every length.
     for len in 0..8usize {
         raw::reset();
         igmp::handle(&vec![0x11u8; len]);
         assert_eq!(igmp_reports(), 0, "{len} octets");
     }
-    // A valid message with any one octet damaged fails its checksum.
     let q = igmp_query(12, 100, [0; 4]);
     for i in 0..q.len() {
         let mut bad = q.clone();
@@ -330,14 +292,12 @@ fn igmp_answers_only_a_query_of_a_length_the_rfc_defines() {
         igmp::handle(&bad);
         assert_eq!(igmp_reports(), 0, "octet {i} damaged, still answered");
     }
-    // A group-specific query for a group we are not in, for a non-group
-    // address, and for all-hosts (which may never be reported).
+    // Not our group, not a group address, and all-hosts, which may never be reported.
     for g in [[239u8, 9, 9, 9], [10, 0, 0, 1], [224, 0, 0, 1], [255; 4]] {
         raw::reset();
         igmp::handle(&igmp_query(8, 100, g));
         assert_eq!(igmp_reports(), 0, "query for {g:?}");
     }
-    // And for the group we ARE in, it is answered.
     raw::reset();
     igmp::handle(&igmp_query(8, 100, GROUP));
     assert_eq!(igmp_reports(), 1);
@@ -359,16 +319,12 @@ fn igmp_random_input_never_panics_and_acts_only_on_a_valid_query() {
         raw::reset();
         igmp::handle(&p);
         if igmp_reports() > 0 {
-            // A report left only for a query: type 0x11, 8 or 12+ octets,
-            // checksum over every octet verifying.
             assert!(p.len() == 8 || p.len() >= 12, "iteration {it}: length {}", p.len());
             assert_eq!(p[0], 0x11, "iteration {it}");
             assert_eq!(ocsum(&[&p]), 0, "iteration {it}: answered a bad checksum");
         }
     }
 }
-
-// ── DHCP ─────────────────────────────────────────────────────────────────────
 
 const SERVER: [u8; 4] = [10, 0, 0, 1];
 const OFFERED: [u8; 4] = [10, 0, 0, 42];
@@ -386,8 +342,6 @@ fn dhcp_begin() -> std::sync::MutexGuard<'static, ()> {
     g
 }
 
-/// Start an exchange and read its transaction id off the DISCOVER, as a
-/// server on the link would.
 fn dhcp_xid() -> u32 {
     dhcp::dhcp_discover();
     let frames = raw::all();
@@ -396,7 +350,6 @@ fn dhcp_xid() -> u32 {
     u32::from_be_bytes([b[4], b[5], b[6], b[7]])
 }
 
-/// BOOTREPLY header (240 octets) with `yiaddr`, then `opts` verbatim.
 fn dhcp_msg(xid: u32, yiaddr: [u8; 4], opts: &[u8]) -> Vec<u8> {
     let mut d = vec![0u8; 240];
     d[0] = 2;
@@ -407,7 +360,6 @@ fn dhcp_msg(xid: u32, yiaddr: [u8; 4], opts: &[u8]) -> Vec<u8> {
     d
 }
 
-/// The options of an honest OFFER/ACK, with each field replaceable.
 fn dhcp_opts(kind: u8, mask: [u8; 4], gw: [u8; 4], dns: [u8; 4], sid: [u8; 4]) -> Vec<u8> {
     let mut o = vec![53, 1, kind, 1, 4];
     o.extend_from_slice(&mask);
@@ -433,15 +385,12 @@ fn dhcp_refuses_a_malformed_option_list_or_an_unusable_lease() {
 
     assert_eq!(offer(&good_opts(2)), Some((OFFERED, SERVER)), "control: an honest OFFER");
 
-    // Heavily padded options are legal (RFC 2132 §3.1) and not counted
-    // against the option budget.
+    // RFC 2132 §3.1: pad is legal and is not counted against the option budget.
     let mut padded = vec![0u8; 900];
     padded.extend_from_slice(&good_opts(2));
     assert_eq!(offer(&padded), Some((OFFERED, SERVER)), "control: padding is ignored");
 
-    // Every truncation that cuts an option, or the header, is refused. Option
-    // 54 is the last before END, so it is whole exactly when only END is
-    // missing (RFC 1542 §2.1: the UDP length is trusted).
+    // Option 54 is whole when only END is missing (RFC 1542 §2.1: the UDP length is trusted).
     let full = dhcp_msg(xid, OFFERED, &good_opts(2));
     for n in 0..full.len() - 1 {
         assert_eq!(dhcp::dhcp_handle_offer(&full[..n]), None, "{n}-octet prefix accepted");
@@ -489,11 +438,9 @@ fn dhcp_refuses_a_malformed_option_list_or_an_unusable_lease() {
     for (name, opts) in &cases {
         assert_eq!(offer(opts), None, "{name}");
     }
-    // Sixty-four options in all fit the budget: the bound is not tighter than
-    // it says (59 unknown, plus the five real ones).
+    // 59 unknown, plus the five real ones: 64 fits, and the bound is not tighter.
     assert_eq!(offer(&tlv64), Some((OFFERED, SERVER)), "control: 64 options are fine");
 
-    // The address itself: nothing a host can take.
     for (name, y) in [
         ("yiaddr 0.0.0.0", [0u8; 4]),
         ("yiaddr in 0.0.0.0/8", [0, 0, 0, 42]),
@@ -507,7 +454,6 @@ fn dhcp_refuses_a_malformed_option_list_or_an_unusable_lease() {
         assert_eq!(dhcp::dhcp_handle_offer(&dhcp_msg(xid, y, &good_opts(2))), None, "{name}");
     }
 
-    // The fixed header.
     let mut wrong_op = dhcp_msg(xid, OFFERED, &good_opts(2));
     wrong_op[0] = 1;
     let mut wrong_cookie = dhcp_msg(xid, OFFERED, &good_opts(2));
@@ -529,7 +475,7 @@ fn dhcp_random_input_never_panics_and_a_lease_is_always_usable() {
         assert!(dhcp::dhcp_handle_offer(&offer).is_some(), "control, iteration {it}");
 
         let m = if it % 5 == 4 {
-            // Noise behind a header that gets past the fixed-field checks.
+            // Header passes the fixed fields. The noise is the option list.
             let n = r.below(300);
             dhcp_msg(xid, OFFERED, &r.noise(n))
         } else {
@@ -552,13 +498,9 @@ fn dhcp_random_input_never_panics_and_a_lease_is_always_usable() {
     }
 }
 
-// ── DNS ──────────────────────────────────────────────────────────────────────
-
 const QNAME: &[u8] = b"\x07example\x03com\x00";
 const GOOD_A: [u8; 4] = [93, 184, 216, 34];
 
-/// A response header for one question, `an` announced answers, then the
-/// question (type `qtype`, class IN), then `records` verbatim.
 fn dns_msg(id: u16, flags: u16, qd: u16, an: u16, qtype: u16, records: &[u8]) -> Vec<u8> {
     let mut d = Vec::new();
     d.extend_from_slice(&id.to_be_bytes());
@@ -573,7 +515,6 @@ fn dns_msg(id: u16, flags: u16, qd: u16, an: u16, qtype: u16, records: &[u8]) ->
     d
 }
 
-/// One resource record whose name is `name`.
 fn rr(name: &[u8], rtype: u16, class: u16, rdlength: u16, rdata: &[u8]) -> Vec<u8> {
     let mut v = name.to_vec();
     v.extend_from_slice(&rtype.to_be_bytes());
@@ -584,7 +525,7 @@ fn rr(name: &[u8], rtype: u16, class: u16, rdlength: u16, rdata: &[u8]) -> Vec<u
     v
 }
 
-/// The usual owner name: a pointer to the question's name at offset 12.
+/// Compression pointer to the question name at offset 12.
 const PTR_Q: &[u8] = &[0xC0, 0x0C];
 const ID: u16 = 0xBEEF;
 const OK: u16 = 0x8180;
@@ -596,14 +537,11 @@ fn good_a() -> Vec<u8> { dns_msg(ID, OK, 1, 1, 1, &a_rr(GOOD_A)) }
 fn dns_parser_refuses_malformed_names_and_records() {
     assert_eq!(dns::parse_response(&good_a(), ID), Some(GOOD_A), "control");
 
-    // Truncated at every length: the answer is cut somewhere, always refused.
     let full = good_a();
     for n in 0..full.len() {
         assert_eq!(dns::parse_response(&full[..n], ID), None, "{n}-octet prefix accepted");
     }
 
-    // Compression pointers. The answer's owner name sits at offset
-    // 12 + 13 + 4 = 29 in every message built by `dns_msg` with `QNAME`.
     let own = 12 + QNAME.len() + 4;
     let self_ptr = [0xC0, own as u8];
     let fwd_ptr = [0xC0, (own + 40) as u8];
@@ -652,15 +590,14 @@ fn dns_parser_refuses_malformed_names_and_records() {
         assert_eq!(dns::parse_response(m, ID), None, "{name}");
     }
 
-    // A bad record is skipped, not fatal: a later good one is still taken.
-    let mut two = rr(PTR_Q, 1, 1, 3, &GOOD_A[..3]); // wrong rdata length
-    two.extend_from_slice(&rr(PTR_Q, 1, 1, 4, &[0; 4])); // unusable
+    // A bad record is skipped. A later good one is still taken.
+    let mut two = rr(PTR_Q, 1, 1, 3, &GOOD_A[..3]);
+    two.extend_from_slice(&rr(PTR_Q, 1, 1, 4, &[0; 4]));
     two.extend_from_slice(&rr(PTR_Q, 5, 1, 2, &[0xC0, 0x0C])); // CNAME
     two.extend_from_slice(&a_rr(GOOD_A));
     assert_eq!(dns::parse_response(&dns_msg(ID, OK, 1, 4, 1, &two), ID), Some(GOOD_A));
 
-    // A name spelled out as a label and then a pointer to the rest of it is
-    // that name; one with a label of its own in front is another name.
+    // A label, then a pointer to the rest of the question name, is that name. A label in front is another.
     let mut spelled = b"\x07example".to_vec();
     spelled.extend_from_slice(&[0xC0, 12 + 8]); // `com` in the question
     assert_eq!(
@@ -676,7 +613,6 @@ fn dns_parser_refuses_malformed_names_and_records() {
         "www.example.com is not example.com",
     );
 
-    // A 65535-record claim over a short message costs the message, not 65535.
     let mut many = Vec::new();
     for _ in 0..8 { many.extend_from_slice(&rr(PTR_Q, 5, 1, 2, &[0xC0, 0x0C])); }
     assert_eq!(dns::parse_response(&dns_msg(ID, OK, 1, 65535, 1, &many), ID), None);
@@ -712,8 +648,7 @@ fn dns_aaaa_parser_checks_length_and_address() {
 
 #[test]
 fn dns_random_input_never_panics_and_an_answer_is_always_usable() {
-    // Serialised: `handle_response` and `active_port` read the resolver's
-    // process-wide query record, which the resolve tests arm and disarm.
+    // `handle_response` and `active_port` share the resolver's query record with the resolve tests.
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = Rng::new(0xD115_0001);
     let g6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -728,8 +663,7 @@ fn dns_random_input_never_panics_and_an_answer_is_always_usable() {
             1 => mutate(&mut r, &aaaa_base),
             2 => mutate(&mut r, &two_base),
             _ => {
-                // Noise behind a header that matches the id and the QR bit, so
-                // the record walk is what is being driven.
+                // Id and QR match, so the walk of the records is what gets driven.
                 let n = r.below(120);
                 let mut m = vec![(ID >> 8) as u8, ID as u8, 0x81, 0x80, 0, 1, r.next() as u8, r.next() as u8, 0, 0, 0, 0];
                 m.extend(r.noise(n));
@@ -742,17 +676,14 @@ fn dns_random_input_never_panics_and_an_answer_is_always_usable() {
         if let Some(a) = dns::parse_response_aaaa(&m, ID) {
             assert!(a[0] != 0 && a[0] != 0xFF, "iteration {it}: {a:?}");
         }
-        // The id is the first thing checked: any other draws nothing.
+        // The id is checked first.
         if m.len() < 2 || u16::from_be_bytes([m[0], m[1]]) != ID ^ 0x8000 {
             assert_eq!(dns::parse_response(&m, ID ^ 0x8000), None, "iteration {it}");
         }
-        // And a response nobody asked for is dropped before it is read.
         dns::handle_response(&[8, 8, 8, 8], 53, 4444, &m);
     }
     assert_eq!(dns::active_port(), 0, "no query is outstanding");
 }
-
-// ── DNS: the whole resolve path, with a hostile body ────────────────────────
 
 mod resolve {
     use super::*;
@@ -762,14 +693,12 @@ mod resolve {
     const SERVER_IP: [u8; 4] = [10, 0, 0, 53];
     const SERVER_MAC: [u8; 6] = [0x02, 0x53, 0x53, 0x53, 0x53, 0x53];
 
-    /// What the "server" sends after the echoed question, given the offset
-    /// that question ends at (where the first record starts): (ANCOUNT, records).
+    /// `(ANCOUNT, records)` after the echoed question, which ends at this offset.
     type Body = fn(usize) -> (u16, Vec<u8>);
     static BODY: Mutex<Option<Body>> = Mutex::new(None);
     static ANSWERED: AtomicBool = AtomicBool::new(false);
 
-    /// Runs inside `net_poll`: read the query the resolver just sent and
-    /// answer it, echoing its id, source port and question.
+    /// Runs inside `net_poll`. Echoes the query's id, port, and question.
     fn answer() {
         if ANSWERED.load(Ordering::SeqCst) { return; }
         let q = wire::sent().iter().find_map(|s| {
@@ -782,12 +711,12 @@ mod resolve {
         let body = BODY.lock().unwrap().expect("a body is planned");
         let (an, records) = body(query.len());
         let mut d = Vec::new();
-        d.extend_from_slice(&query[0..2]); // id
+        d.extend_from_slice(&query[0..2]);
         d.extend_from_slice(&OK.to_be_bytes());
         d.extend_from_slice(&1u16.to_be_bytes());
         d.extend_from_slice(&an.to_be_bytes());
         d.extend_from_slice(&[0, 0, 0, 0]);
-        d.extend_from_slice(&query[12..]); // the question, byte for byte
+        d.extend_from_slice(&query[12..]);
         d.extend_from_slice(&records);
         push_udp(SERVER_IP, 53, port, &d);
     }
@@ -814,8 +743,7 @@ mod resolve {
             Some(GOOD_A),
             "control: an honest answer through the whole path",
         );
-        // Each of these passes every `handle_response` check (right server,
-        // port, id and question) and is refused only by the record walk.
+        // Right server, port, id, and question. Only the record walk refuses these.
         assert_eq!(
             resolve_with("self.fuzz.test", |q| (1, rr(&[0xC0, q as u8], 1, 1, 4, &GOOD_A))),
             None, "an owner name that points at itself",
@@ -840,8 +768,6 @@ mod resolve {
     }
 }
 
-// ── NTP ──────────────────────────────────────────────────────────────────────
-
 mod ntpfz {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -857,8 +783,7 @@ mod ntpfz {
     static PATCH: AtomicBool = AtomicBool::new(true);
     static ANSWERED: AtomicBool = AtomicBool::new(false);
 
-    /// Runs inside `net_poll`: answer the request once with `PKT`, carrying
-    /// the request's nonce in the originate field when `PATCH` is set.
+    /// Runs inside `net_poll`. One `PKT`, with the request nonce in originate when `PATCH` is set.
     fn answer() {
         if ANSWERED.load(Ordering::SeqCst) { return; }
         let nonce = wire::sent().iter().find_map(|s| {
@@ -884,8 +809,7 @@ mod ntpfz {
         p
     }
 
-    /// One sync attempt against a server that sends `pkt`; the time it set,
-    /// or 0.
+    /// The time one attempt set, or 0.
     fn sync_with(pkt: Vec<u8>, patch: bool) -> u32 {
         inbound::reset();
         raw::reset();
@@ -910,7 +834,6 @@ mod ntpfz {
         with_ext.extend_from_slice(&[0u8; 20]);
         assert_eq!(sync_with(with_ext, true), FLOOR - UNIX_OFFSET, "control: trailing octets are ignored");
 
-        // Cut at every length short of a packet.
         for n in 0..48 {
             assert_eq!(sync_with(reply(FLOOR)[..n].to_vec(), true), 0, "{n}-octet reply accepted");
         }
@@ -939,7 +862,6 @@ mod ntpfz {
         for (name, p) in bad {
             assert_eq!(sync_with(p.clone(), true), 0, "{name}: {:02x?}", &p[..4]);
         }
-        // Nonce: not echoed (originate zero) and echoed wrongly.
         assert_eq!(sync_with(reply(FLOOR), false), 0, "originate timestamp not echoed");
         let mut wrong = reply(FLOOR);
         wrong[24..32].copy_from_slice(&[0x55; 8]);
@@ -967,7 +889,7 @@ mod ntpfz {
 
     #[test]
     fn ntp_header_filter_survives_noise() {
-        // Serialised: `handle_response` reads the client's process-wide state.
+        // `handle_response` reads the client's process-wide state.
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut r = Rng::new(0x07_0002);
         for it in 0..8000 {
@@ -980,13 +902,10 @@ mod ntpfz {
                 assert!(p[0] >> 6 != 3, "iteration {it}: LI");
                 assert!((1..=15).contains(&p[1]), "iteration {it}: stratum");
             }
-            // And a datagram nobody asked for is dropped before it is read.
             ntp::handle_response(&[10, 0, 0, 123], 123, &p);
         }
     }
 }
-
-// ── ICMPv6 Neighbour Discovery ───────────────────────────────────────────────
 
 mod nd {
     use super::*;
@@ -1007,7 +926,7 @@ mod nd {
 
     fn ll() -> [u8; 16] { ipv6::eui64_link_local(&MAC6) }
 
-    /// Fill the ICMPv6 checksum (octets 2-3) over the pseudo-header.
+    /// ICMPv6 checksum over the pseudo-header, into octets 2-3.
     fn sign(src: [u8; 16], dst: [u8; 16], msg: &mut [u8]) {
         if msg.len() < 4 { return; }
         msg[2] = 0;
@@ -1038,7 +957,6 @@ mod nd {
         o
     }
 
-    /// A signed Neighbour Solicitation for `target` with `options`.
     fn ns(src: [u8; 16], dst: [u8; 16], target: [u8; 16], options: &[u8]) -> Vec<u8> {
         let mut m = vec![135, 0, 0, 0, 0, 0, 0, 0];
         m.extend_from_slice(&target);
@@ -1046,8 +964,6 @@ mod nd {
         sign(src, dst, &mut m);
         m
     }
-
-    // ── nd_source_lla ────────────────────────────────────────────────────────
 
     #[test]
     fn the_source_option_walk_refuses_every_malformed_list() {
@@ -1113,10 +1029,6 @@ mod nd {
         }
     }
 
-    // ── Neighbour Solicitation, end to end ───────────────────────────────────
-
-    /// The advertisement on the wire, checked from the octets: unicast to the
-    /// solicitor, hop limit 255, a correct checksum, nothing but what it says.
     fn assert_advertisement(f: &[u8], from: [u8; 16], to: [u8; 16]) {
         assert_eq!(f.len(), 14 + 40 + 32);
         assert_eq!(&f[0..6], &PEER6_MAC, "unicast to the solicitor's MAC");
@@ -1186,8 +1098,7 @@ mod nd {
             assert_eq!(raw::count(), 0, "{name}: drew a frame");
         }
 
-        // Every length of the message, signed afresh so the checksum is not
-        // what refuses it: none short of the option-bearing whole is answered.
+        // Signed again, so a short message fails on length, not on the checksum.
         for n in 0..good.len() {
             let mut m = good[..n].to_vec();
             sign(PEER6, me, &mut m);
@@ -1216,7 +1127,6 @@ mod nd {
             rx(&ip6(58, 64, src, me, &m));
             assert_eq!(raw::count(), 0, "echo from {src:02x?} reflected");
         }
-        // Control.
         let mut m = vec![128, 0, 0, 0, 0x12, 0x34, 0, 1, 0xAB, 0xCD];
         sign(PEER6, me, &mut m);
         raw::reset();
@@ -1239,7 +1149,6 @@ mod nd {
             let frames = raw::all();
             assert!(frames.len() <= 1, "iteration {it}: {} frames", frames.len());
             for f in frames {
-                // The only thing a solicitation can draw is one advertisement.
                 assert!(f.len() == 14 + 40 + 32 && f[54] == 136, "iteration {it}: odd frame of {}", f.len());
                 assert!(f[0] & 1 == 0 && f[0..6] != [0; 6], "iteration {it}: sent to {:02x?}", &f[0..6]);
                 assert_eq!(f[14 + 7], 255, "iteration {it}");
@@ -1249,8 +1158,6 @@ mod nd {
             }
         }
     }
-
-    // ── Router Advertisement ─────────────────────────────────────────────────
 
     fn pio(prefix_len: u8, flags: u8, valid: u32, preferred: u32, prefix: [u8; 8]) -> Vec<u8> {
         let mut o = vec![3, 4, prefix_len, flags];
@@ -1262,7 +1169,6 @@ mod nd {
         o
     }
 
-    /// A signed Router Advertisement from `src` carrying `opts`.
     fn ra(src: [u8; 16], code: u8, opts: &[u8]) -> Vec<u8> {
         let mut m = vec![134, code, 0, 0, 64, 0, 0x07, 0x08];
         m.extend_from_slice(&[0; 8]);
@@ -1282,10 +1188,7 @@ mod nd {
         g
     }
 
-    /// The address an advertisement formed, read off the wire: the target of
-    /// the Duplicate Address Detection probe it set off (a solicitation from
-    /// `::`, RFC 4862 §5.4.2), which leaves while the address is tentative and
-    /// so before `ipv6_global` names it.
+    /// Target of the DAD probe (`::` source, RFC 4862 §5.4.2), sent while the address is still tentative.
     fn formed() -> Option<[u8; 16]> {
         raw::all().iter()
             .find(|f| f.len() >= 78 && f[12..14] == [0x86, 0xDD] && f[54] == 135 && f[22..38] == [0u8; 16])
@@ -1350,7 +1253,7 @@ mod nd {
             assert_eq!(try_ra(*hop, *src, m), None, "{name}: configured an address");
         }
 
-        // Truncated, and signed afresh so the length is what refuses it.
+        // Signed again, so the length is what refuses it.
         let whole = ra(PEER6, 0, &good_pio);
         for n in 0..whole.len() {
             let mut m = whole[..n].to_vec();

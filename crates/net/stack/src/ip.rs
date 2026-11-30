@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// IP layer — port of net/ip.c
-///
-/// IPv4 header parsing, checksum, and basic routing.
+/// IPv4 headers, checksum and routing.
 
 use super::ethernet::{self, ETH_TYPE_IP};
 use super::arp;
@@ -10,9 +8,7 @@ use wcet_macro::wcet;
 use core::sync::atomic::AtomicU32;
 use azos_sync::SpinLock;
 
-/// NAPT for the forwarding path ([`forward`]): the masquerade behind the uplink
-/// and its connection table. A child of this module because it only exists to
-/// serve it.
+/// Masquerade for [`forward`], and its connection table.
 #[path = "nat.rs"]
 pub mod nat;
 
@@ -20,24 +16,22 @@ pub const IP_PROTO_ICMP: u8 = 1;
 pub const IP_PROTO_TCP:  u8 = 6;
 pub const IP_PROTO_UDP:  u8 = 17;
 
-/// ICMP Destination Unreachable (RFC 792).
 pub const ICMP_DEST_UNREACHABLE: u8 = 3;
-/// Its code 4, Fragmentation Needed and DF Set (RFC 792, RFC 1191 §4).
+/// Code 4, Fragmentation Needed and DF Set (RFC 792, RFC 1191 §4).
 pub const ICMP_FRAG_NEEDED: u8 = 4;
-/// ICMP Time Exceeded (RFC 792): a packet's TTL ran out on the way.
+/// Time Exceeded (RFC 792). A packet's TTL ran out on the way.
 pub const ICMP_TIME_EXCEEDED: u8 = 11;
 
-/// Standard Ethernet Maximum Transmission Unit (bytes).
 pub const ETH_MTU: usize = 1500;
 
-/// Minimum IPv4 header size (no options).
+/// Minimum header, no options.
 pub const IP_HDR_MIN: usize = 20;
 
-/// More-Fragments flag inside the 16-bit fragment field.
+/// More-Fragments flag, inside the 16-bit fragment field.
 pub const IP_FLAG_MF: u16 = 0x2000;
-/// Don't-Fragment flag — a hint to routers, *not* an indication of fragmentation.
+/// Don't-Fragment flag. A hint to routers, not a sign that this packet is a fragment.
 pub const IP_FLAG_DF: u16 = 0x4000;
-/// Low 13 bits of the fragment field hold the offset (in 8-byte units).
+/// Low 13 bits of the fragment field. The offset, in 8-byte units.
 pub const IP_FRAG_OFF_MASK: u16 = 0x1FFF;
 
 #[repr(C, packed)]
@@ -69,14 +63,11 @@ impl IpHdr {
         (self.version_ihl >> 4) & 0xF
     }
 
-    /// Raw fragmentation field (flags + offset) in host order.
     pub fn frag_field(&self) -> u16 {
         u16::from_be_bytes(self.frag_off)
     }
 
-    /// True if this datagram is a fragment: MF set, or a non-zero offset.
-    /// DF (`IP_FLAG_DF`) is deliberately excluded — it is a routing hint and
-    /// says nothing about whether *this* packet is fragmented.
+    /// MF set, or a non-zero offset. DF is not fragmentation.
     pub fn is_fragment(&self) -> bool {
         let f = self.frag_field();
         (f & IP_FLAG_MF) != 0 || (f & IP_FRAG_OFF_MASK) != 0
@@ -96,17 +87,12 @@ use core::sync::atomic::{AtomicU16, Ordering};
 
 static IP_COUNTER: AtomicU16 = AtomicU16::new(0);
 
-/// IP Router Alert option (RFC 2113 §2.1): type 148 (copied flag set, class 0,
-/// number 20), length 4, value 0 — "every router examines this packet".
-/// RFC 2236 §2 requires it on every IGMP message.
+/// Router Alert (RFC 2113 §2.1): type 148 (copied, class 0, number 20), length 4, value 0. RFC 2236 §2 requires it on every IGMP message.
 pub const IP_OPT_ROUTER_ALERT: [u8; 4] = [0x94, 0x04, 0x00, 0x00];
 
-/// Longest options field an IPv4 header can carry: IHL is four bits, so at
-/// most 15 words — 60 octets, 20 of them the fixed part (RFC 791 §3.1).
+/// Longest options field. IHL is four bits, so at most 15 words: 60 octets, 20 of them fixed (RFC 791 §3.1).
 pub const IP_OPTS_MAX: usize = 40;
 
-/// Build an IPv4 header into `buf[0..IpHdr::MIN_SIZE]`.
-/// Caller must fill the payload after the header.
 pub fn build_header(
     buf:      &mut [u8; 20],
     proto:    u8,
@@ -114,19 +100,12 @@ pub fn build_header(
     dst:      &[u8; 4],
     data_len: u16,
 ) {
-    // No options is always buildable into 20 octets, so the length it returns
-    // carries no information here.
+    // No options always fits in 20 octets, so the length it returns says nothing here.
     let _ = build_header_with_options(buf, proto, src, dst, &[], data_len);
 }
 
-/// Build an IPv4 header carrying `options` into `buf[..20 + options.len()]`
-/// and return that length, or 0 when no header was written.
-///
-/// `options` must already end on a 32-bit boundary: IHL counts words, and
-/// RFC 791 §3.1 pads the option list to fill the last one. The caller pads,
-/// so the octets it passed are exactly the octets on the wire; a length that
-/// is not a multiple of four, longer than `IP_OPTS_MAX`, or a `buf` too short
-/// for the header is refused rather than silently truncated.
+/// Write a header carrying `options` and return its length, or 0 when nothing was written.
+/// `options` must already end on a 32-bit boundary (RFC 791 §3.1). A bad length is refused, not truncated.
 pub fn build_header_with_options(
     buf:      &mut [u8],
     proto:    u8,
@@ -138,9 +117,7 @@ pub fn build_header_with_options(
     build_header_flags(buf, proto, src, dst, options, data_len, 0, 0)
 }
 
-/// [`build_header_with_options`] with Don't Fragment set when `flags` carries
-/// `IP_FLAG_DF`, and `ecn` in the ECN field. Nothing else of `flags` is
-/// written: this stack never sends a fragment, so MF and the offset stay 0.
+/// [`build_header_with_options`] with `IP_FLAG_DF` honoured and `ecn` in the ECN field. This stack never sends a fragment, so MF and the offset stay 0.
 fn build_header_flags(
     buf:      &mut [u8],
     proto:    u8,
@@ -154,15 +131,14 @@ fn build_header_flags(
     if options.len() % 4 != 0 || options.len() > IP_OPTS_MAX { return 0; }
     let hlen = IpHdr::MIN_SIZE + options.len();
     if buf.len() < hlen { return 0; }
-    // `hlen <= 60`; checked anyway, since release builds keep overflow checks
-    // and a panic on the transmit path is a board reset.
+    // `hlen <= 60`, checked anyway. Release builds keep overflow checks, and a panic on the transmit path resets the board.
     let total = match (hlen as u16).checked_add(data_len) {
         Some(t) => t,
         None    => return 0,
     };
     let id    = IP_COUNTER.fetch_add(1, Ordering::Relaxed);
 
-    buf[0]  = 0x40 | (hlen / 4) as u8;       // version=4, IHL in 32-bit words
+    buf[0]  = 0x40 | (hlen / 4) as u8;
     buf[1]  = ecn;                           // DSCP 0, ECN field (RFC 3168 §5)
     let tl  = total.to_be_bytes();
     buf[2]  = tl[0];
@@ -173,21 +149,16 @@ fn build_header_flags(
     let fb  = (flags & IP_FLAG_DF).to_be_bytes();
     buf[6]  = fb[0];
     buf[7]  = fb[1];
-    // TTL. Multicast defaults to 1 (RFC 1112 §6.1, the `IP_MULTICAST_TTL`
-    // default): a group datagram is link-local unless someone deliberately
-    // widens its scope. Sending it with the unicast 64 would push local group
-    // traffic through every router that would forward it — the opposite of
-    // the default the standard chose. IGMP itself is required to use 1
-    // (RFC 2236 §2), and this is what gives it that for free.
+    // Multicast TTL defaults to 1 (RFC 1112 §6.1). A group datagram stays link-local unless its scope is widened on purpose.
+    // IGMP must use 1 (RFC 2236 §2).
     buf[8]  = if dst[0] & 0xF0 == 0xE0 { 1 } else { 64 };
     buf[9]  = proto;
-    buf[10] = 0;    // checksum placeholder
+    buf[10] = 0;
     buf[11] = 0;
     buf[12..16].copy_from_slice(src);
     buf[16..20].copy_from_slice(dst);
     buf[IpHdr::MIN_SIZE..hlen].copy_from_slice(options);
-    // RFC 791 §3.1: the header checksum covers the whole header, options
-    // included — not the fixed 20 octets.
+    // RFC 791 §3.1: the checksum covers the whole header, options included, not the fixed 20 octets.
     let cs = checksum(&buf[..hlen]);
     let cb = cs.to_be_bytes();
     buf[10] = cb[0];
@@ -195,13 +166,11 @@ fn build_header_flags(
     hlen
 }
 
-/// Closes the loopback recursion, one flag per hart. See [`loopback_deliver`].
+/// One flag per hart. Closes the loopback recursion. See [`loopback_deliver`].
 static LOOPBACK_ACTIVE: [core::sync::atomic::AtomicBool; LOOPBACK_HARTS] =
     [const { core::sync::atomic::AtomicBool::new(false) }; LOOPBACK_HARTS];
 
-// Host seam: `tests/host/net-tests` and syscall-tests' net shim pull this file
-// in with `#[path]`, and their `azos_sync` shim has no preemption counter, so
-// the host build runs as one hart that is never preempted.
+// Host builds have no preemption counter, so loopback runs as one hart that is never preempted.
 #[cfg(target_os = "none")]
 const LOOPBACK_HARTS: usize = azos_sync::preempt::SLOTS;
 #[cfg(target_os = "none")]
@@ -223,16 +192,8 @@ fn loopback_pin() {}
 #[inline(always)]
 fn loopback_hart() -> usize { 0 }
 
-/// Deliver one built IP packet up this host's own stack, at most one level
-/// deep per call stack. `false`: refused, because this call stack is already
-/// inside a loopback delivery (a TCP answer to a looped-back segment).
-///
-/// Per hart, with preemption off for the delivery. A global flag held with
-/// preemption on let a preempted task refuse every other loopback until it
-/// ran again, and on SMP two harts refused each other. A recursion on the
-/// same stack is still refused. A tick that lands inside is paid when the
-/// guard drops. `loopback-guard-canary` restores the global flag;
-/// `loopback-preempt-probe` reschedules inside the window.
+/// One level deep per call stack. `false` when this stack is already inside a delivery.
+/// Per hart, with preemption off. `loopback-guard-canary` restores the global flag; `loopback-preempt-probe` reschedules inside the window.
 fn loopback_deliver(packet: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) -> bool {
     #[cfg(not(feature = "loopback-guard-canary"))]
     let _pinned = loopback_pin();
@@ -253,15 +214,8 @@ fn loopback_deliver(packet: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) -> bool 
     true
 }
 
-/// Send an IP packet.
-///
-/// A destination equal to our own IP is delivered up the stack without
-/// touching the wire; everything else resolves through the ARP cache and
-/// returns -1 when there is no MAC.
-///
-/// A TCP datagram leaves with Don't Fragment set (RFC 1191 §3). Only TCP has a
-/// size to adjust when the path is smaller than the link, so only TCP asks the
-/// path to say so; every other datagram leaves without it.
+/// Deliver a destination equal to our own IP up the stack. Anything else resolves through ARP and returns -1 with no MAC.
+/// TCP leaves with Don't Fragment set (RFC 1191 §3). Only TCP has a size to adjust when the path is smaller than the link.
 #[wcet(150_us)]
 pub fn send(
     our_mac:  &[u8; 6],
@@ -273,17 +227,14 @@ pub fn send(
     send_ecn(our_mac, our_ip, dst_ip, proto, payload, 0)
 }
 
-/// ECN field value ECT(0) (RFC 3168 §5): the sender's transport reacts to
-/// congestion marks, so a router may mark this packet instead of dropping it.
+/// ECT(0) (RFC 3168 §5). The sender reacts to marks, so a router may mark this packet instead of dropping it.
 pub const ECN_ECT0: u8 = 0b10;
-/// ECN field value CE: a router marked the packet (RFC 3168 §5).
+/// CE. A router marked the packet (RFC 3168 §5).
 pub const ECN_CE: u8 = 0b11;
 /// The ECN field, the low two bits of the old TOS octet.
 pub const ECN_MASK: u8 = 0b11;
 
-/// [`send`] with `ecn` in the header's ECN field (RFC 3168 §5): TCP's
-/// [`ECN_ECT0`] on the data of a connection that negotiated ECN, 0 (Not-ECT)
-/// otherwise. DSCP stays 0.
+/// [`send`] with `ecn` in the ECN field (RFC 3168 §5). [`ECN_ECT0`] on data of a connection that negotiated ECN, else 0 (Not-ECT). DSCP stays 0.
 pub fn send_ecn(
     our_mac:  &[u8; 6],
     our_ip:   &[u8; 4],
@@ -296,12 +247,8 @@ pub fn send_ecn(
     send_flags(our_mac, our_ip, dst_ip, proto, &[], payload, flags, ecn & ECN_MASK)
 }
 
-/// [`send`] with IPv4 header options, already padded to a 32-bit boundary
-/// (see [`build_header_with_options`]). Loopback, multicast, broadcast and
-/// the ARP queue behave exactly as for `send`, which is this with no options.
-///
-/// Its one in-tree caller is IGMP, which RFC 2236 §2 requires to carry
-/// [`IP_OPT_ROUTER_ALERT`]. Returns -1 for options that cannot be encoded.
+/// [`send`] with options already padded to a 32-bit boundary (see [`build_header_with_options`]).
+/// IGMP carries [`IP_OPT_ROUTER_ALERT`] (RFC 2236 §2). Returns -1 for options that cannot be encoded.
 pub fn send_with_options(
     our_mac:  &[u8; 6],
     our_ip:   &[u8; 4],
@@ -326,17 +273,11 @@ fn send_flags(
     if options.len() % 4 != 0 || options.len() > IP_OPTS_MAX { return -1; }
     let hdr_len   = IpHdr::MIN_SIZE + options.len();
     let total_len = hdr_len + payload.len();
-    // MTU limit — options count against it like any other header octet.
+    // Options count against the MTU like any other header octet.
     if total_len > ETH_MTU { return -1; }
 
-    // The IP packet is built BEFORE deciding how it leaves, because it does
-    // not depend on the destination MAC. That lets loopback and wire share
-    // this buffer instead of each carrying its own. The header is written
-    // straight into it, so options cost no second buffer on the stack.
-    //
-    // Built in place, behind room for the Ethernet header: the frame is
-    // finished by writing 14 bytes in front instead of copying the packet
-    // into a second 1.5 KB stack buffer. The driver's staging copy remains.
+    // Built in place behind the Ethernet header, so loopback and the wire share one buffer.
+    // A second 1500-byte buffer on the task stack is a board reset waiting.
     const ETH_HDR: usize = ethernet::EthHdr::SIZE;
     let mut frame = [0u8; ethernet::ETH_FRAME_MAX];
     if ETH_HDR + total_len > frame.len() { return -1; }
@@ -347,43 +288,29 @@ fn send_flags(
     }
     ip_payload[hdr_len..total_len].copy_from_slice(payload);
 
-    // Packet filter, egress hook: before the packet is looped back, queued for
-    // ARP or put on the wire, so every path out is covered once. A dropped
-    // datagram reads as sent (it was lost "on the wire"); a rejected one is
-    // the caller's error.
+    // Egress filter before loopback, ARP or the wire. A drop looks like a send. A reject is the caller's error.
     match super::filter::egress(&ip_payload[..total_len]) {
         super::filter::Verdict::Accept => {}
         super::filter::Verdict::Drop => return 0,
         super::filter::Verdict::Reject => return -1,
     }
 
-    // A destination this host owns is delivered locally. Only our own
-    // addresses, not `127.0.0.0/8`: widening `handle`'s destination filter is
-    // a separate decision. Reuses `ip_payload`; a second MTU buffer on the
-    // 16 KB task stack is a board reset waiting. With several interfaces, a
-    // datagram to another interface's address is delivered as arriving there.
+    // An address this host owns is delivered locally, not the rest of `127.0.0.0/8`.
+    // With several interfaces, a datagram to another interface's address is delivered as arriving there.
     let owner = iface_owning(dst_ip).and_then(iface_get);
     if (dst_ip == our_ip && *our_ip != [0, 0, 0, 0]) || owner.is_some() {
         let (lo_mac, lo_ip) = owner.map_or((*our_mac, *our_ip), |i| (i.mac, i.ip));
-        // **Recursion guard.** `handle` delivers to UDP and TCP, and TCP
-        // **answers**: an ACK over loopback would re-enter here with no
-        // bottom. Depth 1 — the packet is delivered and any reply it triggers
-        // is dropped. TCP retries a lost ACK; nobody retries a blown stack.
+        // Depth 1. A TCP ACK over loopback would re-enter here, and nobody retries a blown stack.
         return if loopback_deliver(&ip_payload[..total_len], &lo_mac, &lo_ip) { 0 } else { -1 };
     }
 
-    // A joined group receives its own send (`IP_MULTICAST_LOOP` default 1).
-    // Unlike unicast this does not return: other hosts are members too.
-    // Same depth-1 guard as loopback.
+    // A joined group receives its own send (`IP_MULTICAST_LOOP` default 1). Other hosts are members too, so this still goes out.
     if super::igmp::is_multicast(dst_ip) && super::igmp::is_joined(dst_ip) {
         let _ = loopback_deliver(&ip_payload[..total_len], our_mac, our_ip);
     }
 
-    // [`route`] picks the link and next hop by longest prefix (RFC 1122
-    // §3.3.1). The header already has the real `dst_ip`; only the link-layer
-    // hop changes. No route is -1 rather than an ARP on whatever link exists.
-    // Broadcast and multicast leave by the interface that owns the source, or
-    // the first one up when the source is unset (DHCP has no address yet).
+    // Longest prefix (RFC 1122 §3.3.1). No route is -1, not an ARP on whatever link exists.
+    // Broadcast and multicast leave by the interface that owns the source, or the first one up when the source is unset.
     let is_multicast = super::igmp::is_multicast(dst_ip);
     let eg = if is_multicast || *dst_ip == [0xff; 4] {
         let ifindex = match iface_owning(our_ip).or_else(first_attached) {
@@ -403,11 +330,6 @@ fn send_flags(
     emit(&mut frame, total_len, dst_ip, &eg, is_multicast)
 }
 
-/// Put the finished IP packet at `frame[ETH_HDR..ETH_HDR + total_len]` on the
-/// link `eg`: the broadcast and multicast link addresses, the next hop's MAC
-/// from ARP (the packet waits in the ARP queue when it is not known yet), the
-/// Ethernet header written in front, the frame handed to the driver. Shared by
-/// [`send`], which builds the packet, and [`forward`], which only rewrites one.
 fn emit(
     frame:        &mut [u8; ethernet::ETH_FRAME_MAX],
     total_len:    usize,
@@ -415,18 +337,15 @@ fn emit(
     eg:           &Egress,
     is_multicast: bool,
 ) -> i32 {
-    // The link's own MTU (the early check above only bounds the buffer).
+    // The link's own MTU. The earlier check only bounds the buffer.
     if total_len > eg.iface.mtu as usize { return -1; }
     let (our_mac, our_ip) = (&eg.iface.mac, &eg.iface.ip);
     const ETH_HDR: usize = ethernet::EthHdr::SIZE;
 
-    // Limited `255.255.255.255` (RFC 919, never forwarded) and subnet
-    // `network | ~mask` (RFC 922, this link) both go to `ff:ff:ff:ff:ff:ff`
-    // with no ARP. Nobody answers ARP for a broadcast address.
+    // Limited broadcast (RFC 919, never forwarded) and the subnet broadcast (RFC 922) use the all-ones MAC. No ARP.
     let is_broadcast = *dst_ip == [0xff; 4] || *dst_ip == eg.iface.broadcast();
 
-    // RFC 1112 §6.4: a group maps to `01:00:5E:xx:xx:xx`. No host owns it,
-    // so ARP would fail.
+    // RFC 1112 §6.4: a group maps to `01:00:5E:xx:xx:xx`. No host owns it, so ARP would fail.
     let dst_mac = if is_multicast {
         super::igmp::multicast_mac(dst_ip)
     } else if is_broadcast {
@@ -440,9 +359,7 @@ fn emit(
         match known {
             Some(m) => m,
             None    => {
-                // Unknown MAC: the ARP goes out and the frame waits. The caller
-                // is told the packet was accepted. Keyed on the link and the
-                // next hop (the gateway when off-link). See `enqueue_for_arp`.
+                // No MAC yet. The ARP goes out and the frame waits. The caller is told it was accepted.
                 arp::send_request_on(eg.ifindex, our_mac, our_ip, &eg.next_hop);
                 return enqueue_for_arp(eg.ifindex, our_mac, &eg.next_hop, &frame[ETH_HDR..ETH_HDR + total_len]);
             }
@@ -457,61 +374,42 @@ fn emit(
     if super::net_raw_send(&frame[..frame_len]) > 0 { 0 } else { -1 }
 }
 
-// One interface per NIC that came up, numbered from 1 (`eth<ifindex - 1>`,
-// 0 meaning none), each with its own MAC, MTU, address, mask, gateway and
-// IPv6 link-local. Interface 1 is primary: TCP, DHCP, DNS, NTP, IGMP and
-// IPv6 still read it through `net_get_ip()`.
-//
-// A destination leaves by the longest prefix, then lowest metric, then kind
-// (connected, static, lease), then lowest interface. Connected routes are
-// derived from each interface, so a DHCP move cannot leave them stale. The
-// lease default is `0.0.0.0/0` at [`LEASE_METRIC`], so a static default beats
-// it. No route is -1 (`ENETUNREACH`): an off-link destination with no gateway
-// is not ARPed.
-//
-// Lock order: `IFACES`, then `ROUTES`. Neither is held across ARP or send.
+// Numbers start at 1. 0 means none. Lock order: `IFACES`, then `ROUTES`. Neither is held across ARP or a send.
+// Longest prefix, then lowest metric, then kind (connected, static, lease), then lowest interface.
+// Connected routes come from each interface, so a DHCP move cannot leave a stale one. The lease default sits at [`LEASE_METRIC`], so a static default beats it.
 
-/// A network interface number: 1-based, 0 is "none".
+/// 1-based. 0 is none.
 pub type IfIndex = u8;
 
-/// Interfaces the registry holds (Kconfig `NET_MAX_INTERFACES`).
 pub const MAX_IFS: usize = azos_limits::NET_MAX_INTERFACES;
 
-/// The primary interface: the first NIC, and the one the single-address
-/// consumers read.
+/// The first NIC, and the one the single-address consumers read.
 pub const PRIMARY_IF: IfIndex = 1;
 
-/// `Iface::nic` of an interface no NIC is attached to yet: its address is
-/// configured (CONFIG.INI is read before the NIC probe), nothing can leave it.
+/// No NIC attached yet. The address can be configured before the probe, and nothing can leave.
 pub const NIC_NONE: u8 = u8::MAX;
 
-/// Metric of the default route an address configuration installs. Above the
-/// 0 a topology row has unless it says otherwise.
+/// Metric of a configured default route, above the 0 a topology row has unless it says otherwise.
 pub const LEASE_METRIC: u32 = 100;
 
-/// Static routes the table holds (Kconfig `TOPOLOGY_MAX_ROUTES`, the rows a
-/// topology may declare).
 pub const MAX_STATIC_ROUTES: usize = azos_limits::TOPOLOGY_MAX_ROUTES;
 
-/// One network interface.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Iface {
     pub mac:  [u8; 6],
-    /// Largest IP packet the link carries.
     pub mtu:  u16,
     /// `0.0.0.0` until configured.
     pub ip:   [u8; 4],
     pub mask: [u8; 4],
-    /// Default gateway from the address configuration; `0.0.0.0` for none.
+    /// Default gateway from the address configuration. `0.0.0.0` means none.
     pub gateway: [u8; 4],
-    /// EUI-64 link-local address (RFC 4291 §2.5.1), from the MAC.
+    /// EUI-64 link-local (RFC 4291 §2.5.1), from the MAC.
     pub ip6_link_local: [u8; 16],
-    /// The driver layer's NIC number (`net_queue`), or [`NIC_NONE`].
+    /// The driver's NIC number (`net_queue`), or [`NIC_NONE`].
     pub nic:  u8,
 }
 
 impl Iface {
-    /// An interface with an address configured and no NIC behind it yet.
     pub const fn detached(ip: [u8; 4], mask: [u8; 4], gateway: [u8; 4]) -> Self {
         Iface {
             mac: [0; 6], mtu: ETH_MTU as u16, ip, mask, gateway,
@@ -519,10 +417,9 @@ impl Iface {
         }
     }
 
-    /// Frames can leave and arrive.
     pub fn attached(&self) -> bool { self.nic != NIC_NONE }
 
-    /// The subnet-directed broadcast address (`network | ~mask`, RFC 922).
+    /// Subnet-directed broadcast, `network | ~mask` (RFC 922).
     pub fn broadcast(&self) -> [u8; 4] {
         let mut b = [0u8; 4];
         for i in 0..4 { b[i] = (self.ip[i] & self.mask[i]) | !self.mask[i]; }
@@ -531,20 +428,16 @@ impl Iface {
 
 }
 
-/// The conventional name of interface `ifindex`: `eth0` for 1, `eth1` for 2,
-/// ... ([`MAX_IFS`] is at most 8).
 pub fn iface_name(ifindex: IfIndex) -> [u8; 4] {
     [b'e', b't', b'h', b'0'.wrapping_add(ifindex.wrapping_sub(1) % 10)]
 }
 
-/// Prefix length of a netmask, `None` for one with a hole in it
-/// (`255.0.255.0`): a mask is a run of ones then a run of zeros.
+/// Prefix length, or `None` when the mask has a hole in it (`255.0.255.0`).
 pub fn mask_prefix_len(mask: &[u8; 4]) -> Option<u8> {
     let m = u32::from_be_bytes(*mask);
     (m.leading_ones() + m.trailing_zeros() == 32).then_some(m.leading_ones() as u8)
 }
 
-/// Does `addr` lie in `net/plen`?
 fn in_prefix(addr: &[u8; 4], net: &[u8; 4], plen: u8) -> bool {
     if plen == 0 { return true; }
     let m = u32::MAX << (32 - plen as u32);
@@ -553,14 +446,8 @@ fn in_prefix(addr: &[u8; 4], net: &[u8; 4], plen: u8) -> bool {
 
 static IFACES: SpinLock<[Option<Iface>; MAX_IFS]> = SpinLock::new([None; MAX_IFS]);
 
-/// Run `f` over the registry.
-///
-/// **Host seam.** The host suites stand in for `lib.rs` and register no NIC;
-/// they answer `net_get_mac/ip/mask/gateway` with a fixed address. On the
-/// host a primary interface that has no NIC attached is therefore *that*
-/// address, so the suites that predate the registry keep seeing the one
-/// interface they were written against. A test that wants a real table
-/// attaches interface 1 itself (`iface_attach`), and the seam steps aside.
+/// On the host, a primary interface with no NIC answers as the fixed test address.
+/// A test that attaches interface 1 gets the real table.
 fn with_ifaces<R>(f: impl FnOnce(&[Option<Iface>; MAX_IFS]) -> R) -> R {
     let t = IFACES.lock();
     #[cfg(not(target_os = "none"))]
@@ -580,11 +467,8 @@ fn with_ifaces<R>(f: impl FnOnce(&[Option<Iface>; MAX_IFS]) -> R) -> R {
     f(&t)
 }
 
-/// Configure interface `ifindex`: address, mask and the default gateway of
-/// its address configuration (`0.0.0.0` for none). The primary interface is
-/// created, with no NIC, if it does not exist yet — the address is set before
-/// the NIC is probed. `false` for an interface that does not exist, or a mask
-/// with a hole in it.
+/// Address, mask and gateway (`0.0.0.0` for none). The primary interface is created, with no NIC, if it does not exist yet.
+/// `false` when the interface does not exist, or the mask has a hole in it.
 pub fn iface_configure(ifindex: IfIndex, ip: [u8; 4], mask: [u8; 4], gateway: [u8; 4]) -> bool {
     if mask_prefix_len(&mask).is_none() { return false; }
     let Some(slot) = (ifindex as usize).checked_sub(1).filter(|&s| s < MAX_IFS) else { return false };
@@ -599,11 +483,7 @@ pub fn iface_configure(ifindex: IfIndex, ip: [u8; 4], mask: [u8; 4], gateway: [u
     }
 }
 
-/// Attach NIC `nic` as an interface. The primary interface takes the first
-/// one (keeping the address configured for it); later NICs take the next free
-/// number, unconfigured. A NIC that has an interface already (a NIC that went
-/// away and came back) keeps it, with the MAC and link-local address it states
-/// now. `None` when the table is full.
+/// Attach NIC `nic`. The primary keeps an address already configured. A NIC that left and came back keeps its slot. `None` when the table is full.
 pub fn iface_attach(nic: u8, mac: [u8; 6], mtu: u16, ip6_link_local: [u8; 16]) -> Option<IfIndex> {
     let mut t = IFACES.lock();
     let slot = match t.iter().position(|i| i.is_some_and(|i| i.nic == nic)) {
@@ -619,20 +499,15 @@ pub fn iface_attach(nic: u8, mac: [u8; 6], mtu: u16, ip6_link_local: [u8; 16]) -
     Some(slot as IfIndex + 1)
 }
 
-/// A copy of interface `ifindex`.
 pub fn iface_get(ifindex: IfIndex) -> Option<Iface> {
     let slot = (ifindex as usize).checked_sub(1)?;
     with_ifaces(|t| t.get(slot).copied().flatten())
 }
 
-/// How many interfaces exist (attached or only configured).
 pub fn iface_count() -> usize {
     with_ifaces(|t| t.iter().flatten().count())
 }
 
-/// The attached interface whose MAC is `mac`: how a frame names the link it
-/// belongs to (its source MAC on the way out, the MAC the receive pass hands
-/// the protocol handlers on the way in).
 pub fn iface_by_mac(mac: &[u8; 6]) -> Option<IfIndex> {
     with_ifaces(|t| {
         t.iter().position(|i| matches!(i, Some(i) if i.attached() && i.mac == *mac))
@@ -640,7 +515,6 @@ pub fn iface_by_mac(mac: &[u8; 6]) -> Option<IfIndex> {
     })
 }
 
-/// The attached interface that holds the unicast address `ip`.
 pub fn iface_owning(ip: &[u8; 4]) -> Option<IfIndex> {
     if *ip == [0; 4] { return None; }
     with_ifaces(|t| {
@@ -649,21 +523,17 @@ pub fn iface_owning(ip: &[u8; 4]) -> Option<IfIndex> {
     })
 }
 
-/// The interface called `name` (`eth0`, ...), the way a `[route.NAME]` row's
-/// `dev` names one.
 pub fn iface_by_name(name: &[u8]) -> Option<IfIndex> {
     (1..=MAX_IFS as IfIndex).find(|&n| name == iface_name(n)).filter(|&n| iface_get(n).is_some())
 }
 
-/// The lowest-numbered attached interface.
 fn first_attached() -> Option<IfIndex> {
     with_ifaces(|t| {
         t.iter().position(|i| matches!(i, Some(i) if i.attached())).map(|s| s as IfIndex + 1)
     })
 }
 
-/// A static route: `dest/plen` is reached on `ifindex`, through `via` (or, for
-/// `0.0.0.0`, directly on the link).
+/// `via` of `0.0.0.0` means the destination is on the link.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Route {
     pub dest:    [u8; 4],
@@ -673,16 +543,12 @@ pub struct Route {
     pub metric:  u32,
 }
 
-/// Why [`route_add`] refused a route.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RouteError {
-    /// A prefix length above 32.
     BadPrefix,
-    /// The interface does not exist.
     NoSuchInterface,
     /// A route to this destination at this metric is already there.
     Duplicate,
-    /// The table holds [`MAX_STATIC_ROUTES`] routes.
     Full,
 }
 
@@ -713,35 +579,26 @@ pub fn routes() -> [Option<Route>; MAX_STATIC_ROUTES] {
     *ROUTES.lock()
 }
 
-/// Where a packet for a destination leaves.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Egress {
     pub ifindex:  IfIndex,
-    /// The address to resolve on that link: the gateway, or the destination
-    /// itself when it is on-link.
+    /// The address to resolve on that link: the gateway, or the destination when it is on-link.
     pub next_hop: [u8; 4],
     pub iface:    Iface,
 }
 
-/// The best route to `dst`: longest prefix, then lowest metric, then kind
-/// (connected, static, lease), then lowest interface. `None` when nothing
-/// matches.
+/// Longest prefix, then lowest metric, then kind (connected, static, lease), then lowest interface.
 pub fn route(dst: &[u8; 4]) -> Option<Egress> {
     best_route(dst, false)
 }
 
-/// The uplink: the interface of the best default route (`0.0.0.0/0`, a
-/// `[route.NAME]` row or a lease gateway). What the masquerade of [`nat`]
-/// translates behind.
+/// Interface of the best default route. What [`nat`] translates behind.
 pub fn uplink() -> Option<IfIndex> {
     best_route(&[0; 4], true).map(|e| e.ifindex)
 }
 
-/// [`route`], restricted to the default routes (prefix length 0) when
-/// `default_only`.
 fn best_route(dst: &[u8; 4], default_only: bool) -> Option<Egress> {
-    // (plen, metric, kind, ifindex, next hop); better = longer prefix, then
-    // the lower of each of the rest.
+    // (plen, metric, kind, ifindex, next hop). Better means a longer prefix, then the lower of each of the rest.
     type Cand = (u8, u32, u8, IfIndex, [u8; 4]);
     fn better(a: &Cand, b: &Cand) -> bool {
         (a.0, b.1, b.2, b.3) > (b.0, a.1, a.2, a.3)
@@ -775,38 +632,24 @@ fn best_route(dst: &[u8; 4], default_only: bool) -> Option<Egress> {
     })
 }
 
-/// Test-only: forget every interface and route, so the host seam answers
-/// interface 1 again (see [`with_ifaces`]).
+/// Forget every interface and route, so the host seam answers interface 1 again.
 pub fn ifaces_reset_for_test() {
     *IFACES.lock() = [None; MAX_IFS];
     *ROUTES.lock() = [None; MAX_STATIC_ROUTES];
 }
 
-/// Frames held at once, across ALL destinations.
-///
-/// Four, matching the spirit of Linux's default `unres_qlen` (3) rather than
-/// its letter: this is a whole-queue bound, not a per-neighbour one, because a
-/// per-neighbour queue needs a neighbour table and `ARP_TABLE` is a flat cache
-/// with no per-entry state to hang it on. Four × `ETH_FRAME_MAX` is ~6 KiB of
-/// static, which is the real reason not to make it larger.
+/// Whole queue, not per neighbour. `ARP_TABLE` has no per-entry state to hang a queue on, and four frames is about 6 KiB.
 pub const ARP_TXQ_SIZE: usize = 4;
 
-/// How long a frame waits before it is dropped rather than sent late.
-///
-/// Deliberately the same 5 s as `ARP_PENDING_TTL_TICKS`: a frame must not
-/// outlive the question it is waiting on, or a reply that arrives after the
-/// anti-spoof window closed would find a frame still queued for it and send a
-/// datagram nobody is expecting any more.
+/// Same 5 s as `ARP_PENDING_TTL_TICKS`. A frame must not outlive the question it waits on, or a late reply would send a datagram nobody expects.
 pub const ARP_TXQ_TTL_TICKS: u64 = 5 * azos_time::TIMER_FREQ;
 
 #[derive(Clone, Copy)]
 struct QueuedFrame {
-    /// The complete Ethernet frame with a ZERO destination MAC. Patched in
-    /// place on resolution — the only field that was unknown when it was
-    /// built, so nothing has to be re-derived at drain time.
+    /// Ethernet frame with a zero destination MAC. That is the only field filled in later.
     frame:    [u8; ethernet::ETH_FRAME_MAX],
     len:      u16,
-    /// The link it leaves by: the same next hop can be asked about on two.
+    /// The link it leaves by. The same next hop can be asked about on two.
     ifindex:  IfIndex,
     dst_ip:   [u8; 4],
     deadline: u64,
@@ -829,20 +672,12 @@ impl QueuedFrame {
 static ARP_TXQ: SpinLock<[QueuedFrame; ARP_TXQ_SIZE]> =
     SpinLock::new([QueuedFrame::new(); ARP_TXQ_SIZE]);
 
-/// Frames accepted into the queue.
 static TXQ_QUEUED:      AtomicU32 = AtomicU32::new(0);
-/// Frames that left because the ARP reply arrived in time.
 static TXQ_SENT:        AtomicU32 = AtomicU32::new(0);
-/// Frames refused because every slot was taken.
 static TXQ_DROPPED_FULL: AtomicU32 = AtomicU32::new(0);
-/// Frames dropped because no reply came within the TTL.
 static TXQ_EXPIRED:     AtomicU32 = AtomicU32::new(0);
 
-/// `(queued, sent, dropped_full, expired)` — the four numbers that say whether
-/// this queue is helping or hiding a problem. A rising `expired` means the
-/// peer is not answering ARP; a rising `dropped_full` means the queue is too
-/// small for the traffic and packets are being lost exactly as they were
-/// before it existed.
+/// `(queued, sent, dropped_full, expired)`. A rising `expired` means no ARP answer. A rising `dropped_full` means the queue is too small.
 pub fn arp_txq_stats() -> (u32, u32, u32, u32) {
     (
         TXQ_QUEUED.load(Ordering::Relaxed),
@@ -852,7 +687,6 @@ pub fn arp_txq_stats() -> (u32, u32, u32, u32) {
     )
 }
 
-/// Test-only: forget every queued frame and zero the counters.
 pub fn arp_txq_reset_for_test() {
     let mut q = ARP_TXQ.lock();
     for i in 0..ARP_TXQ_SIZE { q[i] = QueuedFrame::new(); }
@@ -862,11 +696,7 @@ pub fn arp_txq_reset_for_test() {
     TXQ_EXPIRED.store(0, Ordering::Relaxed);
 }
 
-/// Build the frame with a placeholder destination and hold it.
-///
-/// Returns 0 — the packet was ACCEPTED for transmission, which is the whole
-/// contract change. Returns -1 only when it genuinely will not be sent: the
-/// frame does not fit, or every slot is taken.
+/// 0 if the frame was accepted. -1 if it does not fit or every slot is taken.
 fn enqueue_for_arp(ifindex: IfIndex, our_mac: &[u8; 6], dst_ip: &[u8; 4], ip_payload: &[u8]) -> i32 {
     let frame_len = ethernet::EthHdr::SIZE + ip_payload.len();
     if frame_len > ethernet::ETH_FRAME_MAX { return -1; }
@@ -887,8 +717,7 @@ fn enqueue_for_arp(ifindex: IfIndex, our_mac: &[u8; 6], dst_ip: &[u8; 4], ip_pay
         None => { TXQ_DROPPED_FULL.fetch_add(1, Ordering::Relaxed); return -1; }
     };
 
-    // Zero destination MAC: the one thing that was unknown. Everything else is
-    // final, so resolution is a 6-byte patch and a send.
+    // Zero destination MAC. Everything else is final, so resolution is a 6-byte patch and a send.
     ethernet::build(&mut q[slot].frame[..frame_len], &[0u8; 6], our_mac,
                     ETH_TYPE_IP, ip_payload);
     q[slot].len      = frame_len as u16;
@@ -900,18 +729,11 @@ fn enqueue_for_arp(ifindex: IfIndex, our_mac: &[u8; 6], dst_ip: &[u8; 4], ip_pay
     0
 }
 
-/// An ARP reply landed on link `ifindex`: send everything that was waiting on
-/// this address there.
-///
-/// Called from `arp::handle` AFTER it has released `ARP_TABLE` — the frames go
-/// out through `net_raw_send` and nothing here may run under another net lock.
-/// Same discipline as `channel_destroy` releasing the pool before orphaning.
+/// Send what was waiting on this address. Called after `arp::handle` has released `ARP_TABLE`. Nothing here runs under another net lock.
 pub fn arp_resolved(ifindex: IfIndex, ip: &[u8; 4], mac: &[u8; 6]) {
     let now = azos_time::now();
     loop {
-        // One frame per pass, and the lock is DROPPED before the send: holding
-        // the queue across `net_raw_send` would put the driver's lock under
-        // this one for the whole transmit.
+        // One frame per pass. The lock is dropped before the send, or the driver's lock would sit under this one.
         let ready = {
             let mut q = ARP_TXQ.lock();
             let mut found: Option<([u8; ethernet::ETH_FRAME_MAX], usize)> = None;
@@ -943,57 +765,35 @@ pub fn arp_resolved(ifindex: IfIndex, ip: &[u8; 4], mac: &[u8; 6]) {
     }
 }
 
-// When Kconfig `NET_IP_FORWARD` is on, a unicast packet for an address no
-// interface holds is routed on. It skips the filter's ingress and egress
-// hooks and meets the forward hook: drop multicast; refuse an unmapped
-// uplink packet, a non-unicast, a directed broadcast (RFC 2644) and a
-// hairpin; translate a masqueraded answer (`nat::inbound`); route, or ICMP
-// "network unreachable"; refuse a packet that would leave by the interface it
-// arrived on; ICMP "fragmentation needed" above the egress MTU (this stack
-// does not fragment); decrement TTL; the forward hook; masquerade an uplink
-// send (`nat::outbound`); [`emit`]. The received buffer is read-only, so the
-// packet is copied once into the same frame `send` builds. ICMP errors are
-// rate-limited (RFC 1812 §4.3.2.8).
-
-/// Is forwarding on? Starts as Kconfig `NET_IP_FORWARD`.
+/// Starts as Kconfig `NET_IP_FORWARD`.
 static FORWARDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(azos_limits::NET_IP_FORWARD);
 
-/// Does this host route packets between interfaces? One relaxed load.
 #[inline(always)]
 pub fn forwarding() -> bool {
     FORWARDING.load(Ordering::Relaxed)
 }
 
-/// Test-only: switch forwarding on or off.
 pub fn set_forwarding_for_test(on: bool) {
     FORWARDING.store(on, Ordering::Relaxed);
 }
 
-/// ICMP errors a router sends per second (sustained). A packet it cannot
-/// forward is the sender's doing, but the answers must not become a flood of
-/// their own (RFC 1812 §4.3.2.8).
+/// Sustained ICMP errors a router sends per second. The answers must not become a flood of their own (RFC 1812 §4.3.2.8).
 const ICMP_ERRORS_PER_SEC: u32 = 50;
 static ICMP_ERR_WINDOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static ICMP_ERR_SENT: AtomicU32 = AtomicU32::new(0);
 
-/// A source or destination a router may forward: not unspecified, broadcast,
-/// loopback, multicast or class E.
+/// A unicast a router may forward: not unspecified, broadcast, loopback, multicast or class E.
 fn routable_unicast(a: &[u8; 4]) -> bool {
     *a != [0; 4] && *a != [0xff; 4] && a[0] != 127 && a[0] < 240 && !super::igmp::is_multicast(a)
 }
 
-/// Is `a` the subnet-directed broadcast of an interface (RFC 2644: never
-/// forwarded)?
+/// Subnet-directed broadcast of an interface (RFC 2644: never forwarded).
 fn is_directed_broadcast(a: &[u8; 4]) -> bool {
     with_ifaces(|t| t.iter().flatten().any(|i| i.attached() && i.ip != [0; 4] && i.broadcast() == *a))
 }
 
-/// Send ICMP error `typ`/`code` about `offender` (a whole IPv4 packet that came
-/// in on `ing`) to its sender, from the address of the interface it came in on:
-/// the header and the first eight bytes behind it are quoted (RFC 792). Never
-/// about an ICMP error, never to a source that is not a single host, and not
-/// beyond [`ICMP_ERRORS_PER_SEC`].
+/// ICMP error to the sender of `offender`, quoting the header and the next eight bytes (RFC 792). Not about an ICMP error, and rate-limited.
 fn icmp_error(ing: &Iface, typ: u8, code: u8, rest: [u8; 4], offender: &[u8]) {
     let ihl = (offender[0] & 0x0F) as usize * 4;
     let src = [offender[12], offender[13], offender[14], offender[15]];
@@ -1026,8 +826,7 @@ fn icmp_error(ing: &Iface, typ: u8, code: u8, rest: [u8; 4], offender: &[u8]) {
     let _ = send(&ing.mac, &ing.ip, &src, IP_PROTO_ICMP, &icmp[..len]);
 }
 
-/// Whether the options of a header are ones a router may carry on: padding
-/// and Router Alert. A source route, record route or timestamp is not.
+/// Options a router may keep: padding and Router Alert. Not a source route, record route or timestamp.
 fn forwardable_options(opts: &[u8]) -> bool {
     if cfg!(feature = "forward-ip-options-canary") {
         return true;
@@ -1047,15 +846,11 @@ fn forwardable_options(opts: &[u8]) -> bool {
     true
 }
 
-/// Count and record a packet `forward` decided not to route.
 fn refuse_forward(packet: &[u8], in_mac: &[u8; 6], ing: &Iface) {
     super::filter::refuse(super::filter::Hook::Forward, super::filter::Verdict::Drop, packet, in_mac, &ing.ip);
 }
 
-/// Route one packet that arrived on the interface whose MAC is `in_mac`.
-/// `pkt` is a whole IPv4 packet that has passed the checks of [`handle`]
-/// (length, version, header checksum, not a fragment). `answer`: it is the
-/// reply to a masqueraded flow, to be translated back before it is routed.
+/// Route a packet that arrived on `in_mac`. `answer` means translate a masqueraded reply before routing.
 fn forward(pkt: &[u8], in_mac: &[u8; 6], answer: bool) {
     const ETH_HDR: usize = ethernet::EthHdr::SIZE;
     let Some(in_if) = iface_by_mac(in_mac) else { return };
@@ -1064,14 +859,11 @@ fn forward(pkt: &[u8], in_mac: &[u8; 6], answer: bool) {
     let total = pkt.len();
     let src = [pkt[12], pkt[13], pkt[14], pkt[15]];
     let dst = [pkt[16], pkt[17], pkt[18], pkt[19]];
-    // A router does not forward multicast; on a LAN that is routine traffic, not
-    // a refusal worth a record.
+    // Multicast is not forwarded. On a LAN that is routine traffic, not a refusal worth a record.
     if !answer && super::igmp::is_multicast(&dst) {
         return;
     }
-    // Behind the masquerade nothing that arrives from outside opens a flow: a
-    // packet from the uplink that is not the answer to a mapping (the answers
-    // were told apart in `handle`) is refused, not routed to the LAN.
+    // A packet from the uplink that is not the answer to a mapping does not open a flow.
     if !answer && nat::masquerading() && uplink() == Some(in_if) {
         refuse_forward(pkt, in_mac, &ing);
         return;
@@ -1080,9 +872,7 @@ fn forward(pkt: &[u8], in_mac: &[u8; 6], answer: bool) {
         refuse_forward(pkt, in_mac, &ing);
         return;
     }
-    // A packet for one of our other addresses is not ours to route (and is not
-    // delivered locally either: the stack does not use the weak host model). A
-    // LAN host aiming at the uplink's address is the hairpin case.
+    // Not routed: another address of ours (this stack is not a weak host), or a hairpin at the uplink address.
     if !answer && (!routable_unicast(&dst) || iface_owning(&dst).is_some()) {
         refuse_forward(pkt, in_mac, &ing);
         return;
@@ -1150,7 +940,6 @@ fn forward(pkt: &[u8], in_mac: &[u8; 6], answer: bool) {
     let _ = emit(&mut frame, total, &dst, &eg, false);
 }
 
-/// Process an incoming IP packet (payload after ETH header).
 pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
     if payload.len() < IpHdr::MIN_SIZE { return; }
     let hdr = unsafe { &*(payload.as_ptr() as *const IpHdr) };
@@ -1161,52 +950,22 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
 
     let total = hdr.total_length() as usize;
     if total > payload.len() { return; }
-    // Crafted packets can carry `total_length < ihl`. The slice below is
-    // `&payload[ihl..total]`; without this guard that's a reversed range
-    // which Rust panics on (kernel halt in release with `panic = "abort"`).
+    // `total_length < ihl` would make `&payload[ihl..total]` a reversed range, and that panics.
     if total < ihl { return; }
 
-    // Reject fragments. This stack performs NO reassembly, so the only safe
-    // action is to drop: handing fragment N>0 to udp/tcp::handle would parse
-    // payload bytes as a fresh L4 header, and an attacker could smuggle data
-    // past any L4-level check simply by fragmenting it. Real reassembly needs
-    // buffer pools, per-datagram timers and an eviction policy — deliberately
-    // out of scope here. Note DF alone is not fragmentation (see is_fragment).
+    // No reassembly. A later fragment would be parsed as a fresh L4 header, so every fragment is dropped. DF alone is not fragmentation.
     if hdr.is_fragment() { return; }
 
-    // Verify the header checksum before acting on any field beyond the length
-    // bounds above. A well-formed header sums to 0xFFFF including its own
-    // checksum word, so RFC-1071 one's complement of that is 0. `ihl` is
-    // already bounded by `payload.len()`, so this slice cannot panic.
+    // A well-formed header sums to 0xFFFF including its checksum, so the RFC 1071 complement is 0.
     if checksum(&payload[..ihl]) != 0 { return; }
 
-    // Destination filter. Without it the stack processed every IPv4 packet the
-    // NIC delivered, regardless of addressee. Harmless on a point-to-point link
-    // (SLIRP only hands us our own traffic), but on shared media — a real LAN,
-    // or QEMU's `socket` backend where both guests see every frame — we would
-    // ingest the peer's packets, feed them to TCP (whose connection lookup can
-    // match on ports alone), and burn checksum work on traffic that was never
-    // ours. Accept:
-    //   * our unicast address,
-    //   * the limited broadcast 255.255.255.255 (DHCP OFFER/ACK arrive here),
-    //   * the subnet directed broadcast (e.g. 10.0.0.255 for a /24),
-    //   * anything while we are unconfigured (0.0.0.0) — a DHCP client must be
-    //     able to hear the server before it has an address (RFC 2131 §4.1).
-    //   * a multicast group we have actually joined (RFC 1112) — including
-    //     224.0.0.1, of which every host is a permanent member.
-    //
-    // Membership is checked at the IP level and not left to the NIC: the
-    // RFC 1112 §6.4 MAC mapping drops the group's 24th bit, so 32 groups
-    // share one Ethernet address and hardware filtering alone would admit
-    // traffic for 31 groups nobody joined.
+    // On shared media the NIC hands over other hosts' traffic, and TCP can match on ports alone.
+    // Accept our address, 255.255.255.255, the subnet broadcast, anything while we are 0.0.0.0 (RFC 2131 §4.1), and a joined group.
+    // Membership is checked here. RFC 1112 §6.4 drops the group's 24th bit, so 32 groups share one Ethernet address.
     let dst = hdr.dst;
 
-    // The answer to a flow the masquerade translated arrives addressed to the
-    // uplink, which is this host's own address: it must be told from a packet
-    // for a local socket BEFORE the destination test below lets it through as
-    // one. Only the uplink's mappings can match (the interface is part of the
-    // key), so a LAN host aiming at the uplink's address is not translated back
-    // (hairpin), and with the masquerade off this costs one load.
+    // A masqueraded reply arrives addressed to the uplink, our own address. Tell it from a packet for a local socket before the test below.
+    // Only the uplink's mappings match, so a LAN host aiming at the uplink is not translated (hairpin).
     if nat::masquerading() && dst == *our_ip && *our_ip != [0, 0, 0, 0] {
         if let Some(in_if) = iface_by_mac(our_mac) {
             let now = azos_time::now();
@@ -1221,35 +980,27 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
         let admitted = if super::igmp::is_multicast(&dst) {
             super::igmp::is_joined(&dst)
         } else {
-            // This link's subnet broadcast: the receiving interface is the
-            // one that owns `our_mac`. An unknown link admits none.
+            // This link's subnet broadcast. An unknown link admits none.
             let bcast = iface_by_mac(our_mac).and_then(iface_get).map(|i| i.broadcast());
             bcast == Some(dst)
         };
         if !admitted {
-            // Not for this host: a router sends it on, a host drops it.
+            // Not for this host. A router sends it on. A host drops it.
             if forwarding() { forward(&payload[..total], our_mac, false); }
             return;
         }
     }
 
-    // Learn sender IP→MAC from ARP (we already added it when ARP was processed,
-    // but also update here from IP source)
     let src_ip = hdr.src;
     let _ = (src_ip, our_mac); // suppress unused warning
 
-    // Packet filter: one branch when none is installed (`filter` module doc).
-    // After every check above, so a filter sees only datagrams this stack
-    // would otherwise have delivered, and before any transport spends work.
+    // After the checks above, so a filter sees only datagrams this stack would have delivered.
     if !super::filter::ingress(&payload[..total], our_mac, our_ip) { return; }
 
     let data = &payload[ihl..total];
     let proto = hdr.protocol;
 
-    // Both L4 handlers take the destination address too: the TCP/UDP checksum
-    // covers the IPv4 pseudo-header (src, dst, proto, length), so it cannot be
-    // verified without it. Passing `&hdr.dst` here is what makes RX checksum
-    // validation possible at all — see `udp::handle_checked` / `tcp::handle_checked`.
+    // The TCP and UDP checksums cover the pseudo-header, so they need the destination address.
     match proto {
         IP_PROTO_ICMP => handle_icmp(&hdr.src, &hdr.dst, data, our_mac, our_ip),
         super::igmp::IP_PROTO_IGMP => super::igmp::handle(data),
@@ -1260,41 +1011,25 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
     }
 }
 
-/// Handle ICMP echo request (ping) — send echo reply — and hand Fragmentation
-/// Needed to TCP.
-///
-/// Replies ONLY to our unicast address.  The destination filter in `handle`
-/// deliberately admits the limited and subnet broadcasts (DHCP needs to hear
-/// them), which means broadcast echo requests reach this function — and
-/// answering those makes the robot a smurf reflector: an attacker pings the
-/// broadcast address with the victim's source, every host on the segment
-/// replies to the victim, and the robot's link is spent on someone else's
-/// attack.  RFC 1122 §3.2.2.6 makes replying to broadcast echo optional; for a
-/// device whose radio link is a safety resource it is simply refused.
+/// Echo reply, and Fragmentation Needed handed to TCP. Broadcast echo is not answered (RFC 1122 §3.2.2.6). `handle` admits those so DHCP can hear them.
 fn handle_icmp(src_ip: &[u8; 4], dst_ip: &[u8; 4], data: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
     if dst_ip != our_ip { return; }
     if data.len() < 8 { return; }
-    // Destination Unreachable, Fragmentation Needed and DF Set (RFC 1191 §4):
-    // the one ICMP error acted on. TCP meters it before spending a checksum on
-    // it and believes it only for a segment of its own still in flight; no
-    // reply is ever sent.
+    // Fragmentation Needed (RFC 1191 §4), the one ICMP error acted on. TCP meters it and no reply is sent.
     if data[0] == ICMP_DEST_UNREACHABLE && data[1] == ICMP_FRAG_NEEDED {
         super::tcp::icmp_frag_needed(data, our_ip);
         return;
     }
-    // Same RFC 1071 identity as the IP header: a valid ICMP message sums to
-    // 0xFFFF including its own checksum field. Echoing a corrupt request would
-    // vouch for payload bytes we never verified.
+    // A valid ICMP message sums to 0xFFFF including its checksum. A corrupt request is not echoed.
     if checksum(data) != 0 { return; }
     let icmp_type = data[0];
-    if icmp_type != 8 { return; }  // Only echo request
+    if icmp_type != 8 { return; }  // echo request
 
-    // Build echo reply (type=0, same code/id/seq, same data)
     let mut reply = [0u8; 1480];
     let rlen = data.len().min(reply.len());
     reply[..rlen].copy_from_slice(&data[..rlen]);
     reply[0] = 0;  // echo reply
-    reply[2] = 0;  // zero checksum
+    reply[2] = 0;
     reply[3] = 0;
     let cs = checksum(&reply[..rlen]);
     let cb = cs.to_be_bytes();
@@ -1304,7 +1039,5 @@ fn handle_icmp(src_ip: &[u8; 4], dst_ip: &[u8; 4], data: &[u8], our_mac: &[u8; 6
     send(our_mac, our_ip, src_ip, IP_PROTO_ICMP, &reply[..rlen]);
 }
 
-// The pseudo-header sum lives in `checksum.rs` so host tests can use the
-// kernel's own arithmetic rather than a copy that would agree with itself.
-// Re-exported here because the whole tree calls it as `ip::pseudo_checksum`.
+// Defined in `checksum.rs` so host tests share this arithmetic. Re-exported as `ip::pseudo_checksum`.
 pub use crate::checksum::pseudo_checksum;

@@ -1,35 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A file system served from ring 3: a [`FileSystem`] that forwards every
-//! operation to a server on an endpoint, in the file protocol
-//! (`azos_devif::fs`: `Dir` on the server's endpoint, `Node` on the
-//! capability the server lends for each open file).
-//!
-//! The VFS routes a path under the mount here like under any other; the
-//! client of the mount opens, reads, lists and stats as it would on FAT32 and
-//! cannot tell that a ring-3 program answered. What the kernel gives the
-//! mount is a [`Link`]: the call to the server (made from a kernel task that
-//! holds the server's capabilities, never from the client's table) and the
-//! region the two share, where names go out and data comes back. Nothing the
-//! server writes there is believed before it is copied out and checked: a
-//! read that is shorter than asked without saying the file ended is refused
-//! ([`read_checked`]) and reaches the client as an error, never as the end of
-//! the file, so a truncated file is never served as the whole one; a listed
-//! name that is not one component is refused as Linux's `verify_dirent_name`
-//! refuses it. The opens the mount keeps belong to one incarnation of the
-//! server ([`Link::epoch`]) and are dropped when it changes.
-//!
-//! One operation at a time per mount ([`Claim`]): the region holds one
-//! request. The mount is read-only: every change is refused before it reaches
-//! the server.
-//!
-//! Not page-cached: a backing read cannot fail through `read_at` (it answers
-//! a count), so a page the cache filled from a refused read would hold zeros
-//! where the file has bytes. Every read crosses to the server, which keeps
-//! only metadata; the supply-pages pager, where the server's pages are the
-//! cache's, is what lets the mount be cached without a second copy.
-//!
-//! [`Claim`]: azos_sync::claim::Claim
+//! Read-only filesystem proxied to a ring-3 server. Calls run from a kernel task holding the server's capabilities, never from the client's table.
+//! The shared region is copied out and checked. A short read that does not end the file is an error. Not page-cached, or a refused read would be stored as zeros.
 
 use crate::vfs::{
     DirEnt, FileStat, FileSystem, FsErr, InodeKey, StatFs, INODE_KEY_LEN, S_IFCHR,
@@ -65,26 +37,19 @@ const NODES: usize = 8;
 
 /// What the kernel provides an endpoint mount.
 pub trait Link: Sync {
-    /// One call of the file protocol to the server: on its endpoint (the
-    /// root directory) when `node` is `None`, else through the open file's
-    /// capability the server lent (`node`, as an earlier call answered it).
-    /// The answer replaces `msg`. A lent capability arrives in the answer's
-    /// first capability entry and is the caller's to keep.
+    /// One file-protocol call. `node` of `None` is the server's endpoint. Otherwise it is the open file's lent capability.
+    /// The answer replaces `msg`. A lent capability is the answer's first capability entry, and the caller's to keep.
     fn call(&self, node: Option<u32>, msg: &mut MsgDesc) -> IdlResult;
     /// Give back a capability the server lent.
     fn close(&self, node: u32);
-    /// Copy `bytes` into the shared region at `off`; `false` when they do
-    /// not fit.
+    /// Copy `bytes` into the shared region at `off`. `false` when they do not fit.
     fn put(&self, off: usize, bytes: &[u8]) -> bool;
-    /// Copy the shared region at `off` into `out`; `false` when it does not
-    /// hold that many.
+    /// Copy the shared region at `off` into `out`. `false` when it does not hold that many.
     fn get(&self, off: usize, out: &mut [u8]) -> bool;
-    /// Which run of the server answers now (0: none): a capability one run
-    /// lent means nothing to the next.
+    /// Which run of the server answers now (0: none). A capability one run lent means nothing to the next.
     fn epoch(&self) -> u64;
 }
 
-/// The protocol's calls through a [`Link`].
 struct Via<'a>(&'a dyn Link, Option<u32>);
 
 impl Transport for Via<'_> {
@@ -107,14 +72,12 @@ struct State {
     clock: u64,
 }
 
-/// A mount served from ring 3.
 pub struct EndpointFs {
     fs_type: u32,
     link: SpinLock<Option<&'static dyn Link>>,
     state: Claim<State>,
 }
 
-/// The protocol's refusal as the VFS's.
 fn fs_err(code: u32) -> FsErr {
     match code {
         NOT_FOUND => FsErr::NotFound,
@@ -130,16 +93,14 @@ fn fs_err(code: u32) -> FsErr {
     }
 }
 
-/// The name a key carries (the path beneath the mount, zero-padded). Its last
-/// byte is the floor ([`floor_of`]).
+/// The key's path beneath the mount, zero-padded. Its last byte is the floor ([`floor_of`]).
 fn name_of(key: &InodeKey) -> &[u8] {
     let room = &key.bytes[..INODE_KEY_LEN - 1];
     let n = room.iter().position(|&c| c == 0).unwrap_or(room.len());
     &room[..n]
 }
 
-/// How many leading components of the key's name are the directory its opener's
-/// authority is rooted at: the server refuses a link that leads out of it.
+/// Leading path components that root the opener's authority. The server refuses a link that leaves them.
 fn floor_of(key: &InodeKey) -> u32 {
     u32::from(key.bytes[INODE_KEY_LEN - 1])
 }
@@ -163,8 +124,7 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 }
 
 impl EndpointFs {
-    /// A mount answering to `fs_type`, with no server until
-    /// [`EndpointFs::attach`].
+    /// A mount of `fs_type`, with no server until [`EndpointFs::attach`].
     pub const fn new(fs_type: u32) -> Self {
         EndpointFs {
             fs_type,
@@ -173,7 +133,6 @@ impl EndpointFs {
         }
     }
 
-    /// Give the mount its server.
     pub fn attach(&self, link: &'static dyn Link) {
         *self.link.lock() = Some(link);
     }
@@ -206,13 +165,11 @@ impl EndpointFs {
         lent.get().map(|c| c.raw()).ok_or(FsErr::Io)
     }
 
-    /// The slot of `key`'s open file, opened (and the oldest given back)
-    /// when the mount holds none.
+    /// Slot of `key`'s open file. Opens one, giving the oldest back, when the mount holds none.
     fn node(link: &dyn Link, st: &mut State, key: &InodeKey) -> Result<usize, FsErr> {
         st.clock += 1;
         let epoch = link.epoch();
-        // What an earlier run of the server lent names nothing now (or, by
-        // the same badge, another file).
+        // A capability an earlier run lent names nothing now, or by the same badge another file.
         for o in st.nodes.iter_mut() {
             if o.is_some_and(|o| o.epoch != epoch) && !cfg!(feature = "endpoint-epoch-canary") {
                 if let Some(old) = o.take() {
@@ -246,7 +203,6 @@ impl EndpointFs {
         Ok(i)
     }
 
-    /// Read into `dst` from `offset` through slot `i`'s capability.
     fn read_node(link: &dyn Link, st: &mut State, i: usize, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
         let Some(mut o) = st.nodes[i] else { return Err(FsErr::Io) };
         let mut node = NodeClient::new(Via(link, Some(o.node)));
@@ -258,8 +214,7 @@ impl EndpointFs {
             while done < dst.len() {
                 let want = (dst.len() - done).min(READ_MAX as usize);
                 let buf = Extent { off: DATA_OFF as u64, len: want as u32 };
-                // Gate canary `endpoint-short-read-canary`: the count as the
-                // server gave it, short or not.
+                // Gate canary `endpoint-short-read-canary`: the count as the server gave it, short or not.
                 let n = if cfg!(feature = "endpoint-short-read-canary") {
                     (Self::served(node.read(buf))?.count as usize).min(want)
                 } else {
@@ -276,8 +231,7 @@ impl EndpointFs {
             }
             Ok(())
         })();
-        // After a refused read the server's offset is not known: the next
-        // read seeks first.
+        // After a refused read the server's offset is unknown, so the next read seeks first.
         if r.is_err() {
             o.pos = u64::MAX;
         }
@@ -291,8 +245,7 @@ impl EndpointFs {
         let i = Self::node(link, &mut st, key)?;
         match Self::read_node(link, &mut st, i, offset, dst) {
             Ok(n) => Ok(n),
-            // A capability the server took back (its slots ran out) or that
-            // lapsed: open once more and read again.
+            // The server took the capability back, or it lapsed. Open once more and read again.
             Err(FsErr::Io) => {
                 if let Some(old) = st.nodes[i].take() {
                     link.close(old.node);
@@ -313,8 +266,7 @@ impl EndpointFs {
         if !link.get(OUT_OFF, &mut b) {
             return Err(FsErr::Io);
         }
-        // The server's rights word means nothing here: the caller's trees
-        // say what is allowed, and the syscall layer fills it.
+        // The server's rights word means nothing here. The caller's trees say what is allowed, and the syscall layer fills it.
         b[STAT_OFF_RIGHTS..STAT_OFF_RIGHTS + 4].fill(0);
         let n = azos_abi::fs::Stat::from_bytes(&b);
         // A kind this side does not name is not shown as a file it is not.
@@ -378,8 +330,7 @@ impl FileSystem for EndpointFs {
     }
 
     fn read_at(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
-        // Gate canary `endpoint-eof-canary`: a refused read is 0 bytes, the
-        // end of the file to the client.
+        // Gate canary `endpoint-eof-canary`: a refused read is 0 bytes, the end of the file to the client.
         if cfg!(feature = "endpoint-eof-canary") {
             return Ok(self.read(key, offset, dst).unwrap_or(0));
         }
@@ -470,9 +421,7 @@ impl FileSystem for EndpointFs {
         }
         let len = b.iter().position(|&c| c == 0).unwrap_or(b.len());
         let name = &b[..len];
-        // One component, whatever the server says: not empty, not `.` or
-        // `..`, no `/`, and nothing after the NUL that ends it (a name cut
-        // there could shadow another).
+        // Bytes after the terminating NUL could shadow another name.
         let one = !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && b[len..].iter().all(|&c| c == 0);
         if !one && !cfg!(feature = "endpoint-name-canary") {
             return Err(FsErr::Io);

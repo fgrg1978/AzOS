@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The ring-3 server's file protocol (`userspace/services/ext4d/src/service.rs`)
-//! through the generated `Dir` and `Node` clients, in process: what the
-//! kernel's `EndpointFs` asks, over a real image.
 
 #[path = "../../../../userspace/services/ext4d/src/service.rs"]
 mod service;
@@ -10,7 +7,6 @@ mod service;
 use azos_abi::fs::OpenFlags;
 use azos_abi::syscall_nr::{READDIR_NAME_BYTES, STATFS_BYTES, STAT_BYTES};
 
-/// The flags of a read-only open, as the `Dir` protocol carries them.
 const READ: u32 = OpenFlags::READ.bits() as u32;
 use azos_devif::fs::{
     DIR_BADGE, read_checked, DirCall, DirClient, DirIdl, Extent, NodeCall, NodeClient, NodeIdl, IS_DIR, NOT_FOUND, READ_MAX,
@@ -23,7 +19,6 @@ use service::{Host, Service, NODES};
 use std::cell::RefCell;
 use std::path::Path;
 
-/// Handles the test host derives: `BASE + badge`.
 const BASE: u32 = 1000;
 const NAME: u64 = 0;
 const OUT: u64 = 1024;
@@ -32,9 +27,8 @@ const DATA: u64 = 4096;
 struct TestHost {
     region: Vec<u8>,
     revoked: Vec<u32>,
-    /// The badge of each handle derived: handle `BASE + i` carries `lent[i]`.
+    /// Handle `BASE + i` carries `lent[i]`.
     lent: Vec<u32>,
-    /// Whether a revoke succeeds.
     revoke_ok: bool,
     incarnation: u32,
 }
@@ -65,15 +59,12 @@ impl Host for TestHost {
     }
 }
 
-/// The badge a handle the service lent carries.
 fn badge(s: &RefCell<Svc>, h: u32) -> u32 {
     s.borrow().host.lent[(h - BASE) as usize]
 }
 
 type Svc = Service<Mem, TestHost>;
 
-/// A call into the service as the server's handler makes it: the badge of
-/// the capability the call came through, then the interface's dispatch.
 struct Loop<'a>(&'a RefCell<Svc>, u32);
 
 impl Transport for Loop<'_> {
@@ -102,7 +93,6 @@ fn service() -> RefCell<Svc> {
     service_as(1)
 }
 
-/// Put `name` (NUL-terminated) at the region's name slot.
 fn name(s: &RefCell<Svc>, n: &str) -> Extent {
     let r = &mut s.borrow_mut().host.region;
     r[..n.len()].copy_from_slice(n.as_bytes());
@@ -116,8 +106,6 @@ fn open(s: &RefCell<Svc>, path: &str) -> Result<u32, u32> {
     Ok(lent.get().expect("a served open lends a node").raw())
 }
 
-/// Read the whole file at `path` the way the kernel does: `read_checked` in
-/// `READ_MAX` pieces until a read says the file ended.
 fn read_file(s: &RefCell<Svc>, path: &str) -> Result<Vec<u8>, u32> {
     let h = open(s, path)?;
     let mut node = NodeClient::new(Loop(s, badge(s, h)));
@@ -188,7 +176,6 @@ fn stat_list_and_statfs_answer_the_records() {
     assert!(get("deep").1 && get("dirlink").1, "a link to a directory lists as one");
     assert_eq!(get("fast").2, 11, "a link to a file lists its size");
 
-    // Many entries, in order of index, each once.
     let mut count = 0;
     for i in 0.. {
         let n = name(&s, "many");
@@ -247,7 +234,7 @@ fn names_outside_the_directory_and_extents_outside_the_region_are_refused() {
     let h = open(&s, "hello.txt").unwrap();
     let mut node = NodeClient::new(Loop(&s, badge(&s, h)));
     assert_eq!(outcome::served(node.read(Extent { off: region, len: 1 })), Err(outcome::BAD_ARGUMENT));
-    // A node's capability is no directory, and the directory is no node.
+    // A node capability is not a directory, and the directory capability is not a node.
     let mut as_dir = DirClient::new(Loop(&s, badge(&s, h)));
     assert_eq!(outcome::served(as_dir.statat(n, 0, out)), Err(outcome::DENIED));
     let mut as_node = NodeClient::new(Loop(&s, DIR_BADGE));
@@ -271,20 +258,14 @@ fn an_open_past_the_slots_revokes_the_oldest() {
     let _ = again;
 }
 
-/// **An open's capability names that open and no other, across a restart
-/// of the server**: a badge an earlier server lent reaches nothing in the
-/// next one, even when the next one has the slot in use for another file.
-/// The two runs here have different incarnations; two with the same one
-/// number their opens alike, and what stops a stale badge then is the kernel's
-/// epoch (the owner of the endpoint), not this server.
-///
-/// **Canary.** `badge-slot-canary`: the badge is the slot, as before.
+/// With one incarnation, opens are numbered alike. A stale badge is then the kernel epoch's problem (the endpoint's owner), not this server's.
+/// **Canary.** `badge-slot-canary`: the badge is the slot.
 #[test]
 fn a_badge_from_an_earlier_server_reaches_nothing() {
     let old = service_as(1000);
     let h = open(&old, "hello.txt").unwrap();
     let stale = badge(&old, h);
-    // The server dies; the next one opens another file into the same slot.
+    // The server dies. The next one opens another file into the same slot.
     let new = service_as(7);
     open(&new, "big.bin").unwrap();
     let mut node = NodeClient::new(Loop(&new, stale));
@@ -300,8 +281,7 @@ fn a_badge_from_an_earlier_server_reaches_nothing() {
     assert_eq!(outcome::served(node.fsync()), Err(outcome::NO_RESOURCE), "the revoked badge reaches the slot's new file");
 }
 
-/// **A slot whose capability could not be revoked is never used again**: the
-/// copy that was lent from it may still be out there.
+/// The copy that was lent may still be out, so the slot is never used again.
 #[test]
 fn a_slot_whose_revoke_failed_is_not_reused() {
     let s = service();
@@ -317,9 +297,6 @@ fn a_slot_whose_revoke_failed_is_not_reused() {
     assert_eq!(&s.borrow().host.region[DATA as usize..DATA as usize + got as usize], b"hello ext4\n");
 }
 
-/// **The directory answers only the kernel's capability** (its badge,
-/// `DIR_BADGE`): another holder of the endpoint cannot drive writes into
-/// the shared region.
 #[test]
 fn a_dir_call_without_the_kernels_badge_is_denied() {
     let s = service();
@@ -329,15 +306,12 @@ fn a_dir_call_without_the_kernels_badge_is_denied() {
     assert_eq!(outcome::served(DirClient::new(Loop(&s, DIR_BADGE)).statat(n, 0, out)), Ok(()));
 }
 
-/// **A completion that comes after its waiter gave up is dropped, not taken
-/// for the next entry's**: the server's ring would otherwise answer every
-/// later read with the one before it.
-///
+/// Taken as the next entry's, a late completion would answer every later read with the one before it.
 /// **Canary.** `stale-completion-canary`.
 #[test]
 fn a_late_completion_is_dropped() {
     use service::{completion, Completion};
-    // Entry 7 timed out; its completion, then entry 8's, are in the ring.
+    // Entry 7 timed out. Its completion, then entry 8's, are in the ring.
     let ring = [(7u64, 512i32), (8, 1024)];
     let mut got = None;
     for &(tag, r) in &ring {
@@ -363,14 +337,8 @@ fn open_beneath(s: &RefCell<Svc>, path: &str, floor: u32) -> Result<Vec<u8>, u32
     Ok(s.borrow().host.region[DATA as usize..DATA as usize + got as usize].to_vec())
 }
 
-/// **A link cannot take the caller out of the directory its authority is
-/// rooted at**: `floor` components of the name are that directory, and a `..`
-/// past it or an absolute target is refused (`DENIED`, Denied), where the
-/// same names from the mount's root are the files they name. A link that stays
-/// inside still works, and a deeper floor shrinks what is inside.
-///
-/// **Canary.** `escape-canary`: the resolution may leave the directory, and the
-/// refusals below turn into reads of `hello.txt`.
+/// `floor` leading components root the caller. A link that stays inside works. A `..` past the floor, or an absolute target, is refused. The same names from the root are the files they name, and a deeper floor shrinks what is inside.
+/// **Canary.** `escape-canary`: the resolution may leave the directory, and the refusals below turn into reads of `hello.txt`.
 #[test]
 fn a_link_out_of_the_callers_directory_is_refused() {
     let s = service();
@@ -388,13 +356,8 @@ fn a_link_out_of_the_callers_directory_is_refused() {
     assert_eq!(outcome::served(DirClient::new(Loop(&s, DIR_BADGE)).statat(n, 0, out)), Ok(()));
 }
 
-/// **Stat, listing and statfs keep to the caller's directory as an open
-/// does**: a link that leads out of it is refused (`DENIED`), and in a listing
-/// of the directory itself such an entry is shown as the link it is, not as
-/// the file or directory it points at outside.
-///
-/// **Canary.** `escape-canary`: the same names are resolved out of the
-/// directory.
+/// A link out of the caller's directory is refused. Listed there, it shows as the link, not as the outside target.
+/// **Canary.** `escape-canary`: the same names are resolved out of the directory.
 #[test]
 fn stat_listing_and_statfs_refuse_a_link_out_of_the_callers_directory() {
     let s = service();
@@ -433,13 +396,8 @@ fn stat_listing_and_statfs_refuse_a_link_out_of_the_callers_directory() {
     assert!(get(&whole, "outdir").1 && get(&whole, "out").2 == 11, "from the root the same links list as their targets");
 }
 
-/// **A link in the granted directory's own path does not move the grant**:
-/// rooted at `grant`, which the image makes a link to `private`, open, stat,
-/// listing and statfs are all refused, where from the root the link is the
-/// directory it names.
-///
-/// **Canary.** `escape-canary`: the grant's components are followed through
-/// links, and the refusals below become answers.
+/// Rooted at `grant`, a link to `private`, open, stat, listing and statfs are refused. From the root the link is the directory it names.
+/// **Canary.** `escape-canary`: the grant's components are followed through links, and the refusals below become answers.
 #[test]
 fn a_link_in_the_granted_directorys_path_is_refused() {
     let s = service();
@@ -454,9 +412,7 @@ fn a_link_in_the_granted_directorys_path_is_refused() {
     assert!(outcome::served(dir().readdir(n, 0, 0, Extent { off: OUT, len: READDIR_NAME_BYTES as u32 })).unwrap().present);
 }
 
-/// **Listing a directory is linear:** one entry per call, each answered from
-/// the cursor and its own inode, not by another scan of the directory.
-///
+/// One entry per call, from the cursor and its own inode, not from another scan of the directory.
 /// **Canary.** `seen-resolve-canary`: every entry is resolved by path.
 #[test]
 fn listing_a_directory_costs_steps_linear_in_its_entries() {
@@ -477,13 +433,8 @@ fn listing_a_directory_costs_steps_linear_in_its_entries() {
     assert!(steps <= 20 * (count + 1), "{steps} directory steps for {count} entries");
 }
 
-/// **Discriminates.** One directory request spends one step allowance, however
-/// many paths it resolves: the walk to an entry and the resolving of the link
-/// the entry is share it, so a request cannot hold the single-threaded server
-/// for twice the budget the client waits.
-///
-/// **Canary.** `seen-budget-canary`: resolving a listed entry starts a new
-/// allowance.
+/// The walk to an entry and resolving the link that entry is share one step allowance, so one request cannot hold the server for twice the budget the client waits.
+/// **Canary.** `seen-budget-canary`: resolving a listed entry starts a new allowance.
 #[test]
 fn one_directory_request_spends_one_step_allowance() {
     let s = service();

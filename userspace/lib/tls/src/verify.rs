@@ -1,23 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The pinned server verifier.
-//!
-//! What a handshake must show for the client to go on:
-//!
-//! 1. the end-entity certificate parses (webpki, the same parser that checks
-//!    the handshake signature, and whose SubjectPublicKeyInfo is what is
-//!    pinned) and is valid for the server name;
-//! 2. it is inside its validity window **at the instant rustls hands in**,
-//!    which is the configured [`TimeProvider`](rustls::time_provider::TimeProvider)'s
-//!    and never the verifier's own clock;
-//! 3. the SHA-256 of its SubjectPublicKeyInfo is one of the pins;
-//! 4. the server proves it holds that key: the handshake signature is verified
-//!    by the provider against the certificate's key (TLS 1.2 and 1.3).
-//!
-//! No chain is built and no issuer is consulted: the pin is the trust anchor,
-//! so intermediates are ignored and a certificate renewed under the same key
-//! keeps working. A mismatch is [`PinMismatch`], carried as the certificate
-//! error `Other`.
+//! The pin is the trust anchor: no chain is built, intermediates are ignored, and a certificate renewed under the same key keeps working.
+//! Validity is the [`UnixTime`] rustls hands in, never this verifier's clock. A mismatch is [`PinMismatch`], carried as the certificate error `Other`.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -35,7 +19,6 @@ use crate::der;
 /// The certificate's key is none of the pins.
 #[derive(Debug)]
 pub struct PinMismatch {
-    /// The pin the server presented.
     pub presented: Pin,
 }
 
@@ -55,7 +38,6 @@ pub struct PinnedVerifier {
 }
 
 impl PinnedVerifier {
-    /// A verifier for `pins`, checking handshake signatures with `algorithms`.
     pub fn new(pins: &[Pin], algorithms: WebPkiSupportedAlgorithms) -> Arc<Self> {
         Arc::new(Self { pins: pins.to_vec(), algorithms })
     }

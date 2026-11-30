@@ -16,7 +16,7 @@ fn boot_keyboard_modifiers_six_keys() {
     let l = Layout::parse(BOOT_KEYBOARD).unwrap();
     assert!(!l.has_ids && l.keys && !l.pointer);
     assert_eq!(l.n_ids, 1);
-    // 8 modifier bits, a reserved byte, six key bytes; the LED output is no input.
+    // 8 modifier bits, a reserved byte, six key bytes. The LED output is not an input.
     assert_eq!(l.bits[0], 64);
     assert_eq!(l.max_report_bytes(), 8);
     assert_eq!(kinds(&l), vec![(Kind::Bits, 0, 1, 8), (Kind::Array, 16, 8, 6)]);
@@ -80,7 +80,7 @@ fn vendor_collections_give_nothing() {
 fn apple_keyboard_keeps_only_keyboard() {
     let l = Layout::parse(APPLE_KEYBOARD).unwrap();
     assert!(l.has_ids && l.keys && !l.pointer);
-    // IDs 1 (keyboard) and 2 (consumer) have input; 0x11 has a Feature item only.
+    // IDs 1 (keyboard) and 2 (consumer) have input. 0x11 has a Feature item only.
     assert_eq!(&l.ids[..l.n_ids as usize], &[1, 2]);
     assert_eq!(&l.bits[..2], &[64, 8]);
     // The consumer collection is nobody's: the keyboard's two controls are all.
@@ -118,7 +118,7 @@ fn gamepad_is_not_pointer() {
 
 #[test]
 fn explicit_usages_judged_singly() {
-    // Keyboard app; a variable item with Usage lists (A, B, F1) of 1 bit each.
+    // Keyboard app. A variable item with Usage lists (A, B, F1) of 1 bit each.
     let d = [
         0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x09, 0x04, 0x09, 0x05, 0x09, 0x3a, 0x15, 0x00, 0x25, 0x01, 0x75,
         0x01, 0x95, 0x03, 0x81, 0x02, 0xc0,
@@ -143,8 +143,7 @@ fn push_pop_restore_globals() {
 
 #[test]
 fn long_item_skipped_usage_page() {
-    // A long item (0xfe, 2 data bytes, tag 0x10) before a keyboard whose
-    // application usage is the extended 0x00010006.
+    // A long item (0xfe, 2 data bytes, tag 0x10) before a keyboard whose application usage is the extended 0x00010006.
     let d = [
         0xfe, 0x02, 0x10, 0xaa, 0xbb, 0x0b, 0x06, 0x00, 0x01, 0x00, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15,
         0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0xc0,
@@ -163,13 +162,12 @@ fn malformed_descriptor_refused() {
     assert_eq!(Layout::parse(&[0xc0]).err(), Some(ParseError::Unbalanced));
     // Pop with nothing pushed.
     assert_eq!(Layout::parse(&[0xb4]).err(), Some(ParseError::Unbalanced));
-    // The empty descriptor parses to nothing useful.
     assert!(!Layout::parse(&[]).unwrap().is_useful());
 }
 
 #[test]
 fn too_many_controls_error() {
-    // Keyboard app; each main item names 16 explicit usages: 3 items = 48 controls.
+    // Keyboard app. Each main item names 16 explicit usages: 3 items = 48 controls.
     let mut d = vec![0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10];
     for _ in 0..3 {
         for u in 4..20u8 {
@@ -201,7 +199,6 @@ fn logical_max_signed_with_min() {
     ];
     let l = Layout::parse(&d).unwrap();
     assert_eq!(l.controls()[0].lmax, 255);
-    // And -127..127 is signed.
     let m = Layout::parse(BOOT_MOUSE).unwrap();
     assert_eq!(m.controls()[1].lmin, -127);
 }

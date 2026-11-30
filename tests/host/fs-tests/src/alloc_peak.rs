@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The largest single heap allocation each test thread has made since its
-//! last [`reset`]: what a test reads to show that a call never took a buffer
-//! the size of the file it works on.
+//! The largest single heap allocation each test thread has made since its last [`reset`]: what a test reads to show that a call never took a buffer the size of the file it works on.
 
 #![cfg(test)]
 
@@ -31,12 +29,10 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-/// Forget what this thread has allocated so far.
 pub fn reset() {
     LARGEST.with(|l| l.set(0));
 }
 
-/// The largest allocation of this thread since [`reset`].
 pub fn largest() -> usize {
     LARGEST.with(|l| l.get())
 }

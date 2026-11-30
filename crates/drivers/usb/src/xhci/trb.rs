@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Transfer request blocks (xHCI 1.2, section 6.4): the 16-byte ring entry, the types the driver issues, and the event decoders.
+//! Transfer request blocks (xHCI 1.2, section 6.4).
 
 pub const TRB_BYTES: usize = 16;
 
@@ -67,14 +67,13 @@ pub const C_IDT: u32 = 1 << 6;
 pub const C_BSR_DC: u32 = 1 << 9;
 /// Data/Status: direction IN.
 pub const C_DIR_IN: u32 = 1 << 16;
-/// Isoch, first TRB: schedule the TD for the next service interval (xHCI 1.2 §6.4.1.3). TBC is bits 8:7, TLBPC bits 19:16 of the same word.
+/// Isoch, first TRB: schedule the TD for the next service interval (xHCI 1.2 §6.4.1.3). TBC is bits 8:7 and TLBPC bits 19:16 of the same word.
 pub const C_SIA: u32 = 1 << 31;
 /// Setup: transfer type, bits 17:16.
 pub const C_TRT_NONE: u32 = 0 << 16;
 pub const C_TRT_OUT: u32 = 2 << 16;
 pub const C_TRT_IN: u32 = 3 << 16;
 
-/// One TRB: the 64-bit parameter, the status word and the control word.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Trb {
     pub param: u64,
@@ -93,11 +92,9 @@ impl Trb {
     pub fn cycle(&self) -> bool {
         self.control & C_CYCLE != 0
     }
-    /// The completion code of an event.
     pub fn code(&self) -> u8 {
         (self.status >> 24) as u8
     }
-    /// The slot id of an event or a command TRB.
     pub fn slot(&self) -> u8 {
         (self.control >> 24) as u8
     }
@@ -109,7 +106,6 @@ impl Trb {
     pub fn residue(&self) -> u32 {
         self.status & 0x00ff_ffff
     }
-    /// Port id of a port status change event.
     pub fn port_id(&self) -> u8 {
         (self.param >> 24) as u8
     }

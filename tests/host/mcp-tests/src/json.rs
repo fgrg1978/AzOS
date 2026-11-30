@@ -36,17 +36,14 @@ fn scalars_and_structures() {
 fn strings() {
     assert_eq!(p(r#""a\"b\\c\/d\b\f\n\r\t""#), Ok(Value::str("a\"b\\c/d\u{8}\u{c}\n\r\t")));
     assert_eq!(p(r#""Aé""#), Ok(Value::str("Aé")));
-    // A surrogate pair is one character.
     assert_eq!(p(r#""😀""#), Ok(Value::str("😀")));
-    // Raw UTF-8 passes through.
     assert_eq!(p("\"é€😀\""), Ok(Value::str("é€😀")));
     assert_eq!(p(r#""\u0000""#), Ok(Value::str("\0")));
-    // Lone surrogates, either half.
+    // High surrogate and low surrogate, each alone.
     assert!(matches!(p(r#""\ud83d""#), Err(ParseError::BadString(_))));
     assert!(matches!(p(r#""\ud83dx""#), Err(ParseError::BadString(_))));
     assert!(matches!(p(r#""\ude00""#), Err(ParseError::BadString(_))));
     assert!(matches!(p(r#""\ud83dA""#), Err(ParseError::BadString(_))));
-    // Bad escapes, short \u, raw control characters.
     assert!(matches!(p(r#""\x""#), Err(ParseError::BadString(_))));
     assert!(matches!(p(r#""\u12g4""#), Err(ParseError::BadString(_))));
     assert_eq!(p(r#""\u12"#), Err(ParseError::Eof));
@@ -83,7 +80,6 @@ fn depth_is_bounded() {
     let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
     assert!(p(&deep(MAX_DEPTH)).is_ok());
     assert_eq!(p(&deep(MAX_DEPTH + 1)), Err(ParseError::TooDeep));
-    // A hostile megabyte of brackets is refused without recursing it.
     assert_eq!(p(&"[".repeat(1 << 20)), Err(ParseError::TooDeep));
     let deep_obj = format!("{}1{}", "{\"a\":".repeat(MAX_DEPTH + 1), "}".repeat(MAX_DEPTH + 1));
     assert_eq!(p(&deep_obj), Err(ParseError::TooDeep));
@@ -92,8 +88,6 @@ fn depth_is_bounded() {
 #[test]
 fn size_and_member_count_are_bounded() {
     use azos_mcp::json::{MAX_LEN, MAX_MEMBERS};
-    // A hostile object of ~100 K tiny distinct keys is refused at the member
-    // limit, after MAX_MEMBERS^2/2 comparisons, not 5 G.
     let many: String =
         (0..100_000).map(|i| format!("\"{i}\":0")).collect::<Vec<_>>().join(",");
     assert_eq!(p(&format!("{{{many}}}")), Err(ParseError::TooManyMembers));
@@ -109,7 +103,6 @@ fn size_and_member_count_are_bounded() {
     assert_eq!(p(&obj(MAX_MEMBERS + 1)), Err(ParseError::TooManyMembers));
     // Inside the limit a repeated key is still a duplicate.
     assert!(matches!(p(r#"{"a":1,"a":2}"#), Err(ParseError::DuplicateKey(_))));
-    // The text itself is bounded.
     let big = format!("[{}0]", "0,".repeat(MAX_LEN / 2));
     assert!(big.len() > MAX_LEN);
     assert_eq!(p(&big), Err(ParseError::TooLong));
@@ -117,7 +110,6 @@ fn size_and_member_count_are_bounded() {
     assert_eq!(fits.len(), MAX_LEN);
     assert!(p(&fits).is_ok());
     assert_eq!(p(&format!("{fits} ")), Err(ParseError::TooLong));
-    // Through JSON-RPC the oversize is a parse error reply.
     assert!(azos_mcp::jsonrpc::decode(&big).is_err());
 }
 

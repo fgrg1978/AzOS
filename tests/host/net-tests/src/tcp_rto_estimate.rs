@@ -1,55 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The retransmission timer's round-trip estimate with several segments in
-//! flight: the SRTT, RTTVAR and RTO this stack keeps (`tcp::conn_rtt`) against
-//! a path whose round-trip time is scripted, so the right answer is known.
-//!
-//! **What limits the samples.** `tcp.rs` times one segment at a time
-//! (RFC 6298 §3). A sample needs the ACK of that one segment, the next
-//! measurement starts only with the next new segment sent, and any
-//! retransmission ends the measurement in progress (Karn). With N segments in
-//! flight that is at most one sample per round trip out of N ACKs, and none
-//! across a loss.
-//!
-//! **Two estimates beside it**, neither driving a timer:
-//! - *every ACK*: the same RFC 6298 arithmetic, integer for integer, fed from
-//!   every ACK that acknowledges new data, as RFC 7323 timestamps would allow.
-//!   The receiver echoes the send time of the segment RFC 7323 §4.3 names,
-//!   carried beside the ACK rather than in an option.
-//! - *1 ms floor*: the stack's own samples, with the variance term's floor at
-//!   the clock granularity G = 1 ms, as RFC 6298 §2.3 writes it — this stack's
-//!   formula before the floor became `RTO_VAR_FLOOR_MS`
-//!   (200 ms). It separates what the samples cost from what the formula costs.
-//!
-//! Each has an RFC 6298 §5 timer of its own, never backed off, armed when data
-//! leaves with nothing in flight and restarted whenever an ACK restarts the
-//! stack's (`RttEstimate::timer_start`): an ACK of new data or
-//! one reporting new SACKed bytes during SACK recovery;
-//! an ACK that arrives after it would have expired is counted, and counted
-//! again as spurious when a copy of the data that was not lost had already
-//! left by then, other than one the stack's own timer resent: that copy would
-//! not exist had this estimate's timer been the one running.
-//!
-//! **The path.** Half the RTT each way, arrival order kept; jitter adds a
-//! uniform extra delay to each segment on the way out. The receiver is a model
-//! that acknowledges every segment at once with SACK blocks, without window
-//! scaling. Two senders: *bulk* writes whenever the window has room and the
-//! window is N segments, so with no bottleneck to space them the flight leaves
-//! and returns as a burst of N; *paced* writes one segment every RTT/N of the
-//! path's slowest RTT into a 44-segment window, so N segments are spread over
-//! the round trip. In the lossy runs each data segment on the wire, new or
-//! resent, is dropped with probability 2%, drawn from a splitmix64 stream: one
-//! run per seed in `LOSS_SEEDS`, each printed, then their mean, min and max.
-//! A periodic loss of every 50th data segment, the pattern these runs were
-//! first measured with, is kept as a secondary run: it never clusters, and it
-//! halves a flow at fixed intervals. `tcp_tick` runs every 5 ms. The clock is
-//! the test clock.
-//!
-//! **Asserted** is only what makes the numbers trustworthy: the stream arrives
-//! intact; every sample the stack takes moves its estimate exactly as the
-//! harness predicts from the send time of the timed segment; and with one
-//! segment in flight and nothing resent, the every-ACK estimate ends where the
-//! stack's does. How good the estimate is gets printed.
+//! SRTT, RTTVAR and RTO (`tcp::conn_rtt`) with several segments in flight, against a scripted round-trip time.
 
 use super::tcp_rx::{begin, OUR_IP, PEER_IP};
 use super::tcp_throughput::{spread, SplitMix64};
@@ -60,30 +11,22 @@ const SYN: u8 = 0x02;
 const ACK: u8 = 0x10;
 
 const TICKS_PER_MS: u64 = 10_000;
-/// How often the simulation calls `tcp_tick`.
 const TICK: u64 = 5 * TICKS_PER_MS;
 
 const PORT_A: u16 = 47300;
 const PORT_B: u16 = 7993;
 const MSS: u64 = 1460;
 
-/// The random-loss runs lose each data segment on the wire with this
-/// probability, in a million: 2%.
+/// Loss probability of each data segment on the wire, in a million (2%).
 const LOSS_PPM: u64 = 20_000;
-/// One random-loss run per seed.
 const LOSS_SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
-/// The secondary, periodic run loses every `LOSS_EVERY`-th data segment on
-/// the wire.
 const LOSS_EVERY: usize = 50;
 
-/// Which data segments on the wire, new or resent, are lost.
+/// Data segments on the wire, new or resent.
 #[derive(Clone, Copy, PartialEq)]
 enum Loss {
     None,
-    /// Each one independently, with probability `ppm` in a million, drawn from
-    /// a `SplitMix64` seeded with `seed`.
     Random { ppm: u64, seed: u64 },
-    /// Every `n`-th one.
     Periodic(usize),
 }
 
@@ -105,7 +48,6 @@ const RTO_INITIAL: u64 = 1_000 * TICKS_PER_MS;
 const RTO_MIN: u64 = 200 * TICKS_PER_MS;
 /// `RTO_VAR_FLOOR_MS`: the least the variance term adds to SRTT.
 const VAR_FLOOR: u64 = 200 * TICKS_PER_MS;
-/// The clock granularity G, the variance term's only floor before `RTO_VAR_FLOOR_MS`.
 const G: u64 = TICKS_PER_MS;
 const RTO_MAX: u64 = 60_000 * TICKS_PER_MS;
 
@@ -121,7 +63,6 @@ fn ms(ticks: u64) -> f64 {
     ticks as f64 / TICKS_PER_MS as f64
 }
 
-/// The TCP segment in a recorded Ethernet frame.
 fn tcp_of(f: &[u8]) -> Option<Vec<u8>> {
     if f.len() < 34 || u16::from_be_bytes([f[12], f[13]]) != 0x0800 || f[14 + 9] != 6 {
         return None;
@@ -131,7 +72,6 @@ fn tcp_of(f: &[u8]) -> Option<Vec<u8>> {
     Some(f[14 + ihl..end].to_vec())
 }
 
-/// Everything the stack sent since the last call.
 fn take_segments() -> Vec<Vec<u8>> {
     let frames = std::mem::take(&mut *crate::raw::FRAMES.lock().unwrap());
     frames.iter().filter_map(|f| tcp_of(f)).collect()
@@ -141,8 +81,7 @@ fn payload_of(s: &[u8]) -> &[u8] {
     &s[((s[12] >> 4) as usize) * 4..]
 }
 
-/// An RFC 6298 estimate: SRTT and RTTVAR in ticks × `RTT_SCALE`, RTO in ticks,
-/// and the least the variance term may add.
+/// RFC 6298 estimate: SRTT and RTTVAR in ticks × `RTT_SCALE`, RTO in ticks, and the least the variance term may add.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Est {
     measured: bool,
@@ -157,7 +96,6 @@ impl Est {
         Est { measured: false, srtt: 0, rttvar: 0, rto: RTO_INITIAL, floor }
     }
 
-    /// The stack's estimate, whose floor is `RTO_VAR_FLOOR_MS`.
     fn of(r: tcp::RttEstimate) -> Self {
         Est { measured: r.measured, srtt: r.srtt, rttvar: r.rttvar, rto: r.rto_ticks, floor: VAR_FLOOR }
     }
@@ -187,12 +125,10 @@ impl Est {
     }
 }
 
-/// The round-trip time of the path, in ms, as a function of the time since
-/// the connection was established.
+/// Round-trip time of the path, in ms, against time since the connection was established.
 #[derive(Clone, Copy)]
 enum Shape {
     Constant(u64),
-    /// `from` until `at` ms, `to` after.
     Step { from: u64, to: u64, at: u64 },
     /// `base`, plus a uniform 0..=`spread` on each segment's way out.
     Jitter { base: u64, spread: u64 },
@@ -207,7 +143,6 @@ impl Shape {
         }
     }
 
-    /// The RTT without jitter at `t` ms.
     fn base(&self, t: u64) -> u64 {
         match *self {
             Shape::Constant(r) => r,
@@ -237,8 +172,6 @@ impl Shape {
         }
     }
 
-    /// The paced sender's interval for `n` segments per round trip of the
-    /// slowest RTT the path has, in ticks.
     fn pace(&self, n: u64) -> u64 {
         let rtt = match *self {
             Shape::Constant(r) => r,
@@ -248,7 +181,6 @@ impl Shape {
         rtt * TICKS_PER_MS / n
     }
 
-    /// How long a run lasts, in ms after establishment.
     fn duration(&self) -> u64 {
         match *self {
             Shape::Constant(r) => (300 * r).clamp(3_000, 60_000),
@@ -264,8 +196,7 @@ enum Sender {
     Paced,
 }
 
-/// A receiver that holds everything, acknowledges every segment with the
-/// ranges it holds as SACK blocks, and keeps RFC 7323's TS.Recent.
+/// Holds every byte, ACKs with SACK blocks, and keeps RFC 7323's TS.Recent.
 struct Receiver {
     window: u16,
     iss: u32,
@@ -277,7 +208,6 @@ struct Receiver {
     /// The send time of the segment the next ACK's timestamp would echo.
     ts_recent: u64,
     corrupt: bool,
-    /// Data segments that brought nothing the receiver did not hold.
     duplicates: u64,
 }
 
@@ -306,15 +236,13 @@ impl Receiver {
         s
     }
 
-    /// The reply to `s`, which left the sender at `sent`, and the send time
-    /// that reply's timestamp echo would carry.
+    /// Reply to `s` (sent at `sent`), and the send time its timestamp echo would carry.
     fn on_segment(&mut self, s: &[u8], sent: u64) -> Option<(Vec<u8>, u64)> {
         let seq = be32(&s[4..8]);
         if s[13] & SYN != 0 {
             self.base = seq.wrapping_add(1);
             self.synced = true;
-            // MSS 1460 and SACK-Permitted. No Window Scale: the window field
-            // is the flight cap in octets.
+            // MSS 1460 and SACK-Permitted. No Window Scale: the window field is the flight cap in octets.
             let opts = [2, 4, 0x05, 0xB4, 1, 1, 4, 2];
             return Some((self.build(self.iss, self.base, SYN | ACK, &opts), 0));
         }
@@ -332,9 +260,7 @@ impl Receiver {
         if end <= self.rcv_nxt || self.held.iter().any(|&(a, b)| a <= start && end <= b) {
             self.duplicates += 1;
         }
-        // RFC 7323 §4.3: TS.Recent follows a segment that starts at or before
-        // the last ACK sent, which here is always RCV.NXT, and never one past
-        // a hole.
+        // RFC 7323 §4.3: TS.Recent follows a segment that starts at or before the last ACK sent (here always RCV.NXT), never one past a hole.
         if start <= self.rcv_nxt && sent >= self.ts_recent {
             self.ts_recent = sent;
         }
@@ -378,7 +304,6 @@ impl Receiver {
     }
 }
 
-/// A segment on its way to the receiver.
 struct Out {
     arrive: u64,
     seg: Vec<u8>,
@@ -386,18 +311,15 @@ struct Out {
     /// The stack's RTO and the every-ACK RTO when it left.
     rto: u64,
     rto_every: u64,
-    /// New data, not a resend.
     first: bool,
 }
 
-/// An ACK on its way back.
 struct Back {
     arrive: u64,
     seg: Vec<u8>,
     echo: u64,
 }
 
-/// A data segment the stack put on the wire.
 struct Tx {
     start: u64,
     end: u64,
@@ -407,10 +329,8 @@ struct Tx {
     timer: bool,
 }
 
-/// Had a copy of stream offset `una` that was not lost left by `by`? Then a
-/// timer that expired at `by` fired while the data or its ACK was on its way.
-/// `timer_copies`: whether a copy the stack's own timer resent counts; one sent
-/// at `by` itself never does, being the resend of the timeout judged.
+/// A non-lost copy of offset `una` had left by `by`.
+/// A timer resend counts only when `timer_copies` is set, and one sent at `by` itself never does: it is the resend of the timeout judged.
 fn on_its_way(txs: &[Tx], una: u64, by: u64, timer_copies: bool) -> bool {
     txs.iter().rev().any(|x| {
         x.start <= una && una < x.end && !x.lost && x.sent <= by
@@ -418,7 +338,6 @@ fn on_its_way(txs: &[Tx], una: u64, by: u64, timer_copies: bool) -> bool {
     })
 }
 
-/// What one estimate did over a run.
 #[derive(Default)]
 struct Track {
     samples: u64,
@@ -428,17 +347,13 @@ struct Track {
     /// (ms since establishment, SRTT in ms) at every tick once it had a sample.
     srtt: Vec<(u64, f64)>,
     ticks: u64,
-    /// Ticks with the RTO below the slowest RTT of the path.
     below: u64,
-    /// New segments whose round trip took longer than the RTO they left under.
     slower: u64,
-    /// ACKs restarting the stack's timer that arrived after this estimate's
-    /// had expired.
+    /// ACKs that restarted the stack's timer and arrived after this estimate's had expired.
     late: u64,
     spurious_late: u64,
     at_step: Option<u64>,
-    /// (ms after the step, samples since the step) when SRTT first came
-    /// within 10% of the new RTT.
+    /// (ms after the step, samples since the step) when SRTT first came within 10% of the new RTT.
     adapt: Option<(u64, u64)>,
 }
 
@@ -513,9 +428,7 @@ struct Report {
     duplicates: u64,
     rtos: u64,
     spurious_rtos: u64,
-    /// ACKs that acknowledged new data.
     acks: u64,
-    /// Measurements ended by a retransmission before their ACK.
     karn: u64,
     segments: u64,
     round_trip_sum: u64,
@@ -544,8 +457,7 @@ fn run(shape: Shape, sender: Sender, flight: u64, loss: Loss, trace: bool) -> Re
     let mut now = 50_000_000u64;
     azos_drv_irqchip::clint::set_test_time(now);
     let mut rng = 0x2545_F491_4F6C_DD1Du64;
-    // Its own stream, apart from the jitter's: a loss draw must not move the
-    // delays a jittered run would otherwise have had.
+    // Its own stream, apart from the jitter's: a loss draw must not move the delays a jittered run would otherwise have had.
     let mut loss_rng = SplitMix64::new(match loss {
         Loss::Random { seed, .. } => seed,
         _ => 0,
@@ -582,9 +494,8 @@ fn run(shape: Shape, sender: Sender, flight: u64, loss: Loss, trace: bool) -> Re
         Vec::new()
     };
     let mut buf = [0u8; MSS as usize];
-    // Segments taken off the wire around `tcp_tick` and recorded at the top of
-    // the next pass, with whether the tick sent them; and the timeouts whose
-    // spuriousness is judged once everything sent before them is recorded.
+    // Segments around `tcp_tick` are recorded next pass, flagged if the tick sent them.
+    // A timeout's spuriousness is judged once everything sent before it is recorded.
     let mut pending: Vec<(Vec<u8>, bool)> = Vec::new();
     let mut rto_checks: Vec<(u64, u64)> = Vec::new();
     let give_up = now + 200_000 * TICKS_PER_MS;
@@ -718,9 +629,7 @@ fn run(shape: Shape, sender: Sender, flight: u64, loss: Loss, trace: bool) -> Re
             let post = rtt(a);
             if let (Some(base), false) = (iss1, bk.seg[13] & SYN != 0) {
                 let off = ack.wrapping_sub(base) as u64;
-                // The shadow timers restart whenever this ACK restarted the
-                // stack's: an ACK of new data, or new SACK information during
-                // SACK recovery.
+                // The shadow timers restart whenever this ACK restarted the stack's: an ACK of new data, or new SACK information during SACK recovery.
                 let restarted = post.timer_start == now;
                 if restarted && una < highest {
                     o.every.ack(every_deadline, now, una, &txs);
@@ -733,8 +642,6 @@ fn run(shape: Shape, sender: Sender, flight: u64, loss: Loss, trace: bool) -> Re
                         every.sample(now - bk.echo);
                         o.every.sampled(now, mean);
                     }
-                    // The stack's own sample, if this ACK covers the timed
-                    // segment.
                     if let Some(s) = pre.timed_seq {
                         let end = s.wrapping_sub(base) as u64;
                         if end <= off {
@@ -834,12 +741,7 @@ fn adapt(a: Option<(u64, u64)>) -> String {
     }
 }
 
-/// SRTT, RTTVAR and RTO against a constant, a stepped and a jittered RTT, for
-/// bulk flights of 1, 4 and 16 segments and a paced flight of 16, without
-/// loss, with 2% random loss (one run per seed, then mean, min and max) and
-/// with a periodic 1-in-50 loss, beside the every-ACK and 1 ms floor
-/// estimates. Printed; asserted only that the stream arrives intact and the
-/// instrument reads what the stack computed.
+/// Printed. Asserted only that the stream arrives intact and the instrument reads what the stack computed.
 #[test]
 fn rto_estimate_against_a_known_rtt_with_a_flight_in_the_air() {
     let shapes = [

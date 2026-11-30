@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SYN cookies (RFC 4987 §3.6, Kconfig `TCP_SYNCOOKIES`): a listener whose
-//! half-open slots are all taken answers with a stateless SYN-ACK, and the
-//! third leg that carries the cookie back becomes the connection.
+//! SYN cookies (RFC 4987 §3.6, Kconfig `TCP_SYNCOOKIES`).
 //!
 //! **Canary**: built with `CONFIG_TCP_SYNCOOKIES=n`, the listener reaps its
 //! oldest half-open connection instead, and every test here fails:
@@ -15,7 +13,6 @@ use super::tcp_rx::begin as tcp_rx_begin;
 use super::{tcp, wire};
 use azos_limits::TCP_MAX_CONNS;
 
-/// A pool seeded with bytes that are not a constant.
 fn seeded_pool(buf: &mut [u8]) -> bool {
     for (i, b) in buf.iter_mut().enumerate() {
         *b = (i as u8).wrapping_mul(37).wrapping_add(0x5B);
@@ -23,8 +20,7 @@ fn seeded_pool(buf: &mut [u8]) -> bool {
     true
 }
 
-/// The serial guard of `tcp_rx::begin`, plus an entropy source that is seeded
-/// (cookies need a secret the pool drew); drops it again with the guard.
+/// Guard from `tcp_rx::begin`, plus the entropy source. Drop clears it: a cookie needs a secret the pool drew.
 struct Run(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl Drop for Run {
@@ -53,11 +49,8 @@ const ACK: u8 = 0x10;
 const WIN: u16 = u16::MAX;
 const TICKS_PER_S: u64 = 10_000_000;
 
-/// The half-open cap: half the table.
 const CAP: usize = TCP_MAX_CONNS / 2;
 
-/// Fill the half-open cap of listener `port` with SYNs from `CAP` distinct
-/// ports. Returns each one's (peer port, peer ISN, our SYN-ACK), oldest first.
 fn flood(port: u16, base: u16) -> Vec<(u16, u32, Seg)> {
     assert!(tcp::listen(port) >= 0);
     (0..CAP as u16)
@@ -70,7 +63,6 @@ fn flood(port: u16, base: u16) -> Vec<(u16, u32, Seg)> {
         .collect()
 }
 
-/// The SYN-ACK a SYN from `peer_port` with `opts` draws.
 fn syn(port: u16, peer_port: u16, isn: u32, opts: &[u8]) -> Seg {
     wire::clear_sent();
     deliver(&seg(peer_port, port, isn, 0, SYN, WIN, opts, &[]));
@@ -80,8 +72,7 @@ fn syn(port: u16, peer_port: u16, isn: u32, opts: &[u8]) -> Seg {
     synack
 }
 
-/// Every handshake of the flood still completes: the cookie reaped none of
-/// them (the fallback without cookies reaps the oldest).
+/// Cookie path must leave the flood intact. Without cookies the oldest is reaped.
 fn flood_intact(port: u16, f: &[(u16, u32, Seg)]) {
     let before = count_in(tcp::TcpState::Established);
     for (pp, isn, sa) in f {
@@ -91,11 +82,6 @@ fn flood_intact(port: u16, f: &[(u16, u32, Seg)]) {
         "a half-open connection of the flood was reaped");
 }
 
-/// A listener at its half-open cap answers with a cookie: no slot is taken and
-/// no half-open connection is reaped; the third leg, data and all, becomes a
-/// connection `accept` returns, at the MSS the SYN offered. A SYN without
-/// Timestamps gets a SYN-ACK with the MSS only: nothing else would be
-/// remembered.
 #[test]
 fn at_the_half_open_cap_a_syn_gets_a_cookie_and_its_third_leg_a_connection() {
     let _g = begin();
@@ -117,9 +103,7 @@ fn at_the_half_open_cap_a_syn_gets_a_cookie_and_its_third_leg_a_connection() {
     flood_intact(7701, &f);
 }
 
-/// With Timestamps the cookie keeps what the SYN offered in our TSval's low
-/// bits, echoed back: the connection scales windows, SACKs and stamps its
-/// segments as a stateful one would.
+/// With Timestamps the cookie keeps what the SYN offered in our TSval's low bits, echoed back.
 #[test]
 fn with_timestamps_a_cookie_keeps_window_scale_and_sack() {
     let _g = begin();
@@ -144,8 +128,6 @@ fn with_timestamps_a_cookie_keeps_window_scale_and_sack() {
     flood_intact(7702, &f);
 }
 
-/// A third leg whose cookie is not one we made — a wrong value, or the right
-/// one with another peer ISN — is answered with a reset and opens nothing.
 #[test]
 fn a_forged_cookie_is_reset_and_opens_nothing() {
     let _g = begin();
@@ -157,13 +139,11 @@ fn a_forged_cookie_is_reset_and_opens_nothing() {
         assert!(sent().iter().any(|o| o.flags & RST != 0), "a forged cookie draws a reset");
         assert!(tcp::TcpHandle::accept(7703).is_none(), "and opens no connection");
     }
-    // The genuine one still works.
     deliver(&seg(42703, 7703, 0x7200_0001, synack.seq.wrapping_add(1), ACK, WIN, &[], &[]));
     assert!(tcp::TcpHandle::accept(7703).is_some());
 }
 
-/// A cookie is good for the period it was made in and the next (64 s each):
-/// 100 s later it still works, 200 s later it does not.
+/// A period is 64 s: still good at 100 s, dead at 200 s.
 #[test]
 fn a_cookie_expires_after_two_periods() {
     let _g = begin();
@@ -183,9 +163,7 @@ fn a_cookie_expires_after_two_periods() {
     assert!(sent().iter().any(|o| o.flags & RST != 0));
 }
 
-/// While the pool has not been seeded the key is the published default: the
-/// listener at its cap reaps its oldest half-open slot instead of answering
-/// with a cookie anyone could compute, and no cookie third leg is accepted.
+/// Unseeded, the key is the published default, so a cookie would be one anyone could compute.
 #[test]
 fn an_unseeded_listener_reaps_instead_of_minting_a_cookie() {
     let _g = begin_with(false);
@@ -202,8 +180,6 @@ fn an_unseeded_listener_reaps_instead_of_minting_a_cookie() {
         "the oldest half-open slot is reaped, not answered with a cookie");
 }
 
-/// The pool is seeded after `init`: the next ISN is keyed by it, not by the
-/// default, and the listener now takes cookies.
 #[test]
 fn a_pool_seeded_after_init_rekeys_the_isn_and_enables_cookies() {
     let _g = begin_with(false);
@@ -226,10 +202,7 @@ fn a_pool_seeded_after_init_rekeys_the_isn_and_enables_cookies() {
     let _ = synack;
 }
 
-/// A flood of SYNs at a full listener is answered with cookies only up to the
-/// window's budget (each is an HMAC for a packet nobody authenticated); past
-/// it a SYN takes the reaping path instead, so the half-open slots of the
-/// flood are reaped rather than the listener deafened.
+/// Each cookie is an HMAC for a packet nobody authenticated. Past the budget a SYN reaps, rather than the listener going deaf.
 #[test]
 fn cookie_work_is_budgeted_per_window() {
     let _g = begin();
@@ -257,9 +230,7 @@ fn cookie_work_is_budgeted_per_window() {
     assert!(completed(7714, &g) < g.len(), "SYNs past the budget did not take the reaping path");
 }
 
-/// The first draw of the ISN key (a pool seeded after `init`) takes the pool's
-/// lock, so `connect` makes it before it takes the connection table's: the
-/// source here asks another thread to read the table and fails if that waits.
+/// The source asks another thread to read the table and fails if that waits.
 /// **Canary** `tcp-isn-draw-under-lock-canary`.
 #[test]
 fn the_isn_key_is_drawn_before_connect_takes_the_table_lock() {

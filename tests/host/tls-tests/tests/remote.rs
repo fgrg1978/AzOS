@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The installer's HTTPS package source (`azos_tls::remote::HttpsRemote`) against
-//! a pinned server over loopback: what comes back as bytes, and each way it
-//! fails as the `FetchErr` the installer reports.
+//! The installer's HTTPS package source (`azos_tls::remote::HttpsRemote`) against a pinned server over loopback.
 
 mod common;
 
@@ -30,8 +28,6 @@ fn the_package_arrives_whole() {
     assert!(served.unwrap().starts_with("GET /azos/acme.pkg HTTP/1.0\r\n"));
 }
 
-/// The index and the packages an index names are the files beside the one the
-/// source rows name: same server, same directory.
 #[test]
 fn a_sibling_is_asked_for_in_the_directory_of_the_named_file() {
     let index = body(3000);
@@ -145,10 +141,7 @@ fn a_server_that_drips_the_package_is_cut_off_at_the_deadline() {
     drip.join().unwrap();
 }
 
-/// The installer's HTTPS source speaks TLS 1.3 only when asked to (Kconfig
-/// `PKG_TLS13_ONLY`), and a source whose server has no 1.3 is refused as a TLS
-/// failure then and fetched from otherwise.
-///
+/// Kconfig `PKG_TLS13_ONLY`: a server with no 1.3 is a TLS failure only when asked, and is fetched otherwise.
 /// **Canary `canary-tls12`:** the client asked for 1.3 only speaks 1.2.
 #[test]
 fn the_package_source_speaks_tls13_only_when_asked_to() {

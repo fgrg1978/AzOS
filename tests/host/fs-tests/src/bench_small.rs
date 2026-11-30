@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A small-file lane on `/fat` (the boot volume), for before/after
-//! comparisons of `fat32.rs`: create, write and close 100 files of 700 bytes,
-//! then read each back, through the VFS over the shim disk. Prints the
-//! wall-clock per operation (host time, best of five rounds) and the device
-//! requests of a round, which are exact and must not change across a
-//! refactor that is not meant to change the I/O.
-//!
-//! `#[ignore]`: a measurement, not a check. Run it alone:
-//! `cargo test --release bench_small -- --ignored --nocapture`.
+//! Ignored measurement, not a check. Device request counts of a round are exact and must not change unless the I/O does.
 
 use super::{fat32, image::*, serial, swap_medium, vfs, vfs_open_close::vfs_once};
 use std::time::Instant;

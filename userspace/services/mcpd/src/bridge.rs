@@ -1,76 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The bridge engine: one MCP server session over a stream link, the tools the
-//! IDL interfaces make ([`crate::catalog`]), and the rule that decides who may
-//! call which.
-//!
-//! Pure: no socket, no clock, no capability of its own. The kernel host
-//! (`main.rs`) and the host tests (`tests/host/mcpd-tests`, a scripted client)
-//! implement [`Host`] (time, the two kinds of call) and [`Link`] (bytes out);
-//! the engine is fed the bytes that come in.
-//!
-//! # The transport
-//!
-//! MCP over a byte stream, as its stdio transport frames it: one JSON-RPC
-//! message (or batch) per line, `\n`-terminated, no newline inside. The
-//! codec is `userspace/lib/mcp`. The daemon dials out (`MCP_PEER_ADDR`: a
-//! relay or the agent's host listens) and serves the MCP server role over
-//! that one stream; one client speaks on it at a time. A longer line
-//! than [`LINE_MAX`] is answered with a parse error and dropped to its newline.
-//!
-//! # A call is a warrant, an op and a receipt
-//!
-//! `tools/call` of `<interface>.<op>`: the arguments are the op's request words
-//! ([`crate::catalog`]), the client's authority is the token in
-//! `params._meta["azos/warrant"]` ([`crate::warrant`]: an `OP_MASK` that names
-//! the op, an `EXPIRY`, a principal). **The bridge holds the authority of its
-//! row and no more, and lends none:** for each call it asks the kernel for a
-//! warrant (`Host::invoke`: an attenuated copy of the interface's endpoint, call
-//! right only, badged with the principal's Domain id, one use, lapsing with the
-//! client's warrant), calls the op through it and drops it. The kernel admits
-//! or refuses the derive and the call, and the answer carries the decision
-//! record that is the receipt (`structuredContent.receipt`, [`crate::receipt`]).
-//!
-//! A call the bridge itself refuses (no warrant, a mask that does not name the
-//! op, a lapsed token) never reaches the kernel: `isError: true`, a `reason`, and
-//! receipt 0. **A tool that fails is a normal result; a JSON-RPC error is for
-//! the protocol only** (an unknown tool, malformed params).
-//!
-//! # Irreversible ops: propose, confirm, commit
-//!
-//! An op `catalog::proposed` names is never run by its own tool. Calling it
-//! (`<interface>.<op>`, with the agent's warrant) **proposes** it: the bridge
-//! keeps `{principal, op, arguments}` as a proposal that lapses after
-//! `MCP_PROPOSAL_TTL_MS` (or with the agent's warrant, whichever is first), runs
-//! nothing, and answers with the proposal id, a digest of what is proposed and
-//! the clock. A human then **confirms** it (`azos.confirm`, with the proposal
-//! id and the digest, under a one-shot human warrant bound to that proposal:
-//! another human than the proposing principal, a `QUOTA` of 1). The agent then
-//! **commits** it (`azos.commit`, under its own warrant): the bridge marks the
-//! proposal spent *before* the call, so a second commit finds nothing to run,
-//! and calls the op once, with the op's declared deadline (and never later than
-//! the warrant or the proposal) as the call's deadline, so the kernel refuses a
-//! call whose time has gone before it queues anything. The answer to a commit
-//! is never asked for again: if it is lost (`unknown`), the outcome is
-//! unknown, which the status says, and a new proposal is a new decision.
-//!
-//! # Who issues the warrants
-//!
-//! The bridge, to an operator. Its root key is the image's own DICE key, which
-//! never leaves it ([`crate::warrant`]), so there is no one else to sign. At
-//! boot the host prints an **operator's warrant** on the board's console
-//! (`main.rs`, lapsing after `MCP_ENROL_TTL_MS`): whoever reads it holds the
-//! console, which is the human the system already trusts. With it
-//! `azos.grant_agent` issues an agent's warrant for named ops of an interface
-//! (intent-scoped: the ops, the time, optionally the count), and
-//! `azos.grant_confirm` a human's one-shot warrant for one waiting proposal.
-//! Both are capped by `MCP_GRANT_MAX_MS` and by the operator's own warrant.
-//!
-//! # What is not done
-//!
-//! Only tools: no resources, prompts, sampling, cancellation or progress.
-//! Batches are answered as a batch. The client is told nothing it did not ask:
-//! the server sends no notification.
+//! One MCP server session on a stream: IDL tools, each call under a client warrant.
+//! A failing tool is a normal result. A JSON-RPC error is only for the protocol.
 
 use crate::catalog::{
     self, Export, CONFIRM_OP, CONTROL_ID, GRANT_OP, TOOL_COMMIT, TOOL_CONFIRM, TOOL_GRANT_AGENT, TOOL_GRANT_CONFIRM,
@@ -90,20 +21,17 @@ use azos_mcp::mcp::{
     is_initialized, Content, Implementation, InitializeResult, McpRequest, ToolCallParams, ToolCallResult,
 };
 
-/// The key of the warrant in a request's `_meta`.
 pub const META_WARRANT: &str = "azos/warrant";
 /// The longest line the bridge reads, bytes.
 pub const LINE_MAX: usize = 16 * 1024;
-/// Proposals held at once.
 pub const PROPOSALS_MAX: usize = 8;
-/// A pending proposal's digest: the first bytes of a SHA-256, shown in hex.
+/// First bytes of a SHA-256 of a proposal, shown in hex.
 pub const DIGEST_BYTES: usize = 8;
 
-/// The settings, from Kconfig and the entropy pool.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// This boot's epoch: the session of an agent's warrants, and the base of
-    /// the proposal ids. Random, so a token of an earlier boot verifies nowhere.
+    /// Session of an agent's warrants, and the base of the proposal ids.
+    /// Random, so a token of an earlier boot verifies nowhere.
     pub epoch: u32,
     /// Calls served per second, at most.
     pub call_rate: u32,
@@ -120,42 +48,33 @@ pub struct Config {
 /// The authority of one call, relative to the moment the host mints it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Warrant {
-    /// The principal's Domain id (never 0): the server sees it as the badge of
-    /// the call. The principal was authenticated by its token's chain.
+    /// The principal's Domain id (never 0), seen as the badge of the call.
     pub badge: u32,
-    /// The warrant lapses this long after it is minted. It carries one use.
+    /// How long after minting the warrant lapses. It carries one use.
     pub life_ns: u64,
-    /// The call's deadline, from the call.
     pub deadline_ns: u64,
 }
 
-/// What the engine needs from its surroundings.
 pub trait Host {
     fn now_ns(&mut self) -> u64;
     fn log(&mut self, line: &str);
-    /// Call `req` on the export endpoint `endpoint` through a warrant minted for
-    /// the call and dropped after it; the reply replaces `req`.
+    /// Call `req` on endpoint `endpoint` through a warrant minted for the call and dropped after it. The reply replaces `req`.
     fn invoke(&mut self, endpoint: u32, req: &mut MsgDesc, w: &Warrant) -> Invoked;
-    /// One call on the `Decisions` endpoint.
     fn decisions(&mut self, req: &mut MsgDesc) -> Result<(), i64>;
 }
 
-/// What [`Host::invoke`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Invoked {
     /// `Err` is the kernel's negative code: the warrant or the call was refused.
     pub result: Result<(), i64>,
-    /// The expiry the warrant was minted with, absolute nanoseconds; 0 when
-    /// none was minted.
+    /// Absolute nanoseconds the warrant was minted with. 0 when none was minted.
     pub expiry_ns: u64,
 }
 
-/// Where bytes go.
 pub trait Link {
     fn send(&mut self, bytes: &[u8]) -> bool;
 }
 
-/// What the engine counted: the tests read it, the host logs it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub calls: u32,
@@ -172,7 +91,7 @@ pub struct Stats {
 enum Phase {
     /// `initialize` not seen.
     Fresh,
-    /// `initialize` answered; `notifications/initialized` not yet.
+    /// `initialize` answered, `notifications/initialized` not yet.
     Initialized,
     Ready,
 }
@@ -195,7 +114,6 @@ struct Proposal {
     state: State,
 }
 
-/// The session.
 pub struct Bridge {
     cfg: Config,
     keys: Keys,
@@ -219,7 +137,6 @@ fn word_value(w: u64) -> Value {
     }
 }
 
-/// A tool's answer under construction.
 struct Answer {
     status: &'static str,
     error: bool,
@@ -237,8 +154,6 @@ impl Answer {
         self
     }
 
-    /// The result, with the receipt: its id (0 when the kernel wrote none for
-    /// the call), and the rule and verdict it names.
     fn finish(self, receipt: Option<&ProvenanceRecord>) -> ToolCallResult {
         let mut m = alloc::vec![(String::from("status"), Value::str(self.status))];
         m.extend(self.fields);
@@ -271,7 +186,6 @@ fn hex8(d: &[u8; DIGEST_BYTES]) -> String {
     warrant::to_hex(d)
 }
 
-/// The digest of what a proposal asks: the interface, the op, the arguments.
 fn digest_of(iface: u32, op: u16, args: &[u64]) -> [u8; DIGEST_BYTES] {
     let mut b = Vec::with_capacity(6 + args.len() * 8);
     b.extend_from_slice(&iface.to_le_bytes());
@@ -285,8 +199,6 @@ fn digest_of(iface: u32, op: u16, args: &[u64]) -> [u8; DIGEST_BYTES] {
     out
 }
 
-/// A tool's `arguments`: `args`, an array of exactly `want` non-negative
-/// integers (the key may be absent when `want` is 0), and nothing else.
 fn words_arg(arguments: &Option<Value>, want: usize) -> Result<Vec<u64>, &'static str> {
     let empty = Value::Object(Vec::new());
     let obj = arguments.as_ref().unwrap_or(&empty);
@@ -307,8 +219,6 @@ fn words_arg(arguments: &Option<Value>, want: usize) -> Result<Vec<u64>, &'stati
         .ok_or("every word of `args` must be a non-negative integer")
 }
 
-/// A control tool's arguments: `proposal` (a positive integer), and for
-/// confirm a `digest` string; nothing else.
 fn proposal_arg(arguments: &Option<Value>, digest: bool) -> Result<(u32, Option<&str>), &'static str> {
     let Some(obj @ Value::Object(m)) = arguments.as_ref() else { return Err("arguments must be an object") };
     if m.iter().any(|(k, _)| k != "proposal" && !(digest && k == "digest")) {
@@ -325,7 +235,6 @@ fn proposal_arg(arguments: &Option<Value>, digest: bool) -> Result<(u32, Option<
     }
 }
 
-/// The arguments of `azos.grant_agent`.
 struct GrantArgs {
     principal: u32,
     interface: String,
@@ -388,16 +297,13 @@ impl Bridge {
         }
     }
 
-    /// Forget the session (a new link): the exports, the keys, the ledger, the
-    /// proposals and the counters stay. A proposal outlives the connection it
-    /// came on, and a warrant's quota is spent for good.
+    /// A new link forgets the session. Exports, keys, the ledger, proposals and counters stay.
+    /// A proposal outlives the connection it came on, and a warrant's quota is spent for good.
     pub fn reset(&mut self) {
         self.phase = Phase::Fresh;
         self.rx.clear();
         self.discarding = false;
     }
-
-    // ── the link ────────────────────────────────────────────────────────────
 
     fn send<L: Link>(&mut self, link: &mut L, text: &str) -> bool {
         let mut out = Vec::with_capacity(text.len() + 1);
@@ -406,8 +312,7 @@ impl Bridge {
         link.send(&out)
     }
 
-    /// Bytes read from the link. Returns `false` once the link is no longer
-    /// writable: the host redials.
+    /// `false` once the link is no longer writable: the host redials.
     pub fn on_bytes<H: Host, L: Link>(&mut self, host: &mut H, link: &mut L, bytes: &[u8]) -> bool {
         self.rx.extend_from_slice(bytes);
         loop {
@@ -487,8 +392,6 @@ impl Bridge {
         }
     }
 
-    // ── requests ────────────────────────────────────────────────────────────
-
     fn on_request<H: Host>(&mut self, host: &mut H, r: &Request) -> Message {
         let id = r.id.clone();
         let req = match McpRequest::from_rpc(r) {
@@ -536,10 +439,7 @@ impl Bridge {
         }
     }
 
-    /// The `tools/list` result, one page: `{ "tools": [...] }`, each tool as
-    /// JSON because it carries `annotations`, which the codec's `Tool` does not.
-    /// Built from the op tables on every ask: the exports are few and the list
-    /// is not hot.
+    /// Raw JSON, not the codec's `Tool`: each tool carries `annotations`.
     fn tools_list(&self) -> Value {
         let mut tools = Vec::new();
         for e in &self.exports {
@@ -551,9 +451,6 @@ impl Bridge {
         Value::object([("tools", Value::Array(tools))])
     }
 
-    // ── calls ───────────────────────────────────────────────────────────────
-
-    /// May another call be served in this second?
     fn admit_rate(&mut self, now: u64) -> bool {
         if now.wrapping_sub(self.window_start) >= 1_000_000_000 {
             self.window_start = now;
@@ -602,7 +499,6 @@ impl Bridge {
         Some(answer.finish(receipt.as_ref()))
     }
 
-    /// `<interface>.<op>`: run it, or for an irreversible op propose it.
     #[allow(clippy::too_many_arguments)]
     fn op_call<H: Host>(
         &mut self,
@@ -676,7 +572,6 @@ impl Bridge {
         .with("control_interface", Value::Int(CONTROL_ID as i64))
     }
 
-    /// The operator's warrant for a grant, or why not.
     fn admin(&mut self, tool: &str, warrant: Option<&str>, now: u64) -> Result<Grant, Answer> {
         let tok = self.token(warrant).map_err(|why| refusal_answer(tool, why))?;
         let grant = warrant::check(&self.keys, Scope::Admin { epoch: self.cfg.epoch }, &tok, CONTROL_ID, GRANT_OP, now)
@@ -685,13 +580,11 @@ impl Bridge {
         Ok(grant)
     }
 
-    /// The `ttl_ms` of a grant as an absolute expiry, within the cap.
     fn expiry_in(&self, ttl_ms: i64, now: u64) -> u64 {
         let ttl_ns = (ttl_ms as u64).saturating_mul(1_000_000).min(self.cfg.grant_max_ns);
         now.saturating_add(ttl_ns)
     }
 
-    /// `azos.grant_agent`: the operator issues an agent's warrant.
     fn grant_agent<H: Host>(&mut self, host: &mut H, arguments: &Option<Value>, warrant: Option<&str>, now: u64) -> Answer {
         let tool = TOOL_GRANT_AGENT;
         let a = match grant_args(arguments) {
@@ -734,8 +627,6 @@ impl Bridge {
         .with("uses", Value::Int(a.uses as i64))
     }
 
-    /// `azos.grant_confirm`: the operator issues a human's one-shot warrant to
-    /// confirm one waiting proposal.
     fn grant_confirm<H: Host>(&mut self, host: &mut H, arguments: &Option<Value>, warrant: Option<&str>, now: u64) -> Answer {
         let tool = TOOL_GRANT_CONFIRM;
         let (proposal, principal, ttl_ms) = match confirm_grant_args(arguments) {
@@ -776,7 +667,6 @@ impl Bridge {
         .with("expires_ns", word_value(expiry))
     }
 
-    /// `azos.confirm`: a human's one-shot warrant opens one proposal.
     fn confirm(&mut self, arguments: &Option<Value>, warrant: Option<&str>, now: u64) -> Answer {
         let tool = TOOL_CONFIRM;
         let (id, digest) = match proposal_arg(arguments, true) {
@@ -788,8 +678,7 @@ impl Bridge {
             Ok(t) => t,
             Err(why) => return refusal_answer(tool, why),
         };
-        // The human's warrant is bound to this proposal id (its session): what
-        // follows can only be about the proposal it names.
+        // The human's warrant is bound to this proposal id (its session), so what follows can only be about the proposal it names.
         let grant = match warrant::check(&self.keys, Scope::Human { proposal: id }, &tok, CONTROL_ID, CONFIRM_OP, now) {
             Ok(g) => g,
             Err(why) => return refusal_answer(tool, why),
@@ -820,7 +709,6 @@ impl Bridge {
             .with("confirmed_by", Value::Int(grant.principal as i64))
     }
 
-    /// `azos.commit`: run a confirmed proposal, once.
     fn commit<H: Host>(
         &mut self,
         host: &mut H,
@@ -866,8 +754,7 @@ impl Bridge {
                 return (a.with("reason", Value::str("already-committed")), None);
             }
         }
-        // The proposal lapses with `deadline_ns`; the retain above dropped a
-        // lapsed one, so this is the remaining life.
+        // The proposal lapses at `deadline_ns`. The retain above dropped a lapsed one, so this is the remaining life.
         if let Err(why) = self.ledger.charge(&grant, now) {
             return (refusal_answer(tool, why), None);
         }
@@ -883,7 +770,6 @@ impl Bridge {
         (a.with("proposal", Value::Int(id as i64)), r)
     }
 
-    /// One op through a warrant of the kernel's, and its receipt.
     #[allow(clippy::too_many_arguments)]
     fn run<H: Host>(
         &mut self,
@@ -902,8 +788,7 @@ impl Bridge {
         let w = Warrant {
             badge: grant.principal,
             life_ns,
-            // B2: the call carries the time it may take; the kernel refuses one
-            // whose deadline has passed before it queues anything.
+            // The call carries the time it may take. The kernel refuses one whose deadline has passed before it queues anything.
             deadline_ns: if op.deadline_ns != 0 { op.deadline_ns.min(life_ns) } else { life_ns },
         };
         let mark = receipt::mark(host);

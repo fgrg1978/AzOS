@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The terminal server's login gate: the secure-attention key, the prompt that
-//! owns the input, and what it hands the login service.
-//!
-//! The console is scripted, the login service a stand-in that says what the
-//! test needs and writes down what it was asked. **The property under test**:
-//! what is typed after the key reaches the prompt and nothing else (not the
-//! line discipline, so not the shell), and the passphrase is never shown and
-//! never leaves the server but as a credential.
+//! Login gate: the secure-attention key, the prompt that owns the input, and the credential handed to login.
+//! After the key, typed bytes reach the prompt alone. The passphrase is never shown, and leaves only as a credential.
 
 use crate::input::Input;
 use crate::secure::{Echo, Prompt, Stage, Step};
@@ -20,12 +14,10 @@ use std::collections::VecDeque;
 
 const SAK: u8 = 0x1d;
 
-// ── The prompt alone ────────────────────────────────────────────────────────
-
 mod prompt {
     use super::*;
 
-    /// Feed `bytes`; the steps seen (except `More`) and what was echoed.
+    /// Steps other than `More`, and what was echoed.
     fn feed(p: &mut Prompt, bytes: &[u8]) -> (Vec<Step>, Vec<u8>) {
         let (mut steps, mut shown) = (vec![], vec![]);
         let mut e = Echo::new();
@@ -39,8 +31,6 @@ mod prompt {
         (steps, shown)
     }
 
-    /// The name is echoed, the passphrase is not, in order.
-    ///
     /// **Canary.** Echo the passphrase's bytes: `shown` has them.
     #[test]
     fn the_name_is_echoed_and_the_passphrase_is_not() {
@@ -97,8 +87,6 @@ mod prompt {
         assert_eq!(feed(&mut p, b"a\r\x04").0, [Step::Passphrase, Step::Cancel], "and on an empty passphrase");
     }
 
-    /// A reset forgets what was typed in both fields.
-    ///
     /// **Canary.** Reset the lengths and leave the bytes: the buffers read
     /// back non-zero after `reset`.
     #[test]
@@ -114,25 +102,18 @@ mod prompt {
     }
 }
 
-// ── The service behind a gate ───────────────────────────────────────────────
-
-/// One thing that happens while the server waits on the console.
 enum Beat {
-    /// Bytes typed, one read.
     Typed(Vec<u8>),
-    /// An event the input driver publishes into the ring: the wait is cut short
-    /// by it, as the kernel's nudge does.
+    /// Input-ring event. It cuts the wait short, as the kernel's nudge does.
     Key(u64),
 }
 
-/// A console that does what the test scripted, one beat per read, and fails
-/// when the script is out (the real one would wait forever).
+/// One scripted beat per read. Out of script it fails, where the real console would wait forever.
 #[derive(Default)]
 struct Con {
     script: VecDeque<Beat>,
     shown: Vec<u8>,
     ring: Option<SpscRing>,
-    /// The job capabilities revoked.
     revoked: Vec<u32>,
 }
 
@@ -165,7 +146,6 @@ impl Console for Con {
     }
 }
 
-/// A login service that answers from a script and writes down the questions.
 #[derive(Default)]
 struct Stand {
     state: u32,
@@ -213,7 +193,6 @@ fn shown(s: &Service<Con, Stand>) -> String {
     String::from_utf8_lossy(&s.con.shown).into_owned()
 }
 
-/// The gate settles from what the login service says.
 #[test]
 fn the_mode_follows_the_login_services_state() {
     assert_eq!(gated(Con::default(), state::OPEN, &[]).mode, Mode::Open);
@@ -222,13 +201,8 @@ fn the_mode_follows_the_login_services_state() {
     assert!(!gated(Con::default(), state::OPEN, &[]).guarded());
 }
 
-/// The topology decides what a login service that does not answer means. The
-/// terminal server holds the call right on it only on a gated console
-/// (`azos_topology::builder::login_call_withheld`): without the right there is
-/// no gate and no question (`NoGate`), so the console the component manager
-/// started the shell on is never locked and never ends; with it, a service that
-/// cannot be reached reads as `LOCKED` (`termd`'s `LoginGate`), the secure wait
-/// finds nothing to read and the server ends (the manager restarts it).
+/// `login_call_withheld`: the call right is held only on a gated console. `NoGate` never locks or ends the console the component manager started the shell on.
+/// On a gated console an unreachable service is `LOCKED` (`LoginGate`): the wait reads nothing, the server ends, and the component manager restarts it.
 ///
 /// **Canary.** Let `NoGate` answer `LOCKED`: the first assertion is red; let the
 /// gated console open when the service is silent: the second is.
@@ -245,9 +219,6 @@ fn a_console_with_no_login_right_is_never_locked_and_a_silent_service_locks_a_ga
     assert!(shut.locked(), "gated and unanswered: the console stays shut and the server ends");
 }
 
-/// Locked: nothing typed is served; the key opens the prompt; a good login
-/// ends the lock.
-///
 /// **Canary.** Feed the line discipline from the locked wait: the junk typed
 /// before the key is the first line the new session reads.
 #[test]
@@ -263,9 +234,6 @@ fn a_locked_console_drops_what_is_typed_until_the_key_and_logs_a_user_in() {
     assert_eq!(s.d.line(), b"", "the discipline saw none of it");
 }
 
-/// A refused login asks again from the top; the person can give up and the
-/// console goes back to waiting for the key.
-///
 /// **Canary.** Treat any reply as success: the first attempt starts a session.
 #[test]
 fn a_refusal_asks_again_and_giving_up_locks_the_console() {
@@ -276,7 +244,6 @@ fn a_refusal_asks_again_and_giving_up_locks_the_console() {
     assert_eq!(s.mode, Mode::Session);
 
     let mut s = gated(typed(&[&[SAK], b"alice\x03"]), state::LOCKED, &[]);
-    // The person gives up; the console waits for the key again, and the script is out.
     s.locked_loop();
     assert!(s.gate.logins.is_empty());
     assert_eq!(s.mode, Mode::Locked);
@@ -293,10 +260,6 @@ fn every_status_has_its_message_and_only_started_logs_in() {
     }
 }
 
-/// The serial key while a session reads: the session ends before the prompt,
-/// what was typed before the key never reaches the discipline, what follows is
-/// the login.
-///
 /// **Canary.** Push the chunk into the discipline before looking for the key:
 /// `d.held()` is non-zero afterwards.
 #[test]
@@ -312,10 +275,7 @@ fn the_serial_key_ends_the_session_and_takes_the_input() {
     assert_eq!(s.d.line(), b"", "the new terminal is a fresh one");
 }
 
-/// **The secure attention key is the way back from a raw job.** The job holds
-/// the terminal raw, so ^C is its byte; the key still ends the session and
-/// takes the input before the discipline sees it, and the job's terminal is
-/// revoked.
+/// ^C is the raw job's own byte. The key still ends the session, takes the input before the discipline, and revokes the job's terminal.
 ///
 /// **Canary.** Push the chunk into the discipline before looking for the key:
 /// the job's read returns the bytes, including the key, and the session stays.
@@ -334,10 +294,7 @@ fn the_serial_key_ends_a_session_whose_job_holds_the_terminal_raw() {
     assert_eq!(s.con.revoked, [1009], "the raw job's terminal outlived the session");
 }
 
-/// A shell that survives the forced stop keeps the session: the secure prompt
-/// is not drawn (the shell could draw over it or read it), nothing typed after
-/// the key reaches the login service, and the next key asks the service to end
-/// the session again.
+/// No prompt while that shell is still there: it could draw over the prompt or read it. The next key asks the service to end the session again.
 ///
 /// **Canary.** Ignore the result of `Gate::end` in `take_over`: the first
 /// read draws the prompt and the stuck session's user is logged out of the
@@ -360,9 +317,6 @@ fn a_shell_that_does_not_stop_keeps_the_session_and_gets_no_prompt() {
     assert_eq!(s.gate.logins, vec![asked(b"bob", b"pw")]);
 }
 
-/// The client hanging up with its shell stuck leaves the console unserved: the
-/// key asks again, the prompt appears only once the session is gone.
-///
 /// **Canary.** Set the mode to `Locked` without looking at the result: the
 /// first key draws the prompt with the session recorded and `ended` is 1.
 #[test]
@@ -380,8 +334,6 @@ fn a_hung_up_session_that_does_not_stop_waits_for_the_key_before_the_prompt() {
     assert_eq!(s.mode, Mode::Session);
 }
 
-/// Without a gate the byte is a byte like any other and nothing is swallowed.
-///
 /// **Canary.** Look for the key in `Open` mode: the byte never reaches the line.
 #[test]
 fn without_a_gate_the_serial_byte_is_ordinary_input() {
@@ -392,8 +344,6 @@ fn without_a_gate_the_serial_byte_is_ordinary_input() {
     assert_eq!(e.kind, Kind::Bytes);
     assert_eq!(e.inline(), &[b'a', SAK, b'b'], "the byte reaches a raw client like any other");
 }
-
-// ── The keyboard chord ──────────────────────────────────────────────────────
 
 #[repr(align(64))]
 struct RingMem([u8; REGION_BYTES]);
@@ -426,9 +376,6 @@ impl Keys {
     }
 }
 
-/// Ctrl+Alt+Del in the input ring ends the session and takes the input; the
-/// client never sees an escape sequence for it.
-///
 /// **Canary.** Encode the chord as the Delete sequence and let it through: the
 /// line discipline holds `ESC [ 3 ; 7 ~` and the gate is not asked to end.
 #[test]
@@ -444,9 +391,6 @@ fn the_keyboard_chord_ends_the_session_and_takes_the_input() {
     assert_eq!(s.d.held(), 0);
 }
 
-/// Only the whole chord is the key: Delete alone, with Ctrl alone or with Alt
-/// alone is an ordinary key, and a repeating chord is one press.
-///
 /// **Canary.** Drop the Alt test: Ctrl+Del takes the console.
 #[test]
 fn only_the_whole_chord_is_the_key() {
@@ -470,8 +414,6 @@ fn only_the_whole_chord_is_the_key() {
     assert_eq!(s.mode, Mode::Session);
 }
 
-/// While the prompt owns the input, keys with no byte are nothing to it and
-/// the chord starts it over.
 #[test]
 fn the_chord_restarts_the_prompt_and_other_keys_are_ignored() {
     let k = Keys::new();
@@ -490,10 +432,6 @@ fn the_chord_restarts_the_prompt_and_other_keys_are_ignored() {
     assert_eq!(shown(&s).matches("login: ").count(), 2, "the prompt was drawn again");
 }
 
-/// **The session's end ends the job's terminal**: when the user's shell is
-/// gone (it hung up, or the key took the console back), the badge lent to its
-/// job is revoked and the next user's shell finds no lend.
-///
 /// **Canary.** Drop the `end_lend` of `end_session`: the revoked assertion is
 /// red.
 #[test]
@@ -507,10 +445,8 @@ fn the_end_of_a_session_revokes_the_terminal_lent_to_its_job() {
     assert_eq!(s.lent, None);
 }
 
-/// **A login right the row grants and the server does not hold locks the
-/// console**: the lookup by name says which (`CAP_INFO_ENDPOINT`), and only a
-/// right the row does not grant at all opens it. A held right asks the
-/// service, and a service that does not answer keeps it locked.
+/// Lookup by name (`CAP_INFO_ENDPOINT`): a right the row grants but the server does not hold locks the console. Only a right the row does not grant at all opens it.
+/// A held right asks the service, and a service that does not answer keeps it locked.
 ///
 /// **Canary.** Make `gate_state` answer `OPEN` for `Missing`: the first
 /// assertion is red.

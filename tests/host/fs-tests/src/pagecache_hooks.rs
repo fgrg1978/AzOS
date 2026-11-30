@@ -1,29 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the install of the page cache (storage L11, part B): what the
-//! file layer does once the kernel has put its `PageCacheHooks` in place, as
-//! `kernel/src/boot/pagecache.rs` does at boot, and what it does not.
-//!
-//! The hooks' own behaviour over the object table has its rows in
-//! `tests/host/syscall-tests/src/pagecache_hooks.rs` (the real `file_map.rs`
-//! over the real `memobj.rs`) and `crates/core/ipc/src/memobj.rs` (the growth
-//! contract); the file layer's use of them is `l11b.rs`'s. This file is the
-//! seam between the two: the install itself and the one rule that follows from
-//! it in the FAT32 driver.
-//!
-//! * `installing_and_removing_the_hooks_is_what_page_cache_installed_says`:
-//!   none installed is false, installed is true, removed is false again.
-//!   Canary: `page_cache_installed` answering `true` always (or the install
-//!   not storing the table) -> red.
-//! * `the_handle_api_retains_nothing_when_a_page_cache_is_installed`: the
-//!   direct `fat32_read` (OTA and driver images, configuration: file data that
-//!   is not the page cache's) leaves the data sectors out of the block cache
-//!   once a cache is installed, so the block cache holds metadata and the
-//!   writes it stages, not file data twice; with none it retains them, as
-//!   before. Canary: `fat32_read` passing `retain: true` -> the installed half
-//!   red.
-//!
-//! Wired into the suite by `mod pagecache_hooks;` in `src/lib.rs`.
+//! Canary: `page_cache_installed` answering `true` always (or the install
+//! not storing the table) -> red.
+//! Canary: `fat32_read` passing `retain: true` -> the installed half red.
 
 #![cfg(test)]
 
@@ -56,7 +35,6 @@ fn installing_and_removing_the_hooks_is_what_page_cache_installed_says() {
     assert!(!vfs::page_cache_installed(), "removed again");
 }
 
-/// Read `len` bytes of `/name` through the direct handle API.
 fn handle_read(name: &[u8], len: usize) -> Vec<u8> {
     let h = fat32::fat32_open(fat32::Volume::assume_mounted(), name, fat32::open_flags::READ).expect("open");
     let mut buf = vec![0u8; len];

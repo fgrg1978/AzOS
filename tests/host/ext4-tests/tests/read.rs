@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The parser reads back what `mke2fs -d` put on the volume, for every
-//! feature set and block size it mounts: the fixture tree on the host is the
-//! oracle.
+//! The host fixture tree from `mke2fs -d` is the oracle.
 
 use azos_ext4::{Error, Volume, PATH_MAX};
 use azos_ext4_tests::{big, image, list, long_dir, mount, read_all, Mem, Spec, EXT4};
@@ -69,7 +67,6 @@ fn read_path(v: &mut Volume<Mem>, path: &str) -> Result<Vec<u8>, Error> {
     read_all(v, &i)
 }
 
-/// Compare the volume's tree with the fixture's, file by file.
 fn same_tree(v: &mut Volume<Mem>, host: &Path, path: &str, name: &str) {
     let ino = v.resolve(path.as_bytes(), false).unwrap_or_else(|e| panic!("{name}: resolve {path}: {e:?}"));
     let meta = std::fs::symlink_metadata(host).unwrap();

@@ -1,27 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `file-census` (vsbench diagnostic, off in every build that ships): where a
-//! backend file's open / read / close goes, summed over operations and
-//! printed as a per-open average every [`EVERY`] backend opens. Read under
-//! `-icount shift=0`, where a nanosecond of guest time is one guest
-//! instruction (riscv64's 10 MHz timer counts in steps of 100, so a phase is
-//! only meaningful averaged). The model is `spawn.rs`'s `spawn-census`.
-//!
-//! Phases (each an interval, summed): `open` (all of `vfs_open` on a backend
-//! path), inside it `stat` (key + directory lookup), `alloc` (proxy inode and
-//! its buffer), `fill` (`read_all` into the proxy); `read` and `close` (all
-//! of `vfs_read`/`vfs_close` on a backend inode); for a read-only stream
-//! also `path` (the mount match), `key` (mount match + backend key),
-//! `inode` (inode slot) and `fd` (descriptor). Counters (per open): FAT32
-//! sector-cache hits and misses and device read requests.
-//!
-//! Writes (FW), a second line every [`EVERY`] backend writes:
-//! `write` (all of `vfs_write` on a backend inode), inside FAT32's
-//! `write_at` `lookup` (the name to a handle), `data` (seek, chain and
-//! sectors) and `entry` (the directory-entry update); and `trunc` (FAT32's
-//! `truncate`, inside an `O_TRUNC` open).
-//!
-//! Without the feature every function here is an empty inline function.
+//! `file-census` (vsbench diagnostic, off in every build that ships): per-open averages every [`EVERY`] backend opens.
+//! Under `-icount shift=0` a guest nanosecond is one instruction. riscv64's 10 MHz timer counts in steps of 100.
 
 pub const OPEN: usize = 0;
 pub const STAT: usize = 1;
@@ -41,8 +21,7 @@ pub const W_DATA: usize = 14;
 pub const W_ENTRY: usize = 15;
 pub const SLOTS: usize = 16;
 pub const TIMED: usize = 10;
-/// Operations per printed line (Kconfig `FILE_CENSUS_EVERY`, default 20:
-/// the `disk` lanes' 40 iterations each fill two lines, so one is all lane).
+/// Operations per printed line (Kconfig `FILE_CENSUS_EVERY`, default 20).
 pub const EVERY: u64 = azos_limits::FILE_CENSUS_EVERY as u64;
 
 #[cfg(feature = "file-census")]
@@ -61,8 +40,7 @@ mod imp {
     #[inline(always)]
     pub fn count(i: usize) { ACC[i].fetch_add(1, Ordering::Relaxed); }
 
-    /// One backend open finished: every [`EVERY`](super::EVERY), print the
-    /// averages since the last line and start again.
+    /// Every [`EVERY`](super::EVERY) opens, print the averages and start again.
     pub fn open_done() {
         let n = N.fetch_add(1, Ordering::Relaxed) + 1;
         if n % super::EVERY != 0 { return; }
@@ -86,8 +64,7 @@ mod imp {
         );
     }
     pub static NW: AtomicU64 = AtomicU64::new(0);
-    /// One backend write finished: every [`EVERY`](super::EVERY), print
-    /// the write phases' averages since the last line.
+    /// Every [`EVERY`](super::EVERY) writes, print the write-phase averages.
     pub fn write_done() {
         let n = NW.fetch_add(1, Ordering::Relaxed) + 1;
         if n % super::EVERY != 0 { return; }

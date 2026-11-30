@@ -1,21 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The block-level engine under [`super::Volume`]: verified reads, checksummed
-//! writes, the allocator with its deferred frees, and the file operations
-//! (read, write, truncate, extent-tree load and store) on one [`Inode`].
-//!
-//! Every file operation takes the inode as an explicit `&mut` next to `&mut
-//! Core`, so the volume can hold the inode cache and the engine as disjoint
-//! fields without removing an inode from the cache while it works on it.
-//!
-//! **Copy on write.** A committed block is never overwritten: a write to a
-//! block whose extent carries an older generation allocates new blocks,
-//! writes them, and swaps the mapping. A block whose extent carries the
-//! open transaction's generation is named by no committed tree and is
-//! overwritten in place. The blocks a swap gives up are returned to the
-//! allocator only after the commit that stops naming them is durable, and
-//! only if no retained snapshot still names them ([`super::snap`]): those
-//! go to the dead list instead.
+//! Copy-on-write block engine for one [`Inode`]. A committed block is never overwritten.
+//! File operations take `&mut Inode` beside `&mut Core`, so the cache and the engine stay disjoint fields.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -38,9 +24,7 @@ const MAX_RUN: u32 = 1 << 14;
 /// Blocks read per device call when filling a caller's buffer.
 const READ_CHUNK: u64 = 64;
 
-/// A file, directory or the inode table in memory: the record's fields and
-/// the whole extent list. The extent tree is rebuilt from the list when the
-/// inode is committed with `ext_dirty` set.
+/// Record fields plus the whole extent list. The tree is rebuilt from the list when `ext_dirty` is set.
 #[derive(Clone, Debug)]
 pub struct Inode {
     pub ino: u64,
@@ -58,9 +42,8 @@ pub struct Inode {
     pub nodes: Vec<(u64, u64)>,
     pub dirty: bool,
     pub ext_dirty: bool,
-    /// Blocks this file gives up may be named by a snapshot (every file and
-    /// the inode table). The snapshot table and the dead list are not
-    /// versioned: no snapshot holds them, their old blocks are simply freed.
+    /// Blocks given up may be named by a snapshot (files and the inode table).
+    /// The snapshot table and the dead list are not versioned, so their old blocks are freed.
     pub versioned: bool,
     root_level: u8,
     root: [u8; INLINE_CAP * ENTRY_SIZE],
@@ -138,8 +121,7 @@ pub struct Core<D: BlockDev> {
     /// Last committed generation; the open transaction is `gen + 1`.
     pub gen: u64,
     pub bitmap: FreeMap,
-    /// Set bits in `bitmap` (blocks allocated, including ones whose free is
-    /// still deferred).
+    /// Blocks allocated, including ones whose free is still deferred.
     pub used: u64,
     /// Blocks given up by committed trees, free once the commit is durable.
     pub pending: Vec<(u64, u32)>,
@@ -149,22 +131,18 @@ pub struct Core<D: BlockDev> {
     pub snaps: Vec<SnapRec>,
     /// First `snaps` index changed since the last commit (`usize::MAX` = none).
     pub snaps_from: usize,
-    /// Runs the live tree gave up that a snapshot still names, each with the
-    /// generations between which the live tree held it.
+    /// Runs the live tree gave up that a snapshot still names, with the generations it held them.
     pub dead: Vec<DeadEnt>,
-    /// Length of `dead` at the start of the open transaction: entries below
-    /// it are committed and never merged into or dropped by a rollback.
+    /// Entries below this index are committed. Rollback neither merges into them nor drops them.
     pub dead_base: usize,
     /// First `dead` index changed since the last commit (`usize::MAX` = none).
     pub dead_from: usize,
-    /// Runs allocated in the open transaction, kept while a change group is
-    /// open so an abort can give them back.
+    /// Runs allocated in the open transaction, so a change-group abort can give them back.
     pub undo: Option<Vec<(u64, u32)>>,
     pub time_ns: u64,
     /// The key of a sealed volume ([`super::seal`]); `None` on a plain one.
     pub seal: Option<Sealer>,
-    /// Unlink, truncate and commit may dip into the reserve that ordinary
-    /// writes leave free (a copy-on-write volume needs space to delete).
+    /// Unlink, truncate and commit may use the reserve ordinary writes leave free, so a copy-on-write volume can still delete.
     pub privileged: bool,
     reserve: u64,
 }
@@ -196,8 +174,6 @@ impl<D: BlockDev> Core<D> {
     pub fn txn_gen(&self) -> u64 {
         self.gen + 1
     }
-
-    // ---- checksum table ------------------------------------------------
 
     fn csum_block(&mut self, idx: u64) -> Result<&mut (Vec<u8>, bool), Error> {
         if !self.csum.contains_key(&idx) {
@@ -281,8 +257,6 @@ impl<D: BlockDev> Core<D> {
         Ok(())
     }
 
-    // ---- verified block I/O ---------------------------------------------
-
     fn check_range(&self, first: u64, n: u64) -> Result<(), Error> {
         match first.checked_add(n) {
             Some(end) if first >= self.geo.data_start && end <= self.geo.block_count && n > 0 => Ok(()),
@@ -290,10 +264,8 @@ impl<D: BlockDev> Core<D> {
         }
     }
 
-    /// Read `out.len() / BLOCK_SIZE` data-area blocks and verify each: against
-    /// the checksum table, or on a sealed volume by opening it
-    /// ([`Error::Auth`]; `out` is wiped, no byte of a failed block is
-    /// returned).
+    /// Read `out.len() / BLOCK_SIZE` data blocks and verify each against the checksum table.
+    /// On a sealed volume, open each block. [`Error::Auth`] wipes `out`. No byte of a failed block is returned.
     pub fn read_run(&mut self, first: u64, out: &mut [u8]) -> Result<(), Error> {
         let n = (out.len() / BLOCK_SIZE) as u64;
         self.check_range(first, n)?;
@@ -319,9 +291,8 @@ impl<D: BlockDev> Core<D> {
         Ok(())
     }
 
-    /// Write data-area blocks and record their checksums, or on a sealed
-    /// volume seal each under a fresh sequence number and record tag and
-    /// sequence number.
+    /// Write data blocks and record their checksums.
+    /// A sealed volume seals each under a fresh sequence number and records the tag.
     pub fn write_run(&mut self, first: u64, data: &[u8]) -> Result<(), Error> {
         let n = (data.len() / BLOCK_SIZE) as u64;
         self.check_range(first, n)?;
@@ -349,8 +320,6 @@ impl<D: BlockDev> Core<D> {
         Ok(())
     }
 
-    // ---- allocator -------------------------------------------------------
-
     /// A free run of at most `want` blocks (next-fit), marked used.
     pub fn alloc(&mut self, want: u32) -> Result<(u64, u32), Error> {
         let free = self.geo.block_count - self.used;
@@ -371,11 +340,8 @@ impl<D: BlockDev> Core<D> {
         Ok((s, l))
     }
 
-    /// Give a run back; `born` is the generation that wrote it. A block
-    /// written in the open transaction is named by no committed tree and is
-    /// free at once. A committed one that a retained snapshot names
-    /// (`versioned` files only, see [`Inode::versioned`]) moves to the dead
-    /// list; any other waits for the commit that stops naming it.
+    /// `born` is the generation that wrote the run. The open transaction's blocks are freed at once.
+    /// A committed run a snapshot still names goes to the dead list (`versioned` only). Any other waits until the commit that stops naming it.
     pub fn release(&mut self, start: u64, n: u32, born: u64, versioned: bool) {
         if n == 0 {
             return;
@@ -407,10 +373,8 @@ impl<D: BlockDev> Core<D> {
         self.dead.push(e);
     }
 
-    /// Forget the open transaction: give back every block it allocated and
-    /// drop what it queued. Nothing of it reached the disk's bitmap or
-    /// the superblock, and every committed block is still named, so the
-    /// in-memory map goes back to exactly the committed one.
+    /// Drop the open transaction and give back every block it allocated.
+    /// Nothing of it reached the disk bitmap or the superblock, so the in-memory map returns to the committed one.
     pub fn rollback_txn(&mut self) {
         if let Some(runs) = self.undo.as_mut() {
             for (s, l) in core::mem::take(runs) {
@@ -427,9 +391,8 @@ impl<D: BlockDev> Core<D> {
         self.dead_from = usize::MAX;
     }
 
-    /// Apply the deferred frees (after the superblock that stops naming
-    /// those blocks is durable). Returns them, sorted, adjacent runs merged
-    /// up to `MAX_RUN` blocks: what the commit tells the device to discard.
+    /// Free the deferred runs once the superblock that stops naming them is durable.
+    /// Returns them sorted, adjacent runs merged up to `MAX_RUN`, for the device to discard.
     pub fn apply_pending(&mut self) -> Vec<(u64, u32)> {
         let mut p = core::mem::take(&mut self.pending);
         for &(s, n) in &p {
@@ -450,10 +413,7 @@ impl<D: BlockDev> Core<D> {
         runs
     }
 
-    // ---- extent tree -----------------------------------------------------
-
-    /// Read an inode's whole extent list from its record's root, verifying
-    /// every node (checksum, magic, level, owner, generation, self block).
+    /// Read the extent list from the record's root, checking each node's checksum, magic, level, owner, generation and block.
     pub fn load_tree(&mut self, d: &InodeDisk, owner: u64) -> Result<(Vec<Extent>, Vec<(u64, u64)>), Error> {
         let mut exts = Vec::new();
         let mut nodes = Vec::new();
@@ -468,7 +428,7 @@ impl<D: BlockDev> Core<D> {
                 self.read_subtree(ie, d.level - 1, owner, &mut exts, &mut nodes, &mut budget)?;
             }
         }
-        // a committed tree never carries the open transaction's generation
+        // A committed tree never carries the open transaction's generation.
         extent::validate(&exts, &self.geo, self.gen)?;
         Ok((exts, nodes))
     }
@@ -511,9 +471,7 @@ impl<D: BlockDev> Core<D> {
         Ok(())
     }
 
-    /// Write an inode's extent list as a tree (inline when it fits the
-    /// record, else leaf and index node blocks) and release the nodes of
-    /// the previous tree. Sets the record's root.
+    /// Write the extent list as a tree, inline when it fits, release the old nodes, and set the record's root.
     pub fn store_tree(&mut self, inode: &mut Inode) -> Result<(), Error> {
         let txn = self.txn_gen();
         for (b, g) in core::mem::take(&mut inode.nodes) {
@@ -555,10 +513,8 @@ impl<D: BlockDev> Core<D> {
         Ok(())
     }
 
-    // ---- file data -------------------------------------------------------
-
-    /// Fill `buf` from file offset `off` through `exts`, holes as zeros. No
-    /// size clamp: the caller bounds the range.
+    /// Fill `buf` from offset `off`, holes as zeros.
+    /// No size clamp: the caller bounds the range.
     pub fn read_range(&mut self, exts: &[Extent], off: u64, buf: &mut [u8]) -> Result<(), Error> {
         for x in buf.iter_mut() {
             *x = 0;
@@ -599,8 +555,7 @@ impl<D: BlockDev> Core<D> {
         Ok(n)
     }
 
-    /// The blocks `[fb0, fb1)` as the write of `data` at `off` leaves them,
-    /// reading the old content only of a block the write covers partly.
+    /// Blocks `[fb0, fb1)` after writing `data` at `off`, reading old bytes only where the write covers a block partly.
     fn assemble(&mut self, exts: &[Extent], fb0: u64, fb1: u64, off: u64, data: &[u8]) -> Result<Vec<u8>, Error> {
         let n = (fb1 - fb0) as usize;
         let mut buf = vec![0u8; n * BLOCK_SIZE];
@@ -618,9 +573,8 @@ impl<D: BlockDev> Core<D> {
         Ok(buf)
     }
 
-    /// Write `data` at `off` without touching the size. Blocks of the open
-    /// transaction are overwritten in place; everything else goes to new
-    /// blocks and the mapping is swapped once they are written.
+    /// Write `data` at `off` without changing the size.
+    /// Blocks of the open transaction are overwritten in place. Everything else is written to new blocks, then the mapping is swapped.
     pub fn write_range(&mut self, inode: &mut Inode, off: u64, data: &[u8]) -> Result<(), Error> {
         if data.is_empty() {
             return Ok(());
@@ -639,7 +593,7 @@ impl<D: BlockDev> Core<D> {
                     fb = t;
                 }
                 _ => {
-                    // up to the next extent of this transaction (or the end)
+                    // The segment runs up to the next extent of this transaction, or the end of the write.
                     let mut seg_end = fb1;
                     let mut j = extent::first_after(&inode.extents, fb);
                     while j < inode.extents.len() && inode.extents[j].file_blk < seg_end {
@@ -707,9 +661,8 @@ impl<D: BlockDev> Core<D> {
         }
     }
 
-    /// Set the size, zeroing the tail of the last block and releasing the
-    /// blocks past it when shrinking (bytes past the size inside a mapped
-    /// block are always zero, so growing again exposes zeros, not old data).
+    /// Set the size. Shrinking zeros the tail of the last block and releases the blocks past it.
+    /// Bytes past the size in a mapped block stay zero, so growing again exposes zeros.
     pub fn set_size(&mut self, inode: &mut Inode, size: u64) -> Result<(), Error> {
         if size > MAX_FILE_BYTES {
             return Err(Error::TooBig);
@@ -726,12 +679,8 @@ impl<D: BlockDev> Core<D> {
         Ok(())
     }
 
-    /// Undo what a failed write left past `size` (the size the file keeps):
-    /// zero the tail of the block holding `size` and unmap the blocks after
-    /// it, so a later grow exposes zeros. A block the failed write touched is
-    /// one of the open transaction, so the zeroing is in place and allocates
-    /// nothing; a committed block was never touched and already holds zeros
-    /// there.
+    /// Undo a failed write past `size`: zero that block's tail and unmap everything after it.
+    /// Zeroing is in place and allocates nothing. A committed block was never touched and already holds zeros there.
     pub fn discard_past(&mut self, inode: &mut Inode, size: u64) -> Result<(), Error> {
         if size % BS != 0 {
             if let Some(i) = extent::containing(&inode.extents, size / BS) {

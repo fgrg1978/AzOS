@@ -23,8 +23,6 @@ fn err_code(i: &Item) -> (Option<Id>, i64) {
     (e.id.clone(), e.error.code)
 }
 
-// ---- the examples of section 7 of the JSON-RPC 2.0 specification -------------
-
 #[test]
 fn rpc_call_with_positional_parameters() {
     let m = single(r#"{"jsonrpc": "2.0", "method": "subtract", "params": [42, 23], "id": 1}"#).unwrap();
@@ -36,7 +34,6 @@ fn rpc_call_with_positional_parameters() {
             Some(Value::Array(vec![Value::Int(42), Value::Int(23)]))
         )
     );
-    // The response of the specification.
     assert_json(
         &Message::response(Id::Num(1), Value::Int(19)).to_json(),
         r#"{"jsonrpc": "2.0", "result": 19, "id": 1}"#,
@@ -88,9 +85,7 @@ fn parse_error_for_invalid_json() {
 
 #[test]
 fn invalid_request_object() {
-    // method is not a string (and params is not structured).
     assert_eq!(err_code(&single(r#"{"jsonrpc": "2.0", "method": 1, "params": "bar"}"#)), (None, INVALID_REQUEST));
-    // Method not a string, id readable: the error names the id.
     assert_eq!(
         err_code(&single(r#"{"jsonrpc": "2.0", "method": 1, "id": 7}"#)),
         (Some(Id::Num(7)), INVALID_REQUEST)
@@ -110,11 +105,9 @@ fn batch_with_invalid_json() {
 fn empty_batch_and_batch_of_non_requests() {
     let e = decode("[]").unwrap_err();
     assert_eq!((e.id, e.error.code), (None, INVALID_REQUEST));
-    // [1]: one reply, an error.
     let b = batch("[1]");
     assert_eq!(b.len(), 1);
     assert_eq!(err_code(&b[0]), (None, INVALID_REQUEST));
-    // [1,2,3]: three.
     let b = batch("[1,2,3]");
     assert_eq!(b.len(), 3);
     assert!(b.iter().all(|i| err_code(i) == (None, INVALID_REQUEST)));
@@ -139,7 +132,6 @@ fn batch_of_mixed_calls() {
     assert_eq!(err_code(&b[3]), (None, INVALID_REQUEST));
     assert!(matches!(&b[4], Ok(Message::Request(r)) if r.method == "foo.get"));
     assert!(matches!(&b[5], Ok(Message::Request(r)) if r.params.is_none()));
-    // The reply batch of the specification's example.
     let reply = encode_batch(&[
         Message::response(Id::Str("1".into()), Value::Int(7)),
         Message::error(None, RpcError::new(INVALID_REQUEST, "Invalid Request")),
@@ -148,12 +140,9 @@ fn batch_of_mixed_calls() {
         &reply,
         r#"[{"jsonrpc":"2.0","result":7,"id":"1"},{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request"},"id":null}]"#,
     );
-    // A batch of notifications: all Ok, none expects a reply.
     let b = batch(r#"[{"jsonrpc":"2.0","method":"a"},{"jsonrpc":"2.0","method":"b","params":{}}]"#);
     assert!(b.iter().all(|i| matches!(i, Ok(Message::Notification(_)))));
 }
-
-// ---- the rest of the grammar ------------------------------------------------
 
 #[test]
 fn ids() {
@@ -192,7 +181,6 @@ fn version_and_params_are_checked() {
 fn responses_are_read_too() {
     let m = single(r#"{"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#).unwrap();
     assert_eq!(m, Message::response(Id::Num(2), j(r#"{"ok":true}"#)));
-    // A result may be null.
     assert!(matches!(single(r#"{"jsonrpc":"2.0","id":2,"result":null}"#), Ok(Message::Response(_))));
     let m = single(r#"{"jsonrpc":"2.0","id":"x","error":{"code":-32602,"message":"bad","data":[1]}}"#).unwrap();
     let Message::Error(e) = m else { panic!() };

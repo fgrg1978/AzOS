@@ -1,27 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! DHCP client — auto-configuration via DHCP DISCOVER/OFFER/REQUEST/ACK, and
-//! the lease kept (RFC 2131 §4.4.5): renewed with its server at T1, rebound
-//! with any server at T2, and given up at its end.
-//!
-//! Uses the UDP module for transport (port 68 client, port 67 server).
-//! Simplified: fixed 300-byte message buffer.
+//! DHCP client (RFC 2131). Renews with its server at T1, rebinds with any server at T2, and gives the lease up at the end.
 
 use crate::udp;
 use azos_sync::SpinLock;
 
-// DHCP ports
 const DHCP_CLIENT_PORT: u16 = 68;
 const DHCP_SERVER_PORT: u16 = 67;
 
-// DHCP message types (option 53)
 const DHCP_DISCOVER: u8 = 1;
 const DHCP_OFFER:    u8 = 2;
 const DHCP_REQUEST:  u8 = 3;
 const DHCP_ACK:      u8 = 5;
 const DHCP_NAK:      u8 = 6;
 
-// DHCP option codes
 const OPT_SUBNET_MASK:  u8 = 1;
 const OPT_ROUTER:       u8 = 3;
 const OPT_DNS:          u8 = 6;
@@ -35,40 +27,27 @@ const OPT_RENEWAL_T1:   u8 = 58;
 const OPT_REBINDING_T2: u8 = 59;
 const OPT_END:          u8 = 255;
 
-/// A lease time of all ones is infinite (RFC 2132 §9.2): nothing to renew.
+/// A lease time of all ones is infinite (RFC 2132 §9.2).
 const LEASE_INFINITE: u32 = 0xFFFF_FFFF;
 
-/// RFC 2131 §4.4.5: a REQUEST that went unanswered in RENEWING is sent again
-/// after half the time left to T2, in REBINDING after half the time left on
-/// the lease, but not sooner than this.
+/// Floor, in seconds, on retrying an unanswered REQUEST (RFC 2131 §4.4.5).
 pub const RETRY_MIN_S: u64 = 60;
 
-// Magic cookie (DHCP over BOOTP)
 const MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
 
 const DHCP_MSG_SIZE: usize = 300;
 
-// FNV-1a, for mixing the XID's entropy sources.
 const FNV_OFFSET_BASIS: u32 = 0x811C_9DC5;
 const FNV_PRIME:        u32 = 0x0100_0193;
 
-/// Upper bound on the number of TLV options we will walk in one response.
-/// The walk already advances by >= 1 byte per step so it terminates on its
-/// own; this is a second, independent stop so a pathological (but legal)
-/// all-padding 1500-byte frame cannot burn unbounded time in the RX path.
+/// Second stop on the option walk. An all-pad frame must not run unbounded on the RX path.
 const MAX_OPTIONS: usize = 64;
 
-/// How long `dhcp_start` waits for an OFFER, and again for an ACK.
-///
-/// A yield count is not a duration: an idle hart returns at once. RFC 2131
-/// §4.4.1 leaves the interval to the client. 10 s covers a server that
-/// ping-checks before the OFFER.
+/// Wait for an OFFER, then again for an ACK. A yield count is not a duration. RFC 2131 §4.4.1 leaves the interval to the client.
 const DHCP_PHASE_TIMEOUT_TICKS: u64 = 10 * azos_time::TIMER_FREQ;
 
-/// UDP header size (bytes).
 const UDP_HDR_SIZE: usize = 8;
 
-// DHCP/BOOTP header offsets (RFC 2131).
 const OFF_OP:     usize = 0;
 const OFF_HTYPE:  usize = 1;
 const OFF_HLEN:   usize = 2;
@@ -89,25 +68,16 @@ const OFF_OPTS:   usize = 240;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 /// XID of the exchange in flight, valid only while `XID_VALID` is set.
-///
-/// A fixed value lets an off-path attacker forge an OFFER or ACK without
-/// seeing a packet, and hand us their address, gateway, and DNS.
+/// A fixed value lets an off-path attacker forge an OFFER or ACK.
 static CUR_XID: AtomicU32 = AtomicU32::new(0);
 
-/// Set once `CUR_XID` holds a real, runtime-generated value.  Before that,
-/// `parse_response` rejects everything: a zeroed static must never be
-/// something an attacker can match by sending `xid == 0`.
+/// Set once `CUR_XID` is real. Before that, `xid == 0` matches nothing.
 static XID_VALID: AtomicBool = AtomicBool::new(false);
 
-/// Per-boot transaction counter — guarantees two XIDs generated in the same
-/// timer tick still differ.
+/// Splits two XIDs drawn in the same timer tick.
 static XID_SEQ: AtomicU32 = AtomicU32::new(0);
 
-/// Generate and install a fresh transaction ID for a new DHCP exchange.
-///
-/// From the kernel entropy pool through `crate::net_random_fill` when a seeded
-/// source is installed; otherwise from [`counter_xid`], whose limits are
-/// documented there.
+/// Fresh XID from the entropy pool, or [`counter_xid`] when nothing is seeded.
 fn new_xid() -> u32 {
     let mut pool = [0u8; 4];
     let h = if crate::net_random_fill(&mut pool) {
@@ -120,12 +90,8 @@ fn new_xid() -> u32 {
     h
 }
 
-/// Unseeded fallback for [`new_xid`]: `rdcycle`, `mtime`, and a boot counter.
-///
-/// Counters, not a TRNG. Avalanched so the live bits spread across the word,
-/// and not recoverable from the binary, which is the bar for blind forgery.
-/// An observer, or someone who can bound boot time and clock, can still shrink
-/// the search. [`new_xid`] takes the pool whenever one is seeded.
+/// Unseeded [`new_xid`]: `rdcycle`, `mtime`, and a boot counter. Not a TRNG.
+/// Avalanched so the live bits are not recoverable from the binary. Boot time still shrinks the search.
 fn counter_xid() -> u32 {
     let cycles = azos_wcet::read_cycles();
     let mtime  = azos_time::now();
@@ -140,7 +106,7 @@ fn counter_xid() -> u32 {
         h ^= *b as u32;
         h = h.wrapping_mul(FNV_PRIME);
     }
-    // Nearby counter values differ in the low bits; spread them.
+    // Nearby counter values differ in the low bits.
     h ^= h >> 16;
     h  = h.wrapping_mul(0x7FEB_352D);
     h ^= h >> 15;
@@ -149,7 +115,6 @@ fn counter_xid() -> u32 {
     h
 }
 
-/// Current transaction ID, or `None` if no exchange has been started.
 fn cur_xid() -> Option<u32> {
     if XID_VALID.load(Ordering::Acquire) {
         Some(CUR_XID.load(Ordering::Acquire))
@@ -158,32 +123,26 @@ fn cur_xid() -> Option<u32> {
     }
 }
 
-/// Server identifier of the OFFER we accepted, big-endian, valid only
-/// while `SERVER_ID_VALID` is set.  Without this binding a rogue server that
-/// loses the OFFER race can still hijack the exchange by racing an ACK.
+/// Server-id of the accepted OFFER, big-endian, valid while `SERVER_ID_VALID` is set.
+/// Without it a server that lost the OFFER race can still race an ACK.
 static ACCEPTED_SERVER_ID: AtomicU32 = AtomicU32::new(0);
 
-/// Set once `ACCEPTED_SERVER_ID` holds the server-id of an accepted OFFER.
+/// Set once an OFFER's server-id is accepted.
 static SERVER_ID_VALID: AtomicBool = AtomicBool::new(false);
 
-/// Forget any accepted server binding (start of a new exchange).
 fn clear_server_id() { SERVER_ID_VALID.store(false, Ordering::Release); }
 
-/// Close the current exchange: no XID is in flight any more, so late or
-/// replayed OFFER/ACK frames are rejected by `parse_response` outright
-/// instead of being matched against a stale but still-valid XID.
+/// No XID in flight, so a late OFFER or ACK cannot match a stale one.
 fn end_transaction() {
     XID_VALID.store(false, Ordering::Release);
     clear_server_id();
 }
 
-/// Bind subsequent ACK validation to this server identifier.
 fn set_server_id(id: &[u8; 4]) {
     ACCEPTED_SERVER_ID.store(u32::from_be_bytes(*id), Ordering::Release);
     SERVER_ID_VALID.store(true, Ordering::Release);
 }
 
-/// Server identifier we are bound to, or `None` if no OFFER was accepted.
 fn accepted_server_id() -> Option<[u8; 4]> {
     if SERVER_ID_VALID.load(Ordering::Acquire) {
         Some(ACCEPTED_SERVER_ID.load(Ordering::Acquire).to_be_bytes())
@@ -199,9 +158,9 @@ pub enum DhcpState {
     Discovering = 1,
     Requesting  = 2,
     Bound       = 3,
-    /// Past T1: asking the lease's server to extend it.
+    /// Past T1, asking the lease's server to extend it.
     Renewing    = 4,
-    /// Past T2: asking any server.
+    /// Past T2, asking any server.
     Rebinding   = 5,
 }
 
@@ -220,25 +179,19 @@ fn get_dhcp_state() -> DhcpState {
     }
 }
 
-/// Parsed DHCP offer/ack fields.
 struct DhcpInfo {
     offered_ip: [u8; 4],
     server_ip:  [u8; 4],
-    /// Option 54 as sent by the server.  Kept separate from `server_ip`
-    /// (which falls back to `siaddr`) because the ACK/OFFER binding check
-    /// must compare the actual option, not a header field a rogue server
-    /// can leave zeroed.
+    /// Option 54 itself. `server_ip` may fall back to `siaddr`, which a rogue server can leave zero.
     server_id:  [u8; 4],
-    /// Whether option 54 was actually present.  RFC 2131 §4.3.1/§4.3.2 make
-    /// it mandatory in OFFER and ACK; absence is treated as a reject rather
-    /// than as "matches anything".
+    /// RFC 2131 §4.3.1 and §4.3.2 require option 54 in OFFER and ACK. Missing is a reject.
     has_server_id: bool,
     subnet:     [u8; 4],
     gateway:    [u8; 4],
     dns:        [u8; 4],
-    /// Option 42: the first NTP server the lease names (0.0.0.0: none).
+    /// Option 42, the first NTP server, or 0.0.0.0.
     ntp:        [u8; 4],
-    /// Options 51, 58 and 59 (RFC 2132 §9.2, §9.11, §9.12), seconds.
+    /// Options 51, 58 and 59, seconds (RFC 2132 §9.2, §9.11, §9.12).
     lease_s:    Option<u32>,
     t1_s:       Option<u32>,
     t2_s:       Option<u32>,
@@ -264,17 +217,9 @@ impl DhcpInfo {
     }
 }
 
-/// Build a base DHCP message with common fields filled in.
-///
-/// `xid` is the transaction ID of the exchange in flight — DISCOVER creates
-/// it, REQUEST must reuse the *same* value (RFC 2131 §3.1) so the server
-/// correlates the two.
-///
-/// `ciaddr`: the address of a lease being renewed or rebound (RFC 2131 Table
-/// 5). With one the BROADCAST flag is clear: a client with an address takes a
-/// unicast reply (§4.1).
+/// `xid` is the exchange in flight. REQUEST reuses the DISCOVER's value (RFC 2131 §3.1).
+/// `ciaddr` is a lease being renewed or rebound (Table 5). With one, the broadcast flag stays clear (§4.1).
 fn build_base_msg(buf: &mut [u8; DHCP_MSG_SIZE], mac: &[u8; 6], xid: u32, ciaddr: Option<[u8; 4]>) {
-    // Zero the entire buffer
     let mut i = 0;
     while i < DHCP_MSG_SIZE { buf[i] = 0; i += 1; }
 
@@ -285,21 +230,17 @@ fn build_base_msg(buf: &mut [u8; DHCP_MSG_SIZE], mac: &[u8; 6], xid: u32, ciaddr
     buf[OFF_XID..OFF_XID + 4].copy_from_slice(&xid.to_be_bytes());
     buf[OFF_SECS]  = 0;
     buf[OFF_SECS + 1] = 0;
-    // FLAGS: broadcast bit set (0x8000) while we have no address
+    // Broadcast flag (0x8000) while we have no address.
     buf[OFF_FLAGS]     = if ciaddr.is_some() { 0x00 } else { 0x80 };
     buf[OFF_FLAGS + 1] = 0x00;
     if let Some(a) = ciaddr {
         buf[OFF_CIADDR..OFF_CIADDR + 4].copy_from_slice(&a);
     }
-    // CHADDR: our MAC in first 6 bytes (rest zero)
     buf[OFF_CHADDR..OFF_CHADDR + 6].copy_from_slice(mac);
-    // Magic cookie
     buf[OFF_COOKIE..OFF_COOKIE + 4].copy_from_slice(&MAGIC_COOKIE);
 }
 
-/// Option 55, the parameter request list (RFC 2132 §9.8): the options this
-/// client uses, which a server sends only when asked (an NTP server, option
-/// 42, in particular). Written at the start of `buf`; the octets used.
+/// Option 55 (RFC 2132 §9.8). A server sends these only when asked, NTP (42) included. Octets written.
 fn put_param_request_list(buf: &mut [u8]) -> usize {
     const WANTED: [u8; 4] = [OPT_SUBNET_MASK, OPT_ROUTER, OPT_DNS, OPT_NTP];
     buf[0] = OPT_PARAM_REQ;
@@ -308,33 +249,26 @@ fn put_param_request_list(buf: &mut [u8]) -> usize {
     2 + WANTED.len()
 }
 
-/// Send DHCP DISCOVER via broadcast.
 pub fn dhcp_discover() {
     let mac = crate::net_get_mac();
-    // Fresh XID per exchange, and drop any server binding from a previous
-    // attempt — the OFFER that answers *this* DISCOVER decides the server.
+    // Fresh XID, and drop the previous server. The OFFER for this DISCOVER picks the server.
     let xid = new_xid();
     clear_server_id();
     let mut msg = [0u8; DHCP_MSG_SIZE];
     build_base_msg(&mut msg, &mac, xid, None);
 
-    // Options
     let mut o = OFF_OPTS;
-    // Option 53: DHCP Message Type = DISCOVER
     msg[o] = OPT_MSG_TYPE; msg[o + 1] = 1; msg[o + 2] = DHCP_DISCOVER; o += 3;
     o += put_param_request_list(&mut msg[o..]);
-    // End
     msg[o] = OPT_END;
 
-    // Send broadcast: src 0.0.0.0:68 → dst 255.255.255.255:67
     send_broadcast(&mac, &[0; 4], &msg);
     set_dhcp_state(DhcpState::Discovering);
     azos_records::kprintln!("[DHCP] DISCOVER sent");
 }
 
-/// Broadcast `msg` from `src_ip`:68 to 255.255.255.255:67, as a raw frame:
-/// a client with no address has no route and no ARP to go through. `src_ip`
-/// is 0.0.0.0 before a lease, the lease's address when rebinding.
+/// Raw frame from `src_ip`:68 to 255.255.255.255:67. No address means no route and no ARP.
+/// `src_ip` is 0.0.0.0 before a lease, and the lease's address when rebinding.
 fn send_broadcast(mac: &[u8; 6], src_ip: &[u8; 4], msg: &[u8; DHCP_MSG_SIZE]) {
     use super::ethernet;
     use super::ip;
@@ -347,18 +281,15 @@ fn send_broadcast(mac: &[u8; 6], src_ip: &[u8; 4], msg: &[u8; DHCP_MSG_SIZE]) {
     let mut frame = [0u8; ethernet::ETH_FRAME_MAX];
     if frame_len > frame.len() { return; }
 
-    // IP header
     let mut ip_hdr = [0u8; ip::IP_HDR_MIN];
     ip::build_header(&mut ip_hdr, ip::IP_PROTO_UDP, src_ip, &dst_ip, udp_len as u16);
 
-    // UDP header
     let mut udp_buf = [0u8; UDP_HDR_SIZE];
     udp_buf[0..2].copy_from_slice(&DHCP_CLIENT_PORT.to_be_bytes());
     udp_buf[2..4].copy_from_slice(&DHCP_SERVER_PORT.to_be_bytes());
     udp_buf[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
-    udp_buf[6..8].copy_from_slice(&[0, 0]); // checksum optional
+    udp_buf[6..8].copy_from_slice(&[0, 0]); // IPv4 UDP checksum is optional.
 
-    // Assemble IP payload: IP hdr + UDP hdr + DHCP msg
     let mut ip_payload = [0u8; ip::ETH_MTU];
     ip_payload[..ip::IP_HDR_MIN].copy_from_slice(&ip_hdr);
     ip_payload[ip::IP_HDR_MIN..ip::IP_HDR_MIN + UDP_HDR_SIZE].copy_from_slice(&udp_buf);
@@ -370,14 +301,12 @@ fn send_broadcast(mac: &[u8; 6], src_ip: &[u8; 4], msg: &[u8; DHCP_MSG_SIZE]) {
     let _ = super::net_raw_send(&frame[..frame_len]);
 }
 
-/// Parse a DHCP response (OFFER or ACK) from raw UDP payload.
 fn parse_response(data: &[u8]) -> Option<DhcpInfo> {
     if data.len() < OFF_OPTS + 4 { return None; }
-    // Verify op=2 (BOOTREPLY) and magic cookie
+    // op = 2 is BOOTREPLY.
     if data[OFF_OP] != 2 { return None; }
     if data[OFF_COOKIE..OFF_COOKIE + 4] != MAGIC_COOKIE { return None; }
-    // Verify XID against the exchange we actually started.  No exchange in
-    // flight → nothing can be a valid reply.
+    // No exchange in flight matches nothing.
     let expected = cur_xid()?;
     let xid = u32::from_be_bytes([data[OFF_XID], data[OFF_XID+1], data[OFF_XID+2], data[OFF_XID+3]]);
     if xid != expected { return None; }
@@ -386,41 +315,24 @@ fn parse_response(data: &[u8]) -> Option<DhcpInfo> {
     info.offered_ip.copy_from_slice(&data[OFF_YIADDR..OFF_YIADDR + 4]);
     info.server_ip.copy_from_slice(&data[OFF_SIADDR..OFF_SIADDR + 4]);
 
-    // Options below OFF_OPTS are attacker-controlled TLV. Every index is
-    // bounds-checked before the slice: a panic aborts and resets the board.
-    // `len` is a u8 and `o < data.len()`. The only caller passes a slice of
-    // an `ETH_MTU` buffer, and `usize` is 64 bits on every target this tree
-    // builds, so `o + 2 + len` cannot overflow. A 32-bit target would need
-    // this bound re-derived.
+    // Attacker-controlled TLV. A panic resets the board, so every index is checked.
+    // `len` is a u8 and the caller passes at most an `ETH_MTU` slice. A 32-bit target would need `o + 2 + len` re-derived.
     let mut o = OFF_OPTS;
     let mut seen = 0usize;
-    // Which known options have been taken (one bit each). A known option
-    // present twice is ambiguous (RFC 2131 §4.1 sends each once) and refuses
-    // the whole message rather than letting the later copy win. The END marker
-    // is not required: RFC 1542 §2.1 has the receiver trust the UDP length, so
-    // a datagram that ends right after a whole option is whole. An option that
-    // is cut by that length ends the walk (below).
+    // A known option twice is ambiguous (RFC 2131 §4.1) and refuses the message. END is optional (RFC 1542 §2.1).
     let mut taken = 0u16;
     while o < data.len() {
         let opt = data[o];
         if opt == OPT_END { break; }
         if opt == 0 { o += 1; continue; } // padding: 1 byte, no length field
 
-        // Independent iteration bound — see MAX_OPTIONS.  Counted only for
-        // real TLVs: pad bytes advance `o` by 1 each and are already bounded
-        // by `data.len()`.  Past the budget the message is refused: the
-        // fields already read are not a lease.
+        // Past `MAX_OPTIONS` the fields already read are not a lease. Pads are not counted.
         seen += 1;
         if seen > MAX_OPTIONS { return None; }
 
-        // Need the length byte to exist before reading it.
         if o + 1 >= data.len() { break; }
         let len = data[o + 1] as usize;
-        // Truncated option: the declared value runs past the packet.  Stop
-        // rather than clamping — a short read here would let a crafted
-        // length splice adjacent option bytes into a field we act on. What was
-        // read whole before it stands (RFC 1542 §2.1: the UDP length is the
-        // message); an OFFER still needs its server identifier to count.
+        // A short read would splice the next option into a field. What was whole stands (RFC 1542 §2.1).
         if o + 2 + len > data.len() { break; }
         let val = &data[o + 2..o + 2 + len];
         let bit = match opt {
@@ -437,10 +349,7 @@ fn parse_response(data: &[u8]) -> Option<DhcpInfo> {
         };
         if taken & bit != 0 { return None; }
         taken |= bit;
-        // Each known option has a fixed shape (RFC 2132): message type and
-        // server id and mask are exactly 1 / 4 / 4 octets; router and DNS are
-        // a list of addresses, so a multiple of 4, of which the first is used.
-        // A wrong length is not "the first bytes of it".
+        // Fixed shapes (RFC 2132). A wrong length is not the first bytes of the value.
         match opt {
             OPT_MSG_TYPE    => { if len != 1 { return None; } info.msg_type = val[0]; }
             OPT_SUBNET_MASK => { if len != 4 { return None; } info.subnet.copy_from_slice(val); }
@@ -452,8 +361,7 @@ fn parse_response(data: &[u8]) -> Option<DhcpInfo> {
                 if len == 0 || len % 4 != 0 { return None; }
                 info.dns.copy_from_slice(&val[..4]);
             }
-            // Option 42, NTP servers (RFC 2132 §8.3): a list of addresses in
-            // order of preference, of which the first is used.
+            // Option 42 (RFC 2132 §8.3): addresses in preference order. The first is used.
             OPT_NTP         => {
                 if len == 0 || len % 4 != 0 { return None; }
                 info.ntp.copy_from_slice(&val[..4]);
@@ -464,7 +372,7 @@ fn parse_response(data: &[u8]) -> Option<DhcpInfo> {
                 info.has_server_id = true;
                 info.server_ip.copy_from_slice(val);
             }
-            // Options 51, 58, 59: a 32-bit count of seconds each.
+            // Options 51, 58, 59: seconds, 4 octets.
             OPT_LEASE_TIME | OPT_RENEWAL_T1 | OPT_REBINDING_T2 => {
                 if len != 4 { return None; }
                 let v = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
@@ -476,8 +384,7 @@ fn parse_response(data: &[u8]) -> Option<DhcpInfo> {
             }
             _ => {}
         }
-        // Advances by >= 2 even when len == 0, so a zero-length option can
-        // never spin the loop in place.
+        // `len == 0` still advances by 2, so the loop cannot sit still.
         o += 2 + len;
     }
     if (info.msg_type == DHCP_OFFER || info.msg_type == DHCP_ACK) && !lease_is_sane(&info) {
@@ -486,18 +393,12 @@ fn parse_response(data: &[u8]) -> Option<DhcpInfo> {
     Some(info)
 }
 
-/// True for an address a host may be given or told to use as a unicast peer:
-/// not in 0.0.0.0/8 ("this network"), not loopback, not multicast / reserved /
-/// broadcast (224.0.0.0 and up).
+/// Not 0.0.0.0/8, not loopback, not 224.0.0.0 and up.
 fn is_unicast_v4(a: &[u8; 4]) -> bool {
     a[0] != 0 && a[0] != 127 && a[0] < 224
 }
 
-/// Whether an OFFER/ACK carries a lease the interface could actually take.
-/// `net_set_ip` applies these values unchecked, so this is where a server
-/// handing out 0.0.0.0, 255.255.255.255, a multicast address, the subnet's own
-/// network or broadcast address, a non-contiguous mask or a group as the
-/// gateway is refused.
+/// `net_set_ip` applies these unchecked, so a nonsense lease is refused here.
 fn lease_is_sane(info: &DhcpInfo) -> bool {
     if !is_unicast_v4(&info.offered_ip) { return false; }
     if info.has_server_id && !is_unicast_v4(&info.server_id) { return false; }
@@ -505,11 +406,9 @@ fn lease_is_sane(info: &DhcpInfo) -> bool {
     if info.dns != [0u8; 4] && !is_unicast_v4(&info.dns) { return false; }
     if info.ntp != [0u8; 4] && !is_unicast_v4(&info.ntp) { return false; }
     let mask = u32::from_be_bytes(info.subnet);
-    // Contiguous ones from the top and at least one: the complement is then
-    // 2^k - 1, whose successor shares no bit with it.
+    // Contiguous ones from the top: `!mask + 1` shares no bit with `!mask`.
     if mask == 0 || (!mask).wrapping_add(1) & !mask != 0 { return false; }
-    // With two or more host bits, neither the all-zeros nor the all-ones host
-    // is an address (a /31 or /32 has no such pair to exclude).
+    // A /31 or /32 has no network or broadcast host to exclude.
     if mask <= 0xFFFF_FFFC {
         let host = u32::from_be_bytes(info.offered_ip) & !mask;
         if host == 0 || host == !mask { return false; }
@@ -517,18 +416,14 @@ fn lease_is_sane(info: &DhcpInfo) -> bool {
     true
 }
 
-/// Handle a DHCP OFFER: extract and return offered IP + server IP.
 pub fn dhcp_handle_offer(data: &[u8]) -> Option<([u8; 4], [u8; 4])> {
     let info = parse_response(data)?;
     if info.msg_type != DHCP_OFFER { return None; }
-    // Option 54 is mandatory in an OFFER (RFC 2131 §4.3.1).  Without it there
-    // is nothing to bind the later ACK to, so accepting the OFFER would leave
-    // the exchange hijackable — reject instead.
+    // RFC 2131 §4.3.1: option 54 is mandatory. Without it the ACK cannot be bound.
     if !info.has_server_id {
         azos_records::kwarn!("[DHCP] OFFER rejected: no server identifier (opt 54)");
         return None;
     }
-    // Bind this exchange to the offering server; the ACK must match.
     set_server_id(&info.server_id);
     azos_records::kprintln!(
         "[DHCP] OFFER: {}.{}.{}.{} from server {}.{}.{}.{}",
@@ -538,11 +433,9 @@ pub fn dhcp_handle_offer(data: &[u8]) -> Option<([u8; 4], [u8; 4])> {
     Some((info.offered_ip, info.server_id))
 }
 
-/// Send DHCP REQUEST for the offered IP.
 pub fn dhcp_request(offered_ip: [u8; 4], server_ip: [u8; 4]) {
     let mac = crate::net_get_mac();
-    // Reuse the DISCOVER's XID — a REQUEST with a fresh one would not be
-    // correlated by the server, and our own ACK check would reject the reply.
+    // Same XID as the DISCOVER (RFC 2131 §3.1).
     let xid = match cur_xid() {
         Some(x) => x,
         None    => return, // no exchange in flight
@@ -550,27 +443,21 @@ pub fn dhcp_request(offered_ip: [u8; 4], server_ip: [u8; 4]) {
     let mut msg = [0u8; DHCP_MSG_SIZE];
     build_base_msg(&mut msg, &mac, xid, None);
 
-    // Options
     let mut o = OFF_OPTS;
-    // Option 53: DHCP Message Type = REQUEST
     msg[o] = OPT_MSG_TYPE; msg[o + 1] = 1; msg[o + 2] = DHCP_REQUEST; o += 3;
-    // Option 50: Requested IP
     msg[o] = OPT_REQUESTED_IP; msg[o + 1] = 4;
     msg[o + 2..o + 6].copy_from_slice(&offered_ip); o += 6;
-    // Option 54: Server Identifier
     msg[o] = OPT_SERVER_ID; msg[o + 1] = 4;
     msg[o + 2..o + 6].copy_from_slice(&server_ip); o += 6;
     o += put_param_request_list(&mut msg[o..]);
-    // End
     msg[o] = OPT_END;
 
-    // Send broadcast (still using 0.0.0.0 as src until ACK)
     send_broadcast(&mac, &[0; 4], &msg);
     set_dhcp_state(DhcpState::Requesting);
     azos_records::kprintln!("[DHCP] REQUEST sent");
 }
 
-/// Handle a DHCP ACK: apply the IP configuration.  Returns true on success.
+/// Apply the lease. True when this ACK was accepted.
 pub fn dhcp_handle_ack(data: &[u8]) -> bool {
     let info = match parse_response(data) {
         Some(i) => i,
@@ -578,12 +465,7 @@ pub fn dhcp_handle_ack(data: &[u8]) -> bool {
     };
     if info.msg_type != DHCP_ACK { return false; }
 
-    // The ACK must come from the same server whose OFFER we accepted.
-    // Without this a rogue server that lost the OFFER race can still race an
-    // ACK in and dictate our IP, gateway and DNS after the fact.  Option 54
-    // is mandatory in an ACK (RFC 2131 §4.3.1); a missing one is a reject.
-    // In REBINDING any server may answer (RFC 2131 §4.4.5), and the lease
-    // is then that server's.
+    // Same server as the OFFER (RFC 2131 §4.3.1). In REBINDING any server may answer (§4.4.5).
     let bound = match accepted_server_id() {
         Some(id) => id,
         None if get_dhcp_state() == DhcpState::Rebinding && info.has_server_id => info.server_id,
@@ -609,9 +491,7 @@ pub fn dhcp_handle_ack(data: &[u8]) -> bool {
             info.dns[0], info.dns[1], info.dns[2], info.dns[3],
         );
     }
-    // Option 42: the lease names a time server, which the NTP client prefers
-    // to the configured one for as long as the lease says; a lease that names
-    // none takes back the one a previous lease named.
+    // Option 42 replaces the leased NTP server. A lease that names none clears the previous one.
     crate::ntp::set_leased_server((info.ntp != [0, 0, 0, 0]).then_some(info.ntp));
     if info.ntp != [0, 0, 0, 0] {
         azos_records::kprintln!(
@@ -636,8 +516,7 @@ pub fn dhcp_handle_ack(data: &[u8]) -> bool {
     true
 }
 
-/// Whether `data` is a DHCPNAK for the exchange in flight from the server it
-/// was sent to (in REBINDING, from any server).
+/// A NAK for this exchange, from the bound server, or from any server while rebinding.
 fn dhcp_handle_nak(data: &[u8]) -> bool {
     let Some(info) = parse_response(data) else { return false };
     if info.msg_type != DHCP_NAK || !info.has_server_id { return false; }
@@ -647,7 +526,7 @@ fn dhcp_handle_nak(data: &[u8]) -> bool {
     }
 }
 
-/// The lease the last ACK gave (RFC 2131 §4.4.5), and when what follows it falls due, in ticks.
+/// The ACK's lease (RFC 2131 §4.4.5), and when the next step is due, in ticks.
 #[derive(Clone, Copy)]
 struct Lease {
     ip:     [u8; 4],
@@ -662,10 +541,7 @@ struct Lease {
 }
 
 impl Lease {
-    /// T1 and T2 as the server set them (options 58, 59), or RFC 2131
-    /// §4.4.5's 0.5 and 0.875 of the lease when it did not or when they are
-    /// not in order (T1 <= T2 <= lease). A lease time of all ones, or none, is
-    /// a lease that does not end.
+    /// Options 58 and 59, else 0.5 and 0.875 of the lease (RFC 2131 §4.4.5). Out of order (T1 <= T2 <= lease) uses the defaults. All-ones, or none, does not end.
     fn from_ack(info: &DhcpInfo, now: u64) -> Lease {
         let f = azos_time::TIMER_FREQ;
         let at = |s: u32| now.saturating_add((s as u64).saturating_mul(f));
@@ -691,20 +567,14 @@ impl Lease {
 
 static LEASE: SpinLock<Option<Lease>> = SpinLock::new(None);
 
-/// When [`dhcp_maintain`] next has work (tick): T1 of the lease held, a
-/// retransmission, T2, its end. `None` with no lease, or one that does not
-/// end.
+/// Next tick [`dhcp_maintain`] has work. `None` with no lease, or one that does not end.
 pub fn lease_deadline() -> Option<u64> {
     LEASE.lock().map(|l| l.next).filter(|&n| n != u64::MAX)
 }
 
-/// What an exchange for a lease heard.
 enum Reply { Ack, Nak, Nothing }
 
-/// One RENEWING or REBINDING exchange (RFC 2131 Table 5): a REQUEST with
-/// `ciaddr` the lease's address and neither option 50 nor 54, unicast to the
-/// lease's server or, `rebinding`, broadcast from the lease's address; then
-/// up to [`DHCP_PHASE_TIMEOUT_TICKS`] for its answer.
+/// RFC 2131 Table 5: REQUEST with `ciaddr`, no option 50 or 54. Unicast to the server, or broadcast when rebinding.
 fn lease_exchange(l: &Lease, rebinding: bool, yield_fn: fn()) -> Reply {
     let sock = udp::bind(DHCP_CLIENT_PORT);
     if sock < 0 { return Reply::Nothing; }
@@ -742,9 +612,7 @@ fn lease_exchange(l: &Lease, rebinding: bool, yield_fn: fn()) -> Reply {
     reply
 }
 
-/// Give the lease up: the address stops being used (RFC 2131 §4.4.5: "MUST
-/// immediately stop any other network processing"), and a new one is asked
-/// for from the start.
+/// Stop using the address (RFC 2131 §4.4.5) and discover again.
 fn lease_lost(l: &Lease, why: &str, yield_fn: fn()) {
     *LEASE.lock() = None;
     set_dhcp_state(DhcpState::Idle);
@@ -754,12 +622,8 @@ fn lease_lost(l: &Lease, why: &str, yield_fn: fn()) {
     let _ = dhcp_start(yield_fn);
 }
 
-/// Keep the lease (RFC 2131 §4.4.5), for the task that calls it at
-/// [`lease_deadline`]: at T1 ask the lease's server to extend it, at T2 any
-/// server, at its end give it up and start again. A REQUEST nobody answers
-/// goes again after half the time left to T2 (to the end, when rebinding),
-/// [`RETRY_MIN_S`] at least. `yield_fn` is called while an exchange waits,
-/// as for `dhcp_start`. Nothing to do before the deadline, or with no lease.
+/// At T1 ask the lease's server, at T2 any server, at the end start over (RFC 2131 §4.4.5).
+/// An unanswered REQUEST waits half the time left, at least [`RETRY_MIN_S`]. `yield_fn` runs while that exchange waits.
 pub fn dhcp_maintain(yield_fn: fn()) {
     let now = azos_time::now();
     let Some(l) = *LEASE.lock() else { return };
@@ -786,22 +650,16 @@ pub fn dhcp_maintain(yield_fn: fn()) {
     }
 }
 
-/// Run the full DHCP handshake: DISCOVER → OFFER → REQUEST → ACK.
-/// Yields between steps to allow net_poll() to process packets.
-/// `yield_fn` is called to yield the CPU (e.g., `azos_sched::task_yield`).
-/// Returns true if an IP was obtained, false on timeout.
+/// DISCOVER, OFFER, REQUEST, ACK. `yield_fn` runs while waiting so `net_poll` can run.
 pub fn dhcp_start(yield_fn: fn()) -> bool {
-    // Bind to port 68 (DHCP client)
     let sock = udp::bind(DHCP_CLIENT_PORT);
     if sock < 0 {
         azos_records::kerr!("[DHCP] ERROR: cannot bind port 68");
         return false;
     }
 
-    // Phase 1: send DISCOVER
     dhcp_discover();
 
-    // Wait for OFFER, up to DHCP_PHASE_TIMEOUT_TICKS of wall time.
     use super::ip;
     let mut buf = [0u8; ip::ETH_MTU];
     let mut src_ip   = [0u8; 4];
@@ -832,10 +690,8 @@ pub fn dhcp_start(yield_fn: fn()) -> bool {
         return false;
     }
 
-    // Phase 2: send REQUEST
     dhcp_request(offered_ip, server_ip);
 
-    // Wait for ACK, same deadline shape as the OFFER phase.
     let mut got_ack = false;
     let deadline = azos_time::now() + DHCP_PHASE_TIMEOUT_TICKS;
     while azos_time::now() < deadline {
@@ -862,7 +718,6 @@ pub fn dhcp_start(yield_fn: fn()) -> bool {
     true
 }
 
-/// Return the current DHCP state.
 pub fn dhcp_state() -> DhcpState {
     get_dhcp_state()
 }

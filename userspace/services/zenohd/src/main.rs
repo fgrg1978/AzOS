@@ -1,22 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `ZENOHD.ELF`: the AzOS Zenoh gateway.
-//!
-//! A ring-3 program whose topology row is its whole authority: a call
-//! capability on `endpoint.decisions` (`WRITE` + `transfer`, the lend right:
-//! the gateway derives an attenuated, badged, expiring copy for every query;
-//! also the receipts and the topics) and `READ` on `entropy` (its ZenohID and
-//! the heap's randomness), and the stream socket its profile lists. It opens no
-//! file and maps no view of the topology: its configuration is Kconfig
-//! (`ZENOH_ROUTER_*`, `ZENOH_DECISIONS_KEY`, the limits), compiled in. The
-//! engine, the key rule and the answer format are `gw.rs` and `route.rs`,
-//! tested on the host over a scripted router (`tests/host/zenohd-tests`); this
-//! file is the host they run on and the loop around them.
-//!
-//! One thread: it reads the router link (TCP to `ZENOH_ROUTER_ADDR`:
-//! `ZENOH_ROUTER_PORT`), feeds the engine, ticks it, and sleeps a millisecond
-//! when the link is idle. A lost link is redialled with a growing wait. It is
-//! not the warrant transport between nodes: that is `rpcsrv`.
+//! Zenoh gateway on the router link. Not the warrant transport between nodes (`rpcsrv`).
 
 #![no_std]
 #![no_main]
@@ -41,24 +25,15 @@ use route::Iface;
 
 use azos_idl::MsgDesc;
 
-/// The interface the gateway fronts. One more interface is one more static
-/// and one more Kconfig key.
 static DECISIONS: Iface = Iface { id: DECISIONS_ID, level: DecisionsIdl::LEVEL, ops: &DecisionsIdl::OPS };
 
-/// The heap (the codec allocates): the hardened allocator, like every ring-3
-/// program that has one (`azos_ualloc`, Kconfig `USER_ALLOC_*`).
 #[global_allocator]
 static ALLOC: UserAlloc = UserAlloc::new();
 
-/// The call right a warrant carries: `WRITE`, nothing else.
+/// The call right a warrant carries: `WRITE` only.
 const CALL: u16 = CapPerms::WRITE.bits() as u16;
-/// What the gateway asks of the kernel once its identity is made: both cases (a
-/// query derives a warrant, calls through it and closes it; the heap maps and
-/// unmaps; a handle is looked up the first time an export is used), and of
-/// `invoke` only the ops of the data path (the console line, the uptime
-/// fallback, the router link). No file, no endpoint or port of its own, no
-/// driver, no wait on a child, no Linux number: `DOMAIN_PLEDGE` takes them
-/// away for good.
+/// Irreversible once identity exists: authority, block/wake, read, write, net.
+/// Derive, call, close, heap map and unmap, the first lookup, and the data-path invoke ops. No file, endpoint or port of its own, driver, child-wait or Linux number.
 const STEADY: u32 = pledge_case(CASE_AUTHORITY)
     | pledge_case(CASE_BLOCK_WAKE)
     | pledge_class(CLASS_READ)
@@ -73,7 +48,6 @@ fn put(line: &str) {
     let _ = sys::console_write(sys::STDOUT, line.as_bytes());
 }
 
-/// The kernel as the engine sees it.
 struct Kernel {
     /// Pool index -> handle, looked up once.
     handles: Vec<(u32, u32)>,
@@ -106,10 +80,8 @@ impl Host for Kernel {
     fn invoke(&mut self, endpoint: u32, req: &mut MsgDesc, w: &Warrant) -> Invoked {
         let refused = |rc: i64, expiry_ns| Invoked { result: Err(rc), expiry_ns };
         let Some(ep) = self.handle(endpoint) else { return refused(-1, 0) };
-        // The warrant: the export's endpoint, call right only, badged with the
-        // gateway's id of the query, lapsing with the query. The kernel decides whether the
-        // row may derive it; the call through it, whether the server is
-        // reached; both leave their decision records.
+        // Call right only, badged with the gateway's id of the query, lapsing with the query.
+        // The kernel decides whether the row may derive it. The call decides whether the server is reached. Both leave their decision records.
         let expiry_ns = sys::vdso_now_ns() + w.life_ns;
         let h = sys::cap_derive(ep, CALL, w.badge, expiry_ns);
         if h <= 0 {
@@ -129,7 +101,6 @@ impl Host for Kernel {
     }
 }
 
-/// The router link: one stream socket.
 struct Tcp(u32);
 
 impl Link for Tcp {
@@ -141,8 +112,7 @@ impl Link for Tcp {
                 at += n as usize;
                 waited = 0;
             } else {
-                // A full window answers 0 (and a segment that did not leave
-                // -1); a dead connection stays so and the wait gives up.
+                // A full window answers 0. A segment that did not leave answers -1. A dead connection stays so, and the wait gives up.
                 waited += 1;
                 if waited > 200 {
                     return false;
@@ -154,10 +124,8 @@ impl Link for Tcp {
     }
 }
 
-/// The pool index of the one endpoint this row holds with the call right and
-/// the lend right (`WRITE` + `DUP`): `endpoint.decisions`, the source of the
-/// per-query warrants. Ring 3 has no by-name lookup, so the row is what names
-/// it; the choice is [`route::sole_lendable`], tested on the host.
+/// Pool index of the one `endpoint.decisions` held with `WRITE` + `DUP`, the source of the per-query warrants.
+/// Ring 3 has no by-name lookup, so the row is what names it.
 fn lendable_endpoint() -> Result<u32, usize> {
     let lend = CapPerms::WRITE.union(CapPerms::DUP).bits() as u16;
     let held = (0..azos_limits::IPC_ENDPOINTS as u32).filter_map(|i| {
@@ -170,7 +138,6 @@ fn lendable_endpoint() -> Result<u32, usize> {
     route::sole_lendable(held, lend)
 }
 
-/// `a.b.c.d` as its four bytes.
 fn ipv4(s: &str) -> Option<[u8; 4]> {
     let mut out = [0u8; 4];
     let mut it = s.split('.');
@@ -180,7 +147,6 @@ fn ipv4(s: &str) -> Option<[u8; 4]> {
     it.next().is_none().then_some(out)
 }
 
-/// A TCP connection to `ip:port`, or `None`.
 fn dial(ip: [u8; 4], port: u16) -> Option<u32> {
     let cap = sys::socket_typed(sys::SocketKind::TCP4, None);
     if cap < 0 {
@@ -226,7 +192,7 @@ fn main() -> ! {
         sys::exit(2);
     };
     let port = azos_limits::ZENOH_ROUTER_PORT as u16;
-    // The identity: a ZenohID of 16 random bytes and the first frame number.
+    // A ZenohID of 16 random bytes, and the first frame number in the next four.
     let mut rnd = [0u8; 20];
     let seeded = sys::dev::lookup(sys::dev::key::ENTROPY, 0).is_some_and(|ep| sys::dev::entropy_read(ep, &mut rnd).is_ok());
     if !seeded {
@@ -241,10 +207,10 @@ fn main() -> ! {
         timeout_max_ms: azos_limits::ZENOH_QUERY_TIMEOUT_MS as u64,
         query_rate: azos_limits::ZENOH_QUERY_RATE as u32,
         topic: azos_limits::ZENOH_DECISION_TOPIC,
-        // Our decisions are written under the process id (one thread).
+        // Decisions are written under the process id (one thread).
         me: sys::domain::self_id().map_or(0, |t| t.raw()),
     };
-    // Setup is over; a failure leaves the call set as wide as it was.
+    // Setup is over. A failure leaves the call set as wide as it was.
     if sys::domain::pledge(STEADY).is_err() {
         put("[zenohd] cannot narrow to the steady state: running with the full call set\n");
     }
@@ -284,8 +250,7 @@ fn main() -> ! {
     }
 }
 
-/// The descriptor-form call on the endpoint word `ep`: 0, or the failed call's
-/// negative errno (`CapKind` for a word that is no endpoint).
+/// Descriptor-form call on the endpoint word `ep`: 0, or the failed call's negative errno (`CapKind` for a word that is no endpoint).
 fn call_word(ep: u32, msg: &mut MsgDesc) -> isize {
     match sys::CapRef::from_raw(ep) {
         Some(ep) => sys::ipc::call_msg(ep, msg).map_or_else(|e| -(e.code() as isize), |()| 0),

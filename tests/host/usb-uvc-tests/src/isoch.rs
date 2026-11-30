@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Isochronous pipes of the USB core: the alternate-setting endpoint table,
-//! the endpoint context a setting's endpoint is configured with, the Isoch
-//! TRB a transfer becomes, and what an interval's completion looks like.
+//! Isochronous pipes of the USB core.
 
 use azos_rings::Push;
 use azos_usb::class::{Match, Scope};
@@ -16,12 +14,10 @@ use azos_usb_tests::harness::Rig;
 
 use crate::fixtures::*;
 
-/// The rule of a video streaming interface.
 fn vs_rule() -> Match {
     Match { scope: Scope::Interface, vid_pid: None, class: Some(14), subclass: Some(2), protocol: None }
 }
 
-/// A rig with `cam` plugged in and the streaming interface claimed.
 fn with_cam(cam: &Cam, psiv: u32) -> (Rig, DevRef, u8, Claim) {
     let mut rig = Rig::new();
     let d = rig.add_driver(vs_rule(), true);
@@ -63,7 +59,6 @@ fn the_config_parser_keeps_the_endpoint_of_every_alternate_setting() {
 fn an_endpoint_of_a_setting_the_device_does_not_have_is_denied() {
     let cam = Cam::new();
     let (mut rig, _dev, _slot, claim) = with_cam(&cam, 3);
-    // Setting 0 of this interface has no endpoint at all.
     assert_eq!(rig.usb.open_pipe_alt(claim, 0x81, 7), Err(OpenError::Denied));
     assert_eq!(rig.usb.open_pipe_alt(claim, 0x83, 1), Err(OpenError::Denied), "an address no setting has");
 }
@@ -80,8 +75,6 @@ fn a_settings_endpoint_is_configured_with_that_settings_parameters() {
     let (mut rig, _dev, slot, claim) = with_cam(&cam, 3);
     let id = rig.usb.open_pipe_alt(claim, 0x81, 3).expect("setting 3");
     let c = rig.hw.ep_ctx(slot as usize, 3);
-    // Endpoint context: type isochronous IN, max burst 2 (the extra
-    // transactions), max packet 1024, bytes per interval 3072, interval 0.
     assert_eq!((c[1] >> 3) & 7, 5, "isochronous IN");
     assert_eq!((c[1] >> 8) & 0xff, 2, "max burst size");
     assert_eq!(c[1] >> 16, 1024, "max packet size");
@@ -135,8 +128,6 @@ fn an_isochronous_out_endpoint_is_refused() {
     assert_eq!(rig.usb.open_pipe_alt(claim, 0x01, 1), Err(OpenError::Unsupported));
 }
 
-/// A TD is one service interval: one Isoch TRB, SIA, the burst count and the
-/// packets of the last burst from the length.
 #[test]
 fn an_interval_is_one_isoch_trb_with_its_burst_fields() {
     let mut cam = Cam::new();
@@ -210,7 +201,6 @@ fn a_lost_interval_completes_with_its_code_and_the_endpoint_keeps_running() {
     assert!(matches!(end.sq.push(xfer(2, buf.bus_at(4096), 512)), Push::Pushed));
     rig.service();
     assert_eq!(end.cq.pop(), Some(Completion { tag: 1, status: Status::Other(cc::MISSED_SERVICE), actual: 0 }));
-    // Not halted: the next interval's data arrives as usual.
     rig.hw.inject_in(&dev, 1, &[7; 300]);
     rig.service();
     assert_eq!(end.cq.pop(), Some(Completion { tag: 2, status: Status::Ok, actual: 300 }));
@@ -239,6 +229,5 @@ fn closing_an_isochronous_pipe_drops_its_endpoint() {
     assert_eq!(rig.hw.ep_info(slot as usize, 3).3, 1);
     rig.usb.close_pipe(claim, id).unwrap();
     assert_eq!(rig.hw.ep_info(slot as usize, 3).3, 0, "disabled");
-    // And it opens again, in another setting.
     assert!(rig.usb.open_pipe_alt(claim, 0x81, 3).is_ok());
 }

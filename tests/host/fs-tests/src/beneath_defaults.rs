@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `*_beneath` defaults of `FileSystem` (`crates/fs/src/vfs.rs`) for a
-//! backend that has not said whether it follows links: a caller rooted
-//! below the mount is refused, one rooted at the mount or above it is
-//! served. A backend whose names are lexical says so (`follows_links`) and
-//! the floor is nothing to it (FAT32, tmpfs, azvol: every other test
-//! of this suite).
 
 use super::{serial, vfs};
 use vfs::{DirEnt, FileStat, FileSystem, FsErr, InodeKey, StatFs};
@@ -13,8 +7,7 @@ use vfs::{DirEnt, FileStat, FileSystem, FsErr, InodeKey, StatFs};
 const AT: &str = "/lnk";
 const DATA: &[u8] = b"abc";
 
-/// A backend with only the base methods: it names `d` (a directory with the
-/// one entry `f`) and `d/f`, and keeps every `*_beneath` default.
+/// Names `d` (a directory whose one entry is `f`) and `d/f`, and keeps every `*_beneath` default.
 struct Linky;
 
 fn key(name: &[u8]) -> InodeKey {
@@ -84,13 +77,6 @@ fn open_beneath(root: &[u8], rel: &[u8]) -> bool {
     true
 }
 
-/// **A backend that has not taken the floor serves only a caller rooted at
-/// the mount or above it.** Beneath `/lnk/d`, the stat, listing, statfs and
-/// open of its own entries are refused (the key is not given, the listing
-/// and statfs are `Denied`, the open fails); the same calls rooted at
-/// `/lnk` and at `/` are served. The backend is asked nothing about the
-/// floor: the defaults decide, from what it has not said.
-///
 /// **Canary.** `beneath-default-open-canary`: the defaults drop the floor,
 /// and every refusal below is an answer.
 #[test]
@@ -112,14 +98,6 @@ fn a_backend_without_the_floor_serves_only_a_caller_rooted_at_or_above_the_mount
     assert!(open_beneath(b"/", b"lnk/d/f"));
 }
 
-/// **An op that changes the tree carries the caller's floor to a backend
-/// that follows links.** Beneath `/lnk/d`, the ops that reach the backend by
-/// name (mkdir, rmdir, rename) are `Denied` before it is asked, since a name
-/// carries no floor; the ops that reach it by key (unlink, truncate) ask for
-/// the key beneath the floor, which the defaults do not give. Rooted at the
-/// mount, each reaches the backend (its own answer: `Unsupported` from the
-/// defaults it keeps, `Io` from its `unlink`).
-///
 /// **Canary.** `mutate-floor-canary`: every op is rooted at the mount, and
 /// the refusals beneath `/lnk/d` become the backend's answers.
 #[test]

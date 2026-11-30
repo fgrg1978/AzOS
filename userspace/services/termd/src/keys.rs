@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Keys with no byte to standard VT/xterm escape sequences.
-//!
-//! The kernel turns a key that makes a character into a console byte; the
-//! rest (arrows, Home/End, Page Up/Down, Insert/Delete, F1-F12) arrive on the
-//! input event ring as evdev key events, together with the modifier keys
-//! themselves. [`Mods`] follows the modifiers; [`encode`] gives the bytes the
-//! line editor and a raw-mode client read: the CSI/SS3 forms of xterm,
-//! `ESC [ 1 ; m A` for a modified arrow (`m` = 1 + shift 1 + alt 2 + ctrl 4 +
-//! meta 8), `ESC [ n ; m ~` for the tilde keys.
-//!
-//! Pure: `tests/host/term-tests` pulls this file in with `#[path]`.
+//! Keys with no character byte of their own, encoded as VT/xterm sequences.
+//! A modified arrow is `ESC [ 1 ; m <final>` and a tilde key is `ESC [ n ; m ~`, with `m` = 1 + shift 1 + alt 2 + ctrl 4 + meta 8.
 
 use azos_input_wire::event::*;
 
@@ -76,7 +67,6 @@ impl Mods {
 /// The longest sequence: `ESC [ 2 4 ; 1 6 ~`.
 pub const SEQ_MAX: usize = 8;
 
-/// One escape sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seq {
     buf: [u8; SEQ_MAX],
@@ -105,7 +95,6 @@ impl Seq {
     }
 }
 
-/// How a key is written.
 enum Form {
     /// `ESC [ <final>`, or `ESC [ 1 ; m <final>` with modifiers.
     Csi(u8),
@@ -135,8 +124,7 @@ fn form(code: u16) -> Option<Form> {
     })
 }
 
-/// The sequence for the key `code` with `mods` held, `None` for a key that
-/// has none.
+/// Sequence for `code` with `mods` held, or `None` when the key has none.
 pub fn encode(code: u16, mods: &Mods) -> Option<Seq> {
     let f = form(code)?;
     let m = mods.param();

@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The page cache's backing over a mounted filesystem (storage L11): a
-//! `MemKind::Paged` MemObj names its file by the backend's own `InodeKey` and
-//! reads and writes back its pages through the backend's positional
-//! `read_at`/`write_at`. One value per filesystem, `'static` like the
-//! `FileSystem` it wraps; the kernel hands it to `memobj_create_paged`.
-//!
-//! Its own file so the host suite (`tests/host/fs-tests/src/page_cache.rs`)
-//! pulls this very source: `lib.rs` cannot be pulled.
+//! Page-cache backing over a mounted filesystem. Pages move through `read_at`/`write_at`.
+//! One `'static` value per filesystem, handed to `memobj_create_paged`.
 
 use alloc::boxed::Box;
 
@@ -23,7 +17,6 @@ impl FsPageBacking {
         Self(fs)
     }
 
-    /// The page-cache name of a file this filesystem named.
     pub const fn page_key(key: &InodeKey) -> PageKey {
         PageKey(key.bytes)
     }
@@ -49,8 +42,7 @@ impl PageBacking for FsPageBacking {
     }
 
     fn unpin(&self, key: &PageKey) {
-        // The file went with its last holder: nothing is left to write the
-        // pages to, and the table slot of their object would be held for ever.
+        // The file went with its last holder: nothing is left to write the pages to, and their object slot would be held for ever.
         if self.0.released(&InodeKey { bytes: key.0 }) {
             vfs::page_cache_drop(self.0, Some(&InodeKey { bytes: key.0 }), 0);
         }
@@ -61,34 +53,24 @@ impl PageBacking for FsPageBacking {
     }
 }
 
-// ── Mapping an open file ─────────────────────────────────────────────────────
-
-/// What `mmap` needs of an open file: the page cache's name for it and the
-/// backing its pages come from and go back to.
+/// What `mmap` needs of an open file: its page-cache name, and the backing its pages come from.
 #[derive(Clone, Copy)]
 pub struct PageSource {
-    /// The filesystem's backing, one value per filesystem ([`backing_of`]).
+    /// One [`FsPageBacking`] per filesystem ([`backing_of`]).
     pub backing: &'static dyn PageBacking,
-    /// The file, as its backend names it.
     pub key: PageKey,
-    /// The file's size now, in bytes.
+    /// File size, in bytes.
     pub size: u64,
-    /// The descriptor was opened for writing, on a backend that takes the
-    /// write-back: a shared writable mapping may be made from it.
+    /// Opened for writing on a backend that takes write-back, so a shared writable mapping may be made.
     pub writable: bool,
 }
 
-/// Filesystems the pool names (one `FsPageBacking` each, made on first use).
 const BACKINGS: usize = 8;
 
 static POOL: SpinLock<[Option<(usize, &'static FsPageBacking)>; BACKINGS]> = SpinLock::new([None; BACKINGS]);
 
-/// The one [`FsPageBacking`] of `fs`: the page cache stores a `'static`
-/// reference, so a filesystem gets its value on the first map and keeps it
-/// (the kernel's filesystems are `'static` too). `None` past [`BACKINGS`]
-/// distinct filesystems. The file layer's reads and writes through the cache
-/// (the kernel's `PageCacheHooks`) and `mmap` name a file by this value, so they
-/// reach one object and one copy of each page.
+/// The `'static` [`FsPageBacking`] of `fs`, leaked on first use. `None` past [`BACKINGS`] filesystems.
+/// Readers name a file by this value, so they share one object and one copy of each page.
 pub fn backing_of(fs: &'static dyn FileSystem) -> Option<&'static FsPageBacking> {
     let id = fs as *const dyn FileSystem as *const () as usize;
     let mut pool = POOL.lock();
@@ -105,12 +87,8 @@ pub fn backing_of(fs: &'static dyn FileSystem) -> Option<&'static FsPageBacking>
     Some(b)
 }
 
-/// The page-cache source of open descriptor `fd` of `table`, or `None` when
-/// the descriptor is not a file the cache can serve: not a file, no
-/// filesystem behind it, a backend whose files the cache does not address
-/// ([`FileSystem::page_cached`]: a device), or one that does not stream (its
-/// inode is a whole-file proxy, rewritten on close, which a cache beside it
-/// would corrupt).
+/// Page-cache source of open descriptor `fd`, or `None` when the cache cannot serve it.
+/// A device is not addressable that way. A non-streaming inode is a whole-file proxy rewritten on close, and a cache beside it would corrupt the file.
 pub fn page_source<const N: usize>(table: &FdTableN<N>, fd: i32) -> Option<PageSource> {
     let (b, opened_for_write) = vfs::fd_file_backing(table, fd)?;
     let fs = b.fs?;

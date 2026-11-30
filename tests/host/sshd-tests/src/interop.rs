@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The real client: OpenSSH (`ssh`, `ssh-keygen`) against the server over TCP
-//! on the loopback, when the host has them (the tests say so and pass when it
-//! does not).
-//!
-//! The server side of the loop is the one `main.rs` runs, over `std` sockets;
-//! the commands behind the session are a small `Runner` here.
+//! OpenSSH (`ssh`, `ssh-keygen`) against the server over TCP on the loopback. The tests pass when the host does not have them.
 
 use crate::auth::{key_of_blob, AuthKey};
 use crate::server::{Config, Decision, Event, Server};
@@ -16,8 +11,6 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-// ── Commands ────────────────────────────────────────────────────────────────
 
 #[derive(Default)]
 struct Cmds {
@@ -82,8 +75,6 @@ impl Runner for Cmds {
     }
 }
 
-// ── The server loop ─────────────────────────────────────────────────────────
-
 fn serve_one(listener: &TcpListener, authorized: Vec<AuthKey>) -> Vec<Decision> {
     let (mut sock, _) = listener.accept().unwrap();
     sock.set_nonblocking(true).unwrap();
@@ -146,8 +137,6 @@ fn serve_one(listener: &TcpListener, authorized: Vec<AuthKey>) -> Vec<Decision> 
     env.decisions
 }
 
-// ── The client ──────────────────────────────────────────────────────────────
-
 fn have(tool: &str) -> bool {
     Command::new(tool).arg("-V").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
 }
@@ -167,7 +156,7 @@ impl Dir {
         let st = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", name, "-f"]).arg(&k).status().unwrap();
         assert!(st.success());
         let pubtext = std::fs::read(format!("{}.pub", k.display())).unwrap();
-        // `ssh-ed25519 <base64 blob> <comment>`: the key logs in as `tester`.
+        // `ssh-ed25519 <base64 blob> <comment>`.
         let blob = pubtext.split(|&c| c == b' ').nth(1).and_then(base64_decode).unwrap();
         let key = key_of_blob(&blob).unwrap();
         (k, vec![AuthKey { user: b"tester".to_vec(), key }])
@@ -314,8 +303,7 @@ fn openssh_port_forwarding_is_refused_and_recorded() {
     need_openssh!();
     let d = Dir::new("fwd");
     let (key, keys) = d.key("id");
-    // -L opens a local listener; the first connection to it asks for a
-    // direct-tcpip channel. Connect to it from here while the session runs.
+    // -L opens a local listener. The first connection asks for a direct-tcpip channel while the session runs.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || serve_one(&listener, keys));
@@ -337,7 +325,6 @@ fn openssh_port_forwarding_is_refused_and_recorded() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // Wait for the forward to listen, use it, then end the session.
     let t0 = Instant::now();
     loop {
         if let Ok(mut s) = TcpStream::connect(("127.0.0.1", local)) {

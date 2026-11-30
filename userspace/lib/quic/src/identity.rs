@@ -1,34 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What QUIC's TLS handshake runs on: RFC 7250 raw public keys.
-//!
-//! **Authentication of the peer is not done here.** The RPC session inside the
-//! QUIC connection is Noise IK with the static keys the signed topology pins
-//! (`azos_rpc::chan`); a peer that is not the pinned node never gets a session
-//! whatever it presents to QUIC. TLS is therefore asked for what Noise does not
-//! give the *datagrams*: a handshake that proves the other end can receive at the
-//! address it claims (no spoofed source feeds the anti-amplification limit),
-//! loss recovery, congestion control and flow control on the path. Reasons not to
-//! put the topology's key into TLS:
-//!
-//! * the topology pins X25519 keys (key agreement: they cannot sign a TLS
-//!   `CertificateVerify`), and the session's warrant MAC key, its ids, epochs
-//!   and Bye all come from the Noise handshake; replacing it would re-plumb the
-//!   whole engine instead of choosing a transport;
-//! * a certificate has a validity window, and a device whose clock has not been
-//!   set reads 1970 plus the uptime (tls-probe documents it): the handshake would
-//!   fail exactly when the link is first needed. A raw public key has no dates.
-//!
-//! So the server holds an Ed25519 key it generates at start, and the client
-//! accepts whatever key it is shown *after verifying the handshake signature with
-//! it* (so the peer holds the private half: the connection is with whoever answers
-//! at that address, not with a replay of someone's recorded handshake). The cost of
-//! the choice, stated: the TLS layer alone authenticates nobody, and every frame is
-//! sealed twice (QUIC's AEAD around Noise's). A MITM that terminates both QUIC
-//! connections can relay and drop frames, as it can on the plain UDP link, and
-//! cannot read or forge them. A key to pin would need a TLS key per node that the
-//! topology also lists (it pins only the Noise key today); the verifier is the one
-//! place a pin would go.
+//! RFC 7250 raw public keys for the QUIC handshake. This layer does not authenticate the peer: Noise IK (`azos_rpc::chan`) does.
+//! The topology pins X25519 keys (they cannot sign a TLS `CertificateVerify`), and a raw public key has no dates (an unset clock reads 1970).
 
 use std::sync::Arc;
 
@@ -59,7 +32,6 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// A key from `seed`; [`Identity::generate`] draws the seed from the entropy pool.
     pub fn from_seed(seed: &[u8; 32]) -> Result<Identity, Error> {
         let public = ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes();
         let mut pkcs8 = PKCS8_PREFIX.to_vec();
@@ -85,8 +57,7 @@ impl Identity {
     }
 }
 
-/// Accepts the server's raw public key after checking the handshake signature
-/// with it.
+/// Accepts the server's raw public key after checking the handshake signature with it.
 #[derive(Debug)]
 struct RawKeyVerifier {
     algs: WebPkiSupportedAlgorithms,
@@ -125,7 +96,6 @@ impl ServerCertVerifier for RawKeyVerifier {
     }
 }
 
-/// The client's TLS configuration: TLS 1.3, raw public keys, no resumption.
 pub fn client_crypto() -> Result<Arc<dyn crypto::ClientConfig>, Error> {
     client_crypto_with(suite::provider())
 }
@@ -143,7 +113,6 @@ pub fn client_crypto_with(provider: Arc<CryptoProvider>) -> Result<Arc<dyn crypt
     Ok(Arc::new(q))
 }
 
-/// The server's TLS configuration: TLS 1.3, `identity`'s raw public key, no tickets.
 pub fn server_crypto(identity: &Identity) -> Result<Arc<dyn crypto::ServerConfig>, Error> {
     server_crypto_with(suite::provider(), identity)
 }

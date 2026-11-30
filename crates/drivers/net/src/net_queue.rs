@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! NICs that came up, numbered by [`select`] (board Ethernet, PCI Intel,
-//! virtio-net, USB last). The stack addresses a NIC by that number.
-//!
-//! Dispatch is an enum, not `&'static dyn NetQueue`: `lto = false`, so a
-//! vtable call across `crates/net/stack` would never be devirtualised.
-//! [`on_nic!`] is a compare-and-branch and the queue types are `#[inline]`.
-//! One backend of each kind, so at most [`MAX_NICS`].
-//!
-//! A USB function is not probed. [`register_usb`] takes the first free number
-//! (none move) and is reached through the trait object; it is polled, so
-//! [`irq_driven`] is false while it is registered. [`NetQueue`] borrows,
-//! returns a `Copy` error and never blocks.
+//! Ready NICs, numbered by [`select`] (board Ethernet, PCI Intel, virtio-net, USB last).
+//! [`on_nic!`] compares and branches (`lto = false`). [`register_usb`] takes the first free number; later numbers do not move.
 
 use azos_drv_api::net::{NetError, NetQueue, TxDoorbell};
 use azos_sync::SpinLock;
@@ -140,13 +130,11 @@ pub fn select() -> usize {
     count()
 }
 
-/// How many NICs [`select`] found.
 #[inline]
 pub fn count() -> usize {
     NIC_BACKEND.iter().filter(|b| b.load(Ordering::Relaxed) != BACKEND_NONE).count()
 }
 
-/// Whether [`select`] found at least one NIC.
 #[inline]
 pub fn is_ready() -> bool {
     count() != 0
@@ -160,7 +148,6 @@ fn backend(nic: usize) -> u8 {
     }
 }
 
-/// Run `$e` with `$d` bound to NIC `$nic`'s queue; `$none` when there is no such NIC.
 macro_rules! on_nic {
     ($nic:expr, $d:ident => $e:expr, else $none:expr) => {
         match backend($nic) {
@@ -177,13 +164,11 @@ macro_rules! on_nic {
     };
 }
 
-/// Frames posted inside a batch before the doorbell rings anyway (Kconfig
-/// `NET_TX_BATCH_MAX`).
+/// Frames posted in a batch before the doorbell rings anyway (Kconfig `NET_TX_BATCH_MAX`).
 const TX_BATCH_MAX: u16 = azos_limits::NET_TX_BATCH_MAX as u16;
 
 static DOORBELL: [TxDoorbell; MAX_NICS] = [const { TxDoorbell::new() }; MAX_NICS];
 
-/// Post `frame` on NIC `nic` and ring its doorbell if the rule says so.
 #[inline]
 pub fn submit(nic: usize, frame: &[u8]) -> Result<usize, NetError> {
     let r = on_nic!(nic, d => d.post(frame), else Err(NetError::NotReady));
@@ -214,8 +199,7 @@ pub fn flush(nic: usize) {
     ring(nic);
 }
 
-/// Open a batch on NIC `nic`. Frames share one doorbell, at most `NET_TX_BATCH_MAX` of them.
-/// Nests; do not hold it across a block or a yield.
+/// Nests. Do not hold it across a block or a yield.
 #[inline]
 pub fn batch_begin(nic: usize) {
     if let Some(db) = DOORBELL.get(nic) {
@@ -223,7 +207,6 @@ pub fn batch_begin(nic: usize) {
     }
 }
 
-/// Close a batch of NIC `nic` and announce what it posted.
 #[inline]
 pub fn batch_end(nic: usize) {
     if let Some(db) = DOORBELL.get(nic) {
@@ -257,7 +240,6 @@ fn close_batches(mask: u32) {
     }
 }
 
-/// [`batch_begin`] on every NIC that came up.
 #[inline]
 pub fn batch_begin_all() -> TxBatch {
     let mut opened = 0;
@@ -298,8 +280,7 @@ pub fn mac(nic: usize) -> [u8; 6] {
     on_nic!(nic, d => d.mac(), else [0u8; 6])
 }
 
-/// Runtime canary `net-no-end-ring`: the end of a batch announces nothing, so
-/// a lone frame waits for the bound or the next pass.
+/// Runtime canary `net-no-end-ring`: batch end announces nothing, so a lone frame waits for the bound or the next pass.
 static END_SILENT: AtomicBool = AtomicBool::new(false);
 
 /// Arm the `net-no-end-ring` canary. Inert unless `CANARY_RUNTIME`.
@@ -349,8 +330,7 @@ pub fn irq(line: u32) -> bool {
     azos_drv_virtio::virtio::net::mmio_irq(line)
 }
 
-/// MSI hook for the PCI NICs. `true` when `token` is the e1000e or igc vector
-/// (acknowledged, receive causes counted). Lock-free; `false` if neither driver is built in.
+/// `true` when `token` is the e1000e or igc vector (acknowledged, receive causes counted). Lock-free; `false` if neither driver is built in.
 #[inline]
 pub fn pci_msi_irq(token: u32) -> bool {
     #[cfg(feature = "e1000e")]
@@ -421,12 +401,10 @@ pub fn msi_armed() -> bool {
     azos_drv_virtio::virtio::net::msi_armed()
 }
 
-/// The number of the virtio-net NIC, when it is one of the NICs.
 pub fn virtio_nic() -> Option<usize> {
     (0..MAX_NICS).find(|&nic| backend(nic) == BACKEND_VIRTIO)
 }
 
-/// Virtio-net queue counters, when that NIC is in the table.
 pub fn virtio_queue_stats() -> Option<azos_drv_virtio::virtio::net::NetQueueStats> {
     virtio_nic().map(|_| azos_drv_virtio::virtio::net::queue_stats())
 }

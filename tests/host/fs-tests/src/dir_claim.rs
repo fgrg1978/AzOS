@@ -1,14 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Directory-changing operations of one FAT32 volume are serialised.
-//!
-//! A directory sector and the journal sector are read-modified-written with
-//! no per-sector claim, and the device waits inside those sequences let a
-//! second task in. Each test parks thread A inside its operation (the shim's
-//! before-write hook, before the bytes land) and runs thread B's operation
-//! meanwhile. With the volume's mutation claim, B waits until A is done; A's
-//! park is bounded, so a correct build finishes in well under a second.
-//!
 //! Canary: `--features fat-dir-unserialised-canary` (the claim excludes
 //! nothing and a handle's entry update does not re-check the name): every
 //! test here fails.
@@ -40,11 +31,8 @@ fn journal_pending() -> bool {
     fs_test_drivers::disk_peek(fat32::JOURNAL_SECTOR as u64).is_some_and(|s| s[4] == JOURNAL_STATE_PENDING)
 }
 
-/// A's write that follows its journal record's (or, with `PARK_ON_PENDING`
-/// off, its first write) parks until B is done (a build without the claim:
-/// B ran its whole operation inside A's window) or 300 ms passed (a correct
-/// build: B waits for A's claim). B's first write notes whether a record is
-/// pending on the medium.
+/// A's write after its journal record (its first write, with `PARK_ON_PENDING` off) parks until B is done or 300 ms pass.
+/// Without the claim, B ran its whole operation inside A's window. With the claim, B waits for A's claim. B's first write notes whether a record is pending on the medium.
 fn hook() {
     if IS_A.with(|a| a.get()) {
         let n = A_WRITES.fetch_add(1, SeqCst) + 1;
@@ -123,11 +111,6 @@ fn create_flags() -> u32 {
     fat32::open_flags::WRITE | fat32::open_flags::CREATE
 }
 
-/// **Two creators, one directory sector.** A has found the first free slot
-/// and is writing the sector; B creates another file meanwhile. Unserialised,
-/// B reads the sector without A's entry, picks the same slot, and one of the
-/// two writes replaces the other: a name is gone and the surviving entry's
-/// owner updates the wrong file at its close.
 #[test]
 fn two_creators_in_one_directory_keep_both_names() {
     let _g = serial();
@@ -145,10 +128,6 @@ fn two_creators_in_one_directory_keep_both_names() {
     assert_eq!(fat32::fat32_close(b), Ok(()));
 }
 
-/// **Two creators of one name.** A has looked the name up and found nothing
-/// and is in the middle of its journaled create; B creates the same name.
-/// Unserialised, both inserted: two entries, the second unreachable, its
-/// chain leaked.
 #[test]
 fn two_creators_of_one_name_make_one_entry() {
     let _g = serial();
@@ -164,11 +143,6 @@ fn two_creators_of_one_name_make_one_entry() {
     assert_eq!(root_entries_named(&g, "SAME.TXT"), 1, "one name, one entry");
 }
 
-/// **One journal slot.** A's rename over an existing file has its record on
-/// the medium and has not applied it; B starts another journaled rename.
-/// Unserialised, B's record replaces A's while A's step is half done, and a
-/// cut then leaves both names of A's rename on one chain. Serialised, no
-/// record is pending when B's first write goes out.
 #[test]
 fn a_second_journaled_op_never_starts_over_a_pending_record() {
     let _g = serial();
@@ -186,9 +160,6 @@ fn a_second_journaled_op_never_starts_over_a_pending_record() {
     assert!(!B_FOUND_PENDING.load(SeqCst), "B wrote its record over A's pending one");
 }
 
-/// **A stale slot.** A holds a file open and dirty; the file is unlinked and
-/// another file takes its directory slot. A's close must not write A's first
-/// cluster and size into the other file's entry.
 #[test]
 fn a_handle_of_an_unlinked_file_does_not_update_the_entry_that_reused_its_slot() {
     let _g = serial();
@@ -203,10 +174,6 @@ fn a_handle_of_an_unlinked_file_does_not_update_the_entry_that_reused_its_slot()
     assert_eq!(fat32::fat32_lookup_root(&n83("G.TXT")), Ok((0, 0)), "G keeps its own cluster and size");
 }
 
-/// **An overwrite's data is not written under the claim.** A rewrites an
-/// existing file and is parked after its new chain's first data write, before
-/// its journal record; B creates another file in the same directory. B must
-/// finish while A is parked, not wait for A to release the volume claim.
 #[test]
 fn an_overwrite_writes_its_data_before_it_takes_the_volume_claim() {
     let _g = serial();

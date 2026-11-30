@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's adapter (`crates/drivers/usb-net/src/usb_net.rs`): a network
-//! function as the `NetQueue` the stack addresses, driven the way the `usb`
-//! task drives it.
+//! Kernel adapter (`crates/drivers/usb-net/src/usb_net.rs`): a network function as the `NetQueue` the stack addresses, driven the way the `usb` task drives it.
 
 use std::cell::Cell;
 
 use azos_drv_api::net::{NetError, NetQueue};
 
-/// A frame sent the way the table sends one outside a batch: posted, then the
-/// doorbell.
+/// A frame sent the way the table sends one outside a batch: posted, then the doorbell.
 pub fn send_now<Q: NetQueue>(nic: &Q, frame: &[u8]) -> Result<usize, NetError> {
     let r = nic.post(frame);
     nic.ring();
@@ -49,8 +46,7 @@ fn kicks() -> u32 {
     KICKS.with(|k| k.get())
 }
 
-/// The mock's memory and clock are `Rc`s; the adapter wants `Send` (the
-/// kernel's are). Everything here runs on the test's own thread.
+/// The mock's memory and clock are `Rc`s; the adapter wants `Send` (the kernel's are). Everything here runs on the test's own thread.
 pub(crate) struct SendMem(pub(crate) MockMem);
 pub(crate) struct SendClock(pub(crate) MockClock);
 
@@ -148,11 +144,6 @@ impl Bench {
     }
 }
 
-/// **A function the driver gives up on charges its port** through the
-/// adapter's turn: a setup request the device stalls. A function that is not
-/// what it says (a descriptor no CDC function has) is the driver's refusal, not
-/// the device misbehaving, and costs the port nothing.
-///
 /// **Canary** (`canary-give-up-uncharged`): the driver does not note the strike.
 #[test]
 fn a_function_given_up_on_is_charged_to_its_port_by_the_adapter() {
@@ -191,7 +182,6 @@ fn frames_go_out_and_come_in_through_the_trait_and_the_usb_task_is_woken() {
     assert!(kicks() > before, "a queued transfer wakes the usb task");
     b.run(5);
     assert_eq!(b.dev.borrow().out_log.iter().filter(|(e, _)| *e == 2).map(|(_, d)| d.clone()).collect::<Vec<_>>(), vec![f]);
-    // And in: two frames, taken by the default batch loop.
     let (x, y) = (eth(60, 1), eth(61, 2));
     b.rig.hw.inject_in(&b.dev, 1, &x);
     b.rig.hw.inject_in(&b.dev, 1, &y);
@@ -234,7 +224,6 @@ fn an_unplugged_function_goes_down_once() {
     b.run(50);
     assert_eq!(b.events, vec![Event::Up, Event::Down]);
     assert_eq!(send_now(&b.nic, &eth(60, 0)), Err(NetError::NotReady));
-    // The next device comes up again.
     let d = ncm_device(8192, 8192);
     b.dev = d.clone();
     b.rig.hw.attach_root(1, d);
@@ -258,7 +247,6 @@ fn posts_between_two_rings_share_a_block() {
     let log: Vec<Vec<u8>> = b.dev.borrow().out_log.iter().filter(|(e, _)| *e == 2).map(|(_, d)| d.clone()).collect();
     assert_eq!(log.len(), 1);
     assert_eq!(datagrams(&log[0]), fs.to_vec());
-    // Blocks in.
     let g = eth(80, 3);
     b.rig.hw.inject_in(&b.dev, 1, &ncm_block(0, &[&g]));
     b.run(5);
@@ -267,11 +255,7 @@ fn posts_between_two_rings_share_a_block() {
     assert_eq!(&buf[..n], &g[..]);
 }
 
-/// **Discriminates.** What the `usb` task wakes the network poller on: frames
-/// the turn reaped and the stack has not taken. False before anything came in
-/// and again once the stack took the last one; an `rx_pending` that is always
-/// true wakes the poller on every turn, one that is always false leaves a
-/// machine with no interrupt-driven NIC deaf until a TCP deadline.
+/// `rx_pending` is frames reaped and not taken. Always true wakes every turn. Always false leaves a machine with no interrupt-driven NIC deaf until a TCP deadline.
 #[test]
 fn frames_waiting_for_the_stack_are_reported_until_they_are_taken() {
     let mut b = Bench::new(ecm_device());

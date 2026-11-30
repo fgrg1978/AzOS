@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! USB descriptors (USB 3.2 chapter 9): setup packets and the parsers for
-//! device, configuration, BOS, hub and string descriptors. A descriptor that
-//! lies about its length is an error, not a panic.
+//! USB 3.2 chapter 9 descriptors. A descriptor that lies about its length is an error, not a panic.
 
 pub const DT_DEVICE: u8 = 1;
 pub const DT_CONFIG: u8 = 2;
@@ -24,14 +22,12 @@ pub const CLASS_HUB: u8 = 9;
 /// Interfaces kept per configuration. More than this is truncated ([`ConfigDesc::dropped`]).
 pub const MAX_IFACES: usize = 8;
 pub const MAX_EPS: usize = 8;
-/// Alternate-setting endpoints kept per configuration ([`ConfigDesc::alt_endpoints`]).
 pub const MAX_ALT_EPS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DescError {
     /// Shorter than the fixed size, or a length under 2 or past the buffer.
     Truncated,
-    /// Not the type that was asked for.
     WrongType,
 }
 
@@ -55,7 +51,6 @@ pub const RT_RECIP_ENDPOINT: u8 = 2;
 pub const RT_RECIP_OTHER: u8 = 3;
 pub const RT_RECIP_MASK: u8 = 0x1f;
 
-/// A setup packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Setup {
     pub request_type: u8,
@@ -151,13 +146,12 @@ pub struct DeviceDesc {
 }
 
 impl DeviceDesc {
-    /// Endpoint 0 max packet in bytes. 0 for a value the specification does not allow.
+    /// Endpoint 0 max packet in bytes. 0 for a value the specification does not allow, and that 0 must not be applied.
     pub fn ep0_mps(&self) -> u16 {
         ep0_mps_of(self.bcd_usb, self.max_packet0)
     }
 }
 
-/// Endpoint 0 max packet from bcdUSB and bMaxPacketSize0. SuperSpeed (bcdUSB ≥ 3.0) is 512 only when the exponent is 9; any other value, or a USB 2 size outside 8/16/32/64, is 0 and must not be applied.
 pub fn ep0_mps_of(bcd_usb: u16, max_packet0: u8) -> u16 {
     if bcd_usb >= 0x0300 {
         if max_packet0 == 9 { 512 } else { 0 }
@@ -263,7 +257,7 @@ pub struct ConfigDesc {
     pub total_len: u16,
     pub interfaces: [InterfaceDesc; MAX_IFACES],
     pub num_interfaces: u8,
-    /// Endpoints of alternate settings 1 and up, in descriptor order. A driver that picks a setting by bandwidth opens one with `Usb::open_pipe_alt`.
+    /// Endpoints of alternate settings 1 and up, in descriptor order.
     pub alt_endpoints: [AltEndpoint; MAX_ALT_EPS],
     pub num_alt_endpoints: u8,
     /// Interfaces or endpoints that did not fit the tables.
@@ -313,7 +307,7 @@ fn endpoint_from(d: &[u8]) -> EndpointDesc {
     }
 }
 
-/// Walk `b` up to wTotalLength. A length under 2 or past the end is [`DescError::Truncated`]; [`parse_config_lenient`] still returns what was read before it.
+/// [`DescError::Truncated`] when a length is under 2 or past the end.
 pub fn parse_config(b: &[u8]) -> Result<ConfigDesc, DescError> {
     let (c, err) = parse_config_lenient(b);
     match err {
@@ -341,7 +335,6 @@ pub fn parse_config_lenient(b: &[u8]) -> (Option<ConfigDesc>, Option<DescError>)
     let mut off = b[0] as usize;
     // Interface the following endpoints belong to. None for an alternate setting or a dropped interface.
     let mut cur: Option<usize> = None;
-    // Alternate setting `cur` stands for.
     let mut cur_alt = 0u8;
     let mut last_ep: Option<(usize, usize)> = None;
     // (interface, setting) whose endpoints are going into the alternate table.
@@ -535,7 +528,6 @@ pub fn parse_hub(b: &[u8]) -> Result<HubDesc, DescError> {
     })
 }
 
-/// String descriptor text as ASCII into `out`. UTF-16 units outside 0x20..=0x7e become `?`. Returns bytes written.
 pub fn string_ascii(b: &[u8], out: &mut [u8]) -> usize {
     if b.len() < 2 || b[1] != DT_STRING {
         return 0;

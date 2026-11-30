@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Codec: byte-exact layouts, round trips and every rejection.
 
 use azos_ethercat::frame::*;
 use azos_ethercat::Error;
@@ -62,7 +61,6 @@ fn datagram_offsets_are_where_the_bytes_are() {
     let mut fb = FrameBuilder::new(&mut buf, BROADCAST_MAC, SRC).unwrap();
     let a = fb.push(Cmd::Lwr, 9, Addr::logical(0), &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
     let b = fb.push(Cmd::Lrd, 10, Addr::logical(0x40), &[0; 8]).unwrap();
-    // 16 header + (10 + 4 + 2) for the first datagram, data after its 10 header bytes.
     assert_eq!(a, 16 + 10);
     assert_eq!(b, 16 + 16 + 10);
     let n = fb.finish().unwrap();
@@ -177,7 +175,6 @@ fn parser_rejections() {
     b[15] = 0x17;
     assert!(matches!(parse(&b[..n]), Err(Error::Truncated)));
 
-    // Unknown command.
     let mut b = good;
     b[16] = 15;
     let f = parse(&b[..n]).unwrap();
@@ -226,7 +223,5 @@ fn macs_round_trip_and_padding_is_not_counted() {
     let f = parse(&b[..n]).unwrap();
     assert_eq!((f.dst, f.src), (BROADCAST_MAC, SRC));
     assert_eq!(f.datagrams().count(), 1);
-    // The 60-byte frame has padding after the 14-byte payload; a parse of the
-    // padded frame sees exactly the one datagram.
     assert!(n > FIRST_DG_OFFSET + DG_OVERHEAD + 2);
 }

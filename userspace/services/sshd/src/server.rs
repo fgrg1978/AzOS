@@ -1,30 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The server side of one SSH connection, as a state machine with no I/O.
-//!
-//! The host loop feeds it the bytes the socket delivered ([`Server::feed`]),
-//! sends the bytes it queued ([`Server::pending`], [`Server::advance`]) and
-//! acts on the [`Event`]s it raised (a login, a pty, a command, typed bytes).
-//! Time, randomness and the record of refusals come through [`Env`]. Nothing
-//! here reads a clock or a socket, so `tests/host/sshd-tests` drives it with a
-//! client written there.
-//!
-//! The layers, in the order a connection goes through them:
-//!
-//!  1. the version lines (RFC 4253 section 4.2);
-//!  2. key exchange (`kex.rs`), then packets sealed by `packet.rs`; strict key
-//!     exchange when the client offers it, and a client-started re-exchange
-//!     at any time after the first;
-//!  3. the `ssh-userauth` service: a signature by an authorized key
-//!     (`auth.rs`), at most [`MAX_FAILURES`] failed attempts;
-//!  4. the connection layer: one `session` channel at a time, whose requests
-//!     (`pty-req`, `shell`, `exec`, `window-change`) become events. Everything
-//!     else a client may ask (forwarding, subsystems, agent and X11) is
-//!     refused, and each refusal is a [`Decision`].
-//!
-//! Before authentication the only messages accepted are the transport's and
-//! the authentication service's; a connection-layer message from a client that
-//! has not logged in ends the connection.
+//! One SSH connection as a state machine with no I/O. The host feeds socket bytes, sends what was queued, and acts on the events.
+//! Before authentication only transport and authentication messages are accepted. A connection-layer message before login ends the connection.
 
 use crate::auth::{self, AuthKey, Method};
 use crate::kex::{self, Exchange, KexError, Proposal};
@@ -38,55 +15,37 @@ use azos_crypto::x25519::{x25519_checked, BASEPOINT};
 pub const MAX_FAILURES: u32 = 6;
 /// Authentication requests allowed in all (queries for keys included).
 pub const MAX_REQUESTS: u32 = 24;
-/// Bytes the server lets pile up unsent (the socket's queue and a key
-/// exchange's held packets) before it stops reading the peer.
+/// Unsent bytes, socket queue and packets held across a key exchange, before the server stops reading the peer.
 pub const MAX_BACKLOG: usize = 32 * 1024;
-/// The bytes of channel data the server lets the client have in flight.
+/// Channel data the server lets the client have in flight.
 pub const LOCAL_WINDOW: u32 = 65536;
-/// The largest data packet the server accepts on the channel.
 pub const LOCAL_MAX_PACKET: u32 = 16384;
-/// The most channel data one packet carries: with the packet's own bytes it is
-/// about one TCP segment, and the packet is a small allocation (the ring-3
-/// allocator maps anything over 2 KiB afresh, with guard pages, and a long
-/// stream of those runs the program out of address space).
+/// Most channel data one packet carries. With the packet's own bytes that is about one TCP segment.
+/// The ring-3 allocator maps anything over 2 KiB afresh, with guard pages, and a long stream of those runs out of address space.
 pub const MAX_DATA: usize = 1400;
 /// The longest version line (RFC 4253 section 4.2).
 const MAX_VERSION_LINE: usize = 255;
 
-/// What the server needs from its host.
 pub trait Env {
-    /// Fill `out` from the entropy pool.
     fn random(&mut self, out: &mut [u8]);
-    /// Sign `msg` (the exchange hash) with the host key. The key is the
-    /// host's: the server holds its public part ([`Config::host_public`]) and
-    /// never the secret. `None`: the keystore refused or is gone, and the key
-    /// exchange fails.
+    /// Sign `msg` (the exchange hash) with the host key. The server holds only [`Config::host_public`], never the secret.
+    /// `None`: the keystore refused or is gone, and the key exchange fails.
     fn sign_host(&mut self, msg: &[u8]) -> Option<[u8; 64]>;
-    /// A decision the server took (a login or a session refused, or let in).
     fn decision(&mut self, d: Decision);
-    /// A login the server is about to let in. False: it could not be recorded
-    /// where the kernel keeps its record (the kernel refused the report), and
-    /// the server does not let the client in.
+    /// A login the server is about to let in. False: the kernel refused the report, so the client is not let in.
     fn admit(&mut self, d: Decision) -> bool {
         self.decision(d);
         true
     }
-    /// A query for a key that is not authorized, with no signature: not a
-    /// failed login, and anyone can repeat it for nothing. With
-    /// [`Config::aggregate_probes`] the server reports it here and not as a
-    /// [`Decision`], so the host counts it and records the count once per
-    /// window, whatever its pace.
+    /// An unsigned query for an unauthorized key is not a failed login. Anyone can repeat it.
+    /// With [`Config::aggregate_probes`] the host counts these and records the count once per window, not one [`Decision`] each.
     fn probe_refused(&mut self, user: &[u8], key: [u8; 32]);
 }
 
-/// What was decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
-    /// Key exchange: the client's algorithms against the server's.
     Kex,
-    /// Authentication: who may log in.
     Login,
-    /// The connection layer: what a logged-in client may ask.
     Session,
 }
 
@@ -96,44 +55,32 @@ pub enum Verdict {
     Refuse,
 }
 
-/// A decision record of the server: the rule, the verdict, the subject, the
-/// reason, and the alternative the verdict rejected (as the kernel's records
-/// carry it, `azos_decision::RULES`). The kernel's journal cannot be written
-/// from ring 3, so these go to the console and to the volume's log
-/// (`main.rs`), the way the RPC server keeps its own provenance.
+/// Rule, verdict, subject, reason, and the rejected alternative, as `azos_decision::RULES` carries them.
+/// Ring 3 cannot write the kernel journal, so the record goes to the console and the volume log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decision {
     pub rule: Rule,
     pub verdict: Verdict,
     /// The user name the client gave, or what the request named.
     pub subject: Vec<u8>,
-    /// The key it used, if any.
     pub key: Option<[u8; 32]>,
     pub why: &'static str,
-    /// What the kernel records of this decision (`keys`' `login_report`).
-    /// `None`: not recorded there (a login nobody signed, a query for a key,
-    /// which any client can repeat for nothing, and the kex and session
-    /// refusals of a build without [`Config::seal_refusals`]).
+    /// The kernel's record of this decision (`keys`' `login_report`).
+    /// `None` for an unsigned login, a key query anyone can repeat, or a kex or session refusal without [`Config::seal_refusals`].
     pub report: Option<Report>,
 }
 
-/// The kernel's record of a decision: the `login` record the sealed security
-/// log keeps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
-    /// The record's reason: 0 admitted, 1 wrong secret, 3 the method is not
-    /// allowed (a key exchange or a request the server does not offer).
+    /// 0 admitted, 1 wrong secret, 3 the method is not allowed (a key exchange or a request the server does not offer).
     pub reason: u32,
     /// The refusals before it on the connection.
     pub attempt: u32,
-    /// The login name the record is about, `[login.NAME]`'s NAME (empty for a
-    /// decision no user is behind); the kernel names the row in the record
-    /// when the name is listed.
+    /// `[login.NAME]`'s NAME. Empty when no user is behind the decision. The kernel names the row when the name is listed.
     pub user: Vec<u8>,
 }
 
 impl Decision {
-    /// The alternative this verdict rejected.
     pub fn rejected(&self) -> &'static str {
         match (self.rule, self.verdict) {
             (Rule::Kex, Verdict::Refuse) => "negotiate down to an algorithm the server does not offer",
@@ -173,42 +120,31 @@ impl Decision {
     }
 }
 
-/// What the host does after the server has seen something.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// The client logged in with this key.
     Authenticated { user: Vec<u8>, key: [u8; 32] },
     /// `pty-req`: a terminal of this size.
     Pty { term: Vec<u8>, cols: u32, rows: u32 },
     /// `window-change`.
     Resize { cols: u32, rows: u32 },
-    /// `shell`.
     Shell,
-    /// `exec`: the command line.
     Exec(Vec<u8>),
-    /// Bytes the client typed or piped.
     Data(Vec<u8>),
-    /// The client sent EOF on the channel.
     Eof,
-    /// The channel is gone (closed by either side).
+    /// Closed by either side.
     Closed,
 }
 
-/// The server's long-lived settings.
 pub struct Config {
-    /// The public part of the host key, which the host signs with ([`Env::sign_host`]).
+    /// The public half of the host key. The host signs with [`Env::sign_host`].
     pub host_public: [u8; 32],
     pub authorized: Vec<AuthKey>,
-    /// Refuse a client whose first KEXINIT does not offer strict key exchange
-    /// (Kconfig `SSHD_REQUIRE_STRICT_KEX`). Off: such a client is served, with
-    /// the packet sequence numbers its KEXINIT cannot protect.
+    /// Refuse a client whose first KEXINIT omits strict key exchange (Kconfig `SSHD_REQUIRE_STRICT_KEX`).
+    /// Off: the client is served, and its KEXINIT cannot protect the packet sequence numbers.
     pub require_strict_kex: bool,
-    /// Report unsigned queries for unauthorized keys through
-    /// [`Env::probe_refused`] and not one [`Decision`] each (Kconfig
-    /// `SSHD_PROBE_WINDOW_MS`).
+    /// Unsigned queries for unauthorized keys go through [`Env::probe_refused`], not one [`Decision`] each (Kconfig `SSHD_PROBE_WINDOW_MS`).
     pub aggregate_probes: bool,
-    /// Key exchange and session refusals carry a [`Report`] for the kernel's
-    /// sealed log (Kconfig `SSHD_SEALED_REFUSALS`).
+    /// Key exchange and session refusals carry a [`Report`] for the kernel's sealed log (Kconfig `SSHD_SEALED_REFUSALS`).
     pub seal_refusals: bool,
 }
 
@@ -217,13 +153,11 @@ impl Config {
         Self { host_public, authorized, require_strict_kex: false, aggregate_probes: false, seal_refusals: false }
     }
 
-    /// The report of a refused key exchange or request, when the build seals them.
     fn refusal_report(&self, user: &[u8]) -> Option<Report> {
         (self.seal_refusals && !cfg!(feature = "sshd-seal-canary")).then(|| Report { reason: 3, attempt: 0, user: user.to_vec() })
     }
 }
 
-/// Where the key exchange stands.
 enum Step {
     /// Our KEXINIT is out; the client's is not in.
     WaitKexInit,
@@ -254,11 +188,10 @@ struct Chan {
     sent_eof: bool,
 }
 
-/// One connection.
 pub struct Server<'c> {
     cfg: &'c Config,
     closed: bool,
-    /// The version lines are read; packets follow.
+    /// Version lines are done. Packets follow.
     versioned: bool,
     ver_buf: Vec<u8>,
     client_version: Vec<u8>,
@@ -284,7 +217,6 @@ pub struct Server<'c> {
 type Fail = (u32, &'static str);
 
 impl<'c> Server<'c> {
-    /// A new connection: the version line and our KEXINIT are queued.
     pub fn new<E: Env>(cfg: &'c Config, env: &mut E) -> Self {
         let mut s = Self {
             cfg,
@@ -318,9 +250,6 @@ impl<'c> Server<'c> {
         s
     }
 
-    // ── Host-facing ─────────────────────────────────────────────────────────
-
-    /// Bytes to send to the peer.
     pub fn pending(&self) -> &[u8] {
         &self.out
     }
@@ -330,21 +259,17 @@ impl<'c> Server<'c> {
         self.out.len() + self.held.iter().map(|p| p.len()).sum::<usize>()
     }
 
-    /// Whether to read more from the peer. A client that sends and does not
-    /// read would otherwise grow the replies without bound (one unknown
-    /// message earns one UNIMPLEMENTED); its socket window fills instead.
+    /// Stop reading when unsent replies would grow without bound: one unknown message earns one UNIMPLEMENTED, so the socket window fills instead.
     /// Test canary `sshd-backlog-canary`: always.
     pub fn wants_input(&self) -> bool {
         cfg!(feature = "sshd-backlog-canary") || self.backlog() < MAX_BACKLOG
     }
 
-    /// `n` bytes of [`Server::pending`] were sent.
     pub fn advance(&mut self, n: usize) {
         self.out.drain(..n.min(self.out.len()));
     }
 
-    /// The connection is over (a DISCONNECT was queued, or the peer's came):
-    /// send what is pending, then close the socket.
+    /// The connection is over (a DISCONNECT was queued, or the peer's came). Send what is pending, then close the socket.
     pub fn is_closed(&self) -> bool {
         self.closed
     }
@@ -372,7 +297,6 @@ impl<'c> Server<'c> {
         Some(ev)
     }
 
-    /// End the connection with a DISCONNECT.
     pub fn disconnect(&mut self, code: u32, why: &str) {
         if self.closed {
             return;
@@ -383,16 +307,13 @@ impl<'c> Server<'c> {
         self.closed = true;
     }
 
-    /// Can the host write channel data now? (Not during a key exchange, not
-    /// with the peer's window shut, not without a channel.)
     pub fn can_write(&self) -> bool {
         self.kex.is_none()
             && !self.closed
             && self.chan.as_ref().is_some_and(|c| !c.sent_eof && c.peer_window > 0)
     }
 
-    /// Send channel data; the number of bytes taken (0 if [`Server::can_write`]
-    /// is false). Never more than one packet.
+    /// Bytes taken, 0 when [`Server::can_write`] is false. Never more than one packet.
     pub fn write(&mut self, data: &[u8]) -> usize {
         if !self.can_write() {
             return 0;
@@ -409,8 +330,6 @@ impl<'c> Server<'c> {
         n
     }
 
-    /// Report how the command ended, then end the channel's output: the
-    /// `exit-status` request, EOF and CLOSE.
     pub fn finish(&mut self, status: u32) {
         let Some(c) = &mut self.chan else { return };
         if c.sent_close {
@@ -430,9 +349,6 @@ impl<'c> Server<'c> {
         self.send(&w.buf);
     }
 
-    // ── Input ───────────────────────────────────────────────────────────────
-
-    /// Bytes from the socket.
     pub fn feed<E: Env>(&mut self, env: &mut E, bytes: &[u8]) {
         if self.closed {
             return;
@@ -483,8 +399,7 @@ impl<'c> Server<'c> {
                         PacketError::Malformed => "malformed packet",
                         PacketError::SeqExhausted => "sequence numbers used up",
                     };
-                    // A forged or damaged packet gets no answer under the
-                    // keys it failed: the connection is simply dropped.
+                    // A forged or damaged packet gets no answer under the keys it failed. The connection is dropped.
                     let _ = why;
                     self.closed = true;
                     return;
@@ -493,9 +408,7 @@ impl<'c> Server<'c> {
         }
     }
 
-    // ── Sending ─────────────────────────────────────────────────────────────
-
-    /// Queue a packet at once (the transport's own messages).
+    /// The transport's own messages go out at once.
     fn send_now(&mut self, payload: &[u8]) {
         if self.tx.send(payload, &mut self.out).is_none() {
             self.closed = true;
@@ -511,19 +424,14 @@ impl<'c> Server<'c> {
         }
     }
 
-    // ── Dispatch ────────────────────────────────────────────────────────────
-
     fn dispatch<E: Env>(&mut self, env: &mut E, p: &[u8]) -> Result<(), Fail> {
         let msg = p[0];
         let index = self.rx.seq().wrapping_sub(1);
         if self.kex.as_ref().is_some_and(|k| k.skip) {
-            // The client's wrong guess of a key-exchange packet.
             self.kex.as_mut().unwrap().skip = false;
             return Ok(());
         }
-        // Strict key exchange: while the first exchange runs, nothing but its
-        // own messages (RFC-draft strict-kex): an IGNORE or DEBUG slipped in
-        // is how the Terrapin attack shifts the sequence numbers.
+        // Strict key exchange (RFC-draft strict-kex): during the first exchange an IGNORE or DEBUG is how the Terrapin attack shifts sequence numbers.
         let initial = !self.established;
         if initial && self.strict && !matches!(msg, MSG_KEXINIT | MSG_KEX_ECDH_INIT | MSG_NEWKEYS | MSG_DISCONNECT) {
             return Err((DISCONNECT_PROTOCOL_ERROR, "unexpected message during strict key exchange"));
@@ -556,9 +464,7 @@ impl<'c> Server<'c> {
             MSG_CHANNEL_REQUEST => self.on_channel_request(env, p),
             MSG_CHANNEL_SUCCESS | MSG_CHANNEL_FAILURE => Ok(()),
             _ => {
-                // RFC 4253 section 11.4: answer an unknown message number with
-                // UNIMPLEMENTED and the sequence number of the one we did not
-                // understand.
+                // RFC 4253 section 11.4: answer an unknown message number with UNIMPLEMENTED and the sequence number of the one we did not understand.
                 let mut w = Writer::new(MSG_UNIMPLEMENTED);
                 w.u32(index);
                 self.send(&w.buf);
@@ -566,8 +472,6 @@ impl<'c> Server<'c> {
             }
         }
     }
-
-    // ── Transport: key exchange ─────────────────────────────────────────────
 
     fn on_kexinit<E: Env>(&mut self, env: &mut E, p: &[u8], index: u32) -> Result<(), Fail> {
         let initial = !self.established;
@@ -612,7 +516,6 @@ impl<'c> Server<'c> {
             k.skip = proposal.skip_next;
             k.step = Step::WaitEcdhInit;
         } else {
-            // The client started a new exchange.
             if self.kex.is_some() {
                 return Err((DISCONNECT_PROTOCOL_ERROR, "unexpected KEXINIT"));
             }
@@ -658,8 +561,7 @@ impl<'c> Server<'c> {
             &shared,
         );
         let session_id = *self.session_id.get_or_insert(h);
-        // The host key signs in the keystore. A host that cannot sign has no
-        // identity to offer: the exchange ends here, before the keys are used.
+        // The host key signs in the keystore. Without a signature there is no identity to offer, so the exchange ends before the keys are used.
         let Some(sig) = env.sign_host(&h) else { return Err((DISCONNECT_KEY_EXCHANGE_FAILED, "host key unavailable")) };
         let (c2s, s2c) = kex::derive_keys(&shared, &h, &session_id);
 
@@ -667,7 +569,6 @@ impl<'c> Server<'c> {
         w.string(&blob).string(&qs).string(&kex::signature_blob(&sig));
         self.send_now(&w.buf);
         self.send_now(&[MSG_NEWKEYS]);
-        // From the next packet on, we send under the new key.
         self.tx.set_key(s2c);
         if self.strict {
             self.tx.reset_seq();
@@ -692,8 +593,6 @@ impl<'c> Server<'c> {
         }
         Ok(())
     }
-
-    // ── The authentication service ──────────────────────────────────────────
 
     fn on_service_request(&mut self, p: &[u8]) -> Result<(), Fail> {
         let mut r = Reader::new(p);
@@ -732,8 +631,7 @@ impl<'c> Server<'c> {
         };
         let user = user.to_vec();
         let refuse = |s: &mut Self, env: &mut E, key: Option<[u8; 32]>, why: &'static str, counts: bool| -> Result<(), Fail> {
-            // A key signed and refused is a wrong secret; any other refusal
-            // that counts is a method this server does not allow.
+            // A key signed and refused is a wrong secret. Any other refusal that counts is a method this server does not allow.
             let reason = if key.is_some() { 1 } else { 3 };
             if !counts && s.cfg.aggregate_probes && !cfg!(feature = "sshd-probe-canary") {
                 if let Some(key) = key {
@@ -772,8 +670,7 @@ impl<'c> Server<'c> {
                 };
                 let listed = self.cfg.authorized.iter().any(|a| a.key == key && a.user == user);
                 if !listed {
-                    // A query for a key not listed is not a failed signature:
-                    // the client may have another key. A signed attempt is.
+                    // A query for a key not listed is not a failed signature: the client may have another key. A signed attempt is.
                     return refuse(self, env, Some(key), "key is not authorized", req.signed);
                 }
                 if !req.signed {
@@ -805,8 +702,6 @@ impl<'c> Server<'c> {
             }
         }
     }
-
-    // ── The connection layer ────────────────────────────────────────────────
 
     fn on_global_request(&mut self, p: &[u8]) -> Result<(), Fail> {
         let mut r = Reader::new(p);
@@ -955,8 +850,7 @@ impl<'c> Server<'c> {
                 let cmd = r.string().ok_or(bad)?.to_vec();
                 self.events.push_back(Event::Exec(cmd));
             }
-            // Signals and the like have nothing to act on here; they are no
-            // refusal and want no answer.
+            // Signals and the like have nothing to act on here. They are no refusal and want no answer.
             b"signal" | b"eow@openssh.com" => {}
             // Environment variables are not passed on.
             b"env" => ok = false,

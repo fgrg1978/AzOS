@@ -1,95 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! An azvol volume behind the VFS: [`AzvolFs`] implements
-//! [`FileSystem`](crate::vfs::FileSystem), so `vfs_mount_fs(path, fs)` is the
-//! whole of mounting one (`kernel/src/boot/azvol.rs` does it for each
-//! `[volume.NAME]` row of the topology).
+//! Azvol as a [`FileSystem`](crate::vfs::FileSystem).
 //!
-//! Declared from `lib.rs` (`azvol_mount`), not from `azvol/mod.rs`: the engine
-//! stays `core` + `alloc` and pullable on its own, and this file is the one
-//! piece that knows the VFS and the kernel's locks. It reaches the engine as
-//! `super::azvol` and the VFS as `crate::vfs`, which both resolve the same way
-//! in the kernel and in a test file that declares `mod azvol; mod mount;`
-//! beside each other.
-//!
-//! # What a file is here
-//!
-//! The backend's key for a name is its path beneath the mount point
-//! (`a/b/c`, at most [`PATH_KEY_LEN`] bytes, no `.` or `..`, no empty
-//! component): azvol has directories, so unlike tmpfs the key may hold `/`.
-//! A call with it resolves the path under the volume's lock; the engine caches
-//! the inodes, so a repeat costs the directory lookups and no device read.
-//!
-//! An open descriptor keeps another key ([`FileSystem::handle_key`]): the
-//! inode and its generation (`igen`) at open, no path. Every call with it
-//! checks that the inode is in use under that generation, so the descriptor
-//! follows its file across a rename and answers [`FsErr::Stale`] once the
-//! file is unlinked, renamed over, or its slot holds another file: never an
-//! end of file, never another file's bytes. Authority stays with the path:
-//! the open checked it.
-//!
-//! The backend is [`streaming`](FileSystem::streaming): the VFS reads and
-//! writes it in place at the descriptor's offset. The volume is held as a
-//! [`Claim`], not a lock: its owner waits on the device while it holds it
-//! (owner rule F1: no `Mutex`, which would boost an owner waiting on hardware,
-//! and no spinlock, across a device wait).
-//!
-//! # A volume with a `verity_root`
-//!
-//! The row's root names a SHA-256 hash tree over the whole volume
-//! ([`verity`](super::azvol::verity)). The mount opens the partition through
-//! it ([`open_verity`]) and the engine reads the volume as it reads any other:
-//! a block that does not hash into the root is never returned. The row's
-//! outcome says which check failed ([`Why::Verity`], [`Why::Tampered`]); a
-//! failed read afterwards is an I/O error to the caller and one record to
-//! [`Env::tampered`]. The volume is read-only (the device refuses writes), and
-//! a row with a root is never mounted without the check.
-//!
-//! # When anything becomes durable, and who may make it so
-//!
-//! **Only `fsync` and `sync` commit.** Everything between two commits is one
-//! transaction of the engine (`volume.rs`): a power cut leaves the volume as
-//! the last commit left it or with every change since applied, never part of
-//! them. Nothing here commits on its own (no timer, no size threshold): a
-//! flusher would cut transactions where it likes. The price is that a writer
-//! that never calls `fsync` loses what it wrote at a power cut; the topology
-//! gives a volume's writable tree to the services that own it, and they sync.
-//!
-//! The transaction has an **owner**, enforced here and not assumed: the task
-//! whose change opened it (the engine's change group, [`group`](super::azvol::group),
-//! is what the transaction is, so that a discard is possible). While it is open:
-//!
-//! * every other task's change answers `Busy`;
-//! * `fsync` and `sync` by any other task answer `Busy` and commit nothing (a
-//!   commit by someone who did not write the transaction would make half of the
-//!   owner's multi-file change durable: the package without its journal
-//!   record, `pkgd`'s case);
-//! * a task that has written nothing, and the volume with nothing pending, make
-//!   `fsync` a no-op that succeeds;
-//! * the owner's `fsync` or `sync` commits it, whole, and ends it. A writer
-//!   that never commits therefore holds every other writer off until it
-//!   exits.
-//!
-//! An owner that exits without committing (`Env::alive` says so; task ids are
-//! never reused, so a new task is never taken for the dead owner) leaves a
-//! half-written transaction: the next change or commit by any task discards
-//! it (a read does not, and still sees it), which is what a power cut at that
-//! point would have done, and carries on. So
-//! an installer that is killed mid-install and restarted finds the volume as
-//! its last commit left it, not stuck. Reads see the open transaction's
-//! writes.
-//!
-//! [`rename`](FileSystem::rename) is its own atomic unit: it commits the
-//! caller's earlier changes first (a commit point of the owner's choosing),
-//! then moves the entry inside one group, and commits that.
-//!
-//! No snapshot or caller-opened change group is reachable from here. The
-//! engine has both (`snap.rs`, `group.rs`) and ring 3 has no call for either:
-//! the ABI carries none and new service functions are IDL interfaces on
-//! endpoints, so a `Volume` interface (begin, commit, abort, snapshot
-//! create/delete/restore) on a kernel-hosted endpoint is where they would
-//! come in, with the envelope check and the record before each destructive
-//! one. Until a task needs it, nothing in this file calls them.
+//! A descriptor's key is the inode and its generation at open. It follows a
+//! rename and answers [`FsErr::Stale`] once that inode is gone or reused.
+//! Only `fsync` and `sync` commit. The task that opened the transaction owns
+//! it: another live task gets `Busy`, and a dead owner's transaction is
+//! discarded by the next change. The volume is a [`Claim`] because the owner
+//! waits on the device while holding it. A `verity_root` is read-only, and a
+//! block that does not hash into the root is never returned.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -105,42 +24,29 @@ use crate::vfs::{
     S_IFDIR, S_IFREG,
 };
 
-// ─── The system around the mount ──────────────────────────────────────────────
-
-/// What the mount needs from the system it runs in: the clock, the tasks and a
-/// place to write down a verity failure. The kernel's implementation is in
-/// `kernel/src/boot/azvol.rs`; the host suite's lets a test play several tasks.
+/// Clock, calling task, and where a verity failure is recorded.
 pub trait Env: Sync {
     /// Wall-ish time stamped on created and changed files.
     fn now_ns(&self) -> u64;
     /// The calling task (the owner of the open transaction).
     fn tid(&self) -> u32;
-    /// Is task `tid` still running? A transaction whose owner is not is
-    /// discarded by the next task to use the volume.
+    /// Still running? A dead owner's transaction is discarded by the next user.
     fn alive(&self, tid: u32) -> bool;
-    /// A block of a verity-checked volume did not hash into the row's
-    /// `verity_root` (see [`super::azvol::verity`]). Called for the failed
-    /// open and for every failed read, from whatever task read; it must not
-    /// block.
+    /// A verity block failed its hash, on the open or on a later read. Must not block.
     fn tampered(&self, t: &Tamper);
 }
 
-// ─── The mounted volume ───────────────────────────────────────────────────────
-
 struct State<D: BlockDev> {
     vol: Volume<D>,
-    /// The task that owns the open transaction (the engine's change group is
-    /// open exactly when this is `Some`).
+    /// Owner of the open transaction. `Some` exactly while the change group is open.
     txn: Option<u32>,
 }
 
-/// A mounted azvol volume as a [`FileSystem`].
 pub struct AzvolFs<D: BlockDev + Send> {
     read_only: bool,
     env: &'static dyn Env,
     report: MountReport,
-    /// What the check after an unclean mount found, when it found damage (the
-    /// volume is then read-only: [`open_plain`]).
+    /// Damage from the check after an unclean mount. The volume is then read-only.
     damage: Option<Damage>,
     state: Claim<State<D>>,
 }
@@ -155,9 +61,8 @@ fn fs_err(e: Error) -> FsErr {
         Error::NotEmpty => FsErr::NotEmpty,
         Error::Denied => FsErr::Denied,
         Error::NameInvalid | Error::TooSmall | Error::NoGroup => FsErr::Invalid,
-        // A sealed block that fails its tag is damaged data; a nonce that ran out
-        // clears with the next commit. The key errors are mount-time only (a
-        // mounted volume holds its key), so they cannot reach a file operation.
+        // A bad seal is damaged data. A spent nonce clears on the next commit.
+        // Key errors are mount-time only: a mounted volume already holds its key.
         Error::GroupOpen | Error::NonceExhausted => FsErr::Busy,
         Error::KeyRequired | Error::WrongKey => FsErr::Invalid,
         Error::Io
@@ -177,7 +82,6 @@ impl From<Error> for FsErr {
     }
 }
 
-/// The key's path: its bytes up to the first NUL.
 fn key_path(key: &InodeKey) -> &[u8] {
     let n = key.bytes.iter().position(|&b| b == 0).unwrap_or(INODE_KEY_LEN);
     &key.bytes[..n]
@@ -186,7 +90,6 @@ fn key_path(key: &InodeKey) -> &[u8] {
 /// Byte 1 of a descriptor's key; byte 0 is NUL, which no path key starts with.
 const HANDLE_TAG: u8 = 0xA5;
 
-/// A descriptor's key for inode `ino` of generation `igen`.
 fn inode_key(ino: u64, igen: u32) -> InodeKey {
     let mut bytes = [0u8; INODE_KEY_LEN];
     bytes[1] = HANDLE_TAG;
@@ -195,7 +98,6 @@ fn inode_key(ino: u64, igen: u32) -> InodeKey {
     InodeKey { bytes }
 }
 
-/// The inode and generation of a descriptor's key; `None` for a path key.
 fn handle_of(key: &InodeKey) -> Option<(u64, u32)> {
     if key.bytes[0] != 0 || key.bytes[1] != HANDLE_TAG {
         return None;
@@ -206,8 +108,7 @@ fn handle_of(key: &InodeKey) -> Option<(u64, u32)> {
     Some((u64::from_le_bytes(ino), u32::from_le_bytes(igen)))
 }
 
-/// The inode `key` names: a path is looked up; a descriptor's key must name
-/// an inode still in use under the generation it was opened with.
+/// A path is looked up. A descriptor key must still name that inode at its open generation.
 fn ino_of<D: BlockDev>(v: &mut Volume<D>, key: &InodeKey) -> Result<u64, FsErr> {
     let Some((ino, igen)) = handle_of(key) else {
         return Ok(v.lookup_path(key_path(key))?);
@@ -220,9 +121,7 @@ fn ino_of<D: BlockDev>(v: &mut Volume<D>, key: &InodeKey) -> Result<u64, FsErr> 
     }
 }
 
-/// A path the mount accepts: relative, components non-empty and neither `.`
-/// nor `..`, no NUL, short enough to be a key. The engine's own name rules
-/// (`dir::name_ok`) apply to each component when it is looked up or created.
+/// Relative, no empty component, no `.` or `..`, no NUL, at most [`PATH_KEY_LEN`] bytes.
 fn path_ok(p: &[u8]) -> bool {
     !p.is_empty()
         && p.len() <= PATH_KEY_LEN
@@ -231,7 +130,6 @@ fn path_ok(p: &[u8]) -> bool {
         && p.split(|&c| c == b'/').all(|c| !c.is_empty() && c != b"." && c != b".." && !c.contains(&0))
 }
 
-/// `a/b/c` as (`a/b`, `c`).
 fn split(p: &[u8]) -> (&[u8], &[u8]) {
     match p.iter().rposition(|&c| c == b'/') {
         Some(i) => (&p[..i], &p[i + 1..]),
@@ -240,24 +138,18 @@ fn split(p: &[u8]) -> (&[u8], &[u8]) {
 }
 
 impl<D: BlockDev + Send> AzvolFs<D> {
-    /// Serve the mounted `volume`. `read_only` refuses every change before it
-    /// reaches the engine.
+    /// `read_only` refuses every change before it reaches the engine.
     pub fn new(mut volume: Volume<D>, read_only: bool, env: &'static dyn Env) -> Self {
-        // Whoever reaches the engine's snapshot drop through this mount asks
-        // the effect gate first.
+        // A snapshot drop through this mount asks the effect gate first.
         volume.set_delete_gate(crate::vfs::delete_admitted);
         let report = volume.report();
         AzvolFs { read_only, env, report, damage: None, state: Claim::new(State { vol: volume, txn: None }) }
     }
 
-    /// The damage the check after an unclean mount found (the volume is then
-    /// served read-only), or `None`.
     pub fn damage(&self) -> Option<Damage> {
         self.damage
     }
 
-    /// What the mount found (generation, which superblock copy, whether the
-    /// free-space map had to be rebuilt).
     pub fn report(&self) -> MountReport {
         self.report
     }
@@ -266,9 +158,7 @@ impl<D: BlockDev + Send> AzvolFs<D> {
         self.read_only
     }
 
-    /// The fence: leave the volume with no transaction open, or with the
-    /// caller's. Another live task's transaction is `Busy`; a dead owner's is
-    /// discarded (see the module doc).
+    /// No transaction, or the caller's. Another live owner's is `Busy`. A dead owner's is discarded.
     fn fence(&self, g: &mut State<D>) -> Result<(), FsErr> {
         if let Some(owner) = g.txn {
             if owner == self.env.tid() {
@@ -283,15 +173,11 @@ impl<D: BlockDev + Send> AzvolFs<D> {
         Ok(())
     }
 
-    /// A change: the checks, the caller's transaction (opened if there is
-    /// none), the clock, then `f` on the volume.
     fn change<R>(&self, f: impl FnOnce(&mut Volume<D>) -> Result<R, FsErr>) -> Result<R, FsErr> {
         self.change_file(None, |v, _| f(v))
     }
 
-    /// [`change`](Self::change) of the file `key` names (`f` gets its
-    /// inode), resolved before the transaction opens: a key that names
-    /// nothing leaves none open to hold the other writers off.
+    /// [`change`](Self::change) for `key`. Resolved first, so a missing key opens no transaction.
     fn change_file<R>(
         &self,
         key: Option<&InodeKey>,
@@ -307,8 +193,7 @@ impl<D: BlockDev + Send> AzvolFs<D> {
             None => 0,
         };
         if g.txn.is_none() {
-            // Nothing is pending (every commit and discard ends the group),
-            // so this commits nothing.
+            // The group is empty here: every commit and discard ends it, so this commits nothing.
             g.vol.begin_group().map_err(fs_err)?;
             g.txn = Some(self.env.tid());
         }
@@ -316,14 +201,12 @@ impl<D: BlockDev + Send> AzvolFs<D> {
         f(&mut g.vol, ino)
     }
 
-    /// A read: `f` on the volume.
     fn look<R>(&self, f: impl FnOnce(&mut Volume<D>) -> Result<R, FsErr>) -> Result<R, FsErr> {
         let mut g = self.state.acquire();
         f(&mut g.vol)
     }
 
-    /// Make the caller's transaction durable. `Busy` when another live task
-    /// owns the open one; Ok and nothing to do when none is open.
+    /// Commit the caller's transaction. `Busy` if another live task owns it. Nothing open succeeds.
     fn commit(&self) -> Result<(), FsErr> {
         if self.read_only {
             return Ok(());
@@ -337,11 +220,7 @@ impl<D: BlockDev + Send> AzvolFs<D> {
     }
 }
 
-// ─── Mounting a topology row ──────────────────────────────────────────────────
-
-/// One `[volume.NAME]` row of the topology, as the mount reads it
-/// (`azos_topology::VolumeSpec`, copied field by field by
-/// `kernel/src/boot/azvol.rs`, which is the only place that names the crate).
+/// One `[volume.NAME]` row, as the mount reads it.
 #[derive(Clone, Copy, Debug)]
 pub struct Row<'a> {
     pub name: &'a [u8],
@@ -349,85 +228,57 @@ pub struct Row<'a> {
     pub partition: u8,
     pub mount: &'a [u8],
     pub read_only: bool,
-    /// `aead = true`: the blocks are sealed at rest, and the mount needs the
-    /// volume's key ([`mount_rows`]'s `key`).
+    /// Blocks are sealed at rest. The mount needs the volume's key.
     pub aead: bool,
-    /// `verity_root = "<64 hex>"`: the volume must match the hash tree whose
-    /// root this is ([`open_verity`]). Such a volume is served read-only,
-    /// whatever `read_only` says.
+    /// Hash-tree root. The volume is served read-only, whatever `read_only` says.
     pub verity_root: Option<Hash>,
 }
 
-/// Why a row was not mounted. A row that asks for a protection this build
-/// does not provide is REFUSED, not mounted without it: a volume the owner
-/// declared sealed must never be served as a plain one, and one declared
-/// hash-checked is never served unchecked.
+/// Why a row was not mounted. A protection this build cannot provide refuses the row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
-    /// `aead = true`, and the system holds no key for the volume: the keystore
-    /// has no seed (the board is not provisioned) or the caller gave none.
+    /// Sealed, and no key: the board is not provisioned, or the caller gave none.
     NoKey,
-    /// `aead = true` together with `verity_root`: a hash tree over sealed
-    /// blocks has no defined meaning here (neither check has run on the
-    /// other), so the row is refused rather than mounted with one of them.
+    /// Sealed and hashed together. Neither check is defined over the other, so the row is refused.
     SealedAndHashed,
-    /// `verity_root` set, and the device does not open as the volume that root
-    /// names: a wrong root, a changed header or superblock, no tree.
+    /// The device is not the volume that root names.
     Verity(OpenError),
-    /// `verity_root` set, the device opened, and a block the mount itself read
-    /// did not hash into the root. One failed block is enough: a superblock
-    /// copy or a free-space block that does not check out is not "worked
-    /// around" by the engine's fallbacks.
+    /// A block the mount read did not hash. One failure refuses the row. Fallbacks do not paper over it.
     Tampered,
-    /// The row's partition is not on the medium (no such partition).
     NoDevice,
-    /// The partition does not hold a usable azvol volume. It is never
-    /// formatted here: a blank partition is the owner's to provision.
+    /// Not a usable azvol volume. A blank partition is not formatted here.
     NotAzvol(VolumeKind),
-    /// The engine refused the volume.
     Engine(Error),
-    /// The check after an unclean mount found damage, and Kconfig
-    /// `FS_CHECK_FAILED` refuses such a volume.
+    /// Unclean-mount check found damage and Kconfig `FS_CHECK_FAILED` refuses the volume.
     CheckFailed(Damage),
-    /// The VFS has no room or the mount point is taken.
     Vfs,
 }
 
-/// What the check after an unclean mount found that it cannot vouch for:
-/// how many problems (`Volume::check`'s list, less the leaked blocks, which are
-/// not damage) and the first of them.
+/// Problems the unclean-mount check cannot vouch for. Leaked blocks are not damage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Damage {
     pub problems: u32,
     pub first: &'static str,
 }
 
-/// What a mount does with a volume whose check found damage (Kconfig
-/// `FS_CHECK_FAILED`). A parameter of [`open_plain`] so a test takes either.
+/// What to do when the check finds damage (Kconfig `FS_CHECK_FAILED`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnDamage {
-    /// Serve it, every change refused.
     ReadOnly,
-    /// Do not serve it ([`Why::CheckFailed`]).
     Refuse,
 }
 
 impl OnDamage {
-    /// The member this build's Kconfig chose.
+    /// The choice this build's Kconfig made.
     pub const CONFIGURED: OnDamage = if azos_limits::FS_CHECK_FAILED_REFUSE { OnDamage::Refuse } else { OnDamage::ReadOnly };
 }
 
-/// Did this mount find the volume unclean? The format has no clean flag (a
-/// committed tree is whole by construction, see `volume.rs`): what a cut or a
-/// bad write leaves is what the mount had to work around, a free-space map
-/// that did not match its trees (rebuilt) or a superblock copy that does not
-/// check out.
+/// No clean flag: a committed tree is whole. Unclean means the free-space map was rebuilt or a superblock copy failed.
 pub fn unclean(r: &MountReport) -> bool {
     r.bitmap_rebuilt || !r.other_valid
 }
 
-/// The damage in `rep`: every problem but the leaked blocks (marked used,
-/// named by nothing), which cost space and nothing else.
+/// Problems in `rep` except leaked blocks, which only cost space.
 pub fn damage(rep: &CheckReport) -> Option<Damage> {
     if cfg!(feature = "azvol-check-never-fails-canary") {
         return None;
@@ -437,30 +288,19 @@ pub fn damage(rep: &CheckReport) -> Option<Damage> {
     Some(Damage { problems: 1 + hurt.count() as u32, first })
 }
 
-/// `Volume::check`'s words for a leaked block.
+/// Text `Volume::check` uses for a leaked block.
 const LEAKED: &str = "block marked used but named by nothing";
 
-/// What mounting one row came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Mounted(MountReport),
-    /// Mounted, and the check after an unclean mount found damage: served
-    /// read-only (Kconfig `FS_CHECK_FAILED_READ_ONLY`).
+    /// Mounted read-only after the unclean-mount check found damage.
     MountedReadOnly(MountReport, Damage),
     Refused(Why),
 }
 
-/// Probe the device and, if it holds an azvol volume, make the filesystem for
-/// it: the engine mounts it (refusing a bad superblock, a mismatched geometry,
-/// a volume that is not what its checksums say). Nothing is served yet
-/// ([`mount_volume`] does that). With a `key` the volume is mounted sealed: a
-/// plain volume is then refused by the engine (`Unsupported`), and a wrong key
-/// is `WrongKey` before any data is read.
-///
-/// An [`unclean`] mount is checked (`Volume::check`, no scrub: the trees, the
-/// free-space map, the inode list, the directories). Damage ([`damage`])
-/// makes the volume read-only or refuses it, as `on_damage` says; a check
-/// that cannot run (a read error) refuses it either way.
+/// Mount an azvol partition. Not served yet. A `key` mounts it sealed: a plain volume is `Unsupported` and a wrong key is `WrongKey` before any data is read.
+/// An unclean volume is checked, no scrub. Damage follows `on_damage`. A check that cannot run refuses the mount.
 pub fn open_plain<D: BlockDev + Send>(
     mut dev: D,
     read_only: bool,
@@ -479,8 +319,7 @@ pub fn open_plain<D: BlockDev + Send>(
     .map_err(Why::Engine)?;
     let mut found = None;
     if unclean(&vol.report()) && !cfg!(feature = "azvol-unclean-unchecked-canary") {
-        // Nothing is pending after a mount, so the check's commit writes
-        // nothing: a read-only device (a verity one) is checked the same way.
+        // Nothing is pending after a mount, so the check's commit writes nothing, including on a read-only device.
         found = damage(&vol.check(false).map_err(Why::Engine)?);
     }
     let read_only = match (found, on_damage) {
@@ -493,11 +332,7 @@ pub fn open_plain<D: BlockDev + Send>(
     Ok(fs)
 }
 
-/// Where a verity device's failures go: the system's record
-/// ([`Env::tampered`]), and a count the mount reads back, because the engine
-/// folds a device failure into a plain I/O error and its fallbacks (the other
-/// superblock copy, a rebuilt free-space map) would otherwise carry a
-/// tampered volume on to a successful mount.
+/// Counts verity failures the engine would report as I/O. A fallback must not mount a tampered volume.
 pub struct Watch {
     env: &'static dyn Env,
     seen: Arc<AtomicU64>,
@@ -510,12 +345,7 @@ impl Record for Watch {
     }
 }
 
-/// [`open_plain`] over the hash tree `root` names: the device is opened as the
-/// volume of that root ([`VerityDev::open`]) and the engine mounts it through
-/// it, so every block it reads is checked. The volume is read-only. A block
-/// that fails while the mount reads the volume refuses the mount
-/// ([`Why::Tampered`]), whichever block it was and whatever the engine would
-/// have made of the failure.
+/// [`open_plain`] through the hash tree `root` names. Read-only. A block that fails during the mount is [`Why::Tampered`].
 pub fn open_verity<D: BlockDev + Send>(
     dev: D,
     root: &Hash,
@@ -530,8 +360,7 @@ pub fn open_verity<D: BlockDev + Send>(
     opened
 }
 
-/// Serve `fs` at `at`. The reference lives for the rest of the boot: a volume
-/// is not unmounted yet, and its state is behind its own lock.
+/// Serve `fs` at `at` for the rest of boot. A volume is not unmounted yet.
 fn serve<D: BlockDev + Send + 'static>(fs: AzvolFs<D>, at: &[u8]) -> Result<Outcome, Why> {
     let outcome = match fs.damage() {
         Some(d) => Outcome::MountedReadOnly(fs.report(), d),
@@ -542,11 +371,8 @@ fn serve<D: BlockDev + Send + 'static>(fs: AzvolFs<D>, at: &[u8]) -> Result<Outc
     Ok(outcome)
 }
 
-/// Mount the row's volume at its mount point: through the hash tree when the
-/// row has a `verity_root`, directly otherwise.
-///
-/// A sealed row (`aead`) is mounted with `key` and only with it: no key is
-/// [`Why::NoKey`]. A key handed to a row that is not sealed is ignored.
+/// Mount the row, through its hash tree when it has a `verity_root`.
+/// A sealed row needs `key` ([`Why::NoKey`]). A key for an unsealed row is ignored.
 pub fn mount_volume<D: BlockDev + Send + 'static>(
     dev: D,
     row: &Row<'_>,
@@ -566,11 +392,8 @@ pub fn mount_volume<D: BlockDev + Send + 'static>(
     }
 }
 
-/// Mount every row. `open` hands out the device of a partition (1-based) or
-/// `None`; `key` hands out the key of a sealed row's volume, or `None` when the
-/// system holds none (the kernel derives it from its keystore); `done` hears
-/// each row's outcome (the kernel prints it and writes the receipt of a
-/// refusal). Rows are independent: one that fails leaves the others mounted.
+/// Mount every row. `open` is the device of a 1-based partition. `key` is a sealed volume's key, or none.
+/// One row failing leaves the others mounted.
 pub fn mount_rows<'a, D: BlockDev + Send + 'static>(
     rows: impl IntoIterator<Item = Row<'a>>,
     open: &mut dyn FnMut(u8) -> Option<D>,
@@ -594,9 +417,6 @@ pub fn mount_rows<'a, D: BlockDev + Send + 'static>(
     }
 }
 
-// ─── FileSystem ───────────────────────────────────────────────────────────────
-
-/// A stat of the inode as the VFS's [`FileStat`].
 fn file_stat(st: &super::azvol::Stat) -> FileStat {
     let is_dir = st.kind == Kind::Dir;
     let secs = |ns: u64| ns / 1_000_000_000;
@@ -623,7 +443,7 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         false
     }
 
-    /// Mounted when built ([`AzvolFs::new`] takes a mounted volume).
+    /// Already mounted: [`AzvolFs::new`] takes a mounted volume.
     fn mount(&self) -> Result<(), FsErr> {
         Ok(())
     }
@@ -732,14 +552,10 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         self.change_file(Some(key), |v, ino| Ok(v.truncate(ino, len)?))
     }
 
-    /// Swap file: `len` is whole blocks. Zeroed blocks are written through the
-    /// engine (real blocks, with their checksums, so nothing is a hole) or the
-    /// tail is cut, and
-    /// the change is committed whatever its outcome: the reclaim task that
-    /// calls this never exits, and a transaction it left open would answer
-    /// `Busy` to every other writer.
+    /// Swap file. `len` is whole blocks. Grown blocks are real checksummed blocks, not holes. The tail is cut to shrink.
+    /// Committed either way: the reclaim task never exits, and an open transaction would `Busy` every other writer.
     fn swap_resize(&self, key: &InodeKey, len: u64) -> Result<(), FsErr> {
-        // Whole blocks: cutting inside one rewrites it (copy on write moves it).
+        // Whole blocks. Cutting inside one rewrites it, because copy on write moves it.
         if len % BLOCK_SIZE as u64 != 0 {
             return Err(FsErr::Invalid);
         }
@@ -766,9 +582,7 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         r.and(c)
     }
 
-    /// Swap file: the file's block runs as medium sectors. A device that is
-    /// not a plain window onto the medium (the verity wrapper) is
-    /// `Unsupported`.
+    /// The file's block runs as medium sectors. A device that is not a plain window onto the medium is `Unsupported`.
     fn swap_runs(&self, key: &InodeKey, len: u64, out: &mut [SectorRun]) -> Result<usize, FsErr> {
         let mut g = self.state.acquire();
         let v = &mut g.vol;
@@ -786,8 +600,7 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         Ok(n)
     }
 
-    /// Commit. The volume is the unit, as FAT32's is (`fat32_sync`): there is
-    /// no per-file durability to offer when the transaction is the volume's.
+    /// Commit the volume. The transaction is the volume, so there is no per-file durability.
     fn fsync(&self, _key: &InodeKey) -> Result<(), FsErr> {
         self.commit()
     }
@@ -817,13 +630,8 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         })
     }
 
-    /// Rename, atomically: the engine moves the entry, the same inode under
-    /// the new name (an open descriptor follows it), inside one change group.
-    /// The caller's earlier changes are committed first, so a rename is a
-    /// commit point for its caller; another live task's open transaction
-    /// answers `Busy`. An existing file at `to` is replaced (its descriptors
-    /// go stale); an existing directory only by an empty one. A directory
-    /// cannot move beneath itself (`Invalid`).
+    /// Atomic rename of the same inode, so an open descriptor follows it. An existing file is replaced and its descriptors go stale.
+    /// Earlier changes commit first. Another live transaction is `Busy`. A directory cannot move under itself, and only an empty directory replaces a directory.
     fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), FsErr> {
         if !path_ok(from) || !path_ok(to) {
             return Err(FsErr::Invalid);
@@ -865,17 +673,15 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
             block_size: BLOCK_SIZE as u32,
             blocks: s.blocks_total,
             blocks_free: s.blocks_total.saturating_sub(s.blocks_used),
-            // The inode table grows with the files: no fixed count to report.
+            // The inode table grows with the files, so there is no fixed count.
             files: 0,
             files_free: 0,
             name_max: NAME_MAX as u32,
         })
     }
 
-    /// `Volume::check` under the volume's claim. `Busy` while a transaction
-    /// is open, whoever owns it: the check commits before it walks, and a
-    /// commit is the owner's to make (see the module doc), so with nothing
-    /// open it writes nothing.
+    /// `Volume::check` under the claim. `Busy` while any transaction is open, because the check commits and only the owner may.
+    /// With nothing open the commit writes nothing.
     fn check(&self, scrub: bool) -> Result<FsCheck, FsErr> {
         let mut g = self.state.acquire();
         if g.txn.is_some() {
@@ -894,8 +700,7 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         })
     }
 
-    /// The cookie is the entry's position in the directory's order, which the
-    /// engine keeps across calls while the directory is unchanged.
+    /// Cookie is the entry's position. The engine's order holds while the directory is unchanged.
     fn readdir(&self, dir: &[u8], cookie: u64, out: &mut DirEnt) -> Result<Option<u64>, FsErr> {
         let mut g = self.state.acquire();
         let v = &mut g.vol;
@@ -907,7 +712,7 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
             i += 1;
             let is_dir = e.kind == Kind::Dir;
             let size = if is_dir { 0 } else { v.stat(e.ino).map_err(fs_err)?.size };
-            // A name the VFS cannot carry is skipped, not an error for the walk.
+            // A name the VFS cannot carry is skipped. The walk is not an error.
             if out.set(&e.name, is_dir, size) {
                 return Ok(Some(i as u64));
             }

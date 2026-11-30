@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Class-driver interface: [`UsbClass`] (the driver) and [`UsbDevice`] (one
-//! claim), the same IDL in the kernel or in ring 3. The driver holds only the
-//! interface it claimed.
-//!
-//! A claim is `slot << 40 | interface << 32 | generation`. Generation counts
-//! enumerations of the slot, so a claim kept past unplug names nothing.
-//! Interface `0xff` ([`WHOLE_DEVICE`]) may only read descriptors. Data moves
-//! on the pipe rings ([`crate::usbcore::pipe`]), not through these calls.
+//! Class-driver IDL, kernel or ring 3: the driver holds only the interface it claimed. A claim is `slot << 40 | interface << 32 | generation` (a stale generation names nothing).
+//! [`WHOLE_DEVICE`] (`0xff`) may only read descriptors. Data moves on the pipe rings, not these calls.
 
 use azos_devif::Out;
 use azos_idl::azos_interface;
@@ -27,7 +21,6 @@ pub const USB_CLASS_ID: u32 = 0x5553_4243;
 /// The interface id of [`UsbDevice`] (ASCII "USBD").
 pub const USB_DEVICE_ID: u32 = 0x5553_4244;
 
-/// The interface number of a device-scope claim.
 pub const WHOLE_DEVICE: u8 = 0xff;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,10 +48,8 @@ impl Claim {
 /// What a class driver serves. `attach` returning anything but `OK` declines, and the next matching driver is asked.
 #[azos_interface(id = 0x5553_4243, level = 1)]
 pub trait UsbClass {
-    /// A matching device or interface appeared. `vid_pid` is `vendor << 16 | product`,
-    /// `triple` is `c << 16 | s << 8 | p` (interface, or the device descriptor at
-    /// device scope), `speed_port` is `speed << 8 | root port` (slot-context speeds:
-    /// 1 full, 2 low, 3 high, 4 super, 5 super plus). `OK` takes the claim.
+    /// `vid_pid` is `vendor << 16 | product`, `triple` is `c << 16 | s << 8 | p` (interface, or the device descriptor at device scope).
+    /// `speed_port` is `speed << 8 | root port` (slot-context speeds: 1 full, 2 low, 3 high, 4 super, 5 super plus). `OK` takes the claim.
     fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32>;
     /// The device is gone or its configuration changed. Outstanding transfers completed as disconnected; close the pipes and drop the claim.
     fn detach(&mut self, claim: u64) -> Out<u32>;
@@ -67,20 +58,14 @@ pub trait UsbClass {
 /// What the core serves for one claim. `READ` observes; `EXEC` opens and closes pipes.
 #[azos_interface(id = 0x5553_4244, level = 1)]
 pub trait UsbDevice {
-    /// 0 `vendor << 16 | product`, 1 `class << 16 | subclass << 8 | protocol`
-    /// (device descriptor at device scope), 2 speed, 3 `bcdUSB << 16 | bcdDevice`,
-    /// 4 endpoint count, 5 interface number, 6 the alternate setting the endpoints
-    /// belong to (0, or the first setting that has endpoints when 0 has none;
-    /// select it with SET_INTERFACE before a pipe).
+    /// 0 `vendor << 16 | product`, 1 `class << 16 | subclass << 8 | protocol` (device descriptor at device scope), 2 speed, 3 `bcdUSB << 16 | bcdDevice`.
+    /// 4 endpoint count, 5 interface number, 6 the alternate setting the endpoints belong to (0, or the first with endpoints when 0 has none; SET_INTERFACE before a pipe).
     #[idempotent]
     fn info(&self, what: u32) -> Out<u64>;
-    /// Endpoint `index` of the claimed interface: `address | attributes << 8 |
-    /// max packet << 16 | interval << 32 | burst << 40`.
+    /// Endpoint `index`: `address | attributes << 8 | max packet << 16 | interval << 32 | burst << 40`.
     #[idempotent]
     fn endpoint(&self, index: u32) -> Out<u64>;
-    /// Open a pipe on endpoint `ep` (address, bit 7 = IN; 0 is control). Bits 15:8
-    /// are the alternate setting (0: the interface table, [`info`](UsbDevice::info) 6).
-    /// Returns the pipe number; the driver then takes that pipe's ring ends.
+    /// Open endpoint `ep` (address, bit 7 = IN; 0 is control). Bits 15:8 are the alternate (0: the interface table, [`info`](UsbDevice::info) 6). Returns the pipe number; the driver then takes that pipe's ring ends.
     fn pipe_open(&mut self, ep: u32) -> Out<u32>;
     /// Close one of the claim's pipes. Transfers still queued are dropped.
     fn pipe_close(&mut self, pipe: u32) -> Out<u32>;
@@ -89,14 +74,12 @@ pub trait UsbDevice {
     fn misbehaved(&mut self) -> Out<u32>;
 }
 
-/// Facts an admission rule reads before a driver binds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceFacts {
     pub root_port: u8,
     /// Hubs between the device and the root port.
     pub tier: u8,
-    /// Another interface of the device has a class the caller listed as
-    /// conflicting.
+    /// Another interface has a class the caller listed as conflicting.
     pub composite_conflict: bool,
 }
 
@@ -122,17 +105,14 @@ impl Owed {
     pub const fn none() -> Self {
         Owed(None)
     }
-    /// The device behind `claim` broke the driver's contract.
     pub fn note(&mut self, claim: Option<Claim>) {
         if !cfg!(feature = "canary-give-up-uncharged") {
             self.0 = claim;
         }
     }
-    /// The claim to charge, once.
     pub fn take(&mut self) -> Option<Claim> {
         self.0.take()
     }
-    /// Charge the port of `dev`'s claim, if a strike is owed.
     pub fn pay(&mut self, dev: &mut dyn UsbDevice) {
         if self.0.take().is_some() {
             let _ = dev.misbehaved();
@@ -158,11 +138,9 @@ pub struct Match {
 }
 
 impl Match {
-    /// Every device (a watcher).
     pub const fn every_device() -> Match {
         Match { scope: Scope::Device, vid_pid: None, class: None, subclass: None, protocol: None }
     }
-    /// Interfaces of class `class`.
     pub const fn interface_class(class: u8) -> Match {
         Match { scope: Scope::Interface, vid_pid: None, class: Some(class), subclass: None, protocol: None }
     }
@@ -186,7 +164,6 @@ pub(crate) struct Entry<'d> {
     pub driver: &'d mut dyn UsbClassCall,
 }
 
-/// No room for another class driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegistryFull;
 

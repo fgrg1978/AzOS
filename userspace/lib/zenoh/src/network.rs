@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The network messages: what a FRAME carries.
-//!
-//! * [`Declare`]: a node tells its neighbour what it subscribes to, what it can
-//!   answer (queryables), which key-expression ids it defined, which liveliness
-//!   tokens it holds.
-//! * [`Push`]: a PUT or a DEL on a key.
-//! * [`Request`] / [`Response`] / [`ResponseFinal`]: a query, its replies (or
-//!   errors), and the end of the replies.
-//! * [`Interest`]: ask the neighbour to send (and keep sending) declarations.
-//!
-//! Network messages have no length of their own: the decoder of one needs the
-//! whole message to know where the next starts. OAM (0x1F) is not decoded.
-//!
-//! Every decoded string and byte array borrows from the input. A key is a
-//! [`WireExpr`]: a scope (an id the sender declared, 0 for none) and a suffix.
-//!
-//! Extensions: those named in the specification are decoded into fields; an
-//! unknown optional one is skipped, an unknown mandatory one (and the shared
-//! memory extensions, which this codec does not implement) refuse the message.
+//! A network message has no length of its own, so the decoder needs the whole message. OAM (0x1F) is not decoded.
+//! Strings and byte arrays borrow from the input. An unknown optional extension is skipped. An unknown mandatory one, or a shared-memory extension, is refused.
 
 use crate::codec::{read_exts, Error, Ext, ExtBody, ExtWriter, Reader, Result, Writer, Zid, Z};
 
@@ -29,14 +12,14 @@ const ID_REQUEST: u8 = 0x1C;
 const ID_PUSH: u8 = 0x1D;
 const ID_DECLARE: u8 = 0x1E;
 
-// Data sub-messages (their own id space, inside PUSH / REQUEST / RESPONSE).
+// Ids inside PUSH, REQUEST, and RESPONSE, not the network-message id space.
 const ID_PUT: u8 = 0x01;
 const ID_DEL: u8 = 0x02;
 const ID_QUERY: u8 = 0x03;
 const ID_REPLY: u8 = 0x04;
 const ID_ERR: u8 = 0x05;
 
-// Declarations (their own id space, inside DECLARE).
+// Ids inside DECLARE, not the network-message id space.
 const D_KEXPR: u8 = 0x00;
 const U_KEXPR: u8 = 0x01;
 const D_SUBSCRIBER: u8 = 0x02;
@@ -50,12 +33,8 @@ const D_FINAL: u8 = 0x1A;
 const FLAG_N: u8 = 0x20;
 const FLAG_M: u8 = 0x40;
 
-// ---- shared pieces ---------------------------------------------------------
-
-/// A key on the wire: `scope` is an id the sender defined with a key-expression
-/// declaration (0: none, the key is the suffix alone) and `suffix` is appended
-/// to what the scope stands for. `sender` (flag M) says the scope is from the
-/// sender's table, otherwise from the receiver's.
+/// `scope` 0 means the suffix is the whole key. Otherwise `suffix` is appended to the key expression the sender declared for that id.
+/// `sender` (flag M) selects the sender's id table, otherwise the receiver's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WireExpr<'a> {
     pub scope: u16,
@@ -64,7 +43,6 @@ pub struct WireExpr<'a> {
 }
 
 impl<'a> WireExpr<'a> {
-    /// A key with no scope: the suffix is the whole expression.
     pub fn plain(suffix: &'a str) -> Self {
         WireExpr { scope: 0, suffix, sender: true }
     }
@@ -76,7 +54,6 @@ fn read_key<'a>(r: &mut Reader<'a>, h: u8) -> Result<WireExpr<'a>> {
     Ok(WireExpr { scope, suffix, sender: h & FLAG_M != 0 })
 }
 
-/// The N and M flag bits for a key.
 fn key_flags(k: &WireExpr<'_>) -> u8 {
     (if k.suffix.is_empty() { 0 } else { FLAG_N }) | (if k.sender { FLAG_M } else { 0 })
 }
@@ -89,9 +66,7 @@ fn write_key(w: &mut Writer, k: &WireExpr<'_>) -> Result<()> {
     Ok(())
 }
 
-/// The QoS extension byte: priority in bits 2..0 (5 is the default, Data), D
-/// (bit 3) block instead of drop on congestion, E (bit 4) express: do not batch,
-/// F (bit 5) block-first.
+/// Priority in bits 2..0 (5 is the default, Data). D (bit 3) block instead of drop on congestion, E (bit 4) express: do not batch, F (bit 5) block-first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Qos(pub u8);
 
@@ -111,7 +86,7 @@ impl Qos {
     }
 }
 
-/// A hybrid-logical-clock timestamp: NTP64 time and the ZenohID of the clock.
+/// Hybrid-logical-clock timestamp: NTP64 time and the ZenohID of the clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timestamp {
     pub time: u64,
@@ -129,9 +104,7 @@ fn write_ts(w: &mut Writer, t: &Timestamp) -> Result<()> {
     w.z8(t.zid.as_slice())
 }
 
-/// The data encoding of a payload: an id (0 raw bytes, 1 UTF-8 text, ...) and
-/// an optional schema. On the wire: `id << 1 | has_schema` as a VLE, then the
-/// schema as `<u8;z8>`.
+/// Encoding id (0 raw bytes, 1 UTF-8 text, ...) and an optional schema. On the wire: `id << 1 | has_schema` as a VLE, then the schema as `<u8;z8>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Encoding<'a> {
     pub id: u32,
@@ -155,7 +128,7 @@ fn write_encoding(w: &mut Writer, e: &Encoding<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Who produced a datum and its number there (extension SourceInfo).
+/// Who produced a datum, and its number there (extension SourceInfo).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceInfo {
     pub zid: Zid,
@@ -197,14 +170,14 @@ fn source_info_bytes(s: &SourceInfo) -> Writer {
     b
 }
 
-/// What a REPLY (or ERR) answering a query says about the responder.
+/// Who answered a query, on a REPLY or an ERR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResponderId {
     pub zid: Zid,
     pub eid: u32,
 }
 
-/// How a query's replies are consolidated (the byte of QUERY and REPLY).
+/// How a query's replies are consolidated (the byte on QUERY and REPLY).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Consolidation {
     Auto = 0,
@@ -244,8 +217,7 @@ impl QueryTarget {
     }
 }
 
-/// The extensions every network message may carry (QoS, Timestamp), and NodeId
-/// (id 3, Z64, mandatory) on those that are forwarded. One handler for the three.
+/// Extension 1 is QoS, 2 is a timestamp. NodeId is 3, Z64, mandatory, and only on messages that are forwarded.
 fn common_ext(e: &Ext<'_>, qos: &mut Option<Qos>, ts: &mut Option<Timestamp>) -> Result<bool> {
     match (e.id, &e.body) {
         (1, ExtBody::Z64(v)) => {
@@ -293,9 +265,6 @@ fn put_node(x: &mut ExtWriter, w: &mut Writer, node: Option<u16>) {
     }
 }
 
-// ---- data sub-messages ---------------------------------------------------------
-
-/// PUT: a value on a key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Put<'a> {
     pub timestamp: Option<Timestamp>,
@@ -305,7 +274,6 @@ pub struct Put<'a> {
     pub payload: &'a [u8],
 }
 
-/// DEL: the value on a key is gone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Del<'a> {
     pub timestamp: Option<Timestamp>,
@@ -313,7 +281,6 @@ pub struct Del<'a> {
     pub attachment: Option<&'a [u8]>,
 }
 
-/// What a PUSH, or a REPLY, carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PushBody<'a> {
     Put(Put<'a>),
@@ -408,11 +375,10 @@ impl<'a> PushBody<'a> {
     }
 }
 
-/// QUERY: what a REQUEST asks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Query<'a> {
     pub consolidation: Option<Consolidation>,
-    /// Empty: none.
+    /// Empty means none.
     pub parameters: &'a str,
     pub source_info: Option<SourceInfo>,
     /// A value sent with the query (extension QueryBody): encoding, then payload.
@@ -482,14 +448,13 @@ impl<'a> Query<'a> {
     }
 }
 
-/// REPLY: one answer to a query.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reply<'a> {
     pub consolidation: Option<Consolidation>,
     pub body: PushBody<'a>,
 }
 
-/// ERR: an error answer to a query; the payload is the application's.
+/// Error answer to a query. The payload is the application's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrBody<'a> {
     pub encoding: Option<Encoding<'a>>,
@@ -497,7 +462,6 @@ pub struct ErrBody<'a> {
     pub payload: &'a [u8],
 }
 
-/// What a RESPONSE carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResponseBody<'a> {
     Reply(Reply<'a>),
@@ -561,9 +525,6 @@ impl<'a> ResponseBody<'a> {
     }
 }
 
-// ---- network messages ----------------------------------------------------------
-
-/// PUSH (0x1D): a PUT or DEL on a key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Push<'a> {
     pub key: WireExpr<'a>,
@@ -573,8 +534,7 @@ pub struct Push<'a> {
     pub body: PushBody<'a>,
 }
 
-/// REQUEST (0x1C): a query. `id` is chosen by the sender and returned in every
-/// RESPONSE and in the RESPONSE_FINAL.
+/// `id` is chosen by the sender and returned in every RESPONSE and in the RESPONSE_FINAL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request<'a> {
     pub id: u32,
@@ -583,14 +543,14 @@ pub struct Request<'a> {
     pub timestamp: Option<Timestamp>,
     pub node_id: Option<u16>,
     pub target: Option<QueryTarget>,
-    /// The most RESPONSEs wanted (extension Budget, non-zero).
+    /// Most RESPONSEs wanted (extension Budget, non-zero).
     pub budget: Option<u32>,
     /// Milliseconds (extension Timeout).
     pub timeout_ms: Option<u64>,
     pub query: Query<'a>,
 }
 
-/// RESPONSE (0x1B): a REPLY or ERR for the request `id`.
+/// A REPLY or ERR for the request `id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Response<'a> {
     pub id: u32,
@@ -601,7 +561,7 @@ pub struct Response<'a> {
     pub body: ResponseBody<'a>,
 }
 
-/// RESPONSE_FINAL (0x1A): no more responses for the request `id` from this source.
+/// No more responses for the request `id` from this source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResponseFinal {
     pub id: u32,
@@ -609,27 +569,23 @@ pub struct ResponseFinal {
     pub timestamp: Option<Timestamp>,
 }
 
-/// What a DECLARE declares (or undeclares).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Declaration<'a> {
-    /// Define `id` (u16) as shorthand for a key; later keys name it as their scope.
+    /// `id` (u16) is shorthand for a key. Later keys name it as their scope.
     KeyExpr { id: u16, key: WireExpr<'a> },
     UndeclareKeyExpr { id: u16 },
     Subscriber { id: u32, key: WireExpr<'a> },
-    /// `key`: the extension WireExpr, which tells the receiver what the id stood for.
+    /// `key` is the extension WireExpr, which tells the receiver what the id stood for.
     UndeclareSubscriber { id: u32, key: Option<WireExpr<'a>> },
-    /// `complete`: answers every key it declares, not a part of them; `distance`:
-    /// hops away.
+    /// `complete`: answers every key it declares, not a part of them. `distance` is hops away.
     Queryable { id: u32, key: WireExpr<'a>, complete: bool, distance: u16 },
     UndeclareQueryable { id: u32, key: Option<WireExpr<'a>> },
-    /// A liveliness token.
     Token { id: u32, key: WireExpr<'a> },
     UndeclareToken { id: u32, key: Option<WireExpr<'a>> },
-    /// The end of the current declarations an INTEREST asked for.
+    /// End of the current declarations an INTEREST asked for.
     Final,
 }
 
-/// DECLARE (0x1E).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declare<'a> {
     /// The INTEREST this answers (flag I).
@@ -640,7 +596,7 @@ pub struct Declare<'a> {
     pub body: Declaration<'a>,
 }
 
-/// What an INTEREST asks for (bits 6..5 of its header).
+/// Bits 6..5 of the INTEREST header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InterestMode {
     /// End a previous Future or CurrentFuture interest with the same id.
@@ -649,11 +605,10 @@ pub enum InterestMode {
     Current = 1,
     /// The declarations from now on.
     Future = 2,
-    /// Both.
     CurrentFuture = 3,
 }
 
-/// The options byte of an INTEREST that is not Final.
+/// Options byte of an INTEREST that is not Final.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InterestOptions<'a> {
     pub keyexprs: bool,
@@ -666,7 +621,6 @@ pub struct InterestOptions<'a> {
     pub key: Option<WireExpr<'a>>,
 }
 
-/// INTEREST (0x19).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interest<'a> {
     pub id: u32,
@@ -678,7 +632,6 @@ pub struct Interest<'a> {
     pub node_id: Option<u16>,
 }
 
-/// One network message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetworkMsg<'a> {
     Push(Push<'a>),
@@ -716,7 +669,6 @@ impl<'a> Declaration<'a> {
                 Ok(())
             }
         };
-        // Undeclarations: an id, and the extension that says what it stood for.
         let undeclare = |r: &mut Reader<'a>| -> Result<Option<WireExpr<'a>>> {
             let mut key = None;
             if z {
@@ -852,7 +804,6 @@ impl<'a> Declaration<'a> {
 }
 
 impl<'a> NetworkMsg<'a> {
-    /// Decode one message from the front of `r`.
     pub fn decode(r: &mut Reader<'a>) -> Result<NetworkMsg<'a>> {
         let h = r.u8()?;
         let z = h & Z != 0;
@@ -991,7 +942,6 @@ impl<'a> NetworkMsg<'a> {
         }
     }
 
-    /// Append the message to `w`.
     pub fn encode(&self, w: &mut Writer) -> Result<()> {
         let hp = w.pos();
         let mut x = ExtWriter::new(hp);

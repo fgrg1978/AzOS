@@ -1,36 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for the file layer's half of a file `mmap` (front mmap-file,
-//! storage L11 part B): `azos_fs::page_source` (`crates/fs/src/pagecache.rs`,
-//! the REAL source, with `vfs::fd_file_backing`), which turns an open
-//! descriptor into the page cache's name for its file.
-//!
-//! What the rows pin: two opens of one file name ONE cache source (same key,
-//! same backing value: the cache registry finds one object for both), two files
-//! name two; a descriptor opened for writing is writable for a shared mapping
-//! and a read-only one is not; a file the cache does not serve (a device),
-//! a closed descriptor and an out-of-range one have no source; the size is the
-//! file's now; and the source drives the real `fill_page` / `write_back_page`
-//! over the real backends, a private copy never writing (the cache only writes
-//! back what a shared mapping made dirty).
-//!
-//! Canaries (by hand; discriminates / does not / did not compile):
-//! * `page_source` building the key from anything but the inode's own bytes:
-//!   `two_opens_of_a_file_name_one_source` and the FAT32 row red.
-//! * `backing_of` making a new value per call: the same two rows red (backing
-//!   identity).
-//! * `writable` not following the descriptor's mode: `a_read_only_open_is_not_writable`
-//!   and the FAT32 row red.
-//! * Do not discriminate: the `streaming` test in `page_source` (every backend
-//!   this tree mounts streams, so no host row reaches the refusal); `!b.ro_stream`
-//!   (a read-only stream has no write permission anyway); the inode-type and
-//!   in-use tests of `fd_file_backing` (a device and a closed descriptor are
-//!   refused by `backing_of` or an empty slot first: the refusal rows below
-//!   pin the answer, not the line); the pool's ninth
-//!   filesystem (`MAX_MOUNTS` is 4: unreachable).
-//!
-//! Wired into the suite by `mod mmap_file;` in `src/lib.rs`.
-
+//! Two opens of one file share one page-cache source. The open's mode decides `writable`.
 #![cfg(test)]
 
 use super::pagecache::PageSource;
@@ -42,13 +12,11 @@ fn bytes(len: usize) -> Vec<u8> {
     (0..len).map(|p| (p % 251 + 1) as u8).collect()
 }
 
-/// A blank FAT32 volume mounted at `/fat` (the one mount this suite always has;
-/// a mount of its own would use up a slot the other suites count on).
+/// A blank FAT32 volume at `/fat`. Another mount would take a slot other suites count on.
 fn volume() {
     super::vfs_open_close::fresh_volume();
 }
 
-/// Create `name` beneath `root` holding `data`, and leave it closed.
 fn make(root: &[u8], name: &[u8], data: &[u8]) {
     let mut t = vfs::ScratchFds::new();
     let fd = vfs::vfs_open_at(&mut t, root, name, O_CREAT | O_RDWR);
@@ -117,8 +85,6 @@ fn a_fat32_file_has_a_source_and_a_read_only_stream_is_not_writable() {
     assert_eq!((a.size, b.size), (3 * 512 + 7, 3 * 512 + 7));
     assert!(a.writable && !b.writable);
 
-    // The source is what the cache fills from and writes back to: the real
-    // backend through the real seam, at a page offset.
     let want = bytes(3 * 512 + 7);
     let mut page = vec![0u8; 512];
     fill_page(a.backing, &a.key, 512, a.size, &mut page).unwrap();
@@ -127,7 +93,6 @@ fn a_fat32_file_has_a_source_and_a_read_only_stream_is_not_writable() {
     fill_page(a.backing, &a.key, 3 * 512, a.size, &mut last).unwrap();
     assert_eq!(&last[..7], &want[3 * 512..]);
     assert!(last[7..].iter().all(|&p| p == 0));
-    // A write-back of the straddling page does not lengthen the file.
     let mut edit = last.clone();
     edit[0] ^= 0x5A;
     write_back_page(a.backing, &a.key, 3 * 512, a.size, &edit).unwrap();
@@ -143,11 +108,9 @@ fn what_is_not_a_backend_file_has_no_source() {
     let _g = serial();
     volume();
     let mut t = vfs::ScratchFds::new();
-    // A tmpfs file is a file the cache can serve.
     let file = vfs::vfs_open_at(&mut t, b"/", b"mmap_root", O_CREAT | O_RDWR);
     assert!(file >= 0);
     assert!(page_source_of(&t, file).is_some(), "a root file is page-cached");
-    // A directory cannot be opened, a closed descriptor, and the ends of the table.
     assert!(vfs::vfs_open_at(&mut t, b"/", b"tmp", O_RDONLY) < 0);
     assert!(page_source_of(&t, -1).is_none());
     assert!(page_source_of(&t, 1_000_000).is_none());

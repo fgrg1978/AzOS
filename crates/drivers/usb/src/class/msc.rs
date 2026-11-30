@@ -1,21 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Mass-storage: a SCSI-transparent Bulk-Only disk (class 8 / subclass 6 / protocol 0x50).
-//! SCSI is `azos_scsi`. The block adapter wraps one [`Msc`]; the `usb` task calls [`Msc::service`].
-//!
-//! Bulk-Only is CBW, optional data, CSW, then the next command. [`Msc::take`] is `Busy` while one
-//! is held. One transfer per pipe.
-//!
-//! BBB §6.6–§6.7: a stalled data stage is cleared and the CSW read; a stalled CSW is retried once;
-//! status 1 does REQUEST SENSE. UNIT ATTENTION is retried once, except a medium change (28h / 3Ah,
-//! `USB_MSC_MEDIUM_CHANGE`), which forgets the capacity and re-identifies. Anything else, a bad CSW,
-//! a phase error, or `USB_MSC_TIMEOUT_MS` is Reset Recovery (§5.3.4): reopen the bulk pipes (a transfer
-//! the device never finished must not keep writing the staging buffer), Mass Storage Reset, CLEAR_FEATURE
-//! on both endpoints, then the CBW again. One recovery per command; a second or a failed recovery fails
-//! the disk and leaks the staging buffer until unplug. Identification does not recover.
-//!
-//! FUA is WRITE(10) plus SYNCHRONIZE CACHE(10). INVALID OPCODE on the cache command means no cache.
-//! One disk, LUN 0, 512-byte blocks, READ CAPACITY(10) (to 2 TiB). UAS (0x62) is declined.
+//! SCSI-transparent Bulk-Only (class 8 / subclass 6 / protocol 0x50): CBW, optional data, CSW. One disk, LUN 0, 512-byte blocks, READ CAPACITY(10) to 2 TiB. UAS (0x62) is declined.
+//! BBB §6.6–§6.7 and Reset Recovery §5.3.4, once per command. A second or a failed recovery fails the disk and leaks the staging buffer until unplug. Identification does not recover. Medium change (28h / 3Ah, `USB_MSC_MEDIUM_CHANGE`) re-identifies. FUA is WRITE(10) plus SYNCHRONIZE CACHE(10).
 
 use azos_devif::outcome::{BAD_ARGUMENT, BUSY, OK, UNSUPPORTED};
 use azos_devif::Out;
@@ -53,7 +39,6 @@ const DATA_OFF: usize = PAGE;
 const _: () = assert!(CBW_TOTAL_LEN <= CSW_OFF - CBW_OFF && CSW_TOTAL_LEN <= SMALL_OFF - CSW_OFF);
 const _: () = assert!(INQUIRY_LEN <= SMALL_LEN && SENSE_LEN <= SMALL_LEN && READ_CAPACITY_10_LEN <= SMALL_LEN);
 
-/// What the block layer is told about a finished command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoStatus {
     Ok,
@@ -63,7 +48,6 @@ pub enum IoStatus {
     Io,
 }
 
-/// The answer of [`Msc::take`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Take {
     /// The command slot is the caller's: `start_*` it or `release` it.
@@ -74,7 +58,6 @@ pub enum Take {
     Dead,
 }
 
-/// What the disk is, once it is ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
     pub sectors: u64,
@@ -82,7 +65,6 @@ pub struct Caps {
     pub max_sectors: u32,
 }
 
-/// Why a disk is failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fail {
     /// The device is not a block device (INQUIRY said a CD-ROM, a tape ...).
@@ -91,7 +73,6 @@ pub enum Fail {
     NoEndpoints,
     /// The core refused a pipe.
     Pipe,
-    /// No DMA memory for the staging buffer.
     NoMemory,
     /// The unit did not become ready in time, or said so for good.
     NotReady,
@@ -101,14 +82,11 @@ pub enum Fail {
     Transport,
     /// A command did not finish in `USB_MSC_TIMEOUT_MS`.
     Timeout,
-    /// The device was unplugged.
     Gone,
 }
 
-/// Where the driver is in the life of one device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-    /// No device.
     Idle,
     /// A device was claimed; the `usb` task opens its pipes next.
     Claimed,
@@ -130,11 +108,9 @@ pub const fn state_code(s: State) -> u8 {
     }
 }
 
-/// What changed since the last look: [`state_code`] then, the state now, and whether the medium-change count moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Look {
     Nothing,
-    /// The unit became ready.
     Ready,
     /// A disk that was usable is not. An unplug, a hard failure, or a medium change that re-identifies all end it.
     Gone,
@@ -142,7 +118,7 @@ pub enum Look {
     Swapped,
 }
 
-/// See [`Look`]. An unplug often lands on `Idle` in the same turn: any state but idle was a disk.
+/// An unplug often lands on `Idle` in the same turn: any state but idle was a disk.
 pub const fn look(was: u8, now: State, medium_moved: bool) -> Look {
     let code = state_code(now);
     if was == code {
@@ -192,7 +168,6 @@ impl Phase {
     }
 }
 
-/// What a running command is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Inquiry,
@@ -210,7 +185,6 @@ enum Step {
     Recover,
 }
 
-/// The data stage of a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Data {
     None,
@@ -227,7 +201,6 @@ impl Data {
     }
 }
 
-/// One command on the wire.
 #[derive(Clone, Copy)]
 struct Run {
     step: Step,
@@ -237,15 +210,12 @@ struct Run {
     tag: u32,
     phase: Phase,
     deadline_us: u64,
-    /// Bytes the data stage moved.
     actual: u32,
-    /// The data stage stalled.
     stalled: bool,
     /// The CSW was already re-read once after a stall.
     csw_retried: bool,
 }
 
-/// What the block layer asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IoKind {
     Read,
@@ -272,14 +242,12 @@ enum Slot {
     Free,
     /// Granted by [`Msc::take`], not started.
     Taken,
-    /// Started; in the device.
     Running,
     Finished(IoStatus),
     /// [`Msc::reap`] reported it; the caller copies the data out and releases.
     Reported,
 }
 
-/// The pipes of a claim.
 struct Pipes<'q> {
     ctl: PipeEnd<'q>,
     bin: PipeEnd<'q>,
@@ -372,12 +340,10 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.state
     }
 
-    /// The identity of the unit, once INQUIRY answered.
     pub fn identity(&self) -> Option<Identity> {
         self.ident
     }
 
-    /// Interfaces of protocol 0x62 (UAS) declined so far.
     pub fn uas_declined(&self) -> u32 {
         self.uas_declined
     }
@@ -387,7 +353,6 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.busy_declined
     }
 
-    /// Reset Recoveries that brought the disk back.
     pub fn recoveries(&self) -> u32 {
         self.recoveries
     }
@@ -403,8 +368,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         if wanted && !self.gone { self.claim } else { None }
     }
 
-    /// The claim whose port is owed a strike: the unit failed its transport,
-    /// timed out or never became ready, and the driver gave up on it.
+    /// The claim owed a strike: transport failed, it timed out, or it never became ready, and the driver gave up.
     pub fn strike_owed(&mut self) -> Option<Claim> {
         self.owed.take()
     }
@@ -503,13 +467,11 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         }
     }
 
-    /// The disk's size, once it is ready.
     pub fn caps(&self) -> Option<Caps> {
         self.caps
     }
 
-    /// Medium changes reported since the device was claimed (see
-    /// `USB_MSC_MEDIUM_CHANGE`).
+    /// Medium changes reported since the device was claimed (`USB_MSC_MEDIUM_CHANGE`).
     pub fn medium_gen(&self) -> u32 {
         self.medium_gen
     }
@@ -519,7 +481,6 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.medium_change = on;
     }
 
-    /// Take the command slot.
     pub fn take(&mut self) -> Take {
         match self.state {
             State::Ready => {
@@ -596,7 +557,6 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         }
     }
 
-    /// Copy `dst.len()` bytes of a finished read, from byte `off` of its data.
     pub fn copy_out(&self, off: usize, dst: &mut [u8]) {
         let Some(buf) = self.buf.as_ref() else { return };
         if off.checked_add(dst.len()).is_some_and(|e| e <= STAGE_BYTES) {
@@ -604,13 +564,11 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         }
     }
 
-    /// The slot is free again.
     pub fn release(&mut self) {
         self.slot = Slot::Free;
         self.io = None;
     }
 
-    /// Take completions, start the next stage, fail a deadline, and clean up an unplug.
     pub fn service(&mut self) {
         if self.gone {
             self.cleanup();
@@ -730,7 +688,6 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.submit_phase();
     }
 
-    /// A valid CSW for `run`.
     fn csw(&mut self, run: Run, csw: Csw) {
         self.run = None;
         match csw.status {
@@ -769,7 +726,6 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
                 if now > self.ready_by_us || !s.is_some_and(|s| s.is_not_ready() || s.is_unit_attention()) {
                     return self.fail(Fail::NotReady);
                 }
-                // Try again in a little while.
                 self.next_try_us = now + READY_RETRY_US;
             }
             (Step::Capacity, Outcome::Good) => {
@@ -815,15 +771,13 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
                 });
             }
             (Step::SyncAfterWrite, Outcome::Good) => self.finish_io(IoStatus::Ok),
-            // A device with no cache answers INVALID OPCODE: its writes were
-            // durable when they completed.
+            // A device with no cache answers INVALID OPCODE: its writes were durable when they completed.
             (Step::SyncAfterWrite, _) => self.begin(Step::SenseAfterIo, Cdb::request_sense(SENSE_LEN as u8), Data::In { off: SMALL_OFF, len: SENSE_LEN as u32 }),
             // Its control requests complete in `complete`, not with a CSW.
             (Step::Recover, _) => {}
         }
     }
 
-    /// The block layer's command finished a stage that went well.
     fn io_next(&mut self) {
         let Some(io) = self.io else { return };
         if let IoKind::Write { fua: true } = io.kind {
@@ -834,8 +788,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.finish_io(IoStatus::Ok);
     }
 
-    /// The medium is not the one the geometry came from. The command fails, capacity is forgotten, and the unit
-    /// is identified again: no disk until READ CAPACITY of the new medium.
+    /// The medium is not the one the geometry came from. The command fails, capacity is forgotten, and the unit is identified again: no disk until READ CAPACITY of the new medium.
     fn medium_changed(&mut self) {
         self.medium_gen = self.medium_gen.wrapping_add(1);
         self.caps = None;
@@ -868,7 +821,6 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.begin(Step::Inquiry, Cdb::inquiry(INQUIRY_LEN as u8), Data::In { off: SMALL_OFF, len: INQUIRY_LEN as u32 });
     }
 
-    /// Put a command on the wire: its CBW first.
     fn begin(&mut self, step: Step, cdb: Cdb, data: Data) {
         self.next_tag = self.next_tag.wrapping_add(1);
         self.run = Some(Run {
@@ -919,7 +871,6 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.submit_phase();
     }
 
-    /// The device answered the whole recovery: start the command again.
     fn recovered(&mut self) {
         self.run = None;
         self.recoveries += 1;
@@ -930,7 +881,6 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         run.tag << 4 | phase.code()
     }
 
-    /// Submit the transfer of the current phase.
     fn submit_phase(&mut self) {
         let (Some(run), Some(buf)) = (self.run, self.buf.as_ref()) else { return };
         let Some(p) = self.pipes.as_mut() else { return };
@@ -981,7 +931,6 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         }
     }
 
-    /// The sense a REQUEST SENSE that finished with `out` returned.
     fn sense(&self, out: Outcome) -> Option<Sense> {
         if out != Outcome::Good {
             return None;
@@ -1011,7 +960,6 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         }
     }
 
-    /// The device is gone and the pipes are released: drain, drop the ring ends and the memory, forget the unit.
     fn cleanup(&mut self) {
         if let Some(mut p) = self.pipes.take() {
             for e in [&mut p.ctl, &mut p.bin, &mut p.bout] {

@@ -1,32 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What the bridge serves: the interfaces it knows (the catalog), the
-//! endpoints its row lets it call, and the MCP tools that follow from the two.
-//!
-//! The endpoints are those of the bridge's view of the topology (`MemObj
-//! inspect.mcp`, `endpoints/<name>/index`) that this task holds the call right
-//! **and** the lend right on (`WRITE` + `DUP` + `TRANSFER`, the topology's
-//! `transfer = true`), checked against its own table: the authority the
-//! bridge's row grants is what opens them, not the name of the image. A name
-//! the catalog does not know is skipped, so the result only ever has less in
-//! it than the row holds.
-//!
-//! # From an interface to tools
-//!
-//! The IDL is self-describing: an interface carries its id, its level and an
-//! op table ([`OpInfo`]) that says how many words each request and reply has and
-//! how the op is delivered. The bridge adds no schema of its own. Every op of an
-//! exported interface that
-//!
-//! * declares how it is delivered (`#[idempotent]`, `#[at_most_once]` or
-//!   `#[once_only]`; an op that declares nothing is not carried by a transport
-//!   that can lose a message, and this is one),
-//! * takes no capability (a capability cannot cross a JSON string), and
-//! * has a number the warrant's op mask can name ([`OP_MASK_BITS`])
-//!
-//! is the tool `<interface>.<op>`. Its arguments are one non-negative integer
-//! per request word after the header, the interface's own wire form. The tool of
-//! a [`proposed`] op does not run it, it proposes it ([`crate::bridge`]).
+//! The interfaces the bridge knows, the endpoints its row lets it call, and the MCP tools that follow.
+//! A name the catalog does not know is skipped, so the result only ever has less in it than the row holds.
 
 use alloc::format;
 use alloc::string::String;
@@ -35,8 +10,7 @@ use azos_idl::{OpInfo, MSG_WORDS_MAX};
 use azos_mcp::json::Value;
 use azos_mcp::mcp::Tool;
 
-/// An interface the bridge can front: the endpoint name a row uses for it, its
-/// id and level (the request header word) and its op table.
+/// An interface the bridge can front. `id` and `level` are the request header word.
 #[derive(Clone, Copy, Debug)]
 pub struct Iface {
     pub name: &'static str,
@@ -46,7 +20,6 @@ pub struct Iface {
 }
 
 impl Iface {
-    /// The op called `name`.
     pub fn op(&self, name: &str) -> Option<&'static OpInfo> {
         self.ops.iter().find(|o| o.name == name)
     }
@@ -63,23 +36,19 @@ pub struct Export {
 /// The endpoints the bridge may call, matched to the catalog.
 #[derive(Debug, Default)]
 pub struct View {
-    /// The pool index of the call and lend capability on `endpoint.decisions`
-    /// (the receipts come from it), whether or not the catalog fronts it.
+    /// Pool index of the call and lend capability on `endpoint.decisions` (the receipts come from it), whether or not the catalog fronts it.
     pub decisions: Option<u32>,
     pub exports: Vec<Export>,
-    /// Endpoints skipped: an interface the catalog does not know, or past
-    /// [`EXPORTS_MAX`].
+    /// Endpoints skipped: an interface the catalog does not know, or past [`EXPORTS_MAX`].
     pub skipped: u32,
 }
 
 /// Exports one view may list (the topology's endpoint pool is smaller).
 pub const EXPORTS_MAX: usize = 16;
 
-/// The op numbers a warrant's `OP_MASK` can name: bit `n` of the 64-bit mask is
-/// op number `n` (the ops of an interface count from 1).
+/// Op numbers a warrant's `OP_MASK` can name: bit `n` of the 64-bit mask is op number `n` (ops of an interface count from 1).
 pub const OP_MASK_BITS: u16 = 63;
 
-/// Match the endpoints the bridge holds (name, pool index) to `catalog`.
 pub fn view_of<'n>(held: impl IntoIterator<Item = (&'n str, u32)>, catalog: &'static [Iface]) -> View {
     let mut v = View::default();
     for (name, index) in held {
@@ -89,8 +58,7 @@ pub fn view_of<'n>(held: impl IntoIterator<Item = (&'n str, u32)>, catalog: &'st
         match catalog.iter().find(|i| i.name == name) {
             Some(iface) if v.exports.len() < EXPORTS_MAX => v.exports.push(Export { iface, endpoint: index }),
             Some(_) => v.skipped += 1,
-            // An endpoint of an interface the bridge cannot describe: its
-            // row grant is not an invitation.
+            // An endpoint of an interface the bridge cannot describe: the row grant is not an invitation.
             None => {
                 if name != "decisions" {
                     v.skipped += 1;
@@ -101,7 +69,7 @@ pub fn view_of<'n>(held: impl IntoIterator<Item = (&'n str, u32)>, catalog: &'st
     v
 }
 
-/// Is `op` one the bridge turns into a tool?
+/// An undeclared delivery is not carried on a transport that can lose a message, and a capability cannot cross a JSON string.
 pub fn exposed(op: &OpInfo) -> bool {
     op.delivery().is_some()
         && op.req_caps == 0
@@ -111,8 +79,7 @@ pub fn exposed(op: &OpInfo) -> bool {
         && op.served()
 }
 
-/// Irreversible, or physical and not toward the safe state; an op that
-/// declares no effect class keeps the `#[once_only]` rule.
+/// Irreversible, or physical and not toward the safe state. An op that declares no effect class keeps the `#[once_only]` rule.
 pub fn proposed(op: &OpInfo) -> bool {
     if cfg!(feature = "proposed-once-only-canary") {
         return op.once_only();
@@ -123,12 +90,10 @@ pub fn proposed(op: &OpInfo) -> bool {
     }
 }
 
-/// The tool name of an op: `<interface>.<op>`.
 pub fn tool_name(iface: &Iface, op: &OpInfo) -> String {
     format!("{}.{}", iface.name, op.name)
 }
 
-/// The export and op a tool name names.
 pub fn find<'a>(exports: &'a [Export], name: &str) -> Option<(&'a Export, &'static OpInfo)> {
     let (iface, op) = name.split_once('.')?;
     let e = exports.iter().find(|e| e.iface.name == iface)?;
@@ -161,7 +126,7 @@ fn on_failure_word(op: &OpInfo) -> Option<&'static str> {
     })
 }
 
-/// The MCP tool of one op, built from its row of the op table and nothing else.
+/// The MCP tool of one op, from its row of the op table and nothing else.
 pub fn mcp_tool(iface: &Iface, op: &OpInfo) -> Value {
     let n = op.req_words as usize - 1;
     let mut text = format!(
@@ -227,23 +192,18 @@ pub fn mcp_tool(iface: &Iface, op: &OpInfo) -> Value {
     v
 }
 
-/// The id of the control interface the human's warrant is for: ASCII "MCPC".
-/// It is not an endpoint; it names the confirm step in a token.
+/// Id of the control interface the human's warrant is for: ASCII "MCPC".
+/// It is not an endpoint. It names the confirm step in a token.
 pub const CONTROL_ID: u32 = 0x4D43_5043;
-/// The op of the control interface a human warrant must name: confirm a proposal.
+/// Op of the control interface a human warrant must name: confirm a proposal.
 pub const CONFIRM_OP: u16 = 1;
-/// The op of the control interface an operator's warrant must name: grant warrants.
+/// Op of the control interface an operator's warrant must name: grant warrants.
 pub const GRANT_OP: u16 = 2;
-/// The tool a human confirms a proposal with.
 pub const TOOL_CONFIRM: &str = "azos.confirm";
-/// The tool that runs a confirmed proposal.
 pub const TOOL_COMMIT: &str = "azos.commit";
-/// The tool an operator issues an agent's warrant with.
 pub const TOOL_GRANT_AGENT: &str = "azos.grant_agent";
-/// The tool an operator issues a human's one-shot confirmation warrant with.
 pub const TOOL_GRANT_CONFIRM: &str = "azos.grant_confirm";
 
-/// A JSON Schema of type `object` with these properties and required names.
 fn object_schema(props: Vec<(&str, Value)>, required: &[&str]) -> Value {
     let mut m = alloc::vec![
         (String::from("type"), Value::str("object")),
@@ -272,8 +232,7 @@ fn integer(what: &str, min: i64) -> Value {
     Value::object([("type", Value::str("integer")), ("minimum", Value::Int(min)), ("description", Value::str(what))])
 }
 
-/// The tools of the control interface: the grants, and with an irreversible op
-/// exported the two steps after a proposal.
+/// Grant tools, plus confirm and commit when an irreversible op is exported.
 pub fn control_tools(irreversible: bool) -> Vec<Value> {
     let proposal = || integer("The proposal id the propose step returned.", 1);
     let digest = Value::object([

@@ -1,59 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Terminal object's server side: the interface's implementation over a
-//! [`Discipline`] and a [`Console`].
-//!
-//! Request-driven, because the ABI's accept blocks and a single task cannot
-//! wait on an endpoint and on the UART at once: `main.rs` sits in accept, and
-//! every op is either immediate or, for [`Terminal::read_event`], runs the
-//! console wait itself inside the call. Bytes typed between two calls wait in
-//! the kernel's RX ring; the one client calls again at once, and while a job
-//! runs it calls [`Terminal::read_event`] with a short timeout, so the
-//! interrupt key is read within that timeout. That is coherent for ONE client,
-//! which is all this serves.
-//!
-//! The input event ring (keys with no byte, the mouse; `input.rs`) is drained
-//! inside the same call. The console wait is also the wait for the ring: the
-//! server announces on the ring's consumer flag before it sleeps in the
-//! console wait, the input drivers nudge that wait when they publish into a
-//! ring whose consumer announced (`LOG_CONSOLE_WAIT` then returns 0 bytes
-//! early), and the ring is looked at again. No timer: an idle prompt sleeps
-//! until a byte, an event or the caller's deadline. (While the console's
-//! input is lent to a Linux job the wait is a timer-only one, so events are
-//! acted on at the caller's next call.)
-//!
-//! # The login gate
-//!
-//! With users enrolled ([`Gate::state`] is not `OPEN`) the server also owns the
-//! way in. Without a session it serves nobody and waits for the
-//! secure-attention key ([`Service::locked_loop`]); with one, the key is looked
-//! for in everything it reads (the keyboard chord in the input ring, the serial
-//! byte in the console bytes) and, when it comes, the session is ended and the
-//! secure prompt takes the input ([`Service::secure_prompt`]): the shell
-//! reads none of it, whatever it was in the middle of. The prompt asks for the
-//! user name and the passphrase, makes the credential and calls the login
-//! service ([`Gate::login`]); the kernel verifies it and the service starts the
-//! user's shell. Nothing typed at the prompt reaches the line discipline, and
-//! the passphrase is wiped when the credential is made. Without a gate every
-//! path below is skipped and the server is what it was.
-//!
-//! # A job's own terminal
-//!
-//! [`Terminal::lend_job`] mints a call capability badged with the job's id
-//! ([`Console::mint_job`]); the client hands it to the job at spawn. Every
-//! request is served through [`serve`], which takes the caller from the badge
-//! the kernel stamped: 0 is the client (it may call everything), the lent job
-//! may call [`JOB_OPS`] while it has the focus, anyone else nothing. While the
-//! job reads, the input is its ([`Discipline::step_job`]); an interrupt key
-//! typed while the terminal is cooked is the client's, and the job's read gives
-//! way to the client's (it returns a timeout) so the client hears it at once.
-//! In raw mode the key is a byte of the job's. When the focus leaves the job the
-//! lend ends: the capability is revoked wherever it sits
-//! ([`Console::revoke_job`]) and the mode and echo the client had come back.
-//!
-//! Pure given a [`Console`] and a [`Gate`]: `tests/host/term-tests` pulls this
-//! file in with `#[path]` and drives it through the generated client stub over
-//! a loopback.
+//! The Terminal server for one client. Accept blocks, so [`Terminal::read_event`] waits on the console inside the call.
+//! With a login gate, the secure-attention key ends the session before the prompt is drawn. Badge 0 is the client. A lent job may call [`JOB_OPS`] only while it has the focus.
 
 use crate::disc::{Discipline, Event as DEvent};
 use crate::input::Input;
@@ -66,61 +14,45 @@ use azos_term::{
     TerminalIdl, CHUNK_BYTES, JOB_OPS, JOB_WAIT_MAX_MS, LENT_JOB_RIGHTS, PROMPT_MAX, PROMPT_WORDS, WAIT_FOREVER,
 };
 
-/// The console as the server sees it: the kernel's RX owner side.
+/// The kernel's RX owner side of the console.
 pub trait Console {
-    /// Read at most `buf.len()` typed bytes, waiting up to `timeout_ns`
-    /// (`None`: until some arrive). The count read, 0 on timeout, negative if
-    /// the console cannot be read.
+    /// At most `buf.len()` typed bytes, waiting up to `timeout_ns` (`None`: until some arrive).
+    /// The count read, 0 on timeout, negative if the console cannot be read.
     fn read(&mut self, buf: &mut [u8], timeout_ns: Option<u64>) -> isize;
-    /// Write to the console.
     fn write(&mut self, b: &[u8]);
-    /// Monotonic time, nanoseconds (the double-click clock and the wait
-    /// deadlines). No system call: the vDSO page.
+    /// Monotonic nanoseconds for the double-click clock and wait deadlines. No system call: the vDSO page.
     fn now_ns(&self) -> u64;
-    /// Ask the renderer to draw the overlay the screen region now holds (a
-    /// byte the console draws nothing for).
+    /// Ask the renderer to draw the overlay. The byte itself is not drawn.
     fn refresh(&mut self);
-    /// Mint a call capability on the terminal's endpoint badged `job`, from
-    /// the server's own: its handle, or `None`.
+    /// A call capability on the terminal endpoint, badged `job`, minted from the server's own. Its handle, or `None`.
     fn mint_job(&mut self, job: u32) -> Option<u32>;
-    /// Revoke the capability [`Console::mint_job`] made, and what was
-    /// derived or lent from it, wherever it sits.
+    /// Revoke what [`Console::mint_job`] made, and anything derived or lent from it, wherever it sits.
     fn revoke_job(&mut self, handle: u32);
 }
 
-/// What the terminal server asks of the login service.
 pub trait Gate {
-    /// [`state::OPEN`] (nobody is enrolled: no gate), [`state::LOCKED`] or
-    /// [`state::SESSION`]. A service that cannot be reached is `LOCKED`; it is
-    /// asked only on a gated console (the call right on it is minted for none
-    /// other: `azos_topology::builder::login_call_withheld`).
+    /// [`state::OPEN`] (nobody enrolled), [`state::LOCKED`], or [`state::SESSION`]. A service that cannot be reached is `LOCKED`.
+    /// Asked only on a gated console (the call right is minted for none other: `azos_topology::builder::login_call_withheld`).
     fn state(&mut self) -> u32;
-    /// Log `user` in with `credential`: a [`status`].
     fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS]) -> u32;
-    /// End the session: the shell and everything beneath it stop. `true` only
-    /// when the service says none is left (`ended::OK`); a shell that
-    /// survived, or a service that cannot be asked, is `false`: the prompt is
-    /// not drawn while something of the last user's may still run.
+    /// Stop the shell and everything beneath it. `true` only when the service says none is left (`ended::OK`).
+    /// A shell that survived, or a service that cannot be asked, is `false`: the prompt is not drawn while something of the last user may still run.
     fn end(&mut self) -> bool;
 }
 
-/// What looking up the call right on the login service came to (by the
-/// endpoint it names, `CAP_INFO_ENDPOINT`).
+/// Lookup of the call right on the login service, by the endpoint it names (`CAP_INFO_ENDPOINT`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginRight {
     /// Held: the console is gated, ask the service.
     Held(u32),
-    /// The row grants none (the kernel withholds it where nobody is enrolled):
-    /// no gate.
+    /// The row grants none (withheld where nobody is enrolled). No gate.
     NotGranted,
-    /// The row grants one and it is not held: the console is gated and the
-    /// service cannot be asked, so nobody is let in.
+    /// Granted and not held. The console is gated, the service cannot be asked, and nobody is let in.
     Missing,
 }
 
 impl LoginRight {
-    /// From the lookup's answer: a handle, `NotFound` (none granted), or
-    /// anything else (granted and not held, or the lookup failed).
+    /// A positive handle is held. `NotFound` means none was granted. Anything else was granted and is not held, or the lookup failed.
     pub fn of(rc: isize) -> Self {
         if rc > 0 {
             LoginRight::Held(rc as u32)
@@ -132,9 +64,6 @@ impl LoginRight {
     }
 }
 
-/// Where the gate is, given the login right: no right granted, `OPEN`; one
-/// granted and missing, `LOCKED` without a question; held, what `ask` gets
-/// from the service, `LOCKED` when it does not answer.
 pub fn gate_state(right: LoginRight, ask: impl FnOnce(u32) -> Option<u32>) -> u32 {
     match right {
         LoginRight::NotGranted => state::OPEN,
@@ -158,18 +87,16 @@ impl Gate for NoGate {
     }
 }
 
-/// Where the server is in the login gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// No gate: the shell is served as it always was.
+    /// No gate: the shell is served.
     Open,
-    /// Gated and nobody is logged in: nothing is served.
+    /// Gated, nobody logged in. Nothing is served.
     Locked,
-    /// Gated and a user's shell is the client.
+    /// Gated, and a user's shell is the client.
     Session,
 }
 
-/// The terminal input as the input consumer's sink: the line discipline.
 struct Typed<'a> {
     d: &'a mut Discipline,
     attention: &'a mut bool,
@@ -180,9 +107,7 @@ impl Sink for Typed<'_> {
         self.d.push(bytes);
     }
 
-    /// A mouse report is for the client's own input. While a job has the
-    /// focus nothing reads it, and held it would be replayed into the line
-    /// editor when the job ends.
+    /// A mouse report is the client's. While a job has the focus nothing reads it, and holding it would replay it into the line editor when the job ends.
     fn report(&mut self, bytes: &[u8]) {
         if self.d.foreground() == 0 {
             self.d.push(bytes);
@@ -194,9 +119,7 @@ impl Sink for Typed<'_> {
     }
 }
 
-/// The input consumer's sink while the secure prompt or the locked wait owns
-/// the input: the keys with no byte and the mouse are nothing to it, the chord
-/// restarts it.
+/// Sink while the secure prompt or the locked wait owns the input. Key and mouse bytes are ignored. The chord restarts it.
 struct Quiet<'a>(&'a mut bool);
 
 impl Sink for Quiet<'_> {
@@ -209,8 +132,7 @@ impl Sink for Quiet<'_> {
     }
 }
 
-/// Bytes typed after the serial secure-attention key in the same read, kept
-/// for the prompt.
+/// Bytes typed after the serial secure-attention key in the same read, kept for the prompt.
 const CARRY_MAX: usize = 64;
 
 /// The canary's sink: bytes go nowhere.
@@ -222,7 +144,6 @@ impl Sink for Nothing {
     fn push(&mut self, _: &[u8]) {}
 }
 
-/// A job's terminal, lent ([`Terminal::lend_job`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JobLend {
     /// The job, and the badge of the capability.
@@ -234,10 +155,8 @@ pub struct JobLend {
     echo: bool,
 }
 
-/// Serve one request: decode, admit, dispatch, into `rep`. The caller is the
-/// badge the kernel stamped on the call ([`Service::caller`]); a call with no
-/// badge word (the register form) and a call [`Service::admits`] refuses get
-/// an `IdlError::Refused` reply and change nothing.
+/// Serve one request into `rep`. The caller is the badge the kernel stamped ([`Service::caller`]).
+/// No badge word (the register form), or a call [`Service::admits`] refuses, gets `IdlError::Refused` and changes nothing.
 pub fn serve<C: Console, G: Gate>(svc: &mut Service<C, G>, req: &MsgDesc, rep: &mut MsgDesc) {
     let op = azos_idl::header_op(req.words[0]);
     let badged = req.flags & azos_abi::ipc_msg::MSG_BADGED != 0;
@@ -249,20 +168,15 @@ pub fn serve<C: Console, G: Gate>(svc: &mut Service<C, G>, req: &MsgDesc, rep: &
     let _ = TerminalIdl::dispatch(svc, req, rep);
 }
 
-/// The Terminal served over a console.
 pub struct Service<C: Console, G: Gate = NoGate> {
     pub d: Discipline,
     pub con: C,
     /// The client hung up with this status: the server ends after answering.
     pub hung_up: Option<i32>,
-    /// The input event ring and the mouse, once attached.
     pub inp: Option<Input<SpscRing>>,
-    /// The login service.
     pub gate: G,
-    /// Where the server is in the gate ([`Service::gate_up`]).
     pub mode: Mode,
-    /// The control byte that is the secure-attention key on a serial line; 0:
-    /// none (a keyboard chord only).
+    /// Serial secure-attention byte. 0 means none (a keyboard chord only).
     pub sak_serial: u8,
     prompt: Prompt,
     /// The chord was pressed (set by the input sink).
@@ -271,13 +185,11 @@ pub struct Service<C: Console, G: Gate = NoGate> {
     carry_len: usize,
     /// The badge of the call being served: 0 for the client.
     pub caller: u32,
-    /// The job's terminal, while one is lent.
     pub lent: Option<JobLend>,
 }
 
 #[cfg(test)]
 impl<C: Console> Service<C, NoGate> {
-    /// A server with no gate, for the host tests of the terminal itself.
     pub const fn new(con: C) -> Self {
         Self::with_gate(con, NoGate)
     }
@@ -302,9 +214,7 @@ impl<C: Console, G: Gate> Service<C, G> {
         }
     }
 
-    /// May the caller ([`Service::caller`]) call op `op`? The client
-    /// everything; the job whose terminal is lent the [`JOB_OPS`] while it
-    /// has the focus; any other badge nothing.
+    /// Badge 0 may call everything. The lent job may call [`JOB_OPS`] while it has the focus. Any other badge, nothing.
     pub fn admits(&self, op: u16) -> bool {
         if self.caller == 0 {
             return true;
@@ -314,8 +224,7 @@ impl<C: Console, G: Gate> Service<C, G> {
             && JOB_OPS.contains(&op)
     }
 
-    /// End the lend, if any: revoke the job's capability and put back the
-    /// client's mode and echo.
+    /// End the lend, if any. Revoke the job's capability and put back the client's mode and echo.
     fn end_lend(&mut self) {
         if let Some(l) = self.lent.take() {
             self.con.revoke_job(l.handle);
@@ -328,12 +237,9 @@ impl<C: Console, G: Gate> Service<C, G> {
         }
     }
 
-    /// Drain the input ring into the terminal input and hand the renderer the
-    /// overlay that changed.
     fn pump_input(&mut self) {
         let Some(inp) = self.inp.as_mut() else { return };
-        // The canary takes the events and hands the terminal input nothing
-        // (not leaving them: the server would not be able to sleep).
+        // The canary takes the events and hands the terminal input nothing. Leaving them would keep the server from sleeping.
         let now = self.con.now_ns();
         #[cfg(feature = "canary-drop-input")]
         inp.pump(now, &mut Nothing);
@@ -376,10 +282,8 @@ impl<C: Console, G: Gate> Service<C, G> {
     }
 }
 
-// ── The login gate ──────────────────────────────────────────────────────────
-
 impl<C: Console, G: Gate> Service<C, G> {
-    /// Ask the login service where the gate is. Call once, before serving.
+    /// Call once, before serving.
     pub fn gate_up(&mut self) {
         self.mode = match self.gate.state() {
             state::OPEN => Mode::Open,
@@ -388,18 +292,15 @@ impl<C: Console, G: Gate> Service<C, G> {
         };
     }
 
-    /// Is the console behind a login?
     pub fn guarded(&self) -> bool {
         self.mode != Mode::Open
     }
 
-    /// Nobody is logged in and the gate is up.
     pub fn locked(&self) -> bool {
         self.mode == Mode::Locked
     }
 
-    /// End the session and say so; `false` leaves it (and `mode`) as it was,
-    /// with the person told.
+    /// End the session. `false` leaves it, and `mode`, unchanged, and the person is told.
     fn end_session(&mut self) -> bool {
         if self.gate.end() {
             self.end_lend();
@@ -410,10 +311,8 @@ impl<C: Console, G: Gate> Service<C, G> {
         false
     }
 
-    /// The session's client hung up (it exited): end the session and lock.
-    /// While the shell survives the forced stop the console stays unserved and
-    /// the secure-attention key asks again; `false`: the console cannot be read
-    /// (the caller ends, with the session still recorded).
+    /// The session's client hung up: end the session and lock.
+    /// While the shell survives the forced stop, the console stays unserved and the secure-attention key asks again. `false`: the console cannot be read, and the caller ends with the session still recorded.
     pub fn session_ended(&mut self) -> bool {
         self.hung_up = None;
         while !self.end_session() {
@@ -428,7 +327,6 @@ impl<C: Console, G: Gate> Service<C, G> {
         self.con.write(text);
     }
 
-    /// The look of the secure-attention key on a serial line, for the banner.
     fn banner(&mut self) {
         self.say(b"\n[AzOS] press Ctrl+Alt+Del");
         if self.sak_serial != 0 {
@@ -440,8 +338,6 @@ impl<C: Console, G: Gate> Service<C, G> {
         self.say(b" to log in\n");
     }
 
-    /// The input ring looked at while the prompt or the locked wait owns the
-    /// input.
     fn pump_quiet(&mut self) {
         let Some(inp) = self.inp.as_mut() else { return };
         let now = self.con.now_ns();
@@ -451,11 +347,8 @@ impl<C: Console, G: Gate> Service<C, G> {
         }
     }
 
-    /// The next typed bytes for the prompt or the locked wait: bytes kept from
-    /// after the serial key first, else a wait on the console and the ring. The
-    /// ring's events are looked at as they come (the chord sets `attention`);
-    /// `Ok(0)` is such an event, to be looked at by the caller. `Err`: the
-    /// console cannot be read.
+    /// Bytes for the prompt or the locked wait: leftovers after the serial key, else a console wait.
+    /// The ring is pumped as events arrive (the chord sets `attention`). `Ok(0)` is such an event. `Err`: the console cannot be read.
     fn secure_read(&mut self, buf: &mut [u8; 64]) -> Result<usize, ()> {
         loop {
             if self.carry_len > 0 {
@@ -489,7 +382,6 @@ impl<C: Console, G: Gate> Service<C, G> {
         }
     }
 
-    /// Keep what was typed after the serial key at `at` in `bytes`, for the prompt.
     fn keep_after(&mut self, bytes: &[u8], at: usize) {
         let rest = &bytes[at + 1..];
         let n = rest.len().min(CARRY_MAX);
@@ -497,15 +389,12 @@ impl<C: Console, G: Gate> Service<C, G> {
         self.carry_len = n;
     }
 
-    /// Where the serial secure-attention key is in `bytes`, if it is.
     fn sak_in(&self, bytes: &[u8]) -> Option<usize> {
         (self.sak_serial != 0).then(|| bytes.iter().position(|&b| b == self.sak_serial)).flatten()
     }
 
-    /// Locked: serve nobody, show how to log in, and let nothing through but
-    /// the secure-attention key; then the secure prompt. Returns with the
-    /// server logged in (`Session`), or `Locked` after the person gave up, or
-    /// with the console unreadable (the caller ends).
+    /// Serve nobody, and let nothing through but the secure-attention key, then the prompt.
+    /// Returns in `Session`, or `Locked` after the person gave up, or with the console unreadable (the caller ends).
     pub fn locked_loop(&mut self) {
         while self.mode == Mode::Locked {
             self.banner();
@@ -516,8 +405,7 @@ impl<C: Console, G: Gate> Service<C, G> {
         }
     }
 
-    /// Wait for the secure-attention key, dropping everything else typed.
-    /// `false`: the console cannot be read.
+    /// Wait for the secure-attention key and drop everything else. `false`: the console cannot be read.
     fn await_attention(&mut self) -> bool {
         self.attention = false;
         loop {
@@ -542,26 +430,19 @@ impl<C: Console, G: Gate> Service<C, G> {
         }
     }
 
-    /// The key came while a session ran: the session ends (the shell is gone
-    /// before the prompt is drawn, so no program of the user's is left to
-    /// draw over it or to read), then the prompt. A shell that does not stop
-    /// keeps the session: no prompt, the same user's shell is served, and the
-    /// next key asks again.
+    /// The key came during a session. The shell is gone before the prompt, so no user program is left to draw over it or read it.
+    /// A shell that does not stop keeps the session: no prompt, the same user's shell is served, and the next key asks again.
     fn take_over(&mut self) {
         if self.end_session() {
             self.secure_prompt();
         } else {
-            // What came after the key was for a prompt that is not drawn: it
-            // is not kept for the next one.
+            // What came after the key was for a prompt that is not drawn. It is not kept for the next one.
             wipe(&mut self.carry);
             self.carry_len = 0;
         }
     }
 
-    /// The secure prompt: user name, passphrase, credential, the login
-    /// service. Returns when a login succeeded (`mode` is `Session` and the
-    /// discipline is a fresh one: a user's history is not the next one's) or
-    /// when the person gave up (`mode` stays `Locked`).
+    /// Returns in `Session` with a fresh discipline (one user's history is not the next one's), or stays `Locked` if the person gave up.
     pub fn secure_prompt(&mut self) {
         let mut echo = Echo::new();
         'prompt: loop {
@@ -615,8 +496,7 @@ impl<C: Console, G: Gate> Service<C, G> {
         }
     }
 
-    /// Make the credential of what was typed, wipe the passphrase, and ask the
-    /// login service. `true`: the user's shell started.
+    /// Build the credential, wipe the passphrase, and ask the login service. `true`: the user's shell started.
     fn submit(&mut self) -> bool {
         let Some(name) = pack_name(self.prompt.user()) else {
             self.prompt.reset();
@@ -703,21 +583,17 @@ impl<C: Console, G: Gate> Terminal for Service<C, G> {
     }
 
     fn read_event(&mut self, timeout_ms: u32) -> EventWords {
-        // A job waits at most JOB_WAIT_MAX_MS in one call: the server has one
-        // accept loop, and the client's calls (its poll, the focus coming back)
-        // wait behind a job's.
+        // A job waits at most JOB_WAIT_MAX_MS in one call. The server has one accept loop, and the client's calls wait behind a job's.
         let timeout_ms = if self.caller != 0 { timeout_ms.min(JOB_WAIT_MAX_MS) } else { timeout_ms };
         let deadline = (timeout_ms != WAIT_FOREVER).then(|| self.con.now_ns().saturating_add(timeout_ms as u64 * 1_000_000));
         loop {
             self.pump_input();
             if core::mem::take(&mut self.attention) && self.mode == Mode::Session {
-                // The chord: the session ends and the prompt takes the input.
-                // The client that was reading is gone (its reply goes nowhere).
+                // The chord ends the session and the prompt takes the input. The client that was reading is gone, so its reply goes nowhere.
                 self.take_over();
                 return pack_event(&Event::new(Kind::Timeout));
             }
-            // The job reading its own terminal gives way to an interrupt key:
-            // the client, whose call waits behind this one, hears it at once.
+            // The job's read gives way to an interrupt key. The client, whose call waits behind this one, hears it at once.
             if self.caller != 0 && self.d.interrupt_pending() {
                 return pack_event(&Event::new(Kind::Timeout));
             }
@@ -726,8 +602,7 @@ impl<C: Console, G: Gate> Terminal for Service<C, G> {
             if let Some(ev) = ev {
                 return pack_event(&self.event_of(ev));
             }
-            // About to sleep: tell the ring. An event that came meanwhile is
-            // taken first.
+            // About to sleep, so tell the ring. An event that came meanwhile is taken first.
             if self.inp.as_mut().is_some_and(|i| !i.announce()) {
                 continue;
             }
@@ -741,8 +616,7 @@ impl<C: Console, G: Gate> Terminal for Service<C, G> {
                 let got = n as usize;
                 if self.mode == Mode::Session {
                     if let Some(at) = self.sak_in(&buf[..got]) {
-                        // The serial key: what was typed before it is dropped,
-                        // what came after it is for the prompt.
+                        // The serial key. What was typed before it is dropped. What came after it is for the prompt.
                         self.keep_after(&buf[..got], at);
                         wipe(&mut buf);
                         self.take_over();
@@ -755,8 +629,7 @@ impl<C: Console, G: Gate> Terminal for Service<C, G> {
                 }
                 continue;
             }
-            // A wait that ended before the caller's deadline was nudged for the
-            // ring: go round and look at it.
+            // A wait that ended before the caller's deadline was nudged for the ring. Go round and look at it.
             if n == 0 && deadline.map_or(true, |d| self.con.now_ns() < d) && self.inp.is_some() {
                 continue;
             }

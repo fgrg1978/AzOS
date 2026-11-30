@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The volume the ring-3 ext4 QEMU rows boot (`tools/image/make_ext4_fixture.py`)
-//! reads, here, as the rows expect: what `cat`, `wc` and `rg` will print.
+//! The volume the ring-3 ext4 QEMU rows boot, read here as those rows expect `cat`, `wc` and `rg` to print it.
 
 use azos_ext4_tests::{list, mount, read_all};
 use std::path::Path;

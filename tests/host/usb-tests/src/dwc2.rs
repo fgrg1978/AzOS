@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The DWC2 host driver (crates/drivers/usb/src/dwc2.rs) under the same USB
-//! core as the xHCI one, against the register-level DWC2 mock
-//! ([`crate::dwc2_mock`]). See the canary table in `lib.rs`.
+//! DWC2 host against the register mock. See the canary table in `lib.rs`.
 
 use std::rc::Rc;
 
@@ -87,7 +85,6 @@ impl Rig2 {
         v
     }
 
-    /// The slot of `dev`: the USB address the core gave it.
     fn slot_of(&self, dev: &DevRef) -> u8 {
         self.hw.address_of(dev).expect("device has no address")
     }
@@ -110,7 +107,6 @@ fn xfer(tag: u32, dir: Dir, buf: u64, len: u32) -> Transfer {
     Transfer { tag, dir, setup: [0; 8], buf, len }
 }
 
-/// A rig with the stick on the root port and a driver on its interfaces.
 fn with_stick() -> (Rig2, DevRef, u8) {
     let mut rig = Rig2::new();
     rig.add_driver(Match::interface_class(8));
@@ -120,8 +116,6 @@ fn with_stick() -> (Rig2, DevRef, u8) {
     let slot = rig.slot_of(&st);
     (rig, st, slot)
 }
-
-// ---- Start ----
 
 #[test]
 fn the_core_is_reset_put_in_host_mode_and_its_port_powered() {
@@ -143,8 +137,6 @@ fn a_window_that_is_not_a_dwc2_is_refused() {
     let r = Dwc2::new(hw.regs(), hw.mem(), hw.clock(), u64::MAX);
     assert!(matches!(r, Err(Error::BadCaps)));
 }
-
-// ---- Enumeration ----
 
 #[test]
 fn a_full_speed_device_on_the_root_port_is_addressed_and_configured() {
@@ -230,14 +222,11 @@ fn a_full_speed_device_behind_a_high_speed_hub_is_refused_without_a_split() {
     assert_eq!(rig.hw.fault(), None);
     assert!(rig.hw.address_of(&kb).is_none());
     assert!(rig.usb.stats().failed > before);
-    // The hub and the rest of the bus go on.
     let st = stick();
     rig.hw.hub_attach(&hub, 3, st.clone());
     rig.settle();
     assert!(rig.usb.device(rig.slot_of(&st)).is_some());
 }
-
-// ---- Pipes ----
 
 #[test]
 fn bulk_out_and_in_with_a_short_packet() {
@@ -382,12 +371,10 @@ fn a_transaction_error_is_retried_then_reported() {
     let pout = rig.usb.open_pipe(claim, 0x02).unwrap();
     let mut eout = rig.pipe_end(pout);
     let buf = rig.buffer(4096);
-    // One error: retried, and the transfer goes through.
     rig.hw.st.borrow_mut().xacterr_next.push((slot, 0x02));
     assert!(matches!(eout.sq.push(xfer(1, Dir::Out, buf.bus(), 64)), Push::Pushed));
     rig.run(3);
     assert_eq!(eout.cq.pop().map(|c| (c.tag, c.status)), Some((1, Status::Ok)));
-    // Three in a row: the transfer fails as a transaction error.
     for _ in 0..3 {
         rig.hw.st.borrow_mut().xacterr_next.push((slot, 0x02));
     }
@@ -418,8 +405,7 @@ fn a_buffer_the_engine_cannot_take_is_refused_as_bounce() {
 #[test]
 fn a_dwc2_is_a_host_unless_the_device_tree_makes_it_a_gadget_port() {
     use azos_usb::dwc2::may_host;
-    // The OTG default (and no property at all, which means it) is driven as a
-    // host, as the Raspberry Pis wire it; `peripheral` is the gadget stack's.
+    // The OTG default (and no property at all, which means it) is driven as a host, as the Raspberry Pis wire it. `peripheral` is the gadget stack's.
     for v in [Some(&b"host\0"[..]), Some(b"otg\0"), Some(b""), None] {
         assert!(may_host(v), "{v:?}");
     }

@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The package source of the installer: HTTPS to a pinned server.
-//!
-//! `Service::fetch` (userspace/lib/packages) reads the source rows off its
-//! volume and hands them to a [`Remote`]; this is the one that dials
-//! `std::net`, handshakes against the pins in the rows and GETs the path.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -22,20 +18,16 @@ use crate::client;
 /// How long one read or write on the connection may wait.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long the whole fetch may take, from the first SYN to the last byte:
-/// connect, handshake and transfer together. A server that answers every
-/// 29 seconds never trips [`IO_TIMEOUT`]; this is what stops it.
+/// Whole fetch, from the first SYN to the last byte. A server that answers every 29 seconds never trips [`IO_TIMEOUT`].
 const TOTAL: Duration = Duration::from_secs(300);
 
-/// The connection with one end instant for everything done on it: each read
-/// and write may wait as long as is left, and no longer than [`IO_TIMEOUT`].
+/// Each read and write waits for the time left, and no longer than [`IO_TIMEOUT`].
 struct Deadline {
     tcp: TcpStream,
     end: Instant,
 }
 
 impl Deadline {
-    /// The wait one operation gets, or the error that says the time is up.
     fn left(&self) -> io::Result<Duration> {
         match self.end.checked_duration_since(Instant::now()) {
             Some(left) if !left.is_zero() => Ok(left.min(IO_TIMEOUT)),
@@ -62,8 +54,7 @@ impl Write for Deadline {
     }
 }
 
-/// A [`Remote`] over TLS, with the clock it reads certificates' validity from
-/// and the time a whole fetch may take.
+/// A [`Remote`] over TLS, with the clock for certificate validity and the time one fetch may take.
 pub struct HttpsRemote {
     time: Arc<dyn TimeProvider>,
     total: Duration,
@@ -71,7 +62,6 @@ pub struct HttpsRemote {
 }
 
 impl HttpsRemote {
-    /// Reading `time`; a fetch is cut off after five minutes.
     pub fn new(time: Arc<dyn TimeProvider>) -> Self {
         Self { time, total: TOTAL, tls13_only: false }
     }
@@ -82,7 +72,6 @@ impl HttpsRemote {
         self
     }
 
-    /// The same, cutting a fetch off after `total` instead.
     pub fn with_deadline(mut self, total: Duration) -> Self {
         self.total = total;
         self
@@ -112,9 +101,6 @@ impl Remote for HttpsRemote {
 impl HttpsRemote {
     fn fetch(&mut self, source: &Source, buf: &mut [u8]) -> Result<usize, FetchErr> {
         let config = client::config(&source.pins, self.time.clone(), self.tls13_only).map_err(|_| FetchErr::Tls)?;
-        // A server that stops answering, or that answers just often enough,
-        // must not hold the installer for ever: one deadline covers the
-        // connect, the handshake and the transfer.
         let end = Instant::now() + self.total;
         let tcp = TcpStream::connect_timeout(&source.addr, self.total).map_err(|_| FetchErr::Connect)?;
         let tls_or_io = |e: &std::io::Error| if client::tls_error(e).is_some() { FetchErr::Tls } else { FetchErr::Io };

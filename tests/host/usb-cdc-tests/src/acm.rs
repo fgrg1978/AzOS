@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! CDC-ACM (`azos_usb::class::cdc::CdcAcm`) as a `Uart`, against a fake
-//! serial gadget behind the xHCI mock; and an ACM plus an ECM function on one
-//! device, each reaching its own driver.
+//! CDC-ACM (`azos_usb::class::cdc::CdcAcm`) as a `Uart`, against a fake serial gadget, and an ACM plus an ECM function on one device.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -30,8 +28,6 @@ impl UsbClass for AcmHandle<'_> {
     }
 }
 
-/// The client's queues: a receive side with room for `room` chunks and a
-/// transmit side holding what the client queued.
 struct Sink {
     chunks: Vec<Chunk>,
     room: usize,
@@ -131,7 +127,6 @@ impl Bench {
         self.sink.chunks.iter().flat_map(|c| c.bytes().to_vec()).collect()
     }
 
-    /// The class requests the device saw, by bRequest.
     fn class_requests(&self, req: u8) -> Vec<([u8; 8], Vec<u8>)> {
         self.dev.borrow().requests.iter().filter(|(s, _)| s[0] == 0x21 && s[1] == req).cloned().collect()
     }
@@ -148,8 +143,7 @@ fn an_acm_function_comes_up() {
     let b = Bench::new(acm_device());
     assert_eq!(b.state(), State::Ready);
     assert_eq!(b.acm.borrow().vid_pid(), 0x0525_a4a2);
-    // The configuration is read once; the data interface has its endpoints in
-    // setting 0, so there is no SET_INTERFACE.
+    // The configuration is read once. The data interface has its endpoints in setting 0, so there is no SET_INTERFACE.
     let d = b.dev.borrow();
     let at = d.requests.iter().position(|(s, _)| s[0] == 0 && s[1] == 9).unwrap();
     let after: Vec<(u8, u8)> = d.requests[at + 1..].iter().map(|(s, _)| (s[0], s[1])).collect();
@@ -251,12 +245,6 @@ fn attaching_raises_dtr_and_rts_and_detaching_drops_them() {
     assert_eq!(b.acm.borrow().queues(), None);
 }
 
-/// **The kernel can hold the line without queues** (the serial console): the
-/// hold raises DTR and RTS like a client's, is exclusive both ways, is not a
-/// queue pair a host could resolve, moves bytes through `pump` like a client
-/// (both directions), and is let go by an unplug so the next device can be
-/// taken again.
-///
 /// **Canary.** Make `attach_kernel` return `OK` without recording the holder:
 /// the `BUSY` after it fails and no byte moves.
 #[test]
@@ -275,7 +263,6 @@ fn the_kernel_can_hold_the_port_without_queues_and_an_unplug_lets_it_go() {
     b.run(5);
     assert_eq!(b.received(), b"login:");
     assert_eq!(b.dev.borrow().out_log.last().unwrap().1, b"root\r");
-    // The device goes: the hold goes with it, and a task can take the next one.
     b.rig.hw.detach_root(1);
     b.until(|b| b.state() == State::Idle, 500);
     assert_eq!(b.acm.borrow_mut().attach_kernel().code, NOT_READY);
@@ -296,7 +283,6 @@ fn received_bytes_become_chunks_in_order() {
     assert_eq!(b.sink.chunks.iter().map(|c| c.len).collect::<Vec<_>>(), vec![32, 32, 6]);
     assert_eq!(b.received(), data);
     assert!(b.sink.chunks.iter().all(|c| c.flags == 0));
-    // And more, in later transfers.
     b.rig.hw.inject_in(&b.dev, 1, b"again");
     b.run(5);
     assert_eq!(&b.received()[70..], b"again");
@@ -342,7 +328,6 @@ fn queued_chunks_are_packed_into_transfers_in_order() {
     // A buffer holds 1 KiB: 32 chunks, then the rest.
     assert_eq!(out.iter().map(|d| d.len()).collect::<Vec<_>>(), vec![1024, 256]);
     assert_eq!(out.concat(), data);
-    // Small writes go out as they come.
     b.queue_tx(b"ok\n");
     b.run(5);
     assert_eq!(b.dev.borrow().out_log.last().unwrap().1, b"ok\n");
@@ -373,8 +358,6 @@ fn an_ethernet_function_is_not_taken_by_the_serial_driver() {
     let b = Bench::new(ecm_device());
     assert_eq!(b.state(), State::Idle);
 }
-
-// ---- One device, two functions ----
 
 #[test]
 fn a_composite_device_gives_each_function_to_its_own_driver() {
@@ -417,7 +400,6 @@ fn a_composite_device_gives_each_function_to_its_own_driver() {
     assert_eq!(net.borrow().state(), State::Ready);
     assert_eq!(acm.borrow().state(), State::Ready);
     assert_eq!(net.borrow().mac(), MAC_BYTES);
-    // Each function's bytes reach its own driver.
     assert_eq!(Uart::attach(&mut *acm.borrow_mut(), Cap::from_raw(1), Cap::from_raw(2)).code, OK);
     let f = eth(60, 3);
     rig.hw.inject_in(&dev, 4, &f);

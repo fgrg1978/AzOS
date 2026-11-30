@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Slot formats of the region's rings. Slots are integers the other side wrote;
-//! each `decode` checks the fields and returns `None` (a strike) when they are not.
+//! Ring slots are integers the other side wrote. `decode` returns `None` (a strike) when a field is bad.
 
 use crate::class::Claim;
 use crate::usbcore::pipe::{Completion, Dir, Status, Transfer};
@@ -103,7 +102,7 @@ pub fn encode_sub(pipe: u8, t: &Transfer) -> [u64; SUB_W] {
     [pipe as u64 | dir << 8 | (t.len as u64) << 32, t.tag as u64, u64::from_le_bytes(t.setup), t.buf]
 }
 
-/// Inverse of [`encode_sub`]. `None` for a pipe outside the table or a direction that is neither.
+/// `None` for a pipe outside the table or a direction that is neither.
 pub fn decode_sub(w: [u64; SUB_W]) -> Option<(u8, Transfer)> {
     let pipe = w[0] as u8;
     let dir = match (w[0] >> 8) as u8 {

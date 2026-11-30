@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Whose answer is it (`crates/net/stack/src/dns.rs`, `parse_answer`).
-//!
-//! A response is trusted for the name that was asked, and for the names it is
-//! an alias of, and for nothing else: the owner of an address record must be
-//! the question's name (case-insensitively) or the target of a CNAME chain of
-//! at most `DNS_MAX_CNAME_HOPS` links that starts at it. These tests build the
-//! responses by hand, with every name spelled out unless a test is about
-//! compression.
+//! An address counts only for the name asked, or a CNAME chain of at most `DNS_MAX_CNAME_HOPS` links from it.
 
 use crate::dns;
 
@@ -16,7 +9,6 @@ const OK: u16 = 0x8180;
 const ADDR: [u8; 4] = [93, 184, 216, 34];
 const EVIL: [u8; 4] = [6, 6, 6, 6];
 
-/// `a.b.c` as labels ending in the root.
 fn name(dotted: &str) -> Vec<u8> {
     let mut v = Vec::new();
     for label in dotted.split('.') {
@@ -27,7 +19,6 @@ fn name(dotted: &str) -> Vec<u8> {
     v
 }
 
-/// One record: `owner` (wire form), type, class IN, TTL 60, rdata.
 fn rec(owner: &[u8], rtype: u16, rdata: &[u8]) -> Vec<u8> {
     let mut v = owner.to_vec();
     v.extend_from_slice(&rtype.to_be_bytes());
@@ -46,7 +37,6 @@ fn cname(owner: &str, target: &str) -> Vec<u8> {
     rec(&name(owner), 5, &name(target))
 }
 
-/// A response to the question `qname` of type `qtype` carrying `records`.
 fn response(qname: &str, qtype: u16, records: &[Vec<u8>]) -> Vec<u8> {
     let mut d = Vec::new();
     d.extend_from_slice(&ID.to_be_bytes());
@@ -72,11 +62,9 @@ fn parse(m: &[u8]) -> Option<[u8; 4]> {
 #[test]
 fn an_address_is_taken_only_from_a_record_owned_by_the_name_asked() {
     assert_eq!(parse(&response("host.example", 1, &[a("host.example", ADDR)])), Some(ADDR), "control");
-    // The server answers another name: a forged or confused answer.
     assert_eq!(parse(&response("host.example", 1, &[a("evil.example", EVIL)])), None, "other owner");
     assert_eq!(parse(&response("host.example", 1, &[a("sub.host.example", EVIL)])), None, "a subdomain");
     assert_eq!(parse(&response("host.example", 1, &[a("example", EVIL)])), None, "the parent");
-    // A record for another name does not hide the right one, and is not taken.
     let both = [a("evil.example", EVIL), a("host.example", ADDR)];
     assert_eq!(parse(&response("host.example", 1, &both)), Some(ADDR), "evil first");
     let both = [a("host.example", ADDR), a("evil.example", EVIL)];
@@ -92,15 +80,13 @@ fn names_compare_without_regard_to_ascii_case() {
 
 #[test]
 fn a_compressed_owner_is_compared_by_the_name_it_points_to() {
-    // The owner is a label followed by a pointer to the question's second
-    // label: `host` + `.example` is the question's name.
+    // Label `host`, then a pointer to the question's second label, so the owner is `host.example`.
     let q = name("host.example");
     let mut owner = vec![4, b'h', b'o', b's', b't'];
     owner.extend_from_slice(&[0xC0, 12 + 5]); // `example` in the question
     assert_eq!(q[5], 7);
     let m = response("host.example", 1, &[rec(&owner, 1, &ADDR)]);
     assert_eq!(parse(&m), Some(ADDR), "same name, written in two parts");
-    // The same shape naming another host is another name.
     let mut other = vec![4, b'e', b'v', b'i', b'l'];
     other.extend_from_slice(&[0xC0, 12 + 5]);
     let m = response("host.example", 1, &[rec(&other, 1, &EVIL)]);
@@ -111,19 +97,14 @@ fn a_compressed_owner_is_compared_by_the_name_it_points_to() {
 fn a_cname_leads_to_the_name_that_holds_the_address() {
     let m = response("www.example", 1, &[cname("www.example", "edge.cdn.test"), a("edge.cdn.test", ADDR)]);
     assert_eq!(parse(&m), Some(ADDR), "alias then address");
-    // The records of a chain need not come in order.
     let m = response("www.example", 1, &[a("edge.cdn.test", ADDR), cname("www.example", "edge.cdn.test")]);
     assert_eq!(parse(&m), Some(ADDR), "address then alias");
-    // An address for the alias's owner does not stand in for its target.
     let m = response("www.example", 1, &[cname("www.example", "edge.cdn.test"), a("www.example", EVIL)]);
     assert_eq!(parse(&m), Some(EVIL), "an address owned by the question's name is still an address for it");
-    // An address for some third name is not on the chain.
     let m = response("www.example", 1, &[cname("www.example", "edge.cdn.test"), a("other.cdn.test", EVIL)]);
     assert_eq!(parse(&m), None, "off the chain");
-    // An alias with no address at its end is not an answer.
     let m = response("www.example", 1, &[cname("www.example", "edge.cdn.test")]);
     assert_eq!(parse(&m), None, "dangling alias");
-    // An alias for another name is not followed.
     let m = response("www.example", 1, &[cname("evil.example", "edge.cdn.test"), a("edge.cdn.test", EVIL)]);
     assert_eq!(parse(&m), None, "the alias is not the question's");
 }
@@ -164,7 +145,6 @@ fn a_loop_of_aliases_is_refused() {
     assert_eq!(parse(&m), None, "two names");
     let m = response("a.loop.test", 1, &[cname("a.loop.test", "a.loop.test")]);
     assert_eq!(parse(&m), None, "a name that is its own alias");
-    // The loop does not hide an address that is genuinely on the chain.
     let m = response(
         "a.loop.test",
         1,
@@ -175,8 +155,7 @@ fn a_loop_of_aliases_is_refused() {
 
 #[test]
 fn an_alias_target_must_lie_inside_the_record() {
-    // RDLENGTH covers three octets of the target name: it runs out of its
-    // rdata.
+    // RDLENGTH covers three octets of the target name, so the name runs out of its rdata.
     let mut bad = name("www.example");
     bad.extend_from_slice(&5u16.to_be_bytes());
     bad.extend_from_slice(&1u16.to_be_bytes());
@@ -200,15 +179,10 @@ fn an_aaaa_query_follows_aliases_the_same_way() {
     assert_eq!(dns::parse_response_aaaa(&m, ID), None, "other owner");
 }
 
-/// Pointers that lead back into labels already read make a cycle that a
-/// "pointers go backwards" rule alone does not break; the 255-octet bound on
-/// a name does.
+/// A cycle through labels and pointers survives a "pointers go backwards" rule. The 255-octet name bound stops it.
 #[test]
 fn a_cycle_through_labels_and_pointers_is_refused() {
-    // Offset 12: question `x`, then at 12+3+4 = 19 the records start.
-    // Owner at 19: label `a`, then a pointer to 19 itself would be a
-    // self-pointer; use a label at 19, a label at 21, and a pointer at 23
-    // back to 19: 19 'a' 21 'b' 23 ptr->19.
+    // 19 `a`, 21 `b`, 23 points back at 19. A backwards-only rule still loops.
     let mut m = Vec::new();
     m.extend_from_slice(&ID.to_be_bytes());
     m.extend_from_slice(&OK.to_be_bytes());

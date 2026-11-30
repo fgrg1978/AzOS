@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Statistics the class drivers and the core bump once per transfer, interval or frame
-//! must not abort a kernel built with overflow checks after days of traffic:
-//! none of them uses a plain `+= 1`.
+//! Statistics bumped once per transfer, interval or frame must saturate: a plain `+= 1` aborts a kernel built with overflow checks after days of traffic.
 
 use std::path::Path;
 

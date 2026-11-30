@@ -12,8 +12,6 @@ use azos_zenoh::network::{
 };
 use azos_zenoh::transport::{Close, Transport as Msg};
 
-// ── helpers ──────────────────────────────────────────────────────────────────
-
 fn request(id: u32, key: &str, args: &[u64], timeout: Option<u64>, src: Option<azos_zenoh::Zid>) -> Vec<u8> {
     let body = words(args);
     let q = Query {
@@ -39,8 +37,6 @@ fn request(id: u32, key: &str, args: &[u64], timeout: Option<u64>, src: Option<a
     )
 }
 
-/// What the gateway answered: `(is_err, key, payload words)` of the RESPONSE,
-/// and the ids of the RESPONSE_FINALs.
 #[derive(Debug, PartialEq)]
 struct Answer {
     err: bool,
@@ -108,8 +104,6 @@ fn pushes(batches: &[Vec<u8>]) -> Vec<(String, Vec<u8>)> {
     })
 }
 
-// ── the session ──────────────────────────────────────────────────────────────
-
 #[test]
 fn the_first_message_is_the_init_the_specification_writes() {
     let (mut k, mut wire) = (Kernel::new(), Wire::default());
@@ -118,9 +112,7 @@ fn the_first_message_is_the_init_the_specification_writes() {
     assert_eq!(g.state(), State::InitSent);
     let b = wire.take();
     assert_eq!(b.len(), 1);
-    // INIT | S, version 9, whatami client (2) with the ZenohID length - 1 (15)
-    // in the high nibble, the 16 ID bytes, resolution 32/32 bits (0x0A), batch
-    // size 2048 little-endian.
+    // INIT | S, version 9, whatami client (2) with the ZenohID length - 1 (15) in the high nibble, the 16 ID bytes, resolution 32/32 bits (0x0A), batch size 2048 little-endian.
     let mut want = vec![0x41, 0x09, 0xF2];
     want.extend_from_slice(&MINE);
     want.extend_from_slice(&[0x0A, 0x00, 0x08]);
@@ -194,7 +186,6 @@ fn an_interest_in_queryables_is_answered_with_them_and_a_final() {
         assert!(matches!(&nets[0], NetworkMsg::Declare(Declare { interest_id: Some(77), body: Declaration::Queryable { .. }, .. })));
         assert!(matches!(&nets[1], NetworkMsg::Declare(Declare { interest_id: Some(77), body: Declaration::Final, .. })));
     });
-    // An interest in subscribers: nothing declared, but the list ends.
     let i = Interest {
         id: 78,
         mode: InterestMode::Current,
@@ -213,7 +204,6 @@ fn an_interest_in_queryables_is_answered_with_them_and_a_final() {
 #[test]
 fn keepalive_runs_at_a_quarter_of_the_routers_lease_and_silence_ends_the_session() {
     let (mut g, mut k, mut wire) = up();
-    // The router's lease is 10 s: a KEEP_ALIVE at 2.5 s of our silence.
     k.now += 2_400_000_000;
     g.tick(&mut k, &mut wire);
     assert!(wire.take().is_empty(), "not yet");
@@ -236,7 +226,6 @@ fn keepalive_runs_at_a_quarter_of_the_routers_lease_and_silence_ends_the_session
 #[test]
 fn a_message_that_does_not_decode_closes_the_session() {
     let (mut g, mut k, mut wire) = up();
-    // A batch of one byte that is no transport message.
     g.on_bytes(&mut k, &mut wire, &[1, 0, 0x1F]);
     assert_eq!(g.state(), State::Dead);
     assert!(matches!(first_transport(&wire.take()[0]), Msg::Close(_)));
@@ -249,8 +238,6 @@ fn a_lost_link_is_noticed_on_the_next_write() {
     g.on_bytes(&mut k, &mut wire, &request(1, "azos/lamp/get", &[], None, None));
     assert_eq!(g.state(), State::Dead);
 }
-
-// ── a query is one op ────────────────────────────────────────────────────────
 
 #[test]
 fn a_query_becomes_an_op_and_the_reply_carries_the_receipt() {
@@ -266,15 +253,12 @@ fn a_query_becomes_an_op_and_the_reply_carries_the_receipt() {
     assert_eq!((a.words[3], a.words[4]), (0, 0), "served, and the level before was 0");
     assert_eq!(k.lamp.level, 7, "the op ran with the argument the query carried");
     assert_eq!(k.lamp.sets, 1);
-    // The receipt is the kernel's record of the admission, found through the
-    // Decisions interface, and says what it is.
     let receipt = a.words[1];
     assert_ne!(receipt, 0);
     let p = record(&mut k, receipt);
     assert_eq!((p.rule, p.verdict), (Rule::CapDerive as u8, Verdict::Admit as u8));
     assert_eq!(p.subject, DOMAIN, "the derive is written under the Domain, which is not the task id the refusals use");
     assert_eq!(a.words[2], p.rule as u64 | (p.verdict as u64) << 8);
-    // The reader works too: the second query sees what the first did.
     g.on_bytes(&mut k, &mut wire, &request(43, "azos/lamp/get", &[], None, None));
     let a = answer(&wire.take());
     assert_eq!((a.err, a.words[0], a.words[4]), (false, code::SERVED, 7));
@@ -313,8 +297,7 @@ fn the_receipt_is_this_gateways_not_another_tasks() {
     assert!(k.journal.iter().any(|r| r.subject == ME + 1) && k.journal.iter().any(|r| r.subject == DOMAIN + 1),
         "the other task's refusal and derive are in the journal, after ours, and not taken");
     // Canary: the same run with the gateway believing it is the other task
-    // finds that task's refusal (the newest record under its subject): the
-    // subject filter is what keeps it out above.
+    // finds that task's refusal (the newest record under its subject). The subject filter is what keeps it out above.
     let mut cfg = config();
     cfg.me = ME + 1;
     let (mut g2, mut k2, mut wire2) = up_with(cfg, lamp_exports());
@@ -368,14 +351,11 @@ fn the_warrant_is_the_gateways_id_of_the_query_and_the_querys_lifetime() {
     g.on_bytes(&mut k, &mut wire, &request(1, "azos/lamp/get", &[], Some(300), Some(zid(0x55))));
     g.on_bytes(&mut k, &mut wire, &request(2, "azos/lamp/get", &[], Some(300), Some(zid(0x55))));
     g.on_bytes(&mut k, &mut wire, &request(3, "azos/lamp/get", &[], Some(300), Some(zid(0x56))));
-    // No source info: the id is the same kind.
     g.on_bytes(&mut k, &mut wire, &request(4, "azos/lamp/get", &[], None, None));
-    // A timeout over the Kconfig limit is cut to it.
     g.on_bytes(&mut k, &mut wire, &request(5, "azos/lamp/get", &[], Some(60_000), None));
     let w = &k.warrants;
     assert_eq!(w.len(), 5);
-    // The ZenohID a query carries is the querier's own claim: two queries that
-    // name the same one get two ids, and one that names another's gets its own.
+    // The ZenohID a query carries is the querier's own claim: two queries that name the same one get two ids, and one that names another's gets its own.
     for (i, x) in w.iter().enumerate() {
         assert_eq!(x.badge, i as u32 + 1, "the gateway counts its queries");
     }
@@ -396,7 +376,6 @@ fn arguments_that_do_not_fit_the_op_are_refused_before_the_kernel_hears_of_it() 
         assert_eq!((a.words[0], a.words[1]), (code::BAD_REQUEST, 0), "no receipt: nothing was asked of the kernel");
         assert_eq!(a.finals, vec![id]);
     }
-    // And a reader that is handed an argument.
     g.on_bytes(&mut k, &mut wire, &request(3, "azos/lamp/get", &[1], None, None));
     assert_eq!(answer(&wire.take()).words[0], code::BAD_REQUEST);
     assert_eq!((k.invokes, k.lamp.sets), (0, 0));
@@ -407,10 +386,10 @@ fn arguments_that_do_not_fit_the_op_are_refused_before_the_kernel_hears_of_it() 
 fn what_no_export_names_gets_no_reply_but_the_end() {
     let (mut g, mut k, mut wire) = up();
     for key in [
-        "azos/other/get",    // outside the export
-        "azos/lamp/blink",   // an op the interface does not have
-        "azos/lamp/*",       // a wildcard names no op
-        "azos/**",           // nor does this
+        "azos/other/get",
+        "azos/lamp/blink",
+        "azos/lamp/*",
+        "azos/**",
         "azos/lamp/set/get", // deeper, and `get` is an op: served (below)
     ] {
         g.on_bytes(&mut k, &mut wire, &request(5, key, &[], None, None));
@@ -459,10 +438,8 @@ fn the_routers_key_ids_resolve_and_ours_do_not_exist() {
     g.on_bytes(&mut k, &mut wire, &q(false, 5));
     let a = answer(&wire.take());
     assert_eq!((a.responses, a.finals.clone()), (0, vec![8]));
-    // An id the router never defined.
     g.on_bytes(&mut k, &mut wire, &q(true, 6));
     assert_eq!(answer(&wire.take()).responses, 0);
-    // Undeclared, it is gone.
     let undef = NetworkMsg::Declare(Declare {
         interest_id: None,
         qos: None,
@@ -488,7 +465,6 @@ fn queries_over_the_rate_are_answered_busy_without_reaching_the_kernel() {
     assert_eq!((k.invokes, g.stats.busy), (2, 1));
     // The third is the last answer in `a` (words of the last RESPONSE seen).
     assert_eq!((a.err, a.words[0]), (true, code::BUSY));
-    // A new second, a new allowance.
     k.now += 1_000_000_000;
     g.on_bytes(&mut k, &mut wire, &request(4, "azos/lamp/get", &[], None, None));
     assert_eq!(answer(&wire.take()).words[0], code::SERVED);
@@ -496,7 +472,6 @@ fn queries_over_the_rate_are_answered_busy_without_reaching_the_kernel() {
 
 #[test]
 fn an_op_the_server_answers_with_an_idl_error_is_a_failed_query() {
-    // The catalog says level 1; a server that serves level 0 answers LevelTooNew.
     static OLD: crate::route::Iface = crate::route::Iface { level: 2, ..crate::world::LAMP_COPY };
     let ex = vec![crate::route::Export { iface: &OLD, endpoint: 1, key: "azos/lamp/**".to_string() }];
     let (mut g, mut k, mut wire) = up_with(config(), ex);
@@ -507,12 +482,10 @@ fn an_op_the_server_answers_with_an_idl_error_is_a_failed_query() {
     assert_eq!(a.words[3], 3, "IdlError::LevelTooNew");
 }
 
-// ── the decision records as topics ───────────────────────────────────────────
-
 #[test]
 fn decision_records_are_published_as_they_appear_and_history_is_not() {
     let (mut k, mut wire) = (Kernel::new(), Wire::default());
-    k.record(Rule::CapDenial, Verdict::Deny, 3); // before the session: history
+    k.record(Rule::CapDenial, Verdict::Deny, 3);
     let mut g = Gw::new(config(), lamp_exports());
     g.start(&mut k, &mut wire);
     g.on_bytes(&mut k, &mut wire, &init_ack(&[1]));
@@ -530,7 +503,6 @@ fn decision_records_are_published_as_they_appear_and_history_is_not() {
     let rec = ProvenanceRecord::from_bytes(&p[1].1).expect("the payload is the record's binary form");
     assert_eq!((rec.seq, rec.subject, rec.rule), (last, 5, Rule::CapDenial as u8));
     assert_eq!(g.stats.published, 2);
-    // Nothing new, nothing sent; and not before the period.
     k.now += PUBLISH_PERIOD_NS + 1;
     g.tick(&mut k, &mut wire);
     assert!(pushes(&wire.take()).is_empty());
@@ -546,8 +518,7 @@ fn a_burst_is_paced_and_records_that_were_overwritten_are_counted() {
     for i in 0..30 {
         k.record(Rule::CapDenial, Verdict::Deny, 100 + i);
     }
-    // Only the newest 10 are held: 21..=30. The first read finds 21 where it
-    // expected 1, so 20 were lost; PUBLISH_BURST go out per period.
+    // Only the newest 10 are held: 21..=30. The first read finds 21 where it expected 1, so 20 were lost; PUBLISH_BURST go out per period.
     k.now += PUBLISH_PERIOD_NS + 1;
     g.tick(&mut k, &mut wire);
     let p = pushes(&wire.take());
@@ -572,21 +543,16 @@ fn an_empty_topic_prefix_publishes_nothing_and_asks_nothing() {
     assert_eq!(k.decisions_calls, before);
 }
 
-// ── the export and the key rule ─────────────────────────────────────────────
-
 static CATALOG: [crate::route::Iface; 1] = [crate::world::LAMP_COPY];
 
 #[test]
 fn an_export_is_built_only_from_a_key_expression() {
     let e = export(&CATALOG[0], 7, "azos/dec/**").unwrap();
     assert_eq!((e.endpoint, e.key.as_str()), (7, "azos/dec/**"));
-    // Kconfig ZENOH_DECISIONS_KEY is whatever the builder typed: an empty
-    // chunk, an empty string, a trailing slash and a `**` followed by a
-    // wildcard chunk are refused, not served as something else.
+    // Kconfig ZENOH_DECISIONS_KEY is whatever the builder typed: an empty chunk, an empty string, a trailing slash and a `**` followed by a wildcard chunk are refused, not served as something else.
     for bad in ["azos//dec", "", "azos/dec/", "azos/**/*"] {
         assert!(export(&CATALOG[0], 7, bad).is_none(), "{bad:?}");
     }
-    // The exported key then routes: a query names the op by its last chunk.
     let ex = vec![e];
     assert_eq!(route(&ex, "azos/dec/set").unwrap().1.name, "set");
     assert_eq!(route(&ex, "azos/other/set").err(), Some(NoRoute::NoOp));
@@ -616,7 +582,6 @@ fn a_key_names_the_op_by_its_last_chunk_in_the_first_export_that_includes_it() {
 
 #[test]
 fn an_export_with_no_op_of_the_name_does_not_shadow_a_later_one() {
-    // The first export's interface has no op `set`; the second has.
     static EMPTY: crate::route::Iface = crate::route::Iface { id: 1, level: 1, ops: &[] };
     let ex = vec![
         crate::route::Export { iface: &EMPTY, endpoint: 1, key: "a/**".to_string() },
@@ -627,7 +592,6 @@ fn an_export_with_no_op_of_the_name_does_not_shadow_a_later_one() {
 
 #[test]
 fn the_catalog_op_table_matches_the_request_words_the_gateway_builds() {
-    // The gateway builds header + args; the server decodes the same.
     let set = LAMP.op("set").unwrap();
     let mut m = MsgDesc { version: azos_idl::MSG_VERSION, n_words: set.req_words, ..MsgDesc::default() };
     m.words[0] = header(LAMP.id, LAMP.level, set.op);
@@ -638,22 +602,16 @@ fn the_catalog_op_table_matches_the_request_words_the_gateway_builds() {
     assert_eq!(lamp.level, 5);
 }
 
-/// The call right and the lend right, as the gateway asks for them
-/// (`WRITE` 0b0010 + `DUP` 0b1000).
+/// The call right and the lend right, as the gateway asks for them (`WRITE` 0b0010 + `DUP` 0b1000).
 const LEND: u16 = 0b1010;
 
-/// **Canary.** Make `sole_lendable` count a `READ`-only or a `WRITE`-only
-/// endpoint (compare with `!= 0` instead of the whole mask): the second row
-/// finds two and goes red; return the first match instead of counting: the
-/// "more than one" row goes red.
+/// **Canary.** Make `sole_lendable` count a `READ`-only or a `WRITE`-only endpoint (compare with `!= 0` instead of the whole mask): the second row finds two and goes red.
+/// Return the first match instead of counting: the "more than one" row goes red.
 #[test]
 fn the_gateway_lends_from_exactly_one_endpoint() {
-    // None: an empty row, and endpoints that lack one of the two rights.
     assert_eq!(sole_lendable([].into_iter(), LEND), Err(0));
     assert_eq!(sole_lendable([(0, 0b0010), (1, 0b1000), (2, 0b0001)].into_iter(), LEND), Err(0));
-    // One, wherever it sits among others, with rights beyond the two.
     assert_eq!(sole_lendable([(0, 0b0010), (3, 0b1011), (5, 0b0001)].into_iter(), LEND), Ok(3));
-    // Two (or more): refuses to guess, and says how many.
     assert_eq!(sole_lendable([(1, 0b1010), (4, 0b1110)].into_iter(), LEND), Err(2));
     assert_eq!(sole_lendable([(1, 0b1010), (2, 0b1010), (3, 0b1010)].into_iter(), LEND), Err(3));
 }

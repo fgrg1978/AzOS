@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What the parser refuses, and the reason it gives: features it does not
-//! read, a journal that needs recovery, checksums that do not match, numbers
-//! that point outside the volume.
 
 use azos_ext4::{Corrupt, Error, MountError};
 use azos_ext4_tests::{image, mount, read_all, Spec, EXT4};
@@ -168,10 +165,7 @@ fn numbers_that_point_outside_the_volume_are_refused() {
     assert_eq!(read_all(&mut v, &f).err(), Some(Error::Corrupt(Corrupt::Extent)));
 }
 
-/// **A name from the image is one component**: a live entry whose name is
-/// empty or holds `/` or NUL is refused, as Linux's `verify_dirent_name`
-/// refuses it; a recursive walk would otherwise join it into a path that
-/// leaves the directory, or never ends.
+/// A live entry whose name is empty or holds `/` or NUL is refused, as Linux's `verify_dirent_name` refuses it. A recursive walk would otherwise join it into a path that leaves the directory, or never ends.
 ///
 /// **Canary.** `dirent-name-canary` takes the bytes as they are.
 #[test]
@@ -201,16 +195,13 @@ fn a_dot_after_a_file_is_not_a_directory() {
     assert_eq!(v.resolve(b"hello.txt/", true).map(|i| i.is_file()), Ok(true), "a trailing slash alone is the file");
 }
 
-/// **Discriminates.** A symlink under 60 bytes whose inode owns a block (an
-/// ext2-style volume) keeps its target in that block, not in `i_block`: the
-/// block number is not the target.
+/// A symlink under 60 bytes whose inode owns a block (an ext2-style volume) keeps its target in that block, not in `i_block`: the block number is not the target.
 ///
 /// **Canary.** `symlink-blocks-canary`: `i_blocks` is not looked at.
 #[test]
 fn a_slow_symlink_under_sixty_bytes_is_not_read_as_a_fast_one() {
     let mut img = image(&dir(), &PLAIN);
-    // The inode's `i_block` is preceded by its `osd1` word, zero for a link;
-    // `../deep/a`, another link's target, is not.
+    // The inode's `i_block` is preceded by its `osd1` word, zero for a link. `../deep/a`, another link's target, is not.
     let mut pattern = vec![0u8; 4];
     pattern.extend_from_slice(b"deep/a");
     pattern.resize(64, 0);

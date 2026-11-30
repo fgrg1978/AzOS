@@ -1,16 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The packet-filter seam (`crates/net/stack/src/filter.rs`) on the IPv4 path:
-//! the three hooks, what each verdict does, the null filter, and the rate limit
-//! on refusal records. The IPv6 path's hooks are in `ipv6_tcp.rs`.
-//!
-//! **The real `ip.rs` is in the loop.** Packets come in through `ip::handle`
-//! and go out through `ip::send`; what a test reads is the wire the stack wrote
-//! (ICMP echo reply, ICMP "administratively prohibited"), not a counter the
-//! code under test keeps about itself. The one exception is the forward hook:
-//! `ip::forward` calls it, but that path needs a second interface, so its
-//! tests call `filter::forward` directly with the view and connection state
-//! they choose.
+//! Forward is called directly: `ip::forward` needs a second interface.
 //!
 //! **Canary discipline.** Each verdict test has its mirror: the same packet with
 //! an accepting filter produces the observable the refusal removes (the echo
@@ -29,7 +19,6 @@ const PEER_IP: [u8; 4] = [10, 0, 0, 9];
 const T0: u64 = 50_000;
 const SEC: u64 = azos_time::TIMER_FREQ;
 
-/// What the filter was asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Call {
     hook: Hook,
@@ -43,7 +32,6 @@ struct Call {
     conn: Option<ConnState>,
 }
 
-/// A filter that logs every question and answers per hook.
 struct Probe {
     calls: Mutex<Vec<Call>>,
     answers: Mutex<[Verdict; 3]>,
@@ -79,9 +67,7 @@ fn calls(hook: Hook) -> Vec<Call> {
     PROBE.calls.lock().unwrap().iter().filter(|c| c.hook == hook).cloned().collect()
 }
 
-/// Holds the suite's lock and, on the way out, takes the filter off the stack:
-/// a filter left installed would judge the next module's packets, a leftover
-/// `Drop` answer would make them vanish.
+/// Drops the filter on the way out. A filter left installed would judge the next module.
 struct Session(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl Drop for Session {
@@ -160,7 +146,6 @@ fn deliver(packet: &[u8]) {
     ip::handle(packet, &OUR_MAC, &OUR_IP);
 }
 
-/// ICMP datagrams the stack put on the wire, as (type, code, whole ICMP message).
 fn icmp_sent() -> Vec<(u8, u8, Vec<u8>)> {
     wire::sent()
         .into_iter()
@@ -169,14 +154,11 @@ fn icmp_sent() -> Vec<(u8, u8, Vec<u8>)> {
         .collect()
 }
 
-// ── The null filter ─────────────────────────────────────────────────────────
-
 #[test]
 fn null_filter_passes_everything_and_asks_nobody() {
     let _g = begin();
     assert!(!filter::active());
 
-    // In: an echo request is answered. Out: a datagram reaches the wire.
     deliver(&echo_request(PEER_IP, OUR_IP));
     let replies = icmp_sent();
     assert_eq!(replies.len(), 1);
@@ -203,8 +185,6 @@ fn clearing_the_filter_returns_to_the_null_filter() {
     assert_eq!(icmp_sent().len(), 1, "answered again once cleared");
 }
 
-// ── Ingress ─────────────────────────────────────────────────────────────────
-
 #[test]
 fn ingress_hook_is_called_with_the_view_of_the_datagram() {
     let _g = begin();
@@ -228,7 +208,7 @@ fn ingress_hook_is_called_with_the_view_of_the_datagram() {
 fn ingress_is_asked_only_about_datagrams_the_stack_would_have_taken() {
     let _g = begin();
     install();
-    // Not for us (unicast to another host), a bad header checksum, a fragment.
+    // Not for us, a bad header checksum, a fragment.
     deliver(&udp(PEER_IP, [10, 0, 0, 77], 1, 2, b"x"));
     let mut bad = udp(PEER_IP, OUR_IP, 1, 2, b"x");
     bad[10] ^= 0xFF;
@@ -242,7 +222,6 @@ fn ingress_is_asked_only_about_datagrams_the_stack_would_have_taken() {
 #[test]
 fn ingress_drop_discards_silently_and_its_mirror_is_answered() {
     let _g = begin();
-    // Mirror: accepting filter, the echo is answered.
     install();
     deliver(&echo_request(PEER_IP, OUR_IP));
     assert_eq!(icmp_sent().len(), 1);
@@ -270,7 +249,6 @@ fn ingress_reject_answers_with_icmp_administratively_prohibited() {
     assert_eq!(rfc1071(msg), 0, "ICMP checksum");
     assert_eq!(&msg[4..8], &[0, 0, 0, 0], "unused field");
     assert_eq!(&msg[8..], &pkt[..28], "the offending header and its first eight bytes");
-    // It went to the sender.
     assert_eq!(wire::sent()[0].dst_ip, PEER_IP);
     assert_eq!((filter::stats().refused, filter::stats().replied), (1, 1));
 }
@@ -290,9 +268,7 @@ fn reject_never_answers_icmp_broadcast_multicast_or_a_non_host_source() {
 
     assert_eq!(wire::sent_count(), 0);
     let s = filter::stats();
-    // The broadcast datagrams are not for a unicast filter decision here: the
-    // stack's own destination filter admits the two broadcasts, so all six
-    // reach the hook that refuses them, and none is answered.
+    // The stack's destination filter admits the two broadcasts, so all six reach the hook and none is answered.
     assert_eq!(s.replied, 0);
     assert_eq!(s.reply_held, s.refused);
 }
@@ -317,8 +293,6 @@ fn ingress_reject_replies_are_rate_limited() {
     deliver(&udp(PEER_IP, OUR_IP, 1, 9000, b"x"));
     assert_eq!(filter::stats().replied as u64, filter::REPLY_BURST + 1);
 }
-
-// ── Egress ──────────────────────────────────────────────────────────────────
 
 #[test]
 fn egress_hook_is_called_with_the_view_of_the_datagram_that_leaves() {
@@ -356,7 +330,7 @@ fn egress_reject_is_the_callers_error_and_nothing_leaves() {
     answer(Hook::Egress, Verdict::Reject);
     assert_eq!(ip::send(&OUR_MAC, &OUR_IP, &PEER_IP, ip::IP_PROTO_UDP, &[0u8; 12]), -1);
     assert_eq!(wire::sent_count(), 0);
-    // No ICMP is sent for our own datagram.
+    // No ICMP for a datagram we ourselves sent.
     assert_eq!(filter::stats().replied, 0);
 }
 
@@ -366,25 +340,21 @@ fn egress_covers_the_loopback_and_arp_queued_paths() {
     install();
     answer(Hook::Egress, Verdict::Drop);
 
-    // To ourselves: dropped before it is looped back (no ingress call follows).
+    // Dropped before loopback, so ingress is never asked.
     assert_eq!(ip::send(&OUR_MAC, &OUR_IP, &OUR_IP, ip::IP_PROTO_UDP, &[0u8; 8]), 0);
     assert!(calls(Hook::Ingress).is_empty());
-    // To a host with no MAC yet: dropped before it is queued for ARP, so no ARP
-    // request goes out and nothing waits.
+    // Dropped before the ARP queue, so no request goes out.
     let stranger = [10, 0, 0, 42];
     assert_eq!(ip::send(&OUR_MAC, &OUR_IP, &stranger, ip::IP_PROTO_UDP, &[0u8; 8]), 0);
     assert_eq!(raw::count(), 0, "no ARP request for a datagram that was refused");
     assert_eq!(ip::arp_txq_stats().0, 0, "nothing queued");
 
-    // Mirror: the same two sends with an accepting egress hook do queue and loop.
     answer(Hook::Egress, Verdict::Accept);
     assert_eq!(ip::send(&OUR_MAC, &OUR_IP, &stranger, ip::IP_PROTO_UDP, &[0u8; 8]), 0);
     assert_eq!(ip::arp_txq_stats().0, 1, "queued behind the ARP request");
     assert_eq!(ip::send(&OUR_MAC, &OUR_IP, &OUR_IP, ip::IP_PROTO_UDP, &[0u8; 8]), 0);
     assert_eq!(calls(Hook::Ingress).len(), 1, "the looped-back datagram met the ingress hook");
 }
-
-// ── Forward ─────────────────────────────────────────────────────────────────
 
 #[test]
 fn forward_hook_gets_the_view_and_the_connection_state() {
@@ -431,8 +401,6 @@ fn forward_with_no_filter_accepts_without_looking() {
     assert!(PROBE.calls.lock().unwrap().is_empty());
 }
 
-// ── The view ────────────────────────────────────────────────────────────────
-
 #[test]
 fn view_refuses_what_is_not_an_ip_header_and_has_no_ports_for_other_protocols() {
     assert!(PacketView::parse(&[]).is_none());
@@ -445,7 +413,7 @@ fn view_refuses_what_is_not_an_ip_header_and_has_no_ports_for_other_protocols() 
     let v4 = udp(PEER_IP, OUR_IP, 1, 2, b"");
     let v = PacketView::parse(&v4).unwrap();
     assert_eq!((v.v6, &v.src[..4], &v.src[4..], v.hdr_len), (false, &PEER_IP[..], &[0u8; 12][..], 20));
-    // An IPv6 header: version 6, the next header is the protocol, ports after 40 bytes.
+    // Version 6, next header is the protocol, ports after 40 bytes.
     let mut v6 = vec![0x60, 0, 0, 0, 0, 8, ip::IP_PROTO_UDP, 64];
     v6.extend_from_slice(&[0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
     v6.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
@@ -465,15 +433,13 @@ fn view_refuses_what_is_not_an_ip_header_and_has_no_ports_for_other_protocols() 
     let v = PacketView::parse(&icmp).unwrap();
     assert_eq!((v.src_port(), v.dst_port(), v.tcp_flags()), (None, None, None));
 
-    // A TCP/UDP header cut short has no port rather than a panic.
+    // A header cut short has no port rather than a panic.
     let cut = ip_packet(PEER_IP, OUR_IP, ip::IP_PROTO_UDP, &[0x12, 0x34, 0x00]);
     let v = PacketView::parse(&cut).unwrap();
     assert_eq!((v.src_port(), v.dst_port()), (Some(0x1234), None));
 }
 
-// ── Refusal records ─────────────────────────────────────────────────────────
-
-/// Packet-refused records written since `first_seq`, oldest first.
+/// Packet-refused records since `first_seq`, oldest first.
 fn refusal_records(first_seq: u64) -> Vec<azos_decision::Record> {
     let mut v = Vec::new();
     azos_decision::for_each(|r| {
@@ -534,7 +500,6 @@ fn refusal_records_are_rate_limited_and_the_held_count_rides_the_next_record() {
     let before = azos_decision::total() + 1;
     let burst = filter::RECORD_BURST as usize;
 
-    // A flood at one instant: the burst is recorded, the rest only counted.
     for i in 0..burst + 5 {
         deliver(&udp(PEER_IP, OUR_IP, 2000 + i as u16, 9000, b"x"));
     }

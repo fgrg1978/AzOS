@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The rig: a mock controller, the driver over it, a lister and test class
-//! drivers, and the helpers the suites share.
 
 use std::rc::Rc;
 
@@ -21,7 +19,6 @@ use crate::mock::{Config, Hw, MockClock, MockMem, MockRegs};
 
 pub type TestUsb = Usb<'static, MockRegs, MockMem, MockClock>;
 
-/// A class driver that records what the core tells it.
 #[derive(Default)]
 pub struct TestDriver {
     pub accept: bool,
@@ -96,8 +93,7 @@ impl Rig {
         self.usb.service(&mut reg);
     }
 
-    /// Run the core for `ms` milliseconds of virtual time, one service a
-    /// millisecond.
+    /// `ms` milliseconds of virtual time, one service each millisecond.
     pub fn run(&mut self, ms: u32) {
         for _ in 0..ms {
             self.service();
@@ -105,8 +101,7 @@ impl Rig {
         }
     }
 
-    /// Run until nothing more happens: enough time for debounce, reset and a
-    /// few hub levels.
+    /// Long enough for debounce, reset and a few hub levels.
     pub fn settle(&mut self) {
         for _ in 0..40 {
             self.run(60);
@@ -121,7 +116,6 @@ impl Rig {
         v
     }
 
-    /// The slot a device was given, by what the controller knows.
     pub fn slot_of(&self, dev: &DevRef) -> u8 {
         self.hw.slot_of(dev).expect("device has no slot") as u8
     }
@@ -131,13 +125,11 @@ impl Rig {
         self.hw.mem().alloc_region(len.next_multiple_of(4096), 4096, u64::MAX).expect("buffer")
     }
 
-    /// The driver's ends of pipe `id`.
     pub fn pipe_end(&self, id: u8) -> PipeEnd<'static> {
         PipeEnd::take(&self.rings[id as usize], id).expect("pipe ends free")
     }
 
-    /// A claim on interface `iface` of the device in `slot`, as the core would
-    /// have handed a driver (the generation of the slot's current device).
+    /// A claim on interface `iface` of the device in `slot`, with that device's generation, as the core would have handed a driver.
     pub fn claim(&self, slot: u8, iface: u8) -> Claim {
         let g = self.usb.device(slot).expect("device").generation;
         Claim::new(slot, iface, g)

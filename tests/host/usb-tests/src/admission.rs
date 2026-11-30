@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Which interfaces of a plugged device reach a class driver: the signed
-//! topology's `[usb.*]` rows, and what a build does with none.
+//! Which interfaces of a plugged device reach a class driver: the signed topology's `[usb.*]` rows, and what a build does with none.
 
 use azos_usb::admit::{Admission, Reason, Row};
 use azos_usb::class::Match;
@@ -21,8 +20,7 @@ fn admission(open: bool, rows: &[Row]) -> Admission {
     a
 }
 
-/// A rig with the rows set, a driver for mass storage (0), one for vendor
-/// interfaces (1) and one for HID (2), and `dev` plugged in.
+/// A rig with the rows set, a driver for mass storage (0), one for vendor interfaces (1) and one for HID (2), and `dev` plugged in.
 fn plugged(a: Admission, dev: crate::devices::DevRef) -> Rig {
     let mut rig = Rig::new();
     rig.usb.set_admission(a);

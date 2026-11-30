@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Watcher ([`crate::class::Scope::Device`]): one [`Row`] per slot, no pipe.
-//! The kernel publishes a fixed `usb/devN` tree (`inspect`); plug and unplug
-//! rewrite values. `class` is the device descriptor's (9 for a hub). `devN`
-//! is slot − 1.
+//! One [`Row`] per slot, no pipe. `usb/devN` is slot - 1. `class` 9 is a hub.
 
 use azos_devif::outcome::OK;
 use azos_devif::Out;
@@ -11,7 +8,6 @@ use azos_devif::Out;
 use crate::class::{Claim, Match, UsbClass};
 use crate::MAX_DEVICES;
 
-/// One device, as the lister saw it attach.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Row {
     pub present: bool,
@@ -28,7 +24,6 @@ pub struct Row {
 
 pub struct Lister {
     rows: [Row; MAX_DEVICES],
-    /// Attach and detach events seen.
     changes: u64,
 }
 
@@ -37,7 +32,6 @@ impl Lister {
         Lister { rows: [Row { present: false, slot: 0, vendor: 0, product: 0, class: 0, subclass: 0, protocol: 0, speed: 0, root_port: 0 }; MAX_DEVICES], changes: 0 }
     }
 
-    /// The rule to register it under.
     pub const fn rule() -> Match {
         Match::every_device()
     }
@@ -99,7 +93,6 @@ mod tree {
     use azos_inspect::{Builder, Error, NodeId, Writer};
     use core::fmt::Write as _;
 
-    /// The nodes the refresh writes.
     pub struct Ids {
         devices: NodeId,
         changes: NodeId,
@@ -139,7 +132,6 @@ mod tree {
         n
     }
 
-    /// Build the `usb` subtree under the tree's root.
     pub fn build(b: &mut Builder<'_, '_>, parent: NodeId) -> Result<Ids, Error> {
         let usb = b.dir(parent, "usb")?;
         let devices = b.u64(usb, "devices", 0)?;
@@ -168,7 +160,7 @@ mod tree {
         Ok(Ids { devices, changes, dev })
     }
 
-    /// Write every value from the lister's rows. Returns how many could not be written.
+    /// How many values could not be written.
     pub fn refresh(w: &Writer<'_>, ids: &Ids, l: &Lister) -> u32 {
         let mut bad = 0;
         let mut put = |id: NodeId, v: u64| {

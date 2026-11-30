@@ -1,26 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host rows for `vfs::vfs_sync_all` / `vfs::sync_volumes`: what the orderly
-//! power-off and the `Power` interface's `sync` make durable (both the ring-3 power service and the kernel's orderly path
-//! sync every filesystem before the power goes).
-//!
-//! * The real FAT32 volume, write-back on, behind a disk with a volatile cache:
-//!   a file written and closed is lost at a power cut, and survives it once
-//!   `vfs_sync_all` ran.
-//! * Stand-in backends: every distinct volume is asked once, a ticketed flush
-//!   is waited for until it answers or the time is up (and the volumes after
-//!   it are still synced), a failure is counted and does not stop the rest.
-//!
-//! Canaries (by hand; discriminates / does not / did not compile):
-//! * `vfs_sync_all` returning `SyncAll::default()` without syncing:
-//!   `a_closed_file_survives_a_power_cut_after_sync_all` red.
-//! * `sync_volumes` not waiting for a ticket (`None` taken as done):
-//!   `a_ticketed_flush_is_waited_for` and
-//!   `a_flush_that_never_answers_times_out_and_the_rest_are_synced` red.
-//! * `sync_volumes` waiting for a ticket without asking `expired`: not run
-//!   (the timeout row would never return).
-//! * `sync_volumes` stopping at the first failure:
-//!   `every_volume_is_asked_whatever_an_earlier_one_answered` red.
 
 #![cfg(test)]
 
@@ -29,12 +8,9 @@ use fs_test_drivers::{disk_durable_image, disk_writeback};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use vfs::{FileStat, FileSystem, FsErr, InodeKey};
 
-/// A backend whose `sync` and ticketed flush answer what the test says.
 struct Fake {
-    /// `sync` answers this (inline backends).
     sync_ok: bool,
-    /// `Some(n)`: a ticketed flush that completes after `n` looks; `None`
-    /// with `ticket`: never completes.
+    /// `Some(n)` completes after `n` looks. `None` with `ticket` never does.
     done_after: Option<u32>,
     ticket: bool,
     syncs: AtomicU32,
@@ -140,8 +116,7 @@ fn every_volume_is_asked_whatever_an_earlier_one_answered() {
     assert_eq!((BAD.syncs.load(SeqCst), GOOD.syncs.load(SeqCst)), (1, 1));
 }
 
-/// A ticket whose backend cannot say it completed is not durable: the
-/// trait's default `flush_done` is `Unsupported`, never `Ok`.
+/// Default `flush_done` is `Unsupported`, never `Ok`.
 #[test]
 fn a_ticket_nobody_answers_for_is_a_failure() {
     struct NoDone;

@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The HID report descriptor parser (HID 1.11, section 6.2.2).
-//!
-//! Global items hold until changed, local items (usages) belong to the next main item, and an
-//! Input main item makes a field. [`Layout::parse`] keeps, per Input field, an evdev meaning or
-//! just the advancing bit position. Keyboard usages count only under a Keyboard or Keypad
-//! collection, buttons and axes only under a Mouse or Pointer one: a gamepad is no pointer.
-//! A descriptor past [`MAX_CONTROLS`] or [`MAX_IDS`] is refused, not truncated.
+//! HID report descriptor parser (HID 1.11, section 6.2.2).
+//! Keys count only under a Keyboard or Keypad collection, buttons and axes only under a Mouse or Pointer one. Past [`MAX_CONTROLS`] or [`MAX_IDS`] is refused, not truncated.
 
 use azos_input_wire::event::{REL_HWHEEL, REL_WHEEL, REL_X, REL_Y, ABS_X, ABS_Y};
 
@@ -26,11 +21,9 @@ const MAX_REPORT_BITS: u32 = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// `count` variable fields, each a key or button down while not zero: element `i` is usage
-    /// `base + i` of `page`.
+    /// `count` variable fields, each a key or button down while not zero: element `i` is usage `base + i` of `page`.
     Bits,
-    /// `count` fields each naming the keyboard usage `base + (v - lmin)`; a value outside
-    /// `lmin..=lmax` names nothing.
+    /// `count` fields. Value `v` names keyboard usage `base + (v - lmin)`, or nothing outside `lmin..=lmax`.
     Array,
     Rel,
     Abs,
@@ -124,8 +117,7 @@ impl Layout {
 struct Global {
     page: u16,
     lmin: i32,
-    /// Logical Maximum as the descriptor wrote it, and the bytes it took:
-    /// whether it is signed depends on the minimum, known only at the main item.
+    /// Logical Maximum as written, and the bytes it took. Signedness depends on the minimum, known only at the main item.
     lmax_raw: u32,
     lmax_size: u8,
     size: u32,
@@ -199,7 +191,7 @@ impl Parser {
         while i < d.len() {
             let prefix = d[i];
             if prefix == 0xfe {
-                // A long item: bDataSize, bLongItemTag, data. Nothing defined uses it.
+                // Long item: bDataSize, bLongItemTag, data. Nothing defined uses one.
                 let size = *d.get(i + 1).ok_or(ParseError::Truncated)? as usize;
                 i += 3 + size;
                 if i > d.len() {
@@ -280,11 +272,9 @@ impl Parser {
 
     fn main(&mut self, tag: u8, v: u32) -> Result<(), ParseError> {
         match tag {
-            // Input.
             8 => self.input(v)?,
             // Output and Feature take no bits of an Input report.
             9 | 0xb => {}
-            // Collection.
             0xa => {
                 if self.depth == 0 {
                     // The application collection: its first usage says what it is.
@@ -300,7 +290,6 @@ impl Parser {
                 }
                 self.depth += 1;
             }
-            // End Collection.
             0xc => {
                 if self.depth == 0 {
                     return Err(ParseError::Unbalanced);
@@ -339,8 +328,7 @@ impl Parser {
         Ok(())
     }
 
-    /// The usage of element `i` of the current main item: an explicit list
-    /// (the last usage serves the rest), or a range, or none (padding).
+    /// Usage of element `i`: an explicit list (the last usage serves the rest), a range, or none (padding).
     fn usage_of(&self, i: u32) -> Option<u32> {
         if self.l.n > 0 {
             return Some(self.l.usages[(i as usize).min(self.l.n - 1)]);
@@ -374,7 +362,6 @@ impl Parser {
         let lmin = self.g.lmin;
         let lmax = self.g.lmax();
         if !variable {
-            // An array of keyboard usages.
             if self.app == App::Keyboard && count <= u16::MAX as u32 {
                 if let Some(first) = self.l.min.or_else(|| self.l.usages[..self.l.n].first().copied()) {
                     if first >> 16 == PAGE_KEYBOARD as u32 {
@@ -401,8 +388,7 @@ impl Parser {
             }
             return Ok(());
         }
-        // Variable fields: a run of consecutive keyboard or button usages is one
-        // control; every other usage is judged on its own.
+        // A run of consecutive keyboard or button usages is one control. Every other usage is judged on its own.
         let Some(first) = self.usage_of(0) else { return Ok(()) };
         let (page, usage) = ((first >> 16) as u16, first as u16);
         let in_range = self.l.n == 0;

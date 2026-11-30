@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The removable volume (`crates/fs/src/usbvol.rs`): a FAT32 on a fake USB
-//! stick, mounted at `/usb` beside the shim disk's `/fat`.
-//!
-//! The stick is [`Stick`], an in-memory [`usbvol::Disk`] that can be pulled
-//! out. The volume is a second `fat32::Vol` run by the same `fat32.rs` code
-//! as `/fat`, so every row here is also a row about the volume table: the
-//! two volumes must not share a byte of state.
+//! A second FAT32 volume on its own disk, so it shares no byte of state with `/fat`.
 
 use super::{fat32, image::*, serial, usbvol, vfs, vfs_open_close::fresh_volume};
 use azos_drv_api::block::FlushError;
@@ -16,7 +10,6 @@ use vfs::FileSystem as _;
 
 const AT: &[u8] = b"/usb";
 
-/// A USB stick: sectors in memory, a flush counter, and a plug.
 struct Stick {
     img: Mutex<Vec<u8>>,
     pulled: AtomicBool,
@@ -77,9 +70,7 @@ impl usbvol::Disk for Stick {
     }
 }
 
-/// An MBR stick: one FAT32 partition (type 0x0C) at LBA 2048, the default
-/// fixture volume in it, `marker` in the root's first entry name so two
-/// sticks tell apart.
+/// One FAT32 partition (type 0x0C) at LBA 2048.
 fn stick_image() -> Vec<u8> {
     const BASE: usize = 2048;
     let g = Geom::default();
@@ -123,19 +114,11 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Whatever a failed row left mounted goes: every row starts with no stick.
 fn no_stick() {
     usbvol::unplugged();
     assert!(!usbvol::mounted());
 }
 
-/// **The stick is a second volume, not `/fat`.** Mounted from its MBR
-/// partition at `/usb`; a file written there lands on the stick past LBA
-/// 2048 and never on the boot disk, a file of the same name on `/fat` keeps
-/// its own bytes, and the two backends are two values (the VFS tells them
-/// apart by address: a shared one would merge their page caches and skip one
-/// in a sync of every volume).
-///
 /// **Canary.** Point `usbvol::USB_FS` at the boot volume
 /// (`Fat32Fs::of(&fat32::BOOT)`): the stick's file lands on the boot disk
 /// and the bytes assertions go red. **Canary.** Size `RemovableCache` from
@@ -174,20 +157,12 @@ fn a_stick_mounts_beside_fat_as_a_volume_of_its_own() {
     let k = usbvol::USB_FS.key_for(b"SAME.TXT").unwrap();
     let st = usbvol::USB_FS.content_stamp(&k).expect("a stamp");
     assert_eq!(st.fs, vfs::STAMP_FS_FAT32_REMOVABLE);
-    // Only the boot volume's tickets are served (by `fs-wb`): an fsync of a
-    // stick file syncs inline.
+    // Only the boot volume's tickets are served (by `fs-wb`): an fsync of a stick file syncs inline.
     assert!(usbvol::USB_FS.flush_request().is_none());
     assert!(fat32::FAT32_FS.flush_request().is_some());
     no_stick();
 }
 
-/// **Pulling the stick out retires the volume, typed, and the next stick is
-/// not the last one's.** With a file open on `/usb`, the stick goes: the
-/// read fails (-1, not a silent end of file) and so does a write; the path
-/// opens nothing. A second stick holding a file of the same name mounts at
-/// the same path, and the descriptor opened on the first stick still fails:
-/// it does not read the new stick's file.
-///
 /// **Canary.** In `vfs_unmount`, leave the inodes on the backend (drop the
 /// `GONE_FS` hand-over): the old descriptor reads the second stick's bytes.
 /// **Canary.** Drop the `is_gone` check in `vfs_read_inner`: the read
@@ -212,7 +187,6 @@ fn a_pulled_stick_fails_its_open_files_and_the_next_stick_is_its_own() {
     assert_eq!(vfs::vfs_write(&mut t, fd, b"x".as_ptr(), 1), -1, "a write on a pulled stick");
     assert!(read_file(b"/usb/DATA.BIN").is_none(), "the path names nothing once the stick is gone");
 
-    // Stick B, the same name with other bytes.
     let b = Stick::leak(stick_image());
     usbvol::mount(b, AT).expect("stick B mounts at the same path");
     write_file(b"/usb/DATA.BIN", b"stick B data");
@@ -224,12 +198,6 @@ fn a_pulled_stick_fails_its_open_files_and_the_next_stick_is_its_own() {
     no_stick();
 }
 
-/// **An eject leaves the stick clean and flushed; an unplug never writes.**
-/// Mounting marks the volume dirty (FAT[1] bit 27 clear); an eject writes it
-/// back, sets the bit again and sends at least one flush. A stick that is
-/// pulled instead is left dirty (its next mount checks it) and is not asked
-/// for anything once gone.
-///
 /// **Canary.** In `usbvol::eject`, retire with `writeback: false` and skip the
 /// unmount's sync: the clean bit stays clear and the file never reaches the
 /// stick.
@@ -251,7 +219,6 @@ fn an_eject_writes_back_marks_clean_and_flushes() {
     assert!(s.image().windows(19).any(|w| w == b"panic: test record\n"));
     assert_eq!(usbvol::eject(), None, "nothing is mounted any more");
 
-    // Pulled instead: nothing reaches it after.
     let p = Stick::leak(stick_image());
     usbvol::mount(p, AT).expect("mounts");
     p.pulled.store(true, Ordering::SeqCst);
@@ -261,13 +228,6 @@ fn an_eject_writes_back_marks_clean_and_flushes() {
     assert!(!clean_bit(&p.image()), "a pulled stick stays dirty");
 }
 
-/// **An eject whose last flush the stick cannot confirm does not say it is
-/// safe.** The stick answers the flushes of the unmount, then `Unsupported`
-/// (no cache flush command) to the eject's own final one: written back and
-/// marked clean, but unconfirmed, so the eject answers `Err`, never `Ok` (the
-/// kernel's "synchronize cache ok" line follows it). A stick that cannot flush
-/// at all also fails the unmount, which is the other half.
-///
 /// **Canary.** Count `Err(FlushError::Unsupported)` as a confirmed flush in
 /// `usbvol::eject` (the old answer): the first assertion goes red.
 #[test]
@@ -275,7 +235,6 @@ fn an_eject_whose_last_flush_is_unsupported_is_not_safe() {
     let _g = serial();
     fresh_volume();
     no_stick();
-    // How many flushes a healthy eject sends.
     let probe = Stick::leak(stick_image());
     usbvol::mount(probe, AT).expect("mounts");
     let before = probe.flushes.load(Ordering::SeqCst);
@@ -299,10 +258,6 @@ fn an_eject_whose_last_flush_is_unsupported_is_not_safe() {
     assert_eq!(usbvol::eject(), Some(Err(())));
 }
 
-/// **Plugging in and out does not run the mount table out.** Twice
-/// `VFS_MAX_MOUNTS` cycles of mount and unplug at `/usb`, each stick
-/// readable while it is in.
-///
 /// **Canary.** Make `vfs_mount_inner` always append (no reuse of a retired
 /// slot): the mount fails after a few cycles.
 #[test]
@@ -319,9 +274,6 @@ fn plug_cycles_reuse_the_mount_slot() {
     }
 }
 
-/// **What is not a FAT32 stick is refused, and leaves nothing mounted.** A
-/// blank stick (no table, no boot sector) and a stick whose MBR entry runs
-/// past the medium.
 #[test]
 fn a_stick_without_a_fat32_volume_is_not_mounted() {
     let _g = serial();
@@ -335,20 +287,17 @@ fn a_stick_without_a_fat32_volume_is_not_mounted() {
     let bad = Stick::leak(img);
     assert!(matches!(usbvol::mount(bad, AT), Err(usbvol::Why::Table(_))));
     assert!(read_file(b"/usb/ANY.TXT").is_none());
-    // And a good one still mounts after both.
     let good = Stick::leak(stick_image());
     assert!(usbvol::mount(good, AT).is_ok());
     no_stick();
 }
 
-/// The FAT entry of `cluster` in the stick's first FAT copy.
 fn fat_entry(img: &[u8], cluster: usize) -> u32 {
     let at = (2048 + Geom::default().rsvd as usize) * SECTOR + cluster * 4;
     u32::from_le_bytes(img[at..at + 4].try_into().unwrap()) & 0x0FFF_FFFF
 }
 
-/// A stick pulled without an eject (dirty flag clear) holding a lost cluster
-/// (9: allocated, no entry reaches it).
+/// Cluster 9 is allocated and unreachable, and the clean bit is clear.
 fn dirty_stick_with_a_lost_cluster() -> Vec<u8> {
     const BASE: usize = 2048;
     let g = Geom::default();
@@ -360,13 +309,6 @@ fn dirty_stick_with_a_lost_cluster() -> Vec<u8> {
     img
 }
 
-/// **A dirty stick is checked and reported, not repaired.** The plug of a
-/// stick that was never ejected runs the volume check; on a removable medium
-/// nobody asked AzOS to repair, the check reads and reports (the lost cluster
-/// is counted and stays on the stick) unless `USB_VOLUME_REPAIR` says to give
-/// it back. The boot volume's mount check (the rows of `fat_lows`) always
-/// repairs.
-///
 /// **Canary.** `fat-removable-repair-canary`: the check repairs the stick
 /// with the option off: the lost cluster is reclaimed.
 #[test]

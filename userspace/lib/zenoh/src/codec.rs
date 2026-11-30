@@ -1,27 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The primitives of the Zenoh wire format: variable-length integers, length
-//! prefixed byte arrays and strings, the ZenohID, and the extension chain.
-//!
-//! [`Reader`] hands out slices of the input (nothing is copied, nothing is
-//! allocated while decoding); [`Writer`] appends to a `Vec<u8>`.
+//! Variable-length integers, length-prefixed bytes and strings, the ZenohID, and extension chains.
+//! [`Reader`] borrows the input; [`Writer`] appends to a `Vec<u8>`.
 
 use alloc::vec::Vec;
 
-/// Why a byte string is not a message we understand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The input ends inside a field.
     Truncated,
     /// An integer does not fit the field it is read into (or written from).
     Overflow,
     /// A byte array is longer than its length prefix can express.
     TooLong,
-    /// A string field is not UTF-8.
     BadUtf8,
     /// A ZenohID has a length outside 1..=16.
     BadZidLen,
-    /// A field holds a value the protocol does not define.
     BadValue(&'static str),
     /// A message id we do not decode (OAM, JOIN, ...); the id is the header's low bits.
     Unsupported(u8),
@@ -33,7 +26,6 @@ pub enum Error {
 
 pub type Result<T> = core::result::Result<T, Error>;
 
-/// The input side: a cursor over a byte string, consuming from the front.
 #[derive(Clone, Copy, Debug)]
 pub struct Reader<'a> {
     buf: &'a [u8],
@@ -81,11 +73,8 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    /// A VLE integer: seven bits per byte, least significant group first, bit 7
-    /// set while more bytes follow; a `u64` takes at most nine bytes, because
-    /// the ninth carries all eight of its bits (7 x 8 + 8 = 64) and has no
-    /// continuation flag. (zenoh-rust and zenoh-pico read and write it so; an
-    /// NTP64 timestamp, whose bit 63 is set, is always nine bytes.)
+    /// At most nine bytes: the ninth carries the last eight bits (7 x 8 + 8 = 64) and has no continuation flag.
+    /// An NTP64 timestamp (bit 63 set) is always nine bytes, as zenoh-rust and zenoh-pico read and write it.
     pub fn vle(&mut self) -> Result<u64> {
         let mut v: u64 = 0;
         for i in 0..8u32 {
@@ -136,7 +125,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The output side: bytes appended to a `Vec<u8>`.
 #[derive(Clone, Debug, Default)]
 pub struct Writer {
     buf: Vec<u8>,
@@ -213,13 +201,11 @@ impl Writer {
         Ok(())
     }
 
-    /// Position of the next byte; a header written at `pos()` can be patched
-    /// later with [`Writer::set_flags`].
+    /// Index of the next byte, so a header written here can be patched with [`Writer::set_flags`].
     pub fn pos(&self) -> usize {
         self.buf.len()
     }
 
-    /// OR `mask` into the byte at `pos` (a header written earlier).
     pub fn set_flags(&mut self, pos: usize, mask: u8) {
         self.buf[pos] |= mask;
     }
@@ -252,8 +238,6 @@ impl Zid {
     }
 }
 
-// ---- extensions -----------------------------------------------------------
-
 /// The Z flag of every header: an extension chain follows.
 pub(crate) const Z: u8 = 0x80;
 
@@ -270,9 +254,8 @@ pub(crate) struct Ext<'a> {
     pub body: ExtBody<'a>,
 }
 
-/// Walk an extension chain. `f` returns `Ok(true)` for an extension it took,
-/// `Ok(false)` for one it does not know: unknown extensions are skipped, unless
-/// mandatory, which refuses the message.
+/// `f` returns `Ok(true)` for an extension it took, `Ok(false)` for one it does not know.
+/// Unknown extensions are skipped, unless mandatory, which refuses the message.
 pub(crate) fn read_exts<'a>(
     r: &mut Reader<'a>,
     mut f: impl FnMut(&Ext<'a>) -> Result<bool>,
@@ -295,8 +278,7 @@ pub(crate) fn read_exts<'a>(
     }
 }
 
-/// Writes a chain: each extension's header has its Z bit set when another
-/// follows. The message header's own Z bit is set by [`ExtWriter::finish`].
+/// Each extension header's Z bit is set when another follows. [`ExtWriter::finish`] sets the message header's Z bit.
 pub(crate) struct ExtWriter {
     header_pos: usize,
     last: Option<usize>,
@@ -330,7 +312,6 @@ impl ExtWriter {
         w.z32(b)
     }
 
-    /// Set the message header's Z flag when the chain is not empty.
     pub fn finish(self, w: &mut Writer) {
         if self.last.is_some() {
             w.set_flags(self.header_pos, Z);

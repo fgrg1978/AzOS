@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The crash dump of a ring-3 task (`crash_log::write_beneath`).
-//!
-//! `kernel/src/trap/crash.rs` writes `CRASHn.DMP` beneath the first write tree
-//! the faulting Domain holds (the root path of its `Cap<Dir>`), through
-//! `write_beneath` (in the root of the tree: the FAT32 backend names
-//! root-directory files only), and picks the slot to rewrite by reading the
-//! heads of the existing files with `read_head_beneath`. The layout and the
-//! slot choice are `tests/host/panic-policy-tests`; this is the mechanism
-//! against the real VFS and FAT32.
+//! The dump is written in the root of the tree: the FAT32 backend names root-directory files only.
 
 use super::vfs_open_close::{fresh_volume, on_disk};
 use super::{crash_log, serial, vfs};
@@ -20,9 +12,6 @@ fn read_back(t: &mut vfs::ScratchFds, root: &[u8], rel: &[u8]) -> Option<Vec<u8>
     Some(buf)
 }
 
-/// **The dump lands in the tree's root and reads back whole**, and each
-/// slot is a file of its own.
-///
 /// **Canary.** Make `write_beneath` open the file by `rel` alone (relative
 /// to `/`): the file lands beside the mounts, and every read-back fails.
 #[test]
@@ -47,8 +36,7 @@ fn crash_dump_beneath_a_directory() {
     assert_eq!(read_back(&mut t, b"/fat", b"CRASH1.DMP"), None, "a slot never written reads as empty");
 }
 
-/// **Rewriting a slot replaces it whole**: a shorter dump leaves no tail of
-/// the longer one behind (the reader's CRC would fail a mix).
+/// Rewriting a slot replaces it whole: a shorter dump leaves no tail of the longer one behind (the reader's CRC would fail a mix).
 ///
 /// **Canary.** Drop `O_TRUNC` from `write_beneath`: the 300-byte file keeps
 /// the last 400 bytes of the old dump.
@@ -67,8 +55,6 @@ fn a_rewritten_dump_slot_holds_only_the_new_dump() {
     assert_eq!(read_back(&mut t, b"/fat", b"CRASH1.DMP").as_deref(), Some(&new[..]));
 }
 
-/// **A name that leaves the directory writes nothing.**
-///
 /// **Canary.** Join by concatenation: `../ESC.DMP` lands in the root.
 #[test]
 fn crash_dump_cannot_leave_its_directory() {

@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Intel e1000e (Kconfig `DRV_E1000E`): the 82574L and PCH LAN parts
-//! (I217, I218, I219). Ids are in `hwbus.ids`. Rings, paths and bring-up are
-//! [`crate::pci_nic`]; [`E1000eWire`] is the register map igc also uses.
-//!
-//! Receive write-back is legacy (length overlays the buffer address) or
-//! extended (`RFCTL.EXTEN`, Kconfig `E1000E_EXT_DESC`): 16 bytes, status in
-//! the same low byte, length and errors elsewhere. Transmit length is 16-bit
-//! legacy or 20-bit extended (`DEXT`, `DTYP` = 1); `DD` is in the same place.
-//! The device never sees a caller's buffer. RX and TX locks are separate so a
-//! reply inside the receive path can send. MSI unmasks `RXT0`, `RXDMT0`,
-//! `RXO` and link-status; [`msi_irq`] reads `ICR` (which clears it) and takes
-//! no lock. Without a route the NIC is polled.
-//!
-//! Not here: the I219 ME/LANPHYPC/ULP sequence and the Skylake descriptor-ring
-//! flush. The MAC is whatever the NVM load left in `RAL0`/`RAH0`.
+//! Intel e1000e (`DRV_E1000E`): the 82574L and PCH LAN parts (I217, I218, I219). [`E1000eWire`] is the register map igc also uses.
+//! Not here: the I219 ME/LANPHYPC/ULP sequence and the Skylake descriptor-ring flush. The MAC is whatever the NVM load left in `RAL0`/`RAH0`.
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("e1000e descriptors are little-endian words read as native u64s");
@@ -44,7 +31,6 @@ pub const REG_TDT: usize = 0x3818;
 pub const REG_TXDCTL: usize = 0x3828;
 pub const REG_RXCSUM: usize = 0x5000;
 pub const REG_RFCTL: usize = 0x5008;
-/// Multicast table array: 128 dwords.
 pub const REG_MTA: usize = 0x5200;
 pub const MTA_DWORDS: usize = 128;
 pub const REG_RAL0: usize = 0x5400;
@@ -83,31 +69,25 @@ pub const RFCTL_EXTEN: u32 = 1 << 15;
 pub const EECD_AUTO_RD: u32 = 1 << 9;
 pub const RAH_AV: u32 = 1 << 31;
 
-/// Interrupt causes (`ICR`, `IMS`, `IMC`).
 pub const ICR_LSC: u32 = 1 << 2;
 pub const ICR_RXDMT0: u32 = 1 << 4;
 pub const ICR_RXO: u32 = 1 << 6;
 pub const ICR_RXT0: u32 = 1 << 7;
-/// What wakes the receive path.
 pub const ICR_RX: u32 = ICR_RXT0 | ICR_RXDMT0 | ICR_RXO;
-/// What `IMS` unmasks in interrupt mode.
 pub const IMS_RUN: u32 = ICR_RX | ICR_LSC;
 
 /// Bytes of one descriptor, in every format.
 pub const DESC_BYTES: usize = 16;
-/// Bytes of one receive or transmit buffer (`RCTL.BSIZE` = 0).
 pub const BUF_SIZE: usize = 2048;
 /// The largest frame `send` takes: header plus 1500 bytes of payload.
 pub const TX_FRAME_MAX: usize = 1514;
 /// The programmed ring length is a multiple of 128 bytes.
 pub const RING_MULTIPLE: usize = 128 / DESC_BYTES;
 
-/// Bytes the controller is told the ring of `n` descriptors holds.
 pub const fn ring_bytes(n: usize) -> u32 {
     (n * DESC_BYTES) as u32
 }
 
-/// The index after `i` in a ring of `n`.
 pub const fn ring_next(i: u16, n: usize) -> u16 {
     if i as usize + 1 >= n { 0 } else { i + 1 }
 }
@@ -133,20 +113,16 @@ pub const RXD_STAT_EOP: u8 = 1 << 1;
 /// Frame errors (`CE`, `SE`, `SEQ`, `CXE`, `RXE`). Checksum errors are omitted: no offload is enabled.
 pub const RXD_ERR_FRAME: u8 = 0x01 | 0x02 | 0x04 | 0x10 | 0x80;
 
-/// What a written-back receive descriptor says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RxStatus {
-    /// The controller is done with the descriptor.
     pub done: bool,
     /// Last descriptor of its frame.
     pub eop: bool,
     /// Bytes written to the buffer (CRC stripped).
     pub len: u16,
-    /// A frame error bit is set ([`RXD_ERR_FRAME`]).
     pub bad: bool,
 }
 
-/// Decode a receive write-back.
 /// Legacy: length 15:0, checksum 31:16, status 39:32, errors 47:40.
 /// Extended: status and errors in 31:0 (status low byte, errors top byte), length 47:32, VLAN 63:48.
 pub const fn rx_status(hi: u64, extended: bool) -> RxStatus {
@@ -163,7 +139,6 @@ pub const fn rx_status(hi: u64, extended: bool) -> RxStatus {
     }
 }
 
-/// A frame the stack should see: one descriptor, no error, at least a header, fits `room`.
 /// `discarding` is the tail of a spilled frame (2 KiB buffers, jumbo off: a hardware misbehaviour).
 pub const fn rx_accept(st: &RxStatus, discarding: bool, room: usize) -> bool {
     !discarding && st.eop && !st.bad && st.len as usize >= 14 && st.len as usize <= room
@@ -188,7 +163,7 @@ impl RxCursor {
         if self.clean == 0 { (n - 1) as u16 } else { self.clean - 1 }
     }
 
-    /// Consume `clean` and return its index. Re-post it before the next `flush_due`.
+    /// Re-post the returned descriptor before the next `flush_due`.
     pub fn take(&mut self, n: usize) -> u16 {
         let i = self.clean;
         self.clean = ring_next(i, n);
@@ -196,7 +171,6 @@ impl RxCursor {
         i
     }
 
-    /// `unposted >= batch`. The empty-ring path also writes `RDT`, so a short batch does not stall.
     pub const fn flush_due(&self, batch: u16) -> bool {
         self.unposted >= batch
     }
@@ -249,7 +223,6 @@ impl TxCursor {
         ring_next(self.tail, n) == self.clean
     }
 
-    /// Claim the slot at `tail`: returns its index, `None` when full.
     pub fn push(&mut self, n: usize) -> Option<u16> {
         if self.full(n) {
             return None;
@@ -259,7 +232,6 @@ impl TxCursor {
         Some(i)
     }
 
-    /// Free finished descriptors, oldest first, stopping at the first still in flight. Returns how many.
     pub fn reclaim(&mut self, n: usize, mut done: impl FnMut(u16) -> bool) -> usize {
         let mut freed = 0;
         while self.clean != self.tail && done(self.clean) {
@@ -288,14 +260,12 @@ pub const fn mac_from_ra(ral: u32, rah: u32) -> Option<[u8; 6]> {
     }
 }
 
-/// `RAL0` and `RAH0` that make `mac` the one unicast filter (address valid).
 pub const fn ra_from_mac(mac: [u8; 6]) -> (u32, u32) {
     let ral = mac[0] as u32 | (mac[1] as u32) << 8 | (mac[2] as u32) << 16 | (mac[3] as u32) << 24;
     let rah = mac[4] as u32 | (mac[5] as u32) << 8 | RAH_AV;
     (ral, rah)
 }
 
-/// What `STATUS` says about the link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
     pub up: bool,
@@ -315,7 +285,6 @@ pub const fn link_from_status(status: u32) -> Link {
     Link { up: true, mbps }
 }
 
-/// Whether an `ICR` value carries a cause that makes the receive path run.
 pub const fn icr_wakes_rx(icr: u32) -> bool {
     icr & ICR_RX != 0
 }
@@ -323,7 +292,6 @@ pub const fn icr_wakes_rx(icr: u32) -> bool {
 /// Kconfig `E1000E_EXT_DESC`.
 pub const EXT: bool = azos_limits::E1000E_EXT_DESC;
 
-/// e1000e's register map, descriptors and link decoding for [`crate::pci_nic`].
 pub struct E1000eWire;
 
 impl crate::pci_nic::Wire for E1000eWire {
@@ -432,7 +400,6 @@ mod device {
         }
     }
 
-    /// Bring up the e1000e function `info` (see [`Nic::init_pci`]).
     pub fn init_pci<C, R>(
         cfg: &mut C,
         info: &FunctionInfo,
@@ -446,23 +413,19 @@ mod device {
         NIC.init_pci(cfg, info, window, route, &MEM)
     }
 
-    /// `true` when `token` is this NIC's vector (see [`Nic::msi_irq`]).
     #[inline]
     pub fn msi_irq(token: u32) -> bool {
         NIC.msi_irq(token)
     }
 
-    /// `true` once the NIC's MSI is programmed.
     pub fn irq_driven() -> bool {
         NIC.irq_driven()
     }
 
-    /// Receive interrupts taken so far.
     pub fn rx_irq_count() -> u32 {
         NIC.rx_irq_count()
     }
 
-    /// `NetQueue` over the shared NIC.
     pub struct E1000eNetQueue;
 
     impl NetQueue for E1000eNetQueue {

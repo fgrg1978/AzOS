@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's injection point for a controller that stops answering
-//! (Kconfig CHAOS, `chaos=xhci-command-drop:1:1` on the command line), on
-//! the real driver over the mock: the command whose doorbell the point
-//! skips times out, the controller is reset once and the device comes back,
-//! and the point, capped at one firing, disarms itself. A process of its
-//! own: an armed point is global, and the other suites must not lose
-//! commands to it.
+//! A process of its own: an armed point is global, and the other suites must not lose commands to it.
 
 use azos_chaos::Point;
 use azos_usb::class::Match;

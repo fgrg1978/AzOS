@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! rustls over the rustcrypto provider: configurations, an in-memory handshake
-//! between a client and a server, and the client side over any byte stream.
-//!
-//! **Time.** rustls reads the wall clock to check a certificate's validity, and
-//! on `*-unknown-azos` that clock (`SystemTime::now`) is the real-time clock
-//! the vDSO publishes, which reads 1970 plus the uptime until a time source
-//! (NTP) has set it. The loopback handshake therefore takes its time from a
-//! [`FixedTime`], so it does not depend on the device's clock; the stream path
-//! takes [`DeviceTime`], the clock as it is, and a device that has not synced
-//! fails the handshake with a "certificate not valid yet" error, which is the
-//! right answer.
+//! On `*-unknown-azos`, `SystemTime::now` is the vDSO clock: 1970 plus uptime until NTP sets it.
+//! Loopback uses [`FixedTime`]. An unsynced [`DeviceTime`] fails the handshake with "certificate not valid yet".
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -22,21 +13,19 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::time_provider::TimeProvider;
 use rustls::{ClientConfig, ClientConnection, Connection, RootCertStore, ServerConfig, ServerConnection};
 
-/// The server name the fixtures' leaf certificate is issued for.
+/// Server name the fixtures' leaf certificate is issued for.
 pub const SERVER_NAME: &str = "probe.azos";
 
-/// 2026-10-17 00:00:00 UTC, inside the fixtures' validity (they are made on
-/// 2026-10-16 and last a hundred years).
+/// 2026-10-17 00:00:00 UTC, inside the fixtures' validity.
 pub const FIXED_UNIX_SECS: u64 = 1_792_195_200;
 
-/// The test CA, the only trust anchor (`pki/gen.sh`).
+/// Test CA, the only trust anchor.
 const CA_DER: &[u8] = include_bytes!("../pki/ca.der");
-/// The leaf certificate for [`SERVER_NAME`], signed by the CA.
+/// Leaf for [`SERVER_NAME`], signed by the CA.
 const LEAF_DER: &[u8] = include_bytes!("../pki/leaf.der");
-/// The leaf's ECDSA P-256 key, PKCS#8.
+/// Leaf ECDSA P-256 key, PKCS#8.
 const LEAF_KEY_DER: &[u8] = include_bytes!("../pki/leaf_key.der");
 
-/// A clock that always reads [`FIXED_UNIX_SECS`].
 #[derive(Debug)]
 pub struct FixedTime;
 
@@ -46,7 +35,7 @@ impl TimeProvider for FixedTime {
     }
 }
 
-/// The system clock (on azos, the real-time clock of the vDSO).
+/// System clock. On azos, the vDSO real-time clock.
 #[derive(Debug)]
 pub struct DeviceTime;
 
@@ -56,18 +45,16 @@ impl TimeProvider for DeviceTime {
     }
 }
 
-/// Whether the system clock has been set: it reads after 2026-01-01. Unset, it
-/// reads 1970 plus the uptime.
+/// True once the clock reads 2026-01-01 or later. Unset, it reads 1970 plus the uptime.
 pub fn clock_is_set() -> bool {
     SystemTime::now().duration_since(UNIX_EPOCH).is_ok_and(|d| d.as_secs() >= 1_767_225_600)
 }
 
-/// The rustcrypto provider, shared by every configuration.
 pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls_rustcrypto::provider())
 }
 
-/// A client that trusts the test CA only.
+/// Client that trusts the test CA only.
 pub fn client_config(time: Arc<dyn TimeProvider>) -> Result<Arc<ClientConfig>, rustls::Error> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(CA_DER)).map_err(|e| rustls::Error::General(format!("trust anchor: {e}")))?;
@@ -79,7 +66,7 @@ pub fn client_config(time: Arc<dyn TimeProvider>) -> Result<Arc<ClientConfig>, r
     ))
 }
 
-/// A server with the fixtures' leaf certificate and key.
+/// Server with the fixtures' leaf certificate and key.
 pub fn server_config(time: Arc<dyn TimeProvider>) -> Result<Arc<ServerConfig>, rustls::Error> {
     let chain = vec![CertificateDer::from(LEAF_DER)];
     let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(LEAF_KEY_DER));
@@ -91,15 +78,12 @@ pub fn server_config(time: Arc<dyn TimeProvider>) -> Result<Arc<ServerConfig>, r
     ))
 }
 
-/// What a loopback handshake negotiated and moved.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub version: String,
     pub suite: String,
-    /// Bytes the client wrote to the wire and the server wrote back, in total.
     pub client_wire: usize,
     pub server_wire: usize,
-    /// The payload as the server read it, and the reply as the client read it.
     pub request: Vec<u8>,
     pub reply: Vec<u8>,
 }
@@ -118,7 +102,6 @@ impl fmt::Display for Outcome {
     }
 }
 
-/// Move everything `from` has to say into `to`: the number of bytes moved.
 fn flow(from: &mut Connection, to: &mut Connection) -> Result<usize, String> {
     let mut wire = Vec::new();
     while from.wants_write() {
@@ -135,8 +118,6 @@ fn flow(from: &mut Connection, to: &mut Connection) -> Result<usize, String> {
     Ok(wire.len())
 }
 
-/// Handshake `client` against `server` over memory, then send `request` up and
-/// have the server send it back.
 pub fn loopback(
     client: Arc<ClientConfig>,
     server: Arc<ServerConfig>,
@@ -171,8 +152,7 @@ pub fn loopback(
     Ok(Outcome { version, suite, client_wire: up, server_wire: down, request: got, reply })
 }
 
-/// The loopback handshake of the fixtures at the fixed time: what the probe
-/// prints and the host test checks.
+/// Fixtures' loopback at [`FixedTime`].
 pub fn self_test(request: &[u8]) -> Result<Outcome, String> {
     let time: Arc<dyn TimeProvider> = Arc::new(FixedTime);
     let client = client_config(time.clone()).map_err(|e| e.to_string())?;
@@ -180,11 +160,7 @@ pub fn self_test(request: &[u8]) -> Result<Outcome, String> {
     loopback(client, server, SERVER_NAME, request)
 }
 
-/// The client side over a byte stream (a `TcpStream`): handshake, write
-/// `request`, read until the server closes or `limit` bytes. The trust anchor is
-/// the test CA, so the peer is a server holding the fixtures (`openssl s_server
-/// -certform DER -cert pki/leaf.der -keyform DER -key pki/leaf_key.der`), and
-/// the clock is `time` ([`DeviceTime`] on a device).
+/// Client over a byte stream: handshake, write `request`, read until close or `limit`. Trust is the test CA.
 pub fn fetch<S: Read + Write>(
     stream: &mut S,
     name: &str,

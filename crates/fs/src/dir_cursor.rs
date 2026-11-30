@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Where the last listing of a directory stopped, so the `index`-th entry of
-//! the next call is reached from there and not by replaying every cookie from
-//! the start (a cookie is opaque: only the backend that made it can say where
-//! the next entry is).
+//! Where the last listing stopped. A cookie is opaque: only the backend that made it knows the next entry.
 
 /// The cookie that follows entry `next - 1` of one directory.
 pub struct DirCursor {
@@ -26,9 +23,6 @@ impl DirCursor {
         h
     }
 
-    /// The entry number and cookie to walk from to reach entry `index` of the
-    /// directory `key`: the remembered stop when it is at or before `index`,
-    /// else the start.
     pub fn resume(&self, key: u64, index: u32) -> (u32, u64) {
         if cfg!(feature = "dir-cursor-canary") {
             return (0, 0);

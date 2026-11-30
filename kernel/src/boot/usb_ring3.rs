@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's half of a USB class driver placed in ring 3, whatever the
-//! class (`azos_usb::ring3`).
-//!
-//! The kernel makes one region per placed driver at boot, before any task is
-//! seeded (the driver's row is granted it), and publishes it
-//! (`azos_ipc::kregion`). When the controller is up it maps the region's
-//! window in the controller's DMA domain and gives the class's proxy a
-//! `Bridge` over it. From then on the `usb` task runs the proxy after every
-//! turn of the core, and a door task wakes the `usb` task the moment the driver
-//! queues something, so a transfer costs the controller's time and not
-//! `USB_POLL_MS`.
-//!
-//! Nothing in the region is trusted: every check is `Bridge`'s. What this file
-//! owns is the memory: the window is pages the controller reaches, mapped
-//! once, and never handed to ring 3 as an address.
+//! One region per placed USB class driver, created before any task is seeded and published for its row (`azos_usb::ring3`).
+//! The window is pages the controller reaches, mapped once, and never handed to ring 3 as an address. Nothing in the region is trusted: every check is `Bridge`'s.
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -27,7 +14,6 @@ use azos_usb::ring3::{DoorSleep, Layout, View, Window};
 
 use azos_records::kwarn;
 
-/// A class driver's region, as the kernel made it.
 #[derive(Clone, Copy)]
 pub(crate) struct Placed {
     pub(crate) obj: u32,
@@ -35,7 +21,6 @@ pub(crate) struct Placed {
     phys: u64,
 }
 
-/// Make the region of `layout` and publish it as `which`.
 pub(crate) fn create(which: Region, layout: Layout, what: &str) -> Option<Placed> {
     let pages = layout.total.div_ceil(azos_arch::PAGE_SIZE);
     let Some((obj, phys)) = memobj_create_kernel(pages, &MemSpec::contig(MemPerms::ReadWrite, true)) else {
@@ -52,9 +37,7 @@ pub(crate) fn create(which: Region, layout: Layout, what: &str) -> Option<Placed
 }
 
 impl Placed {
-    /// Map the window in the controller's domain: the one mapping the
-    /// controller will reach for this driver. `None` when the domain refuses or
-    /// the controller cannot address it.
+    /// The one mapping of this driver's window in the controller's domain. `None` when the domain refuses or the controller cannot address it.
     pub(crate) fn window(&self, domain: &dyn DmaDomain, mask: u64, what: &str) -> Option<Window> {
         let l = self.view.layout;
         let pa = self.phys + l.window as u64;
@@ -77,7 +60,6 @@ impl Placed {
     }
 }
 
-/// The addresses a door task needs, set once when the driver is armed.
 pub(crate) struct Door {
     base: AtomicUsize,
     obj: AtomicU32,
@@ -93,9 +75,7 @@ impl Door {
         self.base.store(p.view.base, Ordering::Release);
     }
 
-    /// The task body: wake the `usb` task whenever the driver rings the kernel
-    /// door. A wait is bounded, so a ring that raced the announcement costs
-    /// one period and not a stall.
+    /// Wake the `usb` task when the driver rings the kernel door. The wait is bounded, so a ring that raced the announcement costs one period and not a stall.
     pub(crate) fn run(&self, layout: Layout, wake: fn()) -> ! {
         let base = loop {
             match self.base.load(Ordering::Acquire) {

@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A pipe is a pair of `Queue` rings: the driver submits [`Transfer`]s and reaps
-//! [`Completion`]s. Buffers are the driver's, named by bus address; one the
-//! controller cannot reach is [`Status::Bounce`], not copied. Depth
-//! ([`PIPE_DEPTH`]) caps outstanding transfers: a submission is pulled only
-//! while the completion ring can hold it.
+//! A buffer the controller cannot reach is [`Status::Bounce`], not copied.
 
 use azos_rings::{Consumer, Full, Producer, Queue};
 
@@ -16,7 +12,6 @@ pub enum Dir {
     In,
 }
 
-/// One transfer a class driver asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Transfer {
     /// Returned in the completion.
@@ -39,7 +34,6 @@ pub enum Status {
     Babble,
     /// A bus error that persisted through the controller's retries.
     Transaction,
-    /// The device went away.
     Disconnected,
     /// The buffer lies above what the controller can address.
     Bounce,
@@ -47,7 +41,6 @@ pub enum Status {
     Denied,
     /// The transfer does not fit the pipe (direction, length, ring).
     Invalid,
-    /// Another completion code of the controller.
     Other(u8),
 }
 
@@ -58,7 +51,6 @@ pub struct Completion {
     pub actual: u32,
 }
 
-/// The two rings of a pipe, indexed by the core's pipe table.
 pub struct PipeRings {
     pub(crate) sq: Queue<Transfer, PIPE_DEPTH>,
     pub(crate) cq: Queue<Completion, PIPE_DEPTH>,
@@ -76,7 +68,6 @@ impl Default for PipeRings {
     }
 }
 
-/// The class driver's end of a pipe: it submits and it reaps.
 pub struct PipeEnd<'q> {
     pub id: u8,
     pub sq: Producer<'q, Transfer, PIPE_DEPTH>,
@@ -92,7 +83,6 @@ impl<'q> PipeEnd<'q> {
     }
 }
 
-/// The core's end of a pipe's rings.
 pub(crate) struct CoreEnd<'q> {
     pub sq: Consumer<'q, Transfer, PIPE_DEPTH>,
     pub cq: Producer<'q, Completion, PIPE_DEPTH>,
