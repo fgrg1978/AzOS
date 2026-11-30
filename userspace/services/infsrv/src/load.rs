@@ -1,24 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Loading a signed `.MBL` bundle (`azos_ml::bundle`) into the service.
-//!
-//! The file is read once, front to back, through a small bounce buffer: a
-//! file system with no seek and a board with a few kilobytes to spare both
-//! cost nothing here. What is kept:
-//!
-//! * the **manifest**, once the signature over its exact bytes verifies
-//!   (`Manifest::open` reads nothing but the length before that), reduced to
-//!   a [`Model`]: the identity of the model, the tensor sizes and the variants
-//!   in the publisher's fallback order with their signed cost rows;
-//! * the **blob** of each variant whose backend this machine has and that
-//!   fits what is left of the arena. A variant for another backend is not
-//!   copied: its bytes go through the bounce buffer and are dropped.
-//!
-//! A blob that is short, whose SHA-256 is not the manifest's, or that is not a
-//! model of the manifest's sizes leaves its variant **unavailable** (no
-//! arena span): the broker passes it over as if its backend were absent, and
-//! the console says which and why. The bundle as a whole is refused only when
-//! the manifest is.
+//! Stream and verify signed `.MBL` bundles into the fixed blob arena.
 
 use azos_ml::bundle::{self, backend_bit, Manifest, Variant, BACKEND_GGUF, HEADER_BYTES, MAX_VARIANTS, SIG_BYTES};
 
@@ -38,10 +20,7 @@ pub struct Span {
     pub len: u32,
 }
 
-/// The arena the blobs of every loaded bundle live in. Nothing is freed
-/// piecemeal: a bundle replaced at run time is a restart of the service, and
-/// when the storage itself is given up ([`Arena::reset`]) every span goes with
-/// it.
+/// Arena for loaded bundle blobs.
 pub struct Arena<'a> {
     buf: &'a mut [u8],
     used: usize,
@@ -52,9 +31,7 @@ impl<'a> Arena<'a> {
         Arena { buf, used: 0 }
     }
 
-    /// Point the arena at other storage, empty: every [`Span`] handed out so
-    /// far is void (the models that hold them are the caller's to forget).
-    /// `&mut []` is the arena of a service that has no storage now.
+    /// Reset the arena to new storage; existing spans become invalid.
     pub fn reset(&mut self, buf: &'a mut [u8]) {
         self.buf = buf;
         self.used = 0;
@@ -88,24 +65,22 @@ impl<'a> Arena<'a> {
 /// One variant of a [`Model`], in fallback order.
 #[derive(Clone, Copy, Debug)]
 pub struct Slot {
-    /// The signed cost row and where the blob lay in the file.
+    /// Signed cost row and file location.
     pub v: Variant,
-    /// Where the blob is in the arena; `None`: unavailable (the reason is in
-    /// the [`Report`]).
+    /// Arena location, or `None` if unavailable.
     pub span: Option<Span>,
 }
 
 /// A loaded, verified bundle.
 #[derive(Clone, Copy, Debug)]
 pub struct Model {
-    /// `azos_devif::infer::model_ref` of the manifest's digest: the name a
-    /// client calls the model by.
+    /// Model reference derived from the manifest digest.
     pub model_ref: u64,
     pub name: [u8; bundle::NAME_BYTES],
     pub in_bytes: u32,
     pub out_bytes: u32,
     pub n: usize,
-    /// The variants in the publisher's order of preference.
+    /// Variants in publisher preference order.
     pub slots: [Slot; MAX_VARIANTS],
 }
 
@@ -134,29 +109,27 @@ pub enum LoadError {
 /// What became of one variant's blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fate {
-    /// In the arena, digest verified, a model of the manifest's sizes.
+    /// Loaded and verified against the manifest.
     Loaded,
-    /// For a backend this machine does not have: skipped.
+    /// Backend is unavailable on this machine.
     OtherBackend,
     /// The arena had no room.
     NoRoom,
     /// The file ended before the blob did.
     Short,
-    /// The blob's SHA-256 is not the manifest's.
+    /// Blob digest does not match the manifest.
     BadDigest,
-    /// The blob is not a model of the manifest's tensor sizes.
+    /// Blob does not match the manifest's tensor sizes.
     BadModel,
 }
 
-/// The outcome of a load: the model and the fate of each variant, in the
-/// order of the manifest's table (`Variant::id` names them).
+/// Loaded model and outcome for each manifest variant.
 pub struct Report {
     pub model: Model,
     pub fates: [(u32, Fate); MAX_VARIANTS],
 }
 
-/// Fill `dst` from `read` (which returns 0 at the end of the file); how many
-/// bytes arrived.
+/// Fill `dst` until full or `read` returns 0; return bytes received.
 fn fill(read: &mut dyn FnMut(&mut [u8]) -> usize, dst: &mut [u8]) -> usize {
     let mut got = 0;
     while got < dst.len() {
@@ -169,10 +142,7 @@ fn fill(read: &mut dyn FnMut(&mut [u8]) -> usize, dst: &mut [u8]) -> usize {
     got
 }
 
-/// Load the bundle `read` streams. `verify(manifest, signature)` is the
-/// Ed25519 check against the trusted key and `sha256` the digest, both the
-/// caller's (the bundle crate has no dependencies). `fits(blob, in, out)` says
-/// whether a blob is a model of the sizes the manifest declares.
+/// Load a streamed bundle using the supplied signature, digest, and model checks.
 pub fn load(
     read: &mut dyn FnMut(&mut [u8]) -> usize,
     arena: &mut Arena<'_>,
@@ -180,8 +150,6 @@ pub fn load(
     sha256: fn(&[u8]) -> [u8; 32],
     fits: fn(&[u8], u32, u32) -> bool,
 ) -> Result<Report, LoadError> {
-    // The manifest: its length from the first bytes, then all of it and the
-    // signature.
     let mut mf = [0u8; bundle::manifest_len(MAX_VARIANTS) + SIG_BYTES];
     if fill(read, &mut mf[..HEADER_BYTES]) < HEADER_BYTES {
         return Err(LoadError::Truncated);
@@ -205,8 +173,6 @@ pub fn load(
         model.slots[i].v = v;
     }
 
-    // Reserve the arena for every variant the machine can run, in fallback
-    // order (the publisher's first choice gets the room first).
     let mut fates = [(0u32, Fate::OtherBackend); MAX_VARIANTS];
     for (i, f) in fates.iter_mut().enumerate().take(model.n) {
         let v = model.slots[i].v;
@@ -223,9 +189,6 @@ pub fn load(
         }
     }
 
-    // Stream the rest of the file once. Position `pos` is a file offset; a
-    // chunk is copied into every reserved span it overlaps. Stop at the end of
-    // the last blob wanted.
     let want_end = model.slots[..model.n]
         .iter()
         .filter(|s| s.span.is_some())
@@ -254,7 +217,6 @@ pub fn load(
         pos += n as u64;
     }
 
-    // What arrived is checked against the manifest before it is believed.
     for i in 0..model.n {
         let Some(span) = model.slots[i].span else { continue };
         let v = model.slots[i].v;

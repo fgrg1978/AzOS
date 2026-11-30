@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The driver's side: contexts and the loop that serves their rings.
-//!
-//! A context is one client Domain's lease, slice, command ring, completion
-//! ring and arena. The Domain is the badge the kernel stamped on its endpoint,
-//! never a number the client names. The only system call is the wake of a
-//! client that said it was asleep.
 
 use crate::backend::Backend;
 use crate::exec::serve_one;
@@ -15,7 +9,6 @@ use crate::SLOT_WORDS;
 use azos_decision::ProvenanceRecord;
 use azos_rings::region::{RingStep, SpscSlots};
 
-/// Jobs taken from one context per pass: bounds how long one holds the rest off.
 pub const BATCH: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -43,7 +36,6 @@ pub struct Server<B: Backend, const N: usize> {
 }
 
 impl<B: Backend, const N: usize> Server<B, N> {
-    /// The device offers the lesser of its own memory and the configured room.
     pub fn new(backend: B, mut lim: Limits) -> Self {
         if !cfg!(feature = "device-mem-canary") {
             lim.device_mem_bytes = lim.device_mem_bytes.min(backend.memory_bytes());
@@ -51,8 +43,8 @@ impl<B: Backend, const N: usize> Server<B, N> {
         Self { ledger: Ledger::new(B::ID, lim), period_us: lim.period_us, ctx: [const { None }; N], backend }
     }
 
-    /// Admit a client. The arena must be exactly what it reserved: a client
-    /// cannot reserve little and map much. Returns the context's index.
+    /// The arena must be exactly what the context reserved: a client cannot reserve
+    /// little and map much.
     pub fn attach(&mut self, at: Attach, mut sink: impl FnMut(ProvenanceRecord)) -> Result<usize, Refusal> {
         let req = Request { domain: at.domain, mem_bytes: at.mem_bytes, slice_us: at.slice_us };
         if !cfg!(feature = "arena-canary") && at.arena_len as u64 != at.mem_bytes {
@@ -69,8 +61,6 @@ impl<B: Backend, const N: usize> Server<B, N> {
         Ok(i)
     }
 
-    /// End a context: what it queued completes `REFUSED`, then its
-    /// reservation is returned.
     pub fn detach(&mut self, i: usize, wake: impl FnMut(usize)) {
         let Some(c) = self.ctx.get_mut(i).and_then(Option::take) else { return };
         let mut wake = wake;
@@ -84,9 +74,8 @@ impl<B: Backend, const N: usize> Server<B, N> {
         self.ledger.release(c.lease);
     }
 
-    /// One pass over every context; returns the jobs served. A context whose
-    /// completion ring is full is not served until its client drains it, so no
-    /// completion is ever dropped.
+    /// A context whose completion ring is full is not served until its client drains
+    /// it, so no completion is ever dropped.
     pub fn poll(&mut self, mut now_ns: impl FnMut() -> u64, mut wake: impl FnMut(usize)) -> usize {
         let mut served = 0;
         let first = self.ctx.iter().flatten().next().map(|f| f.at.done);

@@ -1,29 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The start-up self-test of the GGUF engine on the policy file.
-//!
-//! [`prepare`] reads `/fat/POLICY.GGF`, checks its Ed25519 signature
-//! `/fat/POLICY.SIG` (see [`check_signature`], Kconfig
-//! `INFER_MODEL_SIG_REQUIRED`) and, if it verifies, runs the three
-//! classifications Phase C used to run in the kernel at boot, printed with the
-//! same `[GGUF] n/3 tests passed` verdict the gate reads. The file is the
-//! network of the behavior loop's bundle (`BEHAVIOR.MBL`), so the test says,
-//! before the first call, whether the engine this image runs it on agrees with
-//! the reference outputs. The lines keep the `[GGUF]` tag the gate rows
-//! (`tools/gate/ci_check.sh`) read; the broker's own lines are `[infsrv]`.
+//! Startup signature check and inference smoke test for the policy model.
 
 use crate::out::{read_file, Line};
 use crate::volume::{POLICY_PATH, POLICY_SIG_PATH};
 use azos_libsys as sys;
 
-// ── Startup: the model files ────────────────────────────────────────────────
 
 /// What [`check_signature`] found for one data file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Signature {
     /// The sidecar verified against the trusted key.
     Verified,
-    /// `CONFIG_INFER_MODEL_SIG_REQUIRED=n`: nothing was checked.
+    /// Signature verification is disabled.
     NotRequired,
     /// No sidecar on the volume.
     Absent,
@@ -32,11 +21,7 @@ enum Signature {
     Bad,
 }
 
-/// Check `data` against the signature sidecar in `sig_path` — the
-/// `CAPS.SIG`/`CONFIG.SIG` format and key
-/// (`azos_topology::verify_signature`, `TRUSTED_PUBKEY`). The bytes
-/// checked are the bytes the caller then uses: a file longer than the
-/// caller's buffer was read truncated and fails here.
+/// Check `data` against the signature sidecar at `sig_path`.
 fn check_signature(data: &[u8], sig_path: &[u8]) -> Signature {
     if !azos_limits::INFER_MODEL_SIG_REQUIRED {
         return Signature::NotRequired;
@@ -55,7 +40,7 @@ fn check_signature(data: &[u8], sig_path: &[u8]) -> Signature {
     }
 }
 
-/// Phase C's boot self-test, moved out of the kernel with the inference.
+/// Run the policy model's startup smoke test.
 fn gguf_self_test() {
     static mut BUF: [u8; 4096] = [0; 4096];
     // SAFETY: single-threaded program; the only reference to BUF.
@@ -64,7 +49,7 @@ fn gguf_self_test() {
         sys::println(b"[GGUF] /fat/POLICY.GGF not found");
         return;
     };
-    // Verified before the parser sees a byte (`verify.rs`'s ordering rule).
+    // Verified before the parser sees a byte.
     match check_signature(&buf[..n], POLICY_SIG_PATH) {
         Signature::Absent => {
             sys::println(b"[GGUF] /fat/POLICY.GGF REFUSED: no /fat/POLICY.SIG -- self-test skipped");

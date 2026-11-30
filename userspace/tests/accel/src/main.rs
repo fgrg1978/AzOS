@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The accelerator example (gate rows `accel:`, `tools/gate/accel_row.py`,
-//! which judges the lines this prints).
-//!
-//! The driver is a thread serving the software backend over a pair of shared
-//! rings; the client is the main thread. It reserves memory and time, submits
-//! jobs without a system call, sleeps on the completion doorbell and checks the
-//! results against a plain loop. Then it asks for more than the Domain's cap and
-//! sends a job whose declared time does not fit its share, and both are refused.
 
 #![no_std]
 #![no_main]
@@ -27,7 +19,6 @@ const SLOTS: u32 = 8;
 const ARENA_BYTES: usize = 8192;
 const RING_BYTES: usize = SpscSlots::<SLOT_WORDS>::bytes(SLOTS);
 const TIMEOUT_NS: u64 = 2_000_000_000;
-/// `x[i] - x[i + 2]` over `1..=8`.
 const CONV_WANT: i32 = -2;
 
 #[repr(C, align(64))]
@@ -96,8 +87,6 @@ fn wake(addr: usize) {
     }
 }
 
-/// The driver: serve every context, and sleep on the command ring when none
-/// has work.
 extern "C" fn driver(_: u64, _: u64, _: u64) -> ! {
     let cmds = SpscSlots::<SLOT_WORDS> { base: core::ptr::addr_of_mut!(CMDS) as usize, cap: SLOTS };
     // SAFETY: the main thread set `SERVER` before it created this thread and
@@ -133,7 +122,6 @@ impl Client {
         }
     }
 
-    /// The next completion, sleeping on the doorbell while there is none.
     fn wait(&mut self) -> Completion {
         let start = sys::vdso_now_ns();
         let mut s = [0u64; SLOT_WORDS];

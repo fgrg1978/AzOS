@@ -1,17 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The backends: the answer of the CPU kernel is the model's, the dot product
-//! is the one the caller names, and a model of the wrong shape is refused
-//! before it is ever called.
 
 use azos_infsrv_tests::*;
 use infsrv::exec::{self, Exec, Kernel, RvvVerdict};
 
-/// `cpu-ggml` computes the model: the answer is what the arithmetic on the
-/// weights gives, for inputs that exercise both sides of every ReLU.
-///
-/// The expected answers are computed in this file from the weights, not by the
-/// code under test.
 #[test]
 fn cpu_ggml_runs_the_model() {
     let e = Exec::scalar();
@@ -23,12 +15,6 @@ fn cpu_ggml_runs_the_model() {
     }
 }
 
-/// The kernel is whatever dot product the caller passes: a dot that returns
-/// a constant changes the answer, and one that sums in another order gives the
-/// same answer on exactly-representable data. This is how the vector kernel is
-/// plugged in on riscv64, so the plug is what is proven here; the instruction
-/// sequence is proven by the start-up probe (`Exec::probe`) on the target.
-///
 /// **Canary.** Pass `dot_seq` to `gguf_mlp_infer_with` in `run_with` whatever
 /// `dot` is: the constant row is red.
 #[test]
@@ -43,13 +29,9 @@ fn the_dot_product_is_the_one_that_is_passed() {
     let mut k = vec![0u8; 8];
     assert!(exec::run_with(|_: &[f32], _: &[f32]| 7.0, &model(), &tensor(&x), &mut k));
     assert_ne!(seq, k);
-    // Both layers took the constant: y0 = 0 + 7, y1 = 0.5 + 7.
     assert_eq!(floats(&k, 2), [7.0, 7.5]);
 }
 
-/// A tensor that is not a whole number of floats, or is too wide, is refused;
-/// so is a blob that is not a GGUF file, or a model whose shape is not the
-/// bundle's (`fits`, checked once at load).
 #[test]
 fn a_tensor_or_model_of_the_wrong_shape_is_refused() {
     let e = Exec::scalar();
@@ -66,8 +48,6 @@ fn a_tensor_or_model_of_the_wrong_shape_is_refused() {
     assert!(!exec::fits(b"GGUF", IN_BYTES, OUT_BYTES));
 }
 
-/// Off riscv64 there is no vector kernel to take, whatever the capability word
-/// says; on riscv64 a hart without V keeps the scalar kernel.
 #[test]
 fn the_vector_kernel_is_not_taken_where_it_is_not() {
     let (e, why) = Exec::probe(true);

@@ -8,7 +8,6 @@
 //! **Canary.** Make `chan::answer` skip the `ct_eq(rs, dialer_pk)` pin check:
 //! the wrong-image test gets a session. Make `NodeKey::acquire` accept zeros:
 //! the unmeasured test gets a key.
-
 use azos_crypto::dice::node_static_key;
 use azos_rpc::chan;
 use azos_rpc::keys::{KeyError, NodeKey};
@@ -19,12 +18,10 @@ const IMAGE_OTHER: [u8; 32] = [0xB2; 32];
 const A: u32 = 1;
 const B: u32 = 2;
 
-/// The words the kernel's `LinkKey::node_key` replies with.
 fn words(k: &[u8; 32]) -> [u64; 4] {
     core::array::from_fn(|i| u64::from_le_bytes(k[i * 8..i * 8 + 8].try_into().unwrap()))
 }
 
-/// The key the kernel issues to a task of `image` on the board with `SEED`.
 fn issued(image: &[u8; 32]) -> Result<[u64; 4], u32> {
     node_static_key(&SEED, image).map(|k| words(&k)).ok_or(7)
 }
@@ -33,8 +30,6 @@ fn key_of(image: &[u8; 32]) -> NodeKey {
     NodeKey::acquire(|| issued(image)).unwrap()
 }
 
-/// A dials B (whose key is the pinned one) as `dialer`, B pins `pinned_pk` for A.
-/// Whether B accepts the session.
 fn handshake(dialer: &NodeKey, pinned_pk: &[u8; 32], answerer: &NodeKey) -> bool {
     let (a_sk, b_sk) = (dialer.secret(), answerer.secret());
     let pro = chan::prologue(A, B, 3, 99);
@@ -50,7 +45,6 @@ fn handshake(dialer: &NodeKey, pinned_pk: &[u8; 32], answerer: &NodeKey) -> bool
 fn the_pinned_image_gets_a_session() {
     let a = key_of(&IMAGE_RPCSRV);
     let b = key_of(&IMAGE_RPCSRV);
-    // B's topology pins A's public key: the one the image derives on this board.
     assert!(handshake(&a, &a.public(), &b));
 }
 
@@ -58,7 +52,6 @@ fn the_pinned_image_gets_a_session() {
 fn a_peer_running_a_different_image_is_refused_at_the_handshake() {
     let pinned = key_of(&IMAGE_RPCSRV).public();
     let b = key_of(&IMAGE_RPCSRV);
-    // Same board, same seed, another image: another key, and the pin refuses it.
     let intruder = key_of(&IMAGE_OTHER);
     assert_ne!(intruder.public(), pinned);
     assert!(!handshake(&intruder, &pinned, &b), "an image the topology did not pin got a session");
@@ -81,11 +74,8 @@ fn the_key_is_the_same_at_every_boot_and_the_public_half_is_the_pin() {
 
 #[test]
 fn what_the_kernel_refuses_is_no_identity() {
-    // An image the loader did not measure, or a board with no seed: the
-    // kernel's `NOT_READY` (here 7) comes back as the refusal.
     assert!(matches!(NodeKey::acquire(|| issued(&[0; 32])), Err(KeyError::Refused(7))));
     assert!(matches!(NodeKey::acquire(|| Err(2)), Err(KeyError::Refused(2))));
-    // An answer of zeros is not a key.
     assert!(matches!(NodeKey::acquire(|| Ok([0; 4])), Err(KeyError::Zero)));
 }
 
@@ -94,6 +84,5 @@ fn only_the_public_half_is_printed_and_the_secret_is_derived_not_stored_as_the_s
     let k = key_of(&IMAGE_RPCSRV);
     assert_ne!(k.secret(), SEED);
     assert_ne!(k.public(), k.secret());
-    // The words the kernel sent are not the seed.
     assert_ne!(issued(&IMAGE_RPCSRV).unwrap(), words(&SEED));
 }

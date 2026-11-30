@@ -1,27 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `MLSRV.ELF` (the image keeps its name until the topology row is renamed):
-//! the ring-3 inference service.
-//!
-//! It serves the `Infer` interface on its endpoint (`endpoint.infer`, `READ`:
-//! serving), with the receipts as a `Decisions` object and the verdict log
-//! lease beside it; a client sees its own receipts and its own log, never
-//! another context's. Models are the signed `.MBL` bundles of `/fat`.
-//!
-//! # What it does, in order
-//!
-//! 1. The GGUF self-test of `selftest::prepare`.
-//! 2. Picks the backend: `cpu-ggml` always, `rvv` when the vDSO capability
-//!    word says the hart has V and the vector dot product agrees with the
-//!    sequential one.
-//! 3. Makes the platform; a context's verdict log is made on its first `log`
-//!    call, not here.
-//! 4. Loads every `*.MBL` of `/fat` into the blob arena, a volatile memory
-//!    object: the system may take it back between calls, and a call that
-//!    finds it gone loads the bundles again (`Service::resume_blobs`). The
-//!    Domain's memory-pressure port is read where a call ends: a level that
-//!    rose gives the arena back at once.
-//! 5. Serves, on the main thread: one task, one place it blocks.
 
 #![no_std]
 #![no_main]
@@ -45,13 +23,9 @@ use sysplat::SysPlatform;
 
 type Svc = Service<'static, SysPlatform>;
 
-/// The service: built by `_start`, then used by the one thread that serves it.
 /// A `static`, not a local, so the broker's tables are not on the stack.
 static mut SERVICE: Option<Svc> = None;
 
-/// Accept, serve, reply: for ever. An accept parks until a call arrives (a task
-/// whose row serves no endpoint parks for good); it comes back empty only when
-/// a wake was spurious, and then waits again.
 fn serve_endpoint(svc: &mut Svc) -> ! {
     loop {
         let mut req = MsgDesc::default();
@@ -65,16 +39,13 @@ fn serve_endpoint(svc: &mut Svc) -> ! {
     }
 }
 
-/// Everything before the first call: the start-up checks, the backend, the
-/// platform, the models, the service in its `static`. Its own function, so its
-/// frame (the service is built here before it is moved) is gone when the
-/// serving loop, the deepest chain of the program, runs.
+/// Its own function, so its frame is gone when the serving loop, the deepest chain of
+/// the program, runs.
 #[inline(never)]
 fn init() {
     sys::println(b"[infsrv] starting");
     selftest::prepare();
 
-    // The backend.
     let hart_has_v = cfg!(target_arch = "riscv64") && sys::vdso_hwcap() & sys::hwcap::HWCAP_RV_V != 0;
     let (exec, rvv) = Exec::probe(hart_has_v);
     let mut l = Line::new(b"[infsrv] backends: cpu-ggml");
@@ -89,7 +60,6 @@ fn init() {
     let mut plat = sysplat::platform();
     plat.watch_pressure();
 
-    // The models, in an arena the system may take back between calls.
     let mut arena = Arena::new(&mut []);
     let mut broker = Broker::new(Limits::from_config());
     match plat.make_blobs() {

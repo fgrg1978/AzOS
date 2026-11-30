@@ -2,15 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 
-//! The software backend. Integer arithmetic only, so the result is the same
-//! on every ISA and the kernel's soft-float targets need no FP.
 
 use azos_accel::backend::Backend;
 use azos_accel::class::{backend_id, Class};
 use azos_accel::job::{op, Extent, Job, JobError};
 
-/// The software backend. It offers `mem_bytes` of "device" memory: what the
-/// reservations of all its contexts may add up to.
 pub struct Soft {
     pub mem_bytes: u64,
 }
