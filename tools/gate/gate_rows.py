@@ -921,12 +921,23 @@ def _sources():
     return _cached("src", build)
 
 
+def _literal_runs(marker):
+    """The literal runs of a marker; an escaped bracket or dot is literal text."""
+    keep = {"\\[": "\x01", "\\]": "\x02", "\\.": "\x03"}
+    for esc, ch in keep.items():
+        marker = marker.replace(esc, ch)
+    runs = re.split(r"\$\{[^}]*\}|\$\w+|\\.|[\[\](){}|*+?^$.0-9\"']", marker)
+    for ch, lit in zip(keep.values(), "[]."):
+        runs = [r.replace(ch, lit) for r in runs]
+    return runs
+
+
 def producers(marker):
     """The source files that hold a marker's longest literal run (10 chars or
     more; a regex's specials, digits and shell expansions split it), or
     None when more than MARKER_MAX_SOURCES do (a common string marks no
     one source)."""
-    frag = max(re.split(r"\$\{[^}]*\}|\$\w+|\\.|[\[\](){}|*+?^$.0-9\"']", marker), key=len, default="").strip()
+    frag = max(_literal_runs(marker), key=len, default="").strip()
     return _cached("marker:" + frag, lambda: _producers(frag)), frag
 
 
@@ -1530,6 +1541,8 @@ def self_test():
                not required_deps(prefix))
         expect("canary: a commented path is a dep",
                not required_deps(dict(syn, body="  # python3 tools/gate/fake_companion.py\n  true # tools/gate/fake_companion.py")))
+    expect("canary: an escaped bracket stays in the marker's literal run",
+           max(_literal_runs(r'grep "\[TAG\] gave up after [0-9]+"'), key=len) == "[TAG] gave up after ")
     x86 = dict(syn, key="soak (x86)", fn="soak_row", args=[], flags="", body="", call="")
     expect("an x86 row does not need arch/x86_64", "arch/x86_64/**" in required_deps(x86))
     expect("canary: a riscv64 row needs arch/x86_64",
